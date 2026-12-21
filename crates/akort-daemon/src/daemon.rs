@@ -42,6 +42,7 @@ pub struct DaemonConfig {
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     pub allow_insecure_plaintext_remote: bool,
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
+    pub title_generator: Arc<dyn mission::title::TitleGenerator>,
     pub verify: plan_engine::verify::VerifyConfig,
     pub maintenance_interval: std::time::Duration,
     /// The OS process this daemon runs in; tests name another to model a daemon in a separate process.
@@ -73,6 +74,7 @@ impl DaemonConfig {
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: false,
             agent_runner: None,
+            title_generator: Arc::new(mission::title::LocalIntentTitleGenerator),
             verify: plan_engine::verify::VerifyConfig::default(),
             maintenance_interval: maintenance::DEFAULT_MAINTENANCE_INTERVAL,
             process: None,
@@ -90,6 +92,14 @@ impl DaemonConfig {
 
     pub fn with_agent_runner(mut self, runner: Arc<dyn mission::AgentRunner>) -> Self {
         self.agent_runner = Some(runner);
+        self
+    }
+
+    pub fn with_title_generator(
+        mut self,
+        generator: Arc<dyn mission::title::TitleGenerator>,
+    ) -> Self {
+        self.title_generator = generator;
         self
     }
 
@@ -322,6 +332,17 @@ fn schedule_command_settled<T>(_request: &T, daemon: &AkortDaemon) -> Option<Set
             notify.notify_one();
         }
     }))
+}
+
+fn send_auto_title_hook(_request: &v1::SendRequest, daemon: &AkortDaemon) -> Option<SettledHook> {
+    mission::title::send_auto_title_settled(daemon)
+}
+
+fn send_with_attachments_auto_title_hook(
+    _request: &v1::SendWithAttachmentsRequest,
+    daemon: &AkortDaemon,
+) -> Option<SettledHook> {
+    mission::title::send_auto_title_settled(daemon)
 }
 
 fn receipt_accepted(receipt: &v1::Receipt) -> bool {
@@ -561,6 +582,30 @@ mod admit {
     pub fn bind_tab(request: &v1::BindTabRequest) -> Result<(), Status> {
         admitted(akort_proto::validate_bind_tab(request))
     }
+
+    pub fn send(request: &v1::SendRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_send_request(request))
+    }
+
+    pub fn send_with_attachments(request: &v1::SendWithAttachmentsRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_send_with_attachments_request(request))
+    }
+
+    pub fn rename_mission(request: &v1::RenameMissionRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_rename_mission_request(request))
+    }
+
+    pub fn regenerate_mission_title(
+        request: &v1::RegenerateMissionTitleRequest,
+    ) -> Result<(), Status> {
+        admitted(akort_proto::validate_regenerate_mission_title_request(
+            request,
+        ))
+    }
+
+    pub fn clear_context(request: &v1::ClearContextRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_clear_context_request(request))
+    }
 }
 
 fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
@@ -706,6 +751,9 @@ mod remediation {
         let effective = v1::SendRequest {
             meta: request.meta.clone(),
             message_ref: send.message_ref.clone(),
+            citations: send.citations.clone(),
+            delivery_mode: send.delivery_mode,
+            fresh_context: send.fresh_context,
         };
         crate::mission::send_with_attachments(tx, &effective, attachments)
     }
@@ -942,14 +990,20 @@ commands! {
     RemoveImportRequest => crate::import::remove_import;
     CreateMissionRequest => mission::create_mission;
     ArchiveMissionRequest => mission::archive_mission;
+    RenameMissionRequest => mission::title::rename_mission, validate admit::rename_mission;
+    RegenerateMissionTitleRequest => mission::title::regenerate_mission_title, validate admit::regenerate_mission_title, admit mission::title::admit_regenerate_mission_title => mission::title::regenerate_mission_title_admitted;
+    ClearContextRequest => mission::delivery::clear_context, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: true,
+    }, validate admit::clear_context;
     SendRequest => mission::send, auth |_r, _id| CommandAction::AgentControl {
         queue_item_id: None,
         allow_thread_fallback: true,
-    };
+    }, validate admit::send, settled send_auto_title_hook;
     SendWithAttachmentsRequest => remediation::send_with_attachments, auth |_r, _id| CommandAction::AgentControl {
         queue_item_id: None,
         allow_thread_fallback: true,
-    };
+    }, validate admit::send_with_attachments, settled send_with_attachments_auto_title_hook;
     QueueRequest => mission::queue, auth |_r, _id| CommandAction::AgentControl {
         queue_item_id: None,
         allow_thread_fallback: true,
@@ -1269,6 +1323,9 @@ pub struct AkortDaemon {
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) active_outbox_workers: Arc<AtomicUsize>,
     pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
+    title_generator: Arc<dyn mission::title::TitleGenerator>,
+    active_title_jobs: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    self_weak: std::sync::OnceLock<std::sync::Weak<AkortDaemon>>,
     state_dir: PathBuf,
     state_lock: parking_lot::Mutex<Option<std::fs::File>>,
     /// This daemon's process, stamped on every attempt it reserves.
@@ -1654,7 +1711,7 @@ impl AkortDaemon {
             );
         }
         tracing::info!(environment = %store.env, path = %store.path.display(), "akortd state opened");
-        Ok(Arc::new(Self {
+        let daemon = Arc::new(Self {
             store,
             clock: config.clock,
             outbox_notify,
@@ -1662,6 +1719,9 @@ impl AkortDaemon {
             shutdown_tx,
             active_outbox_workers: Arc::new(AtomicUsize::new(0)),
             agent_runner: config.agent_runner,
+            title_generator: config.title_generator,
+            active_title_jobs: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            self_weak: std::sync::OnceLock::new(),
             state_dir,
             state_lock: parking_lot::Mutex::new(state_lock),
             instance,
@@ -1685,7 +1745,24 @@ impl AkortDaemon {
             _state_dir_pin: state_dir_pin,
             #[cfg(test)]
             enqueue_probe: parking_lot::Mutex::new(None),
-        }))
+        });
+        let _ = daemon.self_weak.set(Arc::downgrade(&daemon));
+        mission::title::recover_pending_auto_titles(&daemon);
+        Ok(daemon)
+    }
+
+    pub fn title_generator(&self) -> Arc<dyn mission::title::TitleGenerator> {
+        Arc::clone(&self.title_generator)
+    }
+
+    pub(crate) fn active_title_jobs(
+        &self,
+    ) -> Arc<parking_lot::Mutex<std::collections::HashSet<String>>> {
+        Arc::clone(&self.active_title_jobs)
+    }
+
+    pub(crate) fn self_weak(&self) -> Option<std::sync::Weak<AkortDaemon>> {
+        self.self_weak.get().cloned()
     }
 
     /// This daemon's OS process (`pid@start identity`): an in-process runtime outlives a store reopen, never the process.

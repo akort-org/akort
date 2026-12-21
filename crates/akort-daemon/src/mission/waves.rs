@@ -465,8 +465,11 @@ pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
     }
 }
 
-/// Turn-boundary hook: an inbox filled during the turn gets the next turn.
+/// Turn-boundary hook: promotes queued Send items before waking system inbox.
 pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    if super::delivery::promote_next_queued_send(tx, agent_id, false)? {
+        return Ok(());
+    }
     wake_if_idle(tx, agent_id)
 }
 
@@ -518,7 +521,7 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         .rows::<v1::QueueItem>()
         .values()
         .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none());
-    if backlog || super::unsettled_send(tx, agent_id)? {
+    if backlog || super::unsettled_send_or_restart(tx, agent_id)? {
         // If that Send fails, maintenance still owes this inbox a wake.
         if meta.wake_retry_at_ms.is_none() {
             let at = tx.now.timestamp_millis() + retry_backoff_ms(meta.wake_attempts + 1);

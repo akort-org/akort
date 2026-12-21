@@ -260,19 +260,34 @@ fn seed_replay(
     intent_key: &str,
     handoff: Option<(String, String)>,
 ) -> Result<Result<Option<HandoffReplay>, String>, StoreError> {
+    let internal_wm = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    let floor = i64::try_from(store::effective_replay_floor(
+        tx.sql,
+        &key.agent_id,
+        internal_wm,
+    ))
+    .unwrap_or(i64::MAX);
+    let covered_from = floor.saturating_add(1).max(1);
     let replay = match policy {
         v1::ContextPolicy::Fresh => None,
         v1::ContextPolicy::Keep => Some(HandoffReplay {
             packet_id: format!("restart-keep:{intent_key}"),
-            covered_from: 1,
+            covered_from,
             covered_to,
             summary: None,
-            messages: match covered_to >= 1 {
-                true => store::transcript_replay(tx, key, 1, covered_to)?,
+            messages: match covered_to >= covered_from {
+                true => store::transcript_replay(tx, key, covered_from, covered_to)?,
                 false => Vec::new(),
             },
         }),
         v1::ContextPolicy::Compact => {
+            if covered_to < covered_from {
+                return Ok(Ok(None));
+            }
             let (packet_id, seed) = match (&envelopes.rotation, handoff) {
                 (None, Some(packet)) => packet,
                 (None, None) => return Ok(Ok(None)),
@@ -291,7 +306,7 @@ fn seed_replay(
             };
             Some(HandoffReplay {
                 packet_id,
-                covered_from: 1,
+                covered_from,
                 covered_to,
                 summary: Some(seed),
                 messages: Vec::new(),
@@ -754,6 +769,13 @@ impl Restarter<'_> {
         );
         store::write(self.daemon, move |tx| {
             store::commit_turn_accepted(tx, &key, session_gen, delivered_through)?;
+            store::clear_pending_fresh_for_attempt(
+                tx,
+                &key.agent_id,
+                &accepted_attempt.intent_key,
+                accepted_attempt.turn_generation,
+                delivered_through,
+            );
             store::stamp_progress(tx, &claim, &seeded)?;
             accept_attempt_in_tx(tx, &key.agent_id, &accepted_attempt);
             Ok(())

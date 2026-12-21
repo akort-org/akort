@@ -639,6 +639,7 @@ fn insert_agent(world: &mut World, seed: &AgentSeed<'_>) {
             explicit_stop: false,
             turn_generation: 1,
             turn_settled: seed.state != v1::AgentState::Running,
+            context_generation: 0,
         },
     );
 }
@@ -689,6 +690,8 @@ fn seed_mission_records(world: &mut World) {
                     request_count: 0,
                     stale_since: None,
                     archived: false,
+                    title_locked_by_user: false,
+                    last_title_regeneration_at_ms: 0,
                 },
                 owner_epoch: 1,
                 execution_environment_id: env.to_owned(),
@@ -813,6 +816,7 @@ fn seed_coordinator(world: &mut World) {
                 occurred_at: ts(at(9, 0) + Duration::minutes(minutes)),
                 body: Some(body),
                 attachments: Vec::new(),
+                citations: Vec::new(),
             },
         );
     };
@@ -986,6 +990,7 @@ fn seed_coordinator(world: &mut World) {
                 occurred_at: ts(occurred_at),
                 body: Some(body),
                 attachments: Vec::new(),
+                citations: Vec::new(),
             },
         );
     }

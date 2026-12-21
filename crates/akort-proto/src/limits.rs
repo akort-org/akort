@@ -551,3 +551,31 @@ pub fn validate_stage_import(request: &v1::StageImportRequest) -> Result<(), Con
     }
     Ok(())
 }
+
+pub fn validate_transcript_item(item: &v1::TranscriptItem) -> Result<(), ConversionError> {
+    validate_attachments(&item.attachments)?;
+    crate::chat_ux::validate_citations(&item.citations)
+}
+
+pub fn validate_send_with_attachments_request(
+    req: &v1::SendWithAttachmentsRequest,
+) -> Result<(), ConversionError> {
+    let send = req
+        .send
+        .as_ref()
+        .ok_or(ConversionError::Missing { field: "send" })?;
+    crate::chat_ux::validate_send_request(send)?;
+    above(
+        "attachment_refs",
+        req.attachment_refs.len(),
+        MAX_ATTACHMENTS_PER_ITEM,
+    )?;
+    let mut seen_ids = HashSet::with_capacity(req.attachment_refs.len());
+    for reference in &req.attachment_refs {
+        required("attachment_refs.id", &reference.id)?;
+        if !seen_ids.insert(reference.id.as_str()) {
+            return Err(invalid("attachment_refs.id", "duplicate attachment ref id"));
+        }
+    }
+    Ok(())
+}

@@ -1,18 +1,22 @@
 //! Single-agent chat surface shared by inline Control Panel drill-in and detached agent pop-outs.
 
+pub mod citations;
 pub mod decode;
+pub mod delivery;
 mod input;
 pub mod links;
 pub mod media;
 pub mod overlays;
 pub mod rich_text;
 pub mod sanitize;
-pub(crate) use input::render_staged_handoff_pill;
+pub mod selectable_text;
 pub use input::{
-    StagedComposerAttachment, clear_staged_attachments, is_any_composer_focused,
-    prune_unmounted_composers, remove_staged_attachment, stage_clipboard_item, stage_dropped_paths,
-    stage_pasted_image, staged_attachments,
+    StagedComposerAttachment, clear_staged_attachments, focus_composer_for_thread,
+    is_any_composer_focused, is_any_composer_selecting, prune_unmounted_composers,
+    remove_staged_attachment, stage_clipboard_item, stage_dropped_paths, stage_pasted_image,
+    staged_attachments,
 };
+pub(crate) use input::{clear_composer_inputs_if_unchanged, render_staged_handoff_pill};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -22,8 +26,8 @@ use akort_client::{QueueEdit, QueueEntry, StoreSnapshot};
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WindowId, div,
-    px,
+    KeyDownEvent, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, WindowId, div, px,
 };
 
 use crate::components;
@@ -195,6 +199,49 @@ fn visible_limit_for(thread_id: &str, cx: &App) -> usize {
     cx.try_global::<TranscriptWindowState>()
         .and_then(|state| state.visible_limits.get(thread_id).copied())
         .unwrap_or(DEFAULT_VISIBLE_ITEMS)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const QUOTE_SHORTCUT_HINT: &str = "⌘⇧Q";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const QUOTE_SHORTCUT_HINT: &str = "Ctrl+⇧+Q";
+
+pub fn quote_active_assistant_selection(window: &mut Window, cx: &mut App) -> bool {
+    let Some(active) = cx
+        .try_global::<selectable_text::AssistantSelectionState>()
+        .and_then(|s| s.active.clone())
+    else {
+        return false;
+    };
+    let Some(citation) = selectable_text::build_citation_from_selection(&active, String::new())
+    else {
+        return false;
+    };
+    let thread_id = active.thread_id.clone();
+    if cx
+        .default_global::<citations::ComposerCitationsState>()
+        .attach_citation(&thread_id, citation)
+        .is_none()
+    {
+        return false;
+    }
+    selectable_text::clear_selection(cx);
+    if !input::focus_composer_for_thread(&thread_id, window, cx) {
+        crate::views::coordinator::coordinator_composer_focus_handle(cx).focus(window, cx);
+    }
+    window.refresh();
+    true
+}
+
+fn ensure_visible_limit_at_least(thread_id: &str, min_visible: usize, cx: &mut App) {
+    let state = cx.default_global::<TranscriptWindowState>();
+    let entry = state
+        .visible_limits
+        .entry(thread_id.to_owned())
+        .or_insert(DEFAULT_VISIBLE_ITEMS);
+    if *entry < min_visible {
+        *entry = min_visible;
+    }
 }
 
 fn expand_visible_limit(thread_id: &str, cx: &mut App) -> usize {
@@ -527,6 +574,24 @@ pub fn render_agent_chat_for_window(
         .overflow_hidden()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
+        .on_key_down(|event: &KeyDownEvent, window, cx| {
+            let ks = &event.keystroke;
+            let primary = ks.modifiers.control || ks.modifiers.platform;
+            if !primary || ks.modifiers.alt {
+                return;
+            }
+            if ks.modifiers.shift && ks.key.eq_ignore_ascii_case("q") {
+                if quote_active_assistant_selection(window, cx) {
+                    cx.stop_propagation();
+                }
+            } else if !ks.modifiers.shift
+                && ks.key.eq_ignore_ascii_case("c")
+                && !input::is_any_composer_selecting(window, cx)
+                && selectable_text::copy_active_selection(cx)
+            {
+                cx.stop_propagation();
+            }
+        })
         .child(header)
         .child(transcript)
         .child(footer_stack)
@@ -769,72 +834,120 @@ fn render_transcript(
     let pad_y = if compact { 8.0 } else { 14.0 };
     let gap = if compact { 10.0 } else { 14.0 };
 
-    let mut column = div()
-        .w_full()
-        .max_w(px(CONTENT_MAX_W))
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(gap));
+    let pending_jump = if cx.has_global::<citations::TranscriptCitationUiState>() {
+        cx.global_mut::<citations::TranscriptCitationUiState>()
+            .take_pending_jump(&target.thread_id)
+    } else {
+        None
+    };
+    if let Some(ref source_item_id) = pending_jump {
+        let target_idx = item_keys.iter().position(|key| {
+            key == source_item_id
+                || session
+                    .snapshot
+                    .transcript
+                    .get(key)
+                    .and_then(|item| item.r#ref.as_ref())
+                    .is_some_and(|r| r.id == *source_item_id)
+        });
+        if let Some(target_idx) = target_idx {
+            let current_window =
+                slice_transcript_tail(item_keys, visible_limit_for(&target.thread_id, cx));
+            if target_idx < current_window.start_index {
+                let needed = item_keys.len().saturating_sub(target_idx);
+                ensure_visible_limit_at_least(&target.thread_id, needed, cx);
+            }
+        }
+    }
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    let mut target_child_ix: Option<usize> = None;
+    let mut resolved_highlight_id: Option<String> = None;
 
     if item_keys.is_empty() {
-        column = column.child(
+        rows.push(
             div()
+                .flex_none()
                 .w_full()
-                .py(px(if compact { 20.0 } else { 36.0 }))
-                .px(px(12.0))
+                .min_w_0()
                 .flex()
-                .flex_col()
-                .items_center()
                 .justify_center()
-                .gap(px(8.0))
-                .child(components::icon("messages-square", 18.0, theme::TERTIARY))
-                .child(components::metadata(
-                    theme::size::CONVERSATION + bump,
-                    "No messages in this thread yet — send a prompt below.",
-                )),
+                .px(px(pad_x))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(CONTENT_MAX_W))
+                        .py(px(if compact { 20.0 } else { 36.0 }))
+                        .px(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .child(components::icon("messages-square", 18.0, theme::TERTIARY))
+                        .child(components::metadata(
+                            theme::size::CONVERSATION + bump,
+                            "No messages in this thread yet — send a prompt below.",
+                        )),
+                )
+                .into_any_element(),
         );
     } else {
         let visible_limit = visible_limit_for(&target.thread_id, cx);
         let window = slice_transcript_tail(item_keys, visible_limit);
         if window.hidden_count > 0 {
             let expand_thread_id = target.thread_id.clone();
-            column = column.child(
-                div().w_full().flex().justify_center().child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "agent-chat-show-earlier-{}",
-                            target.thread_id
-                        )))
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .whitespace_nowrap()
-                        .gap(px(5.0))
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(theme::PANEL)
-                        .border_1()
-                        .border_color(theme::CARD_EDGE)
-                        .hover(|s| {
-                            s.bg(theme::RAISED)
-                                .border_color(theme::HOVER_EDGE)
-                                .text_color(theme::INK)
-                        })
-                        .font_family(theme::FONT_SANS)
-                        .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::BODY)
-                        .cursor_pointer()
-                        .child(components::icon("arrow-up", 12.5, theme::MUTED))
-                        .child(earlier_items_label(window.hidden_count))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            expand_visible_limit(&expand_thread_id, cx);
-                            cx.notify();
-                        })),
-                ),
+            rows.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .px(px(pad_x))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(CONTENT_MAX_W))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "agent-chat-show-earlier-{}",
+                                        target.thread_id
+                                    )))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .gap(px(5.0))
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::PANEL)
+                                    .border_1()
+                                    .border_color(theme::CARD_EDGE)
+                                    .hover(|s| {
+                                        s.bg(theme::RAISED)
+                                            .border_color(theme::HOVER_EDGE)
+                                            .text_color(theme::INK)
+                                    })
+                                    .font_family(theme::FONT_SANS)
+                                    .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::BODY)
+                                    .cursor_pointer()
+                                    .child(components::icon("arrow-up", 12.5, theme::MUTED))
+                                    .child(earlier_items_label(window.hidden_count))
+                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                        expand_visible_limit(&expand_thread_id, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
             );
         }
         for (offset, key) in window.visible.iter().enumerate() {
@@ -842,38 +955,83 @@ fn render_transcript(
                 continue;
             };
             let idx = window.start_index + offset;
-            if let Some(el) =
+            let item_id = item
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| format!("{}-{idx}", target.thread_id), str::to_owned);
+            let Some(el) =
                 render_transcript_item(session, target, agent, item, idx, bump, window_id, cx)
-            {
-                column = column.child(el);
+            else {
+                continue;
+            };
+            let is_jump_target = pending_jump
+                .as_deref()
+                .is_some_and(|src| src == item_id || src == key);
+            if is_jump_target {
+                target_child_ix = Some(rows.len());
+                resolved_highlight_id = Some(item_id.clone());
             }
+            let highlighted = is_jump_target
+                || cx
+                    .try_global::<citations::TranscriptCitationUiState>()
+                    .is_some_and(|s| s.is_highlighted(&target.thread_id, &item_id));
+            let mut inner = div().w_full().max_w(px(CONTENT_MAX_W)).min_w_0();
+            if highlighted {
+                inner = inner
+                    .rounded(px(8.0))
+                    .bg(theme::ACCENT.alpha(0.10))
+                    .border_1()
+                    .border_color(theme::ACCENT)
+                    .p(px(6.0));
+            }
+            rows.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .px(px(pad_x))
+                    .child(inner.child(el))
+                    .into_any_element(),
+            );
         }
     }
 
     let scroll_key = format!("agent-chat:{}", target.thread_id);
-    let (scroll_handle, show_jump_pill, unread_count) =
+    let (scroll_handle, mut show_jump_pill, unread_count) =
         sync_transcript_scroll(&scroll_key, item_keys.len(), cx);
+    if let Some(child_ix) = target_child_ix {
+        {
+            let state = cx.default_global::<TranscriptScrollState>();
+            let entry = state.entries.entry(scroll_key.clone()).or_default();
+            entry.stick_to_bottom = false;
+            entry.handle.scroll_to_item(child_ix);
+            show_jump_pill = f32::from(entry.handle.max_offset().y) > 0.0;
+        }
+        if let Some(item_id) = resolved_highlight_id {
+            cx.default_global::<citations::TranscriptCitationUiState>()
+                .mark_highlighted(&target.thread_id, &item_id);
+            citations::schedule_highlight_expiry_refresh(cx);
+        }
+    }
 
     let scroll_view = div()
         .id("agent-chat-transcript")
         .size_full()
         .min_h_0()
         .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(gap))
+        .py(px(pad_y))
         .overflow_hidden()
         .overflow_y_scroll()
         .track_scroll(&scroll_handle)
         .bg(theme::BG)
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .px(px(pad_x))
-                .py(px(pad_y))
-                .child(column),
-        );
+        .children(rows);
 
     let mut wrapper = div()
         .relative()
@@ -947,7 +1105,16 @@ fn render_transcript_item(
         .map_or_else(|| format!("{}-{idx}", target.thread_id), str::to_owned);
     let body = match item.body.as_ref() {
         Some(v1::transcript_item::Body::Text(seg)) => Some(render_text_item(
-            session, target, agent, seg, &item_key, &time, bump, window_id, cx,
+            session,
+            target,
+            agent,
+            seg,
+            &item.citations,
+            &item_key,
+            &time,
+            bump,
+            window_id,
+            cx,
         )),
         Some(v1::transcript_item::Body::Tool(tool)) => Some(render_tool_item(tool, &time, bump)),
         Some(v1::transcript_item::Body::Spawn(notice)) => {
@@ -1068,6 +1235,7 @@ fn render_text_item(
     target: &AgentTarget,
     current_agent: Option<&v1::Agent>,
     seg: &v1::TextSegment,
+    item_citations: &[v1::MessageCitation],
     item_key: &str,
     time: &str,
     bump: f32,
@@ -1075,6 +1243,7 @@ fn render_text_item(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let identity = resolve_text_author(session, Some(target), current_agent, seg);
+    let is_assistant = !matches!(identity, AuthorIdentity::Owner);
     let (avatar, author_name, author_color, body_color) = match identity {
         AuthorIdentity::Owner => (
             div()
@@ -1150,11 +1319,10 @@ fn render_text_item(
         ),
     };
 
-    let mut header = div()
+    let mut header_left = div()
         .flex()
         .flex_row()
         .items_center()
-        .w_full()
         .min_w_0()
         .gap(px(8.0))
         .child(
@@ -1163,7 +1331,7 @@ fn render_text_item(
                 .truncate(),
         );
     if !time.is_empty() {
-        header = header.child(
+        header_left = header_left.child(
             components::mono(
                 theme::size::MONO_COUNTER + bump,
                 theme::TERTIARY,
@@ -1173,16 +1341,63 @@ fn render_text_item(
         );
     }
 
+    let show_quote_pill = is_assistant
+        && cx
+            .try_global::<selectable_text::AssistantSelectionState>()
+            .and_then(|s| s.active.as_ref())
+            .is_some_and(|a| {
+                a.thread_id == target.thread_id
+                    && a.source_item_id == item_key
+                    && a.selected_range().is_some()
+            });
+    let quote_pill = show_quote_pill.then(|| {
+        selectable_text::render_floating_quote_pill(
+            SharedString::from(format!("quote-pill-{}-{item_key}", target.thread_id)),
+            Some(QUOTE_SHORTCUT_HINT),
+            move |_, window, cx| {
+                quote_active_assistant_selection(window, cx);
+            },
+        )
+    });
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.0))
+        .child(header_left)
+        .children(quote_pill);
+
+    let citation_cards =
+        citations::render_message_citations(&target.thread_id, item_key, item_citations, cx);
+
     let message_key = format!("{}:{}:{}", target.thread_id, seg.author_id, item_key);
-    let body_element = rich_text::render_rich_message_body_for_window(
-        session,
-        &message_key,
-        &seg.text,
-        body_color,
-        bump,
-        window_id,
-        cx,
-    );
+    let body_element = if is_assistant {
+        rich_text::render_selectable_assistant_body_for_window(
+            session,
+            &message_key,
+            &target.thread_id,
+            item_key,
+            &seg.text,
+            body_color,
+            bump,
+            window_id,
+            cx,
+        )
+    } else {
+        rich_text::render_rich_message_body_for_window(
+            session,
+            &message_key,
+            &seg.text,
+            body_color,
+            bump,
+            window_id,
+            cx,
+        )
+    };
 
     div()
         .flex()
@@ -1202,6 +1417,7 @@ fn render_text_item(
                 .overflow_hidden()
                 .gap(px(4.0))
                 .child(header)
+                .children(citation_cards)
                 .child(body_element),
         )
         .into_any_element()
@@ -1554,6 +1770,9 @@ pub(crate) fn render_approval_item(
 }
 
 pub(crate) fn render_marker_item(notice: &v1::MarkerNotice, bump: f32) -> AnyElement {
+    if akort_proto::is_context_cleared_marker(notice) {
+        return delivery::render_context_cleared_divider(notice).into_any_element();
+    }
     let label = if notice.label.is_empty() {
         notice.marker_id.clone()
     } else {
@@ -2530,6 +2749,7 @@ mod tests {
             occurred_at: None,
             body: Some(body),
             attachments: Vec::new(),
+            citations: Vec::new(),
         }
     }
 

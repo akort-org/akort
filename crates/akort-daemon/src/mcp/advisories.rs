@@ -553,6 +553,7 @@ async fn write_advisory(
                     label: trigger.text(),
                 })),
                 attachments: Vec::new(),
+                citations: Vec::new(),
             });
             Ok(Some(crate::state::ref_id(&parent.r#ref)))
         })

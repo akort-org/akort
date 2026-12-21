@@ -20,6 +20,13 @@ use super::links;
 use super::media;
 use super::overlays;
 use super::sanitize::{self, InertHtmlResult, SanitizeViolation};
+use super::selectable_text;
+
+#[derive(Clone, Copy)]
+struct SelectionCtx<'a> {
+    thread_id: &'a str,
+    source_item_id: &'a str,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RichBlock {
@@ -944,6 +951,52 @@ fn inline_code_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+fn activate_paragraph_link(
+    raw: &str,
+    resolve_root: Option<&Path>,
+    entity: &Entity<DesktopSession>,
+    cx: &mut App,
+) {
+    let Some(root) = resolve_root else {
+        return;
+    };
+    match links::resolve_workspace_file_link(root, raw) {
+        Ok(verified) => {
+            let display = verified.display.clone();
+            links::activate_workspace_link(verified, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+            entity.update(cx, |session, cx| {
+                session.push_info_toast(format!("Copied {display}"), None, cx);
+            });
+        }
+        Err(error) => {
+            entity.update(cx, |session, cx| {
+                session.push_error_toast("Link blocked", Some(error.to_string().into()), cx);
+            });
+        }
+    }
+}
+
+fn build_selectable_text(
+    sel: SelectionCtx<'_>,
+    block_id: String,
+    styled: StyledText,
+    full_text: &str,
+) -> selectable_text::SelectableText {
+    let eid = ElementId::Name(SharedString::from(format!(
+        "selectable-text-{}-{block_id}",
+        sel.thread_id
+    )));
+    selectable_text::SelectableText::new(
+        eid,
+        sel.thread_id,
+        sel.source_item_id,
+        block_id,
+        styled,
+        full_text,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_paragraph(
     session_entity: &Entity<DesktopSession>,
@@ -953,6 +1006,7 @@ fn render_paragraph(
     root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
+    selection: Option<SelectionCtx<'_>>,
 ) -> AnyElement {
     let code_ranges = inline_code_ranges(text);
     let mut clickable: Vec<(Range<usize>, String)> = Vec::new();
@@ -979,6 +1033,17 @@ fn render_paragraph(
         .text_color(body_color);
 
     if code_ranges.is_empty() && clickable.is_empty() {
+        if let Some(sel) = selection {
+            let styled = StyledText::new(SharedString::from(text.to_owned()));
+            return selectable_paragraph_element(
+                sel,
+                format!("{}:p:{block_idx}", sel.source_item_id),
+                styled,
+                text,
+                body_color,
+                bump,
+            );
+        }
         return wrapper.child(text.to_owned()).into_any_element();
     }
 
@@ -1022,14 +1087,35 @@ fn render_paragraph(
     };
 
     if clickable.is_empty() {
+        if let Some(sel) = selection {
+            return selectable_paragraph_element(
+                sel,
+                format!("{}:p:{block_idx}", sel.source_item_id),
+                styled,
+                text,
+                body_color,
+                bump,
+            );
+        }
         return wrapper.child(styled).into_any_element();
+    }
+
+    let entity = session_entity.clone();
+    let resolve_root = root.map(Path::to_path_buf);
+    if let Some(sel) = selection {
+        let block_id = format!("{}:p:{block_idx}", sel.source_item_id);
+        let selectable = build_selectable_text(sel, block_id, styled, text).with_links(
+            clickable,
+            move |raw, _window, cx| {
+                activate_paragraph_link(raw, resolve_root.as_deref(), &entity, cx);
+            },
+        );
+        return wrapper.child(selectable).into_any_element();
     }
 
     let click_ranges: Vec<Range<usize>> =
         clickable.iter().map(|(range, _)| range.clone()).collect();
     let linked: Vec<String> = clickable.into_iter().map(|(_, raw)| raw).collect();
-    let entity = session_entity.clone();
-    let resolve_root = root.map(Path::to_path_buf);
     let element_id = ElementId::Name(SharedString::from(format!(
         "rich-link-{message_key}-{block_idx}"
     )));
@@ -1039,28 +1125,7 @@ fn render_paragraph(
             let Some(raw) = linked.get(index).cloned() else {
                 return;
             };
-            let Some(root) = resolve_root.as_deref() else {
-                return;
-            };
-            match links::resolve_workspace_file_link(root, &raw) {
-                Ok(verified) => {
-                    let display = verified.display.clone();
-                    links::activate_workspace_link(verified, cx);
-                    cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
-                    entity.update(cx, |session, cx| {
-                        session.push_info_toast(format!("Copied {display}"), None, cx);
-                    });
-                }
-                Err(error) => {
-                    entity.update(cx, |session, cx| {
-                        session.push_error_toast(
-                            "Link blocked",
-                            Some(error.to_string().into()),
-                            cx,
-                        );
-                    });
-                }
-            }
+            activate_paragraph_link(&raw, resolve_root.as_deref(), &entity, cx);
         },
     );
     wrapper.child(interactive).into_any_element()
@@ -1112,6 +1177,7 @@ fn render_code_block(
     language: Option<&str>,
     code: &str,
     bump: f32,
+    selection: Option<SelectionCtx<'_>>,
 ) -> AnyElement {
     let label = language
         .filter(|s| !s.is_empty())
@@ -1146,7 +1212,7 @@ fn render_code_block(
         .px(px(10.0))
         .py(px(8.0));
 
-    for line in code.split('\n') {
+    for (line_idx, line) in code.split('\n').enumerate() {
         let highlights: Vec<(Range<usize>, HighlightStyle)> = highlight_code_line(language, line)
             .into_iter()
             .map(|(range, kind)| (range, highlight_style_for(kind)))
@@ -1156,16 +1222,20 @@ fn render_code_block(
         } else {
             StyledText::new(SharedString::from(line.to_owned())).with_highlights(highlights)
         };
-        lines = lines.child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .font_family(theme::FONT_MONO)
-                .text_size(px(theme::size::MONO_LOG + bump))
-                .line_height(px(theme::size::MONO_LOG_LINE + bump))
-                .text_color(theme::BODY)
-                .child(styled),
-        );
+        let row = div()
+            .flex_none()
+            .whitespace_nowrap()
+            .font_family(theme::FONT_MONO)
+            .text_size(px(theme::size::MONO_LOG + bump))
+            .line_height(px(theme::size::MONO_LOG_LINE + bump))
+            .text_color(theme::BODY);
+        let row = if let Some(sel) = selection {
+            let block_id = format!("{}:code:{block_idx}:{line_idx}", sel.source_item_id);
+            row.child(build_selectable_text(sel, block_id, styled, line))
+        } else {
+            row.child(styled)
+        };
+        lines = lines.child(row);
     }
 
     div()
@@ -1186,6 +1256,7 @@ fn render_diff_block(
     block_idx: usize,
     lines: &[DiffLine],
     bump: f32,
+    selection: Option<SelectionCtx<'_>>,
 ) -> AnyElement {
     let header = div()
         .flex()
@@ -1216,7 +1287,7 @@ fn render_diff_block(
         .overflow_x_scroll()
         .py(px(6.0));
 
-    for line in lines {
+    for (line_idx, line) in lines.iter().enumerate() {
         let (bg, fg) = match line.kind {
             DiffLineKind::Hunk => (None, theme::ACCENT),
             DiffLineKind::Addition => (Some(theme::STATUS_POSITIVE), AgentState::Running.color()),
@@ -1232,8 +1303,14 @@ fn render_diff_block(
             .font_family(theme::FONT_MONO)
             .text_size(px(theme::size::MONO_LOG + bump - 0.5))
             .line_height(px(theme::size::MONO_LOG_LINE + bump - 0.5))
-            .text_color(fg)
-            .child(SharedString::from(line.text.clone()));
+            .text_color(fg);
+        row = if let Some(sel) = selection {
+            let block_id = format!("{}:diff:{block_idx}:{line_idx}", sel.source_item_id);
+            let styled = StyledText::new(SharedString::from(line.text.clone()));
+            row.child(build_selectable_text(sel, block_id, styled, &line.text))
+        } else {
+            row.child(SharedString::from(line.text.clone()))
+        };
         if let Some(bg) = bg {
             row = row.bg(bg);
         }
@@ -1262,10 +1339,12 @@ fn table_align(align: TableAlign) -> TextAlign {
 }
 
 fn render_table_block(
+    block_idx: usize,
     headers: &[String],
     alignments: &[TableAlign],
     rows: &[Vec<String>],
     bump: f32,
+    selection: Option<SelectionCtx<'_>>,
 ) -> AnyElement {
     let mut header_row = div()
         .flex()
@@ -1281,20 +1360,25 @@ fn render_table_block(
             .copied()
             .map(table_align)
             .unwrap_or(TextAlign::Left);
-        header_row = header_row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(10.0))
-                .py(px(6.0))
-                .overflow_hidden()
-                .text_align(align)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(theme::size::CHROME_SMALL + bump))
-                .line_height(px(16.0 + bump))
-                .text_color(theme::INK)
-                .child(SharedString::from(header.clone())),
-        );
+        let cell = div()
+            .flex_1()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(6.0))
+            .overflow_hidden()
+            .text_align(align)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(theme::size::CHROME_SMALL + bump))
+            .line_height(px(16.0 + bump))
+            .text_color(theme::INK);
+        let cell = if let Some(sel) = selection {
+            let block_id = format!("{}:tbl:{block_idx}:h:{col}", sel.source_item_id);
+            let styled = StyledText::new(SharedString::from(header.clone()));
+            cell.child(build_selectable_text(sel, block_id, styled, header))
+        } else {
+            cell.child(SharedString::from(header.clone()))
+        };
+        header_row = header_row.child(cell);
     }
 
     let mut body = div().flex().flex_col().w_full().min_w_0();
@@ -1310,25 +1394,30 @@ fn render_table_block(
                 theme::RAISED
             });
         for col in 0..headers.len() {
-            let cell = row.get(col).cloned().unwrap_or_default();
+            let cell_text = row.get(col).cloned().unwrap_or_default();
             let align = alignments
                 .get(col)
                 .copied()
                 .map(table_align)
                 .unwrap_or(TextAlign::Left);
-            row_el = row_el.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .overflow_hidden()
-                    .text_align(align)
-                    .text_size(px(theme::size::CHROME_SMALL + bump))
-                    .line_height(px(16.0 + bump))
-                    .text_color(theme::BODY)
-                    .child(SharedString::from(cell)),
-            );
+            let cell = div()
+                .flex_1()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(5.0))
+                .overflow_hidden()
+                .text_align(align)
+                .text_size(px(theme::size::CHROME_SMALL + bump))
+                .line_height(px(16.0 + bump))
+                .text_color(theme::BODY);
+            let cell = if let Some(sel) = selection {
+                let block_id = format!("{}:tbl:{block_idx}:{row_idx}:{col}", sel.source_item_id);
+                let styled = StyledText::new(SharedString::from(cell_text.clone()));
+                cell.child(build_selectable_text(sel, block_id, styled, &cell_text))
+            } else {
+                cell.child(SharedString::from(cell_text))
+            };
+            row_el = row_el.child(cell);
         }
         body = body.child(row_el);
     }
@@ -1811,6 +1900,7 @@ fn render_prepared_block(
     body_color: theme::Token,
     bump: f32,
     window_id: Option<WindowId>,
+    selection: Option<SelectionCtx<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     match block {
@@ -1822,18 +1912,24 @@ fn render_prepared_block(
             root,
             body_color,
             bump,
+            selection,
         ),
-        PreparedRichBlock::Plain(RichBlock::CodeBlock { language, code }) => {
-            render_code_block(message_key, block_idx, language.as_deref(), code, bump)
-        }
+        PreparedRichBlock::Plain(RichBlock::CodeBlock { language, code }) => render_code_block(
+            message_key,
+            block_idx,
+            language.as_deref(),
+            code,
+            bump,
+            selection,
+        ),
         PreparedRichBlock::Plain(RichBlock::DiffBlock { lines }) => {
-            render_diff_block(message_key, block_idx, lines, bump)
+            render_diff_block(message_key, block_idx, lines, bump, selection)
         }
         PreparedRichBlock::Plain(RichBlock::TableBlock {
             headers,
             alignments,
             rows,
-        }) => render_table_block(headers, alignments, rows, bump),
+        }) => render_table_block(block_idx, headers, alignments, rows, bump, selection),
         PreparedRichBlock::MermaidOk(diagram) => render_mermaid_inert(diagram, bump),
         PreparedRichBlock::MermaidBlocked(reason) => {
             security_banner("circle-x", "Mermaid blocked", reason.clone(), bump)
@@ -1872,7 +1968,41 @@ fn has_markdown_or_rich_syntax(text: &str) -> bool {
     !links::extract_file_line_tokens(text).is_empty()
 }
 
-fn plain_body_element(text: &str, body_color: theme::Token, bump: f32) -> AnyElement {
+fn selectable_paragraph_element(
+    sel: SelectionCtx<'_>,
+    block_id: String,
+    styled: StyledText,
+    full_text: &str,
+    body_color: theme::Token,
+    bump: f32,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(14.0 + bump))
+        .line_height(px(21.7 + bump))
+        .text_color(body_color)
+        .child(build_selectable_text(sel, block_id, styled, full_text))
+        .into_any_element()
+}
+
+fn plain_body_element(
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    selection: Option<SelectionCtx<'_>>,
+) -> AnyElement {
+    if let Some(sel) = selection {
+        return selectable_paragraph_element(
+            sel,
+            format!("{}:p:0", sel.source_item_id),
+            StyledText::new(SharedString::from(text.to_owned())),
+            text,
+            body_color,
+            bump,
+        );
+    }
     div()
         .w_full()
         .min_w_0()
@@ -1905,13 +2035,63 @@ pub fn render_rich_message_body_for_window(
     window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    render_rich_message_body_inner(
+        session,
+        message_key,
+        text,
+        body_color,
+        bump,
+        window_id,
+        None,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_selectable_assistant_body_for_window(
+    session: &DesktopSession,
+    message_key: &str,
+    thread_id: &str,
+    source_item_id: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_rich_message_body_inner(
+        session,
+        message_key,
+        text,
+        body_color,
+        bump,
+        window_id,
+        Some(SelectionCtx {
+            thread_id,
+            source_item_id,
+        }),
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rich_message_body_inner(
+    session: &DesktopSession,
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    window_id: Option<WindowId>,
+    selection: Option<SelectionCtx<'_>>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
     if !has_markdown_or_rich_syntax(text) {
-        return plain_body_element(text, body_color, bump);
+        return plain_body_element(text, body_color, bump, selection);
     }
 
     let prepared = cached_rich_message(text, cx);
     if prepared.blocks.is_empty() {
-        return plain_body_element(text, body_color, bump);
+        return plain_body_element(text, body_color, bump, selection);
     }
 
     let root = links::workspace_root_for_session(session, cx);
@@ -1935,6 +2115,7 @@ pub fn render_rich_message_body_for_window(
             body_color,
             bump,
             window_id,
+            selection,
             cx,
         ));
     }

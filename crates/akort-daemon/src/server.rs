@@ -300,6 +300,9 @@ service! {
         remove_import(RemoveImportRequest);
         create_mission(CreateMissionRequest);
         archive_mission(ArchiveMissionRequest);
+        rename_mission(RenameMissionRequest);
+        regenerate_mission_title(RegenerateMissionTitleRequest);
+        clear_context(ClearContextRequest);
         send(SendRequest);
         send_with_attachments(SendWithAttachmentsRequest);
         queue(QueueRequest);

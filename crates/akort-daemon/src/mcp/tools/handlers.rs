@@ -461,6 +461,9 @@ pub(super) async fn dispatch_agent_control(
                     v1::SendRequest {
                         meta,
                         message_ref: Some(message_ref),
+                        citations: Vec::new(),
+                        delivery_mode: None,
+                        fresh_context: false,
                     },
                 )
                 .await?

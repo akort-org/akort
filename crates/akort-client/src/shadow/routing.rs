@@ -903,6 +903,7 @@ impl Shared {
                     explicit_stop: false,
                     turn_generation: 1,
                     turn_settled: false,
+                    context_generation: 0,
                 },
             );
             w.plan_w4.record_owned_files(&id, &req.owned_files);

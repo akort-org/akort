@@ -1082,6 +1082,7 @@ mod gated_dispatch {
                     v1::SendRequest {
                         meta: meta(Self::coordinator_target(), 0),
                         message_ref: Some(message_ref),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -3665,6 +3666,7 @@ mod dispatch_runner {
                 v1::SendRequest {
                     meta: meta(coordinator_target(), 0),
                     message_ref: Some(staged),
+                    ..Default::default()
                 },
             )
             .await
@@ -4269,6 +4271,7 @@ mod owner_live_release {
             .submit_owner(v1::SendRequest {
                 meta: meta(coordinator_target(), 0),
                 message_ref: Some(staged),
+                ..Default::default()
             })
             .await;
         assert_accepted(&sent);

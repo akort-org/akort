@@ -166,6 +166,7 @@ pub fn write_in_tx(
             occurred_at: Some(ts(tx.now)),
             body: Some(body),
             attachments: Vec::new(),
+            citations: Vec::new(),
         }
     };
     for row in rows {

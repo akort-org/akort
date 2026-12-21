@@ -102,6 +102,15 @@ pub struct RecoveryBanner {
     pub total_leads: u64,
 }
 
+/// Options for `AkortStore::send_message_with_options`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SendOptions {
+    pub citations: Vec<v1::MessageCitation>,
+    pub delivery_mode: Option<v1::SendDeliveryMode>,
+    pub fresh_context: bool,
+    pub attachment_refs: Vec<v1::Ref>,
+}
+
 /// Queue edits a surface can request; the server alone advances one eligible item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueEdit {
@@ -2165,7 +2174,11 @@ impl StoreSnapshot {
                 upsert(&mut self.queue, &id, rev, q, |x| rrev(&x.r#ref));
             }
             Change::TranscriptItem(t) => {
-                if let Err(error) = crate::sync::validate_transcript_attachments(&t.attachments) {
+                if let Err(error) = crate::sync::validate_transcript_attachments(&t.attachments)
+                    .and_then(|()| {
+                        akort_proto::validate_citations(&t.citations).map_err(ClientError::from)
+                    })
+                {
                     self.rejected_malformed_events =
                         self.rejected_malformed_events.saturating_add(1);
                     self.mark_stale("transcript");
@@ -4360,9 +4373,111 @@ impl AkortStore {
             let request = v1::SendRequest {
                 meta: store.meta(target, 0),
                 message_ref: Some(message_ref),
+                citations: Vec::new(),
+                delivery_mode: None,
+                fresh_context: false,
             };
             store.submit(Command::Send(request)).await
         })
+    }
+
+    pub fn send_message_with_options(
+        &self,
+        thread_id: &str,
+        body: &str,
+        options: SendOptions,
+    ) -> Rpc<v1::Receipt> {
+        let store = self.clone();
+        let (thread_id, body) = (thread_id.to_owned(), body.to_owned());
+        Box::pin(async move {
+            require_text("thread_id", &thread_id)?;
+            let target = store.thread_target(&thread_id);
+            let placeholder = v1::Ref {
+                kind: "staged".into(),
+                id: "pending".into(),
+                ..Default::default()
+            };
+            if options.attachment_refs.is_empty() {
+                Command::send_with_options(
+                    store.meta(target.clone(), 0),
+                    placeholder,
+                    options.citations.clone(),
+                    options.delivery_mode,
+                    options.fresh_context,
+                )?;
+            } else {
+                Command::send_with_attachments_and_options(
+                    store.meta(target.clone(), 0),
+                    placeholder,
+                    options.attachment_refs.clone(),
+                    options.citations.clone(),
+                    options.delivery_mode,
+                    options.fresh_context,
+                )?;
+            }
+            let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
+                target.clone()
+            } else {
+                store.target()
+            };
+            let message_ref = store
+                .stage_for(
+                    v1::StagePurpose::MessageBody,
+                    stage_target,
+                    body.into_bytes(),
+                )
+                .await?;
+            let command = if options.attachment_refs.is_empty() {
+                Command::send_with_options(
+                    store.meta(target, 0),
+                    message_ref,
+                    options.citations,
+                    options.delivery_mode,
+                    options.fresh_context,
+                )?
+            } else {
+                Command::send_with_attachments_and_options(
+                    store.meta(target, 0),
+                    message_ref,
+                    options.attachment_refs,
+                    options.citations,
+                    options.delivery_mode,
+                    options.fresh_context,
+                )?
+            };
+            store.submit(command).await
+        })
+    }
+
+    pub fn clear_context(&self, thread_id: &str) -> Rpc<v1::Receipt> {
+        let built = require_text("thread_id", thread_id)
+            .and_then(|()| Command::clear_context(self.meta(self.thread_target(thread_id), 0)));
+        self.submit_built(built)
+    }
+
+    pub fn rename_mission(
+        &self,
+        mission_id: &str,
+        title: &str,
+        expected_revision: Option<u64>,
+    ) -> Rpc<v1::Receipt> {
+        let built = require_text("mission_id", mission_id).and_then(|()| {
+            Command::rename_mission(
+                self.meta(
+                    self.mission_target(mission_id),
+                    expected_revision.unwrap_or(0),
+                ),
+                title,
+            )
+        });
+        self.submit_built(built)
+    }
+
+    pub fn regenerate_mission_title(&self, mission_id: &str) -> Rpc<v1::Receipt> {
+        let built = require_text("mission_id", mission_id).and_then(|()| {
+            Command::regenerate_mission_title(self.meta(self.mission_target(mission_id), 0))
+        });
+        self.submit_built(built)
     }
 
     /// Enter: sends when the agent is idle (or waiting without an armed barrier) and has no backlog.

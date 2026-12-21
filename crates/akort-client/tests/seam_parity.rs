@@ -1950,6 +1950,9 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         .send(v1::SendRequest {
             meta: common::meta(thread_target(AGENT_ROUTE_REPLAY, &client_thread), 0),
             message_ref: Some(for_client.clone()),
+            citations: Vec::new(),
+            delivery_mode: None,
+            fresh_context: false,
         })
         .await
         .expect("send mismatched");
@@ -1958,6 +1961,9 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         .send(v1::SendRequest {
             meta: common::meta(wrong_mission_idle, 0),
             message_ref: Some(for_wrong_mission_idle.clone()),
+            citations: Vec::new(),
+            delivery_mode: None,
+            fresh_context: false,
         })
         .await
         .expect("send mismatched mission");
@@ -1966,6 +1972,9 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         .send(v1::SendRequest {
             meta: common::meta(idle.clone(), 0),
             message_ref: Some(for_wrong_mission_idle),
+            citations: Vec::new(),
+            delivery_mode: None,
+            fresh_context: false,
         })
         .await
         .expect("send cross mission batch");
@@ -1974,6 +1983,9 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         .send(v1::SendRequest {
             meta: common::meta(spoofed_idle, 0),
             message_ref: Some(for_spoofed_idle),
+            citations: Vec::new(),
+            delivery_mode: None,
+            fresh_context: false,
         })
         .await
         .expect("send spoofed target");
@@ -1982,6 +1994,9 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         .send(v1::SendRequest {
             meta: common::meta(idle.clone(), 0),
             message_ref: Some(for_coordinator.clone()),
+            citations: Vec::new(),
+            delivery_mode: None,
+            fresh_context: false,
         })
         .await
         .expect("send cross target");
@@ -1990,6 +2005,9 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         .send(v1::SendRequest {
             meta: common::meta(idle, 0),
             message_ref: Some(wrong_purpose_idle),
+            citations: Vec::new(),
+            delivery_mode: None,
+            fresh_context: false,
         })
         .await
         .expect("send wrong purpose");
@@ -10804,6 +10822,9 @@ async fn artifacts_parity_scenario(b: Backend) -> ArtifactParityObs {
             send: Some(v1::SendRequest {
                 meta: None,
                 message_ref: Some(msg_ref.clone()),
+                citations: Vec::new(),
+                delivery_mode: None,
+                fresh_context: false,
             }),
             attachment_refs: vec![v1::Ref {
                 kind: "artifacts".into(),
@@ -10833,6 +10854,9 @@ async fn artifacts_parity_scenario(b: Backend) -> ArtifactParityObs {
             send: Some(v1::SendRequest {
                 meta: None,
                 message_ref: Some(msg_ref),
+                citations: Vec::new(),
+                delivery_mode: None,
+                fresh_context: false,
             }),
             attachment_refs: artifact_ref
                 .as_ref()

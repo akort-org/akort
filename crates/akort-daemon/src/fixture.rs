@@ -640,6 +640,7 @@ fn seed_missions(tx: &mut Tx) {
                 owner_environment_id: owner_env.to_owned(),
                 checkpoint: None,
                 runtime_mode: None,
+                ..Default::default()
             },
         );
     }
@@ -760,6 +761,7 @@ fn seed_coordinator(tx: &mut Tx) {
             occurred_at: Some(ts(occurred_at)),
             body: Some(body),
             attachments: Vec::new(),
+            citations: Vec::new(),
         });
     }
     if let Some(meta) = tx.internal().agents.get_mut(AGENT_COORDINATOR) {
@@ -874,6 +876,7 @@ fn seed_coordinator(tx: &mut Tx) {
             occurred_at: Some(ts(occurred_at)),
             body: Some(body),
             attachments: Vec::new(),
+            citations: Vec::new(),
         });
     }
 

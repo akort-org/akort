@@ -333,15 +333,20 @@ async fn execute<C: Command + Default>(
         .admit_authorized(&request, &admitting, authorize.clone())
         .await?;
     let guard: PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
+    let settled = request.settled_hook(daemon);
     let receipt = daemon
         .store
         .run(move |writer| {
-            writer.command_checked(
+            let result = writer.command_checked(
                 &ledger,
                 Some(guard),
                 |_, _| request.validate(),
                 |tx| C::decide_admitted(tx, &request, admission),
-            )
+            );
+            if let (Some(settled), Ok(Ok(receipt))) = (settled, &result) {
+                settled(receipt);
+            }
+            result
         })
         .await???;
     Ok(receipt)
@@ -384,6 +389,9 @@ forwardable! {
     MissionService: RemoveImport => RemoveImportRequest,
     MissionService: CreateMission => CreateMissionRequest,
     MissionService: ArchiveMission => ArchiveMissionRequest,
+    MissionService: RenameMission => RenameMissionRequest,
+    MissionService: RegenerateMissionTitle => RegenerateMissionTitleRequest,
+    MissionService: ClearContext => ClearContextRequest,
     MissionService: Send => SendRequest,
     MissionService: Queue => QueueRequest,
     MissionService: EditQueue => EditQueueRequest,

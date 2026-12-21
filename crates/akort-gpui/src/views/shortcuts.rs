@@ -20,6 +20,7 @@ actions!(
         OpenRoutePicker,
         OpenSettings,
         PopOutActive,
+        QuoteSelection,
         ZoomReset,
         ZoomIn,
         ZoomOut,
@@ -161,6 +162,8 @@ pub fn root_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-,", OpenSettings, ctx),
         KeyBinding::new("ctrl-shift-o", PopOutActive, ctx),
         KeyBinding::new("cmd-shift-o", PopOutActive, ctx),
+        KeyBinding::new("ctrl-shift-q", QuoteSelection, ctx),
+        KeyBinding::new("cmd-shift-q", QuoteSelection, ctx),
         KeyBinding::new("ctrl-0", ZoomReset, ctx),
         KeyBinding::new("cmd-0", ZoomReset, ctx),
         KeyBinding::new("ctrl-=", ZoomIn, ctx),
@@ -183,7 +186,7 @@ mod tests {
     #[test]
     fn root_bindings_cover_ctrl_and_cmd_without_duplicate_dispatch() {
         let bindings = root_keybindings();
-        assert_eq!(bindings.len(), 31);
+        assert_eq!(bindings.len(), 33);
 
         let root_ctx = [KeyContext::parse(ROOT_KEY_CONTEXT).expect("valid root context")];
         let other_ctx = [KeyContext::parse("OtherView").expect("valid other context")];
@@ -221,6 +224,8 @@ mod tests {
             ("cmd-,", OpenSettings.name()),
             ("ctrl-shift-o", PopOutActive.name()),
             ("cmd-shift-o", PopOutActive.name()),
+            ("ctrl-shift-q", QuoteSelection.name()),
+            ("cmd-shift-q", QuoteSelection.name()),
             ("ctrl-0", ZoomReset.name()),
             ("cmd-0", ZoomReset.name()),
             ("ctrl-=", ZoomIn.name()),

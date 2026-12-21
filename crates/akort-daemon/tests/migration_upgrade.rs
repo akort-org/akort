@@ -532,6 +532,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
                 owner_environment_id: STUDIO.into(),
                 checkpoint: None,
                 runtime_mode: None,
+                ..Default::default()
             },
         );
         internal.agents.insert(
@@ -2903,6 +2904,7 @@ async fn upgrade_0004_to_0007_settles_legacy_deferred_outbox_and_route_switch() 
                 owner_environment_id: ENV.into(),
                 checkpoint: None,
                 runtime_mode: None,
+                ..Default::default()
             },
         );
         for acct in ["acct-1", "acct-2"] {

@@ -417,6 +417,9 @@ async fn drive_missions(live: &Live, m: &mut Matrix) {
         remove_import(cmd!(RemoveImportRequest)),
         create_mission(cmd!(CreateMissionRequest)),
         archive_mission(cmd!(ArchiveMissionRequest)),
+        rename_mission(cmd!(RenameMissionRequest)),
+        regenerate_mission_title(cmd!(RegenerateMissionTitleRequest)),
+        clear_context(cmd!(ClearContextRequest)),
         send(cmd!(SendRequest)),
         send_with_attachments(cmd!(SendWithAttachmentsRequest)),
         queue(cmd!(QueueRequest)),
@@ -758,7 +761,7 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 12, "public services: {services:?}");
-    assert_eq!(declared.len(), 197, "public RPC count drifted");
+    assert_eq!(declared.len(), 200, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised
@@ -1558,8 +1561,12 @@ fn assert_refused(
             assert_eq!(issue(&receipt), Some(code), "{what}: {receipt:?}");
         }
         Err(status) => {
-            assert_eq!(code, v1::IssueCode::PermissionDenied, "{what}: {status:?}");
-            assert_eq!(status.code(), Code::PermissionDenied, "{what}: {status:?}");
+            let expected = match code {
+                v1::IssueCode::PermissionDenied => Code::PermissionDenied,
+                v1::IssueCode::InvalidArgument => Code::InvalidArgument,
+                other => panic!("{what}: unexpected status {status:?} for {other:?}"),
+            };
+            assert_eq!(status.code(), expected, "{what}: {status:?}");
         }
     }
 }
@@ -1705,6 +1712,7 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
         send: Some(v1::SendRequest {
             meta: None,
             message_ref: Some(message_ref),
+            ..Default::default()
         }),
         attachment_refs: refs,
     };
@@ -1819,6 +1827,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         send: Some(v1::SendRequest {
             meta: None,
             message_ref: Some(message_ref),
+            ..Default::default()
         }),
         attachment_refs: refs,
     };
@@ -1925,6 +1934,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         .send(v1::SendRequest {
             meta: meta(coordinator_target(), 0),
             message_ref: Some(plain_body),
+            ..Default::default()
         })
         .await
         .expect("plain send")
@@ -2525,6 +2535,7 @@ async fn send_with_attachments_refuses_unreadable_duplicate_and_offhost_refs() {
             send: Some(v1::SendRequest {
                 meta: None,
                 message_ref: Some(message_ref),
+                ..Default::default()
             }),
             attachment_refs: refs,
         }

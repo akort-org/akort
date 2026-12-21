@@ -786,7 +786,7 @@ fn active_scope(query: &str) -> (Option<&'static str>, &str) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PaletteAction {
+pub enum PaletteAction {
     SelectThread(String),
     OpenAgentInline(String),
     OpenPr(String),
@@ -804,18 +804,29 @@ enum PaletteAction {
     OpenDetailsStages,
     OpenRoutePicker,
     TogglePauseTree,
+    RegenerateMissionTitle,
+    ClearContext,
 }
 
-struct PaletteEntry {
-    id: String,
-    icon: &'static str,
-    icon_color: theme::Token,
-    title: String,
-    status: Option<AgentState>,
-    shortcut: Option<SharedString>,
-    metric: String,
-    breadcrumb: String,
-    action: PaletteAction,
+pub struct PaletteEntry {
+    pub id: String,
+    pub icon: &'static str,
+    pub icon_color: theme::Token,
+    pub title: String,
+    pub status: Option<AgentState>,
+    pub shortcut: Option<SharedString>,
+    pub metric: String,
+    pub breadcrumb: String,
+    pub action: PaletteAction,
+}
+
+fn active_context_thread_id(session: &DesktopSession) -> Option<String> {
+    session
+        .inline_agent
+        .as_ref()
+        .map(|t| t.thread_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| session.coordinator_thread_id())
 }
 
 fn palette_selected_index(session_id: EntityId, cx: &mut Context<DesktopSession>) -> usize {
@@ -1056,7 +1067,7 @@ fn request_title(req: &v1::OwnerRequest) -> String {
     }
 }
 
-fn build_palette_sections(
+pub fn build_palette_sections(
     session: &DesktopSession,
 ) -> (Vec<(String, Vec<PaletteEntry>, bool)>, u64) {
     let (scope, needle) = active_scope(&session.command_palette_query);
@@ -1597,6 +1608,38 @@ fn build_palette_sections(
                 action: PaletteAction::TogglePauseTree,
             });
         }
+        if session.active_mission().is_some()
+            && (matches_query("Regenerate title") || matches_query("auto title"))
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-regenerate-title".to_owned(),
+                icon: "rotate-cw",
+                icon_color: theme::ACCENT,
+                title: "Regenerate title".to_owned(),
+                status: None,
+                shortcut: None,
+                metric: "Thread".to_owned(),
+                breadcrumb: format!("{thread_breadcrumb} · Auto-generate title"),
+                action: PaletteAction::RegenerateMissionTitle,
+            });
+        }
+        if active_context_thread_id(session).is_some()
+            && (matches_query("Clear context")
+                || matches_query("/clear")
+                || matches_query("fresh session"))
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-clear-context".to_owned(),
+                icon: "rotate-ccw",
+                icon_color: theme::MUTED,
+                title: "Clear context".to_owned(),
+                status: None,
+                shortcut: None,
+                metric: "Thread".to_owned(),
+                breadcrumb: akort_proto::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
+                action: PaletteAction::ClearContext,
+            });
+        }
         if !cmd_entries.is_empty() || scope == Some(">") {
             sections.push(("COMMANDS".to_owned(), cmd_entries, false));
         }
@@ -1709,7 +1752,7 @@ fn count_palette_entries(session: &DesktopSession) -> usize {
     sections.iter().map(|(_, items, _)| items.len()).sum()
 }
 
-fn activate_palette_action(
+pub fn activate_palette_action(
     session: &mut DesktopSession,
     action: PaletteAction,
     cx: &mut Context<DesktopSession>,
@@ -1795,6 +1838,17 @@ fn activate_palette_action(
         }
         PaletteAction::TogglePauseTree => {
             session.pause_or_resume_tree(cx);
+        }
+        PaletteAction::RegenerateMissionTitle => {
+            if !session.active_mission_id.is_empty() {
+                let mission_id = session.active_mission_id.clone();
+                session.regenerate_mission_title(mission_id, cx);
+            }
+        }
+        PaletteAction::ClearContext => {
+            if let Some(thread_id) = active_context_thread_id(session) {
+                session.clear_context_for_thread(thread_id, cx);
+            }
         }
     }
 }

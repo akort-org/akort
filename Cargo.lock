@@ -298,6 +298,7 @@ name = "akort-gpui"
 version = "1.0.0"
 dependencies = [
  "akort-client",
+ "akort-proto",
  "chrono",
  "gpui",
  "parking_lot",

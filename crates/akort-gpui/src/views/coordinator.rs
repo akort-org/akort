@@ -10,14 +10,15 @@ use akort_client::shadow::atlas::{
 use akort_client::{QueueEdit, StoreSnapshot};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable as _,
-    FontWeight, Global, InteractiveElement, IntoElement, ParentElement, SharedString,
+    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Subscription, div, px,
 };
 
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
 use crate::session::{
-    AgentTarget, DesktopSession, PanelTab, ToastUndoAction, resolve_agent_route_view,
+    AgentPresentation, AgentTarget, DesktopSession, PanelTab, ToastUndoAction,
+    resolve_agent_route_view,
 };
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
@@ -63,6 +64,7 @@ impl CoordinatorUiState {
 #[derive(Default)]
 struct CoordinatorComposerState {
     focus_handle: Option<FocusHandle>,
+    inputs: HashMap<String, (String, Entity<TextInput>)>,
     subscriptions: HashMap<String, (EntityId, Subscription)>,
     last_synced_drafts: HashMap<String, String>,
     queue_edit_subs: HashMap<String, (EntityId, Subscription)>,
@@ -70,6 +72,28 @@ struct CoordinatorComposerState {
 }
 
 impl Global for CoordinatorComposerState {}
+
+pub(crate) fn clear_coordinator_inputs_if_unchanged(thread_id: &str, expected: &str, cx: &mut App) {
+    let targets: Vec<(String, Entity<TextInput>)> = cx
+        .try_global::<CoordinatorComposerState>()
+        .map(|state| {
+            state
+                .inputs
+                .iter()
+                .filter(|(_, (tid, _))| tid == thread_id)
+                .map(|(k, (_, e))| (k.clone(), e.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (draft_key, entity) in targets {
+        if entity.read(cx).text() == expected {
+            entity.update(cx, |ti, cx| ti.clear(cx));
+            cx.default_global::<CoordinatorComposerState>()
+                .last_synced_drafts
+                .insert(draft_key, String::new());
+        }
+    }
+}
 
 /// Returns the persistent FocusHandle for the main Coordinator composer, creating it lazily.
 pub fn coordinator_composer_focus_handle(cx: &mut App) -> FocusHandle {
@@ -752,6 +776,14 @@ fn render_thread_column(
             }
         }
 
+        let pending_jump = if cx.has_global::<agent_chat::citations::TranscriptCitationUiState>() {
+            cx.global_mut::<agent_chat::citations::TranscriptCitationUiState>()
+                .take_pending_jump(thread_id)
+        } else {
+            None
+        };
+        let mut resolved_highlight_id: Option<String> = None;
+
         let timeline = ordered_coordinator_timeline(
             &session.snapshot,
             &root_id,
@@ -790,7 +822,14 @@ fn render_thread_column(
                                 ))
                             } else {
                                 Some(render_attributed_text_segment(
-                                    session, item_key, seg, &time, bump, cx,
+                                    session,
+                                    thread_id,
+                                    item_key,
+                                    seg,
+                                    &item.citations,
+                                    &time,
+                                    bump,
+                                    cx,
                                 ))
                             }
                         }
@@ -826,22 +865,48 @@ fn render_thread_column(
                             cx,
                         )
                     };
-                    match (body_element, attachments) {
-                        (Some(body), Some(attachments)) => {
+                    let is_jump_target = pending_jump
+                        .as_deref()
+                        .is_some_and(|src| src == item_key || src == key);
+                    if is_jump_target {
+                        resolved_highlight_id = Some(item_key.to_owned());
+                    }
+                    let highlighted = is_jump_target
+                        || cx
+                            .try_global::<agent_chat::citations::TranscriptCitationUiState>()
+                            .is_some_and(|s| s.is_highlighted(thread_id, item_key));
+                    let item_el = match (body_element, attachments) {
+                        (Some(body), Some(attachments)) => Some(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(6.0))
+                                .child(body)
+                                .child(attachments)
+                                .into_any_element(),
+                        ),
+                        (Some(body), None) => Some(body),
+                        (None, Some(attachments)) => Some(attachments),
+                        (None, None) => None,
+                    };
+                    if let Some(el) = item_el {
+                        if highlighted {
                             col = col.child(
                                 div()
-                                    .flex()
-                                    .flex_col()
                                     .w_full()
                                     .min_w_0()
-                                    .gap(px(6.0))
-                                    .child(body)
-                                    .child(attachments),
+                                    .rounded(px(8.0))
+                                    .bg(theme::ACCENT.alpha(0.10))
+                                    .border_1()
+                                    .border_color(theme::ACCENT)
+                                    .p(px(6.0))
+                                    .child(el),
                             );
+                        } else {
+                            col = col.child(el);
                         }
-                        (Some(body), None) => col = col.child(body),
-                        (None, Some(attachments)) => col = col.child(attachments),
-                        (None, None) => {}
                     }
                 }
                 CoordinatorTimelineEntry::FallbackHandoff {
@@ -857,6 +922,11 @@ fn render_thread_column(
                     ));
                 }
             }
+        }
+        if let Some(item_id) = resolved_highlight_id {
+            cx.default_global::<agent_chat::citations::TranscriptCitationUiState>()
+                .mark_highlighted(thread_id, &item_id);
+            agent_chat::citations::schedule_highlight_expiry_refresh(cx);
         }
     }
 
@@ -1093,10 +1163,13 @@ enum SpeakerStyle<'a> {
     System,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_attributed_text_segment(
     session: &DesktopSession,
+    thread_id: &str,
     item_key: &str,
     seg: &v1::TextSegment,
+    item_citations: &[v1::MessageCitation],
     time: &str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -1112,21 +1185,68 @@ fn render_attributed_text_segment(
         }
         agent_chat::AuthorIdentity::System(name) => (name.to_owned(), SpeakerStyle::System),
     };
+    let is_assistant = !matches!(style, SpeakerStyle::Owner);
     let body_color = match style {
         SpeakerStyle::Owner => theme::INK,
         SpeakerStyle::Coordinator | SpeakerStyle::Agent(_) => theme::BODY,
         SpeakerStyle::System => theme::MUTED,
     };
-    let body_element = agent_chat::rich_text::render_rich_message_body_for_window(
-        session,
-        item_key,
-        &seg.text,
-        body_color,
+    let show_quote_pill = is_assistant
+        && cx
+            .try_global::<agent_chat::selectable_text::AssistantSelectionState>()
+            .and_then(|s| s.active.as_ref())
+            .is_some_and(|a| {
+                a.thread_id == thread_id
+                    && a.source_item_id == item_key
+                    && a.selected_range().is_some()
+            });
+    let quote_pill = show_quote_pill.then(|| {
+        agent_chat::selectable_text::render_floating_quote_pill(
+            SharedString::from(format!("coord-quote-pill-{thread_id}-{item_key}")),
+            Some(agent_chat::QUOTE_SHORTCUT_HINT),
+            move |_, window, cx| {
+                agent_chat::quote_active_assistant_selection(window, cx);
+            },
+        )
+        .into_any_element()
+    });
+    let citation_cards =
+        agent_chat::citations::render_message_citations(thread_id, item_key, item_citations, cx)
+            .map(IntoElement::into_any_element);
+    let message_key = format!("{thread_id}:{}:{item_key}", seg.author_id);
+    let body_element = if is_assistant {
+        agent_chat::rich_text::render_selectable_assistant_body_for_window(
+            session,
+            &message_key,
+            thread_id,
+            item_key,
+            &seg.text,
+            body_color,
+            bump,
+            session.main_window_id,
+            cx,
+        )
+    } else {
+        agent_chat::rich_text::render_rich_message_body_for_window(
+            session,
+            &message_key,
+            &seg.text,
+            body_color,
+            bump,
+            session.main_window_id,
+            cx,
+        )
+    };
+    render_message_block_with_body(
+        &author,
+        time,
+        body_element,
+        style,
+        None,
+        quote_pill,
+        citation_cards,
         bump,
-        session.main_window_id,
-        cx,
-    );
-    render_message_block_with_body(&author, time, body_element, style, None, bump)
+    )
 }
 
 fn render_message_block(
@@ -1151,15 +1271,27 @@ fn render_message_block(
         .text_color(body_color)
         .child(body.to_owned())
         .into_any_element();
-    render_message_block_with_body(author, time, body_element, style, evidence_chip, bump)
+    render_message_block_with_body(
+        author,
+        time,
+        body_element,
+        style,
+        evidence_chip,
+        None,
+        None,
+        bump,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_message_block_with_body(
     author: &str,
     time: &str,
     body_element: AnyElement,
     style: SpeakerStyle<'_>,
     evidence_chip: Option<&str>,
+    quote_pill: Option<AnyElement>,
+    citation_cards: Option<AnyElement>,
     bump: f32,
 ) -> AnyElement {
     let (avatar, author_color, _body_color) = match style {
@@ -1233,11 +1365,10 @@ fn render_message_block_with_body(
         ),
     };
 
-    let mut header = div()
+    let mut header_left = div()
         .flex()
         .flex_row()
         .items_center()
-        .w_full()
         .min_w_0()
         .gap(px(8.0))
         .child(
@@ -1245,12 +1376,22 @@ fn render_message_block_with_body(
                 .font_weight(FontWeight::SEMIBOLD),
         );
     if !time.is_empty() {
-        header = header.child(components::mono(
+        header_left = header_left.child(components::mono(
             theme::size::MONO_COUNTER + bump,
             theme::TERTIARY,
             time.to_owned(),
         ));
     }
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.0))
+        .child(header_left)
+        .children(quote_pill);
 
     let mut content = div()
         .flex_1()
@@ -1260,6 +1401,7 @@ fn render_message_block_with_body(
         .overflow_hidden()
         .gap(px(4.0))
         .child(header)
+        .children(citation_cards)
         .child(body_element);
 
     if let Some(chip) = evidence_chip {
@@ -2107,6 +2249,11 @@ fn ensure_coordinator_input(
         .and_then(|s| s.subscriptions.get(&draft_key))
         .is_none_or(|(id, _)| *id != entity_id);
 
+    let presentation = if standalone_popout {
+        AgentPresentation::Detached
+    } else {
+        AgentPresentation::Inline
+    };
     if needs_sub {
         let sub_target = target.clone();
         let sub_key = draft_key.clone();
@@ -2114,6 +2261,11 @@ fn ensure_coordinator_input(
             &input,
             move |s, entity, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Change(text) => {
+                    agent_chat::delivery::set_slash_popup_dismissed(
+                        &sub_target.thread_id,
+                        false,
+                        cx,
+                    );
                     cx.default_global::<CoordinatorComposerState>()
                         .last_synced_drafts
                         .insert(sub_key.clone(), text.clone());
@@ -2121,26 +2273,50 @@ fn ensure_coordinator_input(
                 }
                 TextInputEvent::Submit => {
                     let current = entity.read(cx).text().to_owned();
-                    if !current.trim().is_empty() {
-                        s.send_or_queue_for_target(&sub_target, current, cx);
-                    }
+                    agent_chat::StagedComposerAttachment::submit_for_target(
+                        s,
+                        &sub_target,
+                        &current,
+                        presentation,
+                        cx,
+                    );
                 }
                 TextInputEvent::SecondarySubmit => {
                     let current = entity.read(cx).text().to_owned();
-                    if !current.trim().is_empty() {
-                        s.steer_thread(&sub_target, current, cx);
+                    agent_chat::StagedComposerAttachment::steer_for_target(
+                        s,
+                        &sub_target,
+                        &current,
+                        cx,
+                    );
+                }
+                TextInputEvent::Tab(false) => {
+                    let current = entity.read(cx).text().to_owned();
+                    let dismissed =
+                        agent_chat::delivery::is_slash_popup_dismissed(&sub_target.thread_id, cx);
+                    if agent_chat::delivery::should_show_slash_popup(&current, dismissed) {
+                        let completed = "/clear ".to_owned();
+                        entity.update(cx, |ti, cx| ti.set_text(completed.clone(), cx));
+                        cx.default_global::<CoordinatorComposerState>()
+                            .last_synced_drafts
+                            .insert(sub_key.clone(), completed.clone());
+                        s.set_thread_draft(&sub_target.thread_id, completed, cx);
                     }
                 }
                 TextInputEvent::TertiarySubmit
                 | TextInputEvent::Up
                 | TextInputEvent::Down
-                | TextInputEvent::Tab(_) => {}
+                | TextInputEvent::Tab(true) => {}
             },
         );
         cx.default_global::<CoordinatorComposerState>()
             .subscriptions
             .insert(draft_key.clone(), (entity_id, sub));
     }
+
+    cx.default_global::<CoordinatorComposerState>()
+        .inputs
+        .insert(draft_key.clone(), (target.thread_id.clone(), input.clone()));
 
     (draft_key, input)
 }
@@ -2166,7 +2342,48 @@ fn render_composer(
 
     let (draft_key, input_entity) =
         ensure_coordinator_input(session, target, standalone_popout, placeholder, bump, cx);
-    let draft_is_blank = input_entity.read(cx).text().trim().is_empty();
+    let draft_text = input_entity.read(cx).text().to_owned();
+    let draft_is_blank = draft_text.trim().is_empty();
+    let presentation = if standalone_popout {
+        AgentPresentation::Detached
+    } else {
+        AgentPresentation::Inline
+    };
+    let is_running = session.is_thread_running(&target.thread_id);
+    let delivery_pills =
+        agent_chat::delivery::render_delivery_mode_pills(&target.thread_id, is_running, cx);
+    let citation_strip =
+        agent_chat::citations::render_composer_citation_strip_for_app(&target.thread_id, cx);
+    let slash_dismissed = agent_chat::delivery::is_slash_popup_dismissed(&target.thread_id, cx);
+    let slash_popup = {
+        let tid = target.thread_id.clone();
+        let slash_input = input_entity.clone();
+        let slash_draft_key = draft_key.clone();
+        let slash_session = cx.entity();
+        agent_chat::delivery::render_slash_command_popup(
+            &draft_text,
+            slash_dismissed,
+            move |_, window, cx| {
+                if is_running {
+                    let completed = "/clear ".to_owned();
+                    slash_input.update(cx, |ti, cx| ti.set_text(completed.clone(), cx));
+                    cx.default_global::<CoordinatorComposerState>()
+                        .last_synced_drafts
+                        .insert(slash_draft_key.clone(), completed.clone());
+                    slash_session.update(cx, |s, cx| s.set_thread_draft(&tid, completed, cx));
+                    slash_input.update(cx, |ti, cx| ti.focus(window, cx));
+                } else {
+                    let current = slash_input.read(cx).text().to_owned();
+                    agent_chat::delivery::set_slash_popup_dismissed(&tid, false, cx);
+                    slash_session.update(cx, |s, cx| {
+                        s.clear_context_for_thread_with_draft(tid.clone(), Some(current), cx);
+                    });
+                }
+                window.refresh();
+            },
+            cx,
+        )
+    };
 
     let route_view = resolve_agent_route_view(&session.snapshot, &target.agent_id);
     let route_agent_id = target.agent_id.clone();
@@ -2206,10 +2423,13 @@ fn render_composer(
             }))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = send_input.read(cx).text().to_owned();
-                if text.trim().is_empty() {
-                    return;
-                }
-                s.send_or_queue_for_target(&send_target, text, cx);
+                agent_chat::StagedComposerAttachment::submit_for_target(
+                    s,
+                    &send_target,
+                    &text,
+                    presentation,
+                    cx,
+                );
             }));
         if draft_is_blank {
             base.bg(theme::PANEL)
@@ -2254,15 +2474,16 @@ fn render_composer(
             .child("Steer")
             .child(components::keycap(steer_shortcut.clone()))
             .tooltip(components::tooltip_with_shortcut(
-                "Steer current turn now",
+                if session.composer_steer_native {
+                    "Steer current turn now"
+                } else {
+                    "Restart turn with this message"
+                },
                 steer_shortcut,
             ))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let text = steer_input.read(cx).text().to_owned();
-                if text.trim().is_empty() {
-                    return;
-                }
-                s.steer_thread(&steer_target, text, cx);
+                agent_chat::StagedComposerAttachment::steer_for_target(s, &steer_target, &text, cx);
             }));
         if draft_is_blank {
             base.text_color(theme::DISABLED).cursor_not_allowed()
@@ -2317,6 +2538,7 @@ fn render_composer(
                     s.open_route_picker_for(Some(route_agent_id.clone()), cx);
                 })),
         )
+        .children(delivery_pills)
         .child(
             div()
                 .id("composer-steer-mode")
@@ -2384,6 +2606,8 @@ fn render_composer(
         )
         .into_any_element();
 
+    let esc_input = input_entity.clone();
+    let esc_thread_id = target.thread_id.clone();
     let mut container = div()
         .id(SharedString::from(format!("composer-box-{draft_key}")))
         .flex()
@@ -2397,7 +2621,24 @@ fn render_composer(
         .rounded(px(layout.composer_radius))
         .bg(theme::COMPOSER)
         .border_1()
-        .border_color(gpui::Hsla::from(theme::CARD_EDGE));
+        .border_color(gpui::Hsla::from(theme::CARD_EDGE))
+        .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, _window, cx| {
+            let ks = &event.keystroke;
+            if ks.key == "escape"
+                && !ks.modifiers.control
+                && !ks.modifiers.platform
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+            {
+                let current = esc_input.read(cx).text().to_owned();
+                let dismissed = agent_chat::delivery::is_slash_popup_dismissed(&esc_thread_id, cx);
+                if agent_chat::delivery::should_show_slash_popup(&current, dismissed) {
+                    agent_chat::delivery::set_slash_popup_dismissed(&esc_thread_id, true, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+        }));
 
     if !standalone_popout {
         container = container.child(
@@ -2412,7 +2653,8 @@ fn render_composer(
         );
     }
 
-    container
+    let box_el = container
+        .children(citation_strip)
         .child(
             div()
                 .id(SharedString::from(format!("composer-input-{draft_key}")))
@@ -2432,8 +2674,21 @@ fn render_composer(
                 .gap(px(6.0))
                 .child(controls_left)
                 .child(controls_right),
-        )
-        .into_any_element()
+        );
+
+    if let Some(popup) = slash_popup {
+        return div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .child(popup)
+            .child(box_el)
+            .into_any_element();
+    }
+
+    box_el.into_any_element()
 }
 
 fn capitalize_role(role: &str) -> &'static str {

@@ -1001,6 +1001,7 @@ fn transcript_item(ordinal: u64, attachments: Vec<v1::Attachment>) -> v1::Transc
             author_label: Some("Map view".to_owned()),
         })),
         attachments,
+        citations: Vec::new(),
     }
 }
 

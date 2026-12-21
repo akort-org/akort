@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 akort-client.workspace = true
+akort-proto.workspace = true
 chrono.workspace = true
 gpui.workspace = true
 parking_lot.workspace = true

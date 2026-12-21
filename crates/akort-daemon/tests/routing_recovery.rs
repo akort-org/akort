@@ -2061,6 +2061,7 @@ mod handoff_synthesis {
                         occurred_at: Some(ts(tx.now)),
                         body: Some(body),
                         attachments: Vec::new(),
+                        citations: Vec::new(),
                     };
                     tx.put(item);
                 }
