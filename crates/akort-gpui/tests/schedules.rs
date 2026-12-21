@@ -913,7 +913,7 @@ fn project_catalog_preserves_display_names_and_active_count_is_unified(cx: &mut 
     let (_rt, session, _root, mut vcx) = open_shadow_root(cx);
 
     session.update(&mut vcx, |s, cx| {
-        s.projects = vec![v1::Project {
+        let atlas = v1::Project {
             r#ref: Some(v1::Ref {
                 environment_id: ENV_LOCAL.into(),
                 kind: "project".into(),
@@ -922,9 +922,11 @@ fn project_catalog_preserves_display_names_and_active_count_is_unified(cx: &mut 
             }),
             name: "Atlas Platform".into(),
             ..Default::default()
-        }];
+        };
+        s.projects = vec![atlas.clone()];
         s.projects_loaded = true;
         let snap = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snap.projects).insert("proj-atlas".into(), atlas);
         Arc::make_mut(&mut snap.missions).insert(
             "m-ad-hoc".into(),
             v1::Mission {

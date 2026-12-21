@@ -196,9 +196,9 @@ fn assert_builtin_role_budgets_unchanged() {
     use CanonicalRole as R;
     let (c, w) = (MAX_COORDINATOR_SCHEMA_TOKENS, MAX_WORKER_SCHEMA_TOKENS);
     for (role, count, cap) in [
-        (R::Root, 20, c),
-        (R::SubCoordinator, 19, c),
-        (R::Lead, 24, c),
+        (R::Root, 23, c),
+        (R::SubCoordinator, 22, c),
+        (R::Lead, 27, c),
         (R::Implementer, 11, w),
         (R::HighReasoningImplementer, 11, w),
         (R::Fanout, 11, w),

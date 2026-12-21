@@ -150,6 +150,32 @@ async fn seed_live_mission(daemon: &AkortDaemon, project_id: &str) -> (String, S
             let mission_id = tx.next_id("mission");
             let root_id = tx.next_id("agent");
             let env = tx.env.to_owned();
+            tx.internal().missions.insert(
+                mission_id.clone(),
+                MissionMeta {
+                    owner_epoch: 1,
+                    owner_environment_id: env.clone(),
+                    checkpoint: None,
+                    runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
+                    ..Default::default()
+                },
+            );
+            let counts = v1::AgentCounts {
+                waiting: 1,
+                ..Default::default()
+            };
+            // Emit the mission before its root agent so event_scope resolves project_id on the agent.
+            tx.put(v1::Mission {
+                r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
+                project_id,
+                root_id: root_id.clone(),
+                title: "Bound Mission".to_owned(),
+                archived: false,
+                stage_ref: Some(stages.clone()),
+                pause_phase: Some(v1::PausePhase::Live as i32),
+                counts: Some(counts),
+                ..Default::default()
+            });
             tx.internal().agents.insert(
                 root_id.clone(),
                 AgentMeta {
@@ -165,30 +191,8 @@ async fn seed_live_mission(daemon: &AkortDaemon, project_id: &str) -> (String, S
                 title: "Coordinator".to_owned(),
                 role_key: "coordinator".to_owned(),
                 state: Some(v1::AgentState::Waiting as i32),
-                stage_ref: Some(stages.clone()),
-                execution_environment_id: env.clone(),
-                ..Default::default()
-            });
-            tx.internal().missions.insert(
-                mission_id.clone(),
-                MissionMeta {
-                    owner_epoch: 1,
-                    owner_environment_id: env,
-                    checkpoint: None,
-                    runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
-                    ..Default::default()
-                },
-            );
-            let counts = tx.state().agent_counts(&mission_id);
-            tx.put(v1::Mission {
-                r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
-                project_id,
-                root_id: root_id.clone(),
-                title: "Bound Mission".to_owned(),
-                archived: false,
                 stage_ref: Some(stages),
-                pause_phase: Some(v1::PausePhase::Live as i32),
-                counts: Some(counts),
+                execution_environment_id: env,
                 ..Default::default()
             });
             Ok((mission_id, root_id))

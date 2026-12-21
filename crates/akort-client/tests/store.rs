@@ -2880,7 +2880,7 @@ mod wave4 {
                 )
                 .await,
             store
-                .remove_import(ref_of("imports", "copy-1", 1).unwrap(), 2)
+                .remove_import(ref_of("prs", "copy-1", 1).unwrap(), 2)
                 .await,
         ] {
             assert!(

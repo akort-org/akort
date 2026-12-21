@@ -108,6 +108,33 @@ fn create_mission_in_tx(
     let mission_id = tx.next_id("mission");
     let root_id = tx.next_id("agent");
     let env = tx.env.to_owned();
+    tx.internal().missions.insert(
+        mission_id.clone(),
+        MissionMeta {
+            owner_epoch: 1,
+            owner_environment_id: env.clone(),
+            checkpoint: None,
+            runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
+            ..Default::default()
+        },
+    );
+    let counts = v1::AgentCounts {
+        waiting: 1,
+        ..Default::default()
+    };
+    // Emit the mission before its root agent so event_scope resolves project_id on the agent.
+    tx.put(v1::Mission {
+        r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
+        project_id: project_id.to_owned(),
+        root_id: root_id.clone(),
+        title: title.to_owned(),
+        archived,
+        stage_ref: Some(stages.clone()),
+        pause_phase: Some(v1::PausePhase::Live as i32),
+        counts: Some(counts),
+        request_count: 0,
+        ..Default::default()
+    });
     tx.internal().agents.insert(
         root_id.clone(),
         AgentMeta {
@@ -124,31 +151,8 @@ fn create_mission_in_tx(
         title: "Coordinator".to_owned(),
         role_key: "coordinator".to_owned(),
         state: Some(v1::AgentState::Waiting as i32),
-        stage_ref: Some(stages.clone()),
-        execution_environment_id: env.clone(),
-        ..Default::default()
-    });
-    tx.internal().missions.insert(
-        mission_id.clone(),
-        MissionMeta {
-            owner_epoch: 1,
-            owner_environment_id: env,
-            checkpoint: None,
-            runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
-            ..Default::default()
-        },
-    );
-    let counts = tx.state().agent_counts(&mission_id);
-    tx.put(v1::Mission {
-        r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
-        project_id: project_id.to_owned(),
-        root_id: root_id.clone(),
-        title: title.to_owned(),
-        archived,
         stage_ref: Some(stages),
-        pause_phase: Some(v1::PausePhase::Live as i32),
-        counts: Some(counts),
-        request_count: 0,
+        execution_environment_id: env,
         ..Default::default()
     });
     (mission_id, root_id)
