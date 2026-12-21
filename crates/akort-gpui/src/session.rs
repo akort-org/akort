@@ -5354,15 +5354,19 @@ async fn execute_workspace_import_op(
                 .iter()
                 .filter(|item| {
                     item.selected != Some(false)
-                        && matches!(
-                            item.disposition
-                                .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok()),
+                        && match item
+                            .disposition
+                            .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok())
+                        {
                             Some(
                                 v1::ImportItemDisposition::Imported
-                                    | v1::ImportItemDisposition::Duplicate
-                                    | v1::ImportItemDisposition::Skipped
-                            )
-                        )
+                                | v1::ImportItemDisposition::Duplicate,
+                            ) => true,
+                            Some(v1::ImportItemDisposition::Skipped) => {
+                                item.verified_existing_copy == Some(true)
+                            }
+                            _ => false,
+                        }
                 })
                 .map(|item| item.source_path.as_str())
                 .collect();

@@ -414,6 +414,7 @@ fn preview_snapshot(
                 .and_then(|m| m.updated_at_ms)
                 .and_then(chrono::DateTime::from_timestamp_millis)
                 .map(akort_proto::utc_to_timestamp),
+            verified_existing_copy: None,
         });
     }
     let record = ImportRecord {
@@ -542,22 +543,6 @@ pub(crate) fn stage_import(
             .iter()
             .map(|item| (item.source_path.as_str(), item))
             .collect();
-        if !request.selected_item_ids.is_empty() {
-            let selected: std::collections::HashSet<&str> = request
-                .selected_item_ids
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let missing_selected = row.record.items.iter().any(|item| {
-                item.r#ref
-                    .as_ref()
-                    .is_some_and(|r| selected.contains(r.id.as_str()))
-                    && !scanned_by_path.contains_key(item.source_path.as_str())
-            });
-            if missing_selected {
-                return Err(revision_conflict(row.record.revision().saturating_sub(1)));
-            }
-        }
         for item in &mut row.record.items {
             let disp = match scanned_by_path.get(item.source_path.as_str()) {
                 Some(scanned) => snapshot_item_disposition(tx, scanned, plan, &copied)?,
@@ -638,6 +623,7 @@ pub(crate) fn commit_import(
     if has_copy(tx, row.kind, &row.path)? && !keep_both {
         for item in &mut row.record.items {
             item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+            item.verified_existing_copy = Some(true);
         }
         return save(tx, &row, from);
     }
@@ -804,13 +790,10 @@ fn commit_snapshot(
         .items
         .iter()
         .map(|item| {
-            if keep_both {
-                return Ok(false);
-            }
             let Some(scanned) = scanned_by_path.get(item.source_path.as_str()) else {
                 return Ok(false);
             };
-            Ok(copied.contains(&item.source_path)
+            Ok((!keep_both && copied.contains(&item.source_path))
                 || snapshot_item_disposition(tx, scanned, plan, &copied)?
                     == v1::ImportItemDisposition::Duplicate)
         })
@@ -828,6 +811,7 @@ fn commit_snapshot(
     for item in &mut row.record.items {
         item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
         item.copy_ref = None;
+        item.verified_existing_copy = None;
     }
 
     let mut project_ids: HashMap<String, String> = HashMap::new();
@@ -1174,14 +1158,11 @@ fn commit_snapshot(
         row.record.items[idx].disposition = Some(v1::ImportItemDisposition::Imported as i32);
     }
 
-    if !row.record.selected_item_ids.is_empty() {
-        let missing_selected = row.record.items.iter().enumerate().any(|(idx, item)| {
-            item.selected == Some(true)
-                && item.disposition != Some(v1::ImportItemDisposition::Imported as i32)
-                && !already_copied_flags[idx]
-        });
-        if missing_selected {
-            return Err(revision_conflict(row.record.revision().saturating_sub(1)));
+    for (idx, item) in row.record.items.iter_mut().enumerate() {
+        if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+            && already_copied_flags[idx]
+        {
+            item.verified_existing_copy = Some(true);
         }
     }
 

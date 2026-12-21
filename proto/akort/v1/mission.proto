@@ -194,6 +194,7 @@ message ImportItem {
   optional bool selected = 11;
   optional string workspace_root = 12;
   optional google.protobuf.Timestamp updated_at = 13;
+  optional bool verified_existing_copy = 14;
 }
 
 message AgentCounts {

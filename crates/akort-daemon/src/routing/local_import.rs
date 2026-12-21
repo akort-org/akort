@@ -12,6 +12,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+#[cfg(unix)]
 use zeroize::Zeroizing;
 
 use super::accounts::AccountError;

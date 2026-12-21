@@ -9,9 +9,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_daemon::routing::local_import::MAX_CREDENTIAL_FILE_BYTES;
+#[cfg(unix)]
 use akort_daemon::routing::local_import::{
-    MAX_CREDENTIAL_FILE_BYTES, copy_detected_credentials_non_destructively,
-    provider_credential_allowlist,
+    copy_detected_credentials_non_destructively, provider_credential_allowlist,
 };
 use akort_daemon::server::AkortService;
 use akort_daemon::v1::mission_service_server::MissionService;
@@ -39,9 +40,9 @@ fn seed_file(dir: &Path, name: &str, body: &[u8]) {
     fs::write(dir.join(name), body).unwrap();
 }
 
+#[cfg(unix)]
 fn mk_private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
-    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -353,21 +354,34 @@ async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_clos
     }
 
     // Outer SQLite commit failure must invoke tx.on_rollback and clean up files + created home.
-    let conn = rusqlite::Connection::open(daemon.database_path()).expect("open db");
-    conn.execute_batch(
-        "CREATE TRIGGER fail_receipt_once BEFORE INSERT ON receipts
-         BEGIN SELECT RAISE(ABORT, 'simulated outer commit failure'); END;",
-    )
-    .expect("install trigger");
-    let rollback_req = add_req(
-        local_src("claude-outer-fail", "claude", "outer-fail", None),
-        Some(canon(&real)),
-    );
-    assert!(daemon.submit(&owner(), rollback_req).await.is_err());
-    assert!(!state.join("accounts/claude/claude-outer-fail").exists());
-    conn.execute_batch("DROP TRIGGER fail_receipt_once;")
-        .expect("drop trigger");
-    drop(conn);
+    #[cfg(unix)]
+    {
+        let conn = rusqlite::Connection::open(daemon.database_path()).expect("open db");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_receipt_once BEFORE INSERT ON receipts
+             BEGIN SELECT RAISE(ABORT, 'simulated outer commit failure'); END;",
+        )
+        .expect("install trigger");
+        let rollback_req = add_req(
+            local_src("claude-outer-fail", "claude", "outer-fail", None),
+            Some(canon(&real)),
+        );
+        assert!(daemon.submit(&owner(), rollback_req).await.is_err());
+        assert!(!state.join("accounts/claude/claude-outer-fail").exists());
+        conn.execute_batch("DROP TRIGGER fail_receipt_once;")
+            .expect("drop trigger");
+        drop(conn);
+    }
+    #[cfg(not(unix))]
+    {
+        let win_req = add_req(
+            local_src("claude-win-fail", "claude", "win-fail", None),
+            Some(canon(&real)),
+        );
+        let receipt = daemon.submit(&owner(), win_req).await.expect("rejected");
+        assert_rejected(&receipt, v1::IssueCode::InvalidArgument);
+        assert!(!state.join("accounts/claude/claude-win-fail").exists());
+    }
 
     let custom = v1::AccountSource {
         kind: Some(v1::AccountSourceKind::Custom as i32),

@@ -2129,6 +2129,7 @@ impl Shared {
                             selected: Some(disposition != v1::ImportItemDisposition::Skipped),
                             workspace_root: None,
                             updated_at: None,
+                            verified_existing_copy: None,
                         }
                     })
                     .collect();
@@ -2287,11 +2288,13 @@ impl Shared {
                     let is_selected = item.selected != Some(false);
                     item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
                     item.copy_ref = None;
-                    if is_selected
-                        && !scanned.skipped
-                        && (keep_both || !copied.contains(&item.source_path))
-                    {
-                        eligible[index] = true;
+                    item.verified_existing_copy = None;
+                    if is_selected && !scanned.skipped {
+                        if !keep_both && copied.contains(&item.source_path) {
+                            item.verified_existing_copy = Some(true);
+                        } else {
+                            eligible[index] = true;
+                        }
                     }
                 }
                 for (index, (item, scanned)) in row.items.iter_mut().zip(scanned).enumerate() {
@@ -2397,11 +2400,11 @@ impl Shared {
                     result: first_copy.or(committed.result),
                 });
             }
-            if (w.import_has_copy(row.kind, &row.path) && !keep_both)
-                || row.items.iter().all(|item| item.selected == Some(false))
-            {
+            let existing_copy = w.import_has_copy(row.kind, &row.path) && !keep_both;
+            if existing_copy || row.items.iter().all(|item| item.selected == Some(false)) {
                 for item in &mut row.items {
                     item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                    item.verified_existing_copy = existing_copy.then_some(true);
                 }
                 return Ok(w.save_import(&id, row));
             }

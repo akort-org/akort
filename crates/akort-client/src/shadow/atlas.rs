@@ -2594,6 +2594,7 @@ pub(crate) fn seed_onboarding_imports(world: &mut World) {
                 selected: Some(true),
                 workspace_root: Some(repo.path.to_owned()),
                 updated_at: repo_updated_at,
+                verified_existing_copy: None,
             });
             entries.push(
                 serde_json::json!({
@@ -2627,6 +2628,7 @@ pub(crate) fn seed_onboarding_imports(world: &mut World) {
                     selected: Some(true),
                     workspace_root: Some(repo.path.to_owned()),
                     updated_at,
+                    verified_existing_copy: None,
                 });
                 entries.push(
                     serde_json::json!({
