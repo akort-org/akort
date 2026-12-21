@@ -175,6 +175,9 @@ fn classify_call(tool: McpTool, args: &Map<String, Value>) -> Result<ActionSpec,
             "unknown akort.browser tool {name:?}"
         )));
     }
+    if tool == McpTool::ListScheduledTasks {
+        return Ok(read_action(tool.name()));
+    }
     let Some(table) = tool_actions(tool) else {
         return Ok(write_action(tool.name()));
     };
@@ -224,6 +227,7 @@ fn without(args: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
 /// Whether a caller with `access` may run `action` of `tool` through `dispatch_mcp_tool`.
 pub(super) fn action_permitted(tool: McpTool, access: Access, action: Option<&str>) -> bool {
     let spec = match tool_actions(tool) {
+        None if tool == McpTool::ListScheduledTasks => read_action(tool.name()),
         None => write_action(tool.name()),
         Some(table) => {
             let Some(name) = action.or(default_action(tool)) else {
@@ -326,6 +330,15 @@ pub(super) async fn dispatch_mcp_tool(
         McpTool::LaneComplete => dispatch_lane_complete(daemon, actor, &args, &request_id).await?,
         McpTool::PrManage => dispatch_pr_manage(daemon, actor, &args, &request_id).await?,
         McpTool::Browser => handle_browser(daemon, actor, access, spec.name, &args).await?,
+        McpTool::ScheduleTask => {
+            super::schedule::handle_schedule_task(daemon, actor, &args, &request_id).await?
+        }
+        McpTool::ListScheduledTasks => {
+            super::schedule::handle_list_scheduled_tasks(daemon, actor, &args).await?
+        }
+        McpTool::DeleteScheduledTask => {
+            super::schedule::handle_delete_scheduled_task(daemon, actor, &args, &request_id).await?
+        }
     };
     Ok(payload)
 }

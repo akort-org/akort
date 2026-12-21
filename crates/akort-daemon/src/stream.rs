@@ -192,6 +192,10 @@ async fn fail(out: &mpsc::Sender<Queued>, status: Status) {
         .await;
 }
 
+fn is_scheduled_task_kind(kind: &str) -> bool {
+    matches!(kind, "scheduled_tasks" | "scheduled_task")
+}
+
 fn collection_matches(collection: &str, kind: &str) -> bool {
     if collection.is_empty() || collection == "*" || collection == kind {
         return true;
@@ -225,6 +229,7 @@ fn collection_matches(collection: &str, kind: &str) -> bool {
         "environments" => matches!(kind, "environments" | "routes" | "devices" | "handoffs"),
         "prs" => matches!(kind, "prs" | "pr_checks" | "review_threads"),
         "recovery" => matches!(kind, "recovery_batches" | "recovery_leads"),
+        "scheduled_tasks" => is_scheduled_task_kind(kind),
         _ => false,
     }
 }
@@ -241,6 +246,8 @@ pub struct EventScope {
     /// Every entity an entity-targeted interest may name to receive this event (owners, ancestors).
     #[prost(string, repeated, tag = "4")]
     pub entities: Vec<String>,
+    #[prost(string, optional, tag = "5")]
+    pub project_id: Option<String>,
 }
 
 fn agent_mission(state: &DaemonState, agent_id: &str) -> Option<String> {
@@ -298,6 +305,7 @@ pub fn receipt_scope(receipt: &v1::Receipt) -> EventScope {
         thread_id: field(|t| &t.thread_id),
         node_id: field(|t| &t.node_id),
         entities,
+        project_id: field(|t| &t.project_id),
     }
 }
 
@@ -317,6 +325,9 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
         }
         Change::Mission(mission) => {
             scope.mission_id = Some(id);
+            if !mission.project_id.is_empty() {
+                scope.project_id = Some(mission.project_id.clone());
+            }
             scope.entities.push(mission.root_id.clone());
         }
         Change::Wave(wave) => {
@@ -371,6 +382,16 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                 scope.entities.push(pr.lane_id.clone());
             }
         }
+        Change::ScheduledTask(task) => {
+            if !task.project_id.is_empty() {
+                scope.project_id = Some(task.project_id.clone());
+                scope.entities.push(task.project_id.clone());
+            }
+            if let Some(mid) = non_empty(&task.bound_mission_id) {
+                scope.mission_id = Some(mid.to_owned());
+                scope.entities.push(mid.to_owned());
+            }
+        }
         Change::Account(_) | Change::Environment(_) | Change::RecoveryBatch(_) => {}
         Change::Receipt(receipt) => return receipt_scope(receipt),
         Change::RecoveryLead(lead) => {
@@ -379,7 +400,14 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
             scope.entities.push(lead.recovery_id.clone());
         }
         Change::Deleted(r) | Change::Invalidated(r) => match kind.as_str() {
-            "missions" => scope.mission_id = Some(r.id.clone()),
+            "missions" => {
+                scope.mission_id = Some(r.id.clone());
+                if let Some(mission) = state.get::<v1::Mission>(&r.id)
+                    && !mission.project_id.is_empty()
+                {
+                    scope.project_id = Some(mission.project_id.clone());
+                }
+            }
             "agents" => {
                 scope.mission_id = agent_mission(state, &r.id);
                 scope.thread_id = state
@@ -401,6 +429,18 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                     scope.entities.push(thread.pr_id.clone());
                 }
             }
+            kind if is_scheduled_task_kind(kind) => {
+                if let Some(task) = state.get::<v1::ScheduledTask>(&r.id) {
+                    if !task.project_id.is_empty() {
+                        scope.project_id = Some(task.project_id.clone());
+                        scope.entities.push(task.project_id.clone());
+                    }
+                    if let Some(mid) = non_empty(&task.bound_mission_id) {
+                        scope.mission_id = Some(mid.to_owned());
+                        scope.entities.push(mid.to_owned());
+                    }
+                }
+            }
             _ => {}
         },
     }
@@ -413,11 +453,13 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|s| !s.is_empty())
 }
 
-fn target_matches(scope: &EventScope, target: &v1::Target) -> bool {
+fn target_matches(kind: &str, scope: &EventScope, target: &v1::Target) -> bool {
     let wants = |want: &Option<String>, have: &Option<String>| {
         non_empty(want).is_none_or(|want| have.as_deref() == Some(want))
     };
-    wants(&target.mission_id, &scope.mission_id)
+    // Only scheduled-task events carry project_id scoping; non-schedule entities (e.g. Agent) leave it unset.
+    (!is_scheduled_task_kind(kind) || wants(&target.project_id, &scope.project_id))
+        && wants(&target.mission_id, &scope.mission_id)
         && wants(&target.thread_id, &scope.thread_id)
         && wants(&target.node_id, &scope.node_id)
         && non_empty(&target.entity_id)
@@ -441,7 +483,7 @@ pub fn matches(
     if !filter.is_empty() && !id.starts_with(filter) {
         return false;
     }
-    target.is_none_or(|t| target_matches(scope, t))
+    target.is_none_or(|t| target_matches(&kind, scope, t))
 }
 
 struct Interest {

@@ -472,6 +472,7 @@ tables! {
     watcher_runs: v1::WatcherRun => "watcher_runs", |v| ref_id(&v.r#ref);
     contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
     log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
+    scheduled_tasks: v1::ScheduledTask => "scheduled_tasks", |v| v.id.clone(), change ScheduledTask;
 }
 
 fn admit_transcript_item(item: &v1::TranscriptItem) -> Result<(), String> {

@@ -7,6 +7,7 @@ mod lists;
 mod mesh;
 mod recovery;
 mod routing;
+mod schedule;
 mod search;
 mod wave4_governance;
 mod wave4_plan;

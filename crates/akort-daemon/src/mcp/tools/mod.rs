@@ -17,6 +17,7 @@ mod adopt;
 mod cross_read;
 mod handlers;
 pub(crate) mod next_step;
+mod schedule;
 mod schema;
 pub(crate) mod spawn;
 #[cfg(test)]
@@ -1153,12 +1154,19 @@ mod narrowing_tests {
                 role.as_str()
             );
             let granted = project_tools_for_role(role, &surface(Some(&every_capability)));
-            let ungated = baseline
-                .iter()
-                .filter(|tool| !matches!(tool.name.as_str(), "akort.docs" | "akort.browser"));
+            let ungated = baseline.iter().filter(|tool| {
+                !matches!(
+                    tool.name.as_str(),
+                    "akort.docs"
+                        | "akort.browser"
+                        | "akort.schedule_task"
+                        | "akort.list_scheduled_tasks"
+                        | "akort.delete_scheduled_task"
+                )
+            });
             assert!(
                 granted.iter().eq(ungated),
-                "{} keeps everything but the capability-less docs/browser tools",
+                "{} keeps everything but the capability-less docs/browser/schedule tools",
                 role.as_str()
             );
         }
@@ -1182,7 +1190,14 @@ mod narrowing_tests {
                             cap.name()
                         ),
                         None => assert!(
-                            matches!(tool, McpTool::Docs | McpTool::Browser),
+                            matches!(
+                                tool,
+                                McpTool::Docs
+                                    | McpTool::Browser
+                                    | McpTool::ScheduleTask
+                                    | McpTool::ListScheduledTasks
+                                    | McpTool::DeleteScheduledTask
+                            ),
                             "{} {} {action:?} has no capability",
                             role.as_str(),
                             tool.name()

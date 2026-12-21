@@ -66,6 +66,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0014_rowid_sentinel_legacy.sql"),
     ),
     (15, include_str!("../migrations/0015_remediation_v1.sql")),
+    (16, include_str!("../migrations/0016_scheduled_tasks.sql")),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.
@@ -657,9 +658,58 @@ pub fn change_identity(change: &Change) -> (String, String) {
         Change::QuotaWindow(v) => (v1::QuotaWindow::KIND, ref_id(&v.r#ref)),
         Change::ConnectionRoute(v) => (v1::ConnectionRoute::KIND, ref_id(&v.r#ref)),
         Change::PullRequest(v) => (v1::PullRequest::KIND, ref_id(&v.r#ref)),
+        Change::ScheduledTask(v) => (v1::ScheduledTask::KIND, v.id.clone()),
         Change::Deleted(r) | Change::Invalidated(r) => return (r.kind.clone(), r.id.clone()),
     };
     (kind.to_owned(), id)
+}
+
+pub fn upsert_scheduled_task_row(tx: &Tx<'_>, task: &v1::ScheduledTask) -> Result<(), DaemonError> {
+    let body = task.encode_to_vec();
+    tx.sql
+        .prepare_cached(
+            "INSERT INTO scheduled_tasks (
+            id, project_id, bound_mission_id, title, enabled, next_run_at_ms,
+            run_count, last_run_at_ms, last_run_status, updated_at_ms,
+            created_at_ms, client_request_id, body
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            project_id = excluded.project_id,
+            bound_mission_id = excluded.bound_mission_id,
+            title = excluded.title,
+            enabled = excluded.enabled,
+            next_run_at_ms = excluded.next_run_at_ms,
+            run_count = excluded.run_count,
+            last_run_at_ms = excluded.last_run_at_ms,
+            last_run_status = excluded.last_run_status,
+            updated_at_ms = excluded.updated_at_ms,
+            created_at_ms = excluded.created_at_ms,
+            client_request_id = excluded.client_request_id,
+            body = excluded.body",
+        )?
+        .execute(params![
+            task.id,
+            task.project_id,
+            task.bound_mission_id,
+            task.title,
+            i64::from(task.enabled),
+            task.next_run_at_ms,
+            i64::from(task.run_count),
+            task.last_run_at_ms,
+            task.last_run_status,
+            task.updated_at_ms,
+            task.created_at_ms,
+            task.client_request_id,
+            body,
+        ])?;
+    Ok(())
+}
+
+pub fn delete_scheduled_task_row(tx: &Tx<'_>, id: &str) -> Result<(), DaemonError> {
+    tx.sql
+        .prepare_cached("DELETE FROM scheduled_tasks WHERE id = ?1")?
+        .execute(params![id])?;
+    Ok(())
 }
 
 pub(crate) struct Writer {

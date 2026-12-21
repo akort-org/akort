@@ -28,7 +28,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 
-const COUNTS: [usize; 11] = [20, 19, 24, 11, 11, 11, 8, 12, 9, 11, 7];
+const COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
 
 // Unix socket paths are capped near 108 bytes and the default temp dir can exceed that.
 struct ShortDir(PathBuf);
@@ -657,7 +657,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
     let lead = rig.mint_role(CanonicalRole::Lead).await;
     let before = rig.tool_names(&lead).await;
     assert!(!before.iter().any(|n| n == "akort.delegate_custom"));
-    assert_eq!(before.len(), 24);
+    assert_eq!(before.len(), 27);
 
     rig.daemon
         .host(|tx| {
@@ -681,7 +681,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
         after.iter().any(|n| n == "akort.delegate_custom"),
         "{after:?}"
     );
-    assert_eq!(after.len(), 25);
+    assert_eq!(after.len(), 28);
     let direct = list_configured_tools_for_actor(
         &rig.daemon,
         &rig.gateway
@@ -692,7 +692,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
     )
     .await
     .expect("configured list");
-    assert_eq!(direct.len(), 25);
+    assert_eq!(direct.len(), 28);
     rig.stop().await;
 }
 
@@ -2113,6 +2113,107 @@ mod wave3c_e {
             denied.json()["error"]["data"]["akort_code"],
             json!("PERMISSION_DENIED")
         );
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_round_trip_over_uds_gateway() {
+        let rig = Rig::start("mcp-gw-sched").await;
+        let lead = rig.mint_role(CanonicalRole::Lead).await;
+        let worker = rig.mint_role(CanonicalRole::Implementer).await;
+
+        let created = rig
+            .call(
+                &lead,
+                "akort.schedule_task",
+                json!({
+                    "title": "UDS nightly check",
+                    "prompt": "Run nightly diagnostics",
+                    "schedule": { "type": "cron", "expression": "0 3 * * *", "timezone": "UTC" },
+                    "bind_to_current_thread": true,
+                    "fresh_session": false,
+                    "max_iterations": 10
+                }),
+            )
+            .await;
+        assert_eq!(created["isError"], json!(false), "{created}");
+        let sc = &created["structuredContent"];
+        let task_id = sc["scheduled_task_id"]
+            .as_str()
+            .expect("scheduled_task_id")
+            .to_owned();
+        assert_eq!(sc["project_id"], json!(ids::PROJECT_ATLAS));
+        assert_eq!(sc["bound_mission_id"], json!(ids::MISSION_LIVE));
+        assert_eq!(sc["enabled"], json!(true));
+        assert!(sc["next_run_at_ms"].as_i64().is_some());
+        assert!(sc["next_step"].is_object());
+
+        let listed = rig
+            .call(&lead, "akort.list_scheduled_tasks", json!({}))
+            .await;
+        assert_eq!(listed["isError"], json!(false), "{listed}");
+        let tasks = listed["structuredContent"]["tasks"]
+            .as_array()
+            .expect("tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], json!(task_id));
+        assert_eq!(
+            tasks[0]["schedule"],
+            json!({ "type": "cron", "expression": "0 3 * * *", "timezone": "UTC" })
+        );
+
+        let updated = rig
+            .call(
+                &lead,
+                "akort.schedule_task",
+                json!({
+                    "scheduled_task_id": task_id,
+                    "title": "UDS nightly paused",
+                    "enabled": false
+                }),
+            )
+            .await;
+        assert_eq!(updated["isError"], json!(false), "{updated}");
+        assert_eq!(
+            updated["structuredContent"]["title"],
+            json!("UDS nightly paused")
+        );
+        assert_eq!(updated["structuredContent"]["enabled"], json!(false));
+
+        let worker_list = rig
+            .call(&worker, "akort.list_scheduled_tasks", json!({}))
+            .await;
+        assert_eq!(worker_list["isError"], json!(true), "{worker_list}");
+        assert!(
+            worker_list.to_string().contains("PERMISSION_DENIED"),
+            "{worker_list}"
+        );
+
+        let deleted = rig
+            .call(
+                &lead,
+                "akort.delete_scheduled_task",
+                json!({ "scheduled_task_id": task_id }),
+            )
+            .await;
+        assert_eq!(deleted["isError"], json!(false), "{deleted}");
+        assert_eq!(deleted["structuredContent"]["deleted"], json!(true));
+        assert_eq!(
+            deleted["structuredContent"]["scheduled_task_id"],
+            json!(task_id)
+        );
+
+        let after = rig
+            .call(&lead, "akort.list_scheduled_tasks", json!({}))
+            .await;
+        assert_eq!(after["isError"], json!(false), "{after}");
+        assert!(
+            after["structuredContent"]["tasks"]
+                .as_array()
+                .expect("tasks")
+                .is_empty()
+        );
+
         rig.stop().await;
     }
 }

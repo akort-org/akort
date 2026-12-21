@@ -10,6 +10,7 @@ use akort_proto::v1::mission_service_server::MissionService;
 use akort_proto::v1::plan_service_server::PlanService;
 use akort_proto::v1::pr_service_server::PrService;
 use akort_proto::v1::routing_service_server::RoutingService;
+use akort_proto::v1::schedule_service_server::ScheduleService;
 use akort_proto::v1::search_service_server::SearchService;
 use akort_proto::v1::tree_service_server::TreeService;
 use akort_proto::v1::update_service_server::UpdateService;
@@ -1021,6 +1022,86 @@ service! {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
             self.daemon.read_update_status(&actor, request.into_inner()).await.map(Response::new)
+        }
+    }
+}
+
+fn scheduled_task_page_key(task: &v1::ScheduledTask) -> String {
+    let order_i64 = |v: i64| (v as u64) ^ (1u64 << 63);
+    format!(
+        "{:020}/{:020}/{}",
+        order_i64(task.next_run_at_ms.unwrap_or(i64::MAX)),
+        order_i64(task.created_at_ms),
+        task.id
+    )
+}
+
+service! {
+    ScheduleService;
+    commands {
+        upsert_scheduled_task(UpsertScheduledTaskRequest);
+        delete_scheduled_task(DeleteScheduledTaskRequest);
+        run_scheduled_task_now(RunScheduledTaskNowRequest);
+    }
+    lists {}
+    owned {}
+    custom {
+        async fn list_scheduled_tasks(
+            &self,
+            request: Request<v1::ListScheduledTasksRequest>,
+        ) -> Result<Response<v1::ListScheduledTasksResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            let cut = self.daemon.cut();
+            let auth_scope = ReadScope::ScheduledTasks {
+                project_id: r.project_id.clone(),
+                scheduled_task_id: r.scheduled_task_id.clone(),
+            };
+            let cut_for_read = cut.clone();
+            let (rows, page) = self
+                .daemon
+                .read_visible(&actor, auth_scope, move |state, viewer| {
+                    let mut effective_req = r.clone();
+                    if let ActorKind::Agent { mission_id, .. } = &viewer.actor.kind {
+                        let own_project = authz::mission_project(state, mission_id)
+                            .ok_or_else(|| Status::permission_denied("agent mission project not found"))?;
+                        effective_req.project_id = Some(own_project.to_owned());
+                    }
+                    let prefix_filter = effective_req
+                        .window
+                        .as_ref()
+                        .map(|w| w.filter.as_str())
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned);
+                    let scope = format!(
+                        "scheduled_tasks:{}:{}:{}:{}",
+                        effective_req.project_id.as_deref().unwrap_or_default().trim(),
+                        effective_req.scheduled_task_id.as_deref().unwrap_or_default().trim(),
+                        effective_req.enabled_only.unwrap_or(false),
+                        prefix_filter.as_deref().unwrap_or_default(),
+                    );
+                    let mut tasks = crate::scheduled_tasks::list_tasks(state, &effective_req);
+                    if let Some(prefix) = prefix_filter.as_deref() {
+                        tasks.retain(|task| task.id.starts_with(prefix));
+                    }
+                    let mut page_window = effective_req.window.clone();
+                    if let Some(w) = page_window.as_mut() {
+                        w.filter.clear();
+                    }
+                    let keyed: Vec<(String, &v1::ScheduledTask)> = tasks
+                        .iter()
+                        .map(|task| (scheduled_task_page_key(task), task))
+                        .collect();
+                    paging::page(&cut_for_read, page_window.as_ref(), &scope, keyed)
+                })
+                .await??;
+            Ok(Response::new(v1::ListScheduledTasksResponse {
+                rows,
+                page: Some(page),
+                at: Some(cut.cursor()),
+            }))
         }
     }
 }
@@ -2149,6 +2230,196 @@ mod tests {
         .await
         .expect_err("still a future cursor against the pinned SQL cut");
         assert_eq!(refused.message(), "SNAPSHOT_EXPIRED");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn schedule_service_scopes_agent_list_and_pages_consistently() {
+        let dir = std::env::temp_dir().join(format!(
+            "akort-schedule-rpc-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[..12]
+        ));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let lead_bearer = "akort-agent:tok-sched-lead:0123456789abcdef0123456789abcdef";
+        let worker_bearer = "akort-agent:tok-sched-worker:abcdef0123456789abcdef0123456789";
+        let lead_digest = authz::token_digest_hex(lead_bearer);
+        let worker_digest = authz::token_digest_hex(worker_bearer);
+        daemon
+            .host(move |tx| {
+                tx.put(v1::Project {
+                    r#ref: Some(tx.make_ref("projects", "proj-other", 1)),
+                    name: "Other Project".into(),
+                    ..Default::default()
+                });
+                tx.sql
+                    .execute(
+                        "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
+                         VALUES ('tok-sched-lead', ?1, 'coordinator', ?2, 1, 1, ?3, 0)",
+                        rusqlite::params![ids::AGENT_COORDINATOR, ids::MISSION_LIVE, lead_digest],
+                    )
+                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                tx.sql
+                    .execute(
+                        "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
+                         VALUES ('tok-sched-worker', 'agent-w001', 'implementer', ?1, 1, 1, ?2, 0)",
+                        rusqlite::params![ids::MISSION_LIVE, worker_digest],
+                    )
+                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+
+        let service = AkortService::new(daemon.clone());
+        let env = daemon.environment_id().to_owned();
+        let owner_token = daemon.owner_session_token().to_owned();
+        fn authed_req<T>(body: T, token: &str) -> Request<T> {
+            let mut req = Request::new(body);
+            req.extensions_mut()
+                .insert(ConnCtx::from_peer_transport(PeerTransport::UnixSocket));
+            req.metadata_mut().insert(
+                CREDENTIAL_HEADER,
+                MetadataValue::try_from(token).expect("metadata"),
+            );
+            req
+        }
+        let upsert =
+            |label: &str, project_id: &str, every_ms: u64| v1::UpsertScheduledTaskRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: uuid::Uuid::now_v7().to_string(),
+                    device_id: "desktop-local".to_owned(),
+                    target: Some(v1::Target {
+                        environment_id: env.clone(),
+                        ..Default::default()
+                    }),
+                    expected_revision: 0,
+                }),
+                project_id: Some(project_id.to_owned()),
+                title: Some(format!("Task {label}")),
+                prompt: Some("Run task".to_owned()),
+                trigger: Some(v1::ScheduledTaskTrigger {
+                    kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                        v1::IntervalTrigger { every_ms },
+                    )),
+                }),
+                enabled: Some(true),
+                ..Default::default()
+            };
+
+        let t1 = ScheduleService::upsert_scheduled_task(
+            &service,
+            authed_req(upsert("rpc-1", ids::PROJECT_ATLAS, 120_000), &owner_token),
+        )
+        .await
+        .expect("t1")
+        .into_inner()
+        .result
+        .expect("ref")
+        .id;
+        let t2 = ScheduleService::upsert_scheduled_task(
+            &service,
+            authed_req(upsert("rpc-2", "proj-other", 60_000), &owner_token),
+        )
+        .await
+        .expect("t2")
+        .into_inner()
+        .result
+        .expect("ref")
+        .id;
+
+        // Owner sees both tasks ordered by next_run_at_ms and can page with page_size = 1.
+        let p1 = ScheduleService::list_scheduled_tasks(
+            &service,
+            authed_req(
+                v1::ListScheduledTasksRequest {
+                    window: Some(v1::Window {
+                        page: Some(v1::PageRequest {
+                            page_size: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &owner_token,
+            ),
+        )
+        .await
+        .expect("page 1")
+        .into_inner();
+        assert_eq!(p1.rows.len(), 1);
+        assert_eq!(p1.rows[0].id, t2);
+        let token = p1.page.expect("page").next_page_token;
+        assert!(!token.is_empty());
+        let p2 = ScheduleService::list_scheduled_tasks(
+            &service,
+            authed_req(
+                v1::ListScheduledTasksRequest {
+                    window: Some(v1::Window {
+                        page: Some(v1::PageRequest {
+                            page_size: 1,
+                            page_token: token,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &owner_token,
+            ),
+        )
+        .await
+        .expect("page 2")
+        .into_inner();
+        assert_eq!(p2.rows.len(), 1);
+        assert_eq!(p2.rows[0].id, t1);
+        assert!(!p2.page.expect("page").has_more);
+
+        // Coordinator agent listing with project_id: None is forced to its own project.
+        let agent_list = ScheduleService::list_scheduled_tasks(
+            &service,
+            authed_req(v1::ListScheduledTasksRequest::default(), lead_bearer),
+        )
+        .await
+        .expect("agent list")
+        .into_inner();
+        assert_eq!(agent_list.rows.len(), 1);
+        assert_eq!(agent_list.rows[0].id, t1);
+
+        // Coordinator denied listing another project; worker denied completely.
+        assert_eq!(
+            ScheduleService::list_scheduled_tasks(
+                &service,
+                authed_req(
+                    v1::ListScheduledTasksRequest {
+                        project_id: Some("proj-other".into()),
+                        ..Default::default()
+                    },
+                    lead_bearer,
+                ),
+            )
+            .await
+            .expect_err("cross-project denied")
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            ScheduleService::list_scheduled_tasks(
+                &service,
+                authed_req(v1::ListScheduledTasksRequest::default(), worker_bearer),
+            )
+            .await
+            .expect_err("worker denied")
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

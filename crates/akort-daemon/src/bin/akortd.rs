@@ -2341,6 +2341,12 @@ async fn run(
     let _activation_runtime =
         activate::install_activation_runtime(&args.state_dir, update_runtime.clone());
     let mut activation_dispatcher = daemon.spawn_activation_dispatcher(stop_rx.clone());
+    let scheduled_tasks_task =
+        tokio::spawn(akort_daemon::scheduled_tasks::run_scheduled_tasks_loop(
+            daemon.clone(),
+            daemon.schedule_notify(),
+            stop_rx.clone(),
+        ));
     if outbox_worker.is_none() {
         tracing::warn!("agent outbox worker already active; not starting the pool runner");
     }
@@ -2444,6 +2450,15 @@ async fn run(
         () = &mut serve => true,
         _ = stop_seen.wait_for(|v| *v) => false,
     };
+    stop_tx.send_if_modified(|stopped| {
+        if *stopped {
+            false
+        } else {
+            *stopped = true;
+            true
+        }
+    });
+    let _ = scheduled_tasks_task.await;
     let now = tokio::time::Instant::now();
     let drain = update_runtime
         .drain_grace()

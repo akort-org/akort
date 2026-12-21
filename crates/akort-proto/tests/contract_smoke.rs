@@ -8,7 +8,7 @@ use prost_types::{
     FileDescriptorSet,
 };
 
-const FILES: [&str; 14] = [
+const FILES: [&str; 15] = [
     "akort/v1/common.proto",
     "akort/v1/mission.proto",
     "akort/v1/tree.proto",
@@ -23,9 +23,10 @@ const FILES: [&str; 14] = [
     "akort/v1/artifact.proto",
     "akort/v1/browser.proto",
     "akort/v1/update.proto",
+    "akort/v1/schedule.proto",
 ];
 
-const SERVICES: [&str; 13] = [
+const SERVICES: [&str; 14] = [
     "MissionService",
     "TreeService",
     "PlanService",
@@ -39,6 +40,7 @@ const SERVICES: [&str; 13] = [
     "ArtifactService",
     "BrowserService",
     "UpdateService",
+    "ScheduleService",
 ];
 
 fn akort_files() -> Vec<FileDescriptorProto> {
@@ -117,7 +119,7 @@ fn assert_field(
 }
 
 #[test]
-fn descriptor_set_contains_exactly_the_fourteen_akort_files() {
+fn descriptor_set_contains_exactly_the_fifteen_akort_files() {
     let files = akort_files();
     let names: BTreeSet<&str> = files.iter().map(|file| file.name()).collect();
     assert_eq!(names, FILES.into_iter().collect());
@@ -147,7 +149,7 @@ fn descriptor_set_contains_exactly_the_fourteen_akort_files() {
 }
 
 #[test]
-fn exactly_thirteen_services_and_only_allowlisted_rpcs_stream() {
+fn exactly_fourteen_services_and_only_allowlisted_rpcs_stream() {
     let services: Vec<_> = akort_files()
         .into_iter()
         .flat_map(|file| file.service)
@@ -252,7 +254,7 @@ fn list_rpcs_follow_the_collection_rule() {
         assert_field(&response, "at", 3, Type::Message, Some(".akort.v1.Cursor"));
         checked += 1;
     }
-    assert_eq!(checked, 66, "windowed collection RPC inventory");
+    assert_eq!(checked, 67, "windowed collection RPC inventory");
 
     let page_request = message("PageRequest");
     assert_field(&page_request, "page_size", 1, Type::Uint32, None);
@@ -712,6 +714,7 @@ mod stubs {
         artifact_service_client::ArtifactServiceClient, artifact_service_server::ArtifactServiceServer::ArtifactService;
         browser_service_client::BrowserServiceClient, browser_service_server::BrowserServiceServer::BrowserService;
         update_service_client::UpdateServiceClient, update_service_server::UpdateServiceServer::UpdateService;
+        schedule_service_client::ScheduleServiceClient, schedule_service_server::ScheduleServiceServer::ScheduleService;
     }
 }
 
@@ -2477,4 +2480,255 @@ fn wave4_browser_bridge_token_contract() {
         Some(".akort.v1.CommandMeta"),
     );
     assert_field(&revoke, "token_id", 2, Type::String, None);
+}
+
+#[test]
+fn scheduled_tasks_contract() {
+    for (method, input, output) in [
+        (
+            "UpsertScheduledTask",
+            "UpsertScheduledTaskRequest",
+            "Receipt",
+        ),
+        (
+            "ListScheduledTasks",
+            "ListScheduledTasksRequest",
+            "ListScheduledTasksResponse",
+        ),
+        (
+            "DeleteScheduledTask",
+            "DeleteScheduledTaskRequest",
+            "Receipt",
+        ),
+        (
+            "RunScheduledTaskNow",
+            "RunScheduledTaskNowRequest",
+            "Receipt",
+        ),
+    ] {
+        assert_rpc("ScheduleService", method, input, output);
+    }
+
+    assert_enum(
+        "ScheduledTaskRunStatus",
+        &[
+            "SCHEDULED_TASK_RUN_STATUS_NEVER",
+            "SCHEDULED_TASK_RUN_STATUS_SUCCEEDED",
+            "SCHEDULED_TASK_RUN_STATUS_FAILED",
+            "SCHEDULED_TASK_RUN_STATUS_RUNNING",
+        ],
+    );
+
+    assert_field(
+        &message("IntervalTrigger"),
+        "every_ms",
+        1,
+        Type::Uint64,
+        None,
+    );
+
+    let fixed_time = message("FixedTimeTrigger");
+    assert_field(&fixed_time, "time_of_day", 1, Type::String, None);
+    assert_field(&fixed_time, "weekdays", 2, Type::Uint32, None);
+    assert_eq!(field(&fixed_time, "weekdays").label(), Label::Repeated);
+    assert_field(&fixed_time, "timezone", 3, Type::String, None);
+
+    let cron = message("CronTrigger");
+    assert_field(&cron, "expression", 1, Type::String, None);
+    assert_field(&cron, "timezone", 2, Type::String, None);
+
+    assert_field(&message("OnceTrigger"), "run_at_ms", 1, Type::Int64, None);
+
+    let trigger = message("ScheduledTaskTrigger");
+    assert_eq!(trigger.oneof_decl.len(), 1);
+    assert_eq!(trigger.oneof_decl[0].name(), "kind");
+    assert_field(
+        &trigger,
+        "interval",
+        1,
+        Type::Message,
+        Some(".akort.v1.IntervalTrigger"),
+    );
+    assert_field(
+        &trigger,
+        "fixed_time",
+        2,
+        Type::Message,
+        Some(".akort.v1.FixedTimeTrigger"),
+    );
+    assert_field(
+        &trigger,
+        "cron",
+        3,
+        Type::Message,
+        Some(".akort.v1.CronTrigger"),
+    );
+    assert_field(
+        &trigger,
+        "once",
+        4,
+        Type::Message,
+        Some(".akort.v1.OnceTrigger"),
+    );
+
+    let task = message("ScheduledTask");
+    assert_field(&task, "id", 1, Type::String, None);
+    assert_field(&task, "project_id", 2, Type::String, None);
+    assert_field(&task, "bound_mission_id", 3, Type::String, None);
+    assert!(field(&task, "bound_mission_id").proto3_optional());
+    assert_field(&task, "title", 4, Type::String, None);
+    assert_field(&task, "prompt", 5, Type::String, None);
+    assert_field(
+        &task,
+        "trigger",
+        6,
+        Type::Message,
+        Some(".akort.v1.ScheduledTaskTrigger"),
+    );
+    assert_field(&task, "enabled", 7, Type::Bool, None);
+    assert_field(&task, "fresh_session", 8, Type::Bool, None);
+    assert_field(&task, "max_iterations", 9, Type::Uint32, None);
+    assert!(field(&task, "max_iterations").proto3_optional());
+    assert_field(&task, "run_count", 10, Type::Uint32, None);
+    assert_field(&task, "next_run_at_ms", 11, Type::Int64, None);
+    assert!(field(&task, "next_run_at_ms").proto3_optional());
+    assert_field(&task, "last_run_at_ms", 12, Type::Int64, None);
+    assert!(field(&task, "last_run_at_ms").proto3_optional());
+    assert_field(
+        &task,
+        "last_run_status",
+        13,
+        Type::Enum,
+        Some(".akort.v1.ScheduledTaskRunStatus"),
+    );
+    assert!(field(&task, "last_run_status").proto3_optional());
+    assert_field(&task, "last_run_mission_id", 14, Type::String, None);
+    assert!(field(&task, "last_run_mission_id").proto3_optional());
+    assert_field(&task, "last_error", 15, Type::String, None);
+    assert!(field(&task, "last_error").proto3_optional());
+    assert_field(&task, "created_at_ms", 16, Type::Int64, None);
+    assert_field(&task, "updated_at_ms", 17, Type::Int64, None);
+    assert_field(&task, "client_request_id", 18, Type::String, None);
+    assert_field(&task, "revision", 19, Type::Uint64, None);
+
+    let upsert = message("UpsertScheduledTaskRequest");
+    assert_field(
+        &upsert,
+        "meta",
+        1,
+        Type::Message,
+        Some(".akort.v1.CommandMeta"),
+    );
+    assert_field(&upsert, "scheduled_task_id", 2, Type::String, None);
+    assert!(field(&upsert, "scheduled_task_id").proto3_optional());
+    assert_field(&upsert, "project_id", 3, Type::String, None);
+    assert!(field(&upsert, "project_id").proto3_optional());
+    assert_field(&upsert, "bound_mission_id", 4, Type::String, None);
+    assert!(field(&upsert, "bound_mission_id").proto3_optional());
+    assert_field(&upsert, "title", 5, Type::String, None);
+    assert!(field(&upsert, "title").proto3_optional());
+    assert_field(&upsert, "prompt", 6, Type::String, None);
+    assert!(field(&upsert, "prompt").proto3_optional());
+    assert_field(
+        &upsert,
+        "trigger",
+        7,
+        Type::Message,
+        Some(".akort.v1.ScheduledTaskTrigger"),
+    );
+    assert!(field(&upsert, "trigger").proto3_optional());
+    assert_field(&upsert, "enabled", 8, Type::Bool, None);
+    assert!(field(&upsert, "enabled").proto3_optional());
+    assert_field(&upsert, "fresh_session", 9, Type::Bool, None);
+    assert!(field(&upsert, "fresh_session").proto3_optional());
+    assert_field(&upsert, "max_iterations", 10, Type::Uint32, None);
+    assert!(field(&upsert, "max_iterations").proto3_optional());
+    assert_field(&upsert, "clear_max_iterations", 11, Type::Bool, None);
+    assert_field(&upsert, "clear_bound_mission", 12, Type::Bool, None);
+
+    let list_req = message("ListScheduledTasksRequest");
+    assert_field(
+        &list_req,
+        "window",
+        1,
+        Type::Message,
+        Some(".akort.v1.Window"),
+    );
+    assert_field(&list_req, "project_id", 2, Type::String, None);
+    assert!(field(&list_req, "project_id").proto3_optional());
+    assert_field(&list_req, "scheduled_task_id", 3, Type::String, None);
+    assert!(field(&list_req, "scheduled_task_id").proto3_optional());
+    assert_field(&list_req, "enabled_only", 4, Type::Bool, None);
+    assert!(field(&list_req, "enabled_only").proto3_optional());
+
+    let list_res = message("ListScheduledTasksResponse");
+    assert_field(
+        &list_res,
+        "rows",
+        1,
+        Type::Message,
+        Some(".akort.v1.ScheduledTask"),
+    );
+    assert_eq!(field(&list_res, "rows").label(), Label::Repeated);
+    assert_field(
+        &list_res,
+        "page",
+        2,
+        Type::Message,
+        Some(".akort.v1.PageInfo"),
+    );
+    assert_field(&list_res, "at", 3, Type::Message, Some(".akort.v1.Cursor"));
+
+    for req_name in ["DeleteScheduledTaskRequest", "RunScheduledTaskNowRequest"] {
+        let req = message(req_name);
+        assert_field(
+            &req,
+            "meta",
+            1,
+            Type::Message,
+            Some(".akort.v1.CommandMeta"),
+        );
+        assert_field(&req, "scheduled_task_id", 2, Type::String, None);
+    }
+
+    let event = message("Event");
+    assert_field(
+        &event,
+        "scheduled_task",
+        24,
+        Type::Message,
+        Some(".akort.v1.ScheduledTask"),
+    );
+
+    assert_eq!(akort_proto::MIN_SCHEDULE_INTERVAL_MS, 60_000);
+    assert_eq!(akort_proto::MAX_SCHEDULE_TITLE_BYTES, 200);
+    assert_eq!(akort_proto::MAX_SCHEDULE_PROMPT_BYTES, 32 * 1024);
+    assert_eq!(akort_proto::MAX_SCHEDULE_CRON_BYTES, 128);
+    assert_eq!(akort_proto::MAX_SCHEDULE_TIMEZONE_BYTES, 64);
+    assert_eq!(akort_proto::MAX_SCHEDULE_ERROR_BYTES, 2048);
+
+    let encoded = v1::ScheduledTask {
+        id: "sched-1".into(),
+        project_id: "proj-1".into(),
+        title: "Daily check".into(),
+        prompt: "Run status check".into(),
+        trigger: Some(v1::ScheduledTaskTrigger {
+            kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                v1::IntervalTrigger {
+                    every_ms: akort_proto::MIN_SCHEDULE_INTERVAL_MS,
+                },
+            )),
+        }),
+        last_run_status: Some(v1::ScheduledTaskRunStatus::Never as i32),
+        ..Default::default()
+    };
+    let decoded = v1::ScheduledTask::decode(encoded.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, encoded);
+    assert_eq!(
+        akort_proto::require_enum::<v1::ScheduledTaskRunStatus>(
+            "ScheduledTask.last_run_status",
+            decoded.last_run_status,
+        ),
+        Ok(v1::ScheduledTaskRunStatus::Never)
+    );
 }

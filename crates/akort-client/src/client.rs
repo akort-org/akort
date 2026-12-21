@@ -350,6 +350,12 @@ macro_rules! for_each_extended_unary_rpc {
                 register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
                 launch_local_account_login => launch_local_account_login(LaunchLocalAccountLoginRequest) -> Receipt;
             }
+            schedule_service_client::ScheduleServiceClient {
+                upsert_scheduled_task => upsert_scheduled_task(UpsertScheduledTaskRequest) -> Receipt;
+                list_scheduled_tasks => list_scheduled_tasks(ListScheduledTasksRequest) -> ListScheduledTasksResponse;
+                delete_scheduled_task => delete_scheduled_task(DeleteScheduledTaskRequest) -> Receipt;
+                run_scheduled_task_now => run_scheduled_task_now(RunScheduledTaskNowRequest) -> Receipt;
+            }
         }
     };
 }
@@ -690,6 +696,20 @@ pub fn list_thread_read_grants_request(window: v1::Window) -> v1::ListThreadRead
 pub fn list_tab_bindings_request(window: v1::Window) -> v1::ListTabBindingsRequest {
     v1::ListTabBindingsRequest {
         window: Some(window),
+    }
+}
+
+pub fn list_scheduled_tasks_request(
+    window: v1::Window,
+    project_id: Option<String>,
+    scheduled_task_id: Option<String>,
+    enabled_only: Option<bool>,
+) -> v1::ListScheduledTasksRequest {
+    v1::ListScheduledTasksRequest {
+        window: Some(window),
+        project_id,
+        scheduled_task_id,
+        enabled_only,
     }
 }
 

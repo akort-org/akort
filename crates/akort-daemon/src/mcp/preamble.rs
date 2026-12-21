@@ -1161,7 +1161,8 @@ fn classify_event(
         | Change::Environment(_)
         | Change::ConnectionRoute(_)
         | Change::RecoveryBatch(_)
-        | Change::RecoveryLead(_) => None,
+        | Change::RecoveryLead(_)
+        | Change::ScheduledTask(_) => None,
     }
 }
 

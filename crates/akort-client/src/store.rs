@@ -12,9 +12,9 @@ use crate::client::{
     docs_list_stale_request, docs_read_request, docs_search_request, fetch_artifact_request,
     get_model_approval_policy_request, get_update_status_request, list_account_sources_request,
     list_changes_request, list_hunks_request, list_import_items_request, list_markers_request,
-    list_pr_checks_request, list_review_guide_request, list_tab_bindings_request,
-    list_thread_read_grants_request, list_threads_request, list_transcript_bounded_request,
-    mint_bridge_token_request, upload_artifact_request,
+    list_pr_checks_request, list_review_guide_request, list_scheduled_tasks_request,
+    list_tab_bindings_request, list_thread_read_grants_request, list_threads_request,
+    list_transcript_bounded_request, mint_bridge_token_request, upload_artifact_request,
 };
 use crate::command::Command;
 use crate::outbox::{
@@ -221,6 +221,7 @@ pub struct StoreSnapshot {
     pub pr_changes: Arc<BTreeMap<String, v1::ChangedFile>>,
     pub pr_hunks: Arc<BTreeMap<String, v1::Hunk>>,
     pub markers: Arc<BTreeMap<String, v1::Marker>>,
+    pub scheduled_tasks: Arc<BTreeMap<String, v1::ScheduledTask>>,
     /// PRs whose cached guide a delta invalidated; a global `guides` entry in `stale` covers every PR.
     pub stale_pr_guides: Arc<BTreeSet<String>>,
     /// Peer rows refused by a Wave 4 validator or byte budget; the stream keeps flowing.
@@ -301,6 +302,8 @@ const MAX_PR_HUNKS: usize = 16384;
 const MAX_PR_HUNK_ROW_BYTES: usize = 2 * 1024;
 const MAX_MARKERS: usize = 8192;
 const MAX_MARKER_ROW_BYTES: usize = 2 * 1024;
+pub const MAX_SCHEDULED_TASKS: usize = 1024;
+pub const MAX_SCHEDULED_TASK_ROW_BYTES: usize = akort_proto::MAX_SCHEDULE_TASK_RECORD_BYTES;
 pub const MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_REQUESTS_RESIDENCY: usize = 1024;
@@ -997,6 +1000,83 @@ scoped_row!(
         require_text("label", &marker.label)
     }
 );
+
+pub fn estimate_scheduled_task_row_bytes(task: &v1::ScheduledTask) -> usize {
+    let trigger_bytes =
+        task.trigger
+            .as_ref()
+            .and_then(|t| t.kind.as_ref())
+            .map_or(0, |k| match k {
+                v1::scheduled_task_trigger::Kind::Interval(_) => 8,
+                v1::scheduled_task_trigger::Kind::FixedTime(ft) => {
+                    ft.time_of_day.len()
+                        + ft.timezone.len()
+                        + ft.weekdays.len().saturating_mul(std::mem::size_of::<u32>())
+                }
+                v1::scheduled_task_trigger::Kind::Cron(c) => c.expression.len() + c.timezone.len(),
+                v1::scheduled_task_trigger::Kind::Once(_) => 8,
+            });
+    std::mem::size_of::<v1::ScheduledTask>()
+        + task.id.len()
+        + task.project_id.len()
+        + opt_bytes(&task.bound_mission_id)
+        + task.title.len()
+        + task.prompt.len()
+        + trigger_bytes
+        + opt_bytes(&task.last_run_mission_id)
+        + opt_bytes(&task.last_error)
+        + task.client_request_id.len()
+}
+
+impl BoundedRow for v1::ScheduledTask {
+    type Key = String;
+    const KIND: &'static str = "scheduled_task";
+    const MAX_ROWS: usize = MAX_SCHEDULED_TASKS;
+    const MAX_ROW_BYTES: usize = MAX_SCHEDULED_TASK_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(&self.id).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        self.revision
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_scheduled_task_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        require_text("id", &self.id)?;
+        require_text("title", &self.title)?;
+        require_text("prompt", &self.prompt)?;
+        let trigger = self.trigger.as_ref().ok_or_else(|| {
+            ClientError::InvalidArgument("scheduled_task trigger is required".into())
+        })?;
+        let kind = trigger.kind.as_ref().ok_or_else(|| {
+            ClientError::InvalidArgument("scheduled_task trigger.kind is required".into())
+        })?;
+        if let v1::scheduled_task_trigger::Kind::FixedTime(ft) = kind
+            && ft.weekdays.len() > akort_proto::MAX_SCHEDULE_WEEKDAYS
+        {
+            return Err(ClientError::InvalidArgument(format!(
+                "fixed_time trigger has {} weekdays; maximum is {}",
+                ft.weekdays.len(),
+                akort_proto::MAX_SCHEDULE_WEEKDAYS
+            )));
+        }
+        akort_proto::require_enum::<v1::ScheduledTaskRunStatus>(
+            "scheduled_task.last_run_status",
+            self.last_run_status,
+        )?;
+        crate::command::validate_scheduled_task_trigger(Some(trigger))
+    }
+}
+
+impl ScopedRow for v1::ScheduledTask {
+    fn scope_id(&self) -> &str {
+        &self.project_id
+    }
+    fn select(view: &mut StoreSnapshot) -> &mut RowMap<Self> {
+        &mut view.scheduled_tasks
+    }
+}
 
 /// The one admission check for a Wave 4 row: map key, wire validator, then in-memory byte budget.
 fn check_row<T: BoundedRow>(row: &T) -> Result<(), ClientError> {
@@ -2166,6 +2246,15 @@ impl StoreSnapshot {
                 Arc::make_mut(&mut self.recovery_leads)
                     .insert((l.recovery_id.clone(), l.lead_id.clone()), l);
             }
+            Change::ScheduledTask(task) => {
+                if let Err(error) = check_row(&task) {
+                    self.rejected_malformed_events =
+                        self.rejected_malformed_events.saturating_add(1);
+                    self.mark_stale("scheduled_tasks");
+                    return Err(error);
+                }
+                upsert_admitted(&mut self.scheduled_tasks, task);
+            }
             Change::Deleted(r) => self.delete(&r),
             Change::Invalidated(r) if matches!(r.kind.as_str(), "guides" | "guide") => {
                 if r.id.is_empty() {
@@ -2435,6 +2524,7 @@ impl StoreSnapshot {
             }
             "pr_hunk" | "pr_hunks" | "hunk" | "hunks" => remove(&mut self.pr_hunks, &r.id),
             "marker" | "markers" => remove(&mut self.markers, &r.id),
+            "scheduled_task" | "scheduled_tasks" => remove(&mut self.scheduled_tasks, &r.id),
             "update_status" | "update" => {
                 if self.update_status.is_some() {
                     self.update_status = None;
@@ -2535,6 +2625,9 @@ impl StoreSnapshot {
             }
             "connection_route" | "routes" => {
                 at_least(self.connection_routes.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
+            "scheduled_task" | "scheduled_tasks" => {
+                at_least(self.scheduled_tasks.get(&r.id).map(|x| x.revision))
             }
             // SQL-only Wave 4 entities (account sources, read grants, design gates/artifacts, tab bindings, update status,
             // imports, guides, model approval policies) emit no SyncEvents delta, so they settle on Completed here.
@@ -3137,6 +3230,7 @@ enum Loaded {
     PrChanges(ScopedRows<v1::ChangedFile>),
     PrHunks(ScopedRows<v1::Hunk>),
     Markers(ScopedRows<v1::Marker>),
+    ScheduledTasks(ScopedRows<v1::ScheduledTask>, Option<v1::Cursor>),
 }
 
 /// One listing of a scoped collection: `scope` is the PR, file or thread id the interest targets, if any.
@@ -3198,6 +3292,234 @@ async fn list_all_pages<T: BoundedRow, Resp>(
     Ok((listed, first_at.into_inner()))
 }
 
+const MAX_SCHEDULED_TASK_WATERMARK_ENTRIES: usize = MAX_SCHEDULED_TASKS * 2;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ScheduledTasksFilter<'a> {
+    project_id: Option<&'a str>,
+    prefix: Option<&'a str>,
+    scheduled_task_id: Option<&'a str>,
+}
+
+impl<'a> ScheduledTasksFilter<'a> {
+    fn from_spec(spec: &'a InterestSpec) -> Option<Self> {
+        if !matches!(
+            spec.collection,
+            Collection::All | Collection::ScheduledTasks
+        ) {
+            return None;
+        }
+        if spec
+            .target
+            .mission_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || spec
+                .target
+                .node_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            || spec
+                .target
+                .thread_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            || spec
+                .target
+                .turn_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        Some(Self {
+            project_id: spec.target.project_id.as_deref().filter(|s| !s.is_empty()),
+            prefix: (!spec.filter.is_empty()).then_some(spec.filter.as_str()),
+            scheduled_task_id: spec.target.entity_id.as_deref().filter(|s| !s.is_empty()),
+        })
+    }
+
+    fn is_covering(&self) -> bool {
+        self.prefix.is_none() && self.scheduled_task_id.is_none()
+    }
+
+    fn matches(&self, task: &v1::ScheduledTask) -> bool {
+        self.project_id.is_none_or(|p| task.project_id == p)
+            && self.prefix.is_none_or(|pfx| task.id.starts_with(pfx))
+            && self.scheduled_task_id.is_none_or(|id| task.id == id)
+    }
+
+    fn to_owned(self) -> OwnedScheduledTasksFilter {
+        OwnedScheduledTasksFilter {
+            project_id: self.project_id.map(str::to_owned),
+            prefix: self.prefix.map(str::to_owned),
+            scheduled_task_id: self.scheduled_task_id.map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OwnedScheduledTasksFilter {
+    project_id: Option<String>,
+    prefix: Option<String>,
+    scheduled_task_id: Option<String>,
+}
+
+impl OwnedScheduledTasksFilter {
+    fn matches(&self, task: &v1::ScheduledTask) -> bool {
+        self.project_id
+            .as_deref()
+            .is_none_or(|p| task.project_id == p)
+            && self
+                .prefix
+                .as_deref()
+                .is_none_or(|pfx| task.id.starts_with(pfx))
+            && self
+                .scheduled_task_id
+                .as_deref()
+                .is_none_or(|id| task.id == id)
+    }
+}
+
+fn covers_scheduled_tasks(spec: &InterestSpec) -> Option<Option<&str>> {
+    let filter = ScheduledTasksFilter::from_spec(spec)?;
+    filter.is_covering().then_some(filter.project_id)
+}
+
+fn trim_cursor_map<K: Ord + Clone>(map: &mut BTreeMap<K, u64>) {
+    while map.len() > MAX_SCHEDULED_TASK_WATERMARK_ENTRIES {
+        let oldest = map
+            .iter()
+            .min_by_key(|&(_, &cursor)| cursor)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest else { break };
+        map.remove(&key);
+    }
+}
+
+#[derive(Default)]
+struct ScheduledTasksWatermark {
+    epoch: String,
+    global_cursor: Option<u64>,
+    scoped_cursors: BTreeMap<String, u64>,
+    filtered_cursors: BTreeMap<OwnedScheduledTasksFilter, u64>,
+    last_event_gen: u64,
+    deleted_at: BTreeMap<String, u64>,
+    upserted_at: BTreeMap<String, u64>,
+}
+
+impl ScheduledTasksWatermark {
+    fn observe_epoch(&mut self, epoch: &str) {
+        if epoch.is_empty() {
+            return;
+        }
+        if self.epoch.is_empty() {
+            self.epoch = epoch.to_owned();
+        } else if self.epoch != epoch {
+            self.epoch = epoch.to_owned();
+            self.global_cursor = None;
+            self.scoped_cursors.clear();
+            self.filtered_cursors.clear();
+            self.deleted_at.clear();
+            self.upserted_at.clear();
+        }
+    }
+
+    fn advance_filtered_cursor(&mut self, filter: ScheduledTasksFilter<'_>, cursor: u64) {
+        if cursor == 0 || filter.is_covering() {
+            return;
+        }
+        let key = filter.to_owned();
+        let entry = self.filtered_cursors.entry(key).or_insert(0);
+        *entry = (*entry).max(cursor);
+        trim_cursor_map(&mut self.filtered_cursors);
+    }
+
+    fn has_newer_filtered_cursor(&self, task: &v1::ScheduledTask, at_cursor: u64) -> bool {
+        self.filtered_cursors
+            .iter()
+            .any(|(filter, &cursor)| cursor > at_cursor && filter.matches(task))
+    }
+
+    fn advance_cursor(&mut self, scope: Option<&str>, cursor: u64) {
+        if cursor == 0 {
+            return;
+        }
+        match scope {
+            None => {
+                self.global_cursor = Some(self.global_cursor.map_or(cursor, |c| c.max(cursor)));
+            }
+            Some(project_id) => {
+                let entry = self
+                    .scoped_cursors
+                    .entry(project_id.to_owned())
+                    .or_insert(0);
+                *entry = (*entry).max(cursor);
+            }
+        }
+    }
+
+    fn note_upsert(&mut self, id: &str, cursor: Option<u64>, generation: u64) {
+        self.last_event_gen = self.last_event_gen.max(generation);
+        if let Some(cursor) = cursor.filter(|&c| c > 0) {
+            if self.deleted_at.get(id).is_some_and(|&del_c| del_c > cursor)
+                || self.upserted_at.get(id).is_some_and(|&up_c| up_c > cursor)
+            {
+                return;
+            }
+            self.deleted_at.remove(id);
+            self.upserted_at.insert(id.to_owned(), cursor);
+            trim_cursor_map(&mut self.upserted_at);
+        }
+    }
+
+    fn note_delete(&mut self, id: &str, cursor: Option<u64>, generation: u64) {
+        self.last_event_gen = self.last_event_gen.max(generation);
+        if let Some(cursor) = cursor.filter(|&c| c > 0) {
+            if self.deleted_at.get(id).is_some_and(|&del_c| del_c > cursor)
+                || self.upserted_at.get(id).is_some_and(|&up_c| up_c > cursor)
+            {
+                return;
+            }
+            self.upserted_at.remove(id);
+            self.deleted_at.insert(id.to_owned(), cursor);
+            trim_cursor_map(&mut self.deleted_at);
+        }
+    }
+
+    fn note_listed_row(&mut self, id: &str, cursor: u64) {
+        if cursor == 0 {
+            return;
+        }
+        if self
+            .deleted_at
+            .get(id)
+            .is_some_and(|&del_c| del_c >= cursor)
+            || self.upserted_at.get(id).is_some_and(|&up_c| up_c > cursor)
+        {
+            return;
+        }
+        self.deleted_at.remove(id);
+        self.upserted_at.insert(id.to_owned(), cursor);
+        trim_cursor_map(&mut self.upserted_at);
+    }
+
+    fn covering_cursor(&self, scope: Option<&str>) -> Option<u64> {
+        match scope {
+            None => self.global_cursor,
+            Some(project_id) => match (
+                self.global_cursor,
+                self.scoped_cursors.get(project_id).copied(),
+            ) {
+                (Some(g), Some(s)) => Some(g.max(s)),
+                (Some(g), None) => Some(g),
+                (None, Some(s)) => Some(s),
+                (None, None) => None,
+            },
+        }
+    }
+}
+
 struct State {
     view: StoreSnapshot,
     table: InterestTable,
@@ -3210,6 +3532,7 @@ struct State {
     refresh_scoped_latest: BTreeMap<String, u64>,
     /// Refresh generation issued when an id-less guide invalidation arrived; older in-flight guide reads cannot land.
     global_guide_invalidated_gen: u64,
+    scheduled_tasks_watermark: ScheduledTasksWatermark,
 }
 
 impl State {
@@ -3349,7 +3672,259 @@ impl State {
         }
     }
 
+    fn live_scheduled_tasks_cursor(&self, scope: Option<&str>) -> Option<u64> {
+        let mut best = self.scheduled_tasks_watermark.covering_cursor(scope);
+        for status in self.table.statuses() {
+            if status.phase != crate::sync::InterestPhase::Live {
+                continue;
+            }
+            let Some(applied) = status.applied_cursor.filter(|&c| c > 0) else {
+                continue;
+            };
+            let Some(interest_scope) = self
+                .table
+                .spec(&status.interest_id)
+                .and_then(covers_scheduled_tasks)
+            else {
+                continue;
+            };
+            if interest_scope.is_none() || interest_scope == scope {
+                best = Some(best.map_or(applied, |c| c.max(applied)));
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_scheduled_tasks_listing(
+        &mut self,
+        interest_id: &str,
+        filter: Option<ScheduledTasksFilter<'_>>,
+        unscoped: bool,
+        generation: u64,
+        start_epoch: Option<&str>,
+        at: Option<&v1::Cursor>,
+        listed: ScopedRows<v1::ScheduledTask>,
+    ) {
+        let ScopedRows {
+            rows,
+            scope,
+            complete,
+        } = listed;
+        let project_filter = filter.and_then(|f| f.project_id).or(scope.as_deref());
+        let is_covering = filter.is_some_and(|f| f.is_covering());
+        let mut cursor_pos: Option<u64> = None;
+        if let Some(at_cursor) = at {
+            let at_epoch = at_cursor.stream_epoch.as_str();
+            if !at_epoch.is_empty() {
+                let current_epoch = self.table.epoch().filter(|e| !e.is_empty()).or((!self
+                    .scheduled_tasks_watermark
+                    .epoch
+                    .is_empty())
+                .then_some(self.scheduled_tasks_watermark.epoch.as_str()));
+                if let Some(live_epoch) = current_epoch
+                    && live_epoch != at_epoch
+                {
+                    if start_epoch == Some(at_epoch) {
+                        return;
+                    }
+                    self.scheduled_tasks_watermark.observe_epoch(at_epoch);
+                } else {
+                    self.scheduled_tasks_watermark.observe_epoch(at_epoch);
+                }
+            }
+            if at_cursor.cursor > 0 || !at_epoch.is_empty() {
+                cursor_pos = Some(at_cursor.cursor);
+            }
+        }
+
+        if let Some(at_cursor) = cursor_pos {
+            let covering = self.live_scheduled_tasks_cursor(project_filter);
+            if covering.is_some_and(|committed| at_cursor < committed) {
+                return;
+            }
+            let accepted = match (is_covering, project_filter) {
+                (true, Some(scope_id)) => {
+                    self.accept_scope("scheduled_tasks", scope_id, generation)
+                }
+                (true, None) => {
+                    self.accept_listing("scheduled_tasks", interest_id, unscoped, generation)
+                }
+                (false, _) => {
+                    self.accept_listing("scheduled_tasks", interest_id, false, generation)
+                }
+            };
+            if !accepted {
+                return;
+            }
+
+            let mut admitted = admit_rows(rows, &mut self.view.rejected_malformed_events);
+            if let Some(scope_id) = project_filter {
+                let before = admitted.len();
+                admitted.retain(|row| row.scope_id() == scope_id);
+                self.view.rejected_malformed_events = self
+                    .view
+                    .rejected_malformed_events
+                    .saturating_add((before - admitted.len()) as u64);
+            }
+            let incoming = collect_rows(admitted);
+
+            let allow_prune = complete
+                && filter.is_some_and(|f| {
+                    f.project_id.is_some()
+                        || f.prefix.is_some()
+                        || f.scheduled_task_id.is_some()
+                        || (unscoped && !self.has_newer_scoped("scheduled_tasks", generation))
+                });
+            if allow_prune && let Some(filter) = filter {
+                let drop_ids: Vec<String> = self
+                    .view
+                    .scheduled_tasks
+                    .iter()
+                    .filter(|(id, existing)| {
+                        if !filter.matches(existing) || incoming.contains_key(*id) {
+                            return false;
+                        }
+                        if self
+                            .scheduled_tasks_watermark
+                            .upserted_at
+                            .get(*id)
+                            .is_some_and(|&up_c| up_c > at_cursor)
+                        {
+                            return false;
+                        }
+                        if filter.project_id.is_none()
+                            && self
+                                .live_scheduled_tasks_cursor(Some(&existing.project_id))
+                                .is_some_and(|c| c > at_cursor)
+                        {
+                            return false;
+                        }
+                        if self
+                            .scheduled_tasks_watermark
+                            .has_newer_filtered_cursor(existing, at_cursor)
+                        {
+                            return false;
+                        }
+                        true
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if !drop_ids.is_empty() {
+                    let map = Arc::make_mut(&mut self.view.scheduled_tasks);
+                    for id in &drop_ids {
+                        map.remove(id);
+                    }
+                    for id in drop_ids {
+                        self.scheduled_tasks_watermark.note_delete(
+                            &id,
+                            Some(at_cursor),
+                            generation,
+                        );
+                    }
+                }
+            }
+
+            for (id, row) in incoming {
+                if self
+                    .scheduled_tasks_watermark
+                    .deleted_at
+                    .get(&id)
+                    .is_some_and(|&del_c| del_c >= at_cursor)
+                {
+                    continue;
+                }
+                if project_filter.is_none()
+                    && self
+                        .live_scheduled_tasks_cursor(Some(&row.project_id))
+                        .is_some_and(|c| c > at_cursor)
+                {
+                    continue;
+                }
+                if self
+                    .scheduled_tasks_watermark
+                    .has_newer_filtered_cursor(&row, at_cursor)
+                {
+                    continue;
+                }
+                if self
+                    .scheduled_tasks_watermark
+                    .upserted_at
+                    .get(&id)
+                    .is_some_and(|&up_c| up_c > at_cursor)
+                {
+                    continue;
+                }
+                upsert_admitted(&mut self.view.scheduled_tasks, row);
+                self.scheduled_tasks_watermark
+                    .note_listed_row(&id, at_cursor);
+            }
+
+            if allow_prune {
+                if is_covering {
+                    self.scheduled_tasks_watermark
+                        .advance_cursor(project_filter, at_cursor);
+                } else if let Some(filter) = filter {
+                    self.scheduled_tasks_watermark
+                        .advance_filtered_cursor(filter, at_cursor);
+                }
+            }
+            return;
+        }
+
+        if generation < self.scheduled_tasks_watermark.last_event_gen {
+            return;
+        }
+        let accepted = match (is_covering, project_filter) {
+            (true, Some(scope_id)) => self.accept_scope("scheduled_tasks", scope_id, generation),
+            (true, None) => {
+                self.accept_listing("scheduled_tasks", interest_id, unscoped, generation)
+            }
+            (false, _) => self.accept_listing("scheduled_tasks", interest_id, false, generation),
+        };
+        if !accepted {
+            return;
+        }
+        let mut admitted = admit_rows(rows, &mut self.view.rejected_malformed_events);
+        if let Some(scope_id) = project_filter {
+            let before = admitted.len();
+            admitted.retain(|row| row.scope_id() == scope_id);
+            self.view.rejected_malformed_events = self
+                .view
+                .rejected_malformed_events
+                .saturating_add((before - admitted.len()) as u64);
+        }
+        let incoming = collect_rows(admitted);
+        let allow_prune = complete
+            && filter.is_some_and(|f| {
+                f.project_id.is_some() || !self.has_newer_scoped("scheduled_tasks", generation)
+            });
+        if allow_prune && let Some(filter) = filter {
+            let drop_ids: Vec<String> = self
+                .view
+                .scheduled_tasks
+                .iter()
+                .filter(|(id, existing)| filter.matches(existing) && !incoming.contains_key(*id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !drop_ids.is_empty() {
+                let map = Arc::make_mut(&mut self.view.scheduled_tasks);
+                for id in drop_ids {
+                    map.remove(&id);
+                }
+            }
+        }
+        for (_, row) in incoming {
+            upsert_admitted(&mut self.view.scheduled_tasks, row);
+        }
+    }
+
+    #[cfg(test)]
     fn apply_event(&mut self, event: v1::Event) {
+        self.apply_event_at(event, None);
+    }
+
+    fn apply_event_at(&mut self, event: v1::Event, cursor: Option<u64>) {
         let Some(change) = event.change else { return };
         if let Some(id) = event.client_request_id.as_deref()
             && !matches!(change, Change::Receipt(_))
@@ -3364,8 +3939,29 @@ impl State {
         {
             self.note_guide_invalidation(&r.id);
         }
+        let sched_event = match &change {
+            Change::ScheduledTask(task) => Some((true, task.id.clone())),
+            Change::Deleted(r)
+                if matches!(r.kind.as_str(), "scheduled_task" | "scheduled_tasks") =>
+            {
+                Some((false, r.id.clone()))
+            }
+            _ => None,
+        };
         // A refused row is counted and marked stale on the view; the stream keeps applying.
-        let _ = self.view.apply_change_with_seen(change, &mut self.seen);
+        let applied = self.view.apply_change_with_seen(change, &mut self.seen);
+        if applied.is_ok()
+            && let Some((is_upsert, id)) = sched_event
+        {
+            let gen_now = self.begin_refresh();
+            if is_upsert {
+                self.scheduled_tasks_watermark
+                    .note_upsert(&id, cursor, gen_now);
+            } else {
+                self.scheduled_tasks_watermark
+                    .note_delete(&id, cursor, gen_now);
+            }
+        }
     }
 }
 
@@ -3422,6 +4018,7 @@ impl AkortStore {
                     refresh_applied: BTreeMap::new(),
                     refresh_scoped_latest: BTreeMap::new(),
                     global_guide_invalidated_gen: 0,
+                    scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
                 }),
                 scope,
                 published: RwLock::new(Arc::new(view)),
@@ -5166,6 +5763,121 @@ impl AkortStore {
         ))
     }
 
+    pub fn upsert_scheduled_task(&self, req: v1::UpsertScheduledTaskRequest) -> Rpc<v1::Receipt> {
+        let existing_rev = req
+            .scheduled_task_id
+            .as_deref()
+            .and_then(|id| self.snapshot().scheduled_tasks.get(id).map(|t| t.revision))
+            .unwrap_or(0);
+        let mut target = self.target();
+        if target.project_id.is_none() {
+            target.project_id = req.project_id.clone();
+        }
+        if target.entity_id.is_none() {
+            target.entity_id = req.scheduled_task_id.clone();
+        }
+        let fallback_meta = self.meta(target, existing_rev);
+        self.submit_built(Command::upsert_scheduled_task(req, fallback_meta))
+    }
+
+    pub fn list_scheduled_tasks(
+        &self,
+        req: v1::ListScheduledTasksRequest,
+    ) -> Rpc<v1::ListScheduledTasksResponse> {
+        self.inner.client.list_scheduled_tasks(req)
+    }
+
+    pub fn refresh_scheduled_tasks(
+        &self,
+        project_id: Option<&str>,
+    ) -> Rpc<PagedList<v1::ScheduledTask>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        let scope = scope_of(project_id);
+        let project_filter = scope.clone();
+        Box::pin(async move {
+            let (generation, start_epoch) = {
+                let mut state = inner.state.lock();
+                (
+                    state.begin_refresh(),
+                    state.table.epoch().map(str::to_owned),
+                )
+            };
+            let client = inner.client.clone();
+            let (listed, first_at) = list_all_pages(
+                None,
+                |token, size| {
+                    client.list_scheduled_tasks(list_scheduled_tasks_request(
+                        window(token, size),
+                        project_filter.clone(),
+                        None,
+                        None,
+                    ))
+                },
+                |r: v1::ListScheduledTasksResponse| (r.rows, r.page, r.at),
+            )
+            .await?;
+            let mut state = inner.state.lock();
+            let filter = ScheduledTasksFilter {
+                project_id: scope.as_deref(),
+                prefix: None,
+                scheduled_task_id: None,
+            };
+            state.install_scheduled_tasks_listing(
+                "scheduled_tasks",
+                Some(filter),
+                scope.is_none(),
+                generation,
+                start_epoch.as_deref(),
+                first_at.as_ref(),
+                ScopedRows::new(
+                    PagedList {
+                        rows: listed.rows.clone(),
+                        complete: listed.complete,
+                        next_page_token: listed.next_page_token.clone(),
+                    },
+                    scope.clone(),
+                ),
+            );
+            inner.publish(&mut state);
+            Ok(listed)
+        })
+    }
+
+    pub fn delete_scheduled_task(&self, scheduled_task_id: impl Into<String>) -> Rpc<v1::Receipt> {
+        let id = scheduled_task_id.into();
+        let revision = self
+            .snapshot()
+            .scheduled_tasks
+            .get(&id)
+            .map_or(0, |t| t.revision);
+        let target = v1::Target {
+            entity_id: Some(id.clone()),
+            ..self.target()
+        };
+        self.submit_built(Command::delete_scheduled_task(
+            self.meta(target, revision),
+            id,
+        ))
+    }
+
+    pub fn run_scheduled_task_now(&self, scheduled_task_id: impl Into<String>) -> Rpc<v1::Receipt> {
+        let id = scheduled_task_id.into();
+        let revision = self
+            .snapshot()
+            .scheduled_tasks
+            .get(&id)
+            .map_or(0, |t| t.revision);
+        let target = v1::Target {
+            entity_id: Some(id.clone()),
+            ..self.target()
+        };
+        self.submit_built(Command::run_scheduled_task_now(
+            self.meta(target, revision),
+            id,
+        ))
+    }
+
     pub fn adopt_agent(&self, node_id: &str, agent_id: &str) -> Rpc<v1::Receipt> {
         let (target, revision) = self.node_target(node_id);
         self.submit_built(Command::adopt_agent(self.meta(target, revision), agent_id))
@@ -6175,6 +6887,9 @@ impl Inner {
         let actions = {
             let mut state = self.state.lock();
             let actions = state.table.on_frame(frame);
+            if let Some(ep) = state.table.epoch().map(str::to_owned) {
+                state.scheduled_tasks_watermark.observe_epoch(&ep);
+            }
             if actions.is_empty() {
                 self.publish(&mut state);
             }
@@ -6208,8 +6923,18 @@ impl Inner {
                     if !state.table.is_current(&interest_id, generation) {
                         return;
                     }
+                    let sched_scope = state
+                        .table
+                        .spec(&interest_id)
+                        .and_then(covers_scheduled_tasks)
+                        .map(|s| s.map(str::to_owned));
                     for event in events {
-                        state.apply_event(event);
+                        state.apply_event_at(event, Some(cursor));
+                    }
+                    if let Some(scope) = sched_scope {
+                        state
+                            .scheduled_tasks_watermark
+                            .advance_cursor(scope.as_deref(), cursor);
                     }
                     self.publish(&mut state);
                 }
@@ -6271,7 +6996,7 @@ impl Inner {
             ]
             .iter()
             .all(|scope| scope.is_none());
-        let loaded = match self.fetch(&spec, cut, epoch).await {
+        let loaded = match self.fetch(&spec, cut, epoch.clone()).await {
             Ok(loaded) => loaded,
             Err(_) => {
                 let frame = self.state.lock().table.rebase(&interest_id);
@@ -6284,8 +7009,9 @@ impl Inner {
         let cursor = {
             let mut state = self.state.lock();
             let (rows, at) = loaded;
-            if let Some(epoch) = at.as_ref().map(|c| c.stream_epoch.clone()) {
-                state.table.observe_epoch(&epoch);
+            if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
+                state.table.observe_epoch(&ep);
+                state.scheduled_tasks_watermark.observe_epoch(&ep);
             }
             let Some(SyncAction::Apply { cursor, events, .. }) =
                 state.table.snapshot_installed(&interest_id, generation)
@@ -6462,10 +7188,36 @@ impl Inner {
                         generation_fetch,
                         listed,
                     ),
+                    Loaded::ScheduledTasks(listed, list_at) => {
+                        let filter = ScheduledTasksFilter::from_spec(&spec);
+                        let effective_at = list_at
+                            .filter(|c| c.cursor > 0 || !c.stream_epoch.is_empty())
+                            .or_else(|| {
+                                (cut > 0).then(|| v1::Cursor {
+                                    environment_id: String::new(),
+                                    stream_epoch: epoch.clone().unwrap_or_default(),
+                                    cursor: cut,
+                                })
+                            });
+                        state.install_scheduled_tasks_listing(
+                            &interest_id,
+                            filter,
+                            unscoped,
+                            generation_fetch,
+                            epoch.as_deref(),
+                            effective_at.as_ref(),
+                            listed,
+                        );
+                    }
                 }
             }
             for event in events {
-                state.apply_event(event);
+                state.apply_event_at(event, Some(cursor));
+            }
+            if let Some(scope) = covers_scheduled_tasks(&spec) {
+                state
+                    .scheduled_tasks_watermark
+                    .advance_cursor(scope, cursor);
             }
             self.publish(&mut state);
             cursor
@@ -6514,6 +7266,7 @@ impl Inner {
                 Collection::Routing,
                 Collection::Environments,
                 Collection::Recovery,
+                Collection::ScheduledTasks,
             ],
             other => vec![other],
         };
@@ -6908,6 +7661,32 @@ impl Inner {
                     at = first_at.or(at);
                     rows.push(Loaded::Markers(ScopedRows::new(listed, scope)));
                 }
+                Collection::ScheduledTasks => {
+                    let scope = scope_of(target.project_id.as_deref());
+                    let scheduled_task_id = scope_of(target.entity_id.as_deref());
+                    if let Some((listed, first_at)) = optional(
+                        list_all_pages(
+                            None,
+                            |token, size| {
+                                let window = with_page(fwd(), token, size).unwrap_or_default();
+                                client.list_scheduled_tasks(list_scheduled_tasks_request(
+                                    window,
+                                    scope.clone(),
+                                    scheduled_task_id.clone(),
+                                    None,
+                                ))
+                            },
+                            |r: v1::ListScheduledTasksResponse| (r.rows, r.page, r.at),
+                        )
+                        .await,
+                    )? {
+                        at = first_at.clone().or(at);
+                        rows.push(Loaded::ScheduledTasks(
+                            ScopedRows::new(listed, scope),
+                            first_at,
+                        ));
+                    }
+                }
                 Collection::Receipts | Collection::All => {}
             }
         }
@@ -6996,6 +7775,7 @@ mod tests {
             refresh_applied: BTreeMap::new(),
             refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
+            scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
         };
         let summary = |cost| v1::MissionRoiSummary {
             observed_cost_micros: cost,
@@ -8175,6 +8955,7 @@ mod tests {
             refresh_applied: BTreeMap::new(),
             refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
+            scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
         };
         let older = state.begin_refresh();
         let newer = state.begin_refresh();
@@ -8462,6 +9243,7 @@ mod tests {
             refresh_applied: BTreeMap::new(),
             refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
+            scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
         }
     }
 
@@ -8980,5 +9762,50 @@ mod tests {
                 .is_err()
         );
         assert!(store.snapshot().pending.is_empty());
+    }
+
+    #[test]
+    fn scheduled_task_row_budget_matches_proto_limits_and_accounts_for_weekdays() {
+        assert_eq!(
+            MAX_SCHEDULED_TASK_ROW_BYTES,
+            akort_proto::MAX_SCHEDULE_TASK_RECORD_BYTES
+        );
+        let mut base = v1::ScheduledTask {
+            id: "sched-0001".into(),
+            project_id: "proj-0001".into(),
+            bound_mission_id: Some("mission-0001".into()),
+            title: "t".repeat(akort_proto::MAX_SCHEDULE_TITLE_BYTES),
+            prompt: "p".repeat(akort_proto::MAX_SCHEDULE_PROMPT_BYTES),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::FixedTime(
+                    v1::FixedTimeTrigger {
+                        time_of_day: "09:30".into(),
+                        weekdays: vec![],
+                        timezone: "z".repeat(akort_proto::MAX_SCHEDULE_TIMEZONE_BYTES),
+                    },
+                )),
+            }),
+            enabled: true,
+            last_run_status: Some(v1::ScheduledTaskRunStatus::Failed as i32),
+            last_run_mission_id: Some("mission-0002".into()),
+            last_error: Some("e".repeat(akort_proto::MAX_SCHEDULE_ERROR_BYTES)),
+            client_request_id: "0195f2c0-0000-7000-8000-000000000001".into(),
+            revision: 1,
+            ..Default::default()
+        };
+        let without_weekdays = estimate_scheduled_task_row_bytes(&base);
+        base.trigger = Some(v1::ScheduledTaskTrigger {
+            kind: Some(v1::scheduled_task_trigger::Kind::FixedTime(
+                v1::FixedTimeTrigger {
+                    time_of_day: "09:30".into(),
+                    weekdays: vec![0, 1, 2, 3, 4, 5, 6],
+                    timezone: "z".repeat(akort_proto::MAX_SCHEDULE_TIMEZONE_BYTES),
+                },
+            )),
+        });
+        let with_weekdays = estimate_scheduled_task_row_bytes(&base);
+        assert_eq!(with_weekdays - without_weekdays, 7 * 4);
+        assert!(with_weekdays <= MAX_SCHEDULED_TASK_ROW_BYTES);
+        check_row(&base).expect("max-size fixed-time task passes admission");
     }
 }

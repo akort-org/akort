@@ -23,6 +23,7 @@ pub mod pr_sync;
 pub mod process;
 pub mod remote;
 pub mod routing;
+pub mod scheduled_tasks;
 pub mod scheduler;
 pub mod server;
 pub mod staging;
@@ -66,6 +67,7 @@ pub fn router_with(
     use v1::plan_service_server::PlanServiceServer;
     use v1::pr_service_server::PrServiceServer;
     use v1::routing_service_server::RoutingServiceServer;
+    use v1::schedule_service_server::ScheduleServiceServer;
     use v1::search_service_server::SearchServiceServer;
     use v1::tree_service_server::TreeServiceServer;
     use v1::update_service_server::UpdateServiceServer;
@@ -90,6 +92,7 @@ pub fn router_with(
         )
         .add_service(BrowserServiceServer::from_arc(service.clone()))
         .add_service(UpdateServiceServer::from_arc(service.clone()))
+        .add_service(ScheduleServiceServer::from_arc(service.clone()))
         .add_service(mesh)
         .add_service(EventStreamServiceServer::from_arc(service))
 }

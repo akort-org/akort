@@ -608,6 +608,48 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "arguments": {}
             }),
         ),
+        M::ScheduleTask => object(
+            &[],
+            json!({
+                "scheduled_task_id": {},
+                "project_id": {},
+                "title": {},
+                "prompt": {},
+                "schedule": object(
+                    &["type"],
+                    json!({
+                        "type": choice(&["interval", "fixed_time", "cron", "once"]),
+                        "every_ms": integer(),
+                        "time_of_day": {},
+                        "weekdays": { "type": "array", "items": integer() },
+                        "timezone": {},
+                        "expression": {},
+                        "run_at_ms": integer()
+                    })
+                ),
+                "enabled": { "type": "boolean" },
+                "bind_to_current_thread": { "type": "boolean" },
+                "fresh_session": { "type": "boolean" },
+                "max_iterations": {},
+                "clear_max_iterations": { "type": "boolean" },
+                "client_request_id": {}
+            }),
+        ),
+        M::ListScheduledTasks => object(
+            &[],
+            json!({
+                "project_id": {},
+                "scheduled_task_id": {},
+                "enabled_only": { "type": "boolean" }
+            }),
+        ),
+        M::DeleteScheduledTask => object(
+            &["scheduled_task_id"],
+            json!({
+                "scheduled_task_id": {},
+                "client_request_id": {}
+            }),
+        ),
     };
     if action_universe(tool).is_some() {
         with_action(tool, access, schema)
@@ -662,6 +704,9 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::Browser => {
             "list_bindings row=binding;page_token,limit;read_network_requests redacts auth/cookies"
         }
+        M::ScheduleTask => "Create/update scheduled task (interval|fixed_time|cron|once)",
+        M::ListScheduledTasks => "List scheduled tasks",
+        M::DeleteScheduledTask => "Delete scheduled task",
     }
 }
 
