@@ -1016,6 +1016,33 @@ pub struct MissionMeta {
     pub title_revision: u64,
     #[serde(default)]
     pub target_folders: Vec<String>,
+    #[serde(default)]
+    pub plan_revision: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSpecMeta {
+    #[serde(default)]
+    pub spec: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub planned_owned_files: Vec<String>,
+    #[serde(default)]
+    pub released_files: BTreeSet<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitDagMetrics {
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub critical_path: usize,
+    pub widest_level: usize,
+    pub max_ready_antichain: usize,
+    pub ownership_entries: usize,
+    pub ownership_bytes: usize,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1081,6 +1108,8 @@ pub struct InternalState {
     pub route_endpoints: BTreeMap<String, AccountEndpoint>,
     #[serde(default)]
     pub queued_send_meta: BTreeMap<String, QueuedSendMeta>,
+    #[serde(default)]
+    pub node_specs: BTreeMap<String, NodeSpecMeta>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

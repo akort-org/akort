@@ -12,11 +12,11 @@ const CONTRACT_REQUIREMENT_INVALID: &str = "contract_requirement_invalid";
 const REQUIRED_PREFIX: &str = "contract:";
 const VERSION_SEPARATOR: &str = "@>=";
 
-fn contract_id(mission_id: &str, name: &str) -> String {
+pub(crate) fn contract_id(mission_id: &str, name: &str) -> String {
     format!("{mission_id}:{name}")
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(VERSION_SEPARATOR)
         && !name.contains('@')

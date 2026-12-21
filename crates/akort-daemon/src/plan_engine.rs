@@ -20,8 +20,9 @@ use crate::staging::{STAGED_BATCH_KIND, read_sealed};
 use crate::state::{DaemonState, NodeMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
+pub mod commit_dag;
 pub mod contracts;
-mod grants;
+pub(crate) mod grants;
 pub mod review_gates;
 pub mod scope;
 pub mod shape;
@@ -115,6 +116,30 @@ fn reaches(state: &DaemonState, from: &str, to: &str) -> Option<Vec<String>> {
     None
 }
 
+pub(crate) fn edge_storage_key(prerequisite: &str, dependent: &str) -> String {
+    format!("edge-{}:{prerequisite}-{dependent}", prerequisite.len())
+}
+
+pub(crate) fn allocate_edge_storage_key(
+    edges: &crate::state::IndexedEdgeTable,
+    pending_keys: &BTreeSet<String>,
+    prerequisite: &str,
+    dependent: &str,
+) -> String {
+    let base = edge_storage_key(prerequisite, dependent);
+    if !edges.contains_key(&base) && !pending_keys.contains(&base) {
+        return base;
+    }
+    let mut n = 1u64;
+    loop {
+        let candidate = format!("{base}~{n}");
+        if !edges.contains_key(&candidate) && !pending_keys.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Adds `prerequisite → dependent`, rejecting cycles with the offending path as the blocker ref.
 pub(crate) fn add_edge(
     tx: &mut Tx,
@@ -133,12 +158,36 @@ pub(crate) fn add_edge(
             .with_blockers(blockers)
             .with_count(path.len() as u64));
     }
-    let id = format!("edge-{prerequisite}-{dependent}");
+    let existing = tx
+        .state()
+        .tables
+        .edges
+        .incident_edge_ids(prerequisite)
+        .find_map(|ek| {
+            let edge = tx.state().tables.edges.get(ek)?;
+            (edge.prerequisite_id == prerequisite && edge.dependent_id == dependent)
+                .then(|| (ek.to_owned(), edge.required_output.clone()))
+        });
+    let (id, effective_required_output) = if let Some((id, existing_req)) = existing {
+        let req =
+            if existing_req.starts_with("contract:") && !required_output.starts_with("contract:") {
+                existing_req
+            } else {
+                required_output.to_owned()
+            };
+        (id, req)
+    } else {
+        let pending = BTreeSet::new();
+        (
+            allocate_edge_storage_key(&tx.state().tables.edges, &pending, prerequisite, dependent),
+            required_output.to_owned(),
+        )
+    };
     let edge = v1::Edge {
         r#ref: Some(tx.make_ref("edges", &id, 1)),
         prerequisite_id: prerequisite.to_owned(),
         dependent_id: dependent.to_owned(),
-        required_output: required_output.to_owned(),
+        required_output: effective_required_output,
     };
     tx.put(edge.clone());
     bump_structure(tx, prerequisite);

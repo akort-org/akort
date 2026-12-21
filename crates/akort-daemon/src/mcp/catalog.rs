@@ -428,7 +428,9 @@ pub(crate) fn action_capability(tool: McpTool, action: Option<&str>) -> Option<B
         return only_capability(tool);
     };
     let by_action = match (tool, action) {
-        (M::PlanManage, "edit_node" | "run_ready" | "review_delta" | "adopt") => C::PlanEdit,
+        (M::PlanManage, "edit_node" | "run_ready" | "review_delta" | "adopt" | "commit_dag") => {
+            C::PlanEdit
+        }
         (M::PlanManage, "compact_plan") => C::PlanCompact,
         (
             M::PlanManage,

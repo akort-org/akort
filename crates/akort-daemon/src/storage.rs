@@ -71,6 +71,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         17,
         include_str!("../migrations/0017_project_settings_and_multirepo.sql"),
     ),
+    (
+        18,
+        include_str!("../migrations/0018_commit_dag_outcomes.sql"),
+    ),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.
@@ -710,6 +714,46 @@ pub fn upsert_scheduled_task_row(tx: &Tx<'_>, task: &v1::ScheduledTask) -> Resul
     Ok(())
 }
 
+pub(crate) fn read_commit_dag_outcome(
+    conn: &Connection,
+    actor: &str,
+    env: &str,
+    client_request_id: &str,
+    device_id: &str,
+) -> Result<Option<String>, DaemonError> {
+    conn.query_row(
+        "SELECT outcome_json FROM commit_dag_outcomes
+         WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3 AND device_id = ?4",
+        params![actor, env, client_request_id, device_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(crate) fn write_commit_dag_outcome(
+    conn: &Connection,
+    actor: &str,
+    env: &str,
+    client_request_id: &str,
+    device_id: &str,
+    outcome_json: &str,
+) -> Result<(), DaemonError> {
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO commit_dag_outcomes
+         (actor, environment_id, client_request_id, device_id, outcome_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        actor,
+        env,
+        client_request_id,
+        device_id,
+        outcome_json
+    ])?;
+    Ok(())
+}
+
 pub fn delete_scheduled_task_row(tx: &Tx<'_>, id: &str) -> Result<(), DaemonError> {
     tx.sql
         .prepare_cached("DELETE FROM scheduled_tasks WHERE id = ?1")?
@@ -761,6 +805,14 @@ impl Writer {
         self.command_checked(envelope, guard, |_, _| Ok(()), decide)
     }
 
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn env(&self) -> &str {
+        &self.env
+    }
+
     /// `fresh` vets only a request that did not replay; its refusal is returned unrecorded.
     pub(crate) fn command_checked(
         &mut self,
@@ -768,6 +820,18 @@ impl Writer {
         guard: Option<PreReplayGuard>,
         fresh: impl FnOnce(&Connection, &DaemonState) -> Result<(), tonic::Status>,
         decide: impl FnOnce(&mut Tx) -> Decision,
+    ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
+        self.command_checked_with_post_receipt(envelope, guard, fresh, decide, |_, _| Ok(()))
+    }
+
+    /// Runs `post_receipt` inside the same SQLite tx right after `INSERT INTO receipts` for fresh commands only.
+    pub(crate) fn command_checked_with_post_receipt(
+        &mut self,
+        envelope: &CommandEnvelope,
+        guard: Option<PreReplayGuard>,
+        fresh: impl FnOnce(&Connection, &DaemonState) -> Result<(), tonic::Status>,
+        decide: impl FnOnce(&mut Tx) -> Decision,
+        post_receipt: impl FnOnce(&Connection, &v1::Receipt) -> Result<(), DaemonError>,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
         if envelope.device.is_empty() {
             return Err(DaemonError::Invalid("device_id is required".into()));
@@ -901,6 +965,7 @@ impl Writer {
                     cmd_digest,
                 ],
             )?;
+            post_receipt(&sql, &receipt)?;
             Ok(batch)
         })
         .and_then(|batch| {

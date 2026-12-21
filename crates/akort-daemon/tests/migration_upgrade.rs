@@ -77,6 +77,10 @@ const MIGRATION_SQLS: &[(i64, &str)] = &[
         17,
         include_str!("../migrations/0017_project_settings_and_multirepo.sql"),
     ),
+    (
+        18,
+        include_str!("../migrations/0018_commit_dag_outcomes.sql"),
+    ),
 ];
 
 fn queue_request(
@@ -1481,7 +1485,7 @@ async fn upgrade_0004_to_0008_preserves_old_checksums_and_adds_nullable_columns(
     assert_eq!(
         &recorded[4..],
         installed.as_slice(),
-        "versions 5..=17 must record digest_hex of the shipped sql"
+        "versions 5..=18 must record digest_hex of the shipped sql"
     );
 
     let legacy_nulls = count(
@@ -4795,7 +4799,7 @@ fn assert_wave4_upgrade(name: &str, last_version: i64) {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 17, "{pass}: 1..=17 are applied");
+        assert_eq!(after.len(), 18, "{pass}: 1..=18 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5066,7 +5070,7 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 17, "{pass}: 1..=17 are applied");
+        assert_eq!(after.len(), 18, "{pass}: 1..=18 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),
@@ -5112,6 +5116,11 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         "an explicit -1 stays refused: {replaced:?}"
     );
 }
+
+/// Everything 0018 adds.
+const ROLLBACK_0018: &str = "
+    DROP TABLE commit_dag_outcomes;
+    DELETE FROM schema_migrations WHERE version = 18;";
 
 /// Everything 0017 adds; its indexes go with their tables.
 const ROLLBACK_0017: &str = "
@@ -5183,6 +5192,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
     install_probe_policy(&daemon).await;
     shutdown(daemon);
     let conn = db(&dir);
+    conn.execute_batch(ROLLBACK_0018).expect("0017 shape");
     conn.execute_batch(ROLLBACK_0017).expect("0016 shape");
     conn.execute_batch(ROLLBACK_0016).expect("0015 shape");
     conn.execute_batch(ROLLBACK_0015).expect("0014 shape");
@@ -5209,7 +5219,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
             released(12).as_slice(),
             "{pass}: released checksums"
         );
-        assert_eq!(after.len(), 17, "{pass}: 0013 to 0017 applied once");
+        assert_eq!(after.len(), 18, "{pass}: 0013 to 0018 applied once");
         assert_eq!(
             after[12],
             vec![13.into(), shipped_0013.clone().into()],
@@ -7036,9 +7046,9 @@ async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 17, "{pass}: schema is at 17");
+        assert_eq!(newest, 18, "{pass}: schema is at 18");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 17, "{pass}: 1..=17 are applied once");
+        assert_eq!(after.len(), 18, "{pass}: 1..=18 are applied once");
         assert_eq!(
             after[14],
             vec![15.into(), shipped_0015.clone().into()],
@@ -7211,8 +7221,8 @@ async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
     );
     assert_eq!(
         all_rows(&conn, "SELECT COUNT(*) FROM schema_migrations"),
-        vec![vec![17.into()]],
-        "reopening does not reapply 0015, 0016, or 0017"
+        vec![vec![LATEST_SCHEMA_VERSION.into()]],
+        "reopening does not reapply 0015..=0018"
     );
 }
 
@@ -7238,9 +7248,9 @@ async fn upgrade_0015_to_0016_adds_scheduled_tasks_table() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 17, "{pass}: schema is at 17");
+        assert_eq!(newest, 18, "{pass}: schema is at 18");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 17, "{pass}: 1..=17 are applied once");
+        assert_eq!(after.len(), 18, "{pass}: 1..=18 are applied once");
         assert_eq!(
             after[15],
             vec![16.into(), shipped_0016.clone().into()],
@@ -7336,9 +7346,9 @@ async fn upgrade_0016_to_0017_adds_project_settings_and_multirepo_tables() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 17, "{pass}: schema is at 17");
+        assert_eq!(newest, 18, "{pass}: schema is at 18");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 17, "{pass}: 1..=17 are applied once");
+        assert_eq!(after.len(), 18, "{pass}: 1..=18 are applied once");
         assert_eq!(
             after[16],
             vec![17.into(), shipped_0017.clone().into()],
@@ -7429,8 +7439,8 @@ async fn upgrade_0016_to_0017_adds_project_settings_and_multirepo_tables() {
     );
     assert_eq!(
         all_rows(&conn, "SELECT COUNT(*) FROM schema_migrations"),
-        vec![vec![17.into()]],
-        "reopening does not reapply 0017"
+        vec![vec![LATEST_SCHEMA_VERSION.into()]],
+        "reopening does not reapply 0017 or 0018"
     );
 }
 

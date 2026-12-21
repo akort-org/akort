@@ -55,6 +55,7 @@ const PLAN_ACTIONS: &[ActionSpec] = &[
     read_action("validate"),
     write_action("edit_node"),
     write_action("run_ready"),
+    write_action("commit_dag"),
     full_action("review_delta"),
     full_action("compact_plan"),
     full_action("adopt"),
@@ -371,6 +372,9 @@ async fn dispatch_plan_manage(
             dispatch_plan_compact(daemon, actor, &without(args, &["action"]), request_id).await
         }
         "adopt" => super::adopt::dispatch_adopt(daemon, actor, args, request_id).await,
+        "commit_dag" => {
+            super::commit_dag::dispatch_commit_dag(daemon, actor, args, request_id).await
+        }
         _ => dispatch_plan_edit(daemon, actor, args, request_id).await,
     }
 }

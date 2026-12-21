@@ -4,6 +4,7 @@ pub mod cases;
 pub mod cli;
 pub mod gate;
 pub mod mcp_driver;
+pub mod plan_grade;
 pub mod provider;
 pub mod red_first;
 pub mod redact;

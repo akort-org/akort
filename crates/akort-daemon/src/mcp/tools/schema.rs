@@ -87,6 +87,7 @@ const PLAN_SUBTREE: &[&str] = &[
     "validate",
     "edit_node",
     "run_ready",
+    "commit_dag",
 ];
 const PLAN_FULL: &[&str] = &[
     "list_nodes",
@@ -99,6 +100,7 @@ const PLAN_FULL: &[&str] = &[
     "validate",
     "edit_node",
     "run_ready",
+    "commit_dag",
     "review_delta",
     "compact_plan",
     "adopt",
@@ -234,7 +236,11 @@ fn plan_manage(access: Access) -> Value {
             json!({
                 "expected_revision": integer(),
                 "patch_ref": {},
-                "selection_ref": {}
+                "selection_ref": {},
+                "nodes": {},
+                "edges": {},
+                "contracts": {},
+                "dry_run": { "type": "boolean" }
             }),
         );
     }

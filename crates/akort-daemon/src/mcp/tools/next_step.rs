@@ -134,6 +134,22 @@ pub(crate) fn rail(
     tool: Option<McpTool>,
     outcome: Result<&Value, &McpError>,
 ) -> NextStep {
+    if tool == Some(McpTool::PlanManage)
+        && let Ok(payload) = outcome
+        && payload.get("phase").and_then(Value::as_str) == Some("rejected")
+        && let Some(step) = payload
+            .get("next_step")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<NextStep>(v).ok())
+    {
+        return view.step(
+            step.hint,
+            step.recommended_tool
+                .as_deref()
+                .and_then(McpTool::from_name),
+            step.recommended_args,
+        );
+    }
     if let Some(code) = rejection_code(outcome)
         && let Some(step) = rejection_step(state, view, code, outcome.ok())
     {

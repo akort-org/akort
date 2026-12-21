@@ -1754,17 +1754,20 @@ fn fail_queue(tx: &mut Tx, pr_id: &str) {
     });
 }
 
-/// Releases the lane's locks, completes its node, succeeds cleanup and retires every intent of this landing.
+/// Completes the landed node, releases its locks with planned-lock handoff, succeeds cleanup and retires every intent of this landing.
 fn cleanup_landing(tx: &mut Tx, landing: &Landing) -> Result<(), Rejection> {
-    let locks: Vec<String> = tx
+    let locks: Vec<(String, String, String)> = tx
         .rows::<v1::FileLock>()
         .iter()
         .filter(|(_, lock)| lock.holder_lane_id == landing.lane_id)
-        .map(|(key, _)| key.clone())
+        .map(|(key, lock)| {
+            (
+                key.clone(),
+                lock.holder_lane_id.clone(),
+                lock.canonical_path.clone(),
+            )
+        })
         .collect();
-    for key in locks {
-        tx.remove::<v1::FileLock>(&key);
-    }
     if let Some(mut node) = tx.get::<v1::PlanNode>(&landing.lane_id).cloned() {
         {
             let mut meta = tx
@@ -1777,6 +1780,19 @@ fn cleanup_landing(tx: &mut Tx, landing: &Landing) -> Result<(), Rejection> {
         }
         node.revision += 1;
         tx.put(node);
+    }
+    if locks.is_empty() {
+        if let Some(mission_id) = tx
+            .internal_ref()
+            .nodes
+            .get(&landing.lane_id)
+            .map(|m| m.mission_id.clone())
+            .filter(|m| !m.is_empty())
+        {
+            crate::plan_engine::grants::handoff_planned_locks(tx, &mission_id);
+        }
+    } else {
+        crate::plan_engine::grants::release_locks_and_handoff(tx, &locks)?;
     }
     set_stage(tx, &landing.stage(2), v1::LandingStageState::Succeeded);
     tx.sql
