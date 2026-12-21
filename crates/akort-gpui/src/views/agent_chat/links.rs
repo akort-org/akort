@@ -63,10 +63,11 @@ pub const MAX_LINK_HISTORY: usize = 32;
 
 fn valid_workspace_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    let path = Path::new(trimmed);
+    let normalized = akort_proto::normalize_folder_path(trimmed);
+    let path = Path::new(&normalized);
     (path.is_absolute() && path.parent().is_some()).then(|| path.to_path_buf())
 }
 
@@ -79,29 +80,21 @@ fn session_environment_id(session: &DesktopSession) -> &str {
 }
 
 fn active_mission_id_for_session(session: &DesktopSession) -> Option<String> {
-    if let Some(target) = session.inline_agent.as_ref()
-        && !target.mission_id.is_empty()
-    {
-        return Some(target.mission_id.clone());
+    let inline = session.inline_agent.as_ref().map(|t| t.mission_id.as_str());
+    if let Some(id) = inline.filter(|id| !id.is_empty()) {
+        return Some(id.to_owned());
     }
     if !session.active_mission_id.is_empty() {
         return Some(session.active_mission_id.clone());
     }
-    session
-        .selected_agent_id
-        .as_deref()
-        .map(|agent_id| session.mission_id_for_agent(agent_id))
-        .filter(|id| !id.is_empty())
+    let id = session.mission_id_for_agent(session.selected_agent_id.as_deref()?);
+    (!id.is_empty()).then_some(id)
 }
 
 fn active_project_id_for_session(session: &DesktopSession) -> Option<String> {
-    let mission_id = active_mission_id_for_session(session)?;
-    session
-        .snapshot
-        .missions
-        .get(&mission_id)
-        .map(|mission| mission.project_id.clone())
-        .filter(|id| !id.is_empty())
+    let mid = active_mission_id_for_session(session)?;
+    let pid = &session.snapshot.missions.get(&mid)?.project_id;
+    (!pid.is_empty()).then(|| pid.clone())
 }
 
 pub fn cache_project_roots(env_id: &str, projects: &[v1::Project], cx: &mut App) {
@@ -182,65 +175,81 @@ pub fn workspace_root_for_target(
 ) -> Option<PathBuf> {
     if let Some(root) = cx
         .try_global::<FileLinkState>()
-        .and_then(|state| state.workspace_root_override.clone())
+        .and_then(|s| s.workspace_root_override.clone())
     {
         return Some(root);
     }
-    let (active_mission_id, target_project_id) = if target.is_some() {
-        let (proto_target, resolved_project_id) = session.build_preview_target_for_agent(target);
-        let project_id = (!resolved_project_id.is_empty())
-            .then_some(resolved_project_id)
-            .or_else(|| active_project_id_for_session(session));
-        (
-            proto_target
-                .mission_id
-                .or_else(|| active_mission_id_for_session(session)),
-            project_id,
-        )
-    } else {
-        (
+    let (active_mission_id, target_project_id) = match target {
+        Some(_) => {
+            let (pt, pid) = session.build_preview_target_for_agent(target);
+            let pid = (!pid.is_empty()).then_some(pid);
+            let mid = pt.mission_id;
+            (
+                mid.or_else(|| active_mission_id_for_session(session)),
+                pid.or_else(|| active_project_id_for_session(session)),
+            )
+        }
+        None => (
             active_mission_id_for_session(session),
             active_project_id_for_session(session),
-        )
+        ),
     };
-    if let Some(project_id) = target_project_id {
+    if let Some(mid) = active_mission_id.as_deref() {
+        let store_snap;
+        let mission = match session.snapshot.missions.get(mid) {
+            Some(m) => Some(m),
+            None => {
+                store_snap = session.store.snapshot();
+                store_snap.missions.get(mid)
+            }
+        };
+        if let Some(m) = mission
+            && let Some(first) = m.target_folders.first()
+            && target_project_id
+                .as_deref()
+                .is_none_or(|p| m.project_id.trim().is_empty() || m.project_id.trim() == p)
+        {
+            return valid_workspace_path(first);
+        }
+    }
+    if let Some(pid) = target_project_id.as_deref() {
         let env_id = session_environment_id(session);
         if let Some(root) = cx
             .try_global::<FileLinkState>()
-            .and_then(|state| state.project_roots.get(&(env_id.to_owned(), project_id)))
+            .and_then(|s| s.project_roots.get(&(env_id.to_owned(), pid.to_owned())))
         {
             return Some(root.clone());
         }
+        let proj = session.snapshot.projects.get(pid).cloned().or_else(|| {
+            (!session.projects_hydrated)
+                .then(|| session.all_projects())?
+                .into_iter()
+                .find(|p| p.r#ref.as_ref().is_some_and(|r| r.id == pid))
+        });
+        if let Some(p) = proj
+            && p.workspace_ref
+                .as_ref()
+                .is_none_or(|w| w.id.trim().is_empty())
+            && let Some(first) = p.settings.as_ref().and_then(|s| s.tracked_folders.first())
+        {
+            return valid_workspace_path(&first.path);
+        }
     }
-    let active_agent_id = target
+    let inline_id = session.inline_agent.as_ref().map(|t| t.agent_id.as_str());
+    let agent_id = target
         .map(|t| t.agent_id.as_str())
         .filter(|id| !id.is_empty())
-        .or_else(|| {
-            session
-                .inline_agent
-                .as_ref()
-                .map(|target| target.agent_id.as_str())
-                .filter(|id| !id.is_empty())
-        })
+        .or_else(|| inline_id.filter(|id| !id.is_empty()))
         .or(session.selected_agent_id.as_deref());
-    if let Some(agent_id) = active_agent_id {
-        for node in session.snapshot.plan_nodes.values() {
-            if node.owner != agent_id {
-                continue;
-            }
-            if let Some(mission_id) = active_mission_id.as_deref() {
-                let owner_mission = session.mission_id_for_agent(&node.owner);
-                if !owner_mission.is_empty() && owner_mission != mission_id {
-                    continue;
-                }
-            }
-            if let Some(path) = node
-                .worktree_ref
-                .as_ref()
-                .and_then(|worktree| valid_workspace_path(&worktree.id))
-            {
-                return Some(path);
-            }
+    if let Some(agent_id) = agent_id {
+        let mis = active_mission_id.as_deref();
+        if let Some(path) = session.snapshot.plan_nodes.values().find_map(|n| {
+            let om = (n.owner == agent_id).then(|| session.mission_id_for_agent(&n.owner))?;
+            mis.is_none_or(|m| om.is_empty() || om == m)
+                .then_some(n.worktree_ref.as_ref()?)
+                .and_then(|w| valid_workspace_path(&w.id))
+        }) {
+            return Some(path);
         }
     }
     let cwd = std::env::current_dir().ok()?;

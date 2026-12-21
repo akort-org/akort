@@ -428,9 +428,9 @@ fn parse_akdesign(src: &str, req_mode: &str) -> Result<AkdesignTokens, String> {
                     return Err(format!("line {ln}: multiple `tokens` blocks"));
                 }
                 let (name, parsed) = parse_tokens_header(line, ln)?;
-                if !parsed.iter().any(|m| m == req_mode) {
+                if parsed.len() != 1 || parsed[0] != req_mode {
                     return Err(format!(
-                        "tokens `{name}` modes={parsed:?} omits `{req_mode}`"
+                        "line {ln}: tokens `{name}` modes={parsed:?} must be exactly [`{req_mode}`]"
                     ));
                 }
                 (modes, saw, depth) = (parsed, true, 1);
@@ -445,22 +445,12 @@ fn parse_akdesign(src: &str, req_mode: &str) -> Result<AkdesignTokens, String> {
             return Err(format!("line {ln}: unexpected brace"));
         }
         let p: Vec<&str> = line.split_whitespace().collect();
-        if p.len() < 4 || p[0] != "color" || p[2] != "=" || !valid_name(p[1], true) {
-            return Err(format!("line {ln}: malformed `{line}`"));
+        if p.len() != 4 || p[0] != "color" || p[2] != "=" || !valid_name(p[1], true) {
+            return Err(format!(
+                "line {ln}: expected `color <name> = #RRGGBB` without mode overrides, got `{line}`"
+            ));
         }
-        let (mut val, mut seen) = (parse_hex(p[3], ln)?, BTreeSet::new());
-        for ov in &p[4..] {
-            let (m, h) = ov
-                .split_once('=')
-                .ok_or_else(|| format!("line {ln}: bad override `{ov}`"))?;
-            if !modes.iter().any(|x| x == m) || !seen.insert(m) {
-                return Err(format!("line {ln}: undeclared or dup mode `{m}`"));
-            }
-            let parsed = parse_hex(h, ln)?;
-            if m == req_mode {
-                val = parsed;
-            }
-        }
+        let val = parse_hex(p[3], ln)?;
         if colors.insert(p[1].to_owned(), val).is_some() {
             return Err(format!("line {ln}: dup `{}`", p[1]));
         }
@@ -544,7 +534,7 @@ fn akdesign_oled_tokens_match_theme_colors_bidirectionally() {
     }
     let ak = parse_akdesign(&repo_file("../../design/tokens/akort-oled.akdesign"), &mode)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert!(ak.modes.iter().any(|m| m == "oled"));
+    assert_eq!(ak.modes, ["oled"]);
     let theme_tokens = canonical_colors();
     let (ak_k, th_k): (BTreeSet<&str>, BTreeSet<&str>) = (
         ak.colors.keys().map(String::as_str).collect(),
@@ -607,24 +597,35 @@ fn self_test_detects_unmirrored_canonical_color_in_theme_source() {
 fn self_test_rejects_invalid_tokens_header_modes_and_overrides() {
     for (src, needle) in [
         (
+            "tokens \"OLED\" modes=[light, oled] {\n  color elevation.bg = #000000 light=#FFFFFF\n}",
+            "must be exactly",
+        ),
+        (
+            "tokens \"OLED\" modes=[oled, light] {\n  color elevation.bg = #000000\n}",
+            "must be exactly",
+        ),
+        (
             "tokens \"OLED\" modes=[light] {\n  color elevation.bg = #000000\n}",
-            "oled",
+            "must be exactly",
         ),
         (
             "tokens \"OLED\" {\n  color elevation.bg = #000000\n}",
             "modes=",
         ),
         (
-            "tokens \"OLED\" modes=[light, oled] {\n  color elevation.bg = #111111 extra=#222222\n}",
-            "undeclared",
+            "tokens \"OLED\" modes=[oled] {\n  color elevation.bg = #000000 oled=#111111\n}",
+            "without mode overrides",
+        ),
+        (
+            "tokens \"OLED\" modes=[oled] {\n  color elevation.bg = #000000 extra=#222222\n}",
+            "without mode overrides",
         ),
     ] {
         let err = parse_akdesign(src, "oled").err().expect("expected error");
         assert!(err.contains(needle), "expected `{needle}` in `{err}`");
     }
-    let ok = "tokens \"OLED\" modes=[light, oled] {\n  color elevation.bg = #111111 light=#FFFFFF oled=#000000\n}";
-    assert_eq!(
-        parse_akdesign(ok, "oled").ok().unwrap().colors["elevation.bg"],
-        0x000000
-    );
+    let ok = "tokens \"OLED\" modes=[oled] {\n  color elevation.bg = #000000\n}";
+    let parsed = parse_akdesign(ok, "oled").unwrap();
+    assert_eq!(parsed.modes, ["oled"]);
+    assert_eq!(parsed.colors["elevation.bg"], 0x000000);
 }

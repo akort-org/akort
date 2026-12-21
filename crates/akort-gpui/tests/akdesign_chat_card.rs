@@ -23,6 +23,8 @@ use gpui::TestAppContext;
 
 #[path = "akdesign_chat_card/harness.rs"]
 mod harness;
+#[path = "akdesign_chat_card/workspace_roots.rs"]
+mod workspace_roots;
 use harness::{AttachmentHost, ChatBodyHost, PNG_4X3, boot, drive_card, sha};
 
 #[test]
