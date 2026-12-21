@@ -711,11 +711,12 @@ pub(crate) fn render_projects_section(
             .hover(|s| s.bg(theme::PANEL))
             .cursor_pointer()
             .child(components::icon(chevron, 12.0, theme::TERTIARY))
+            .child(components::icon("archive", 12.0, theme::TERTIARY))
             .child(
                 components::text(
                     theme::size::CHROME_SMALL + bump,
                     theme::TERTIARY,
-                    format!("Archived Projects ({})", grouped.archived.len()),
+                    format!("Archived ({})", grouped.archived.len()),
                 )
                 .font_weight(FontWeight::MEDIUM),
             )

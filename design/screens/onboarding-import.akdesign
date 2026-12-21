@@ -1,0 +1,217 @@
+use "tokens/akort.akdesign" as tok
+use "components/primitives.akdesign" as prim
+use "components/chrome.akdesign" as chrome
+use "components/onboarding-import-parts.akdesign" as obi
+
+artboard "Onboarding Import" id="screen.onboarding-import" w=1512 h=960 fill=$tok.bg.canvas layout=column gap=0 {
+  instance "chrome::OnboardingTopBar" id="ob-import.top-bar" w=1512 h=56 {
+    override "chrome.onboarding-top-bar.step-text" text="Step 02 / 04"
+  }
+
+  frame "Center Stage" id="ob-import.stage" w=1512 h=904 layout=column justify=center items=center fill=$tok.bg.canvas {
+    frame "Onboarding Shell Card" id="ob-import.shell" w=1120 h=780 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card layout=row gap=0 clip=true {
+      frame "Left Step Rail" id="ob-import.rail" w=276 h=780 fill=$tok.bg.sidebar p=24 layout=column justify=between {
+        frame "Rail Top Block" id="ob-import.rail.top" w=228 h=hug layout=column gap=16 {
+          frame "Rail Header" id="ob-import.rail.header" w=228 h=hug layout=column gap=4 {
+            text "SETUP" id="ob-import.rail.eyebrow" @tok.section-cap color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            text "Set up Akort" id="ob-import.rail.title" @tok.title-lg color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+          }
+          frame "Rail Steps List" id="ob-import.rail.steps" w=228 h=hug layout=column gap=8 {
+            instance "chrome::StepDone" id="ob-import.step.providers" w=228 h=58 {
+              override "chrome.onboarding-step-item.done.title" text="Providers"
+              override "chrome.onboarding-step-item.done.sub" text="6 named accounts in ~/.akort"
+            }
+            instance "chrome::StepActive" id="ob-import.step.project" w=228 h=58 {
+              override "chrome.onboarding-step-item.active.num" text="02"
+              override "chrome.onboarding-step-item.active.title" text="Workspaces"
+              override "chrome.onboarding-step-item.active.sub" text="Choose repos to open"
+            }
+            instance "chrome::StepPending" id="ob-import.step.workflow" w=228 h=58 {
+              override "chrome.onboarding-step-item.pending.num" text="03"
+              override "chrome.onboarding-step-item.pending.title" text="Workflow"
+              override "chrome.onboarding-step-item.pending.sub" text="Layout & defaults"
+            }
+            instance "chrome::StepPending" id="ob-import.step.start" w=228 h=58 {
+              override "chrome.onboarding-step-item.pending.num" text="04"
+              override "chrome.onboarding-step-item.pending.title" text="Start"
+              override "chrome.onboarding-step-item.pending.sub" text="Launch first thread"
+            }
+          }
+        }
+
+        frame "Reassurance Card" id="ob-import.rail.reassurance" w=228 h=hug p=14 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=10 radius=$tok.radius.input layout=column gap=6 {
+          frame "Reassurance Heading" id="ob-import.rail.reassurance.head" w=fill h=hug layout=row items=center gap=8 {
+            icon "shield-check" id="ob-import.rail.reassurance.icon" size=14 color=$tok.state.running
+            text "Non-destructive discovery" id="ob-import.rail.reassurance.title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+          }
+          text "Originals stay untouched on disk." id="ob-import.rail.reassurance.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+        }
+      }
+
+      rect "Shell Vertical Divider" id="ob-import.shell.divider" w=1 h=780 fill=$tok.border.hairline
+
+      frame "Right Content Area" id="ob-import.content" w=843 h=780 px=36 py=24 layout=column justify=between fill=$tok.bg.card {
+        frame "Workspaces Header Block" id="ob-import.header" w=771 h=54 layout=column justify=between gap=6 {
+          text "Choose your workspaces" id="ob-import.header.title" @tok.display-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+          text "Akort merged repos found across T3 Code, Claude Code, and Codex — pick what to open now, or add any folder." id="ob-import.header.sub" @tok.body-md color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+        }
+
+        frame "Unified Action Bar" id="ob-import.action-bar" w=771 h=36 layout=row justify=between items=center gap=12 {
+          frame "Workspace Search Input" id="ob-import.action-bar.search" w=622 h=36 px=12 fill=$tok.bg.sidebar stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=8 {
+            icon "search" id="ob-import.action-bar.search.icon" size=14 color=$tok.text.tertiary
+            text "Filter 24 discovered repos or paste a folder path…" id="ob-import.action-bar.search.placeholder" @tok.body-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+          }
+          frame "Open Folder Button" id="ob-import.action-bar.open-folder" w=137 h=36 px=14 fill=$tok.bg.elevated stroke=$tok.border.subtle stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center gap=8 {
+            icon "folder" id="ob-import.action-bar.open-folder.icon" size=14 color=$tok.text.body
+            text "+ Open folder" id="ob-import.action-bar.open-folder.label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+          }
+        }
+
+        frame "Recency Buckets Row" id="ob-import.buckets" w=771 h=32 layout=row justify=between items=center {
+          frame "Recency Bucket Pills" id="ob-import.buckets.left" w=hug h=30 layout=row items=center gap=8 {
+            frame "Active 14d Pill" id="ob-import.buckets.active14d" w=hug h=30 px=12 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=8 {
+              ellipse "Active 14d Dot" id="ob-import.buckets.active14d.dot" w=6 h=6 fill=$tok.state.running
+              text "Active · 14d (6)" id="ob-import.buckets.active14d.label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+            }
+            frame "Older 15 to 90d Pill" id="ob-import.buckets.older" w=hug h=30 px=12 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+              text "Older · 15–90d (12)" id="ob-import.buckets.older.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            }
+            frame "Archived Stale Pill" id="ob-import.buckets.archived" w=hug h=30 px=12 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+              text "Archived / Stale (6)" id="ob-import.buckets.archived.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            }
+          }
+          frame "Bulk Selection Actions" id="ob-import.buckets.bulk" w=hug h=28 layout=row items=center gap=6 {
+            frame "Select All Button" id="ob-import.buckets.all" w=hug h=28 px=10 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+              text "All" id="ob-import.buckets.all.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            }
+            frame "Select None Button" id="ob-import.buckets.none" w=hug h=28 px=10 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+              text "None" id="ob-import.buckets.none.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            }
+          }
+        }
+
+        frame "Discovered Repos Panel" id="ob-import.panel" w=771 h=416 fill=$tok.bg.sidebar stroke=$tok.border.card stroke-width=1 radius=10 radius=$tok.radius.input layout=column gap=0 clip=true {
+          frame "Panel Header Strip" id="ob-import.panel.header" w=771 h=36 px=14 fill=$tok.bg.elevated layout=row justify=between items=center {
+            text "ACTIVE · LAST 14 DAYS" id="ob-import.panel.header.title" @tok.section-cap color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            text "6 of 24 selected · 118 threads" id="ob-import.panel.header.meta" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+          }
+          rect "Panel Top Hairline" id="ob-import.panel.div0" w=771 h=1 fill=$tok.border.hairline
+
+          frame "Repo Grid Viewport" id="ob-import.panel.viewport" w=771 h=342 layout=row gap=0 {
+            frame "Repo Grid Column" id="ob-import.panel.grid" w=757 h=342 p=12 layout=column gap=10 {
+              frame "Repo Grid Row One" id="ob-import.panel.row1" w=733 h=98 layout=row justify=between items=center gap=11 {
+                instance "obi::RepoCard" id="ob-import.repo.akort" w=361 h=98 {
+                  slot "badge" {
+                    instance "prim::BadgeAkort" id="ob-import.repo.akort.badge" w=20 h=20
+                  }
+                  override "obi.repo-card.name" text="akort"
+                  override "obi.repo-card.path" text="~/projects/akort"
+                  slot "sources" {
+                    instance "obi::SourceTagT3" id="ob-import.repo.akort.src-t3" w=hug h=20
+                    instance "obi::SourceTagCl" id="ob-import.repo.akort.src-cl" w=hug h=20
+                    instance "obi::SourceTagCx" id="ob-import.repo.akort.src-cx" w=hug h=20
+                  }
+                  override "obi.repo-card.meta" text="42 threads · 2m"
+                }
+                instance "obi::RepoCard" id="ob-import.repo.akort-design" w=361 h=98 {
+                  slot "badge" {
+                    instance "prim::BadgeAkortDesign" id="ob-import.repo.akort-design.badge" w=20 h=20
+                  }
+                  override "obi.repo-card.name" text="akort-design"
+                  override "obi.repo-card.path" text="~/projects/akort-design"
+                  slot "sources" {
+                    instance "obi::SourceTagT3" id="ob-import.repo.akort-design.src-t3" w=hug h=20
+                    instance "obi::SourceTagCl" id="ob-import.repo.akort-design.src-cl" w=hug h=20
+                  }
+                  override "obi.repo-card.meta" text="28 threads · 14m"
+                }
+              }
+
+              frame "Repo Grid Row Two" id="ob-import.panel.row2" w=733 h=98 layout=row justify=between items=center gap=11 {
+                instance "obi::RepoCard" id="ob-import.repo.sunrise" w=361 h=98 {
+                  slot "badge" {
+                    instance "prim::BadgeSunrise" id="ob-import.repo.sunrise.badge" w=20 h=20
+                  }
+                  override "obi.repo-card.name" text="sunrise"
+                  override "obi.repo-card.path" text="~/projects/sunrise"
+                  slot "sources" {
+                    instance "obi::SourceTagT3" id="ob-import.repo.sunrise.src-t3" w=hug h=20
+                    instance "obi::SourceTagCx" id="ob-import.repo.sunrise.src-cx" w=hug h=20
+                  }
+                  override "obi.repo-card.meta" text="19 threads · 1h"
+                }
+                instance "obi::RepoCard" id="ob-import.repo.vortex" w=361 h=98 {
+                  slot "badge" {
+                    instance "prim::BadgeVortex" id="ob-import.repo.vortex.badge" w=20 h=20
+                  }
+                  override "obi.repo-card.name" text="vortex-web"
+                  override "obi.repo-card.path" text="~/projects/vortex-web"
+                  slot "sources" {
+                    instance "obi::SourceTagT3" id="ob-import.repo.vortex.src-t3" w=hug h=20
+                  }
+                  override "obi.repo-card.meta" text="14 threads · 3h"
+                }
+              }
+
+              frame "Repo Grid Row Three" id="ob-import.panel.row3" w=733 h=98 layout=row justify=between items=center gap=11 {
+                instance "obi::RepoCard" id="ob-import.repo.kabinet" w=361 h=98 {
+                  slot "badge" {
+                    instance "obi::BadgeKabinet" id="ob-import.repo.kabinet.badge" w=20 h=20
+                  }
+                  override "obi.repo-card.name" text="kabinet-erp"
+                  override "obi.repo-card.path" text="~/projects/kabinet-erp"
+                  slot "sources" {
+                    instance "obi::SourceTagCl" id="ob-import.repo.kabinet.src-cl" w=hug h=20
+                  }
+                  override "obi.repo-card.meta" text="9 threads · 2d"
+                }
+                instance "obi::RepoCard" id="ob-import.repo.openwa" w=361 h=98 {
+                  slot "badge" {
+                    instance "obi::BadgeOpenWA" id="ob-import.repo.openwa.badge" w=20 h=20
+                  }
+                  override "obi.repo-card.name" text="openwa"
+                  override "obi.repo-card.path" text="~/projects/openwa"
+                  slot "sources" {
+                    instance "obi::SourceTagT3" id="ob-import.repo.openwa.src-t3" w=hug h=20
+                  }
+                  override "obi.repo-card.meta" text="6 threads · 5d"
+                }
+              }
+            }
+
+            frame "Repo Grid Scrollbar Track" id="ob-import.panel.scrollbar" w=14 h=342 fill=$tok.bg.sidebar py=10 px=4 layout=column items=center {
+              rect "Repo Grid Scrollbar Thumb" id="ob-import.panel.scrollbar.thumb" w=5 h=96 fill=$tok.border.subtle radius=999 radius=$tok.radius.pill
+            }
+          }
+
+          rect "Panel Bottom Hairline" id="ob-import.panel.div1" w=771 h=1 fill=$tok.border.hairline
+
+          instance "chrome::OnboardingOverflowBar" id="ob-import.panel.overflow" w=771 h=36 {
+            override "chrome.onboarding-overflow-bar.label" text="+ 18 older/stale repos available anytime from Import"
+            override "chrome.onboarding-overflow-bar.meta" text="24 total discovered"
+          }
+        }
+
+        frame "Background History Opt-In Strip" id="ob-import.optin" w=771 h=40 px=14 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=10 radius=$tok.radius.input layout=row justify=between items=center {
+          frame "Background History Opt-In Left" id="ob-import.optin.left" w=hug h=hug layout=row items=center gap=10 {
+            instance "prim::CheckOn" id="ob-import.optin.check" w=18 h=18
+            text "Keep older history available to import in background" id="ob-import.optin.label" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+          }
+          text "Non-destructive" id="ob-import.optin.tag" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+        }
+
+        frame "Footer Action Bar" id="ob-import.footer" w=771 h=50 layout=column justify=between gap=13 {
+          rect "Footer Top Hairline" id="ob-import.footer.divider" w=771 h=1 fill=$tok.border.hairline
+          frame "Footer Actions Row" id="ob-import.footer.row" w=771 h=36 layout=row justify=between items=center {
+            instance "prim::BtnSecondary" id="ob-import.footer.back" w=hug h=36 {
+              override "prim.action-btn.secondary.label" text="← Back"
+            }
+            instance "chrome::OnboardingFooterActions" id="ob-import.footer.right" w=hug h=36 {
+              override "chrome.onboarding-footer-actions.continue-label" text="Continue with 6 repos →"
+            }
+          }
+        }
+      }
+    }
+  }
+}

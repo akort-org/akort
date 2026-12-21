@@ -1,0 +1,296 @@
+use "tokens/akort.akdesign" as tok
+use "components/primitives.akdesign" as prim
+use "components/chrome.akdesign" as chrome
+
+artboard "Thread Chat" id="chat.board" w=1512 h=960 fill=$tok.bg.canvas layout=row gap=0 {
+  instance "chrome::SidebarShell" id="chat.sidebar" w=264 h=960 {
+    slot "akort-thread-1" {
+      instance "chrome::ThreadSelected" id="chat.sidebar.akort-t1-active" w=fill h=28
+    }
+  }
+  rect "Sidebar Hairline" id="chat.sidebar-divider" w=1 h=960 fill=$tok.border.hairline
+  frame "Main Area" id="chat.main" w=1247 h=960 fill=$tok.bg.canvas layout=column gap=0 {
+    frame "Active Thread Header" id="chat.header" w=1247 h=48 px=20 fill=$tok.bg.sidebar layout=row justify=between items=center {
+      frame "Header Left" id="chat.header.left" w=hug h=32 layout=row items=center gap=10 {
+        instance "prim::BadgeAkort" id="chat.header.project-badge" w=20 h=20
+        text "akort" id="chat.header.project-name" @tok.body-md color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+        text "/" id="chat.header.crumb-sep" @tok.body-md color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+        text "One-shot atomic DAGs" id="chat.header.thread-title" @tok.title-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+        frame "Branch Pill" id="chat.header.branch-pill" w=hug h=24 px=10 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=999 radius=$tok.radius.pill layout=row items=center gap=6 {
+          icon "git-branch" id="chat.header.branch-icon" size=12 color=$tok.text.muted
+          text "feat/oneshot-dag" id="chat.header.branch-label" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+        }
+        instance "prim::PillRunning" id="chat.header.active-pill" w=hug h=24 {
+          override "prim.status-pill.running.label" text="3 active"
+        }
+      }
+      frame "Header Right" id="chat.header.right" w=hug h=32 layout=row items=center gap=8 {
+        frame "Panel Toggle Group" id="chat.header.toggle-group" w=hug h=30 p=2 fill=$tok.bg.canvas stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=2 {
+          frame "Toggle Tree Active" id="chat.header.toggle-tree" w=hug h=26 px=10 fill=$tok.bg.surface-active radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+            text "Tree" id="chat.header.toggle-tree-label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+          }
+          frame "Toggle Plan Idle" id="chat.header.toggle-plan" w=hug h=26 px=10 fill=$tok.bg.canvas radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+            text "Plan" id="chat.header.toggle-plan-label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+          }
+          frame "Toggle Inspector Idle" id="chat.header.toggle-inspector" w=hug h=26 px=10 fill=$tok.bg.canvas radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+            text "Inspector" id="chat.header.toggle-inspector-label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+          }
+        }
+        instance "prim::BtnSecondary" id="chat.header.pause-btn" w=hug h=28 {
+          override "prim.action-btn.secondary.label" text="Pause"
+        }
+      }
+    }
+    rect "Header Hairline" id="chat.header-divider" w=1247 h=1 fill=$tok.border.hairline
+    frame "Main Split Workspace" id="chat.workspace" w=1247 h=876 fill=$tok.bg.canvas layout=row gap=0 {
+      frame "Center Conversation Column" id="chat.conversation" w=856 h=876 fill=$tok.bg.canvas layout=column justify=between gap=0 {
+        frame "Message Stream" id="chat.stream" w=856 h=718 px=28 py=20 fill=$tok.bg.canvas layout=column gap=18 {
+          frame "User Prompt Message" id="chat.msg.user" w=800 h=hug layout=row items=start gap=12 {
+            frame "User Avatar" id="chat.msg.user-avatar" w=28 h=28 fill=$tok.status.purple stroke=$tok.border.purple stroke-width=1 radius=999 radius=$tok.radius.pill layout=row justify=center items=center {
+              text "U" id="chat.msg.user-avatar-label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+            }
+            frame "User Message Body" id="chat.msg.user-body" w=760 h=hug layout=column gap=6 {
+              frame "User Meta Row" id="chat.msg.user-meta" w=760 h=20 layout=row items=center gap=8 {
+                text "You" id="chat.msg.user-name" @tok.label-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                text "18:14" id="chat.msg.user-time" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+              }
+              frame "User Copy Block" id="chat.msg.user-copy" w=760 h=hug layout=column gap=2 {
+                text "Refactor plan mutation so atomic DAG edits validate, commit, and wake ready lanes in one" id="chat.msg.user-line-1" @tok.body-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                text "transaction, then update the inspector preview." id="chat.msg.user-line-2" @tok.body-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+              }
+            }
+          }
+          frame "Assistant Reply Message" id="chat.msg.lead" w=800 h=hug layout=row items=start gap=12 {
+            frame "Lead Avatar" id="chat.msg.lead-avatar" w=28 h=28 fill=$tok.bg.elevated stroke=$tok.border.primary stroke-width=1 radius=999 radius=$tok.radius.pill layout=row justify=center items=center {
+              icon "orbit" id="chat.msg.lead-avatar-icon" size=14 color=$tok.brand.accent
+            }
+            frame "Lead Message Body" id="chat.msg.lead-body" w=760 h=hug layout=column gap=12 {
+              frame "Lead Meta Row" id="chat.msg.lead-meta" w=760 h=20 layout=row items=center gap=8 {
+                text "Lead" id="chat.msg.lead-name" @tok.label-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                text "Gemini 4 Neon" id="chat.msg.lead-model" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                text "18:15" id="chat.msg.lead-time" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+              }
+              frame "Lead Prose Block" id="chat.msg.lead-prose" w=760 h=hug layout=column gap=2 {
+                text "I froze the atomic transaction seam first, fanned out PlanStore and the GPUI inspector preview" id="chat.msg.lead-line-1" @tok.body-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                text "in parallel, and routed the diff to Codex review." id="chat.msg.lead-line-2" @tok.body-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+              }
+              frame "Verification Summary Card" id="chat.verify-card" w=760 h=104 p=12 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card layout=column justify=between {
+                frame "Verification Header Row" id="chat.verify-card.top" w=736 h=24 layout=row justify=between items=center {
+                  frame "Verification Title Group" id="chat.verify-card.title-group" w=hug h=24 layout=row items=center gap=8 {
+                    icon "code-xml" id="chat.verify-card.icon" size=14 color=$tok.state.waiting
+                    text "Verification & Diff Summary" id="chat.verify-card.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                  }
+                  instance "prim::PillApprove" id="chat.verify-card.approve" w=hug h=24
+                }
+                frame "Verification Stat Pills" id="chat.verify-card.stats" w=736 h=24 layout=row items=center gap=10 {
+                  frame "Diff Lines Pill" id="chat.verify-card.stat-lines" w=hug h=24 px=10 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=999 radius=$tok.radius.pill layout=row items=center {
+                    text "+418 / -92 lines" id="chat.verify-card.stat-lines-text" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                  }
+                  frame "Files Changed Pill" id="chat.verify-card.stat-files" w=hug h=24 px=10 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=999 radius=$tok.radius.pill layout=row items=center {
+                    text "5 files changed" id="chat.verify-card.stat-files-text" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                  }
+                  frame "Tests Passing Pill" id="chat.verify-card.stat-tests" w=hug h=24 px=10 fill=$tok.status.positive stroke=$tok.border.positive stroke-width=1 radius=999 radius=$tok.radius.pill layout=row items=center gap=6 {
+                    icon "circle-check" id="chat.verify-card.stat-tests-icon" size=12 color=$tok.state.running
+                    text "142/142 tests passing" id="chat.verify-card.stat-tests-text" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+                  }
+                }
+                frame "Verification Command Row" id="chat.verify-card.bottom" w=736 h=18 layout=row justify=between items=center {
+                  text "cargo test -p akort-plan -- atomic_dag" id="chat.verify-card.cmd" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                  text "View diff →" id="chat.verify-card.view-diff" @tok.label-sm color=$tok.state.waiting fill=$tok.state.waiting auto-resize=width-and-height
+                }
+              }
+              frame "Inline AkDesign Preview Card" id="chat.akd-card" w=760 h=252 p=14 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card layout=column gap=10 {
+                frame "Preview Card Header" id="chat.akd-card.top" w=732 h=24 layout=row justify=between items=center {
+                  frame "Preview Card Title Group" id="chat.akd-card.title-group" w=hug h=24 layout=row items=center gap=8 {
+                    icon "layers" id="chat.akd-card.icon" size=14 color=$tok.brand.accent
+                    text "inspector-dag-node.akdesign" id="chat.akd-card.filename" @tok.mono-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                    frame "Preview Health Pill" id="chat.akd-card.health-pill" w=hug h=22 px=8 fill=$tok.status.positive radius=999 radius=$tok.radius.pill layout=row items=center gap=5 {
+                      ellipse "Preview Health Dot" id="chat.akd-card.health-dot" w=5 h=5 fill=$tok.state.running
+                      text "0 errors · 0 overlaps" id="chat.akd-card.health-label" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+                    }
+                  }
+                  text "Open canvas" id="chat.akd-card.open-canvas" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                }
+                frame "Rendered Preview Canvas" id="chat.akd-card.canvas" w=732 h=188 px=20 py=18 fill=$tok.bg.sidebar stroke=$tok.border.line stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between {
+                  frame "Mini Canvas Bar" id="chat.akd-card.canvas-bar" w=692 h=18 layout=row justify=between items=center {
+                    text "DAG Inspector Preview · 1:1" id="chat.akd-card.canvas-title" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+                    text "Dark · Softened OLED" id="chat.akd-card.canvas-theme" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                  }
+                  frame "Mini Node Diagram" id="chat.akd-card.diagram" w=692 h=86 layout=row items=center justify=center gap=0 {
+                    frame "Mini Node Seam" id="chat.akd-card.node-seam" w=192 h=86 p=10 fill=$tok.bg.card stroke=$tok.border.positive stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between {
+                      text "Seam: AtomicTx" id="chat.akd-card.node-seam-title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                      frame "Mini Node Seam Status" id="chat.akd-card.node-seam-status" w=hug h=18 layout=row items=center gap=6 {
+                        ellipse "Mini Node Seam Dot" id="chat.akd-card.node-seam-dot" w=6 h=6 fill=$tok.state.running
+                        text "Done" id="chat.akd-card.node-seam-state" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+                      }
+                      text "tx.rs · 0 errors" id="chat.akd-card.node-seam-meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                    }
+                    rect "Diagram Edge Seam To Lane" id="chat.akd-card.edge-1" w=34 h=2 fill=$tok.border.primary
+                    frame "Mini Node Lane" id="chat.akd-card.node-lane" w=192 h=86 p=10 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between {
+                      text "Lane: Inspector" id="chat.akd-card.node-lane-title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                      frame "Mini Node Lane Status" id="chat.akd-card.node-lane-status" w=hug h=18 layout=row items=center gap=6 {
+                        ellipse "Mini Node Lane Dot" id="chat.akd-card.node-lane-dot" w=6 h=6 fill=$tok.state.running
+                        text "Running" id="chat.akd-card.node-lane-state" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+                      }
+                      text "bridge.rs · 84%" id="chat.akd-card.node-lane-meta" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                    }
+                    rect "Diagram Edge Lane To Gate" id="chat.akd-card.edge-2" w=34 h=2 fill=$tok.border.positive
+                    frame "Mini Node Gate" id="chat.akd-card.node-gate" w=192 h=86 p=10 fill=$tok.bg.card stroke=$tok.border.positive stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between {
+                      text "Gate: Review" id="chat.akd-card.node-gate-title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                      frame "Mini Node Gate Status" id="chat.akd-card.node-gate-status" w=hug h=18 layout=row items=center gap=6 {
+                        icon "shield-check" id="chat.akd-card.node-gate-icon" size=12 color=$tok.state.running
+                        text "APPROVE" id="chat.akd-card.node-gate-state" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+                      }
+                      text "Codex · 0 P1s" id="chat.akd-card.node-gate-meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                    }
+                  }
+                  frame "Mini Canvas Legend" id="chat.akd-card.canvas-legend" w=692 h=18 layout=row justify=between items=center {
+                    text "3 nodes · 2 edges · Live layout synced" id="chat.akd-card.legend-text" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+                  }
+                }
+              }
+            }
+          }
+        }
+        frame "Bottom Composer Container" id="chat.composer-wrap" w=856 h=158 px=24 pb=18 pt=8 fill=$tok.bg.canvas layout=column justify=end {
+          frame "Elevated Composer Card" id="chat.composer" w=808 h=132 p=12 fill=$tok.bg.card stroke=$tok.border.subtle stroke-width=1 radius=14 radius=$tok.radius.card layout=column justify=between {
+            frame "Composer Top Row" id="chat.composer.top" w=784 h=26 layout=row items=center gap=8 {
+              frame "Quoted Context Chip" id="chat.composer.quote-chip" w=hug h=26 px=10 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=6 {
+                icon "quote" id="chat.composer.quote-icon" size=12 color=$tok.state.waiting
+                text "[quote] crates/akort-plan/src/tx.rs:84-112" id="chat.composer.quote-text" @tok.mono-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                icon "x" id="chat.composer.quote-close" size=12 color=$tok.text.muted
+              }
+            }
+            frame "Composer Input Row" id="chat.composer.input" w=784 h=24 layout=row items=center {
+              text "Add follow-up context or steer the active implementer…" id="chat.composer.placeholder" @tok.body-md color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            }
+            frame "Composer Toolbar" id="chat.composer.toolbar" w=784 h=30 layout=row justify=between items=center {
+              frame "Composer Toolbar Left" id="chat.composer.toolbar-left" w=hug h=30 layout=row items=center gap=8 {
+                frame "Attach Context Button" id="chat.composer.attach" w=28 h=28 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+                  icon "plus" id="chat.composer.attach-icon" size=14 color=$tok.text.body
+                }
+                frame "Model Effort Pill" id="chat.composer.model-pill" w=hug h=28 px=10 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=6 {
+                  icon "brain-circuit" id="chat.composer.model-icon" size=13 color=$tok.brand.accent
+                  text "Gemini 4 Neon · High" id="chat.composer.model-label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                }
+                frame "Worktree Chip" id="chat.composer.worktree" w=hug h=28 px=10 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=6 {
+                  icon "git-branch" id="chat.composer.worktree-icon" size=12 color=$tok.brand.accent
+                  text "Worktree" id="chat.composer.worktree-label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                }
+              }
+              frame "Composer Toolbar Right" id="chat.composer.toolbar-right" w=hug h=30 layout=row items=center gap=8 {
+                instance "prim::BtnGhost" id="chat.composer.stop-btn" w=hug h=28 {
+                  override "prim.action-btn.ghost.label" text="Stop"
+                }
+                frame "Queue Steer Control Group" id="chat.composer.steer-group" w=hug h=30 p=2 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=4 {
+                  frame "Queue Button" id="chat.composer.queue-btn" w=hug h=26 px=12 fill=$tok.bg.elevated radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+                    text "Queue" id="chat.composer.queue-label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+                  }
+                  frame "Steer Primary Button" id="chat.composer.steer-btn" w=hug h=26 px=12 fill=$tok.brand.primary radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+                    text "Steer" id="chat.composer.steer-label" @tok.label-sm color=$tok.text.on-primary fill=$tok.text.on-primary auto-resize=width-and-height
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      rect "Workspace Vertical Divider" id="chat.workspace-divider" w=1 h=876 fill=$tok.border.hairline
+      frame "Agent Tree And Plan Drawer" id="chat.drawer" w=390 h=876 fill=$tok.bg.sidebar p=16 layout=column gap=14 {
+        frame "Drawer Header" id="chat.drawer.header" w=358 h=26 layout=row justify=between items=center {
+          text "Agent Tree & Plan" id="chat.drawer.title" @tok.title-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+          frame "Nodes Count Pill" id="chat.drawer.nodes-pill" w=hug h=22 px=8 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill layout=row justify=center items=center {
+            text "4/5 nodes" id="chat.drawer.nodes-label" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+          }
+        }
+        frame "Active Agents Section" id="chat.drawer.agents" w=358 h=hug layout=column gap=8 {
+          text "AGENTS (3)" id="chat.drawer.agents-eyebrow" @tok.section-cap color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+          frame "Lead Worker Card" id="chat.drawer.worker-lead" w=358 h=92 p=12 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between {
+            frame "Lead Worker Top" id="chat.drawer.worker-lead.top" w=334 h=24 layout=row justify=between items=center {
+              text "Lead" id="chat.drawer.worker-lead.name" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+              instance "prim::PillRunning" id="chat.drawer.worker-lead.pill" w=hug h=24
+            }
+            text "Coordinating atomic DAG rollout" id="chat.drawer.worker-lead.task" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+            frame "Lead Worker Footer" id="chat.drawer.worker-lead.footer" w=334 h=24 layout=column gap=4 {
+              text "Gemini 4 Neon · 42k tok · 4m" id="chat.drawer.worker-lead.meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+              frame "Lead Progress Track" id="chat.drawer.worker-lead.track" w=334 h=3 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill layout=row items=center {
+                rect "Lead Progress Fill" id="chat.drawer.worker-lead.fill" w=268 h=3 fill=$tok.state.running radius=999 radius=$tok.radius.pill
+              }
+            }
+          }
+          frame "Implementer Worker Card" id="chat.drawer.worker-impl" w=358 h=92 p=12 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between {
+            frame "Implementer Worker Top" id="chat.drawer.worker-impl.top" w=334 h=24 layout=row justify=between items=center {
+              text "Implementer" id="chat.drawer.worker-impl.name" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+              instance "prim::PillRunning" id="chat.drawer.worker-impl.pill" w=hug h=24
+            }
+            text "Wiring GPUI inspector preview hooks" id="chat.drawer.worker-impl.task" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+            frame "Implementer Worker Footer" id="chat.drawer.worker-impl.footer" w=334 h=24 layout=column gap=4 {
+              text "Claude Sonnet · 28k tok · 2m" id="chat.drawer.worker-impl.meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+              frame "Implementer Progress Track" id="chat.drawer.worker-impl.track" w=334 h=3 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill layout=row items=center {
+                rect "Implementer Progress Fill" id="chat.drawer.worker-impl.fill" w=214 h=3 fill=$tok.state.waiting radius=999 radius=$tok.radius.pill
+              }
+            }
+          }
+          frame "Reviewer Worker Card" id="chat.drawer.worker-rev" w=358 h=84 p=12 fill=$tok.bg.card stroke=$tok.border.positive stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between {
+            frame "Reviewer Worker Top" id="chat.drawer.worker-rev.top" w=334 h=24 layout=row justify=between items=center {
+              text "Codex Reviewer" id="chat.drawer.worker-rev.name" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+              instance "prim::PillApprove" id="chat.drawer.worker-rev.pill" w=hug h=24 {
+                override "prim.status-pill.approve.label" text="APPROVE"
+              }
+            }
+            text "Cross-family diff audit passed" id="chat.drawer.worker-rev.task" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+            text "GPT-6.2 Sol · 0 P0/P1 · Verified tx.rs" id="chat.drawer.worker-rev.meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+          }
+        }
+        rect "Drawer Section Divider" id="chat.drawer.divider" w=358 h=1 fill=$tok.border.hairline
+        frame "Plan Progress Section" id="chat.drawer.plan" w=358 h=hug layout=column gap=8 {
+          frame "Plan Header Row" id="chat.drawer.plan.header" w=358 h=18 layout=row justify=between items=center {
+            text "PLAN DAG" id="chat.drawer.plan.eyebrow" @tok.section-cap color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            text "80% complete" id="chat.drawer.plan.pct" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+          }
+          frame "Plan Node 01" id="chat.drawer.plan.n1" w=358 h=46 px=12 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=between items=center {
+            frame "Plan Node 01 Left" id="chat.drawer.plan.n1-left" w=hug h=20 layout=row items=center gap=8 {
+              icon "circle-check" id="chat.drawer.plan.n1-icon" size=14 color=$tok.state.running
+              text "01 Freeze atomic tx seam" id="chat.drawer.plan.n1-title" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+            }
+            text "Done" id="chat.drawer.plan.n1-state" @tok.mono-sm color=$tok.state.done fill=$tok.state.done auto-resize=width-and-height
+          }
+          frame "Plan Node 02" id="chat.drawer.plan.n2" w=358 h=46 px=12 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=between items=center {
+            frame "Plan Node 02 Left" id="chat.drawer.plan.n2-left" w=hug h=20 layout=row items=center gap=8 {
+              icon "circle-check" id="chat.drawer.plan.n2-icon" size=14 color=$tok.state.running
+              text "02 Commit PlanStore tx" id="chat.drawer.plan.n2-title" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+            }
+            text "Done" id="chat.drawer.plan.n2-state" @tok.mono-sm color=$tok.state.done fill=$tok.state.done auto-resize=width-and-height
+          }
+          frame "Plan Node 03" id="chat.drawer.plan.n3" w=358 h=46 px=12 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=between items=center {
+            frame "Plan Node 03 Left" id="chat.drawer.plan.n3-left" w=hug h=20 layout=row items=center gap=8 {
+              frame "Plan Node 03 Dot Slot" id="chat.drawer.plan.n3-dot-slot" w=14 h=14 layout=row justify=center items=center {
+                ellipse "Plan Node 03 Dot" id="chat.drawer.plan.n3-dot" w=7 h=7 fill=$tok.state.running
+              }
+              text "03 Update GPUI inspector" id="chat.drawer.plan.n3-title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+            }
+            text "Running" id="chat.drawer.plan.n3-state" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+          }
+          frame "Plan Node 04" id="chat.drawer.plan.n4" w=358 h=46 px=12 fill=$tok.bg.card stroke=$tok.border.positive stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=between items=center {
+            frame "Plan Node 04 Left" id="chat.drawer.plan.n4-left" w=hug h=20 layout=row items=center gap=8 {
+              icon "shield-check" id="chat.drawer.plan.n4-icon" size=14 color=$tok.state.running
+              text "04 Codex cross-family review" id="chat.drawer.plan.n4-title" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+            }
+            text "APPROVE" id="chat.drawer.plan.n4-state" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+          }
+          frame "Plan Node 05" id="chat.drawer.plan.n5" w=358 h=46 px=12 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=between items=center {
+            frame "Plan Node 05 Left" id="chat.drawer.plan.n5-left" w=hug h=20 layout=row items=center gap=8 {
+              frame "Plan Node 05 Dot Slot" id="chat.drawer.plan.n5-dot-slot" w=14 h=14 layout=row justify=center items=center {
+                ellipse "Plan Node 05 Dot" id="chat.drawer.plan.n5-dot" w=7 h=7 fill=$tok.state.done
+              }
+              text "05 Full workspace test sweep" id="chat.drawer.plan.n5-title" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            }
+            text "Queued" id="chat.drawer.plan.n5-state" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+          }
+        }
+      }
+    }
+    rect "Footer Hairline" id="chat.footer-divider" w=1247 h=1 fill=$tok.border.hairline
+    instance "chrome::StatusStrip" id="chat.status-strip" w=1247 h=34
+  }
+}

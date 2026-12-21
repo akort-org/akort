@@ -619,6 +619,7 @@ message ListAccountSourcesResponse {
 message AddAccountSourceRequest {
   CommandMeta meta = 1;
   AccountSource source = 2;
+  optional string import_source_path = 3;
 }
 
 message UpdateAccountSourceRequest {

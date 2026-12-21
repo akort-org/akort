@@ -1,0 +1,150 @@
+use "tokens/akort.akdesign" as tok
+
+component-set "ActionBtn" id="prim.action-btn" w=hug h=hug layout=row gap=12 {
+  component "BtnPrimary" id="prim.action-btn.primary" w=hug h=30 layout=row justify=center items=center px=12 fill=$tok.brand.primary radius=8 radius=$tok.radius.btn {
+    text "Continue" id="prim.action-btn.primary.label" @tok.label-sm color=$tok.text.on-primary fill=$tok.text.on-primary auto-resize=width-and-height
+  }
+  component "BtnAmber" id="prim.action-btn.amber" w=hug h=30 layout=row justify=center items=center px=12 fill=$tok.state.needs-you radius=8 radius=$tok.radius.btn {
+    text "Resume" id="prim.action-btn.amber.label" @tok.label-sm color=$tok.text.on-amber fill=$tok.text.on-amber auto-resize=width-and-height
+  }
+  component "BtnSecondary" id="prim.action-btn.secondary" w=hug h=30 layout=row justify=center items=center px=12 fill=$tok.bg.elevated stroke=$tok.border.card stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Configure" id="prim.action-btn.secondary.label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+  }
+  component "BtnGhost" id="prim.action-btn.ghost" w=hug h=30 layout=row justify=center items=center px=12 fill=$tok.bg.card radius=8 radius=$tok.radius.btn {
+    text "Open" id="prim.action-btn.ghost.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  }
+  component "BtnPositive" id="prim.action-btn.positive" w=hug h=30 layout=row justify=center items=center px=12 fill=$tok.status.positive stroke=$tok.border.positive stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Merge" id="prim.action-btn.positive.label" @tok.label-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+  }
+}
+
+component-set "StatusPill" id="prim.status-pill" w=hug h=hug layout=row gap=12 {
+  component "PillRunning" id="prim.status-pill.running" w=hug h=24 layout=row items=center gap=4 px=10 fill=$tok.status.positive radius=999 radius=$tok.radius.pill {
+    ellipse "Running Dot" id="prim.status-pill.running.dot" w=6 h=6 fill=$tok.state.running
+    text "Running" id="prim.status-pill.running.label" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+  }
+  component "PillWaiting" id="prim.status-pill.waiting" w=hug h=24 layout=row items=center gap=4 px=10 fill=$tok.status.blue radius=999 radius=$tok.radius.pill {
+    ellipse "Waiting Dot" id="prim.status-pill.waiting.dot" w=6 h=6 fill=$tok.state.waiting
+    text "Reviewing" id="prim.status-pill.waiting.label" @tok.mono-sm color=$tok.state.waiting fill=$tok.state.waiting auto-resize=width-and-height
+  }
+  component "PillNeedsYou" id="prim.status-pill.needs-you" w=hug h=24 layout=row items=center gap=4 px=10 fill=$tok.status.warn radius=999 radius=$tok.radius.pill {
+    ellipse "Needs You Dot" id="prim.status-pill.needs-you.dot" w=6 h=6 fill=$tok.state.needs-you
+    text "Needs you" id="prim.status-pill.needs-you.label" @tok.mono-sm color=$tok.state.needs-you fill=$tok.state.needs-you auto-resize=width-and-height
+  }
+  component "PillDetected" id="prim.status-pill.detected" w=hug h=24 layout=row items=center gap=4 px=10 fill=$tok.status.positive stroke=$tok.border.positive stroke-width=1 radius=999 radius=$tok.radius.pill {
+    ellipse "Detected Dot" id="prim.status-pill.detected.dot" w=6 h=6 fill=$tok.state.running
+    text "Detected" id="prim.status-pill.detected.label" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+  }
+  component "PillConnected" id="prim.status-pill.connected" w=hug h=24 layout=row items=center gap=4 px=10 fill=$tok.status.positive stroke=$tok.border.positive stroke-width=1 radius=999 radius=$tok.radius.pill {
+    icon "check" id="prim.status-pill.connected.icon" size=12 color=$tok.state.running
+    text "Connected" id="prim.status-pill.connected.label" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+  }
+  component "PillApprove" id="prim.status-pill.approve" w=hug h=24 layout=row items=center gap=4 px=10 fill=$tok.status.positive radius=999 radius=$tok.radius.pill {
+    icon "shield-check" id="prim.status-pill.approve.icon" size=12 color=$tok.state.running
+    text "Codex APPROVE" id="prim.status-pill.approve.label" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+  }
+  component "PillDone" id="prim.status-pill.done" w=hug h=24 layout=row items=center gap=4 px=10 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill {
+    ellipse "Done Dot" id="prim.status-pill.done.dot" w=6 h=6 fill=$tok.state.done
+    text "Done" id="prim.status-pill.done.label" @tok.mono-sm color=$tok.state.done fill=$tok.state.done auto-resize=width-and-height
+  }
+}
+
+component-set "ProjectBadge" id="prim.project-badge" w=hug h=hug layout=row gap=12 {
+  component "BadgeAkort" id="prim.project-badge.akort" w=20 h=20 layout=row justify=center items=center fill=$tok.status.purple radius=7 radius=$tok.radius.squircle {
+    icon "orbit" id="prim.project-badge.akort.icon" size=12 color=$tok.brand.accent
+  }
+  component "BadgeAkortDesign" id="prim.project-badge.akort-design" w=20 h=20 layout=row justify=center items=center fill=$tok.status.blue radius=7 radius=$tok.radius.squircle {
+    icon "layers" id="prim.project-badge.akort-design.icon" size=12 color=$tok.state.waiting
+  }
+  component "BadgeSunrise" id="prim.project-badge.sunrise" w=20 h=20 layout=row justify=center items=center fill=$tok.status.warn radius=7 radius=$tok.radius.squircle {
+    icon "zap" id="prim.project-badge.sunrise.icon" size=12 color=$tok.state.needs-you
+  }
+  component "BadgeVortex" id="prim.project-badge.vortex" w=20 h=20 layout=row justify=center items=center fill=$tok.status.positive radius=7 radius=$tok.radius.squircle {
+    icon "network" id="prim.project-badge.vortex.icon" size=12 color=$tok.state.running
+  }
+}
+
+component-set "ProviderGlyph" id="prim.provider-glyph" w=hug h=hug layout=row gap=12 {
+  component "GlyphClaude" id="prim.provider-glyph.claude" w=34 h=34 layout=row justify=center items=center fill=$tok.status.warn stroke=$tok.border.amber stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Cl" id="prim.provider-glyph.claude.label" @tok.mono-md color=$tok.state.needs-you fill=$tok.state.needs-you auto-resize=width-and-height
+  }
+  component "GlyphCodex" id="prim.provider-glyph.codex" w=34 h=34 layout=row justify=center items=center fill=$tok.status.positive stroke=$tok.border.positive stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Cx" id="prim.provider-glyph.codex.label" @tok.mono-md color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+  }
+  component "GlyphAntigravity" id="prim.provider-glyph.antigravity" w=34 h=34 layout=row justify=center items=center fill=$tok.status.purple stroke=$tok.border.purple stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Ag" id="prim.provider-glyph.antigravity.label" @tok.mono-md color=$tok.brand.accent fill=$tok.brand.accent auto-resize=width-and-height
+  }
+  component "GlyphOpenCode" id="prim.provider-glyph.opencode" w=34 h=34 layout=row justify=center items=center fill=$tok.status.blue stroke=$tok.border.primary stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Oc" id="prim.provider-glyph.opencode.label" @tok.mono-md color=$tok.state.waiting fill=$tok.state.waiting auto-resize=width-and-height
+  }
+  component "GlyphLocal" id="prim.provider-glyph.local" w=34 h=34 layout=row justify=center items=center fill=$tok.bg.tonal stroke=$tok.border.subtle stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "v1" id="prim.provider-glyph.local.label" @tok.mono-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+  }
+  component "GlyphOllama" id="prim.provider-glyph.ollama" w=34 h=34 layout=row justify=center items=center fill=$tok.bg.tonal stroke=$tok.border.subtle stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Ol" id="prim.provider-glyph.ollama.label" @tok.mono-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+  }
+  component "GlyphOpenRouter" id="prim.provider-glyph.openrouter" w=34 h=34 layout=row justify=center items=center fill=$tok.status.rose stroke=$tok.border.rose stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "OR" id="prim.provider-glyph.openrouter.label" @tok.mono-md color=$tok.state.rose fill=$tok.state.rose auto-resize=width-and-height
+  }
+}
+
+component-set "FilterPill" id="prim.filter-pill" w=hug h=hug layout=row gap=12 {
+  component "FilterActive" id="prim.filter-pill.active" w=hug h=26 layout=row justify=center items=center px=12 fill=$tok.bg.surface-active stroke=$tok.border.subtle stroke-width=1 radius=999 radius=$tok.radius.pill {
+    text "All" id="prim.filter-pill.active.label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+  }
+  component "FilterIdle" id="prim.filter-pill.idle" w=hug h=26 layout=row justify=center items=center px=12 fill=$tok.bg.sidebar radius=999 radius=$tok.radius.pill {
+    text "akort" id="prim.filter-pill.idle.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  }
+}
+
+component-set "ProgressBar" id="prim.progress-bar" w=hug h=hug layout=column gap=12 {
+  component "Bar35" id="prim.progress-bar.b35" w=566 h=4 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill layout=row items=center {
+    rect "Progress Fill 35" id="prim.progress-bar.b35.fill" w=198 h=4 fill=$tok.state.running radius=999 radius=$tok.radius.pill
+  }
+  component "Bar55" id="prim.progress-bar.b55" w=566 h=4 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill layout=row items=center {
+    rect "Progress Fill 55" id="prim.progress-bar.b55.fill" w=312 h=4 fill=$tok.state.waiting radius=999 radius=$tok.radius.pill
+  }
+  component "Bar78" id="prim.progress-bar.b78" w=566 h=4 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill layout=row items=center {
+    rect "Progress Fill 78" id="prim.progress-bar.b78.fill" w=442 h=4 fill=$tok.state.running radius=999 radius=$tok.radius.pill
+  }
+  component "Bar92" id="prim.progress-bar.b92" w=566 h=4 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill layout=row items=center {
+    rect "Progress Fill 92" id="prim.progress-bar.b92.fill" w=520 h=4 fill=$tok.brand.accent radius=999 radius=$tok.radius.pill
+  }
+}
+
+component-set "SectionHeader" id="prim.section-header" w=600 h=hug layout=column gap=12 {
+  component "HeaderAmber" id="prim.section-header.amber" w=fill h=24 layout=row justify=between items=center fill=$tok.bg.canvas {
+    frame "Amber Heading Group" id="prim.section-header.amber.left" w=hug h=24 layout=row items=center gap=8 {
+      icon "diamond-plus" id="prim.section-header.amber.icon" size=14 color=$tok.state.needs-you
+      text "NEEDS YOU" id="prim.section-header.amber.title" @tok.section-cap color=$tok.state.needs-you fill=$tok.state.needs-you auto-resize=width-and-height
+      frame "Amber Count Pill" id="prim.section-header.amber.pill" w=hug h=20 layout=row justify=center items=center px=8 fill=$tok.status.warn radius=999 radius=$tok.radius.pill {
+        text "2" id="prim.section-header.amber.count" @tok.mono-md color=$tok.state.needs-you fill=$tok.state.needs-you auto-resize=width-and-height
+      }
+    }
+    text "Blocking decisions & quota notices" id="prim.section-header.amber.meta" @tok.body-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+  }
+  component "HeaderNeutral" id="prim.section-header.neutral" w=fill h=24 layout=row justify=between items=center fill=$tok.bg.canvas {
+    frame "Neutral Heading Group" id="prim.section-header.neutral.left" w=hug h=24 layout=row items=center gap=8 {
+      icon "activity" id="prim.section-header.neutral.icon" size=14 color=$tok.text.muted
+      text "ACTIVE THREADS" id="prim.section-header.neutral.title" @tok.section-cap color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+      frame "Neutral Count Pill" id="prim.section-header.neutral.pill" w=hug h=20 layout=row justify=center items=center px=8 fill=$tok.bg.tonal radius=999 radius=$tok.radius.pill {
+        text "4" id="prim.section-header.neutral.count" @tok.mono-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+      }
+    }
+    text "4 active threads · 11 workers" id="prim.section-header.neutral.meta" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+  }
+}
+
+component-set "CheckBox" id="prim.checkbox" w=hug h=hug layout=row gap=12 {
+  component "CheckOn" id="prim.checkbox.on" w=18 h=18 layout=row justify=center items=center fill=$tok.brand.indigo radius=4 radius=$tok.radius.xs {
+    icon "check" id="prim.checkbox.on.icon" size=12 color=$tok.text.on-primary
+  }
+  component "CheckOff" id="prim.checkbox.off" w=18 h=18 layout=row justify=center items=center fill=$tok.bg.elevated stroke=$tok.border.subtle stroke-width=1 radius=4 radius=$tok.radius.xs {}
+}
+
+component "AccountChip" id="prim.account-chip" w=hug h=32 px=10 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=8 {
+  ellipse "Account Status Dot" id="prim.account-chip.dot" w=6 h=6 fill=$tok.state.running
+  text "Personal Max" id="prim.account-chip.name" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+  text "· ~/.claude" id="prim.account-chip.path" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  text "78%" id="prim.account-chip.quota" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+}

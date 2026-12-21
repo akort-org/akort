@@ -456,6 +456,7 @@ pub fn estimate_import_item_row_bytes(item: &v1::ImportItem) -> usize {
         + item.title.as_ref().map_or(0, String::len)
         + item.detail.as_ref().map_or(0, String::len)
         + item.project_key.as_ref().map_or(0, String::len)
+        + item.workspace_root.as_ref().map_or(0, String::len)
 }
 
 fn quote_bytes(quote: &Option<v1::CodeQuote>) -> usize {
@@ -5992,9 +5993,18 @@ impl AkortStore {
     }
 
     pub fn add_account_source(&self, source: v1::AccountSource) -> Rpc<v1::Receipt> {
-        self.submit_built(Command::add_account_source(
+        self.add_account_source_with_import(source, None)
+    }
+
+    pub fn add_account_source_with_import(
+        &self,
+        source: v1::AccountSource,
+        import_source_path: Option<String>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::add_account_source_with_import(
             self.meta(self.target(), 0),
             source,
+            import_source_path,
         ))
     }
 
@@ -6429,6 +6439,13 @@ impl AkortStore {
         self.submit(Command::set_update_policy(
             self.meta(self.target(), 0),
             policy,
+        ))
+    }
+
+    pub fn create_project(&self, workspace_ref: v1::Ref) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::create_project(
+            self.meta(self.target(), 0),
+            workspace_ref,
         ))
     }
 

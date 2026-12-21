@@ -36,8 +36,8 @@ pub use new_thread::{
 
 pub const PALETTE_W: f32 = 640.0;
 pub const PALETTE_MAX_H: f32 = 480.0;
-pub const IMPORT_MODAL_W: f32 = 820.0;
-pub const IMPORT_MODAL_MAX_H: f32 = 640.0;
+pub const IMPORT_MODAL_W: f32 = 880.0;
+pub const IMPORT_MODAL_MAX_H: f32 = 740.0;
 pub const ROUTE_PICKER_W: f32 = 532.0;
 pub const ROUTE_PICKER_H: f32 = 590.0;
 pub const MENU_W: f32 = 256.0;
@@ -151,7 +151,7 @@ pub fn palette_rect(layout: &LayoutRects) -> Rect {
 pub fn import_modal_rect(layout: &LayoutRects) -> Rect {
     let window = layout.window;
     let w = IMPORT_MODAL_W.min((window.w - 48.0).max(360.0));
-    let h = IMPORT_MODAL_MAX_H.min((window.h - 72.0).max(320.0));
+    let h = IMPORT_MODAL_MAX_H.min((window.h - 48.0).max(320.0));
     Rect::new(
         ((window.w - w) / 2.0).max(12.0).round(),
         ((window.h - h) / 2.0).max(12.0).round(),
@@ -699,27 +699,34 @@ fn render_import_modal(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let rect = import_modal_rect(layout);
+    let modal_bg = theme::Token(0x13151B);
+    let modal_border = theme::Token(0x282E3D);
+    let modal_hairline = theme::Token(0x1B1E28);
     let header = div()
         .flex()
         .flex_row()
         .flex_none()
         .items_center()
         .justify_between()
-        .h(px(40.0))
-        .px(px(14.0))
-        .bg(theme::NAV)
+        .h(px(42.0))
+        .px(px(16.0))
+        .bg(modal_bg)
         .border_b_1()
-        .border_color(theme::HAIRLINE)
+        .border_color(modal_hairline)
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(components::icon("archive", 14.0, theme::ACCENT))
+                .child(components::icon("archive", 14.0, theme::Token(0x4B7BF5)))
                 .child(
-                    components::text(theme::size::CHROME + bump, theme::INK, "Import Wizard")
-                        .font_weight(FontWeight::SEMIBOLD),
+                    components::text(
+                        theme::size::CHROME + bump,
+                        theme::Token(0xF4F5F8),
+                        "Import Workspaces",
+                    )
+                    .font_weight(FontWeight::SEMIBOLD),
                 ),
         )
         .child(
@@ -737,9 +744,9 @@ fn render_import_modal(
                         .justify_center()
                         .size(px(26.0))
                         .rounded(px(6.0))
-                        .hover(|s| s.bg(theme::RAISED))
+                        .hover(|s| s.bg(theme::Token(0x1E222D)))
                         .cursor_pointer()
-                        .child(components::icon("x", 14.0, theme::MUTED))
+                        .child(components::icon("x", 14.0, theme::Token(0x9FA7B8)))
                         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             s.close_import_modal(cx);
@@ -747,13 +754,17 @@ fn render_import_modal(
                 ),
         );
 
-    let surface = components::l6_surface()
+    let surface = div()
         .key_context("ImportModal")
         .flex()
         .flex_col()
         .size_full()
+        .rounded(px(14.0))
+        .bg(modal_bg)
+        .border_1()
+        .border_color(modal_border)
+        .shadow_lg()
         .overflow_hidden()
-        .child(top_highlight_seam())
         .child(header)
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(
             crate::views::import_wizard::render_import_wizard(session, layout, cx),

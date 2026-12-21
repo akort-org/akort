@@ -5707,6 +5707,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
             .add_account_source(v1::AddAccountSourceRequest {
                 meta: meta(local(), 0),
                 source: Some(source.clone()),
+                import_source_path: None,
             })
             .await
             .expect_err("add refuses a pasted credential");
@@ -5733,6 +5734,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
                 "https://llm.example.test/v1",
                 &format!("vault:{REF_NAME}"),
             )),
+            import_source_path: None,
         })
         .await
         .expect("a valid source reaches the account-pool decision")
@@ -5750,6 +5752,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
             .add_account_source(v1::AddAccountSourceRequest {
                 meta: add_meta.clone(),
                 source: Some(path_key.clone()),
+                import_source_path: None,
             })
             .await
             .expect("a key in a valid URL path still reaches the decision")
@@ -5884,6 +5887,7 @@ async fn wave4_commands_mirror_0012_before_any_receipt() {
             .add_account_source(v1::AddAccountSourceRequest {
                 meta: meta(local(), 0),
                 source: Some(fresh),
+                import_source_path: None,
             })
             .await,
         "generation 0",

@@ -47,6 +47,7 @@ pub struct MigrationProject {
     pub title: String,
     pub workspace_root: Option<String>,
     pub default_model: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,8 @@ pub struct MigrationItemMeta {
     pub detail: String,
     pub project_key: Option<String>,
     pub message_count: Option<u32>,
+    pub workspace_root: Option<String>,
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +287,55 @@ pub fn load_snapshot_threads_turns(
     }
 }
 
+fn parse_timestamp_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.and_utc().timestamp_millis());
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return date
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_utc().timestamp_millis());
+    }
+    if let Ok(epoch) = trimmed.parse::<i64>() {
+        if epoch.abs() >= 100_000_000_000 {
+            return Some(epoch);
+        }
+        if epoch > 0 {
+            return Some(epoch.saturating_mul(1_000));
+        }
+    }
+    None
+}
+
+fn file_mtime_rfc3339(file: &fs::File) -> Option<String> {
+    let modified = file.metadata().ok()?.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let dt = chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())?;
+    Some(dt.to_rfc3339())
+}
+
+fn thread_updated_at_ms(thread: &MigrationThread) -> Option<i64> {
+    thread
+        .updated_at
+        .as_deref()
+        .and_then(parse_timestamp_ms)
+        .or_else(|| thread.created_at.as_deref().and_then(parse_timestamp_ms))
+}
+
 fn finalize_plan(
     root: &str,
     mut plan: MigrationPlan,
@@ -292,6 +344,18 @@ fn finalize_plan(
     let mut items = Vec::new();
     let mut item_meta = BTreeMap::new();
     let mut over_limit = 0usize;
+
+    let mut project_max_updated_ms: HashMap<String, i64> = HashMap::new();
+    for thread in &plan.threads {
+        if let Some(key) = thread.project_key.as_deref()
+            && let Some(ts_ms) = thread_updated_at_ms(thread)
+        {
+            project_max_updated_ms
+                .entry(key.to_owned())
+                .and_modify(|cur| *cur = (*cur).max(ts_ms))
+                .or_insert(ts_ms);
+        }
+    }
 
     let mut push_item = |source_path: String, meta: MigrationItemMeta| -> bool {
         if items.len() >= MAX_IMPORT_ITEMS {
@@ -322,6 +386,14 @@ fn finalize_plan(
             .clone()
             .or_else(|| project.default_model.clone())
             .unwrap_or_default();
+        let own_ts = project.updated_at.as_deref().and_then(parse_timestamp_ms);
+        let updated_at_ms = match (
+            project_max_updated_ms.get(&project.project_key).copied(),
+            own_ts,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         push_item(
             project.source_path.clone(),
             MigrationItemMeta {
@@ -330,6 +402,8 @@ fn finalize_plan(
                 detail: clip_clean(&detail, MAX_DETAIL_BYTES),
                 project_key: Some(project.project_key.clone()),
                 message_count: None,
+                workspace_root: project.workspace_root.clone(),
+                updated_at_ms,
             },
         )
     });
@@ -343,6 +417,8 @@ fn finalize_plan(
                 detail: clip_clean(&thread.detail, MAX_DETAIL_BYTES),
                 project_key: thread.project_key.clone(),
                 message_count: Some(thread.message_count),
+                workspace_root: thread.workspace_root.clone(),
+                updated_at_ms: thread_updated_at_ms(thread),
             },
         )
     });
@@ -356,6 +432,8 @@ fn finalize_plan(
                 detail: clip_clean(&server.detail, MAX_DETAIL_BYTES),
                 project_key: None,
                 message_count: None,
+                workspace_root: None,
+                updated_at_ms: None,
             },
         )
     });
@@ -379,6 +457,8 @@ fn finalize_plan(
                 detail: clip_clean(&parts.join(" · "), MAX_DETAIL_BYTES),
                 project_key: None,
                 message_count: None,
+                workspace_root: None,
+                updated_at_ms: None,
             },
         );
         if !kept {
@@ -1480,6 +1560,7 @@ mod claude {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
         };
+        let file_mtime = super::file_mtime_rfc3339(&file);
         let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES as u64));
         let mut line_buf = Vec::new();
         let mut session_id: Option<String> = None;
@@ -1571,10 +1652,12 @@ mod claude {
                     title,
                     workspace_root: Some(workspace.clone()),
                     default_model: None,
+                    updated_at: None,
                 }
             });
             entry.project_key.clone()
         });
+        let updated_at = updated_at.or_else(|| created_at.clone()).or(file_mtime);
         let title = first_user.unwrap_or(stem);
         let detail = match (&model, &cwd) {
             (Some(m), Some(c)) => format!("claude · {m} · {c}"),
@@ -1923,6 +2006,7 @@ mod codex {
         let Ok(file) = dir.open_relative_file(rel_path) else {
             return Ok(None);
         };
+        let file_mtime = super::file_mtime_rfc3339(&file);
         let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES as u64));
         let mut line_buf = Vec::new();
         let mut session_id: Option<String> = None;
@@ -2062,6 +2146,7 @@ mod codex {
         if let Some((_, Some(idx_updated))) = indexed {
             updated_at = Some(idx_updated.clone());
         }
+        let updated_at = updated_at.or_else(|| created_at.clone()).or(file_mtime);
         let title = indexed
             .map(|(t, _)| t.clone())
             .or(first_user)
@@ -2076,6 +2161,7 @@ mod codex {
                     title,
                     workspace_root: Some(workspace.clone()),
                     default_model: None,
+                    updated_at: None,
                 }
             });
             entry.project_key.clone()
@@ -3033,10 +3119,12 @@ mod t3 {
             "project_id ASC"
         };
         let query = format!(
-            "SELECT CAST(project_id AS TEXT), {title}, {ws}, {model_col}
+            "SELECT CAST(project_id AS TEXT), {title}, {ws}, {model_col}, {updated}, {created}
              FROM \"{TABLE}\" WHERE {where_clause} ORDER BY {order} LIMIT {MAX_IMPORT_ITEMS}",
             title = schema.text(TABLE, "title"),
             ws = schema.text(TABLE, "workspace_root"),
+            updated = schema.text(TABLE, "updated_at"),
+            created = schema.text(TABLE, "created_at"),
             where_clause = filters.join(" AND "),
         );
         let mut stmt = sql.prepare(&query).map_err(sql_failed)?;
@@ -3047,12 +3135,15 @@ mod t3 {
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(sql_failed)?;
         let mut out = Vec::new();
         for row in rows {
-            let (project_id, title, ws, model_raw) = row.map_err(sql_failed)?;
+            let (project_id, title, ws, model_raw, updated_at, created_at) =
+                row.map_err(sql_failed)?;
             let workspace_root = ws.as_deref().and_then(canonical_or_trimmed_cwd);
             let title = title
                 .as_deref()
@@ -3073,6 +3164,7 @@ mod t3 {
                 title,
                 workspace_root,
                 default_model,
+                updated_at: updated_at.or(created_at),
             });
         }
         Ok(out)

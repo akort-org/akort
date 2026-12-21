@@ -46,6 +46,8 @@ pub enum ConversionError {
 pub mod chat_ux;
 pub use chat_ux::*;
 
+pub mod onboarding;
+
 mod limits;
 pub use limits::*;
 mod project_limits;

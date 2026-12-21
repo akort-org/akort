@@ -547,7 +547,40 @@ mod admit {
     }
 
     pub fn add_account_source(request: &v1::AddAccountSourceRequest) -> Result<(), Status> {
-        admitted(present(&request.source, "source").and_then(akort_proto::validate_account_source))
+        let source = present(&request.source, "source")
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
+        if request
+            .import_source_path
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+            && !is_local
+        {
+            return Err(Status::invalid_argument(
+                "import_source_path is only supported for Local account sources",
+            ));
+        }
+        if is_local && source.home_path.as_deref().is_none_or(str::is_empty) {
+            crate::routing::accounts::single_component("harness_key", &source.harness_key)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            if let Some(id) = source
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())
+            {
+                crate::routing::accounts::single_component("account_id", id)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            }
+            let mut derived = source.clone();
+            derived.home_path = Some(if cfg!(windows) {
+                r"C:\akort-derived".into()
+            } else {
+                "/akort-derived".into()
+            });
+            return admitted(akort_proto::validate_account_source(&derived));
+        }
+        admitted(akort_proto::validate_account_source(source))
     }
 
     pub fn update_account_source(request: &v1::UpdateAccountSourceRequest) -> Result<(), Status> {

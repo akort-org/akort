@@ -1,0 +1,4 @@
+use "screens/home-triage.akdesign" as screen_home
+use "pages/components.akdesign" as lib_components
+
+page "Home Triage" id="page.home-triage" {}

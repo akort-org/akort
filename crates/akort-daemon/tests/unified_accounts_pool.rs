@@ -2652,6 +2652,7 @@ async fn p1_refresh_marker_fences_all_account_ownership_mutations() {
                     pool.local_home("claude", "rpc-local"),
                     true,
                 )),
+                import_source_path: None,
             },
         )
         .await
@@ -2663,6 +2664,7 @@ async fn p1_refresh_marker_fences_all_account_ownership_mutations() {
             v1::AddAccountSourceRequest {
                 meta: pool_meta(),
                 source: Some(wire_cliproxy("rpc-fresh", "org-1", PROXY, true)),
+                import_source_path: None,
             },
         )
         .await
@@ -2744,6 +2746,7 @@ async fn p1_duplicate_add_never_probes_uncommitted_cliproxy_base() {
                     generation: 1,
                     ..Default::default()
                 }),
+                import_source_path: None,
             },
         )
         .await
@@ -3700,6 +3703,7 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
             v1::AddAccountSourceRequest {
                 meta: wire_meta(),
                 source: Some(wire_custom("acct-a", "upstream-a", 0, true)),
+                import_source_path: None,
             },
         )
         .await
@@ -3711,6 +3715,7 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
             v1::AddAccountSourceRequest {
                 meta: wire_meta(),
                 source: Some(wire_custom("acct-b", "upstream-b", 1, true)),
+                import_source_path: None,
             },
         )
         .await
@@ -3889,6 +3894,7 @@ async fn f501_account_sources_page_stably_and_reject_garbage_tokens() {
                         index as u32 % 2,
                         false,
                     )),
+                    import_source_path: None,
                 },
             )
             .await
@@ -3966,6 +3972,7 @@ async fn f506_rejected_local_add_never_leaves_a_home_on_disk() {
             v1::AddAccountSourceRequest {
                 meta: wire_meta(),
                 source: Some(wire_local("first", "upstream-x", first_home.clone(), true)),
+                import_source_path: None,
             },
         )
         .await
@@ -3984,6 +3991,7 @@ async fn f506_rejected_local_add_never_leaves_a_home_on_disk() {
                     home.clone(),
                     true,
                 )),
+                import_source_path: None,
             },
         )
         .await
@@ -4021,6 +4029,7 @@ async fn f506_rejected_local_add_never_leaves_a_home_on_disk() {
                     accounts_root.join("claude").join("r3-rejected"),
                     false,
                 )),
+                import_source_path: None,
             },
         )
         .await
@@ -4064,6 +4073,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
             v1::AddAccountSourceRequest {
                 meta: pool_meta(),
                 source: Some(good_p1),
+                import_source_path: None,
             },
         )
         .await
@@ -4078,6 +4088,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
             v1::AddAccountSourceRequest {
                 meta: pool_meta(),
                 source: Some(evil_p1),
+                import_source_path: None,
             },
         )
         .await
@@ -4109,6 +4120,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
             v1::AddAccountSourceRequest {
                 meta: pool_meta(),
                 source: Some(good_p2),
+                import_source_path: None,
             },
         ),
         daemon.submit(
@@ -4116,6 +4128,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
             v1::AddAccountSourceRequest {
                 meta: pool_meta(),
                 source: Some(evil_p2.clone()),
+                import_source_path: None,
             },
         )
     );
@@ -4157,6 +4170,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
             v1::AddAccountSourceRequest {
                 meta: pool_meta(),
                 source: Some(evil_p2),
+                import_source_path: None,
             },
         )
         .await

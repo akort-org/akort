@@ -98,6 +98,7 @@ async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Rece
             v1::AddAccountSourceRequest {
                 meta: wire_meta(),
                 source: Some(source),
+                import_source_path: None,
             },
         )
         .await

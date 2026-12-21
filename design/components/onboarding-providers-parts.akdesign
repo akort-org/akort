@@ -1,0 +1,49 @@
+use "tokens/akort.akdesign" as tok
+use "components/primitives.akdesign" as prim
+
+component "GlyphCursor" id="obpp.glyph-cursor" w=28 h=28 layout=row justify=center items=center fill=$tok.status.rose stroke=$tok.border.rose stroke-width=1 radius=8 radius=$tok.radius.btn {
+  text "Cu" id="obpp.glyph-cursor.label" @tok.mono-md color=$tok.state.rose fill=$tok.state.rose auto-resize=width-and-height
+}
+
+component "NamedSubChip" id="obpp.named-sub-chip" w=hug h=30 px=10 fill=$tok.bg.sidebar stroke=$tok.border.subtle stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=6 {
+  ellipse "Named Sub Dot" id="obpp.named-sub-chip.dot" w=6 h=6 fill=$tok.state.running
+  text "name: personal" id="obpp.named-sub-chip.name" @tok.mono-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+  text "· from ~/.claude" id="obpp.named-sub-chip.meta" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+}
+
+component "NamePill" id="obpp.name-pill" w=hug h=26 px=10 fill=$tok.bg.sidebar stroke=$tok.border.subtle stroke-width=1 radius=7 radius=$tok.radius.squircle layout=row items=center gap=6 {
+  icon "pencil" id="obpp.name-pill.icon" size=11 color=$tok.text.muted
+  text "name: primary" id="obpp.name-pill.label" @tok.mono-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+}
+
+component "AddNamedSubBtn" id="obpp.btn-add-named-sub" w=hug h=26 px=10 fill=$tok.bg.card stroke=$tok.border.subtle stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+  text "+ Add named sub" id="obpp.btn-add-named-sub.label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+}
+
+component "AddSubShortBtn" id="obpp.btn-add-short" w=hug h=26 px=10 fill=$tok.bg.card stroke=$tok.border.subtle stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+  text "+ Add" id="obpp.btn-add-short.label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+}
+
+component "DetectedCredRow" id="obpp.detected-row" w=737 h=56 px=12 fill=$tok.bg.elevated stroke=$tok.border.card stroke-width=1 radius=10 radius=$tok.radius.input layout=row justify=between items=center gap=12 {
+  frame "Detected Cred Left" id="obpp.detected-row.left" w=hug h=hug layout=row items=center gap=10 {
+    slot "checkbox" {
+      instance "prim::CheckOn" id="obpp.detected-row.check" w=18 h=18
+    }
+    slot "glyph" {
+      instance "prim::GlyphCodex" id="obpp.detected-row.glyph" w=28 h=28
+    }
+    frame "Detected Cred Copy" id="obpp.detected-row.copy" w=hug h=hug layout=column gap=2 {
+      text "Codex" id="obpp.detected-row.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+      text "~/.akort/accounts/codex/personal" id="obpp.detected-row.path" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+    }
+  }
+  frame "Detected Cred Right" id="obpp.detected-row.right" w=hug h=30 layout=row items=center gap=8 {
+    slot "pill" {
+      frame "Inline Name Pill" id="obpp.detected-row.name-pill" w=hug h=26 px=10 fill=$tok.bg.sidebar stroke=$tok.border.subtle stroke-width=1 radius=7 radius=$tok.radius.squircle layout=row items=center gap=6 {
+        icon "pencil" id="obpp.detected-row.name-icon" size=11 color=$tok.text.muted
+        text "name: primary" id="obpp.detected-row.name-label" @tok.mono-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+      }
+    }
+    slot "extra" {}
+  }
+}

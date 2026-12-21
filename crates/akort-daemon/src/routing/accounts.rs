@@ -399,7 +399,7 @@ fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
 }
 
 /// Windows paths name the same file whatever their letter case, so path checks there ignore it.
-const CASE_INSENSITIVE_PATHS: bool = cfg!(windows);
+pub(super) const CASE_INSENSITIVE_PATHS: bool = cfg!(windows);
 
 /// Whether two path components name the same entry; with `case_insensitive`, `C:`/`\\?\c:` and `UNC`/`\\?\UNC` prefixes
 /// match by drive or share, and names match ignoring case.
@@ -444,7 +444,7 @@ fn names_match(a: &OsStr, b: &OsStr) -> bool {
 }
 
 /// Whether one path equals or contains the other, compared component by component.
-fn paths_nest(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+pub(super) fn paths_nest(a: &Path, b: &Path, case_insensitive: bool) -> bool {
     strip_base_with_case(a, b, case_insensitive).is_some()
         || strip_base_with_case(b, a, case_insensitive).is_some()
 }
@@ -2496,7 +2496,13 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<AccountSource, A
     }))
 }
 
-fn single_component(field: &'static str, value: &str) -> Result<(), AccountError> {
+pub(crate) fn single_component(field: &'static str, value: &str) -> Result<(), AccountError> {
+    if value.contains(['/', '\\', '\0']) {
+        return Err(AccountError::Invalid {
+            field,
+            reason: "must be a single path component".into(),
+        });
+    }
     let mut components = Path::new(value).components();
     match (components.next(), components.next()) {
         (Some(Component::Normal(part)), None) if part == value => Ok(()),
@@ -2787,6 +2793,7 @@ enum Admitted {
         label: String,
         enabled: bool,
         reads: ProxyReads,
+        staged_credentials: Option<super::local_import::StagedCredentials>,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
     },
@@ -2819,17 +2826,50 @@ async fn admit_add(
     request: &v1::AddAccountSourceRequest,
 ) -> Result<Admitted, AccountError> {
     let source = wire_source(request.source.as_ref())?;
-    let account = new_account_from_wire(source, true)?;
+    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
+    let account = new_account_from_wire_with_pool(source, true, Some(&pool))?;
     validate_label(&source.label)?;
     let admission = account_admission_locks().lock(&account.account_id).await;
     let (checked, enabled) = (account.clone(), source.enabled);
     writer_read(daemon, move |sql| ensure_insertable(sql, &checked, enabled)).await?;
-    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
     if pool.wants_new_local_home(&account) {
         pool.check_new_local_home(&account)?;
     } else {
         pool.checked_binding(&account)?;
     }
+    let staged_credentials = match request
+        .import_source_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    {
+        Some(src) => {
+            if !matches!(account.binding, Binding::Local { .. }) {
+                return Err(AccountError::Invalid {
+                    field: "import_source_path",
+                    reason: "only supported for Local account sources".into(),
+                });
+            }
+            let state_dir = pool.state_dir.clone();
+            let provider = account.provider.clone();
+            let source_home = PathBuf::from(src);
+            let owner_uid = pool.owner_uid;
+            let staged = tokio::task::spawn_blocking(move || {
+                super::local_import::stage_detected_credentials(
+                    &state_dir,
+                    &provider,
+                    &source_home,
+                    owner_uid,
+                )
+            })
+            .await
+            .map_err(|error| AccountError::Invalid {
+                field: "import_source_path",
+                reason: format!("credential staging failed: {error}"),
+            })??;
+            Some(staged)
+        }
+        None => None,
+    };
     let reads = match source.enabled {
         true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
         false => ProxyReads::new(),
@@ -2840,6 +2880,7 @@ async fn admit_add(
         label: source.label.clone(),
         enabled: source.enabled,
         reads,
+        staged_credentials,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
     })
@@ -2856,6 +2897,7 @@ pub(crate) fn add_account_source(
         label,
         enabled,
         reads,
+        staged_credentials,
         state_dir,
         _admission,
     } = admitted.admitted()?
@@ -2873,6 +2915,7 @@ pub(crate) fn add_account_source(
     }
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let mut created_home = None;
+    let mut written_files = Vec::new();
     let row = atomic(sql, || {
         if pool.wants_new_local_home(&account) {
             ensure_insertable(sql, &account, enabled)?;
@@ -2883,10 +2926,25 @@ pub(crate) fn add_account_source(
         if !label.is_empty() {
             write_label(sql, &account.account_id, &label, false, now_ms)?;
         }
-        load(sql, &account.account_id)
+        let row = load(sql, &account.account_id)?;
+        if let (Some(staged), Binding::Local { home_path }) = (&staged_credentials, &row.binding) {
+            super::local_import::write_staged_credentials(
+                &pool.state_dir,
+                home_path,
+                pool.owner_uid,
+                staged,
+                &mut written_files,
+            )?;
+        }
+        Ok(row)
     });
-    if let (Err(_), Some(home)) = (&row, &created_home) {
-        pool.remove_created_home(home);
+    if row.is_err() {
+        for path in &written_files {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(home) = &created_home {
+            pool.remove_created_home(home);
+        }
     }
     let row = row.map_err(rejection)?;
     sync_routable_account_in_tx(tx, &row);
@@ -3233,6 +3291,14 @@ fn new_account_from_wire(
     source: &v1::AccountSource,
     mint_id: bool,
 ) -> Result<NewAccount, AccountError> {
+    new_account_from_wire_with_pool(source, mint_id, None)
+}
+
+fn new_account_from_wire_with_pool(
+    source: &v1::AccountSource,
+    mint_id: bool,
+    pool: Option<&AccountPool>,
+) -> Result<NewAccount, AccountError> {
     let id = source.r#ref.as_ref().map_or("", |r| r.id.as_str());
     let account_id = match (id.is_empty(), mint_id) {
         (false, _) => id.to_owned(),
@@ -3253,13 +3319,20 @@ fn new_account_from_wire(
         .and_then(|kind| v1::AccountSourceKind::try_from(kind).ok())
         .ok_or_else(|| missing("kind"))?;
     let binding = match kind {
-        v1::AccountSourceKind::Local => Binding::Local {
-            home_path: source
-                .home_path
-                .as_deref()
-                .map(PathBuf::from)
-                .ok_or_else(|| missing("home_path"))?,
-        },
+        v1::AccountSourceKind::Local => {
+            let home_path = match source.home_path.as_deref().filter(|home| !home.is_empty()) {
+                Some(explicit) => PathBuf::from(explicit),
+                None => match pool {
+                    Some(pool) => {
+                        single_component("harness_key", &source.harness_key)?;
+                        single_component("account_id", &account_id)?;
+                        pool.local_home(&source.harness_key, &account_id)
+                    }
+                    None => return Err(missing("home_path")),
+                },
+            };
+            Binding::Local { home_path }
+        }
         v1::AccountSourceKind::Cliproxy => Binding::Cliproxy {
             base_url: source.base_url.clone().ok_or_else(|| missing("base_url"))?,
             secret_ref: source

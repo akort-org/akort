@@ -1240,7 +1240,23 @@ impl Shared {
         &self,
         request: v1::AddAccountSourceRequest,
     ) -> R<v1::Receipt> {
-        present(&request.source, "source").and_then(akort_proto::validate_account_source)?;
+        let source = present(&request.source, "source")?;
+        let needs_shadow_home = source.kind == Some(v1::AccountSourceKind::Local as i32)
+            && source.home_path.as_deref().is_none_or(str::is_empty);
+        if needs_shadow_home {
+            let mut probe = source.clone();
+            let probe_id = match source_id(source) {
+                "" => "pending",
+                id => id,
+            };
+            probe.home_path = Some(format!(
+                "/shadow/akort/accounts/{}/{}",
+                source.harness_key, probe_id
+            ));
+            akort_proto::validate_account_source(&probe)?;
+        } else {
+            akort_proto::validate_account_source(source)?;
+        }
         self.command(
             "add_account_source",
             &request,
@@ -1262,8 +1278,18 @@ impl Shared {
                 {
                     return Err(alias_conflict(active));
                 }
-                let binding = Binding::checked(source, &id)?;
-                let row = stored_source(source, &binding, &id, 1);
+                let effective = if needs_shadow_home {
+                    let mut derived = source.clone();
+                    derived.home_path = Some(format!(
+                        "/shadow/akort/accounts/{}/{}",
+                        source.harness_key, id
+                    ));
+                    derived
+                } else {
+                    source.clone()
+                };
+                let binding = Binding::checked(&effective, &id)?;
+                let row = stored_source(&effective, &binding, &id, 1);
                 let result = source_ref(&row);
                 w.governance.sources.insert(id, row);
                 Ok(Committed::completed(result))
@@ -2177,11 +2203,13 @@ mod tests {
         let add = |s| v1::AddAccountSourceRequest {
             meta: meta(&client),
             source: Some(s),
+            import_source_path: None,
         };
         let invalid = client
             .add_account_source(v1::AddAccountSourceRequest {
                 meta: meta(&client),
                 source: None,
+                import_source_path: None,
             })
             .await;
         assert!(matches!(invalid, Err(ClientError::InvalidArgument(_))));
@@ -2461,6 +2489,7 @@ mod tests {
             client.add_account_source(v1::AddAccountSourceRequest {
                 meta: meta(&client),
                 source: Some(source),
+                import_source_path: None,
             })
         };
         let update = |source| {
@@ -2525,6 +2554,24 @@ mod tests {
             code(&update(to_proxy).await.unwrap()),
             invalid,
             "a kind change is a move"
+        );
+
+        let mut local_without_home = bound_source("claude-work", v1::AccountSourceKind::Local);
+        local_without_home.harness_key = "claude".into();
+        local_without_home.home_path = None;
+        let derived_receipt = add(local_without_home).await.unwrap();
+        assert!(completed(&derived_receipt));
+        assert_eq!(
+            stored("claude-work").home_path.as_deref(),
+            Some("/shadow/akort/accounts/claude/claude-work")
+        );
+        let mut local_empty_home = bound_source("codex-home", v1::AccountSourceKind::Local);
+        local_empty_home.home_path = Some(String::new());
+        let empty_receipt = add(local_empty_home).await.unwrap();
+        assert!(completed(&empty_receipt));
+        assert_eq!(
+            stored("codex-home").home_path.as_deref(),
+            Some("/shadow/akort/accounts/codex/codex-home")
         );
 
         let mut foreign_secret = bound_source("acct-proxy", v1::AccountSourceKind::Cliproxy);

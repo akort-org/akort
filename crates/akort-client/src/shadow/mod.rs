@@ -192,6 +192,10 @@ impl ShadowBackend {
 }
 
 impl ShadowControls {
+    pub fn seed_onboarding_imports(&self) {
+        atlas::seed_onboarding_imports(&mut self.shared.world.lock());
+    }
+
     pub fn inject(&self, input: ScenarioInput) -> Rpc<()> {
         let shared = self.shared.clone();
         Box::pin(async move { shared.inject(input) })
@@ -1027,5 +1031,99 @@ mod tests {
             digest_mismatch.issue.and_then(|i| i.code),
             Some(v1::IssueCode::IdempotencyConflict as i32)
         );
+    }
+
+    #[tokio::test]
+    async fn onboarding_imports_seed_on_demand_and_commit_end_to_end() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let empty = backend
+            .list_imports(v1::ListImportsRequest::default())
+            .await
+            .unwrap();
+        assert!(empty.rows.is_empty(), "atlas() starts with no imports");
+
+        controls.seed_onboarding_imports();
+        controls.seed_onboarding_imports();
+        let manifests = backend
+            .list_imports(v1::ListImportsRequest::default())
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(manifests.len(), 3);
+
+        let mut thread_counts = BTreeMap::<String, usize>::new();
+        for manifest in &manifests {
+            let mref = manifest.r#ref.clone().unwrap();
+            let items = backend
+                .list_import_items(v1::ListImportItemsRequest {
+                    window: Some(v1::Window {
+                        page: Some(v1::PageRequest {
+                            page_size: 200,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    manifest_ref: Some(mref),
+                })
+                .await
+                .unwrap()
+                .rows;
+            assert!(!items.is_empty());
+            for item in &items {
+                assert!(item.workspace_root.is_some());
+                assert!(item.updated_at.is_some());
+                if item.item_kind.as_deref() == Some("thread") {
+                    *thread_counts
+                        .entry(item.workspace_root.clone().unwrap())
+                        .or_default() += 1;
+                }
+            }
+        }
+        assert_eq!(thread_counts.get("~/projects/akort"), Some(&42));
+        assert_eq!(thread_counts.get("~/projects/akort-design"), Some(&28));
+        assert_eq!(thread_counts.get("~/projects/sunrise"), Some(&19));
+        assert_eq!(thread_counts.get("~/projects/vortex-web"), Some(&14));
+        assert_eq!(thread_counts.get("~/projects/openwa"), Some(&6));
+        assert_eq!(thread_counts.get("~/projects/kabinet-erp"), Some(&9));
+        assert!(thread_counts.contains_key("~/projects/trendruum-go"));
+        assert!(thread_counts.contains_key("~/projects/legacy-cli"));
+
+        let codex_ref = manifests
+            .iter()
+            .find(|m| m.r#ref.as_ref().map(|r| r.id.as_str()) == Some(atlas::IMPORT_SHADOW_CODEX))
+            .and_then(|m| m.r#ref.clone())
+            .unwrap();
+        let staged = backend
+            .stage_import(v1::StageImportRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: uuid::Uuid::now_v7().to_string(),
+                    device_id: "desktop-local".into(),
+                    target: Some(v1::Target::default()),
+                    expected_revision: codex_ref.revision,
+                }),
+                manifest_ref: Some(codex_ref),
+                duplicate_policy: Some(v1::DuplicatePolicy::Skip as i32),
+                selected_item_ids: vec![
+                    format!("{}:000000", atlas::IMPORT_SHADOW_CODEX),
+                    format!("{}:000001", atlas::IMPORT_SHADOW_CODEX),
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(staged.phase, Some(v1::ReceiptPhase::Completed as i32));
+        let staged_ref = staged.result.unwrap();
+        let committed = backend
+            .commit_import(v1::CommitImportRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: uuid::Uuid::now_v7().to_string(),
+                    device_id: "desktop-local".into(),
+                    target: Some(v1::Target::default()),
+                    expected_revision: staged_ref.revision,
+                }),
+                manifest_ref: Some(staged_ref),
+            })
+            .await
+            .unwrap();
+        assert_eq!(committed.phase, Some(v1::ReceiptPhase::Completed as i32));
     }
 }

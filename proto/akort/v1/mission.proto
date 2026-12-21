@@ -192,6 +192,8 @@ message ImportItem {
   optional string project_key = 9;
   optional uint32 message_count = 10;
   optional bool selected = 11;
+  optional string workspace_root = 12;
+  optional google.protobuf.Timestamp updated_at = 13;
 }
 
 message AgentCounts {

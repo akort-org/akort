@@ -3301,6 +3301,7 @@ impl DesktopSession {
                 self.open_agent_inline_headless(target);
             }
             "imports" => {
+                self.hydrate_seeded_shadow_imports();
                 self.import_modal_open = true;
             }
             "w2-tree" | "w2-4k" => {
@@ -3348,6 +3349,7 @@ impl DesktopSession {
                 management = Some(Onboarding(OnboardingStep::Connect));
             }
             "w2-onboarding-project" => {
+                self.hydrate_seeded_shadow_imports();
                 self.dev_mode = false;
                 self.active_mission_id.clear();
                 management = Some(Onboarding(OnboardingStep::Project));
@@ -3853,6 +3855,48 @@ impl DesktopSession {
         self.run_account_source_receipt("add account source", rpc, cx);
     }
 
+    pub fn add_named_account_source(
+        &mut self,
+        mut source: v1::AccountSource,
+        import_source_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_shadow()
+            && source.kind == Some(v1::AccountSourceKind::Local as i32)
+            && source.home_path.as_deref().is_none_or(str::is_empty)
+        {
+            let existing_id = source
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let account_id = existing_id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+            if source.r#ref.as_ref().is_none_or(|r| r.id.is_empty()) {
+                source.r#ref = Some(v1::Ref {
+                    kind: "account_sources".to_owned(),
+                    id: account_id.clone(),
+                    ..Default::default()
+                });
+            }
+            let derived = format!(
+                "/shadow/akort/accounts/{}/{}",
+                source.harness_key, account_id
+            );
+            tracing::debug!(
+                harness = %source.harness_key,
+                account_id = %account_id,
+                home_path = %derived,
+                "deriving isolated shadow home_path for local account source"
+            );
+            source.home_path = Some(derived);
+        }
+        let rpc = self
+            .store
+            .add_account_source_with_import(source, import_source_path);
+        self.run_account_source_receipt("add account source", rpc, cx);
+    }
+
     pub fn update_account_source(&mut self, source: v1::AccountSource, cx: &mut Context<Self>) {
         let rpc = self.store.update_account_source(source);
         self.run_account_source_receipt("update account source", rpc, cx);
@@ -4126,6 +4170,27 @@ impl DesktopSession {
         );
     }
 
+    fn hydrate_seeded_shadow_imports(&mut self) {
+        let Some(shadow) = &self.shadow else {
+            return;
+        };
+        shadow.seed_onboarding_imports();
+        if tokio::runtime::Handle::try_current().is_err() {
+            let store = self.store.clone();
+            self.rt.block_on(async {
+                if store.refresh_imports().await.is_ok() {
+                    let snap = store.snapshot();
+                    for manifest in snap.import_manifests.values() {
+                        if let Some(manifest_ref) = manifest.r#ref.clone() {
+                            let _ = store.import_items(manifest_ref).await;
+                        }
+                    }
+                }
+            });
+            self.snapshot = self.store.snapshot();
+        }
+    }
+
     // ---- Wave 4 import pipeline ------------------------------------------
 
     pub fn refresh_imports(&mut self, cx: &mut Context<Self>) {
@@ -4159,6 +4224,13 @@ impl DesktopSession {
                 s.refresh_projects(cx);
                 crate::views::routing::invalidate_mcp_cache(cx.entity_id());
             }
+        });
+    }
+
+    pub fn create_project(&mut self, workspace_ref: v1::Ref, cx: &mut Context<Self>) {
+        let rpc = self.store.create_project(workspace_ref);
+        self.run_receipt("create project", rpc, cx, |s, _, cx| {
+            s.refresh_projects(cx);
         });
     }
 
@@ -4197,6 +4269,70 @@ impl DesktopSession {
     pub fn commit_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
         let rpc = self.store.commit_import(manifest_ref.clone());
         self.run_import_receipt("commit import", Some(manifest_ref), rpc, cx);
+    }
+
+    pub fn orchestrate_workspace_imports(
+        &mut self,
+        plans: Vec<(v1::Ref, Vec<String>, v1::DuplicatePolicy)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_workspace_import_step(plans, Vec::new(), cx);
+    }
+
+    fn finish_workspace_imports(&mut self, touched: Vec<v1::Ref>, cx: &mut Context<Self>) {
+        if touched.is_empty() {
+            return;
+        }
+        self.refresh_imports(cx);
+        for manifest_ref in touched {
+            self.refresh_import_items(manifest_ref, cx);
+        }
+        self.refresh_projects(cx);
+        crate::views::routing::invalidate_mcp_cache(cx.entity_id());
+    }
+
+    fn run_workspace_import_step(
+        &mut self,
+        mut remaining: Vec<(v1::Ref, Vec<String>, v1::DuplicatePolicy)>,
+        mut touched: Vec<v1::Ref>,
+        cx: &mut Context<Self>,
+    ) {
+        if remaining.is_empty() {
+            self.finish_workspace_imports(touched, cx);
+            return;
+        }
+        let (manifest_ref, selected_item_ids, duplicate_policy) = remaining.remove(0);
+        let stage_rpc = self.store.stage_import_selected(
+            manifest_ref.clone(),
+            duplicate_policy,
+            selected_item_ids,
+        );
+        self.run_receipt_with_result("stage import", stage_rpc, cx, move |s, res, cx| {
+            let Ok(staged) = res else {
+                s.finish_workspace_imports(touched, cx);
+                return;
+            };
+            let commit_ref = staged
+                .result
+                .filter(|r| r.kind == "imports" && !r.id.is_empty())
+                .unwrap_or_else(|| v1::Ref {
+                    revision: manifest_ref.revision.saturating_add(1),
+                    ..manifest_ref.clone()
+                });
+            let commit_rpc = s.store.commit_import(commit_ref.clone());
+            s.run_receipt_with_result("commit import", commit_rpc, cx, move |s, res, cx| {
+                let Ok(committed) = res else {
+                    s.finish_workspace_imports(touched, cx);
+                    return;
+                };
+                let final_ref = committed
+                    .result
+                    .filter(|r| r.kind == "imports" && !r.id.is_empty())
+                    .unwrap_or(commit_ref);
+                touched.push(final_ref);
+                s.run_workspace_import_step(remaining, touched, cx);
+            });
+        });
     }
 
     pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {

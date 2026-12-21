@@ -1,0 +1,267 @@
+use "tokens/akort.akdesign" as tok
+use "components/primitives.akdesign" as prim
+
+component-set "SidebarThreadRow" id="chrome.sidebar-thread-row" w=240 h=hug layout=column gap=4 {
+  component "ThreadIdle" id="chrome.sidebar-thread-row.idle" w=fill h=28 pl=20 pr=8 layout=row justify=between items=center radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+    frame "Thread Idle Left" id="chrome.sidebar-thread-row.idle.left" w=hug h=20 layout=row items=center gap=8 {
+      ellipse "Thread Idle Dot" id="chrome.sidebar-thread-row.idle.dot" w=6 h=6 fill=$tok.state.running
+      text "One-shot atomic DAGs" id="chrome.sidebar-thread-row.idle.title" @tok.body-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+    }
+    text "3" id="chrome.sidebar-thread-row.idle.meta" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+  }
+  component "ThreadSelected" id="chrome.sidebar-thread-row.selected" w=fill h=28 pl=20 pr=8 layout=row justify=between items=center radius=8 radius=$tok.radius.btn fill=$tok.bg.surface-active {
+    frame "Thread Selected Left" id="chrome.sidebar-thread-row.selected.left" w=hug h=20 layout=row items=center gap=8 {
+      ellipse "Thread Selected Dot" id="chrome.sidebar-thread-row.selected.dot" w=6 h=6 fill=$tok.state.running
+      text "One-shot atomic DAGs" id="chrome.sidebar-thread-row.selected.title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+    }
+    text "3" id="chrome.sidebar-thread-row.selected.meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  }
+}
+
+component-set "SidebarNeedsYouRow" id="chrome.sidebar-needs-you-row" w=240 h=hug layout=column gap=4 {
+  component "NeedsYouIdle" id="chrome.sidebar-needs-you-row.idle" w=fill h=32 px=8 layout=row justify=between items=center radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+    frame "Needs You Idle Left" id="chrome.sidebar-needs-you-row.idle.left" w=hug h=20 layout=row items=center gap=8 {
+      icon "inbox" id="chrome.sidebar-needs-you-row.idle.icon" size=14 color=$tok.state.needs-you
+      text "Needs you" id="chrome.sidebar-needs-you-row.idle.label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+    }
+    frame "Needs You Idle Badge" id="chrome.sidebar-needs-you-row.idle.badge" w=hug h=20 px=8 layout=row justify=center items=center fill=$tok.status.warn radius=999 radius=$tok.radius.pill {
+      text "2" id="chrome.sidebar-needs-you-row.idle.count" @tok.mono-md color=$tok.state.needs-you fill=$tok.state.needs-you auto-resize=width-and-height
+    }
+  }
+  component "NeedsYouActive" id="chrome.sidebar-needs-you-row.active" w=fill h=32 px=8 layout=row justify=between items=center radius=8 radius=$tok.radius.btn fill=$tok.bg.surface-active {
+    frame "Needs You Active Left" id="chrome.sidebar-needs-you-row.active.left" w=hug h=20 layout=row items=center gap=8 {
+      icon "inbox" id="chrome.sidebar-needs-you-row.active.icon" size=14 color=$tok.state.needs-you
+      text "Needs you" id="chrome.sidebar-needs-you-row.active.label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+    }
+    frame "Needs You Active Badge" id="chrome.sidebar-needs-you-row.active.badge" w=hug h=20 px=8 layout=row justify=center items=center fill=$tok.status.warn radius=999 radius=$tok.radius.pill {
+      text "2" id="chrome.sidebar-needs-you-row.active.count" @tok.mono-md color=$tok.state.needs-you fill=$tok.state.needs-you auto-resize=width-and-height
+    }
+  }
+}
+
+component "SidebarFooterTile" id="chrome.sidebar-footer-tile" w=44 h=32 layout=row justify=center items=center radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+  icon "settings" id="chrome.sidebar-footer-tile.icon" size=15 color=$tok.text.muted
+}
+
+component "SidebarShell" id="chrome.sidebar-shell" w=264 h=960 layout=column justify=between gap=0 p=0 fill=$tok.bg.sidebar {
+  frame "Sidebar Body" id="chrome.sidebar-shell.body" w=fill h=fill layout=column px=12 py=12 gap=12 {
+    frame "Brand Header" id="chrome.sidebar-shell.brand-row" w=fill h=32 px=4 layout=row justify=between items=center {
+      frame "Brand Identity" id="chrome.sidebar-shell.brand-left" w=hug h=24 layout=row items=center gap=8 {
+        frame "Brand Mark" id="chrome.sidebar-shell.brand-mark" w=24 h=24 layout=row justify=center items=center fill=$tok.bg.tonal radius=7 radius=$tok.radius.squircle {
+          icon "orbit" id="chrome.sidebar-shell.brand-icon" size=14 color=$tok.brand.accent
+        }
+        text "Akort" id="chrome.sidebar-shell.brand-name" @tok.title-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+      }
+      frame "Sidebar Collapse" id="chrome.sidebar-shell.collapse" w=24 h=24 layout=row justify=center items=center radius=4 radius=$tok.radius.xs fill=$tok.bg.sidebar {
+        icon "panel-left" id="chrome.sidebar-shell.collapse-icon" size=14 color=$tok.text.muted
+      }
+    }
+    frame "New Thread Button" id="chrome.sidebar-shell.new-thread" w=fill h=34 px=12 layout=row items=center gap=8 fill=$tok.bg.elevated stroke=$tok.border.card stroke-width=1 radius=8 radius=$tok.radius.btn {
+      icon "plus" id="chrome.sidebar-shell.new-thread-icon" size=14 color=$tok.text.ink
+      text "New thread" id="chrome.sidebar-shell.new-thread-label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+    }
+    frame "Sidebar Utility Nav" id="chrome.sidebar-shell.utility-nav" w=fill h=hug layout=column gap=4 {
+      frame "Search Row" id="chrome.sidebar-shell.search" w=fill h=32 px=8 layout=row justify=between items=center radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+        frame "Search Left" id="chrome.sidebar-shell.search-left" w=hug h=20 layout=row items=center gap=8 {
+          icon "search" id="chrome.sidebar-shell.search-icon" size=14 color=$tok.text.tertiary
+          text "Search" id="chrome.sidebar-shell.search-label" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+        }
+        frame "Search Shortcut" id="chrome.sidebar-shell.search-kbd" w=hug h=20 px=4 layout=row justify=center items=center fill=$tok.bg.tonal radius=4 radius=$tok.radius.xs {
+          text "⌘K" id="chrome.sidebar-shell.search-kbd-text" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+        }
+      }
+      slot "needs-you-row" {
+        instance "chrome.sidebar-needs-you-row.idle" id="chrome.sidebar-shell.needs-you-default" w=fill h=32
+      }
+    }
+    frame "Projects Tree" id="chrome.sidebar-shell.projects" w=fill h=hug layout=column gap=12 {
+      frame "Projects Header" id="chrome.sidebar-shell.projects-header" w=fill h=20 px=8 layout=row justify=between items=center {
+        text "PROJECTS" id="chrome.sidebar-shell.projects-title" @tok.section-cap color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+        icon "plus" id="chrome.sidebar-shell.projects-add" size=12 color=$tok.text.tertiary
+      }
+      frame "Project Akort Group" id="chrome.sidebar-shell.proj-akort" w=fill h=hug layout=column gap=4 {
+        frame "Project Akort Header" id="chrome.sidebar-shell.proj-akort-header" w=fill h=28 px=8 layout=row justify=between items=center radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+          frame "Project Akort Left" id="chrome.sidebar-shell.proj-akort-left" w=hug h=20 layout=row items=center gap=8 {
+            icon "chevron-down" id="chrome.sidebar-shell.proj-akort-caret" size=12 color=$tok.text.tertiary
+            instance "prim::BadgeAkort" id="chrome.sidebar-shell.proj-akort-badge" w=20 h=20
+            text "akort" id="chrome.sidebar-shell.proj-akort-name" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+          }
+          frame "Project Akort Local Pill" id="chrome.sidebar-shell.proj-akort-env" w=hug h=18 px=8 layout=row justify=center items=center fill=$tok.bg.tonal radius=4 radius=$tok.radius.xs {
+            text "Local" id="chrome.sidebar-shell.proj-akort-env-text" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+          }
+        }
+        slot "akort-thread-1" {
+          instance "chrome.sidebar-thread-row.idle" id="chrome.sidebar-shell.akort-t1-default" w=fill h=28 {
+            override "chrome.sidebar-thread-row.idle.title" text="One-shot atomic DAGs"
+            override "chrome.sidebar-thread-row.idle.meta" text="3"
+            override "chrome.sidebar-thread-row.idle.dot" fill=$tok.state.running
+          }
+        }
+        instance "chrome.sidebar-thread-row.idle" id="chrome.sidebar-shell.akort-t2" w=fill h=28 {
+          override "chrome.sidebar-thread-row.idle.title" text="Scheduled Tasks Lead"
+          override "chrome.sidebar-thread-row.idle.meta" text="1"
+          override "chrome.sidebar-thread-row.idle.dot" fill=$tok.state.needs-you
+        }
+        instance "chrome.sidebar-thread-row.idle" id="chrome.sidebar-shell.akort-t3" w=fill h=28 {
+          override "chrome.sidebar-thread-row.idle.title" text="GPUI Inspector Bridge"
+          override "chrome.sidebar-thread-row.idle.meta" text="PR"
+          override "chrome.sidebar-thread-row.idle.dot" fill=$tok.state.waiting
+        }
+      }
+      frame "Project Sunrise Group" id="chrome.sidebar-shell.proj-sunrise" w=fill h=hug layout=column gap=4 {
+        frame "Project Sunrise Header" id="chrome.sidebar-shell.proj-sunrise-header" w=fill h=28 px=8 layout=row items=center gap=8 radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+          icon "chevron-down" id="chrome.sidebar-shell.proj-sunrise-caret" size=12 color=$tok.text.tertiary
+          instance "prim::BadgeSunrise" id="chrome.sidebar-shell.proj-sunrise-badge" w=20 h=20
+          text "sunrise" id="chrome.sidebar-shell.proj-sunrise-name" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+        }
+        instance "chrome.sidebar-thread-row.idle" id="chrome.sidebar-shell.sunrise-t1" w=fill h=28 {
+          override "chrome.sidebar-thread-row.idle.title" text="Sync Engine Delta"
+          override "chrome.sidebar-thread-row.idle.meta" text="2m"
+          override "chrome.sidebar-thread-row.idle.dot" fill=$tok.state.running
+        }
+        instance "chrome.sidebar-thread-row.idle" id="chrome.sidebar-shell.sunrise-t2" w=fill h=28 {
+          override "chrome.sidebar-thread-row.idle.title" text="Auth Token Rotation"
+          override "chrome.sidebar-thread-row.idle.meta" text="1h"
+          override "chrome.sidebar-thread-row.idle.dot" fill=$tok.state.done
+        }
+      }
+      frame "Project Vortex Group" id="chrome.sidebar-shell.proj-vortex" w=fill h=hug layout=column gap=4 {
+        frame "Project Vortex Header" id="chrome.sidebar-shell.proj-vortex-header" w=fill h=28 px=8 layout=row items=center gap=8 radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+          icon "chevron-down" id="chrome.sidebar-shell.proj-vortex-caret" size=12 color=$tok.text.tertiary
+          instance "prim::BadgeVortex" id="chrome.sidebar-shell.proj-vortex-badge" w=20 h=20
+          text "vortex-web" id="chrome.sidebar-shell.proj-vortex-name" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+        }
+        instance "chrome.sidebar-thread-row.idle" id="chrome.sidebar-shell.vortex-t1" w=fill h=28 {
+          override "chrome.sidebar-thread-row.idle.title" text="Catalogue Hero Cards"
+          override "chrome.sidebar-thread-row.idle.meta" text="4m"
+          override "chrome.sidebar-thread-row.idle.dot" fill=$tok.state.running
+        }
+        instance "chrome.sidebar-thread-row.idle" id="chrome.sidebar-shell.vortex-t2" w=fill h=28 {
+          override "chrome.sidebar-thread-row.idle.title" text="Checkout Retry Guard"
+          override "chrome.sidebar-thread-row.idle.meta" text="3h"
+          override "chrome.sidebar-thread-row.idle.dot" fill=$tok.state.done
+        }
+      }
+      frame "Archived Row" id="chrome.sidebar-shell.archived" w=fill h=28 px=8 layout=row items=center gap=8 radius=8 radius=$tok.radius.btn fill=$tok.bg.sidebar {
+        icon "chevron-right" id="chrome.sidebar-shell.archived-caret" size=12 color=$tok.text.tertiary
+        icon "archive" id="chrome.sidebar-shell.archived-icon" size=12 color=$tok.text.tertiary
+        text "Archived (2)" id="chrome.sidebar-shell.archived-label" @tok.body-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+      }
+    }
+  }
+  rect "Sidebar Footer Hairline" id="chrome.sidebar-shell.footer-divider" w=fill h=1 fill=$tok.border.hairline
+  frame "Sidebar Footer Actions" id="chrome.sidebar-shell.footer" w=fill h=46 px=12 layout=row justify=between items=center fill=$tok.bg.sidebar {
+    instance "chrome.sidebar-footer-tile" id="chrome.sidebar-shell.footer-import" w=44 h=32 {
+      override "chrome.sidebar-footer-tile.icon" icon="folder-git-2"
+    }
+    instance "chrome.sidebar-footer-tile" id="chrome.sidebar-shell.footer-docs" w=44 h=32 {
+      override "chrome.sidebar-footer-tile.icon" icon="file-text"
+    }
+    frame "Footer Schedules Tile" id="chrome.sidebar-shell.footer-schedules" w=44 h=32 layout=row justify=center items=center gap=4 radius=8 radius=$tok.radius.btn fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 {
+      icon "bell" id="chrome.sidebar-shell.footer-schedules-icon" size=15 color=$tok.text.body
+      ellipse "Footer Schedules Active Dot" id="chrome.sidebar-shell.footer-schedules-dot" w=5 h=5 fill=$tok.state.running
+    }
+    instance "chrome.sidebar-footer-tile" id="chrome.sidebar-shell.footer-usage" w=44 h=32 {
+      override "chrome.sidebar-footer-tile.icon" icon="activity"
+    }
+    instance "chrome.sidebar-footer-tile" id="chrome.sidebar-shell.footer-settings" w=44 h=32 {
+      override "chrome.sidebar-footer-tile.icon" icon="settings"
+    }
+  }
+}
+
+component "OnboardingTopBar" id="chrome.onboarding-top-bar" w=1512 h=56 px=32 layout=row justify=between items=center fill=$tok.bg.canvas {
+  frame "Onboarding Brand" id="chrome.onboarding-top-bar.brand" w=hug h=32 layout=row items=center gap=8 {
+    frame "Onboarding Brand Mark" id="chrome.onboarding-top-bar.mark" w=24 h=24 layout=row justify=center items=center fill=$tok.bg.tonal radius=7 radius=$tok.radius.squircle {
+      icon "orbit" id="chrome.onboarding-top-bar.mark-icon" size=14 color=$tok.brand.accent
+    }
+    text "Akort" id="chrome.onboarding-top-bar.brand-name" @tok.title-md color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+  }
+  frame "Onboarding Step Pill" id="chrome.onboarding-top-bar.step-pill" w=hug h=26 px=12 layout=row justify=center items=center fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=999 radius=$tok.radius.pill {
+    text "Step 01 / 04" id="chrome.onboarding-top-bar.step-text" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  }
+  frame "Onboarding Skip Pill" id="chrome.onboarding-top-bar.skip" w=hug h=30 px=12 layout=row justify=center items=center fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn {
+    text "Skip setup" id="chrome.onboarding-top-bar.skip-label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  }
+}
+
+component-set "OnboardingStepItem" id="chrome.onboarding-step-item" w=228 h=hug layout=column gap=8 {
+  component "StepActive" id="chrome.onboarding-step-item.active" w=228 h=58 px=12 py=10 layout=row items=center gap=12 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=10 radius=$tok.radius.input {
+    frame "Step Active Badge" id="chrome.onboarding-step-item.active.badge" w=24 h=24 layout=row justify=center items=center fill=$tok.brand.primary radius=999 radius=$tok.radius.pill {
+      text "1" id="chrome.onboarding-step-item.active.num" @tok.mono-md color=$tok.text.on-primary fill=$tok.text.on-primary auto-resize=width-and-height
+    }
+    frame "Step Active Copy" id="chrome.onboarding-step-item.active.copy" w=hug h=hug layout=column gap=4 {
+      text "Providers" id="chrome.onboarding-step-item.active.title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+      text "Connect model CLIs" id="chrome.onboarding-step-item.active.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+    }
+  }
+  component "StepDone" id="chrome.onboarding-step-item.done" w=228 h=58 px=12 py=10 layout=row items=center gap=12 fill=$tok.bg.sidebar radius=10 radius=$tok.radius.input {
+    frame "Step Done Badge" id="chrome.onboarding-step-item.done.badge" w=24 h=24 layout=row justify=center items=center fill=$tok.status.positive stroke=$tok.border.positive stroke-width=1 radius=999 radius=$tok.radius.pill {
+      icon "check" id="chrome.onboarding-step-item.done.icon" size=12 color=$tok.state.running
+    }
+    frame "Step Done Copy" id="chrome.onboarding-step-item.done.copy" w=hug h=hug layout=column gap=4 {
+      text "Providers" id="chrome.onboarding-step-item.done.title" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+      text "3 CLIs connected" id="chrome.onboarding-step-item.done.sub" @tok.body-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+    }
+  }
+  component "StepPending" id="chrome.onboarding-step-item.pending" w=228 h=58 px=12 py=10 layout=row items=center gap=12 fill=$tok.bg.sidebar radius=10 radius=$tok.radius.input {
+    frame "Step Pending Badge" id="chrome.onboarding-step-item.pending.badge" w=24 h=24 layout=row justify=center items=center fill=$tok.bg.card stroke=$tok.border.subtle stroke-width=1 radius=999 radius=$tok.radius.pill {
+      text "2" id="chrome.onboarding-step-item.pending.num" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+    }
+    frame "Step Pending Copy" id="chrome.onboarding-step-item.pending.copy" w=hug h=hug layout=column gap=4 {
+      text "Import history" id="chrome.onboarding-step-item.pending.title" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+      text "Bring existing chats" id="chrome.onboarding-step-item.pending.sub" @tok.body-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+    }
+  }
+}
+
+component "OnboardingOverflowBar" id="chrome.onboarding-overflow-bar" w=771 h=36 px=14 fill=$tok.bg.elevated layout=row justify=between items=center {
+  frame "Onboarding Overflow Left" id="chrome.onboarding-overflow-bar.left" w=hug h=hug layout=row items=center gap=8 {
+    icon "arrow-down" id="chrome.onboarding-overflow-bar.icon" size=12 color=$tok.text.muted
+    text "+ 8 more items — scroll or filter" id="chrome.onboarding-overflow-bar.label" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  }
+  text "14 total" id="chrome.onboarding-overflow-bar.meta" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+}
+
+component "OnboardingFooterActions" id="chrome.onboarding-footer-actions" w=hug h=36 layout=row items=center gap=12 {
+  instance "prim::BtnGhost" id="chrome.onboarding-footer-actions.skip" w=hug h=36 {
+    override "prim.action-btn.ghost.label" text="Skip for now"
+  }
+  frame "Onboarding Continue CTA" id="chrome.onboarding-footer-actions.continue" w=hug h=36 px=18 fill=$tok.brand.primary radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
+    text "Continue →" id="chrome.onboarding-footer-actions.continue-label" @tok.label-md color=$tok.text.on-primary fill=$tok.text.on-primary auto-resize=width-and-height
+  }
+}
+
+component "StatusStrip" id="chrome.status-strip" w=1247 h=34 px=20 layout=row justify=between items=center fill=$tok.bg.sidebar {
+  frame "Status Strip Left" id="chrome.status-strip.left" w=hug h=20 layout=row items=center gap=8 {
+    ellipse "Status Connection Dot" id="chrome.status-strip.dot" w=6 h=6 fill=$tok.state.running
+    text "Connected · Local host · 11ms" id="chrome.status-strip.left-text" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+  }
+  text "1.42M tok · 84% cached · $6.18" id="chrome.status-strip.right-text" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+}
+
+component "QuickLaunchBar" id="chrome.quick-launch-bar" w=1207 h=54 px=12 layout=row justify=between items=center gap=12 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card {
+  frame "Quick Launch Left" id="chrome.quick-launch-bar.left" w=hug h=32 layout=row items=center gap=12 {
+    frame "Project Picker Pill" id="chrome.quick-launch-bar.project" w=hug h=32 px=8 layout=row items=center gap=8 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn {
+      slot "project-badge" {
+        instance "prim::BadgeAkort" id="chrome.quick-launch-bar.project-badge" w=20 h=20
+      }
+      text "akort" id="chrome.quick-launch-bar.project-label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+      icon "chevron-down" id="chrome.quick-launch-bar.project-caret" size=12 color=$tok.text.muted
+    }
+    text "Start a new thread in akort…" id="chrome.quick-launch-bar.placeholder" @tok.body-md color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+    frame "Quick Launch Shortcut" id="chrome.quick-launch-bar.shortcut" w=hug h=20 px=4 layout=row justify=center items=center fill=$tok.bg.tonal radius=4 radius=$tok.radius.xs {
+      text "⌘L" id="chrome.quick-launch-bar.shortcut-text" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+    }
+  }
+  frame "Quick Launch Right" id="chrome.quick-launch-bar.right" w=hug h=32 layout=row items=center gap=8 {
+    frame "Worktree Toggle" id="chrome.quick-launch-bar.worktree" w=hug h=32 px=12 layout=row items=center gap=8 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=999 radius=$tok.radius.pill {
+      icon "git-branch" id="chrome.quick-launch-bar.worktree-icon" size=12 color=$tok.brand.accent
+      text "Worktree" id="chrome.quick-launch-bar.worktree-label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+    }
+    frame "Start Thread Button" id="chrome.quick-launch-bar.launch" w=hug h=32 px=12 layout=row items=center gap=8 fill=$tok.brand.primary radius=8 radius=$tok.radius.btn {
+      text "Start thread" id="chrome.quick-launch-bar.launch-label" @tok.label-sm color=$tok.text.on-primary fill=$tok.text.on-primary auto-resize=width-and-height
+      text "⌘↵" id="chrome.quick-launch-bar.launch-kbd" @tok.mono-sm color=$tok.text.on-primary fill=$tok.text.on-primary auto-resize=width-and-height
+    }
+  }
+}

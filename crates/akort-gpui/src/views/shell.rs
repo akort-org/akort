@@ -1066,6 +1066,38 @@ fn compose_with_state(
     splitter_visual: (bool, bool),
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    if matches!(
+        session.active_management,
+        Some(ManagementView::Onboarding(_))
+    ) {
+        let onboarding_layout = LayoutRects {
+            rail: None,
+            chrome: Rect::new(0.0, 0.0, layout.window.w, 0.0),
+            status: Rect::new(0.0, layout.window.h, layout.window.w, 0.0),
+            management_list: None,
+            management_detail: Some(layout.window),
+            ..*layout
+        };
+        return div()
+            .relative()
+            .size_full()
+            .bg(theme::BG)
+            .font_family(theme::FONT_SANS)
+            .child(placed(layout.window).child(onboarding::render_onboarding(
+                session,
+                &onboarding_layout,
+                cx,
+            )))
+            .child(overlays::render_overlays_for_window(
+                session,
+                layout,
+                window_id,
+                true,
+                palette_focus,
+                cx,
+            ))
+            .into_any_element();
+    }
     let chrome_rect = match layout.rail {
         Some(rail) => Rect::new(
             rail.right(),
@@ -2064,7 +2096,7 @@ fn render_expanded_rail_content(
         .h(px(30.0))
         .mx(px(8.0))
         .px(px(10.0))
-        .rounded(px(6.0))
+        .rounded(px(8.0))
         .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
         .text_size(theme::type_px(theme::size::CHROME, bump))
         .text_color(theme::MUTED)
@@ -2096,7 +2128,7 @@ fn render_expanded_rail_content(
         .h(px(30.0))
         .mx(px(8.0))
         .px(px(10.0))
-        .rounded(px(6.0))
+        .rounded(px(8.0))
         .bg(if needs_active {
             theme::PANEL
         } else {
@@ -2147,244 +2179,101 @@ fn render_expanded_rail_content(
         );
     }
 
-    let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
-    let docs_row = div()
-        .id("rail-docs")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(30.0))
-        .mx(px(8.0))
-        .px(px(10.0))
-        .rounded(px(6.0))
-        .bg(if docs_active {
-            theme::PANEL
-        } else {
-            theme::NAV
-        })
-        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .text_color(if docs_active {
-            theme::INK
-        } else {
-            theme::MUTED
-        })
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon(
-                    "file-text",
-                    14.0,
-                    if docs_active {
-                        theme::INK
-                    } else {
-                        theme::MUTED
-                    },
-                ))
-                .child("Docs"),
-        )
-        .tooltip(components::tooltip_with_shortcut("Docs", shift_chord("D")))
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            if s.active_management == Some(ManagementView::Docs) {
-                s.open_management(None, cx);
-            } else {
-                s.open_management(Some(ManagementView::Docs), cx);
-            }
-        }));
-
-    let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
-    let active_schedules = schedules::count_active_schedules(&session.snapshot.scheduled_tasks);
-    let mut schedules_row = div()
-        .id("rail-schedules")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(30.0))
-        .mx(px(8.0))
-        .px(px(10.0))
-        .rounded(px(6.0))
-        .bg(if schedules_active {
-            theme::PANEL
-        } else {
-            theme::NAV
-        })
-        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .text_color(if schedules_active {
-            theme::INK
-        } else {
-            theme::MUTED
-        })
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon(
-                    "clock",
-                    14.0,
-                    if schedules_active {
-                        theme::INK
-                    } else {
-                        theme::MUTED
-                    },
-                ))
-                .child("Schedules"),
-        )
-        .tooltip(components::tooltip_with_shortcut(
-            "Schedules",
-            shift_chord("S"),
-        ))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            if in_drawer {
-                s.set_drawer_open(false, cx);
-            }
-            if s.active_management == Some(ManagementView::Schedules) {
-                s.open_management(None, cx);
-            } else {
-                s.open_schedules(cx);
-            }
-        }));
-    if active_schedules > 0 {
-        schedules_row = schedules_row.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(18.0))
-                .min_w(px(20.0))
-                .px(px(6.0))
-                .rounded_full()
-                .bg(theme::STATUS_POSITIVE)
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .text_color(AgentState::Running.color())
-                .child(format!("{active_schedules}")),
-        );
-    }
-
-    let import_active = session.import_modal_open;
-    let import_row = div()
-        .id("rail-import")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(30.0))
-        .mx(px(8.0))
-        .px(px(10.0))
-        .rounded(px(6.0))
-        .bg(if import_active {
-            theme::PANEL
-        } else {
-            theme::NAV
-        })
-        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .text_color(if import_active {
-            theme::INK
-        } else {
-            theme::MUTED
-        })
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon(
-                    "archive",
-                    14.0,
-                    if import_active {
-                        theme::INK
-                    } else {
-                        theme::MUTED
-                    },
-                ))
-                .child("Import"),
-        )
-        .tooltip(components::tooltip_with_shortcut(
-            "Import existing work",
-            shift_chord("I"),
-        ))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            if in_drawer {
-                s.set_drawer_open(false, cx);
-            }
-            s.toggle_import_modal(cx);
-        }));
-
     let projects_list = sidebar::render_projects_section(session, layout, shell_ui, in_drawer, cx);
 
-    let routing_active = matches!(active_mgmt, Some(ManagementView::Routing(_)));
-    let envs_active = matches!(active_mgmt, Some(ManagementView::Environments(_)));
+    let import_active = session.import_modal_open;
+    let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
+    let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
+    let active_schedules = schedules::count_active_schedules(&session.snapshot.scheduled_tasks);
+    let usage_active = session.account_popover_open;
     let settings_active = session.settings_open && active_mgmt.is_none();
+    let usage_tooltip = if session.coordination_account.sync_error.is_some() {
+        "Usage & Accounts · Sync issue"
+    } else {
+        "Usage & Accounts"
+    };
+    let schedule_dot = (active_schedules > 0).then_some(AgentState::Running.color());
+    let usage_dot = session
+        .coordination_account
+        .sync_error
+        .is_some()
+        .then_some(theme::RECONNECT);
 
     let bottom_bar = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(4.0))
         .flex_none()
-        .px(px(10.0))
-        .pt(px(8.0))
+        .h(px(46.0))
+        .px(px(12.0))
         .border_t_1()
         .border_color(theme::HAIRLINE)
-        .child(render_account_avatar_button(
-            "rail-account-avatar",
-            session,
-            cx,
-        ))
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    rail_icon_button("rail-design", "drafting-compass", false)
-                        .tooltip(components::tooltip_with_shortcut(
-                            "Design Inspector",
-                            shift_chord("E"),
-                        ))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            details::open_design_inspector(s, None, cx);
-                        })),
-                )
-                .child(
-                    rail_icon_button("rail-routing", "sliders-horizontal", routing_active)
-                        .tooltip(components::text_tooltip("Routing & Accounts"))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
-                        })),
-                )
-                .child(
-                    rail_icon_button("rail-envs", "monitor", envs_active)
-                        .tooltip(components::text_tooltip("Environments"))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.open_management(
-                                Some(ManagementView::Environments(EnvTab::Machines)),
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    rail_icon_button("rail-settings", "settings", settings_active)
-                        .tooltip(components::tooltip_with_shortcut("Settings", chord(",")))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.open_management(None, cx);
-                            s.set_settings_open(true, cx);
-                        })),
-                ),
+            rail_footer_icon_button("rail-import", "archive", import_active, None)
+                .tooltip(components::tooltip_with_shortcut(
+                    "Import",
+                    shift_chord("I"),
+                ))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if in_drawer {
+                        s.set_drawer_open(false, cx);
+                    }
+                    s.toggle_import_modal(cx);
+                })),
+        )
+        .child(
+            rail_footer_icon_button("rail-docs", "file-text", docs_active, None)
+                .tooltip(components::tooltip_with_shortcut("Docs", shift_chord("D")))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if in_drawer {
+                        s.set_drawer_open(false, cx);
+                    }
+                    if s.active_management == Some(ManagementView::Docs) {
+                        s.open_management(None, cx);
+                    } else {
+                        s.open_management(Some(ManagementView::Docs), cx);
+                    }
+                })),
+        )
+        .child(
+            rail_footer_icon_button("rail-schedules", "bell", schedules_active, schedule_dot)
+                .tooltip(components::tooltip_with_shortcut(
+                    "Schedules",
+                    shift_chord("S"),
+                ))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if in_drawer {
+                        s.set_drawer_open(false, cx);
+                    }
+                    if s.active_management == Some(ManagementView::Schedules) {
+                        s.open_management(None, cx);
+                    } else {
+                        s.open_schedules(cx);
+                    }
+                })),
+        )
+        .child(
+            rail_footer_icon_button("rail-usage", "activity", usage_active, usage_dot)
+                .tooltip(components::text_tooltip(usage_tooltip))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if in_drawer {
+                        s.set_drawer_open(false, cx);
+                    }
+                    s.toggle_account_popover(cx);
+                })),
+        )
+        .child(
+            rail_footer_icon_button("rail-settings", "settings", settings_active, None)
+                .tooltip(components::tooltip_with_shortcut("Settings", chord(",")))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if in_drawer {
+                        s.set_drawer_open(false, cx);
+                    }
+                    s.open_management(None, cx);
+                    s.set_settings_open(true, cx);
+                })),
         );
 
     div()
@@ -2394,39 +2283,108 @@ fn render_expanded_rail_content(
         .bg(theme::NAV)
         .border_r_1()
         .border_color(theme::HAIRLINE)
-        .pb(px(10.0))
         .child(brand_row)
         .child(new_thread_btn)
         .child(search_row)
         .child(needs_row)
-        .child(docs_row)
-        .child(schedules_row)
-        .child(import_row)
         .child(projects_list)
         .child(bottom_bar)
         .into_any_element()
+}
+
+fn rail_badged_icon(
+    icon_name: &'static str,
+    size: f32,
+    active: bool,
+    dot_color: Option<theme::Token>,
+    dot_ring: theme::Token,
+) -> gpui::Div {
+    let mut wrap = div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(components::icon(
+            icon_name,
+            size,
+            if active { theme::INK } else { theme::MUTED },
+        ));
+    if let Some(color) = dot_color {
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .right(px(-3.0))
+                .top(px(-1.0))
+                .size(px(6.0))
+                .rounded_full()
+                .bg(color)
+                .border_1()
+                .border_color(dot_ring),
+        );
+    }
+    wrap
+}
+
+fn rail_footer_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    active: bool,
+    dot_color: Option<theme::Token>,
+) -> gpui::Stateful<gpui::Div> {
+    let bg = if active {
+        theme::SURFACE_ACTIVE
+    } else {
+        theme::NAV
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .h(px(32.0))
+        .rounded(px(8.0))
+        .bg(bg)
+        .hover(|s| {
+            s.bg(if active {
+                theme::SURFACE_ACTIVE
+            } else {
+                theme::RAISED
+            })
+        })
+        .cursor_pointer()
+        .child(rail_badged_icon(icon_name, 15.0, active, dot_color, bg))
 }
 
 fn rail_icon_button(
     id: &'static str,
     icon_name: &'static str,
     active: bool,
+    dot_color: Option<theme::Token>,
 ) -> gpui::Stateful<gpui::Div> {
+    let bg = if active {
+        theme::SURFACE_ACTIVE
+    } else {
+        theme::NAV
+    };
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .size(px(26.0))
+        .size(px(28.0))
         .rounded(px(6.0))
-        .bg(if active { theme::PANEL } else { theme::NAV })
-        .hover(|s| s.bg(theme::RAISED))
+        .bg(bg)
+        .hover(|s| {
+            s.bg(if active {
+                theme::SURFACE_ACTIVE
+            } else {
+                theme::RAISED
+            })
+        })
         .cursor_pointer()
-        .child(components::icon(
-            icon_name,
-            14.0,
-            if active { theme::INK } else { theme::MUTED },
-        ))
+        .child(rail_badged_icon(icon_name, 14.0, active, dot_color, bg))
 }
 
 fn render_account_avatar_button(
@@ -2599,6 +2557,8 @@ fn render_folded_rail(
 
     let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
     let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
+    let active_schedules = schedules::count_active_schedules(&session.snapshot.scheduled_tasks);
+    let schedule_dot = (active_schedules > 0).then_some(AgentState::Running.color());
     let import_active = session.import_modal_open;
     let settings_active = session.settings_open && active_mgmt.is_none();
 
@@ -2609,7 +2569,17 @@ fn render_folded_rail(
             .items_center()
             .gap(px(8.0))
             .child(
-                rail_icon_button("folded-docs", "file-text", docs_active)
+                rail_icon_button("folded-import", "archive", import_active, None)
+                    .tooltip(components::tooltip_with_shortcut(
+                        "Import",
+                        shift_chord("I"),
+                    ))
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.toggle_import_modal(cx);
+                    })),
+            )
+            .child(
+                rail_icon_button("folded-docs", "file-text", docs_active, None)
                     .tooltip(components::tooltip_with_shortcut("Docs", shift_chord("D")))
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                         if s.active_management == Some(ManagementView::Docs) {
@@ -2620,7 +2590,7 @@ fn render_folded_rail(
                     })),
             )
             .child(
-                rail_icon_button("folded-schedules", "clock", schedules_active)
+                rail_icon_button("folded-schedules", "bell", schedules_active, schedule_dot)
                     .tooltip(components::tooltip_with_shortcut(
                         "Schedules",
                         shift_chord("S"),
@@ -2631,16 +2601,6 @@ fn render_folded_rail(
                         } else {
                             s.open_schedules(cx);
                         }
-                    })),
-            )
-            .child(
-                rail_icon_button("folded-import", "archive", import_active)
-                    .tooltip(components::tooltip_with_shortcut(
-                        "Import existing work",
-                        shift_chord("I"),
-                    ))
-                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        s.toggle_import_modal(cx);
                     })),
             )
             .child(render_account_avatar_button(
@@ -2657,11 +2617,17 @@ fn render_folded_rail(
                     .size(px(30.0))
                     .rounded(px(8.0))
                     .bg(if settings_active {
-                        theme::PANEL
+                        theme::SURFACE_ACTIVE
                     } else {
                         theme::NAV
                     })
-                    .hover(|s| s.bg(theme::RAISED))
+                    .hover(|s| {
+                        s.bg(if settings_active {
+                            theme::SURFACE_ACTIVE
+                        } else {
+                            theme::RAISED
+                        })
+                    })
                     .cursor_pointer()
                     .child(components::icon(
                         "settings",

@@ -7301,6 +7301,7 @@ async fn add_source(b: &Backend, source: v1::AccountSource) -> W4 {
         .add_account_source(v1::AddAccountSourceRequest {
             meta: m(env(), 0),
             source: Some(source),
+            import_source_path: None,
         })
         .await)
 }

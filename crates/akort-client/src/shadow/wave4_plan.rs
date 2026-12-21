@@ -2121,6 +2121,8 @@ impl Shared {
                             project_key: item.project_key.clone(),
                             message_count: item.message_count,
                             selected: Some(disposition != v1::ImportItemDisposition::Skipped),
+                            workspace_root: None,
+                            updated_at: None,
                         }
                     })
                     .collect();
@@ -2510,6 +2512,54 @@ impl World {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn seed_previewed_import(
+        &mut self,
+        id: &str,
+        kind_str: &str,
+        path: &str,
+        fingerprint: &str,
+        mut items: Vec<v1::ImportItem>,
+        source_entries: Vec<String>,
+    ) -> bool {
+        if self.plan_w4.imports.contains_key(id) {
+            return false;
+        }
+        let Some(kind) = SourceKind::parse(kind_str) else {
+            return false;
+        };
+        for (index, item) in items.iter_mut().enumerate() {
+            item.r#ref = Some(self.r(ITEMS, &format!("{id}:{index:06}"), 1));
+            item.manifest_id = id.to_owned();
+        }
+        self.plan_w4.import_sources.insert(
+            (kind.as_str().to_owned(), path.to_owned()),
+            ImportSource {
+                fingerprint: fingerprint.to_owned(),
+                item_ids: source_entries,
+            },
+        );
+        let row = ImportRow {
+            kind,
+            path: path.to_owned(),
+            state: ImportState::Previewed,
+            manifest: v1::ImportManifest {
+                r#ref: Some(self.r(MANIFESTS, id, 1)),
+                source_ref: Some(self.r(kind.as_str(), path, 0)),
+                status: Some(ImportState::Previewed.status() as i32),
+                item_count: items.len() as u64,
+                duplicate_count: duplicate_items(&items),
+                created_at: ts(self.now),
+            },
+            items,
+            duplicate_policy: None,
+            fingerprint: fingerprint.to_owned(),
+            created: Vec::new(),
+            mission_id: None,
+        };
+        self.plan_w4.imports.insert(id.to_owned(), row);
+        true
     }
 }
 

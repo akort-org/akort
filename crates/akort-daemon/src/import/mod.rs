@@ -294,6 +294,17 @@ async fn scan_off_writer(
     Admitted::from_scan(scanned.unwrap_or_else(|_| Err(unsupported())))
 }
 
+fn mtime_ns_to_timestamp(mtime_ns: i64) -> Option<prost_types::Timestamp> {
+    if mtime_ns <= 0 {
+        return None;
+    }
+    let dt = chrono::DateTime::from_timestamp(
+        mtime_ns.div_euclid(1_000_000_000),
+        mtime_ns.rem_euclid(1_000_000_000) as u32,
+    )?;
+    Some(akort_proto::utc_to_timestamp(dt))
+}
+
 pub(crate) fn preview_import(
     tx: &mut Tx,
     request: &v1::PreviewImportRequest,
@@ -319,6 +330,8 @@ pub(crate) fn preview_import(
         return preview_snapshot(tx, kind, id, scan, mission_id);
     }
     let duplicate = has_copy(tx, kind, &scan.path)?;
+    let workspace_root = (kind == SourceKind::Repo).then(|| scan.path.clone());
+    let updated_at = mtime_ns_to_timestamp(scan.fingerprint.mtime_ns);
     let record = ImportRecord {
         manifest: Some(v1::ImportManifest {
             r#ref: Some(tx.make_ref(MANIFESTS, &id, 1)),
@@ -334,6 +347,8 @@ pub(crate) fn preview_import(
             source_path: scan.path.clone(),
             disposition: Some(disposition(duplicate) as i32),
             copy_ref: None,
+            workspace_root,
+            updated_at,
             ..Default::default()
         }],
         duplicate_policy: None,
@@ -391,6 +406,11 @@ fn preview_snapshot(
             project_key: meta.and_then(|m| m.project_key.clone()),
             message_count: meta.and_then(|m| m.message_count),
             selected: Some(disp != v1::ImportItemDisposition::Skipped),
+            workspace_root: meta.and_then(|m| m.workspace_root.clone()),
+            updated_at: meta
+                .and_then(|m| m.updated_at_ms)
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(akort_proto::utc_to_timestamp),
         });
     }
     let record = ImportRecord {

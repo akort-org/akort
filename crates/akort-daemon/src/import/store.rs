@@ -562,6 +562,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_root_and_updated_at_roundtrip_and_legacy_decode_cleanly() {
+        let legacy = ImportRecord {
+            items: vec![v1::ImportItem {
+                source_path: "project:p1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let decoded = ImportRecord::decode(legacy.encode_to_vec().as_slice()).expect("decode");
+        assert_eq!(decoded.items[0].workspace_root, None);
+        assert_eq!(decoded.items[0].updated_at, None);
+
+        let updated = prost_types::Timestamp {
+            seconds: 1_777_636_800,
+            nanos: 0,
+        };
+        let enriched = ImportRecord {
+            items: vec![v1::ImportItem {
+                source_path: "project:p1".into(),
+                workspace_root: Some("/workspaces/akort".into()),
+                updated_at: Some(updated),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let decoded = ImportRecord::decode(enriched.encode_to_vec().as_slice()).expect("decode");
+        assert_eq!(
+            decoded.items[0].workspace_root.as_deref(),
+            Some("/workspaces/akort")
+        );
+        assert_eq!(decoded.items[0].updated_at, Some(updated));
+    }
+
+    #[test]
     fn find_by_copy_and_load_committed_handle_all_kinds_and_ignore_reused_refs() {
         let sql = Connection::open_in_memory().expect("mem db");
         sql.execute_batch(

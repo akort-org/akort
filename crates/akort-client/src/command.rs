@@ -411,9 +411,48 @@ impl Command {
         source: v1::AccountSource,
     ) -> Result<Self, ClientError> {
         akort_proto::validate_account_source(&source)?;
+        Self::add_account_source_with_import(meta, source, None)
+    }
+
+    pub fn add_account_source_with_import(
+        meta: Option<v1::CommandMeta>,
+        mut source: v1::AccountSource,
+        import_source_path: Option<String>,
+    ) -> Result<Self, ClientError> {
+        let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
+        if is_local && source.home_path.as_deref().is_none_or(str::is_empty) {
+            source.home_path = None;
+            let mut probe = source.clone();
+            probe.home_path = Some("/akort-server-derived".to_owned());
+            akort_proto::validate_account_source(&probe)?;
+        } else {
+            akort_proto::validate_account_source(&source)?;
+        }
+        let import_source_path = match import_source_path {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if !is_local {
+                    return Err(ClientError::InvalidArgument(
+                        "import_source_path is only valid for Local account sources".into(),
+                    ));
+                } else if trimmed.contains('\0')
+                    || trimmed.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES
+                {
+                    return Err(ClientError::InvalidArgument(
+                        "import_source_path must not contain NUL bytes or exceed 4096 bytes".into(),
+                    ));
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => None,
+        };
         Ok(Self::AddAccountSource(v1::AddAccountSourceRequest {
             meta,
             source: Some(source),
+            import_source_path,
         }))
     }
 
@@ -1586,6 +1625,57 @@ mod tests {
         };
         assert!(Command::add_account_source(meta(), bad_source.clone()).is_err());
         assert!(Command::update_account_source(meta(), bad_source).is_err());
+        let local_source = v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                kind: "account_sources".into(),
+                id: "claude-personal".into(),
+                ..Default::default()
+            }),
+            harness_key: "claude".into(),
+            kind: Some(v1::AccountSourceKind::Local as i32),
+            refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+            home_path: None,
+            upstream_identity: "local:claude:personal".into(),
+            generation: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let with_import = Command::add_account_source_with_import(
+            meta(),
+            local_source.clone(),
+            Some("  /home/user/.claude  ".into()),
+        )
+        .unwrap();
+        assert_round_trip(with_import.clone());
+        match with_import {
+            Command::AddAccountSource(req) => {
+                assert_eq!(
+                    req.import_source_path.as_deref(),
+                    Some("/home/user/.claude")
+                );
+                assert_eq!(
+                    req.source.as_ref().and_then(|s| s.home_path.as_deref()),
+                    None
+                );
+            }
+            other => panic!("expected AddAccountSource, got {other:?}"),
+        }
+        assert!(
+            Command::add_account_source_with_import(
+                meta(),
+                valid_account_source(),
+                Some("/home/user/.claude".into()),
+            )
+            .is_err()
+        );
+        assert!(
+            Command::add_account_source_with_import(
+                meta(),
+                local_source,
+                Some("/bad\0path".into()),
+            )
+            .is_err()
+        );
         assert!(Command::remove_account_source(meta(), "  ").is_err());
         assert!(Command::reorder_account_sources(meta(), "", vec!["a".into()]).is_err());
         assert!(Command::reorder_account_sources(meta(), "claude", vec![]).is_err());

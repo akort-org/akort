@@ -3087,7 +3087,7 @@ enum SettleVerdict {
 enum ClaimOutcome {
     Completed {
         is_error: bool,
-        spill: PreparedSpill,
+        spill: Box<PreparedSpill>,
     },
     Failed(String),
     Release(&'static str),
@@ -3215,7 +3215,10 @@ async fn settle_call_outcome(
     };
     match (lease, spill) {
         (Some(lease), spill) => lease
-            .settle(ClaimOutcome::Completed { is_error, spill })
+            .settle(ClaimOutcome::Completed {
+                is_error,
+                spill: Box::new(spill),
+            })
             .await?
             .ok_or_else(|| McpError::Internal("external tool claim was already settled".into())),
         (None, PreparedSpill::Inline(payload)) => Ok((payload, None)),

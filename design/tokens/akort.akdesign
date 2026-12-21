@@ -1,0 +1,65 @@
+tokens "Akort" modes=[dark] {
+  color bg.canvas = #09090B
+  color bg.sidebar = #0D0E12
+  color bg.card = #13151B
+  color bg.elevated = #181B23
+  color bg.tonal = #1E222D
+  color bg.surface-active = #252B3B
+  color bg.selected-tint = #17233D
+  color border.hairline = #1B1E28
+  color border.line = #232836
+  color border.card = #282E3D
+  color border.subtle = #32394B
+  color border.primary = #4B7BF5
+  color border.amber = #4D3A1B
+  color border.positive = #1D5245
+  color border.purple = #3D2F60
+  color border.rose = #50242E
+  color text.ink = #F4F5F8
+  color text.body = #D5D9E4
+  color text.muted = #9FA7B8
+  color text.tertiary = #8D96AA
+  color text.on-primary = #FFFFFF
+  color text.on-amber = #09090B
+  color brand.primary = #3064E8
+  color brand.indigo = #6366F1
+  color brand.accent = #A78BFA
+  color brand.tint = #1B294A
+  color state.running = #6EE7B7
+  color state.waiting = #93C5FD
+  color state.needs-you = #FCD34D
+  color state.rose = #FDA4AF
+  color state.done = #94A3B8
+  color status.positive = #11342C
+  color status.blue = #162B4D
+  color status.warn = #2E2311
+  color status.purple = #271F3F
+  color status.rose = #3A1B24
+  space space.xs = 4
+  space space.sm = 8
+  space space.md = 12
+  space space.lg = 16
+  space space.xl = 20
+  space space.xxl = 24
+  space space.xxxl = 32
+  radius radius.xs = 4
+  radius radius.squircle = 7
+  radius radius.btn = 8
+  radius radius.input = 10
+  radius radius.card = 14
+  radius radius.pill = 999
+}
+
+styles {
+  text display-sm font="Inter" weight=600 size=22 line-height=28
+  text title-lg font="Inter" weight=600 size=16 line-height=22
+  text title-md font="Inter" weight=600 size=14 line-height=20
+  text title-sm font="Inter" weight=600 size=13 line-height=18
+  text body-md font="Inter" weight=400 size=13 line-height=20
+  text body-sm font="Inter" weight=400 size=12 line-height=17
+  text label-md font="Inter" weight=500 size=13 line-height=18
+  text label-sm font="Inter" weight=500 size=12 line-height=16
+  text section-cap font="Inter" weight=600 size=12 line-height=16 letter-spacing=0.6
+  text mono-md font="JetBrains Mono" weight=500 size=12 line-height=16
+  text mono-sm font="JetBrains Mono" weight=400 size=12 line-height=16
+}

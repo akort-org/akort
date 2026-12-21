@@ -1,0 +1,4 @@
+use "screens/thread-chat.akdesign" as screen
+use "pages/components.akdesign" as components
+
+page "Thread Chat" id="page.thread-chat" {}
