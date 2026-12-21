@@ -453,6 +453,17 @@ mod tests {
         };
         assert_eq!(raw("repo", &bytes), Some(SourceKind::Repo));
         assert_eq!(raw("session", &bytes), Some(SourceKind::Session));
+        let dir_record = ImportRecord {
+            snapshot_flavor: Some("dir".into()),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(raw("repo", &dir_record), Some(SourceKind::Dir));
+        assert_eq!(
+            raw("session", &dir_record),
+            None,
+            "dir only rides a repo row"
+        );
         for flavor in ["t3_code", "claude_code", "codex"] {
             let record = ImportRecord {
                 snapshot_flavor: Some(flavor.into()),

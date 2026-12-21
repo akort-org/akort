@@ -34,6 +34,7 @@ const MCP_SERVERS: &str = "mcp_servers";
 const THREADS: &str = "threads";
 const TRANSCRIPT: &str = "transcript";
 const REPO_BINDING_KIND: &str = "repo_binding";
+const DIR_BINDING_KIND: &str = "dir_binding";
 const IMPORT_THREAD_PREFIX: &str = "import-";
 const IMPORT_AUTHOR_PREFIX: &str = "import:v1:";
 
@@ -557,6 +558,7 @@ struct NodeDesign {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
     Repo,
+    Dir,
     Session,
     T3Code,
     ClaudeCode,
@@ -567,6 +569,7 @@ impl SourceKind {
     fn parse(kind: &str) -> Option<Self> {
         match kind {
             "repo" => Some(Self::Repo),
+            "dir" | "folder" => Some(Self::Dir),
             "session" => Some(Self::Session),
             "t3_code" | "umcode" | "t3" => Some(Self::T3Code),
             "claude_code" | "claude" => Some(Self::ClaudeCode),
@@ -578,6 +581,7 @@ impl SourceKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Repo => "repo",
+            Self::Dir => "dir",
             Self::Session => "session",
             Self::T3Code => "t3_code",
             Self::ClaudeCode => "claude_code",
@@ -1488,7 +1492,9 @@ impl World {
 
     fn import_has_copy(&self, kind: SourceKind, path: &str) -> bool {
         match kind {
-            SourceKind::Repo => self.plan_w4.project_roots.values().any(|root| root == path),
+            SourceKind::Repo | SourceKind::Dir => {
+                self.plan_w4.project_roots.values().any(|root| root == path)
+            }
             SourceKind::Session => self.plan_w4.imports.values().any(|row| {
                 row.state == ImportState::Committed
                     && row.kind == SourceKind::Session
@@ -1519,7 +1525,7 @@ impl World {
         Committed::completed(result)
     }
 
-    fn create_import_project(&mut self, path: &str) -> (v1::Ref, Vec<v1::Ref>) {
+    fn create_import_project(&mut self, path: &str, binding_kind: &str) -> (v1::Ref, Vec<v1::Ref>) {
         let id = self.next_project_id();
         let name = std::path::Path::new(path)
             .file_name()
@@ -1530,7 +1536,7 @@ impl World {
         let project = v1::Project {
             r#ref: Some(project_ref.clone()),
             name,
-            workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
+            workspace_ref: Some(self.r(binding_kind, path, 0)),
             created_at: ts(self.now),
             settings: None,
         };
@@ -1820,7 +1826,7 @@ impl World {
             })
         };
         match row.kind {
-            SourceKind::Repo => {
+            SourceKind::Repo | SourceKind::Dir => {
                 let project_id = if copy.kind == MANIFESTS {
                     row.created
                         .iter()
@@ -2400,7 +2406,8 @@ impl Shared {
                 return Ok(w.save_import(&id, row));
             }
             let (copy, created) = match row.kind {
-                SourceKind::Repo => w.create_import_project(&row.path),
+                SourceKind::Repo => w.create_import_project(&row.path, REPO_BINDING_KIND),
+                SourceKind::Dir => w.create_import_project(&row.path, DIR_BINDING_KIND),
                 SourceKind::Session => {
                     let mission_id = row.mission_id.clone();
                     w.create_import_transcript(&id, mission_id.as_deref(), &source)?
@@ -4667,6 +4674,66 @@ mod tests {
         assert_eq!(copy.kind, PROJECTS);
         assert!(shared.world.lock().projects.contains_key(&copy.id));
 
+        let removed = shared
+            .remove_import(v1::RemoveImportRequest {
+                meta: meta(none, 3),
+                copy_ref: Some(copy.clone()),
+            })
+            .unwrap();
+        assert_eq!(outcome(&removed), (COMPLETED, None, 4));
+        assert!(!shared.world.lock().projects.contains_key(&copy.id));
+    }
+
+    #[test]
+    fn dir_import_previews_stages_commits_dir_binding_and_removes_its_project() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let shared = &backend.shared;
+        inject_seed_import_source(
+            &mut shared.world.lock(),
+            "folder".into(),
+            "/src/plain-notes".into(),
+            "fp-dir-1".into(),
+            "Plain notes".into(),
+            Vec::new(),
+        )
+        .unwrap();
+        let none = v1::Target::default();
+        let preview = shared
+            .preview_import(v1::PreviewImportRequest {
+                meta: meta(none.clone(), 0),
+                source_ref: Some(v1::Ref {
+                    kind: "dir".into(),
+                    id: "/src/plain-notes".into(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        assert_eq!(outcome(&preview), (COMPLETED, None, 1));
+        let manifest = preview.result.clone();
+        let staged = shared
+            .stage_import(v1::StageImportRequest {
+                meta: meta(none.clone(), 1),
+                manifest_ref: manifest.clone(),
+                duplicate_policy: None,
+                selected_item_ids: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(outcome(&staged), (COMPLETED, None, 2));
+        let committed = shared
+            .commit_import(v1::CommitImportRequest {
+                meta: meta(none.clone(), 2),
+                manifest_ref: manifest,
+            })
+            .unwrap();
+        assert_eq!(committed.phase, COMPLETED);
+        let copy = committed.result.clone().unwrap();
+        assert_eq!(copy.kind, PROJECTS);
+        let ws_ref = shared.world.lock().projects[&copy.id]
+            .workspace_ref
+            .clone()
+            .unwrap();
+        assert_eq!(ws_ref.kind, DIR_BINDING_KIND);
+        assert_eq!(ws_ref.id, "/src/plain-notes");
         let removed = shared
             .remove_import(v1::RemoveImportRequest {
                 meta: meta(none, 3),

@@ -2318,16 +2318,19 @@ impl DesktopSession {
         } else {
             (trimmed, Some(trimmed.chars().take(60).collect::<String>()))
         };
-        let stages_ref = (!self.default_workflow_stages.is_empty()).then(|| v1::Ref {
-            kind: "stages".to_owned(),
-            id: self
+        let stages_ref = (!self.default_workflow_stages.is_empty()).then(|| {
+            let joined = self
                 .default_workflow_stages
                 .iter()
                 .map(|stage| stage.to_ascii_lowercase())
                 .collect::<Vec<_>>()
-                .join(","),
-            revision: 1,
-            environment_id: self.snapshot.environment_id.clone(),
+                .join(",");
+            v1::Ref {
+                kind: "stages".to_owned(),
+                id: format!("workflow:{joined}"),
+                revision: 1,
+                environment_id: self.snapshot.environment_id.clone(),
+            }
         });
         let rpc = self.store.create_mission_with_stages_and_folders(
             &project_id,
@@ -3954,6 +3957,10 @@ impl DesktopSession {
         if self.onboarding_accounts_batch.phase == OnboardingBatchPhase::Running {
             return;
         }
+        let origin_step = match self.active_management {
+            Some(ManagementView::Onboarding(step)) => Some(step),
+            _ => None,
+        };
         self.onboarding_accounts_batch_seq = self.onboarding_accounts_batch_seq.wrapping_add(1);
         let batch_seq = self.onboarding_accounts_batch_seq;
         if items.is_empty() {
@@ -3965,7 +3972,9 @@ impl DesktopSession {
                 failed: 0,
                 errors: Vec::new(),
             };
-            if let Some(step) = advance_on_success {
+            if let (Some(origin), Some(step)) = (origin_step, advance_on_success)
+                && self.active_management == Some(ManagementView::Onboarding(origin))
+            {
                 self.active_management = Some(ManagementView::Onboarding(step));
             }
             cx.notify();
@@ -4044,7 +4053,10 @@ impl DesktopSession {
                 } else {
                     OnboardingBatchPhase::Failed
                 };
-                if ok && let Some(step) = advance_on_success {
+                if ok
+                    && let (Some(origin), Some(step)) = (origin_step, advance_on_success)
+                    && session.active_management == Some(ManagementView::Onboarding(origin))
+                {
                     session.active_management = Some(ManagementView::Onboarding(step));
                 }
                 cx.notify();
@@ -4501,6 +4513,10 @@ impl DesktopSession {
         if self.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Running {
             return;
         }
+        let origin_step = match self.active_management {
+            Some(ManagementView::Onboarding(step)) => Some(step),
+            _ => None,
+        };
         self.onboarding_workspaces_batch_seq = self.onboarding_workspaces_batch_seq.wrapping_add(1);
         let batch_seq = self.onboarding_workspaces_batch_seq;
         if ops.is_empty() {
@@ -4512,7 +4528,9 @@ impl DesktopSession {
                 failed: 0,
                 errors: Vec::new(),
             };
-            if let Some(step) = advance_on_success {
+            if let (Some(origin), Some(step)) = (origin_step, advance_on_success)
+                && self.active_management == Some(ManagementView::Onboarding(origin))
+            {
                 self.active_management = Some(ManagementView::Onboarding(step));
             }
             cx.notify();
@@ -4606,7 +4624,10 @@ impl DesktopSession {
                 } else {
                     OnboardingBatchPhase::Failed
                 };
-                if ok && let Some(step) = advance_on_success {
+                if ok
+                    && let (Some(origin), Some(step)) = (origin_step, advance_on_success)
+                    && session.active_management == Some(ManagementView::Onboarding(origin))
+                {
                     session.active_management = Some(ManagementView::Onboarding(step));
                 }
                 cx.notify();
@@ -5149,6 +5170,30 @@ fn manifest_ref_from_receipt(
     ))
 }
 
+async fn cancel_temp_import(
+    store: &AkortStore,
+    label: &str,
+    temp_ref: v1::Ref,
+    touched: &mut Vec<v1::Ref>,
+) {
+    match store.cancel_import(temp_ref.clone()).await {
+        Ok(receipt) => match require_completed_receipt(label, &receipt) {
+            Ok(()) => {
+                if let Ok(r) = manifest_ref_from_receipt(label, "cancel", &receipt, Some(&temp_ref))
+                {
+                    touched.push(r);
+                }
+            }
+            Err(reason) => {
+                tracing::warn!(%label, manifest_id = %temp_ref.id, %reason, "cleanup cancel of temporary import manifest did not complete");
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%label, manifest_id = %temp_ref.id, %error, "cleanup cancel of temporary import manifest failed");
+        }
+    }
+}
+
 async fn execute_workspace_import_op(
     store: &AkortStore,
     env_id: &str,
@@ -5207,9 +5252,93 @@ async fn execute_workspace_import_op(
             selected_source_paths,
             policy,
         } => {
-            if selected_source_paths.is_empty() {
+            let expected_paths: std::collections::BTreeSet<&str> = selected_source_paths
+                .iter()
+                .map(String::as_str)
+                .filter(|p| !p.is_empty())
+                .collect();
+            if expected_paths.is_empty() {
                 return Err(format!("{label}: no selected source paths to restage"));
             }
+            let previewed = store
+                .preview_import(source_ref)
+                .await
+                .map_err(|e| format!("{label}: {e}"))?;
+            require_completed_receipt(&label, &previewed)?;
+            let new_manifest_ref = manifest_ref_from_receipt(&label, "preview", &previewed, None)?;
+            touched.push(new_manifest_ref.clone());
+            let listed = match store.import_items(new_manifest_ref.clone()).await {
+                Ok(listed) => listed,
+                Err(e) => {
+                    cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                    return Err(format!("{label}: {e}"));
+                }
+            };
+            let mut matched_ids = Vec::new();
+            let mut seen_ids = HashSet::new();
+            let mut matched_paths = std::collections::BTreeSet::new();
+            for item in &listed.rows {
+                if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32) {
+                    continue;
+                }
+                if expected_paths.contains(item.source_path.as_str())
+                    && let Some(id) = item
+                        .r#ref
+                        .as_ref()
+                        .map(|r| r.id.as_str())
+                        .filter(|id| !id.is_empty())
+                {
+                    matched_paths.insert(item.source_path.as_str());
+                    if seen_ids.insert(id.to_owned()) {
+                        matched_ids.push(id.to_owned());
+                    }
+                }
+            }
+            if matched_paths.len() < expected_paths.len() {
+                let missing = expected_paths.len() - matched_paths.len();
+                cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                return Err(format!(
+                    "{label}: Refreshed source is missing {missing} selected item(s); original staged import was preserved"
+                ));
+            }
+            let staged = match store
+                .stage_import_selected(new_manifest_ref.clone(), policy, matched_ids)
+                .await
+            {
+                Ok(receipt) => match require_completed_receipt(&label, &receipt) {
+                    Ok(()) => receipt,
+                    Err(err) => {
+                        cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                        return Err(err);
+                    }
+                },
+                Err(e) => {
+                    cancel_temp_import(store, &label, new_manifest_ref, touched).await;
+                    return Err(format!("{label}: {e}"));
+                }
+            };
+            let staged_ref =
+                manifest_ref_from_receipt(&label, "stage", &staged, Some(&new_manifest_ref))?;
+            touched.push(staged_ref.clone());
+            let committed = match store.commit_import(staged_ref.clone()).await {
+                Ok(receipt) => match require_completed_receipt(&label, &receipt) {
+                    Ok(()) => receipt,
+                    Err(err) => {
+                        cancel_temp_import(store, &label, staged_ref, touched).await;
+                        return Err(err);
+                    }
+                },
+                Err(e) => {
+                    cancel_temp_import(store, &label, staged_ref, touched).await;
+                    return Err(format!("{label}: {e}"));
+                }
+            };
+            touched.push(manifest_ref_from_receipt(
+                &label,
+                "commit",
+                &committed,
+                Some(&staged_ref),
+            )?);
             let cancelled = store
                 .cancel_import(manifest_ref.clone())
                 .await
@@ -5221,63 +5350,19 @@ async fn execute_workspace_import_op(
                 &cancelled,
                 Some(&manifest_ref),
             )?);
-            let previewed = store
-                .preview_import(source_ref)
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            require_completed_receipt(&label, &previewed)?;
-            let new_manifest_ref = manifest_ref_from_receipt(&label, "preview", &previewed, None)?;
-            touched.push(new_manifest_ref.clone());
-            let listed = store
-                .import_items(new_manifest_ref.clone())
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            let wanted: HashSet<&str> = selected_source_paths.iter().map(String::as_str).collect();
-            let mut matched_ids = Vec::new();
-            let mut seen_ids = HashSet::new();
-            for item in &listed.rows {
-                if wanted.contains(item.source_path.as_str())
-                    && let Some(id) = item
-                        .r#ref
-                        .as_ref()
-                        .map(|r| r.id.as_str())
-                        .filter(|id| !id.is_empty())
-                    && seen_ids.insert(id.to_owned())
-                {
-                    matched_ids.push(id.to_owned());
-                }
-            }
-            if matched_ids.is_empty() {
-                return Err(format!(
-                    "{label}: no re-previewed import items matched selected paths"
-                ));
-            }
-            let staged = store
-                .stage_import_selected(new_manifest_ref.clone(), policy, matched_ids)
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            require_completed_receipt(&label, &staged)?;
-            let staged_ref =
-                manifest_ref_from_receipt(&label, "stage", &staged, Some(&new_manifest_ref))?;
-            let committed = store
-                .commit_import(staged_ref.clone())
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            require_completed_receipt(&label, &committed)?;
-            touched.push(manifest_ref_from_receipt(
-                &label,
-                "commit",
-                &committed,
-                Some(&staged_ref),
-            )?);
             Ok(())
         }
         WorkspaceImportOp::ImportLocalRepo {
             label,
             canonical_path,
         } => {
+            let source_kind = if std::path::Path::new(&canonical_path).join(".git").exists() {
+                "repo"
+            } else {
+                "dir"
+            };
             let source_ref = v1::Ref {
-                kind: "repo".to_owned(),
+                kind: source_kind.to_owned(),
                 id: canonical_path,
                 revision: 0,
                 environment_id: env_id.to_owned(),

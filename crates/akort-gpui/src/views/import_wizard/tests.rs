@@ -302,6 +302,17 @@ fn unpreviewed_local_sources_checks_active_status_kind_and_canonical_path() {
         "/home/dev/.codex/",
         v1::ImportStatus::Committed,
     );
+    let partial_t3 = mk_manifest(
+        "m-t3-partial",
+        "t3_code",
+        "/home/dev/.t3/userdata",
+        v1::ImportStatus::Committed,
+    );
+    let imported_codex = make_item("cx-1", Some("thread"), v1::ImportItemDisposition::Imported);
+    let mut cap_codex = make_item("cx-cap", None, v1::ImportItemDisposition::Skipped);
+    cap_codex.source_path = "/home/dev/.codex#skipped:over_limit:2".to_owned();
+    let imported_t3 = make_item("t3-1", Some("thread"), v1::ImportItemDisposition::Imported);
+    let skipped_t3 = make_item("t3-2", Some("thread"), v1::ImportItemDisposition::Skipped);
 
     let detected = vec![
         DetectedImportSource {
@@ -314,9 +325,24 @@ fn unpreviewed_local_sources_checks_active_status_kind_and_canonical_path() {
             full_path: "/home/dev/.codex".to_owned(),
             display_path: "~/.codex".to_owned(),
         },
+        DetectedImportSource {
+            kind: ImportSourceKind::T3Code,
+            full_path: "/home/dev/.t3/userdata".to_owned(),
+            display_path: "~/.t3/userdata".to_owned(),
+        },
     ];
-    let unpreviewed =
-        unpreviewed_local_sources_from_parts(&[&cancelled, &other_path, &active_codex], detected);
-    assert_eq!(unpreviewed.len(), 1);
-    assert_eq!(unpreviewed[0].kind, ImportSourceKind::ClaudeCode);
+    let unpreviewed = unpreviewed_local_sources_from_parts(
+        &[&cancelled, &other_path, &active_codex, &partial_t3],
+        |id| match id {
+            "m-codex" => vec![&imported_codex, &cap_codex],
+            "m-t3-partial" => vec![&imported_t3, &skipped_t3],
+            _ => vec![],
+        },
+        detected,
+    );
+    let kinds: Vec<_> = unpreviewed.into_iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![ImportSourceKind::ClaudeCode, ImportSourceKind::T3Code]
+    );
 }

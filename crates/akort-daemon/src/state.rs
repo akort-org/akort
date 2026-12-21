@@ -1008,6 +1008,9 @@ pub struct MissionMeta {
     /// Mission-scope `v1::RuntimeMode`, validated at create and updated by `SetPermissions`.
     #[serde(default)]
     pub runtime_mode: Option<i32>,
+    /// Mission-scope `v1::InteractionMode`, validated and persisted at create.
+    #[serde(default)]
+    pub interaction_mode: Option<i32>,
     #[serde(default)]
     pub auto_title_reserved: bool,
     #[serde(default)]

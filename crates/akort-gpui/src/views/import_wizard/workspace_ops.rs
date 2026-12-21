@@ -11,11 +11,12 @@ use super::items::item_id;
 use super::model::ImportSourceKind;
 use super::state::{cached_detected_sources, ensure_selection_initialized, ui_state};
 use super::workspace_data::{
-    canonical_source_path, discover_workspaces_from_session, is_active_import_status,
+    canonical_source_path, discover_workspaces_from_session, manifest_covers_local_source,
 };
 
-pub(super) fn unpreviewed_local_sources_from_parts(
-    manifests: &[&v1::ImportManifest],
+pub(super) fn unpreviewed_local_sources_from_parts<'a>(
+    manifests: &[&'a v1::ImportManifest],
+    items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
     detected: Vec<DetectedImportSource>,
 ) -> Vec<DetectedImportSource> {
     detected
@@ -23,15 +24,25 @@ pub(super) fn unpreviewed_local_sources_from_parts(
         .filter(|src| {
             let src_canon = canonical_source_path(&src.full_path);
             !manifests.iter().any(|m| {
-                is_active_import_status(m.status)
-                    && m.source_ref
-                        .as_ref()
-                        .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
-                        == Some(src.kind)
-                    && m.source_ref
-                        .as_ref()
-                        .and_then(|r| canonical_source_path(&r.id))
-                        == src_canon
+                let kind_match = m
+                    .source_ref
+                    .as_ref()
+                    .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
+                    == Some(src.kind);
+                let path_match = m
+                    .source_ref
+                    .as_ref()
+                    .and_then(|r| canonical_source_path(&r.id))
+                    == src_canon;
+                if !(kind_match && path_match) {
+                    return false;
+                }
+                let items = m
+                    .r#ref
+                    .as_ref()
+                    .map(|r| items_for(&r.id))
+                    .unwrap_or_default();
+                manifest_covers_local_source(m, &items)
             })
         })
         .collect()
@@ -42,16 +53,23 @@ pub(super) fn unpreviewed_local_sources(session: &DesktopSession) -> Vec<Detecte
         return Vec::new();
     }
     let manifests = session.import_manifests();
-    unpreviewed_local_sources_from_parts(&manifests, cached_detected_sources())
+    unpreviewed_local_sources_from_parts(
+        &manifests,
+        |id| session.import_items(id),
+        cached_detected_sources(),
+    )
 }
 
 fn manifest_label(manifest: &v1::ImportManifest, manifest_id: &str) -> String {
-    manifest
-        .source_ref
-        .as_ref()
-        .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
-        .map(|k| k.label().to_owned())
-        .unwrap_or_else(|| manifest_id.to_owned())
+    if let Some(kind) = manifest.source_ref.as_ref().map(|r| r.kind.as_str()) {
+        if let Some(parsed) = ImportSourceKind::from_ref_kind(kind) {
+            return parsed.label().to_owned();
+        }
+        if matches!(kind, "dir" | "folder") {
+            return "Local folder".to_owned();
+        }
+    }
+    manifest_id.to_owned()
 }
 
 pub fn build_workspace_import_ops(session: &DesktopSession) -> (Vec<WorkspaceImportOp>, usize) {
@@ -170,12 +188,17 @@ pub fn build_workspace_import_ops(session: &DesktopSession) -> (Vec<WorkspaceImp
             if manifest_selected.contains_key(&m_ref.id) {
                 continue;
             }
-            if matches!(
-                manifest
+            let is_auto_scanned = manifest
+                .source_ref
+                .as_ref()
+                .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
+                .is_some_and(ImportSourceKind::is_snapshot);
+            if is_auto_scanned
+                && manifest
                     .status
-                    .and_then(|raw| v1::ImportStatus::try_from(raw).ok()),
-                Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged)
-            ) {
+                    .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
+                    == Some(v1::ImportStatus::Previewed)
+            {
                 ops.push(WorkspaceImportOp::CancelUnselectedManifest {
                     label: manifest_label(manifest, &m_ref.id),
                     manifest_ref: m_ref,

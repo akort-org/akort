@@ -721,6 +721,7 @@ fn turn_one_header_has_no_doc_bodies_and_every_section_is_under_the_limit() {
         owned_files: (0..400)
             .map(|i| format!("crates/x/src/file_{i:03}.rs"))
             .collect(),
+        interaction_mode: None,
         stages: vec![],
     };
     const { assert!(MAX_SECTION_BYTES < HARD_SECTION_LIMIT_BYTES && HARD_SECTION_LIMIT_BYTES == 4_000) };

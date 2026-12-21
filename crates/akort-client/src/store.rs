@@ -300,7 +300,8 @@ pub const MAX_UPDATE_STATUS_ROW_BYTES: usize = 16 * 1024;
 pub const MAX_IMPORT_MANIFESTS: usize = 256;
 pub const MAX_IMPORT_MANIFEST_ROW_BYTES: usize = 1024;
 pub const MAX_IMPORT_ITEMS: usize = 4096;
-pub const MAX_IMPORT_ITEM_ROW_BYTES: usize = 2 * 1024;
+/// Covers up to a 4,096-byte canonical `workspace_root` plus `source_path`, `title`, and `detail`.
+pub const MAX_IMPORT_ITEM_ROW_BYTES: usize = 8 * 1024;
 pub const MAX_PR_GUIDE_ENTRIES: usize = 2048;
 /// Covers a full `RedBeforeGreen` witness plus its `Vec<String>` headers, title, summary and quote; refuses header spam.
 pub const MAX_PR_GUIDE_ENTRY_ROW_BYTES: usize = 96 * 1024;

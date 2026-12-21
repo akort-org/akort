@@ -25,7 +25,7 @@ use crate::Io;
 use crate::authz::{CanonicalRole, effective_role_class};
 use crate::daemon::AkortDaemon;
 use crate::mcp::preamble::{
-    DocHintSource, NoDocHints, RoleInstructionContext, build_role_instructions,
+    DocHintSource, NoDocHints, RoleInstructionContext, StageSpecSummary, build_role_instructions,
 };
 use crate::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, CancelPhase, CancelResolution, DispatchAck,
@@ -560,6 +560,36 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
         )
         .collect();
     let mission_id = meta.map(|meta| meta.mission_id.clone()).unwrap_or_default();
+    let interaction_mode = tx
+        .internal_ref()
+        .missions
+        .get(&mission_id)
+        .and_then(|m| m.interaction_mode)
+        .and_then(|raw| v1::InteractionMode::try_from(raw).ok())
+        .map(|mode| match mode {
+            v1::InteractionMode::Plan => "orchestration-first",
+            v1::InteractionMode::Default => "direct",
+        });
+    let stage_ids = crate::mission::control::applicable_stages(tx.state(), &key.agent_id);
+    let mut stages: Vec<StageSpecSummary> = stage_ids
+        .into_iter()
+        .filter_map(|stage_id| {
+            let stage = tx.get::<v1::Stage>(&stage_id)?;
+            let checks: Vec<String> = tx
+                .rows::<v1::StageCheck>()
+                .values()
+                .filter(|check| check.stage_id == stage_id && check.required)
+                .map(|check| check.name.clone())
+                .collect();
+            Some(StageSpecSummary {
+                stage_id,
+                ordinal: stage.ordinal,
+                name: stage.name.clone(),
+                checks,
+            })
+        })
+        .collect();
+    stages.sort_by(|a, b| (a.ordinal, &a.stage_id).cmp(&(b.ordinal, &b.stage_id)));
     Some(FirstTurn {
         role,
         ctx: RoleInstructionContext {
@@ -568,6 +598,8 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
             thread_id: agent.thread_id.clone(),
             depth,
             owned_files: owned_files.into_iter().collect(),
+            interaction_mode,
+            stages,
             ..RoleInstructionContext::default()
         },
     })

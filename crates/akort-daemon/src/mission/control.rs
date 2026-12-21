@@ -490,6 +490,17 @@ pub fn effective_runtime_mode(state: &DaemonState, agent_id: &str) -> Option<Run
         .map(|raw| RuntimeMode::try_from(raw).unwrap_or(RuntimeMode::ApprovalRequired))
 }
 
+/// Mission-scope `InteractionMode` persisted at `CreateMission` for `agent_id`'s mission.
+pub fn mission_interaction_mode(
+    state: &DaemonState,
+    agent_id: &str,
+) -> Option<v1::InteractionMode> {
+    canonical_agent_mission(state, agent_id)
+        .and_then(|mission_id| state.internal.missions.get(mission_id))
+        .and_then(|mission| mission.interaction_mode)
+        .and_then(|raw| v1::InteractionMode::try_from(raw).ok())
+}
+
 fn owns_stage(state: &DaemonState, agent_id: &str, stage: &v1::Stage) -> bool {
     let Some(owner) = stage.owner.as_ref() else {
         return false;
@@ -504,7 +515,7 @@ fn owns_stage(state: &DaemonState, agent_id: &str, stage: &v1::Stage) -> bool {
 }
 
 /// The one stage-selection rule: the `Agent.stage_ref` stage tree when it resolves, else stages the agent owns.
-fn applicable_stages(state: &DaemonState, agent_id: &str) -> BTreeSet<String> {
+pub fn applicable_stages(state: &DaemonState, agent_id: &str) -> BTreeSet<String> {
     let stages = state.rows::<v1::Stage>();
     let root = state
         .get::<v1::Agent>(agent_id)

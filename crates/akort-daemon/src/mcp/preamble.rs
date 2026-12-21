@@ -163,6 +163,7 @@ pub struct RoleInstructionContext {
     pub depth: u32,
     pub worktree_path: Option<String>,
     pub owned_files: Vec<String>,
+    pub interaction_mode: Option<&'static str>,
     pub stages: Vec<StageSpecSummary>,
 }
 
@@ -184,6 +185,9 @@ impl RoleInstructions {
         ];
         if let Some(worktree) = ctx.worktree_path.as_deref().filter(|p| !p.is_empty()) {
             id_lines.push(format!("worktree_path: {worktree}"));
+        }
+        if let Some(mode) = ctx.interaction_mode {
+            id_lines.push(format!("workflow_mode: {mode}"));
         }
         push_bounded_sections(
             &mut sections,
@@ -1904,6 +1908,7 @@ mod tests {
                 owned_files: (0..220)
                     .map(|i| format!("crates/akort-daemon/src/generated/file_{i:03}.rs"))
                     .collect(),
+                interaction_mode: None,
                 stages: (0..6)
                     .map(|ord| StageSpecSummary {
                         stage_id: format!("stage-{ord}"),
@@ -1920,6 +1925,7 @@ mod tests {
                 depth: 2,
                 worktree_path: Some("/worktrees/mission-beta/lane-9".into()),
                 owned_files: vec!["crates/akort-daemon/src/lib.rs".into()],
+                interaction_mode: None,
                 stages: vec![],
             };
 

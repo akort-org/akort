@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Non-destructive credential import from a detected CLI home into an isolated account home.
 
+use std::fmt;
 use std::fs;
 #[cfg(unix)]
 use std::io::{Read, Write};
@@ -10,6 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use zeroize::Zeroizing;
 
 use super::accounts::AccountError;
@@ -17,6 +19,9 @@ use super::accounts::AccountError;
 use super::accounts::{CASE_INSENSITIVE_PATHS, paths_nest};
 
 pub const MAX_CREDENTIAL_FILE_BYTES: usize = 1024 * 1024;
+#[cfg(not(unix))]
+const UNSUPPORTED_PLATFORM: &str =
+    "local credential import cannot be verified as private on this platform";
 
 pub fn provider_credential_allowlist(provider: &str) -> Option<&'static [&'static str]> {
     super::accounts::home_env(provider)?;
@@ -50,21 +55,12 @@ fn existing_credentials_error() -> AccountError {
     }
 }
 
-#[cfg(unix)]
-fn too_large(name: &str) -> AccountError {
-    bad_import(format!("{name} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"))
-}
-
 pub(crate) fn cleanup_written_files(written: &[PathBuf]) {
     for path in written {
         if let Err(error) = fs::remove_file(path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "failed to clean up staged credential file"
-            );
+            tracing::warn!(path = %path.display(), %error, "failed to clean up staged credential file");
         }
     }
 }
@@ -137,39 +133,120 @@ fn validate_source_home(
     Ok(lstat)
 }
 
-#[cfg(unix)]
-fn read_bounded(
-    name: &str,
-    file: fs::File,
-    hint: usize,
-) -> Result<Zeroizing<Vec<u8>>, AccountError> {
-    let mut buf = Zeroizing::new(Vec::with_capacity(
-        hint.min(MAX_CREDENTIAL_FILE_BYTES).saturating_add(1),
-    ));
-    file.take(MAX_CREDENTIAL_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| bad_import(format!("cannot read {name}: {e}")))?;
-    if buf.len() > MAX_CREDENTIAL_FILE_BYTES {
-        return Err(too_large(name));
+struct KeyMatch(&'static [&'static str]);
+
+impl<'de> Visitor<'de> for KeyMatch {
+    type Value = Option<usize>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object key")
     }
-    Ok(buf)
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Option<usize>, E> {
+        Ok(self.0.iter().position(|&k| k == v))
+    }
 }
 
-#[cfg(unix)]
-fn validate_credential_json(name: &str, bytes: &[u8]) -> Result<(), AccountError> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| bad_import(format!("{name} is not valid JSON")))?;
-    match value {
-        serde_json::Value::Object(map) if !map.is_empty() => Ok(()),
-        _ => Err(bad_import(format!(
-            "{name} must be a non-empty JSON object"
-        ))),
+impl<'de> DeserializeSeed<'de> for KeyMatch {
+    type Value = Option<usize>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<usize>, D::Error> {
+        d.deserialize_str(self)
     }
+}
+
+#[derive(Clone, Copy)]
+enum AuthCheck {
+    NonEmptyStr,
+    Obj(
+        &'static [&'static str],
+        Option<&'static [&'static str]>,
+        bool,
+    ),
+}
+
+impl<'de> DeserializeSeed<'de> for AuthCheck {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        match self {
+            Self::Obj(_, _, true) => d.deserialize_map(self),
+            _ => d.deserialize_any(self),
+        }
+    }
+}
+
+macro_rules! skip_val {
+    ($($f:ident($($t:ty),*)),*) => {
+        $(fn $f<E>(self $(, _: $t)*) -> Result<bool, E> { Ok(false) })*
+    };
+}
+
+impl<'de> Visitor<'de> for AuthCheck {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a credential JSON value")
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<bool, E> {
+        Ok(matches!(self, Self::NonEmptyStr) && !v.trim().is_empty())
+    }
+    skip_val!(
+        visit_bool(bool),
+        visit_i64(i64),
+        visit_u64(u64),
+        visit_f64(f64),
+        visit_unit(),
+        visit_none()
+    );
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let Self::Obj(keys, nested, _) = self else {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(false);
+        };
+        let (mut mask, mut nested_ok) = (0u8, false);
+        while let Some(slot) = map.next_key_seed(KeyMatch(keys))? {
+            match (slot, nested) {
+                (Some(0), Some(sub)) => {
+                    nested_ok = map.next_value_seed(Self::Obj(sub, None, false))?;
+                }
+                (Some(i), _) if map.next_value_seed(Self::NonEmptyStr)? => mask |= 1 << i,
+                (Some(i), _) => mask &= !(1 << i),
+                (None, _) => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(nested_ok || mask != 0)
+    }
+}
+
+pub fn validate_provider_auth_json(provider: &str, bytes: &[u8]) -> Result<(), &'static str> {
+    let (keys, nested, missing) = match provider {
+        "claude" => (
+            &["claudeAiOauth", "accessToken", "apiKey"][..],
+            &["accessToken", "refreshToken"][..],
+            "claude credentials lack a non-empty OAuth token or API key",
+        ),
+        "codex" => (
+            &["tokens", "OPENAI_API_KEY"][..],
+            &["access_token", "refresh_token", "id_token"][..],
+            "codex auth.json lacks a non-empty OPENAI_API_KEY or OAuth token",
+        ),
+        _ => return Err("unsupported credential provider"),
+    };
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let valid = AuthCheck::Obj(keys, Some(nested), true)
+        .deserialize(&mut de)
+        .map_err(|_| "credential file must be a valid JSON object")?;
+    de.end()
+        .map_err(|_| "credential file contains trailing data")?;
+    if valid { Ok(()) } else { Err(missing) }
 }
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 fn read_allowlisted_files(
+    provider: &str,
     source_home: &Path,
     lstat: &fs::Metadata,
     allowlist: &[&'static str],
@@ -214,10 +291,23 @@ fn read_allowlisted_files(
             return Err(bad_import(format!("{name} owner uid mismatch")));
         }
         if st.st_size < 0 || st.st_size as usize > MAX_CREDENTIAL_FILE_BYTES {
-            return Err(too_large(name));
+            return Err(bad_import(format!(
+                "{name} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
+            )));
         }
-        let bytes = read_bounded(name, fs::File::from(fd), st.st_size as usize)?;
-        validate_credential_json(name, &bytes)?;
+        let cap = (st.st_size as usize).min(MAX_CREDENTIAL_FILE_BYTES) + 1;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
+        fs::File::from(fd)
+            .take(MAX_CREDENTIAL_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| bad_import(format!("cannot read {name}: {e}")))?;
+        if bytes.len() > MAX_CREDENTIAL_FILE_BYTES {
+            return Err(bad_import(format!(
+                "{name} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
+            )));
+        }
+        validate_provider_auth_json(provider, &bytes)
+            .map_err(|reason| bad_import(format!("{name}: {reason}")))?;
         staged.push((name, bytes));
     }
     Ok(staged)
@@ -234,7 +324,7 @@ pub(crate) fn stage_detected_credentials(
         bad_import("provider runtime does not yet support isolated local credential import")
     })?;
     let lstat = validate_source_home(state_dir, source_home)?;
-    let files = read_allowlisted_files(source_home, &lstat, allowlist, expected_uid)?;
+    let files = read_allowlisted_files(provider, source_home, &lstat, allowlist, expected_uid)?;
     if files.is_empty() {
         return Err(bad_import("no usable credentials found in source home"));
     }
@@ -243,14 +333,12 @@ pub(crate) fn stage_detected_credentials(
 
 #[cfg(not(unix))]
 pub(crate) fn stage_detected_credentials(
-    _state_dir: &Path,
-    _provider: &str,
-    _source_home: &Path,
-    _expected_uid: u32,
+    _: &Path,
+    _: &str,
+    _: &Path,
+    _: u32,
 ) -> Result<StagedCredentials, AccountError> {
-    Err(bad_import(
-        "local credential import cannot be verified as private on this platform",
-    ))
+    Err(bad_import(UNSUPPORTED_PLATFORM))
 }
 
 #[cfg(unix)]
@@ -279,11 +367,7 @@ fn unlink_temp_logged(dir_fd: &rustix::fd::OwnedFd, dest: &Path, tmp: &str) {
     if let Err(error) = rustix::fs::unlinkat(dir_fd, tmp, rustix::fs::AtFlags::empty())
         && error != rustix::io::Errno::NOENT
     {
-        tracing::warn!(
-            path = %dest.join(tmp).display(),
-            %error,
-            "failed to remove temporary staged credential file"
-        );
+        tracing::warn!(path = %dest.join(tmp).display(), %error, "failed to remove temp credential file");
     }
 }
 
@@ -340,8 +424,7 @@ pub(crate) fn write_staged_credentials(
             rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o600))?;
             let mut file = fs::File::from(fd);
             file.write_all(bytes)?;
-            file.sync_all()?;
-            Ok(())
+            file.sync_all()
         })();
         if let Err(error) = write_res {
             unlink_temp_logged(&dir_fd, dest_isolated_home, &tmp);
@@ -351,18 +434,15 @@ pub(crate) fn write_staged_credentials(
             rustix::fs::linkat(&dir_fd, tmp.as_str(), &dir_fd, *name, AtFlags::empty())
         {
             unlink_temp_logged(&dir_fd, dest_isolated_home, &tmp);
-            if error == Errno::EXIST {
-                return Err(existing_credentials_error());
-            }
-            return Err(bad_import(format!("cannot publish {name}: {error}")));
+            return Err(if error == Errno::EXIST {
+                existing_credentials_error()
+            } else {
+                bad_import(format!("cannot publish {name}: {error}"))
+            });
         }
         written.push(dest_isolated_home.join(name));
         if let Err(error) = rustix::fs::unlinkat(&dir_fd, tmp.as_str(), AtFlags::empty()) {
-            tracing::warn!(
-                path = %dest_isolated_home.join(&tmp).display(),
-                %error,
-                "failed to remove temporary credential file after publish"
-            );
+            tracing::warn!(path = %dest_isolated_home.join(&tmp).display(), %error, "failed to remove temp credential file");
             return Err(bad_import(format!("cannot finalize {name}: {error}")));
         }
     }
@@ -373,14 +453,14 @@ pub(crate) fn write_staged_credentials(
 
 #[cfg(not(unix))]
 pub(crate) fn write_staged_credentials(
-    _state_dir: &Path,
-    dest_isolated_home: &Path,
-    _expected_uid: u32,
-    _staged: &StagedCredentials,
-    _written: &mut Vec<PathBuf>,
+    _: &Path,
+    dest: &Path,
+    _: u32,
+    _: &StagedCredentials,
+    _: &mut Vec<PathBuf>,
 ) -> Result<usize, AccountError> {
     Err(AccountError::HomeContainment {
-        home: dest_isolated_home.to_path_buf(),
+        home: dest.to_path_buf(),
         reason: "cannot be verified as private on this platform",
     })
 }
@@ -392,16 +472,10 @@ pub fn copy_detected_credentials_non_destructively(
     dest_isolated_home: &Path,
     source_home: &Path,
 ) -> Result<usize, AccountError> {
-    let expected_uid = rustix::process::geteuid().as_raw();
-    let staged = stage_detected_credentials(state_dir, provider, source_home, expected_uid)?;
+    let uid = rustix::process::geteuid().as_raw();
+    let staged = stage_detected_credentials(state_dir, provider, source_home, uid)?;
     let mut written = Vec::new();
-    let res = write_staged_credentials(
-        state_dir,
-        dest_isolated_home,
-        expected_uid,
-        &staged,
-        &mut written,
-    );
+    let res = write_staged_credentials(state_dir, dest_isolated_home, uid, &staged, &mut written);
     if res.is_err() {
         cleanup_written_files(&written);
     }
@@ -410,12 +484,10 @@ pub fn copy_detected_credentials_non_destructively(
 
 #[cfg(not(unix))]
 pub fn copy_detected_credentials_non_destructively(
-    _state_dir: &Path,
-    _provider: &str,
-    _dest_isolated_home: &Path,
-    _source_home: &Path,
+    _: &Path,
+    _: &str,
+    _: &Path,
+    _: &Path,
 ) -> Result<usize, AccountError> {
-    Err(bad_import(
-        "local credential import cannot be verified as private on this platform",
-    ))
+    Err(bad_import(UNSUPPORTED_PLATFORM))
 }

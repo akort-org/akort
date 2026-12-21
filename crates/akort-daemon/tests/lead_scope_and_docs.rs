@@ -1191,6 +1191,7 @@ async fn docs_over_mcp_end_to_end() {
         depth: 1,
         worktree_path: None,
         owned_files: vec!["crates/stream/src/lib.rs".into()],
+        interaction_mode: None,
         stages: vec![],
     };
     let instructions = build_role_instructions(CanonicalRole::Lead, &[]).for_turn_one(&ctx, &hints);
@@ -1577,6 +1578,7 @@ async fn turn_one_preamble_includes_the_doc_hint() {
         depth: 1,
         worktree_path: None,
         owned_files: vec!["crates/hint/src/lib.rs".into()],
+        interaction_mode: None,
         stages: vec![],
     };
     let with = build_role_instructions(CanonicalRole::Lead, &[])

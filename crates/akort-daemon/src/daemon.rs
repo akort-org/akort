@@ -550,15 +550,49 @@ mod admit {
         let source = present(&request.source, "source")
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
-        if request
-            .import_source_path
-            .as_deref()
-            .is_some_and(|path| !path.is_empty())
-            && !is_local
-        {
-            return Err(Status::invalid_argument(
-                "import_source_path is only supported for Local account sources",
-            ));
+        if let Some(raw) = request.import_source_path.as_deref() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Status::invalid_argument(
+                    "import_source_path must not be empty or whitespace",
+                ));
+            }
+            if !is_local {
+                return Err(Status::invalid_argument(
+                    "import_source_path is only supported for Local account sources",
+                ));
+            }
+            if !matches!(source.harness_key.as_str(), "claude" | "codex") {
+                return Err(Status::invalid_argument(format!(
+                    "import_source_path is not supported for provider {:?}",
+                    source.harness_key
+                )));
+            }
+            if raw.contains('\0')
+                || raw.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES
+                || trimmed.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES
+            {
+                return Err(Status::invalid_argument(
+                    "import_source_path must not contain NUL bytes or exceed 4096 bytes",
+                ));
+            }
+            let path = std::path::Path::new(trimmed);
+            if !path.is_absolute() {
+                return Err(Status::invalid_argument(
+                    "import_source_path must be an absolute path",
+                ));
+            }
+            if path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            }) || trimmed.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
+            {
+                return Err(Status::invalid_argument(
+                    "import_source_path must not contain `.` or `..` components",
+                ));
+            }
         }
         if is_local && source.home_path.as_deref().is_none_or(str::is_empty) {
             crate::routing::accounts::single_component("harness_key", &source.harness_key)

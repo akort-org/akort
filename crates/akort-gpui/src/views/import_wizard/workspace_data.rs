@@ -79,6 +79,23 @@ pub(super) fn is_active_import_status(status: Option<i32>) -> bool {
     )
 }
 
+pub(super) fn manifest_covers_local_source(
+    manifest: &v1::ImportManifest,
+    items: &[&v1::ImportItem],
+) -> bool {
+    match manifest
+        .status
+        .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
+    {
+        Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged) => true,
+        Some(v1::ImportStatus::Committed) => !items.iter().any(|item| {
+            item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                && parse_skipped_cap_summary(&item.source_path).is_none()
+        }),
+        _ => false,
+    }
+}
+
 fn extract_item_workspace_path(
     manifest: &v1::ImportManifest,
     item: &v1::ImportItem,

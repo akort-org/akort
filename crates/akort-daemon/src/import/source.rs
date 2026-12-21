@@ -38,6 +38,7 @@ pub(super) const MAX_TURN_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     Repo,
+    Dir,
     Session,
     T3Code,
     ClaudeCode,
@@ -48,6 +49,7 @@ impl SourceKind {
     pub(super) fn parse(kind: &str) -> Option<Self> {
         match kind {
             "repo" => Some(Self::Repo),
+            "dir" | "folder" => Some(Self::Dir),
             "session" => Some(Self::Session),
             "t3_code" | "umcode" | "t3" => Some(Self::T3Code),
             "claude_code" | "claude" => Some(Self::ClaudeCode),
@@ -59,6 +61,7 @@ impl SourceKind {
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Repo => "repo",
+            Self::Dir => "dir",
             Self::Session => "session",
             Self::T3Code => "t3_code",
             Self::ClaudeCode => "claude_code",
@@ -69,13 +72,16 @@ impl SourceKind {
     /// The `import_sessions.source_kind` column value; the 0012 CHECK admits only `repo` and `session`.
     pub(super) fn sql_kind(self) -> &'static str {
         match self {
-            Self::Repo => "repo",
+            Self::Repo | Self::Dir => "repo",
             Self::Session | Self::T3Code | Self::ClaudeCode | Self::Codex => "session",
         }
     }
 
-    pub(super) fn snapshot_flavor(self) -> Option<&'static str> {
-        self.is_snapshot().then(|| self.as_str())
+    pub(super) fn stored_flavor(self) -> Option<&'static str> {
+        match self {
+            Self::Dir | Self::T3Code | Self::ClaudeCode | Self::Codex => Some(self.as_str()),
+            Self::Repo | Self::Session => None,
+        }
     }
 
     pub(super) fn is_snapshot(self) -> bool {
@@ -85,6 +91,7 @@ impl SourceKind {
     /// Recovers the exact kind from the stored column and record flavor, failing closed on any mismatch.
     pub(super) fn from_stored(sql_kind: &str, flavor: Option<&str>) -> Option<Self> {
         match flavor {
+            Some("dir") => (sql_kind == "repo").then_some(Self::Dir),
             Some(flavor) => Self::parse(flavor).filter(|kind| {
                 sql_kind == "session" && kind.is_snapshot() && kind.as_str() == flavor
             }),
@@ -196,11 +203,19 @@ pub fn contained_path(given: &Path, state_dir: &Path) -> Result<PathBuf, Unconta
     }
 }
 
+/// [`contained_path`] that is also a real directory (no `.git` required).
+pub fn contained_dir(given: &Path, state_dir: &Path) -> Result<PathBuf, Uncontained> {
+    let root = contained_path(given, state_dir)?;
+    if !fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+        return Err(Uncontained::Invalid);
+    }
+    Ok(root)
+}
+
 /// [`contained_path`] that is also a git work tree root.
 pub fn contained_repo(given: &Path, state_dir: &Path) -> Result<PathBuf, Uncontained> {
-    let root = contained_path(given, state_dir)?;
-    let is_dir = fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir());
-    if !is_dir || fs::symlink_metadata(root.join(".git")).is_err() {
+    let root = contained_dir(given, state_dir)?;
+    if fs::symlink_metadata(root.join(".git")).is_err() {
         return Err(Uncontained::Invalid);
     }
     Ok(root)
@@ -219,6 +234,7 @@ fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Pat
     let given = Path::new(raw);
     match kind {
         SourceKind::Repo => contained_repo(given, state_dir),
+        SourceKind::Dir => contained_dir(given, state_dir),
         _ => contained_path(given, state_dir),
     }
     .map_err(rejected)
@@ -238,7 +254,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
         return Err(invalid());
     }
     let (digest, turns) = match kind {
-        SourceKind::Repo => (walk(source, &path)?, Vec::new()),
+        SourceKind::Repo | SourceKind::Dir => (walk(source, &path)?, Vec::new()),
         _ => read_session(source, stat.st_size as u64)?,
     };
     Ok(Scan {
@@ -260,11 +276,13 @@ pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) ->
         .is_ok_and(|(_, stat)| fingerprint(&stat, expected.digest.clone()) == *expected)
 }
 
-/// Opens the source without following a symlink in any component; a repo must be a directory, a session a file.
+/// Opens the source without following a symlink in any component; a repo/dir must be a directory, a session a file.
 #[cfg(unix)]
 fn open_source(kind: SourceKind, path: &Path) -> Result<(OwnedFd, Stat), Rejection> {
     let fd = match kind {
-        SourceKind::Repo => crate::docs::open_root(path).map_err(|_| invalid())?,
+        SourceKind::Repo | SourceKind::Dir => {
+            crate::docs::open_root(path).map_err(|_| invalid())?
+        }
         _ => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 return Err(invalid());
@@ -276,7 +294,7 @@ fn open_source(kind: SourceKind, path: &Path) -> Result<(OwnedFd, Stat), Rejecti
     };
     let stat = rustix::fs::fstat(&fd).map_err(|_| invalid())?;
     let expected = match kind {
-        SourceKind::Repo => FileType::Directory,
+        SourceKind::Repo | SourceKind::Dir => FileType::Directory,
         _ => FileType::RegularFile,
     };
     if FileType::from_raw_mode(stat.st_mode) != expected {
@@ -378,7 +396,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     #[cfg(not(windows))]
     let (metadata, (dev, ino)) = (source_metadata(kind, &path)?, (0u64, 0u64));
     let (digest, turns) = match kind {
-        SourceKind::Repo => (walk_portable(&path)?, Vec::new()),
+        SourceKind::Repo | SourceKind::Dir => (walk_portable(&path)?, Vec::new()),
         _ => {
             #[cfg(not(windows))]
             let file = fs::File::open(&path).map_err(|_| invalid())?;
@@ -424,7 +442,7 @@ fn open_source_windows(
     };
 
     let file = match kind {
-        SourceKind::Repo => fs::OpenOptions::new()
+        SourceKind::Repo | SourceKind::Dir => fs::OpenOptions::new()
             .access_mode(0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path),
@@ -433,7 +451,7 @@ fn open_source_windows(
     .map_err(|_| invalid())?;
     let metadata = file.metadata().map_err(|_| invalid())?;
     let matches = match kind {
-        SourceKind::Repo => metadata.is_dir(),
+        SourceKind::Repo | SourceKind::Dir => metadata.is_dir(),
         _ => metadata.is_file(),
     };
     if is_link(&metadata) || !matches {
@@ -465,7 +483,7 @@ pub(super) fn file_identity(file: &fs::File) -> Option<(u64, u64)> {
 fn source_metadata(kind: SourceKind, path: &Path) -> Result<fs::Metadata, Rejection> {
     let metadata = fs::symlink_metadata(path).map_err(|_| invalid())?;
     let matches = match kind {
-        SourceKind::Repo => metadata.is_dir(),
+        SourceKind::Repo | SourceKind::Dir => metadata.is_dir(),
         _ => metadata.is_file(),
     };
     if is_link(&metadata) || !matches {

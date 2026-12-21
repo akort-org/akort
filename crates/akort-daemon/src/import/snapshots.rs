@@ -180,7 +180,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
         SourceKind::T3Code => t3::scan(&root, meta.is_dir(), state_dir)?,
         SourceKind::ClaudeCode => claude::scan(&root, meta.is_dir(), state_dir, &mut budget)?,
         SourceKind::Codex => codex::scan(&root, meta.is_dir(), &mut budget)?,
-        SourceKind::Repo | SourceKind::Session => return Err(invalid()),
+        SourceKind::Repo | SourceKind::Dir | SourceKind::Session => return Err(invalid()),
     };
     let (plan, items, digest) = finalize_plan(&path, plan, &version);
     if items.is_empty() {
@@ -283,7 +283,7 @@ pub fn load_snapshot_threads_turns(
             thread_source_paths,
             max_messages_per_thread,
         ),
-        SourceKind::Repo | SourceKind::Session => Err(invalid()),
+        SourceKind::Repo | SourceKind::Dir | SourceKind::Session => Err(invalid()),
     }
 }
 

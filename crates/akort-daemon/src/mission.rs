@@ -566,6 +566,103 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
     create_mission_with_workspaces(tx, request, None)
 }
 
+const WORKFLOW_STAGES_PREFIX: &str = "workflow:";
+const MAX_WORKFLOW_STAGES: usize = 12;
+
+fn workflow_stage_title(slug: &str) -> String {
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = String::with_capacity(part.len());
+                    word.push(first.to_ascii_uppercase());
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_workflow_slugs(raw: &str) -> Result<Vec<String>, crate::error::Rejection> {
+    let mut slugs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split(',') {
+        let slug = part.trim();
+        if slug.is_empty()
+            || slug.len() > 64
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(invalid());
+        }
+        let norm = slug.to_ascii_lowercase();
+        if seen.insert(norm.clone()) {
+            slugs.push(norm);
+            if slugs.len() > MAX_WORKFLOW_STAGES {
+                return Err(invalid());
+            }
+        }
+    }
+    if slugs.is_empty() {
+        return Err(invalid());
+    }
+    Ok(slugs)
+}
+
+fn materialize_workflow_stages(
+    tx: &mut Tx,
+    root_id: &str,
+    interaction_mode: v1::InteractionMode,
+    requested_ref: Option<v1::Ref>,
+) -> Result<v1::Ref, crate::error::Rejection> {
+    let Some(slug_list) = requested_ref
+        .as_ref()
+        .and_then(|r| r.id.strip_prefix(WORKFLOW_STAGES_PREFIX))
+    else {
+        return Ok(requested_ref
+            .filter(|r| !r.id.is_empty())
+            .unwrap_or_else(|| tx.make_ref("stages", "guided", 1)));
+    };
+    let slugs = parse_workflow_slugs(slug_list)?;
+    let owner_ref = tx.make_ref("agents", root_id, 1);
+    let root_stage_id = tx.next_id("stage");
+    let root_stage_ref = tx.make_ref("stages", &root_stage_id, 1);
+    let root_name = match interaction_mode {
+        v1::InteractionMode::Plan => "Orchestration-first",
+        v1::InteractionMode::Default => "Direct",
+    };
+    tx.put(v1::Stage {
+        r#ref: Some(root_stage_ref.clone()),
+        parent_stage: None,
+        owner: Some(owner_ref.clone()),
+        ordinal: 0,
+        name: root_name.to_owned(),
+        checks: None,
+        satisfied: 0,
+        required: 0,
+    });
+    for (idx, slug) in slugs.iter().enumerate() {
+        let child_id = tx.next_id("stage");
+        tx.put(v1::Stage {
+            r#ref: Some(tx.make_ref("stages", &child_id, 1)),
+            parent_stage: Some(root_stage_ref.clone()),
+            owner: Some(owner_ref.clone()),
+            ordinal: (idx + 1) as u64,
+            name: workflow_stage_title(slug),
+            checks: None,
+            satisfied: 0,
+            required: 0,
+        });
+    }
+    Ok(root_stage_ref)
+}
+
 fn create_mission_with_workspaces(
     tx: &mut Tx,
     request: &v1::CreateMissionRequest,
@@ -584,7 +681,8 @@ fn create_mission_with_workspaces(
         return Err(invalid());
     }
     let runtime_mode: v1::RuntimeMode = enum_field("runtime_mode", request.runtime_mode)?;
-    let _: v1::InteractionMode = enum_field("interaction_mode", request.interaction_mode)?;
+    let interaction_mode: v1::InteractionMode =
+        enum_field("interaction_mode", request.interaction_mode)?;
     let _: v1::WorktreePolicy = enum_field("worktree_policy", request.worktree_policy)?;
     let project = tx
         .get::<v1::Project>(&project_id)
@@ -608,11 +706,6 @@ fn create_mission_with_workspaces(
             return Err(invalid());
         }
     }
-    let stages = request
-        .stages_ref
-        .clone()
-        .filter(|r| !r.id.is_empty())
-        .unwrap_or_else(|| tx.make_ref("stages", "guided", 1));
     let initial_title = title::resolve_initial_title(
         request.title.as_deref(),
         goal,
@@ -620,6 +713,8 @@ fn create_mission_with_workspaces(
     )?;
     let mission_id = tx.next_id("mission");
     let root_id = tx.next_id("agent");
+    let stages =
+        materialize_workflow_stages(tx, &root_id, interaction_mode, request.stages_ref.clone())?;
     let root_thread_id = format!("thread-{root_id}");
     let root_turn_id = format!("turn-{root_id}-1");
     let initial_state = if goal.is_empty() {
@@ -641,6 +736,7 @@ fn create_mission_with_workspaces(
             owner_environment_id: env,
             checkpoint: None,
             runtime_mode: Some(runtime_mode as i32),
+            interaction_mode: Some(interaction_mode as i32),
             target_folders: target_folders.clone(),
             ..Default::default()
         },

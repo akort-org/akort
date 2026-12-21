@@ -200,20 +200,52 @@ fn probe_local_providers_requires_usable_auth_files_and_honors_ollama_and_existi
     let cursor = empty_dirs.iter().find(|p| p.id == "cursor").unwrap();
     assert!(cursor.detected && !cursor.checked && !cursor.is_supported());
 
-    // Empty JSON object must still be rejected as unusable credentials.
-    std::fs::write(root.join(".claude/.credentials.json"), b"{}").unwrap();
-    let empty_obj = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
-    assert!(
-        !empty_obj
-            .iter()
-            .find(|p| p.id == "claude")
-            .unwrap()
-            .detected
-    );
+    // Empty, dummy, whitespace-only, or symlinked JSON auth files must be rejected.
+    for bad in [
+        &b"{}"[..],
+        br#"{"hello":"world"}"#,
+        br#"{"claudeAiOauth":{}}"#,
+        br#"{"claudeAiOauth":{"accessToken":"   "}}"#,
+    ] {
+        std::fs::write(root.join(".claude/.credentials.json"), bad).unwrap();
+        let res = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
+        assert!(!res.iter().find(|p| p.id == "claude").unwrap().detected);
+    }
+    for bad in [
+        &b"{}"[..],
+        br#"{"hello":"world"}"#,
+        br#"{"tokens":{"access_token":"   "}}"#,
+    ] {
+        std::fs::write(root.join(".codex/auth.json"), bad).unwrap();
+        let res = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
+        assert!(!res.iter().find(|p| p.id == "codex").unwrap().detected);
+    }
+    #[cfg(unix)]
+    {
+        let target = root.join("real-creds.json");
+        std::fs::write(
+            &target,
+            br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}"#,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(root.join(".claude/.credentials.json"));
+        std::os::unix::fs::symlink(&target, root.join(".claude/.credentials.json")).unwrap();
+        let res = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
+        assert!(!res.iter().find(|p| p.id == "claude").unwrap().detected);
+        let _ = std::fs::remove_file(root.join(".claude/.credentials.json"));
+    }
 
-    // Non-empty valid JSON auth files are detected; opencode never carries import_source_path.
-    std::fs::write(root.join(".claude/.credentials.json"), br#"{"token":"ok"}"#).unwrap();
-    std::fs::write(root.join(".codex/auth.json"), br#"{"api_key":"ok"}"#).unwrap();
+    // Real provider-specific auth files are detected; opencode never carries import_source_path.
+    std::fs::write(
+        root.join(".claude/.credentials.json"),
+        br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".codex/auth.json"),
+        br#"{"tokens":{"access_token":"eyJ-test"}}"#,
+    )
+    .unwrap();
     std::fs::create_dir_all(root.join(".config/opencode")).unwrap();
     std::fs::write(root.join(".config/opencode/auth.json"), br#"{"key":"ok"}"#).unwrap();
 
@@ -286,4 +318,41 @@ fn shadow_catalog_matches_design_fixture_and_validation_rejects_bad_slugs() {
     assert!(validate_selected_accounts(&catalog).is_err());
     catalog[0].subs[1].slug = "personal".to_owned();
     assert!(validate_selected_accounts(&catalog).is_err());
+}
+
+#[test]
+fn probe_preserves_distinct_legacy_account_ids_normalizing_to_same_slug() {
+    let mut snapshot = StoreSnapshot::default();
+    let sources = std::sync::Arc::make_mut(&mut snapshot.account_sources);
+    for (id, label, priority) in [
+        ("claude-Personal", "Personal", 1),
+        ("claude_personal", "personal", 2),
+    ] {
+        sources.insert(
+            id.to_owned(),
+            v1::AccountSource {
+                r#ref: Some(v1::Ref {
+                    kind: "account_sources".to_owned(),
+                    id: id.to_owned(),
+                    revision: 1,
+                    environment_id: "env-local".to_owned(),
+                }),
+                harness_key: "claude".to_owned(),
+                label: label.to_owned(),
+                priority,
+                ..Default::default()
+            },
+        );
+    }
+    let mut uid = 1;
+    let probed = probe_local_providers_with_env(None, None, &snapshot, &mut uid);
+    let claude = probed.iter().find(|p| p.id == "claude").unwrap();
+    assert_eq!(claude.subs.len(), 2);
+    let ids: Vec<_> = claude
+        .subs
+        .iter()
+        .filter_map(|s| s.existing_account_id.as_deref())
+        .collect();
+    assert_eq!(ids, vec!["claude-Personal", "claude_personal"]);
+    assert_eq!(validate_selected_accounts(&probed).expect("valid"), 2);
 }

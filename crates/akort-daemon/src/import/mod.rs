@@ -36,7 +36,9 @@ use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
 #[cfg(test)]
 pub(crate) use source::hooks;
 use source::{MigrationMcpTransport, MigrationPlan, Scan, ScannedItem, SourceKind};
-pub use source::{Uncontained, contained_path, contained_repo, strip_windows_verbatim};
+pub use source::{
+    Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,
+};
 use store::{ImportRecord, ImportRow, State};
 pub use store::{list_items, list_items_with_cut, list_manifests, list_manifests_with_cut};
 
@@ -330,7 +332,8 @@ pub(crate) fn preview_import(
         return preview_snapshot(tx, kind, id, scan, mission_id);
     }
     let duplicate = has_copy(tx, kind, &scan.path)?;
-    let workspace_root = (kind == SourceKind::Repo).then(|| scan.path.clone());
+    let workspace_root =
+        matches!(kind, SourceKind::Repo | SourceKind::Dir).then(|| scan.path.clone());
     let updated_at = mtime_ns_to_timestamp(scan.fingerprint.mtime_ns);
     let record = ImportRecord {
         manifest: Some(v1::ImportManifest {
@@ -355,7 +358,7 @@ pub(crate) fn preview_import(
         fingerprint: Some(scan.fingerprint),
         created: Vec::new(),
         mission_id,
-        snapshot_flavor: None,
+        snapshot_flavor: kind.stored_flavor().map(str::to_owned),
         selected_item_ids: Vec::new(),
     };
     insert_previewed(tx, id, kind, scan.path, record)
@@ -427,7 +430,7 @@ fn preview_snapshot(
         fingerprint: Some(scan.fingerprint),
         created: Vec::new(),
         mission_id,
-        snapshot_flavor: kind.snapshot_flavor().map(str::to_owned),
+        snapshot_flavor: kind.stored_flavor().map(str::to_owned),
         selected_item_ids: Vec::new(),
     };
     insert_previewed(tx, id, kind, scan.path, record)
@@ -623,7 +626,8 @@ pub(crate) fn commit_import(
         return save(tx, &row, from);
     }
     let (copy, created) = match row.kind {
-        SourceKind::Repo => create_project(tx, &row.path)?,
+        SourceKind::Repo => create_project(tx, &row.path, REPO_BINDING_KIND)?,
+        SourceKind::Dir => create_project(tx, &row.path, DIR_BINDING_KIND)?,
         _ => create_transcript(
             tx,
             &row.id,
@@ -648,6 +652,7 @@ fn source_display_name(kind: SourceKind) -> &'static str {
         SourceKind::Codex => "Codex",
         SourceKind::Session => "Session",
         SourceKind::Repo => "Repo",
+        SourceKind::Dir => "Folder",
     }
 }
 
@@ -1598,13 +1603,17 @@ fn disposition(duplicate: bool) -> v1::ImportItemDisposition {
 
 fn has_copy(tx: &Tx, kind: SourceKind, path: &str) -> Result<bool, Rejection> {
     match kind {
-        SourceKind::Repo => Ok(project_bound_to(tx.sql(), path)?.is_some()),
+        SourceKind::Repo | SourceKind::Dir => Ok(project_bound_to(tx.sql(), path)?.is_some()),
         _ => Ok(store::copied_item_paths(tx.sql(), kind)?.contains(path)),
     }
 }
 
-/// A project whose workspace is its repo binding, so docs, verify and launches all resolve the same root.
-fn create_project(tx: &mut Tx, path: &str) -> Result<(v1::Ref, Vec<v1::Ref>), Rejection> {
+/// A project whose workspace is its repo or dir binding, so docs, verify and launches all resolve the same root.
+fn create_project(
+    tx: &mut Tx,
+    path: &str,
+    binding_kind: &str,
+) -> Result<(v1::Ref, Vec<v1::Ref>), Rejection> {
     let id = crate::projects::next_project_id(tx);
     let name = Path::new(path)
         .file_name()
@@ -1616,7 +1625,7 @@ fn create_project(tx: &mut Tx, path: &str) -> Result<(v1::Ref, Vec<v1::Ref>), Re
     tx.put(v1::Project {
         r#ref: Some(project_ref.clone()),
         name,
-        workspace_ref: Some(tx.make_ref(REPO_BINDING_KIND, path, 0)),
+        workspace_ref: Some(tx.make_ref(binding_kind, path, 0)),
         created_at: Some(ts(tx.now)),
         settings: None,
     });

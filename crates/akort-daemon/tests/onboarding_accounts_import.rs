@@ -19,37 +19,9 @@ use akort_daemon::{AkortDaemon, v1};
 
 use crate::common::*;
 
-fn meta() -> Option<v1::CommandMeta> {
-    Some(v1::CommandMeta {
-        client_request_id: rid(),
-        target: Some(local()),
-        expected_revision: 0,
-        device_id: owner().device,
-    })
-}
-
-fn local_src(id: &str, prov: &str, up: &str, home: Option<String>) -> v1::AccountSource {
-    v1::AccountSource {
-        r#ref: Some(v1::Ref {
-            kind: "account_sources".into(),
-            id: id.into(),
-            ..Default::default()
-        }),
-        kind: Some(v1::AccountSourceKind::Local as i32),
-        harness_key: prov.into(),
-        enabled: true,
-        upstream_identity: up.into(),
-        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
-        home_path: home,
-        generation: 1,
-        label: id.into(),
-        ..Default::default()
-    }
-}
-
 fn add_req(src: v1::AccountSource, import_path: Option<String>) -> v1::AddAccountSourceRequest {
     v1::AddAccountSourceRequest {
-        meta: meta(),
+        meta: meta(local(), 0),
         source: Some(src),
         import_source_path: import_path,
     }
@@ -73,9 +45,28 @@ fn mk_private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+fn local_src(id: &str, prov: &str, up: &str, home: Option<String>) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Local as i32),
+        harness_key: prov.into(),
+        enabled: true,
+        upstream_identity: up.into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+        home_path: home,
+        generation: 1,
+        label: id.into(),
+        ..Default::default()
+    }
+}
+
 async fn preview_list(daemon: &Arc<AkortDaemon>, kind: &str, path: &str) -> Vec<v1::ImportItem> {
     let req = v1::PreviewImportRequest {
-        meta: meta(),
+        meta: meta(local(), 0),
         source_ref: Some(v1::Ref {
             kind: kind.into(),
             id: path.into(),
@@ -102,12 +93,13 @@ async fn multi_subscription_derived_isolated_homes_and_invalid_component_guards(
     let daemon = open_plain(&dir, "env-local", clock());
     let state = fs::canonicalize(dir.path()).unwrap();
 
-    for (id, prov, up, home) in [
+    let accounts = [
         ("claude-personal", "claude", "personal", None),
         ("claude-work", "claude", "work", Some(String::new())),
         ("codex-personal", "codex", "personal", None),
-    ] {
-        let req = add_req(local_src(id, prov, up, home), None);
+    ];
+    for (id, prov, up, home) in &accounts {
+        let req = add_req(local_src(id, prov, up, home.clone()), None);
         assert_accepted(&daemon.submit(&owner(), req).await.expect("add"));
         let expected = state.join("accounts").join(prov).join(id);
         assert!(expected.is_dir(), "missing {}", expected.display());
@@ -124,14 +116,10 @@ async fn multi_subscription_derived_isolated_homes_and_invalid_component_guards(
         .unwrap()
         .rows;
     assert_eq!(rows.len(), 3);
-    for (id, prov) in [
-        ("claude-personal", "claude"),
-        ("claude-work", "claude"),
-        ("codex-personal", "codex"),
-    ] {
+    for (id, prov, _, _) in &accounts {
         let row = rows
             .iter()
-            .find(|r| r.r#ref.as_ref().is_some_and(|rf| rf.id == id))
+            .find(|r| r.r#ref.as_ref().is_some_and(|rf| rf.id == *id))
             .unwrap();
         let exp = state.join("accounts").join(prov).join(id);
         assert_eq!(
@@ -165,8 +153,8 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
     );
     let (c_src, x_src) = (src.path().join(".claude"), src.path().join(".codex"));
     let (c_creds, x_auth) = (
-        br#"{"claudeAiOauth":{"accessToken":"tok-test"}}"#,
-        br#"{"OPENAI_API_KEY":"sk-test"}"#,
+        br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-live"}}"#,
+        br#"{"OPENAI_API_KEY":null,"tokens":{"access_token":"eyJ-live"}}"#,
     );
     seed_file(&c_src, ".credentials.json", c_creds);
     seed_file(&c_src, "settings.json", br#"{"hooks":{"PreToolUse":[]}}"#);
@@ -256,39 +244,92 @@ async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_clos
     let daemon = open_plain(&dir, "env-local", clock());
     let state = fs::canonicalize(dir.path()).unwrap();
 
-    let (real, empty_dir, empty_obj, bad_json, big, inside) = (
+    let (real, empty_dir, big, inside) = (
         src.path().join("real-claude"),
         src.path().join("empty-claude"),
-        src.path().join("empty-obj-claude"),
-        src.path().join("bad-json-claude"),
         src.path().join("oversized"),
         state.join("nested-src"),
     );
-    seed_file(&real, ".credentials.json", br#"{"token":"tok"}"#);
+    seed_file(
+        &real,
+        ".credentials.json",
+        br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-live"}}"#,
+    );
     fs::create_dir_all(&empty_dir).unwrap();
-    seed_file(&empty_obj, ".credentials.json", b"{}");
-    seed_file(&bad_json, ".credentials.json", b"not-json");
+    fs::create_dir_all(&inside).unwrap();
     seed_file(
         &big,
         ".credentials.json",
         &vec![b'a'; MAX_CREDENTIAL_FILE_BYTES + 1],
     );
-    fs::create_dir_all(&inside).unwrap();
-
     let mut bad_paths = vec![
-        ("traversal", format!("{}/../real-claude", canon(&real))),
-        ("inside-state", canon(&inside)),
-        ("parent-of-state", canon(state.parent().unwrap())),
-        ("oversized", canon(&big)),
-        ("empty-dir", canon(&empty_dir)),
-        ("empty-json", canon(&empty_obj)),
-        ("invalid-json", canon(&bad_json)),
+        ("claude", "inside-state", canon(&inside)),
+        ("claude", "parent-of-state", canon(state.parent().unwrap())),
+        ("claude", "oversized", canon(&big)),
+        ("claude", "empty-dir", canon(&empty_dir)),
     ];
+    for (prov, tag, fname, body) in [
+        ("claude", "empty-json", ".credentials.json", &b"{}"[..]),
+        ("claude", "invalid-json", ".credentials.json", b"not-json"),
+        (
+            "claude",
+            "dummy-json",
+            ".credentials.json",
+            br#"{"hello":"world"}"#,
+        ),
+        (
+            "claude",
+            "empty-oauth",
+            ".credentials.json",
+            br#"{"claudeAiOauth":{}}"#,
+        ),
+        (
+            "codex",
+            "blank-token",
+            "auth.json",
+            br#"{"tokens":{"access_token":"   "}}"#,
+        ),
+    ] {
+        let p = src.path().join(tag);
+        seed_file(&p, fname, body);
+        bad_paths.push((prov, tag, canon(&p)));
+    }
+    for (tag, prov, bad_path) in [
+        ("empty-raw", "claude", String::new()),
+        ("ws-raw", "claude", "   ".into()),
+        ("relative", "claude", "relative/path".into()),
+        ("nul-byte", "claude", "/tmp/bad\0path".into()),
+        (
+            "traversal",
+            "claude",
+            format!("{}/../real-claude", canon(&real)),
+        ),
+        ("opencode-imp", "opencode", canon(&real)),
+        ("antigravity-imp", "antigravity", canon(&real)),
+    ] {
+        let id = format!("wire-{tag}");
+        let err = daemon
+            .submit(
+                &owner(),
+                add_req(local_src(&id, prov, tag, None), Some(bad_path)),
+            )
+            .await
+            .expect_err(tag);
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{tag}");
+        assert!(
+            !state.join("accounts").join(prov).join(&id).exists(),
+            "{tag}"
+        );
+    }
     #[cfg(unix)]
     {
         let link_dir = src.path().join("link-dir");
         std::os::unix::fs::symlink(&real, &link_dir).unwrap();
-        bad_paths.push(("symlink-dir", link_dir.to_string_lossy().into_owned()));
+        bad_paths.push((
+            "claude",
+            "symlink-dir",
+            link_dir.to_string_lossy().into_owned(),
+        ));
 
         let link_file = src.path().join("link-file-dir");
         fs::create_dir_all(&link_file).unwrap();
@@ -297,32 +338,16 @@ async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_clos
             link_file.join(".credentials.json"),
         )
         .unwrap();
-        bad_paths.push(("symlink-file", canon(&link_file)));
+        bad_paths.push(("claude", "symlink-file", canon(&link_file)));
     }
-    for (tag, bad_path) in bad_paths {
-        let id = format!("claude-{tag}");
-        let req = add_req(local_src(&id, "claude", tag, None), Some(bad_path));
-        let receipt = daemon.submit(&owner(), req).await.expect("rejected");
-        assert_rejected(&receipt, v1::IssueCode::InvalidArgument);
-        assert!(
-            !state.join("accounts/claude").join(&id).exists(),
-            "{tag} leaked"
-        );
-    }
-
-    for (prov, fname) in [
-        ("opencode", "auth.json"),
-        ("antigravity", "credentials.json"),
-    ] {
-        let p_src = src.path().join(format!("{prov}-src"));
-        seed_file(&p_src, fname, b"{\"token\":\"tok\"}");
-        let id = format!("{prov}-imp");
-        let req = add_req(local_src(&id, prov, prov, None), Some(canon(&p_src)));
+    for (prov, tag, bad_path) in bad_paths {
+        let id = format!("{prov}-{tag}");
+        let req = add_req(local_src(&id, prov, tag, None), Some(bad_path));
         let receipt = daemon.submit(&owner(), req).await.expect("rejected");
         assert_rejected(&receipt, v1::IssueCode::InvalidArgument);
         assert!(
             !state.join("accounts").join(prov).join(&id).exists(),
-            "{prov} leaked"
+            "{tag} leaked"
         );
     }
 
@@ -344,19 +369,10 @@ async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_clos
     drop(conn);
 
     let custom = v1::AccountSource {
-        r#ref: Some(v1::Ref {
-            kind: "account_sources".into(),
-            id: "custom-bad".into(),
-            ..Default::default()
-        }),
         kind: Some(v1::AccountSourceKind::Custom as i32),
-        harness_key: "claude".into(),
-        enabled: true,
         base_url: Some("https://llm.example.test/v1".into()),
-        upstream_identity: "custom-1".into(),
         refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
-        generation: 1,
-        ..Default::default()
+        ..local_src("custom-bad", "claude", "custom-1", None)
     };
     let err = daemon
         .submit(&owner(), add_req(custom, Some(canon(&real))))
