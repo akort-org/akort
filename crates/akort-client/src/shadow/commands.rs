@@ -867,6 +867,11 @@ impl Shared {
             .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             akort_proto::require_enum::<v1::WorktreePolicy>("worktree_policy", req.worktree_policy)
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            let target_folders = super::projects::validate_mission_target_folders(
+                w,
+                &project_id,
+                &req.target_folders,
+            )?;
             let initial_pin = if let Some(route) = req.initial_route.clone() {
                 if route.model_key.is_empty() {
                     return Err(issue(v1::IssueCode::InvalidArgument));
@@ -951,6 +956,7 @@ impl Shared {
                 archived: false,
                 title_locked_by_user,
                 last_title_regeneration_at_ms,
+                target_folders,
             };
             let mission_ref = mission.r#ref.clone().unwrap_or_default();
             w.missions.insert(
@@ -3253,16 +3259,17 @@ impl Shared {
             if workspace.id.is_empty() || workspace.kind == "repo_binding" {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
-            let id = w.next_id("project");
+            let id = w.next_project_id();
             let r = w.r("projects", &id, 1);
             let project = v1::Project {
                 r#ref: Some(r.clone()),
                 name: workspace.id.clone(),
                 workspace_ref: Some(workspace),
                 created_at: ts(w.now),
+                settings: None,
             };
-            w.projects.insert(id, project);
-            w.emit(Change::Invalidated(r.clone()));
+            w.projects.insert(id, project.clone());
+            w.emit(Change::Project(project));
             Ok(Committed::completed(r))
         })
     }

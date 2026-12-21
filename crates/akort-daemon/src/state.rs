@@ -428,7 +428,7 @@ tables! {
     transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem, admit admit_transcript_item;
     requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
-    projects: v1::Project => "projects", |v| ref_id(&v.r#ref);
+    projects: v1::Project => "projects", |v| ref_id(&v.r#ref), change Project, admit admit_project;
     tree_milestones: v1::Milestone => "tree_milestones", |v| ref_id(&v.r#ref);
     watchers: v1::Watcher => "watchers", |v| ref_id(&v.r#ref);
     plan_nodes: v1::PlanNode => "plan_nodes", |v| v.id.clone(), change PlanNode;
@@ -477,6 +477,13 @@ tables! {
 
 fn admit_transcript_item(item: &v1::TranscriptItem) -> Result<(), String> {
     akort_proto::validate_transcript_item(item).map_err(|error| error.to_string())
+}
+
+fn admit_project(project: &v1::Project) -> Result<(), String> {
+    if let Some(settings) = project.settings.as_ref() {
+        akort_proto::validate_project_settings(settings).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn default_turn_generation() -> u64 {
@@ -1007,6 +1014,8 @@ pub struct MissionMeta {
     pub auto_title_pending: Option<PendingAutoTitle>,
     #[serde(default)]
     pub title_revision: u64,
+    #[serde(default)]
+    pub target_folders: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

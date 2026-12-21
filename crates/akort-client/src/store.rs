@@ -10,9 +10,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::client::{
     AkortClient, ArtifactStream, Inbound, Rpc, docs_for_files_request, docs_index_request,
     docs_list_stale_request, docs_read_request, docs_search_request, fetch_artifact_request,
-    get_model_approval_policy_request, get_update_status_request, list_account_sources_request,
-    list_changes_request, list_hunks_request, list_import_items_request, list_markers_request,
-    list_pr_checks_request, list_review_guide_request, list_scheduled_tasks_request,
+    get_model_approval_policy_request, get_project_favicon_request, get_project_request,
+    get_update_status_request, list_account_sources_request, list_changes_request,
+    list_hunks_request, list_import_items_request, list_markers_request, list_pr_checks_request,
+    list_project_records_request, list_review_guide_request, list_scheduled_tasks_request,
     list_tab_bindings_request, list_thread_read_grants_request, list_threads_request,
     list_transcript_bounded_request, mint_bridge_token_request, upload_artifact_request,
 };
@@ -180,6 +181,8 @@ pub struct StoreSnapshot {
     pub environment_id: String,
     pub connection: ConnectionState,
     pub interests: Arc<Vec<InterestStatus>>,
+    pub projects: Arc<BTreeMap<String, v1::Project>>,
+    pub projects_hydrated: bool,
     pub missions: Arc<BTreeMap<String, v1::Mission>>,
     pub agents: Arc<BTreeMap<String, v1::Agent>>,
     pub waves: Arc<BTreeMap<String, v1::Wave>>,
@@ -301,6 +304,8 @@ pub const MAX_IMPORT_ITEM_ROW_BYTES: usize = 2 * 1024;
 pub const MAX_PR_GUIDE_ENTRIES: usize = 2048;
 /// Covers a full `RedBeforeGreen` witness plus its `Vec<String>` headers, title, summary and quote; refuses header spam.
 pub const MAX_PR_GUIDE_ENTRY_ROW_BYTES: usize = 96 * 1024;
+pub const MAX_PROJECTS: usize = 4096;
+pub const MAX_PROJECT_ROW_BYTES: usize = 256 * 1024;
 const MAX_PR_CHECKS: usize = 4096;
 const MAX_PR_CHECK_ROW_BYTES: usize = 4 * 1024;
 const MAX_PR_THREADS: usize = 2048;
@@ -632,6 +637,54 @@ trait BoundedRow: Clone + PartialEq {
     fn row_revision(&self) -> u64;
     fn row_bytes(&self) -> usize;
     fn validate_row(&self) -> Result<(), ClientError>;
+}
+
+pub fn estimate_project_row_bytes(project: &v1::Project) -> usize {
+    let settings = project.settings.as_ref().map_or(0, |s| {
+        let icon = s.icon.as_ref().map_or(0, |icon| {
+            std::mem::size_of::<v1::ProjectIcon>()
+                + match icon.kind.as_ref() {
+                    Some(v1::project_icon::Kind::Lucide(v)) => v.name.len() + v.color.len(),
+                    Some(v1::project_icon::Kind::Emoji(v)) => v.emoji.len() + v.color.len(),
+                    Some(v1::project_icon::Kind::Monogram(v)) => v.text.len() + v.color.len(),
+                    None => 0,
+                }
+        });
+        let folders: usize = s
+            .tracked_folders
+            .iter()
+            .map(|f| std::mem::size_of::<v1::TrackedFolder>() + f.path.len() + f.name.len())
+            .sum();
+        std::mem::size_of::<v1::ProjectSettings>() + icon + s.favicon_path.len() + folders
+    });
+    std::mem::size_of::<v1::Project>()
+        + ref_bytes(&project.r#ref)
+        + project.name.len()
+        + ref_bytes(&project.workspace_ref)
+        + settings
+}
+
+impl BoundedRow for v1::Project {
+    type Key = String;
+    const KIND: &'static str = "project";
+    const MAX_ROWS: usize = MAX_PROJECTS;
+    const MAX_ROW_BYTES: usize = MAX_PROJECT_ROW_BYTES;
+    fn row_key(&self) -> Option<String> {
+        non_empty(rid(&self.r#ref)).map(str::to_owned)
+    }
+    fn row_revision(&self) -> u64 {
+        rrev(&self.r#ref)
+    }
+    fn row_bytes(&self) -> usize {
+        estimate_project_row_bytes(self)
+    }
+    fn validate_row(&self) -> Result<(), ClientError> {
+        require_text("ref.id", rid(&self.r#ref))?;
+        if let Some(settings) = self.settings.as_ref() {
+            akort_proto::validate_project_settings(settings)?;
+        }
+        Ok(())
+    }
 }
 
 impl BoundedRow for v1::AccountSource {
@@ -2157,6 +2210,14 @@ impl StoreSnapshot {
         seen: &mut BTreeSet<String>,
     ) -> Result<(), ClientError> {
         match change {
+            Change::Project(project) => {
+                let checked = check_row(&project);
+                if checked.is_err() {
+                    self.mark_stale("projects");
+                }
+                self.note_rejection(checked)?;
+                upsert_admitted(&mut self.projects, project);
+            }
             Change::Agent(a) => {
                 let (id, rev) = (rid(&a.r#ref).to_owned(), rrev(&a.r#ref));
                 upsert(&mut self.agents, &id, rev, a, |x| rrev(&x.r#ref));
@@ -2448,6 +2509,7 @@ impl StoreSnapshot {
             remove_row(map, id);
         }
         match r.kind.as_str() {
+            "project" | "projects" => remove(&mut self.projects, &r.id),
             "agent" | "agents" => remove(&mut self.agents, &r.id),
             "mission" | "missions" => remove(&mut self.missions, &r.id),
             "wave" | "waves" => remove(&mut self.waves, &r.id),
@@ -2595,6 +2657,7 @@ impl StoreSnapshot {
         let Some(r) = result else { return true };
         let at_least = |rev: Option<u64>| rev.is_some_and(|rev| rev >= r.revision);
         match r.kind.as_str() {
+            "project" | "projects" => at_least(self.projects.get(&r.id).map(|x| rrev(&x.r#ref))),
             "agent" | "agents" => at_least(self.agents.get(&r.id).map(|x| rrev(&x.r#ref))),
             "mission" | "missions" => at_least(self.missions.get(&r.id).map(|x| rrev(&x.r#ref))),
             "wave" | "waves" => at_least(self.waves.get(&r.id).map(|x| rrev(&x.r#ref))),
@@ -2646,6 +2709,16 @@ impl StoreSnapshot {
             // imports, guides, model approval policies) emit no SyncEvents delta, so they settle on Completed here.
             _ => true,
         }
+    }
+
+    pub fn apply_project(&mut self, project: v1::Project) -> Result<(), ClientError> {
+        upsert_bounded(&mut self.projects, project)
+    }
+
+    pub fn replace_projects(&mut self, rows: Vec<v1::Project>) -> Result<(), ClientError> {
+        rows.iter().try_for_each(check_row)?;
+        replace_admitted(&mut self.projects, rows);
+        Ok(())
     }
 
     pub fn apply_account_source(&mut self, source: v1::AccountSource) -> Result<(), ClientError> {
@@ -3220,12 +3293,48 @@ impl StoreSnapshot {
             .filter(|b| b.actor_id == actor_id)
             .collect()
     }
+
+    pub fn active_projects(&self) -> Vec<&v1::Project> {
+        let mut rows: Vec<&v1::Project> = self
+            .projects
+            .values()
+            .filter(|p| !p.settings.as_ref().is_some_and(|s| s.archived))
+            .collect();
+        rows.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        rows
+    }
+
+    pub fn archived_projects(&self) -> Vec<&v1::Project> {
+        let mut rows: Vec<&v1::Project> = self
+            .projects
+            .values()
+            .filter(|p| p.settings.as_ref().is_some_and(|s| s.archived))
+            .collect();
+        rows.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        rows
+    }
 }
 
 /// Rows of one snapshot page set, applied atomically with the buffered deltas.
 #[allow(clippy::large_enum_variant)]
 enum Loaded {
     Change(Change),
+    Projects {
+        rows: Vec<v1::Project>,
+        complete: bool,
+        cut: u64,
+        scoped_project_id: Option<String>,
+    },
     Policy(v1::FallbackPolicy),
     Harness(v1::Harness),
     Model(v1::Model),
@@ -3546,9 +3655,25 @@ struct State {
     /// Refresh generation issued when an id-less guide invalidation arrived; older in-flight guide reads cannot land.
     global_guide_invalidated_gen: u64,
     scheduled_tasks_watermark: ScheduledTasksWatermark,
+    project_sync: crate::project_sync::ProjectSyncState,
+    in_flight_project_reads: usize,
 }
 
 impl State {
+    fn project_prune_floor(&self, listing_cut: u64) -> Option<u64> {
+        if self.in_flight_project_reads > 0 {
+            return None;
+        }
+        let mut min_applied: Option<u64> = None;
+        for status in self.table.statuses() {
+            if status.phase != crate::sync::InterestPhase::Live {
+                return None;
+            }
+            let applied = status.applied_cursor?;
+            min_applied = Some(min_applied.map_or(applied, |cur| cur.min(applied)));
+        }
+        Some(min_applied.map_or(listing_cut, |min_c| listing_cut.min(min_c)))
+    }
     /// Issues a refresh generation; capture it before calling the peer.
     fn begin_refresh(&mut self) -> u64 {
         self.refresh_requests += 1;
@@ -3934,10 +4059,12 @@ impl State {
 
     #[cfg(test)]
     fn apply_event(&mut self, event: v1::Event) {
-        self.apply_event_at(event, None);
+        self.apply_event_at(event, 0);
     }
 
-    fn apply_event_at(&mut self, event: v1::Event, cursor: Option<u64>) {
+    fn apply_event_at(&mut self, event: v1::Event, fallback_cursor: u64) {
+        let project_cursor = crate::project_sync::event_cursor(&event, fallback_cursor);
+        let sched_cursor = (fallback_cursor > 0).then_some(fallback_cursor);
         let Some(change) = event.change else { return };
         if let Some(id) = event.client_request_id.as_deref()
             && !matches!(change, Change::Receipt(_))
@@ -3961,19 +4088,72 @@ impl State {
             }
             _ => None,
         };
-        // A refused row is counted and marked stale on the view; the stream keeps applying.
-        let applied = self.view.apply_change_with_seen(change, &mut self.seen);
-        if applied.is_ok()
-            && let Some((is_upsert, id)) = sched_event
-        {
-            let gen_now = self.begin_refresh();
-            if is_upsert {
-                self.scheduled_tasks_watermark
-                    .note_upsert(&id, cursor, gen_now);
-            } else {
-                self.scheduled_tasks_watermark
-                    .note_delete(&id, cursor, gen_now);
+        let project_delta = match &change {
+            Change::Project(project) => Some((rid(&project.r#ref).to_owned(), true)),
+            Change::Deleted(r) if matches!(r.kind.as_str(), "project" | "projects") => {
+                Some((r.id.clone(), false))
             }
+            _ => None,
+        };
+        if let Some((ref id, _)) = project_delta
+            && !self.project_sync.should_apply_event(id, project_cursor)
+        {
+            return;
+        }
+        // A refused row is counted and marked stale on the view; the stream keeps applying.
+        if self
+            .view
+            .apply_change_with_seen(change, &mut self.seen)
+            .is_ok()
+        {
+            if let Some((is_upsert, id)) = sched_event {
+                let gen_now = self.begin_refresh();
+                if is_upsert {
+                    self.scheduled_tasks_watermark
+                        .note_upsert(&id, sched_cursor, gen_now);
+                } else {
+                    self.scheduled_tasks_watermark
+                        .note_delete(&id, sched_cursor, gen_now);
+                }
+            }
+            if let Some((id, is_upsert)) = project_delta {
+                if is_upsert {
+                    self.project_sync.record_upsert(&id, project_cursor);
+                } else {
+                    self.project_sync.record_delete(&id, project_cursor);
+                }
+            }
+        }
+    }
+}
+
+struct ProjectReadGuard {
+    inner: Arc<Inner>,
+    active: bool,
+}
+
+impl ProjectReadGuard {
+    fn new(inner: Arc<Inner>) -> Self {
+        inner.state.lock().in_flight_project_reads += 1;
+        Self {
+            inner,
+            active: true,
+        }
+    }
+
+    fn finish(&mut self, state: &mut State) {
+        if self.active {
+            self.active = false;
+            state.in_flight_project_reads = state.in_flight_project_reads.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for ProjectReadGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.inner.state.lock();
+            state.in_flight_project_reads = state.in_flight_project_reads.saturating_sub(1);
         }
     }
 }
@@ -4032,6 +4212,8 @@ impl AkortStore {
                     refresh_scoped_latest: BTreeMap::new(),
                     global_guide_invalidated_gen: 0,
                     scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
+                    project_sync: crate::project_sync::ProjectSyncState::default(),
+                    in_flight_project_reads: 0,
                 }),
                 scope,
                 published: RwLock::new(Arc::new(view)),
@@ -4686,21 +4868,46 @@ impl AkortStore {
         worktree_policy: v1::WorktreePolicy,
         initial_route: Option<v1::RouteTarget>,
     ) -> Rpc<v1::Receipt> {
+        self.create_mission_with_folders(
+            project_id,
+            goal,
+            title,
+            runtime_mode,
+            interaction_mode,
+            worktree_policy,
+            initial_route,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission_with_folders(
+        &self,
+        project_id: &str,
+        goal: &str,
+        title: Option<String>,
+        runtime_mode: v1::RuntimeMode,
+        interaction_mode: v1::InteractionMode,
+        worktree_policy: v1::WorktreePolicy,
+        initial_route: Option<v1::RouteTarget>,
+        target_folders: Vec<String>,
+    ) -> Rpc<v1::Receipt> {
         let target = v1::Target {
             project_id: Some(project_id.to_owned()),
             ..self.target()
         };
-        let request = v1::CreateMissionRequest {
-            meta: self.meta(target, 0),
-            goal: goal.to_owned(),
-            stages_ref: None,
-            runtime_mode: Some(runtime_mode as i32),
-            interaction_mode: Some(interaction_mode as i32),
-            worktree_policy: Some(worktree_policy as i32),
+        let meta = self.meta(target, 0);
+        self.submit_built(Command::create_mission_with_folders(
+            meta,
+            goal,
+            None,
+            runtime_mode,
+            interaction_mode,
+            worktree_policy,
             title,
             initial_route,
-        };
-        self.submit(Command::CreateMission(request))
+            target_folders,
+        ))
     }
 
     pub fn create_thread(
@@ -6413,6 +6620,142 @@ impl AkortStore {
         self.submit_built(Command::set_project_repo(meta, project_id, repo_root))
     }
 
+    pub fn get_project(&self, project_id: &str) -> Rpc<v1::GetProjectResponse> {
+        let inner = self.inner.clone();
+        let request = get_project_request(self.project_target(project_id));
+        let key = format!("project:{project_id}");
+        Box::pin(async move {
+            let request = request?;
+            let mut read_guard = ProjectReadGuard::new(inner.clone());
+            let generation = inner.state.lock().begin_refresh();
+            let response = inner.client.get_project(request).await?;
+            if let Some(project) = response.project.clone() {
+                let read_cut = response.at.as_ref().map_or(0, |c| c.cursor);
+                let checked = check_row(&project);
+                let mut state = inner.state.lock();
+                if let Some(epoch) = response.at.as_ref().map(|c| c.stream_epoch.as_str()) {
+                    state.table.observe_epoch(epoch);
+                    state.project_sync.observe_epoch(epoch);
+                }
+                if state.accept_generation(&key, generation) {
+                    if checked.is_err() {
+                        state.view.rejected_malformed_events =
+                            state.view.rejected_malformed_events.saturating_add(1);
+                    }
+                    if let Err(err) = checked {
+                        read_guard.finish(&mut state);
+                        return Err(err);
+                    }
+                    let id = rid(&project.r#ref);
+                    if state.project_sync.allows_point_read(id, read_cut) {
+                        if let Err(err) = state.view.apply_project(project) {
+                            read_guard.finish(&mut state);
+                            return Err(err);
+                        }
+                        inner.publish(&mut state);
+                    }
+                    read_guard.finish(&mut state);
+                } else {
+                    read_guard.finish(&mut state);
+                    checked?;
+                }
+            }
+            Ok(response)
+        })
+    }
+
+    pub fn list_project_records(
+        &self,
+        filter: Option<v1::ProjectArchiveFilter>,
+        window: v1::Window,
+    ) -> Rpc<v1::ListProjectRecordsResponse> {
+        let mut window = window;
+        let target = window.target.get_or_insert_with(|| self.target());
+        if target.environment_id.is_empty() {
+            target.environment_id = self.inner.scope.environment_id.clone();
+        }
+        self.inner
+            .client
+            .list_project_records(list_project_records_request(window, filter))
+    }
+
+    pub fn refresh_projects(&self) -> Rpc<PagedList<v1::Project>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let read_guard = ProjectReadGuard::new(inner.clone());
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let (listed, at) = list_all_pages(
+                None,
+                |token, size| {
+                    client.list_project_records(list_project_records_request(
+                        window(token, size),
+                        Some(v1::ProjectArchiveFilter::All),
+                    ))
+                },
+                |r| (r.rows, r.page, r.at),
+            )
+            .await?;
+            Ok(inner.install_listed_projects(generation, listed, at, read_guard))
+        })
+    }
+
+    pub fn upsert_project(
+        &self,
+        project_id: Option<&str>,
+        name: impl Into<String>,
+        workspace_ref: Option<v1::Ref>,
+        settings: v1::ProjectSettings,
+        expected_revision: Option<u64>,
+    ) -> Rpc<v1::Receipt> {
+        let target = match project_id {
+            Some(id) => self.project_target(id),
+            None => self.target(),
+        };
+        let meta = self.meta(target, expected_revision.unwrap_or(0));
+        self.submit_built(Command::upsert_project(meta, name, workspace_ref, settings))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project(
+        &self,
+        project_id: &str,
+        name: Option<String>,
+        archived: Option<bool>,
+        set_icon: bool,
+        icon: Option<v1::ProjectIcon>,
+        favicon_path: Option<String>,
+        set_tracked_folders: bool,
+        tracked_folders: Vec<v1::TrackedFolder>,
+        expected_revision: Option<u64>,
+    ) -> Rpc<v1::Receipt> {
+        let built = require_text("project_id", project_id).and_then(|()| {
+            let meta = self.meta(
+                self.project_target(project_id),
+                expected_revision.unwrap_or(0),
+            );
+            Command::update_project(
+                meta,
+                name,
+                archived,
+                set_icon,
+                icon,
+                favicon_path,
+                set_tracked_folders,
+                tracked_folders,
+            )
+        });
+        self.submit_built(built)
+    }
+
+    pub fn get_project_favicon(&self, project_id: &str) -> Rpc<v1::GetProjectFaviconResponse> {
+        let request = get_project_favicon_request(self.project_target(project_id));
+        dispatch(request, |request| {
+            self.inner.client.get_project_favicon(request)
+        })
+    }
+
     pub fn upload_artifact(
         &self,
         media_type: &str,
@@ -6804,6 +7147,54 @@ impl Inner {
         result
     }
 
+    fn install_listed_projects(
+        &self,
+        generation: u64,
+        mut listed: PagedList<v1::Project>,
+        at: Option<v1::Cursor>,
+        mut read_guard: ProjectReadGuard,
+    ) -> PagedList<v1::Project> {
+        let mut state = self.state.lock();
+        read_guard.finish(&mut state);
+        if let Some(epoch) = at.as_ref().map(|c| c.stream_epoch.as_str()) {
+            state.table.observe_epoch(epoch);
+            state.project_sync.observe_epoch(epoch);
+        }
+        if !state.accept_generation("projects", generation) {
+            if !state.view.projects_hydrated {
+                state.view.projects_hydrated = true;
+                self.publish(&mut state);
+            }
+            listed.rows.retain(|row| check_row(row).is_ok());
+            return listed;
+        }
+        let listing_cut = at.as_ref().map_or(0, |c| c.cursor);
+        let replace = listed.complete && !state.has_newer_scoped("projects", generation);
+        let prune_floor = state.project_prune_floor(listing_cut);
+        let rows = {
+            let State {
+                view, project_sync, ..
+            } = &mut *state;
+            let rows = admit_rows(
+                std::mem::take(&mut listed.rows),
+                &mut view.rejected_malformed_events,
+            );
+            project_sync.reconcile_listing(
+                &mut view.projects,
+                rows.clone(),
+                listing_cut,
+                replace,
+                None,
+                prune_floor,
+            );
+            view.projects_hydrated = true;
+            rows
+        };
+        self.publish(&mut state);
+        listed.rows = rows;
+        listed
+    }
+
     /// Installs one listed Wave 4 collection unless a newer refresh of `key` landed; only a complete listing from the first page replaces it.
     fn install_listed<T: BoundedRow>(
         &self,
@@ -7044,7 +7435,7 @@ impl Inner {
                         .and_then(covers_scheduled_tasks)
                         .map(|s| s.map(str::to_owned));
                     for event in events {
-                        state.apply_event_at(event, Some(cursor));
+                        state.apply_event_at(event, cursor);
                     }
                     if let Some(scope) = sched_scope {
                         state
@@ -7111,9 +7502,12 @@ impl Inner {
             ]
             .iter()
             .all(|scope| scope.is_none());
+        let mut read_guard = matches!(spec.collection, Collection::All | Collection::Projects)
+            .then(|| ProjectReadGuard::new(self.clone()));
         let loaded = match self.fetch(&spec, cut, epoch.clone()).await {
             Ok(loaded) => loaded,
             Err(_) => {
+                drop(read_guard);
                 let frame = self.state.lock().table.rebase(&interest_id);
                 if let Some(frame) = frame {
                     self.send(frame);
@@ -7123,10 +7517,14 @@ impl Inner {
         };
         let cursor = {
             let mut state = self.state.lock();
+            if let Some(guard) = read_guard.as_mut() {
+                guard.finish(&mut state);
+            }
             let (rows, at) = loaded;
             if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
                 state.table.observe_epoch(&ep);
                 state.scheduled_tasks_watermark.observe_epoch(&ep);
+                state.project_sync.observe_epoch(&ep);
             }
             let Some(SyncAction::Apply { cursor, events, .. }) =
                 state.table.snapshot_installed(&interest_id, generation)
@@ -7138,6 +7536,50 @@ impl Inner {
                     Loaded::Change(change) => {
                         let State { view, seen, .. } = &mut *state;
                         let _ = view.apply_change_with_seen(change, seen);
+                    }
+                    Loaded::Projects {
+                        rows,
+                        complete,
+                        cut: listing_cut,
+                        scoped_project_id,
+                    } => {
+                        let accepted = match &scoped_project_id {
+                            Some(pid) => state.accept_scope("projects", pid, generation_fetch),
+                            None => state.accept_listing(
+                                "projects",
+                                &interest_id,
+                                unscoped,
+                                generation_fetch,
+                            ),
+                        };
+                        if accepted {
+                            let replace = complete
+                                && match &scoped_project_id {
+                                    Some(_) => spec.filter.is_empty(),
+                                    None => {
+                                        unscoped
+                                            && !state.has_newer_scoped("projects", generation_fetch)
+                                    }
+                                };
+                            let prune_floor = state.project_prune_floor(listing_cut);
+                            let State {
+                                view, project_sync, ..
+                            } = &mut *state;
+                            let admitted = admit_rows(rows, &mut view.rejected_malformed_events);
+                            project_sync.reconcile_listing(
+                                &mut view.projects,
+                                admitted,
+                                listing_cut,
+                                replace,
+                                scoped_project_id.as_deref(),
+                                prune_floor,
+                            );
+                            if scoped_project_id.is_none() {
+                                view.projects_hydrated = true;
+                            }
+                        } else if scoped_project_id.is_none() {
+                            state.view.projects_hydrated = true;
+                        }
                     }
                     Loaded::Policy(policy) => {
                         let (id, rev) = (rid(&policy.r#ref).to_owned(), rrev(&policy.r#ref));
@@ -7327,7 +7769,7 @@ impl Inner {
                 }
             }
             for event in events {
-                state.apply_event_at(event, Some(cursor));
+                state.apply_event_at(event, cursor);
             }
             if let Some(scope) = covers_scheduled_tasks(&spec) {
                 state
@@ -7368,11 +7810,22 @@ impl Inner {
             })
         };
         let fwd = || window(v1::Direction::Forward);
+        let project_scope = scope_of(target.project_id.as_deref());
         let client = &self.client;
         let mut rows = Vec::new();
         let mut at = None;
         let collections: Vec<Collection> = match spec.collection {
+            Collection::All if project_scope.is_some() => vec![
+                Collection::Projects,
+                Collection::Missions,
+                Collection::Waves,
+                Collection::Requests,
+                Collection::Plan,
+                Collection::Prs,
+                Collection::Routing,
+            ],
             Collection::All => vec![
+                Collection::Projects,
                 Collection::Missions,
                 Collection::Waves,
                 Collection::Requests,
@@ -7387,49 +7840,96 @@ impl Inner {
         };
         for collection in collections {
             match collection {
+                Collection::Projects => {
+                    let first_at = Mutex::new(None);
+                    let res = collect_pages(
+                        MAX_LIST_PAGES,
+                        v1::Project::MAX_ROWS,
+                        None,
+                        |token, size| {
+                            let call = client.list_project_records(list_project_records_request(
+                                with_page(fwd(), token, size).unwrap_or_default(),
+                                Some(v1::ProjectArchiveFilter::All),
+                            ));
+                            let first_at = &first_at;
+                            async move {
+                                call.await.map(|r| {
+                                    if let Some(cursor) = r.at {
+                                        first_at.lock().get_or_insert(cursor);
+                                    }
+                                    (r.rows, r.page)
+                                })
+                            }
+                        },
+                    )
+                    .await;
+                    let listed = if spec.collection == Collection::All {
+                        optional(res)?
+                    } else {
+                        Some(res?)
+                    };
+                    if let Some(listed) = listed {
+                        let first_at = first_at.into_inner();
+                        let listing_cut = first_at.as_ref().map_or(cut, |c| c.cursor);
+                        at = first_at.or(at);
+                        rows.push(Loaded::Projects {
+                            rows: listed.rows,
+                            complete: listed.complete,
+                            cut: listing_cut,
+                            scoped_project_id: project_scope.clone(),
+                        });
+                    }
+                }
                 Collection::Missions => {
                     let r = client
                         .list_missions(v1::ListMissionsRequest { window: fwd() })
                         .await?;
-                    at = r.at;
+                    at = r.at.or(at);
                     rows.extend(
                         r.rows
                             .into_iter()
+                            .filter(|x| {
+                                project_scope
+                                    .as_deref()
+                                    .is_none_or(|pid| x.project_id == pid)
+                            })
                             .map(|x| Loaded::Change(Change::Mission(x))),
                     );
-                    if let Some(listed) = optional(
-                        collect_pages(
-                            MAX_LIST_PAGES,
-                            v1::ImportManifest::MAX_ROWS,
-                            None,
-                            |token, size| {
-                                let call = client.list_imports(v1::ListImportsRequest {
-                                    window: with_page(fwd(), token, size),
-                                });
-                                async move { call.await.map(|r| (r.rows, r.page)) }
-                            },
-                        )
-                        .await,
-                    )? {
-                        rows.push(Loaded::ImportManifests(listed.rows, listed.complete));
-                    }
-                    if let Some(listed) = optional(
-                        collect_pages(
-                            MAX_LIST_PAGES,
-                            v1::ThreadReadGrant::MAX_ROWS,
-                            None,
-                            |token, size| {
-                                let call = client.list_thread_read_grants(
-                                    list_thread_read_grants_request(
-                                        with_page(fwd(), token, size).unwrap_or_default(),
-                                    ),
-                                );
-                                async move { call.await.map(|r| (r.rows, r.page)) }
-                            },
-                        )
-                        .await,
-                    )? {
-                        rows.push(Loaded::ThreadReadGrants(listed.rows, listed.complete));
+                    if project_scope.is_none() {
+                        if let Some(listed) = optional(
+                            collect_pages(
+                                MAX_LIST_PAGES,
+                                v1::ImportManifest::MAX_ROWS,
+                                None,
+                                |token, size| {
+                                    let call = client.list_imports(v1::ListImportsRequest {
+                                        window: with_page(fwd(), token, size),
+                                    });
+                                    async move { call.await.map(|r| (r.rows, r.page)) }
+                                },
+                            )
+                            .await,
+                        )? {
+                            rows.push(Loaded::ImportManifests(listed.rows, listed.complete));
+                        }
+                        if let Some(listed) = optional(
+                            collect_pages(
+                                MAX_LIST_PAGES,
+                                v1::ThreadReadGrant::MAX_ROWS,
+                                None,
+                                |token, size| {
+                                    let call = client.list_thread_read_grants(
+                                        list_thread_read_grants_request(
+                                            with_page(fwd(), token, size).unwrap_or_default(),
+                                        ),
+                                    );
+                                    async move { call.await.map(|r| (r.rows, r.page)) }
+                                },
+                            )
+                            .await,
+                        )? {
+                            rows.push(Loaded::ThreadReadGrants(listed.rows, listed.complete));
+                        }
                     }
                 }
                 Collection::Agents => {
@@ -7530,19 +8030,21 @@ impl Inner {
                     );
                 }
                 Collection::Routing => {
-                    let r = client
-                        .list_accounts(v1::ListAccountsRequest {
-                            window: fwd(),
-                            harness_key: None,
-                            pool_key: None,
-                        })
-                        .await?;
-                    at = r.at;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::Account(x))),
-                    );
+                    if project_scope.is_none() {
+                        let r = client
+                            .list_accounts(v1::ListAccountsRequest {
+                                window: fwd(),
+                                harness_key: None,
+                                pool_key: None,
+                            })
+                            .await?;
+                        at = r.at.or(at);
+                        rows.extend(
+                            r.rows
+                                .into_iter()
+                                .map(|x| Loaded::Change(Change::Account(x))),
+                        );
+                    }
                     let r = client
                         .list_pins(v1::ListPinsRequest {
                             window: fwd(),
@@ -7550,77 +8052,84 @@ impl Inner {
                             agent_id: None,
                         })
                         .await?;
+                    at = r.at.or(at);
                     rows.extend(r.rows.into_iter().map(|x| Loaded::Change(Change::Pin(x))));
-                    let r = client
-                        .list_policies(v1::ListPoliciesRequest { window: fwd() })
-                        .await?;
-                    rows.extend(r.rows.into_iter().map(Loaded::Policy));
+                    if project_scope.is_none() {
+                        let r = client
+                            .list_policies(v1::ListPoliciesRequest { window: fwd() })
+                            .await?;
+                        rows.extend(r.rows.into_iter().map(Loaded::Policy));
+                    }
                     let r = client
                         .list_route_history(v1::ListRouteHistoryRequest {
                             window: fwd(),
                             agent_id: None,
                         })
                         .await?;
+                    at = r.at.or(at);
                     rows.extend(
                         r.rows
                             .into_iter()
                             .map(|x| Loaded::Change(Change::RouteEvent(x))),
                     );
-                    let r = client
-                        .list_quotas(v1::ListQuotasRequest {
-                            window: fwd(),
-                            account_key: String::new(),
-                        })
-                        .await?;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::QuotaWindow(x))),
-                    );
-                    let r = client
-                        .list_harnesses(v1::ListHarnessesRequest { window: fwd() })
-                        .await?;
-                    rows.extend(r.rows.into_iter().map(Loaded::Harness));
-                    let r = client
-                        .list_models(v1::ListModelsRequest {
-                            window: fwd(),
-                            harness_key: None,
-                        })
-                        .await?;
-                    rows.extend(r.rows.into_iter().map(Loaded::Model));
-                    let r = client
-                        .list_pools(v1::ListPoolsRequest {
-                            window: fwd(),
-                            harness_key: None,
-                        })
-                        .await?;
-                    rows.extend(r.rows.into_iter().map(Loaded::Pool));
-                    let usage = collect_pages(MAX_USAGE_PAGES, usize::MAX, None, |token, size| {
-                        let call = client.list_usage(v1::ListUsageRequest {
-                            window: with_page(fwd(), token, size),
-                            account_key: None,
-                        });
-                        async move { call.await.map(|r| (r.rows, r.page)) }
-                    })
-                    .await?;
-                    rows.extend(usage.rows.into_iter().map(Loaded::UsageSample));
-                    rows.push(Loaded::UsagePagesComplete(usage.complete));
-                    if let Some(listed) = optional(
-                        collect_pages(
-                            MAX_LIST_PAGES,
-                            v1::AccountSource::MAX_ROWS,
-                            None,
-                            |token, size| {
-                                let call =
-                                    client.list_account_sources(list_account_sources_request(
-                                        with_page(fwd(), token, size).unwrap_or_default(),
-                                    ));
+                    if project_scope.is_none() {
+                        let r = client
+                            .list_quotas(v1::ListQuotasRequest {
+                                window: fwd(),
+                                account_key: String::new(),
+                            })
+                            .await?;
+                        rows.extend(
+                            r.rows
+                                .into_iter()
+                                .map(|x| Loaded::Change(Change::QuotaWindow(x))),
+                        );
+                        let r = client
+                            .list_harnesses(v1::ListHarnessesRequest { window: fwd() })
+                            .await?;
+                        rows.extend(r.rows.into_iter().map(Loaded::Harness));
+                        let r = client
+                            .list_models(v1::ListModelsRequest {
+                                window: fwd(),
+                                harness_key: None,
+                            })
+                            .await?;
+                        rows.extend(r.rows.into_iter().map(Loaded::Model));
+                        let r = client
+                            .list_pools(v1::ListPoolsRequest {
+                                window: fwd(),
+                                harness_key: None,
+                            })
+                            .await?;
+                        rows.extend(r.rows.into_iter().map(Loaded::Pool));
+                        let usage =
+                            collect_pages(MAX_USAGE_PAGES, usize::MAX, None, |token, size| {
+                                let call = client.list_usage(v1::ListUsageRequest {
+                                    window: with_page(fwd(), token, size),
+                                    account_key: None,
+                                });
                                 async move { call.await.map(|r| (r.rows, r.page)) }
-                            },
-                        )
-                        .await,
-                    )? {
-                        rows.push(Loaded::AccountSources(listed.rows, listed.complete));
+                            })
+                            .await?;
+                        rows.extend(usage.rows.into_iter().map(Loaded::UsageSample));
+                        rows.push(Loaded::UsagePagesComplete(usage.complete));
+                        if let Some(listed) = optional(
+                            collect_pages(
+                                MAX_LIST_PAGES,
+                                v1::AccountSource::MAX_ROWS,
+                                None,
+                                |token, size| {
+                                    let call =
+                                        client.list_account_sources(list_account_sources_request(
+                                            with_page(fwd(), token, size).unwrap_or_default(),
+                                        ));
+                                    async move { call.await.map(|r| (r.rows, r.page)) }
+                                },
+                            )
+                            .await,
+                        )? {
+                            rows.push(Loaded::AccountSources(listed.rows, listed.complete));
+                        }
                     }
                 }
                 Collection::Environments => {
@@ -7891,6 +8400,8 @@ mod tests {
             refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
             scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
+            project_sync: crate::project_sync::ProjectSyncState::default(),
+            in_flight_project_reads: 0,
         };
         let summary = |cost| v1::MissionRoiSummary {
             observed_cost_micros: cost,
@@ -9071,6 +9582,8 @@ mod tests {
             refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
             scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
+            project_sync: crate::project_sync::ProjectSyncState::default(),
+            in_flight_project_reads: 0,
         };
         let older = state.begin_refresh();
         let newer = state.begin_refresh();
@@ -9359,6 +9872,8 @@ mod tests {
             refresh_scoped_latest: BTreeMap::new(),
             global_guide_invalidated_gen: 0,
             scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
+            project_sync: crate::project_sync::ProjectSyncState::default(),
+            in_flight_project_reads: 0,
         }
     }
 

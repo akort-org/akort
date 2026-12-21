@@ -34,6 +34,7 @@ use crate::harness::pool::{
     ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
     TurnRequest, claude_disallowed_tools_arg, redact_bearers, terminate_verified,
 };
+use crate::harness::workspace::ENV_FOLDERS_MANIFEST;
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::mcp::gateway::MCP_SOCKET_FILE;
@@ -1238,6 +1239,9 @@ fn build_sandbox_spec(
         sandbox = match name.as_str() {
             ENV_AGENT_TOKEN => sandbox.with_agent_bearer_token(value.clone()),
             ENV_CLAUDE_CONFIG_DIR => sandbox,
+            ENV_FOLDERS_MANIFEST => sandbox
+                .with_ro_state_file(value.clone())
+                .with_extra_env(name.clone(), value.clone()),
             _ => sandbox.with_extra_env(name.clone(), value.clone()),
         };
     }
@@ -3010,5 +3014,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn build_sandbox_spec_grants_ro_state_file_for_folders_manifest() {
+        let dir = TempDir::new("claude-manifest-sandbox");
+        let manifest = dir.0.join("launch_context/folders-a1.json");
+        let mut spec = LaunchSpec {
+            cwd: dir.0.clone(),
+            ..LaunchSpec::default()
+        };
+        spec.env.insert(
+            ENV_FOLDERS_MANIFEST.into(),
+            manifest.to_string_lossy().into_owned(),
+        );
+        let key = crate::harness::session_store::test_support::key("a1", "claude", "acct");
+        let sandbox = build_sandbox_spec(
+            &ClaudeConfig::default(),
+            &key,
+            &spec,
+            &dir.0.join("agent-sockets/a1"),
+            &dir.0.join("agent-sockets/a1/mcp.sock"),
+            &dir.0.join("agent-home/a1"),
+            None,
+        );
+        assert_eq!(sandbox.ro_state_files, vec![manifest.clone()]);
+        assert_eq!(
+            sandbox
+                .extra_env
+                .get(ENV_FOLDERS_MANIFEST)
+                .map(String::as_str),
+            Some(manifest.to_string_lossy().as_ref())
+        );
     }
 }

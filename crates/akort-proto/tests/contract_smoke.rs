@@ -8,8 +8,9 @@ use prost_types::{
     FileDescriptorSet,
 };
 
-const FILES: [&str; 15] = [
+const FILES: [&str; 16] = [
     "akort/v1/common.proto",
+    "akort/v1/project.proto",
     "akort/v1/mission.proto",
     "akort/v1/tree.proto",
     "akort/v1/plan.proto",
@@ -26,7 +27,8 @@ const FILES: [&str; 15] = [
     "akort/v1/schedule.proto",
 ];
 
-const SERVICES: [&str; 14] = [
+const SERVICES: [&str; 15] = [
+    "ProjectService",
     "MissionService",
     "TreeService",
     "PlanService",
@@ -119,7 +121,7 @@ fn assert_field(
 }
 
 #[test]
-fn descriptor_set_contains_exactly_the_fifteen_akort_files() {
+fn descriptor_set_contains_exactly_the_sixteen_akort_files() {
     let files = akort_files();
     let names: BTreeSet<&str> = files.iter().map(|file| file.name()).collect();
     assert_eq!(names, FILES.into_iter().collect());
@@ -149,7 +151,7 @@ fn descriptor_set_contains_exactly_the_fifteen_akort_files() {
 }
 
 #[test]
-fn exactly_fourteen_services_and_only_allowlisted_rpcs_stream() {
+fn exactly_fifteen_services_and_only_allowlisted_rpcs_stream() {
     let services: Vec<_> = akort_files()
         .into_iter()
         .flat_map(|file| file.service)
@@ -254,7 +256,7 @@ fn list_rpcs_follow_the_collection_rule() {
         assert_field(&response, "at", 3, Type::Message, Some(".akort.v1.Cursor"));
         checked += 1;
     }
-    assert_eq!(checked, 67, "windowed collection RPC inventory");
+    assert_eq!(checked, 68, "windowed collection RPC inventory");
 
     let page_request = message("PageRequest");
     assert_field(&page_request, "page_size", 1, Type::Uint32, None);
@@ -702,6 +704,7 @@ mod stubs {
     }
 
     service_stubs! {
+        project_service_client::ProjectServiceClient, project_service_server::ProjectServiceServer::ProjectService;
         mission_service_client::MissionServiceClient, mission_service_server::MissionServiceServer::MissionService;
         tree_service_client::TreeServiceClient, tree_service_server::TreeServiceServer::TreeService;
         plan_service_client::PlanServiceClient, plan_service_server::PlanServiceServer::PlanService;
@@ -2730,5 +2733,253 @@ fn scheduled_tasks_contract() {
             decoded.last_run_status,
         ),
         Ok(v1::ScheduledTaskRunStatus::Never)
+    );
+}
+
+#[test]
+fn project_service_and_multirepo_contract() {
+    for (method, input, output) in [
+        ("GetProject", "GetProjectRequest", "GetProjectResponse"),
+        (
+            "ListProjects",
+            "ListProjectRecordsRequest",
+            "ListProjectRecordsResponse",
+        ),
+        ("UpsertProject", "UpsertProjectRequest", "Receipt"),
+        ("UpdateProject", "UpdateProjectRequest", "Receipt"),
+        (
+            "GetProjectFavicon",
+            "GetProjectFaviconRequest",
+            "GetProjectFaviconResponse",
+        ),
+    ] {
+        assert_rpc("ProjectService", method, input, output);
+    }
+
+    assert_enum(
+        "ProjectArchiveFilter",
+        &[
+            "PROJECT_ARCHIVE_FILTER_ALL",
+            "PROJECT_ARCHIVE_FILTER_ACTIVE_ONLY",
+            "PROJECT_ARCHIVE_FILTER_ARCHIVED_ONLY",
+        ],
+    );
+
+    let project = message("Project");
+    assert_field(&project, "ref", 1, Type::Message, Some(".akort.v1.Ref"));
+    assert_field(&project, "name", 2, Type::String, None);
+    assert_field(
+        &project,
+        "workspace_ref",
+        3,
+        Type::Message,
+        Some(".akort.v1.Ref"),
+    );
+    assert_field(
+        &project,
+        "created_at",
+        4,
+        Type::Message,
+        Some(".google.protobuf.Timestamp"),
+    );
+    assert_field(
+        &project,
+        "settings",
+        5,
+        Type::Message,
+        Some(".akort.v1.ProjectSettings"),
+    );
+
+    let settings = message("ProjectSettings");
+    assert_field(
+        &settings,
+        "icon",
+        1,
+        Type::Message,
+        Some(".akort.v1.ProjectIcon"),
+    );
+    assert_field(&settings, "favicon_path", 2, Type::String, None);
+    assert_field(&settings, "archived", 3, Type::Bool, None);
+    assert_field(
+        &settings,
+        "tracked_folders",
+        4,
+        Type::Message,
+        Some(".akort.v1.TrackedFolder"),
+    );
+    assert_eq!(field(&settings, "tracked_folders").label(), Label::Repeated);
+
+    let icon = message("ProjectIcon");
+    assert_eq!(icon.oneof_decl.len(), 1);
+    assert_field(
+        &icon,
+        "lucide",
+        1,
+        Type::Message,
+        Some(".akort.v1.ProjectIconLucide"),
+    );
+    assert_field(
+        &icon,
+        "emoji",
+        2,
+        Type::Message,
+        Some(".akort.v1.ProjectIconEmoji"),
+    );
+    assert_field(
+        &icon,
+        "monogram",
+        3,
+        Type::Message,
+        Some(".akort.v1.ProjectIconMonogram"),
+    );
+
+    let lucide = message("ProjectIconLucide");
+    assert_field(&lucide, "name", 1, Type::String, None);
+    assert_field(&lucide, "color", 2, Type::String, None);
+
+    let emoji = message("ProjectIconEmoji");
+    assert_field(&emoji, "emoji", 1, Type::String, None);
+    assert_field(&emoji, "color", 2, Type::String, None);
+
+    let monogram = message("ProjectIconMonogram");
+    assert_field(&monogram, "text", 1, Type::String, None);
+    assert_field(&monogram, "color", 2, Type::String, None);
+
+    let folder = message("TrackedFolder");
+    assert_field(&folder, "path", 1, Type::String, None);
+    assert_field(&folder, "name", 2, Type::String, None);
+
+    let get_req = message("GetProjectRequest");
+    assert_field(
+        &get_req,
+        "target",
+        1,
+        Type::Message,
+        Some(".akort.v1.Target"),
+    );
+    let get_resp = message("GetProjectResponse");
+    assert_field(
+        &get_resp,
+        "project",
+        1,
+        Type::Message,
+        Some(".akort.v1.Project"),
+    );
+    assert_field(&get_resp, "at", 2, Type::Message, Some(".akort.v1.Cursor"));
+
+    let list_req = message("ListProjectRecordsRequest");
+    assert_field(
+        &list_req,
+        "window",
+        1,
+        Type::Message,
+        Some(".akort.v1.Window"),
+    );
+    assert_field(
+        &list_req,
+        "archive_filter",
+        2,
+        Type::Enum,
+        Some(".akort.v1.ProjectArchiveFilter"),
+    );
+    assert!(field(&list_req, "archive_filter").proto3_optional());
+
+    let upsert = message("UpsertProjectRequest");
+    assert_field(
+        &upsert,
+        "meta",
+        1,
+        Type::Message,
+        Some(".akort.v1.CommandMeta"),
+    );
+    assert_field(&upsert, "name", 2, Type::String, None);
+    assert_field(
+        &upsert,
+        "workspace_ref",
+        3,
+        Type::Message,
+        Some(".akort.v1.Ref"),
+    );
+    assert_field(
+        &upsert,
+        "settings",
+        4,
+        Type::Message,
+        Some(".akort.v1.ProjectSettings"),
+    );
+
+    let update = message("UpdateProjectRequest");
+    assert_field(
+        &update,
+        "meta",
+        1,
+        Type::Message,
+        Some(".akort.v1.CommandMeta"),
+    );
+    assert_field(&update, "name", 2, Type::String, None);
+    assert!(field(&update, "name").proto3_optional());
+    assert_field(&update, "archived", 3, Type::Bool, None);
+    assert!(field(&update, "archived").proto3_optional());
+    assert_field(&update, "set_icon", 4, Type::Bool, None);
+    assert_field(
+        &update,
+        "icon",
+        5,
+        Type::Message,
+        Some(".akort.v1.ProjectIcon"),
+    );
+    assert_field(&update, "favicon_path", 6, Type::String, None);
+    assert!(field(&update, "favicon_path").proto3_optional());
+    assert_field(&update, "set_tracked_folders", 7, Type::Bool, None);
+    assert_field(
+        &update,
+        "tracked_folders",
+        8,
+        Type::Message,
+        Some(".akort.v1.TrackedFolder"),
+    );
+    assert_eq!(field(&update, "tracked_folders").label(), Label::Repeated);
+
+    let fav_req = message("GetProjectFaviconRequest");
+    assert_field(
+        &fav_req,
+        "target",
+        1,
+        Type::Message,
+        Some(".akort.v1.Target"),
+    );
+    let fav_resp = message("GetProjectFaviconResponse");
+    assert_field(&fav_resp, "found", 1, Type::Bool, None);
+    assert_field(&fav_resp, "data", 2, Type::Bytes, None);
+    assert_field(&fav_resp, "media_type", 3, Type::String, None);
+    assert_field(&fav_resp, "resolved_path", 4, Type::String, None);
+    assert_field(&fav_resp, "sha256", 5, Type::String, None);
+
+    let event = message("Event");
+    assert_field(
+        &event,
+        "project",
+        25,
+        Type::Message,
+        Some(".akort.v1.Project"),
+    );
+
+    let mission = message("Mission");
+    assert_field(&mission, "title_locked_by_user", 11, Type::Bool, None);
+    assert_field(
+        &mission,
+        "last_title_regeneration_at_ms",
+        12,
+        Type::Uint64,
+        None,
+    );
+    assert_field(&mission, "target_folders", 13, Type::String, None);
+    assert_eq!(field(&mission, "target_folders").label(), Label::Repeated);
+
+    let create_mission = message("CreateMissionRequest");
+    assert_field(&create_mission, "target_folders", 9, Type::String, None);
+    assert_eq!(
+        field(&create_mission, "target_folders").label(),
+        Label::Repeated
     );
 }

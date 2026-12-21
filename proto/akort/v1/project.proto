@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+service ProjectService {
+  rpc GetProject(GetProjectRequest) returns (GetProjectResponse);
+  rpc ListProjects(ListProjectRecordsRequest) returns (ListProjectRecordsResponse);
+  rpc UpsertProject(UpsertProjectRequest) returns (Receipt);
+  rpc UpdateProject(UpdateProjectRequest) returns (Receipt);
+  rpc GetProjectFavicon(GetProjectFaviconRequest) returns (GetProjectFaviconResponse);
+}
+
+enum ProjectArchiveFilter {
+  PROJECT_ARCHIVE_FILTER_ALL = 0;
+  PROJECT_ARCHIVE_FILTER_ACTIVE_ONLY = 1;
+  PROJECT_ARCHIVE_FILTER_ARCHIVED_ONLY = 2;
+}
+
+message ProjectIconLucide {
+  string name = 1;
+  string color = 2;
+}
+
+message ProjectIconEmoji {
+  string emoji = 1;
+  string color = 2;
+}
+
+message ProjectIconMonogram {
+  string text = 1;
+  string color = 2;
+}
+
+message ProjectIcon {
+  oneof kind {
+    ProjectIconLucide lucide = 1;
+    ProjectIconEmoji emoji = 2;
+    ProjectIconMonogram monogram = 3;
+  }
+}
+
+message TrackedFolder {
+  string path = 1;
+  string name = 2;
+}
+
+message ProjectSettings {
+  ProjectIcon icon = 1;
+  string favicon_path = 2;
+  bool archived = 3;
+  repeated TrackedFolder tracked_folders = 4;
+}
+
+message Project {
+  Ref ref = 1;
+  string name = 2;
+  Ref workspace_ref = 3;
+  google.protobuf.Timestamp created_at = 4;
+  ProjectSettings settings = 5;
+}
+
+message GetProjectRequest {
+  Target target = 1;
+}
+
+message GetProjectResponse {
+  Project project = 1;
+  Cursor at = 2;
+}
+
+message ListProjectRecordsRequest {
+  Window window = 1;
+  optional ProjectArchiveFilter archive_filter = 2;
+}
+
+message ListProjectRecordsResponse {
+  repeated Project rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message UpsertProjectRequest {
+  CommandMeta meta = 1;
+  string name = 2;
+  Ref workspace_ref = 3;
+  ProjectSettings settings = 4;
+}
+
+message UpdateProjectRequest {
+  CommandMeta meta = 1;
+  optional string name = 2;
+  optional bool archived = 3;
+  bool set_icon = 4;
+  ProjectIcon icon = 5;
+  optional string favicon_path = 6;
+  bool set_tracked_folders = 7;
+  repeated TrackedFolder tracked_folders = 8;
+}
+
+message GetProjectFaviconRequest {
+  Target target = 1;
+}
+
+message GetProjectFaviconResponse {
+  bool found = 1;
+  bytes data = 2;
+  string media_type = 3;
+  string resolved_path = 4;
+  string sha256 = 5;
+}

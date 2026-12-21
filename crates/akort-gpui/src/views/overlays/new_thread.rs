@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use gpui::{
@@ -8,14 +7,18 @@ use gpui::{
 };
 
 use crate::components;
+use crate::favicon_cache::{FaviconCache, favicon_cache_key};
 use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
+use crate::project_icon::{project_wants_favicon, render_project_icon};
 use crate::session::{DesktopSession, resolve_agent_route_view};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
 use crate::v1;
 use crate::views::shortcuts::shift_chord;
 
+use super::folder_picker;
+pub use super::folder_picker::{ProjectChoice, available_projects};
 use super::{
     AutoFocusSlot, OverlayUiStore, auto_focus_hook, overlay_keycap, project_display_name,
     top_highlight_seam,
@@ -29,22 +32,18 @@ pub(super) struct NewThreadState {
     pub(super) was_open: bool,
     pub(super) last_open_seq: u64,
     pub(super) pending_focus: bool,
-    pub(super) project_index: usize,
+    pub(super) selected_project_id: Option<String>,
     pub(super) worktree_index: usize,
     pub(super) env_index: usize,
     pub(super) route_index: usize,
+    pub(super) selected_folders: Vec<String>,
+    pub(super) error: Option<String>,
     pub(super) open_gen: u64,
     pub(super) sub: Option<(EntityId, Subscription)>,
 }
 
 pub(super) fn should_clear_new_thread_prompt(current_prompt: &str, submitted_prompt: &str) -> bool {
     current_prompt == submitted_prompt
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ProjectChoice {
-    pub(super) id: String,
-    pub(super) label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,46 +64,56 @@ pub(super) struct StartingRouteChoice {
     pub(super) route: Option<v1::RouteTarget>,
 }
 
-pub(super) fn available_projects(session: &DesktopSession) -> Vec<ProjectChoice> {
-    let active_project = session
-        .active_mission()
-        .map(|m| m.project_id.as_str())
-        .filter(|id| !id.is_empty());
+pub fn selected_new_thread_project_id(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> String {
+    let session_id = cx.entity_id();
+    let pinned = cx
+        .default_global::<OverlayUiStore>()
+        .sessions
+        .entry(session_id)
+        .or_default()
+        .new_thread
+        .selected_project_id
+        .clone();
+    pinned.unwrap_or_else(|| {
+        available_projects(session)
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_default()
+    })
+}
 
-    let mut ids: BTreeSet<String> = session
-        .snapshot
-        .missions
-        .values()
-        .map(|m| m.project_id.clone())
-        .filter(|id| !id.is_empty())
-        .collect();
+pub fn selected_new_thread_folders(cx: &mut Context<DesktopSession>) -> Vec<String> {
+    let session_id = cx.entity_id();
+    cx.default_global::<OverlayUiStore>()
+        .sessions
+        .entry(session_id)
+        .or_default()
+        .new_thread
+        .selected_folders
+        .clone()
+}
 
-    let mut choices = Vec::new();
-    if let Some(active) = active_project
-        && ids.remove(active)
-    {
-        choices.push(ProjectChoice {
-            id: active.to_owned(),
-            label: project_display_name(active),
-        });
-    }
-    let mut rest: Vec<ProjectChoice> = ids
-        .into_iter()
-        .map(|id| ProjectChoice {
-            label: project_display_name(&id),
-            id,
-        })
-        .collect();
-    rest.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
-    choices.extend(rest);
+pub fn new_thread_error(cx: &mut Context<DesktopSession>) -> Option<String> {
+    let session_id = cx.entity_id();
+    cx.default_global::<OverlayUiStore>()
+        .sessions
+        .entry(session_id)
+        .or_default()
+        .new_thread
+        .error
+        .clone()
+}
 
-    if choices.is_empty() {
-        choices.push(ProjectChoice {
-            id: "proj-default".to_owned(),
-            label: "Workspace".to_owned(),
-        });
-    }
-    choices
+pub fn toggle_new_thread_folder(folder_path: &str, cx: &mut Context<DesktopSession>) {
+    let session_id = cx.entity_id();
+    let store = cx.default_global::<OverlayUiStore>();
+    let st = &mut store.sessions.entry(session_id).or_default().new_thread;
+    folder_picker::toggle_folder_selection(&mut st.selected_folders, folder_path);
+    st.error = None;
+    cx.notify();
 }
 
 pub(super) fn available_worktrees(_session: &DesktopSession) -> Vec<WorktreeChoice> {
@@ -319,18 +328,52 @@ pub(super) fn sync_new_thread_lifecycle(
     };
     let current_open_seq = session.new_thread_open_seq();
 
-    if session.new_thread_popover_open && (!was_open || last_open_seq != current_open_seq) {
-        input.update(cx, |i, cx| i.sync_external("", cx));
+    let opening =
+        session.new_thread_popover_open && (!was_open || last_open_seq != current_open_seq);
+    let initial_override =
+        session.new_thread_popover_open && session.new_thread_initial_project_id.is_some();
+
+    if opening || initial_override {
+        let projects = available_projects(session);
+        let requested_id = session
+            .new_thread_initial_project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if session.new_thread_initial_project_id.is_some() {
+            let session_weak = cx.weak_entity();
+            let expected_seq = current_open_seq;
+            cx.defer(move |cx| {
+                let _ = session_weak.update(cx, |s, _| {
+                    if s.new_thread_open_seq() == expected_seq {
+                        s.new_thread_initial_project_id = None;
+                    }
+                });
+            });
+        }
+        if opening {
+            input.update(cx, |i, cx| i.sync_external("", cx));
+        }
         let store = cx.default_global::<OverlayUiStore>();
         let state = &mut store.sessions.entry(session_id).or_default().new_thread;
-        state.was_open = true;
-        state.last_open_seq = current_open_seq;
-        state.pending_focus = true;
-        state.project_index = 0;
-        state.worktree_index = 0;
-        state.env_index = 0;
-        state.route_index = 0;
-        state.open_gen = state.open_gen.wrapping_add(1);
+        if opening {
+            state.was_open = true;
+            state.last_open_seq = current_open_seq;
+            state.pending_focus = true;
+            state.selected_project_id =
+                requested_id.or_else(|| projects.first().map(|p| p.id.clone()));
+            state.worktree_index = 0;
+            state.env_index = 0;
+            state.route_index = 0;
+            state.selected_folders.clear();
+            state.error = None;
+            state.open_gen = state.open_gen.wrapping_add(1);
+        } else if let Some(pid) = requested_id {
+            state.selected_project_id = Some(pid);
+            state.selected_folders.clear();
+            state.error = None;
+        }
     } else if !session.new_thread_popover_open && was_open {
         input.update(cx, |i, cx| i.sync_external("", cx));
         let store = cx.default_global::<OverlayUiStore>();
@@ -338,10 +381,13 @@ pub(super) fn sync_new_thread_lifecycle(
         state.was_open = false;
         state.last_open_seq = current_open_seq;
         state.pending_focus = false;
+        state.selected_project_id = None;
+        state.selected_folders.clear();
+        state.error = None;
     }
 }
 
-pub(super) fn submit_new_thread(
+pub fn submit_new_thread(
     session: &mut DesktopSession,
     prompt: String,
     cx: &mut Context<DesktopSession>,
@@ -350,34 +396,62 @@ pub(super) fn submit_new_thread(
         return;
     }
     let session_id = cx.entity_id();
-    let (project_idx, worktree_idx, env_idx, route_idx, submit_open_gen) = {
+    let (selected_project_id, worktree_idx, env_idx, route_idx, selected_folders, submit_open_gen) = {
         let store = cx.default_global::<OverlayUiStore>();
         let st = &store.sessions.entry(session_id).or_default().new_thread;
         (
-            st.project_index,
+            st.selected_project_id.clone(),
             st.worktree_index,
             st.env_index,
             st.route_index,
+            st.selected_folders.clone(),
             st.open_gen,
         )
     };
     let projects = available_projects(session);
+    let (project, target_folders) = match folder_picker::validate_submission_selection(
+        &projects,
+        selected_project_id.as_deref(),
+        &selected_folders,
+    ) {
+        Ok(valid) => valid,
+        Err(msg) => {
+            let store = cx.default_global::<OverlayUiStore>();
+            store
+                .sessions
+                .entry(session_id)
+                .or_default()
+                .new_thread
+                .error = Some(msg);
+            cx.notify();
+            return;
+        }
+    };
     let worktrees = available_worktrees(session);
     let envs = available_environments(session);
-    let project = &projects[project_idx % projects.len()];
     let worktree = &worktrees[worktree_idx % worktrees.len()];
     let env = &envs[env_idx % envs.len()];
     let routes = available_starting_routes(session, &env.id);
     let route = routes[route_idx % routes.len()].route.clone();
+    {
+        let store = cx.default_global::<OverlayUiStore>();
+        store
+            .sessions
+            .entry(session_id)
+            .or_default()
+            .new_thread
+            .error = None;
+    }
 
     let input_for_cb = new_thread_input(cx);
     let visible_draft_at_submit = input_for_cb.read(cx).text().to_owned();
-    session.create_thread_with_callback(
+    session.create_thread_with_folders_and_callback(
         project.id.clone(),
         worktree.policy,
         env.id.clone(),
         prompt,
         route,
+        target_folders,
         cx,
         move |belongs_to_open, cx| {
             if !belongs_to_open {
@@ -403,6 +477,9 @@ pub(super) fn submit_new_thread(
             let st = &mut store.sessions.entry(session_id).or_default().new_thread;
             st.was_open = false;
             st.pending_focus = false;
+            st.selected_project_id = None;
+            st.selected_folders.clear();
+            st.error = None;
             true
         },
     );
@@ -419,14 +496,24 @@ pub(super) fn render_new_thread_popover(
     let input_focus = input.focus_handle(cx);
     let prompt_empty = input.read(cx).text().trim().is_empty();
 
-    let (project_idx, worktree_idx, env_idx, route_idx, open_gen) = {
+    let (
+        selected_project_id,
+        worktree_idx,
+        env_idx,
+        route_idx,
+        selected_folders,
+        inline_error,
+        open_gen,
+    ) = {
         let store = cx.default_global::<OverlayUiStore>();
         let st = &store.sessions.entry(session_id).or_default().new_thread;
         (
-            st.project_index,
+            st.selected_project_id.clone(),
             st.worktree_index,
             st.env_index,
             st.route_index,
+            st.selected_folders.clone(),
+            st.error.clone(),
             st.open_gen,
         )
     };
@@ -434,13 +521,37 @@ pub(super) fn render_new_thread_popover(
     let projects = available_projects(session);
     let worktrees = available_worktrees(session);
     let envs = available_environments(session);
-    let project = &projects[project_idx % projects.len()];
+    let project =
+        folder_picker::resolve_selected_project(&projects, selected_project_id.as_deref());
     let worktree = &worktrees[worktree_idx % worktrees.len()];
     let env = &envs[env_idx % envs.len()];
     let routes = available_starting_routes(session, &env.id);
     let starting_route = &routes[route_idx % routes.len()];
 
-    let project_count = projects.len();
+    let (project_label, project_icon_tile) = if let Some(proj) = project {
+        let favicon = if project_wants_favicon(proj.settings.as_ref()) {
+            let path = proj
+                .settings
+                .as_ref()
+                .map_or("", |s| s.favicon_path.as_str());
+            let key = favicon_cache_key(proj.revision, path);
+            FaviconCache::ensure_loaded(&proj.id, &key, session, cx)
+        } else {
+            None
+        };
+        (
+            proj.label.clone(),
+            render_project_icon(&proj.label, proj.settings.as_ref(), favicon, 16.0)
+                .into_any_element(),
+        )
+    } else {
+        (
+            "Project unavailable — pick an active project".to_owned(),
+            components::icon("triangle-alert", 13.0, theme::DANGER).into_any_element(),
+        )
+    };
+
+    let next_pid = folder_picker::next_project_id(&projects, selected_project_id.as_deref());
     let worktree_count = worktrees.len();
     let env_count = envs.len();
     let route_count = routes.len();
@@ -470,20 +581,67 @@ pub(super) fn render_new_thread_popover(
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    chip_button(
-                        "new-thread-project-chip",
-                        "folder-git-2",
-                        project.label.clone(),
-                        bump,
-                    )
-                    .tooltip(components::text_tooltip("Click to switch project"))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        let store = cx.default_global::<OverlayUiStore>();
-                        let st = &mut store.sessions.entry(session_id).or_default().new_thread;
-                        st.project_index = (st.project_index + 1) % project_count.max(1);
-                        cx.notify();
-                    })),
+                    div()
+                        .id("new-thread-project-chip")
+                        .debug_selector(|| "new-thread-project-chip".to_owned())
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(24.0))
+                        .pl(px(4.0))
+                        .pr(px(8.0))
+                        .rounded_full()
+                        .bg(if project.is_some() {
+                            theme::PANEL
+                        } else {
+                            theme::STATUS_RED
+                        })
+                        .border_1()
+                        .border_color(if project.is_some() {
+                            theme::CARD_EDGE.hsla()
+                        } else {
+                            theme::DANGER.alpha(0.55)
+                        })
+                        .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
+                        .cursor_pointer()
+                        .tooltip(components::text_tooltip(if project.is_some() {
+                            "Click to switch project".to_owned()
+                        } else {
+                            selected_project_id
+                                .as_deref()
+                                .map(|id| {
+                                    format!(
+                                        "{} is unavailable — click to pick an active project",
+                                        project_display_name(id)
+                                    )
+                                })
+                                .unwrap_or_else(|| "Click to pick an active project".to_owned())
+                        }))
+                        .child(project_icon_tile)
+                        .child(
+                            components::text(
+                                theme::size::CHROME_SMALL + bump,
+                                if project.is_some() {
+                                    theme::INK
+                                } else {
+                                    theme::DANGER
+                                },
+                                project_label,
+                            )
+                            .font_weight(FontWeight::MEDIUM),
+                        )
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            s.new_thread_initial_project_id = None;
+                            let store = cx.default_global::<OverlayUiStore>();
+                            let st = &mut store.sessions.entry(session_id).or_default().new_thread;
+                            st.selected_project_id = next_pid.clone();
+                            st.selected_folders.clear();
+                            st.error = None;
+                            cx.notify();
+                        })),
                 )
                 .child(
                     chip_button(
@@ -699,7 +857,7 @@ pub(super) fn render_new_thread_popover(
                 .into_any_element()
         });
 
-    let card = components::l5_surface()
+    let mut card = components::l5_surface()
         .id("new-thread-card")
         .w(px(card_w))
         .occlude()
@@ -714,10 +872,23 @@ pub(super) fn render_new_thread_popover(
             AutoFocusSlot::NewThread,
         ))
         .child(top_highlight_seam())
-        .child(chip_row)
-        .child(prompt_box)
-        .child(route_row)
-        .child(footer);
+        .child(chip_row);
+    if let Some(proj) = project
+        && !proj.tracked_folders.is_empty()
+    {
+        card = card.child(folder_picker::render_folder_picker(
+            session_id,
+            &proj.tracked_folders,
+            &selected_folders,
+            bump,
+            cx,
+        ));
+    }
+    card = card.child(prompt_box).child(route_row);
+    if let Some(err) = inline_error {
+        card = card.child(folder_picker::render_inline_error(err, bump));
+    }
+    let card = card.child(footer);
 
     let animated_card = if cx.reduce_motion() {
         card.into_any_element()

@@ -5,6 +5,7 @@ package akort.v1;
 import "akort/v1/artifact.proto";
 import "akort/v1/browser.proto";
 import "akort/v1/common.proto";
+import "akort/v1/project.proto";
 import "akort/v1/routing.proto";
 import "akort/v1/tree.proto";
 import "google/protobuf/timestamp.proto";
@@ -170,13 +171,6 @@ enum PermissionScope {
   PERMISSION_SCOPE_MISSION = 2;
 }
 
-message Project {
-  Ref ref = 1;
-  string name = 2;
-  Ref workspace_ref = 3;
-  google.protobuf.Timestamp created_at = 4;
-}
-
 message ImportManifest {
   Ref ref = 1;
   Ref source_ref = 2;
@@ -223,6 +217,7 @@ message Mission {
   bool archived = 10;
   bool title_locked_by_user = 11;
   uint64 last_title_regeneration_at_ms = 12;
+  repeated string target_folders = 13;
 }
 
 message Wave {
@@ -724,6 +719,7 @@ message CreateMissionRequest {
   optional WorktreePolicy worktree_policy = 6;
   optional string title = 7;
   RouteTarget initial_route = 8;
+  repeated string target_folders = 9;
 }
 
 message ArchiveMissionRequest {

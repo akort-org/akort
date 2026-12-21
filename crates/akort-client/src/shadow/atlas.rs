@@ -302,10 +302,11 @@ fn seed_projects_and_agents(world: &mut World) {
         world.projects.insert(
             id.to_owned(),
             v1::Project {
-                r#ref: Some(rref("project", id, 1, ENV_LOCAL)),
+                r#ref: Some(rref("projects", id, 1, ENV_LOCAL)),
                 name: name.to_owned(),
                 workspace_ref: Some(rref("workspace", workspace, 1, ENV_LOCAL)),
                 created_at: ts(at(7, 30)),
+                settings: None,
             },
         );
         world.labels.insert(id.to_owned(), name.to_owned());
@@ -692,6 +693,7 @@ fn seed_mission_records(world: &mut World) {
                     archived: false,
                     title_locked_by_user: false,
                     last_title_regeneration_at_ms: 0,
+                    target_folders: Vec::new(),
                 },
                 owner_epoch: 1,
                 execution_environment_id: env.to_owned(),

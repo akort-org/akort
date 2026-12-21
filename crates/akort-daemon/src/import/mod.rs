@@ -36,7 +36,7 @@ use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
 #[cfg(test)]
 pub(crate) use source::hooks;
 use source::{MigrationMcpTransport, MigrationPlan, Scan, ScannedItem, SourceKind};
-pub use source::{Uncontained, contained_path, contained_repo};
+pub use source::{Uncontained, contained_path, contained_repo, strip_windows_verbatim};
 use store::{ImportRecord, ImportRow, State};
 pub use store::{list_items, list_items_with_cut, list_manifests, list_manifests_with_cut};
 
@@ -719,13 +719,14 @@ fn ensure_fallback_project(
             return project_id.clone();
         }
     }
-    let id = tx.next_id("project");
+    let id = crate::projects::next_project_id(tx);
     let project_ref = tx.make_ref(PROJECTS, &id, 1);
     tx.put(v1::Project {
         r#ref: Some(project_ref.clone()),
         name: fallback_name,
         workspace_ref: Some(tx.make_ref(IMPORTED_WORKSPACE_KIND, &fallback_workspace_id, 0)),
         created_at: Some(ts(tx.now)),
+        settings: None,
     });
     created.push(project_ref.clone());
     created_projects.push(project_ref);
@@ -788,7 +789,7 @@ fn commit_snapshot(
                     Some(v1::ImportItemDisposition::Imported as i32);
                 continue;
             }
-            let id = tx.next_id("project");
+            let id = crate::projects::next_project_id(tx);
             let name = if proj.title.trim().is_empty() {
                 proj.project_key.clone()
             } else {
@@ -811,15 +812,16 @@ fn commit_snapshot(
                 None => (tx.make_ref(IMPORTED_WORKSPACE_KIND, &name, 0), None),
             };
             let project_ref = tx.make_ref(PROJECTS, &id, 1);
+            if let Some(canonical) = bind_target {
+                bind_repo(tx, &id, &canonical)?;
+            }
             tx.put(v1::Project {
                 r#ref: Some(project_ref.clone()),
                 name,
                 workspace_ref: Some(workspace_ref),
                 created_at: Some(ts(tx.now)),
+                settings: None,
             });
-            if let Some(canonical) = bind_target {
-                bind_repo(tx, &id, &canonical)?;
-            }
             row.record.created.push(project_ref.clone());
             created_projects.push(project_ref.clone());
             project_ids.insert(proj.project_key.clone(), id);
@@ -879,6 +881,59 @@ fn commit_snapshot(
         let root_id = tx.next_id("agent");
         let root_thread_id = format!("thread-{root_id}");
         let stages = tx.make_ref("stages", "guided", 1);
+        let owner_env = tx.env.to_owned();
+        tx.internal().missions.insert(
+            mission_id.clone(),
+            MissionMeta {
+                owner_epoch: 1,
+                owner_environment_id: owner_env,
+                checkpoint: None,
+                runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
+                target_folders: Vec::new(),
+                ..Default::default()
+            },
+        );
+        write_migrated_thread_meta(
+            tx.sql(),
+            &root_id,
+            &MigratedThreadMeta {
+                source_flavor: row.kind.as_str().to_owned(),
+                source_thread_id: thread.thread_id.clone(),
+                source_provider: thread.provider.clone(),
+                source_model: thread.model.clone(),
+                native_session_id: thread.native_session_id.clone(),
+                imported_through_ordinal: loaded.turns.len() as u64,
+            },
+        )
+        .map_err(|_| unsupported())?;
+
+        let title_scrub = source::scrub_session_text(&thread.title);
+        let scrubbed_title = if !title_scrub.fully_scrubbed {
+            "[Redacted title]".to_owned()
+        } else if title_scrub.text.trim().is_empty() {
+            thread.thread_id.clone()
+        } else {
+            title_scrub.text
+        };
+        let counts = v1::AgentCounts {
+            waiting: 1,
+            ..Default::default()
+        };
+        let mission_ref = tx.make_ref(MISSIONS, &mission_id, 1);
+        // Emit the mission before its child agent and transcript so event_scope resolves project_id on them.
+        tx.put(v1::Mission {
+            r#ref: Some(mission_ref.clone()),
+            project_id,
+            root_id: root_id.clone(),
+            title: scrubbed_title,
+            stage_ref: Some(stages.clone()),
+            pause_phase: Some(v1::PausePhase::Live as i32),
+            counts: Some(counts),
+            request_count: 0,
+            archived: thread.archived,
+            ..Default::default()
+        });
+
         tx.internal().agents.insert(
             root_id.clone(),
             AgentMeta {
@@ -896,7 +951,7 @@ fn commit_snapshot(
             title: "Coordinator".to_owned(),
             role_key: "coordinator".to_owned(),
             state: Some(v1::AgentState::Waiting as i32),
-            stage_ref: Some(stages.clone()),
+            stage_ref: Some(stages),
             execution_environment_id: tx.env.to_owned(),
             ..Default::default()
         });
@@ -945,54 +1000,6 @@ fn commit_snapshot(
             });
             row.record.created.push(item_ref);
         }
-
-        let owner_env = tx.env.to_owned();
-        tx.internal().missions.insert(
-            mission_id.clone(),
-            MissionMeta {
-                owner_epoch: 1,
-                owner_environment_id: owner_env,
-                checkpoint: None,
-                runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
-                ..Default::default()
-            },
-        );
-        write_migrated_thread_meta(
-            tx.sql(),
-            &root_id,
-            &MigratedThreadMeta {
-                source_flavor: row.kind.as_str().to_owned(),
-                source_thread_id: thread.thread_id.clone(),
-                source_provider: thread.provider.clone(),
-                source_model: thread.model.clone(),
-                native_session_id: thread.native_session_id.clone(),
-                imported_through_ordinal: loaded.turns.len() as u64,
-            },
-        )
-        .map_err(|_| unsupported())?;
-
-        let title_scrub = source::scrub_session_text(&thread.title);
-        let scrubbed_title = if !title_scrub.fully_scrubbed {
-            "[Redacted title]".to_owned()
-        } else if title_scrub.text.trim().is_empty() {
-            thread.thread_id.clone()
-        } else {
-            title_scrub.text
-        };
-        let counts = tx.state().agent_counts(&mission_id);
-        let mission_ref = tx.make_ref(MISSIONS, &mission_id, 1);
-        tx.put(v1::Mission {
-            r#ref: Some(mission_ref.clone()),
-            project_id,
-            root_id: root_id.clone(),
-            title: scrubbed_title,
-            stage_ref: Some(stages),
-            pause_phase: Some(v1::PausePhase::Live as i32),
-            counts: Some(counts),
-            request_count: 0,
-            archived: thread.archived,
-            ..Default::default()
-        });
 
         row.record.created.push(agent_ref);
         row.record.created.push(mission_ref.clone());
@@ -1174,6 +1181,8 @@ pub(crate) fn remove_import(tx: &mut Tx, request: &v1::RemoveImportRequest) -> D
             {
                 unbind_repo(tx, &created.id)?;
             }
+            crate::projects::delete_project_settings(tx.sql(), &created.id)
+                .map_err(|_| unsupported())?;
             tx.remove::<v1::Project>(&created.id);
         }
     }
@@ -1571,20 +1580,21 @@ fn has_copy(tx: &Tx, kind: SourceKind, path: &str) -> Result<bool, Rejection> {
 
 /// A project whose workspace is its repo binding, so docs, verify and launches all resolve the same root.
 fn create_project(tx: &mut Tx, path: &str) -> Result<(v1::Ref, Vec<v1::Ref>), Rejection> {
-    let id = tx.next_id("project");
+    let id = crate::projects::next_project_id(tx);
     let name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(path)
         .to_owned();
     let project_ref = tx.make_ref(PROJECTS, &id, 1);
+    bind_repo(tx, &id, path)?;
     tx.put(v1::Project {
         r#ref: Some(project_ref.clone()),
         name,
         workspace_ref: Some(tx.make_ref(REPO_BINDING_KIND, path, 0)),
         created_at: Some(ts(tx.now)),
+        settings: None,
     });
-    bind_repo(tx, &id, path)?;
     Ok((project_ref.clone(), vec![project_ref]))
 }
 
@@ -2212,12 +2222,13 @@ mod tests {
             let repo_root_c = repo_root.clone();
             daemon
                 .host(move |tx| {
-                    let id = tx.next_id("project");
+                    let id = crate::projects::next_project_id(tx);
                     tx.put(v1::Project {
                         r#ref: Some(tx.make_ref(PROJECTS, &id, 1)),
                         name: "Existing Repo".into(),
                         workspace_ref: Some(tx.make_ref(REPO_BINDING_KIND, &repo_root_c, 0)),
                         created_at: Some(ts(tx.now)),
+                        settings: None,
                     });
                     bind_repo(tx, &id, &repo_root_c)?;
                     tx.put(v1::McpServer {

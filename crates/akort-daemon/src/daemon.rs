@@ -983,12 +983,26 @@ macro_rules! commands {
 commands! {
     StageBatchRequest => staging::stage_batch, auth |_r, _id| CommandAction::StageBatch, redact chunk;
     CreateProjectRequest => mission::create_project;
+    UpsertProjectRequest => requires_admission, auth |r, _id| {
+        if r.workspace_ref.is_some() || r.settings.is_some() {
+            CommandAction::OwnerOnly("UpsertProjectRequest")
+        } else {
+            CommandAction::OwnerOrDeviceOnly("UpsertProjectRequest")
+        }
+    }, admit crate::projects::admit_upsert_project => crate::projects::upsert_project_admitted;
+    UpdateProjectRequest => requires_admission, auth |r, _id| {
+        if r.set_tracked_folders || !r.tracked_folders.is_empty() {
+            CommandAction::OwnerOnly("UpdateProjectRequest")
+        } else {
+            CommandAction::OwnerOrDeviceOnly("UpdateProjectRequest")
+        }
+    }, admit crate::projects::admit_update_project => crate::projects::update_project_admitted;
     PreviewImportRequest => requires_admission, admit crate::import::admit_preview => crate::import::preview_import;
     StageImportRequest => requires_admission, admit crate::import::admit_stage => crate::import::stage_import;
     CommitImportRequest => requires_admission, admit crate::import::admit_commit => crate::import::commit_import;
     CancelImportRequest => crate::import::cancel_import;
     RemoveImportRequest => crate::import::remove_import;
-    CreateMissionRequest => mission::create_mission;
+    CreateMissionRequest => mission::create_mission, admit mission::admit_create_mission => mission::create_mission_admitted;
     ArchiveMissionRequest => mission::archive_mission;
     RenameMissionRequest => mission::title::rename_mission, validate admit::rename_mission;
     RegenerateMissionTitleRequest => mission::title::regenerate_mission_title, validate admit::regenerate_mission_title, admit mission::title::admit_regenerate_mission_title => mission::title::regenerate_mission_title_admitted;
@@ -2261,6 +2275,64 @@ impl AkortDaemon {
                 Ok(result)
             })
             .await?
+    }
+
+    pub async fn get_project_favicon(
+        &self,
+        actor: &Actor,
+        request: v1::GetProjectFaviconRequest,
+    ) -> Result<v1::GetProjectFaviconResponse, Status> {
+        let project_id = request
+            .target
+            .as_ref()
+            .and_then(|t| t.project_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let workspaces = self.workspaces().cloned();
+        let state_dir = self.state_dir().to_path_buf();
+        let (root, explicit_path) = self
+            .read_state_and_sql_authorized(actor, ReadScope::HostAdmin, move |state, sql| {
+                let Some(project_id) = project_id else {
+                    return Ok(Err(Status::invalid_argument(
+                        "target.project_id is required",
+                    )));
+                };
+                let Some(project) = state.get::<v1::Project>(&project_id) else {
+                    return Ok(Err(Status::not_found("project")));
+                };
+                let explicit_path = project
+                    .settings
+                    .as_ref()
+                    .map(|s| s.favicon_path.clone())
+                    .or_else(|| {
+                        crate::projects::read_project_settings(sql, &project_id)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.favicon_path)
+                    })
+                    .unwrap_or_default();
+                let root = crate::projects::resolve_project_root_with_workspaces(
+                    state,
+                    Some(sql),
+                    workspaces.as_deref(),
+                    &state_dir,
+                    &project_id,
+                );
+                Ok(Ok((root, explicit_path)))
+            })
+            .await??;
+        let Some(root) = root else {
+            return Ok(v1::GetProjectFaviconResponse {
+                found: false,
+                ..Default::default()
+            });
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::projects::favicon::resolve_project_favicon(&root, &explicit_path)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("favicon resolution task failed: {err}")))?
+        .map_err(Status::invalid_argument)
     }
 
     pub async fn read_thread_read_grants(

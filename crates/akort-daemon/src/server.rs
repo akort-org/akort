@@ -9,6 +9,7 @@ use akort_proto::v1::event_stream_service_server::EventStreamService;
 use akort_proto::v1::mission_service_server::MissionService;
 use akort_proto::v1::plan_service_server::PlanService;
 use akort_proto::v1::pr_service_server::PrService;
+use akort_proto::v1::project_service_server::ProjectService;
 use akort_proto::v1::routing_service_server::RoutingService;
 use akort_proto::v1::schedule_service_server::ScheduleService;
 use akort_proto::v1::search_service_server::SearchService;
@@ -187,6 +188,77 @@ fn window_target(window: &Option<v1::Window>) -> v1::Target {
         .unwrap_or_default()
 }
 
+fn window_project_id(window: &Option<v1::Window>) -> String {
+    window_target(window).project_id.unwrap_or_default()
+}
+
+fn with_project_scope(base: String, project_id: &str) -> String {
+    if project_id.is_empty() {
+        base
+    } else {
+        format!("{base}:project={project_id}")
+    }
+}
+
+fn mission_in_project(state: &DaemonState, mission_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || state
+            .tables
+            .missions
+            .get(mission_id)
+            .is_some_and(|mission| mission.project_id == project_id)
+}
+
+fn agent_in_project(state: &DaemonState, agent_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || state
+            .internal
+            .agents
+            .get(agent_id)
+            .is_some_and(|meta| mission_in_project(state, &meta.mission_id, project_id))
+}
+
+fn node_in_project(state: &DaemonState, node_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || state
+            .internal
+            .nodes
+            .get(node_id)
+            .is_some_and(|meta| mission_in_project(state, &meta.mission_id, project_id))
+}
+
+fn thread_in_project(state: &DaemonState, thread_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || state
+            .tables
+            .agents
+            .iter()
+            .find(|(_, agent)| agent.thread_id == thread_id)
+            .is_some_and(|(agent_id, _)| agent_in_project(state, agent_id, project_id))
+}
+
+fn edge_in_project(state: &DaemonState, edge: &v1::Edge, project_id: &str) -> bool {
+    project_id.is_empty()
+        || state
+            .internal
+            .nodes
+            .get(&edge.dependent_id)
+            .or_else(|| state.internal.nodes.get(&edge.prerequisite_id))
+            .is_some_and(|meta| mission_in_project(state, &meta.mission_id, project_id))
+}
+
+fn pr_in_project(state: &DaemonState, pr: &v1::PullRequest, project_id: &str) -> bool {
+    project_id.is_empty()
+        || (!pr.lane_id.is_empty() && node_in_project(state, &pr.lane_id, project_id))
+}
+
+fn pr_id_in_project(state: &DaemonState, pr_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || state
+            .get::<v1::PullRequest>(pr_id)
+            .is_some_and(|pr| pr_in_project(state, pr, project_id))
+}
+
 /// Docs reads for gRPC and MCP: resolve the project (target, its mission, else the agent's own mission), authorize it, then read bound to it.
 pub(crate) async fn read_docs_scoped<R: Send + 'static>(
     daemon: &AkortDaemon,
@@ -289,6 +361,105 @@ fn import_creator(actor: &Actor) -> Option<String> {
 }
 
 service! {
+    ProjectService;
+    commands {
+        upsert_project(UpsertProjectRequest);
+        update_project(UpdateProjectRequest);
+    }
+    lists {}
+    owned {}
+    custom {
+        async fn get_project(&self, request: Request<v1::GetProjectRequest>) -> Result<Response<v1::GetProjectResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.target.as_ref())?;
+            let project_id = r
+                .target
+                .as_ref()
+                .and_then(|t| t.project_id.as_deref())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let cut = self.daemon.cut();
+            let project = self
+                .daemon
+                .read_authorized(&actor, ReadScope::HostAdmin, move |s| {
+                    let Some(project_id) = project_id else {
+                        return Err(Status::invalid_argument("target.project_id is required"));
+                    };
+                    s.get::<v1::Project>(&project_id)
+                        .cloned()
+                        .ok_or_else(|| Status::not_found("project"))
+                })
+                .await??;
+            Ok(Response::new(v1::GetProjectResponse {
+                project: Some(project),
+                at: Some(cut.cursor()),
+            }))
+        }
+
+        async fn list_projects(&self, request: Request<v1::ListProjectRecordsRequest>) -> Result<Response<v1::ListProjectRecordsResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.window.as_ref().and_then(|w| w.target.as_ref()))?;
+            let cut = self.daemon.cut();
+            let cut_for_read = cut.clone();
+            let (rows, page) = self
+                .daemon
+                .read_authorized(&actor, ReadScope::HostAdmin, move |s| {
+                    let filter: Option<v1::ProjectArchiveFilter> =
+                        akort_proto::optional_enum("archive_filter", r.archive_filter)
+                            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+                    let filter_label = match filter.unwrap_or(v1::ProjectArchiveFilter::All) {
+                        v1::ProjectArchiveFilter::All => "all",
+                        v1::ProjectArchiveFilter::ActiveOnly => "active",
+                        v1::ProjectArchiveFilter::ArchivedOnly => "archived",
+                    };
+                    let project_id = window_target(&r.window).project_id.unwrap_or_default();
+                    let scope = if project_id.is_empty() {
+                        format!("project_records:{filter_label}")
+                    } else {
+                        format!("project_records:{filter_label}:{project_id}")
+                    };
+                    let projects: Vec<v1::Project> = s
+                        .rows::<v1::Project>()
+                        .values()
+                        .filter(|p| project_id.is_empty() || ref_id(&p.r#ref) == project_id)
+                        .cloned()
+                        .collect();
+                    let filtered = crate::projects::filter_projects_by_archive(projects, filter);
+                    let mut keyed: Vec<(String, v1::Project)> = filtered
+                        .into_iter()
+                        .map(|project| (ref_id(&project.r#ref), project))
+                        .collect();
+                    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                    let refs: Vec<(String, &v1::Project)> =
+                        keyed.iter().map(|(key, row)| (key.clone(), row)).collect();
+                    paging::page(&cut_for_read, r.window.as_ref(), &scope, refs)
+                })
+                .await??;
+            Ok(Response::new(v1::ListProjectRecordsResponse {
+                rows,
+                page: Some(page),
+                at: Some(cut.cursor()),
+            }))
+        }
+
+        async fn get_project_favicon(&self, request: Request<v1::GetProjectFaviconRequest>) -> Result<Response<v1::GetProjectFaviconResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.target.as_ref())?;
+            self.daemon
+                .get_project_favicon(&actor, r)
+                .await
+                .map(Response::new)
+        }
+    }
+}
+
+service! {
     MissionService;
     commands {
         stage_batch(StageBatchRequest);
@@ -318,19 +489,41 @@ service! {
         revoke_thread_read_grant(RevokeThreadReadGrantRequest);
     }
     lists {
-        list_projects(ListProjectsRequest) -> ListProjectsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["projects".into()] all::<v1::Project>(s);
-        list_missions(ListMissionsRequest) -> ListMissionsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["missions".into()] all::<v1::Mission>(s);
-        list_waves(ListWavesRequest) -> ListWavesResponse |s, r, actor| (ReadScope::Waves { parent_id: window_target(&r.window).entity_id, wave_id: None }) [format!("waves:{}", opt(&window_target(&r.window).entity_id))] {
-            let parent = window_target(&r.window).entity_id.unwrap_or_default();
+        list_projects(ListProjectsRequest) -> ListProjectsResponse |s, r, _actor| (ReadScope::HostAdmin) [{
+            let project_id = window_target(&r.window).project_id.unwrap_or_default();
+            if project_id.is_empty() {
+                "projects".into()
+            } else {
+                format!("projects:{project_id}")
+            }
+        }] {
+            let project_id = window_target(&r.window).project_id.unwrap_or_default();
+            by::<v1::Project>(s, |project| {
+                project_id.is_empty() || ref_id(&project.r#ref) == project_id
+            })
+        };
+        list_missions(ListMissionsRequest) -> ListMissionsResponse |s, r, _actor| (ReadScope::HostAdmin) [with_project_scope("missions".into(), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
+            by::<v1::Mission>(s, |mission| {
+                project_id.is_empty() || mission.project_id == project_id
+            })
+        };
+        list_waves(ListWavesRequest) -> ListWavesResponse |s, r, actor| (ReadScope::Waves { parent_id: window_target(&r.window).entity_id, wave_id: None }) [with_project_scope(format!("waves:{}", opt(&window_target(&r.window).entity_id)), &window_project_id(&r.window))] {
+            let target = window_target(&r.window);
+            let parent = target.entity_id.unwrap_or_default();
+            let project_id = target.project_id.unwrap_or_default();
             by::<v1::Wave>(s, |wave| {
                 (parent.is_empty() || wave.parent_id == parent)
+                    && agent_in_project(s, &wave.parent_id, &project_id)
                     && authz::agent_can_see_agent(s, actor, &wave.parent_id)
             })
         };
-        list_queue(ListQueueRequest) -> ListQueueResponse |s, r, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("queue:{}", opt(&window_target(&r.window).thread_id))] {
-            let thread = window_target(&r.window).thread_id.unwrap_or_default();
+        list_queue(ListQueueRequest) -> ListQueueResponse |s, r, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [with_project_scope(format!("queue:{}", opt(&window_target(&r.window).thread_id)), &window_project_id(&r.window))] {
+            let target = window_target(&r.window);
+            let thread = target.thread_id.unwrap_or_default();
+            let project_id = target.project_id.unwrap_or_default();
             sorted(s.rows::<v1::QueueItem>().values()
-                .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
+                .filter(|item| (thread.is_empty() || item.thread_id == thread) && thread_in_project(s, &item.thread_id, &project_id) && authz::agent_can_see_thread(s, actor, &item.thread_id))
                 .map(|item| (format!("{}/{}/{}", item.thread_id, item.order_key, ref_id(&item.r#ref)), item))
                 .collect())
         };
@@ -349,15 +542,19 @@ service! {
                 .map(|check| (format!("{}/{:012}/{}", check.stage_id, check.ordinal, ref_id(&check.r#ref)), check))
                 .collect())
         };
-        list_todos(ListTodosRequest) -> ListTodosResponse |s, r, actor| (ReadScope::AgentScoped { target_agent_id: window_target(&r.window).entity_id }) [format!("todos:{}", opt(&window_target(&r.window).entity_id))] {
-            let agent = window_target(&r.window).entity_id.unwrap_or_default();
+        list_todos(ListTodosRequest) -> ListTodosResponse |s, r, actor| (ReadScope::AgentScoped { target_agent_id: window_target(&r.window).entity_id }) [with_project_scope(format!("todos:{}", opt(&window_target(&r.window).entity_id)), &window_project_id(&r.window))] {
+            let target = window_target(&r.window);
+            let agent = target.entity_id.unwrap_or_default();
+            let project_id = target.project_id.unwrap_or_default();
             sorted(s.rows::<v1::Todo>().values()
-                .filter(|todo| (agent.is_empty() || todo.agent_id == agent) && authz::agent_can_see_agent(s, actor, &todo.agent_id))
+                .filter(|todo| (agent.is_empty() || todo.agent_id == agent) && agent_in_project(s, &todo.agent_id, &project_id) && authz::agent_can_see_agent(s, actor, &todo.agent_id))
                 .map(|todo| (format!("{}/{:012}/{}", todo.agent_id, todo.ordinal, ref_id(&todo.r#ref)), todo))
                 .collect())
         };
-        list_requests(ListRequestsRequest) -> ListRequestsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["requests".into()] {
+        list_requests(ListRequestsRequest) -> ListRequestsResponse |s, r, _actor| (ReadScope::HostAdmin) [with_project_scope("requests".into(), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             sorted(s.rows::<v1::OwnerRequest>().values()
+                .filter(|request| agent_in_project(s, &request.source_id, &project_id))
                 .map(|request| {
                     let created = request.created_at.as_ref().map(|t| t.seconds).unwrap_or_default();
                     let key = format!(
@@ -389,10 +586,12 @@ service! {
         };
     }
     owned {
-        list_markers(ListMarkersRequest) -> ListMarkersResponse |s, r, env, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("markers:{}", opt(&window_target(&r.window).thread_id))] {
-            let thread = window_target(&r.window).thread_id.unwrap_or_default();
+        list_markers(ListMarkersRequest) -> ListMarkersResponse |s, r, env, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [with_project_scope(format!("markers:{}", opt(&window_target(&r.window).thread_id)), &window_project_id(&r.window))] {
+            let target = window_target(&r.window);
+            let thread = target.thread_id.unwrap_or_default();
+            let project_id = target.project_id.unwrap_or_default();
             let mut markers: Vec<(String, v1::Marker)> = s.rows::<v1::TranscriptItem>().values()
-                .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
+                .filter(|item| (thread.is_empty() || item.thread_id == thread) && thread_in_project(s, &item.thread_id, &project_id) && authz::agent_can_see_thread(s, actor, &item.thread_id))
                 .filter_map(|item| match &item.body {
                     Some(v1::transcript_item::Body::Marker(marker)) => Some((
                         format!("{}/{:012}/{}", item.thread_id, item.ordinal, marker.marker_id),
@@ -438,10 +637,12 @@ service! {
             let auth_scope = ReadScope::Thread { thread_id: window_target(&r.window).thread_id };
             let cut_for_read = cut.clone();
             let (rows, page) = self.daemon.read_visible(&actor, auth_scope, move |s, actor| {
-                let scope = format!("transcript:{}", opt(&window_target(&r.window).thread_id));
-                let thread = window_target(&r.window).thread_id.unwrap_or_default();
+                let target = window_target(&r.window);
+                let thread = target.thread_id.unwrap_or_default();
+                let project_id = target.project_id.unwrap_or_default();
+                let scope = with_project_scope(format!("transcript:{thread}"), &project_id);
                 let rows = sorted(s.rows::<v1::TranscriptItem>().values()
-                    .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
+                    .filter(|item| (thread.is_empty() || item.thread_id == thread) && thread_in_project(s, &item.thread_id, &project_id) && authz::agent_can_see_thread(s, actor, &item.thread_id))
                     .map(|item| (format!("{}/{:012}/{}", item.thread_id, item.ordinal, ref_id(&item.r#ref)), item))
                     .collect());
                 paging::page(&cut_for_read, r.window.as_ref(), &scope, rows)
@@ -536,11 +737,12 @@ service! {
         notify_watcher_parent(NotifyWatcherParentRequest);
     }
     lists {
-        list_subtree(ListSubtreeRequest) -> ListSubtreeResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [format!("subtree:{}:{}:{}", r.root_id, r.min_depth, r.max_depth)] {
+        list_subtree(ListSubtreeRequest) -> ListSubtreeResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [with_project_scope(format!("subtree:{}:{}:{}", r.root_id, r.min_depth, r.max_depth), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             sorted(mission::descendants(s, &r.root_id)
                 .into_iter()
                 .filter(|(_, depth)| *depth >= r.min_depth && (r.max_depth == 0 || *depth <= r.max_depth))
-                .filter(|(id, _)| authz::agent_can_see_agent(s, actor, id))
+                .filter(|(id, _)| agent_in_project(s, id, &project_id) && authz::agent_can_see_agent(s, actor, id))
                 .filter_map(|(id, depth)| {
                     let ordinal = s.internal.agents.get(&id).map(|meta| meta.ordinal).unwrap_or_default();
                     s.get::<v1::Agent>(&id).map(|agent| (format!("{depth:04}/{ordinal:012}/{id}"), agent))
@@ -562,9 +764,11 @@ service! {
             }
             rows
         };
-        list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [format!("folded:{}", r.root_id)] {
+        list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [with_project_scope(format!("folded:{}", r.root_id), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             by::<v1::Milestone>(s, |milestone| {
                 (r.root_id.is_empty() || milestone.root_agent_id == r.root_id)
+                    && agent_in_project(s, &milestone.root_agent_id, &project_id)
                     && authz::agent_can_see_agent(s, actor, &milestone.root_agent_id)
             })
         };
@@ -663,15 +867,19 @@ service! {
         waive_design_gate(WaiveDesignGateRequest);
     }
     lists {
-        list_nodes(ListNodesRequest) -> ListNodesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [format!("nodes:{}", opt(&window_target(&r.window).mission_id))] {
-            let mission = window_target(&r.window).mission_id.unwrap_or_default();
+        list_nodes(ListNodesRequest) -> ListNodesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [with_project_scope(format!("nodes:{}", opt(&window_target(&r.window).mission_id)), &window_project_id(&r.window))] {
+            let target = window_target(&r.window);
+            let mission = target.mission_id.unwrap_or_default();
+            let project_id = target.project_id.unwrap_or_default();
             by::<v1::PlanNode>(s, |node| {
                 (mission.is_empty() || s.internal.nodes.get(&node.id).is_some_and(|meta| meta.mission_id == mission))
+                    && node_in_project(s, &node.id, &project_id)
                     && authz::agent_can_see_node(s, actor, &node.id)
             })
         };
-        list_edges(ListEdgesRequest) -> ListEdgesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) ["edges".into()] {
-            by::<v1::Edge>(s, |edge| authz::agent_can_see_edge(s, actor, edge))
+        list_edges(ListEdgesRequest) -> ListEdgesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [with_project_scope("edges".into(), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
+            by::<v1::Edge>(s, |edge| edge_in_project(s, edge, &project_id) && authz::agent_can_see_edge(s, actor, edge))
         };
         list_delta(ListDeltaRequest) -> ListDeltaResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [format!("delta:{}:{}", r.from_structural_revision, r.to_structural_revision)] {
             by::<v1::StructuralChange>(s, |change| {
@@ -680,28 +888,36 @@ service! {
                     && authz::agent_can_see_structural_change(s, actor, change)
             })
         };
-        list_findings(ListFindingsRequest) -> ListFindingsResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [format!("findings:{}", opt(&window_target(&r.window).node_id))] {
-            let lane = window_target(&r.window).node_id.unwrap_or_default();
+        list_findings(ListFindingsRequest) -> ListFindingsResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [with_project_scope(format!("findings:{}", opt(&window_target(&r.window).node_id)), &window_project_id(&r.window))] {
+            let target = window_target(&r.window);
+            let lane = target.node_id.unwrap_or_default();
+            let project_id = target.project_id.unwrap_or_default();
             by::<v1::Finding>(s, |finding| {
                 (lane.is_empty() || finding.lane_id == lane || finding.source_lane_id == lane)
+                    && node_in_project(s, &finding.lane_id, &project_id)
                     && authz::agent_can_see_node(s, actor, &finding.lane_id)
             })
         };
-        list_milestones(ListMilestonesRequest) -> ListMilestonesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) ["milestones".into()] {
-            by::<v1::MilestoneSummary>(s, |summary| authz::agent_can_see_node(s, actor, &summary.boundary_node_id))
+        list_milestones(ListMilestonesRequest) -> ListMilestonesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [with_project_scope("milestones".into(), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
+            by::<v1::MilestoneSummary>(s, |summary| node_in_project(s, &summary.boundary_node_id, &project_id) && authz::agent_can_see_node(s, actor, &summary.boundary_node_id))
         };
-        list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [format!("file_locks:{}", r.repo_id)] {
+        list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [with_project_scope(format!("file_locks:{}", r.repo_id), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             by::<v1::FileLock>(s, |lock| {
                 (r.repo_id.is_empty() || lock.repo_id == r.repo_id)
+                    && node_in_project(s, &lock.holder_lane_id, &project_id)
                     && authz::agent_can_see_node(s, actor, &lock.holder_lane_id)
             })
         };
         list_contracts(ListContractsRequest) -> ListContractsResponse |s, r, actor| (ReadScope::Contracts { mission_id: window_target(&r.window).mission_id }) ["contracts".into()] {
             by::<v1::Contract>(s, |contract| authz::contract_in_mission(actor, contract))
         };
-        list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: non_empty_owned(&r.lane_id) }) [format!("landing:{}", r.lane_id)] {
+        list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: non_empty_owned(&r.lane_id) }) [with_project_scope(format!("landing:{}", r.lane_id), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             by::<v1::LandingStage>(s, |stage| {
                 (r.lane_id.is_empty() || stage.lane_id == r.lane_id)
+                    && node_in_project(s, &stage.lane_id, &project_id)
                     && authz::agent_can_see_node(s, actor, &stage.lane_id)
             })
         };
@@ -831,24 +1047,31 @@ service! {
         withdraw_merge(WithdrawMergeRequest);
     }
     lists {
-        list_prs(ListPrsRequest) -> ListPrsResponse |s, _r, actor| (ReadScope::PullRequests { pr_id: None }) ["prs".into()] {
-            by::<v1::PullRequest>(s, |pr| authz::agent_can_see_pr(s, actor, pr))
+        list_prs(ListPrsRequest) -> ListPrsResponse |s, r, actor| (ReadScope::PullRequests { pr_id: None }) [with_project_scope("prs".into(), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
+            by::<v1::PullRequest>(s, |pr| pr_in_project(s, pr, &project_id) && authz::agent_can_see_pr(s, actor, pr))
         };
-        list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("pr_checks:{}", r.pr_id)] {
+        list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [with_project_scope(format!("pr_checks:{}", r.pr_id), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             by::<v1::PrCheck>(s, |check| {
                 (r.pr_id.is_empty() || check.pr_id == r.pr_id)
+                    && pr_id_in_project(s, &check.pr_id, &project_id)
                     && authz::agent_can_see_pr_id(s, actor, &check.pr_id)
             })
         };
-        list_threads(ListThreadsRequest) -> ListThreadsResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("threads:{}", r.pr_id)] {
+        list_threads(ListThreadsRequest) -> ListThreadsResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [with_project_scope(format!("threads:{}", r.pr_id), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             by::<v1::ReviewThread>(s, |thread| {
                 (r.pr_id.is_empty() || thread.pr_id == r.pr_id)
+                    && pr_id_in_project(s, &thread.pr_id, &project_id)
                     && authz::agent_can_see_pr_id(s, actor, &thread.pr_id)
             })
         };
-        list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("guide:{}", r.pr_id)] {
+        list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [with_project_scope(format!("guide:{}", r.pr_id), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             by::<v1::GuideEntry>(s, |entry| {
                 (r.pr_id.is_empty() || entry.pr_id == r.pr_id)
+                    && pr_id_in_project(s, &entry.pr_id, &project_id)
                     && authz::agent_can_see_pr_id(s, actor, &entry.pr_id)
             })
         };
@@ -914,10 +1137,12 @@ service! {
                 .map(|(key, account)| (key.clone(), account))
                 .collect::<Vec<_>>()
         };
-        list_pins(ListPinsRequest) -> ListPinsResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("pins:{}:{}", opt(&r.account_key), opt(&r.agent_id))] {
+        list_pins(ListPinsRequest) -> ListPinsResponse |s, r, _actor| (ReadScope::HostAdmin) [with_project_scope(format!("pins:{}:{}", opt(&r.account_key), opt(&r.agent_id)), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
             by::<v1::Pin>(s, |pin| {
                 r.agent_id.as_ref().is_none_or(|agent| &pin.agent_id == agent)
                     && r.account_key.as_ref().is_none_or(|account| &pin.account_key == account)
+                    && agent_in_project(s, &pin.agent_id, &project_id)
             })
         };
         list_quotas(ListQuotasRequest) -> ListQuotasResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("quotas:{}", r.account_key)] {
@@ -935,8 +1160,12 @@ service! {
                 .map(|(key, entry)| (key.clone(), entry))
                 .collect::<Vec<_>>()
         };
-        list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("route_history:{}", opt(&r.agent_id))] {
-            by::<v1::RouteEvent>(s, |event| r.agent_id.as_ref().is_none_or(|agent| &event.agent_id == agent))
+        list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse |s, r, _actor| (ReadScope::HostAdmin) [with_project_scope(format!("route_history:{}", opt(&r.agent_id)), &window_project_id(&r.window))] {
+            let project_id = window_project_id(&r.window);
+            by::<v1::RouteEvent>(s, |event| {
+                r.agent_id.as_ref().is_none_or(|agent| &event.agent_id == agent)
+                    && agent_in_project(s, &event.agent_id, &project_id)
+            })
         };
         list_roles(ListRolesRequest) -> ListRolesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["roles".into()] all::<v1::Role>(s);
         list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse |s, _r, _actor| (ReadScope::HostAdmin) ["mcp_servers".into()] all::<v1::McpServer>(s);

@@ -940,6 +940,7 @@ fn arc_fingerprint(s: &akort_client::StoreSnapshot) -> Kept {
     }
     let mut items = Vec::new();
     keep(&mut items, "interests", &s.interests);
+    keep(&mut items, "projects", &s.projects);
     keep(&mut items, "missions", &s.missions);
     keep(&mut items, "agents", &s.agents);
     keep(&mut items, "waves", &s.waves);

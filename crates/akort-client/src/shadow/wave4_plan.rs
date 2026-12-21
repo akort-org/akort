@@ -813,7 +813,7 @@ impl PlanWave4State {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     akort_mesh::canon::sha256(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1520,26 +1520,25 @@ impl World {
     }
 
     fn create_import_project(&mut self, path: &str) -> (v1::Ref, Vec<v1::Ref>) {
-        let id = self.next_id("project");
+        let id = self.next_project_id();
         let name = std::path::Path::new(path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(path)
             .to_owned();
         let project_ref = self.r(PROJECTS, &id, 1);
-        self.projects.insert(
-            id.clone(),
-            v1::Project {
-                r#ref: Some(project_ref.clone()),
-                name,
-                workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
-                created_at: ts(self.now),
-            },
-        );
+        let project = v1::Project {
+            r#ref: Some(project_ref.clone()),
+            name,
+            workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
+            created_at: ts(self.now),
+            settings: None,
+        };
+        self.projects.insert(id.clone(), project.clone());
         self.plan_w4
             .project_roots
             .insert(id.clone(), path.to_owned());
-        self.emit(Change::Invalidated(self.r(PROJECTS, &id, 0)));
+        self.emit(Change::Project(project));
         (project_ref.clone(), vec![project_ref])
     }
 
@@ -1636,21 +1635,20 @@ impl World {
                 return (r, None);
             }
         }
-        let id = self.next_id("project");
+        let id = self.next_project_id();
         let project_ref = self.r(PROJECTS, &id, 1);
-        self.projects.insert(
-            id.clone(),
-            v1::Project {
-                r#ref: Some(project_ref.clone()),
-                name: name.to_owned(),
-                workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
-                created_at: ts(self.now),
-            },
-        );
+        let project = v1::Project {
+            r#ref: Some(project_ref.clone()),
+            name: name.to_owned(),
+            workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
+            created_at: ts(self.now),
+            settings: None,
+        };
+        self.projects.insert(id.clone(), project.clone());
         self.plan_w4
             .project_roots
             .insert(id.clone(), path.to_owned());
-        self.emit(Change::Invalidated(self.r(PROJECTS, &id, 0)));
+        self.emit(Change::Project(project));
         (project_ref.clone(), Some(project_ref))
     }
 
@@ -1666,6 +1664,33 @@ impl World {
         let thread_id = format!("thread-{root_id}");
         let turn_id = format!("turn-{root_id}-01");
         let stages_ref = self.r("stage", &format!("stage-{mission_id}-build"), 1);
+        let mission = v1::Mission {
+            r#ref: Some(self.r("mission", &mission_id, 1)),
+            project_id: project_id.to_owned(),
+            root_id: root_id.clone(),
+            title: title.to_owned(),
+            stage_ref: Some(stages_ref.clone()),
+            pause_phase: Some(v1::PausePhase::Live as i32),
+            counts: Some(v1::AgentCounts {
+                waiting: 1,
+                ..Default::default()
+            }),
+            request_count: 0,
+            stale_since: None,
+            archived: false,
+            title_locked_by_user: false,
+            last_title_regeneration_at_ms: 0,
+            target_folders: Vec::new(),
+        };
+        self.missions.insert(
+            mission_id.clone(),
+            MissionRec {
+                mission: mission.clone(),
+                owner_epoch: 1,
+                execution_environment_id: self.env_id.clone(),
+                checkpoint: None,
+            },
+        );
         let root_agent = v1::Agent {
             r#ref: Some(self.r(AGENTS, &root_id, 1)),
             parent_id: None,
@@ -1675,7 +1700,7 @@ impl World {
             state: Some(v1::AgentState::Waiting as i32),
             overlay: None,
             pin_ref: None,
-            stage_ref: Some(stages_ref.clone()),
+            stage_ref: Some(stages_ref),
             child_count: 0,
             wave_id: None,
             execution_environment_id: self.env_id.clone(),
@@ -1695,35 +1720,9 @@ impl World {
                 context_generation: 0,
             },
         );
-        let mission = v1::Mission {
-            r#ref: Some(self.r("mission", &mission_id, 1)),
-            project_id: project_id.to_owned(),
-            root_id: root_id.clone(),
-            title: title.to_owned(),
-            stage_ref: Some(stages_ref),
-            pause_phase: Some(v1::PausePhase::Live as i32),
-            counts: Some(v1::AgentCounts {
-                waiting: 1,
-                ..Default::default()
-            }),
-            request_count: 0,
-            stale_since: None,
-            archived: false,
-            title_locked_by_user: false,
-            last_title_regeneration_at_ms: 0,
-        };
-        self.missions.insert(
-            mission_id.clone(),
-            MissionRec {
-                mission: mission.clone(),
-                owner_epoch: 1,
-                execution_environment_id: self.env_id.clone(),
-                checkpoint: None,
-            },
-        );
         self.labels.insert(mission_id.clone(), title.to_owned());
-        self.emit(Change::Agent(root_agent));
         self.emit(Change::Mission(mission));
+        self.emit(Change::Agent(root_agent));
 
         let copy_ref = self.r(MISSIONS, &mission_id, 1);
         let mut created = vec![copy_ref.clone(), self.r(AGENTS, &root_id, 1)];
@@ -3358,16 +3357,17 @@ impl Shared {
             w.plan_w4
                 .project_roots
                 .insert(req.project_id.clone(), canonical.clone());
-            if let Some(project) = w.projects.get_mut(&req.project_id)
-                && let Some(ws) = project
+            if let Some(project) = w.projects.get_mut(&req.project_id) {
+                if let Some(ws) = project
                     .workspace_ref
                     .as_mut()
                     .filter(|ws| ws.kind == REPO_BINDING_KIND && ws.id != canonical)
-            {
-                ws.id = canonical;
+                {
+                    ws.id = canonical;
+                }
                 bump(&mut project.r#ref);
-                let r = project.r#ref.clone().unwrap_or_default();
-                w.emit(Change::Invalidated(r));
+                let emitted = project.clone();
+                w.emit(Change::Project(emitted));
             }
             Ok(Committed::completed(w.r(
                 "project_repo_binding",

@@ -4232,6 +4232,9 @@ mod tests {
         impl tonic::server::NamedService for Fake<4> {
             const NAME: &'static str = "akort.v1.ScheduleService";
         }
+        impl tonic::server::NamedService for Fake<5> {
+            const NAME: &'static str = "akort.v1.ProjectService";
+        }
 
         impl<const SERVICE: u8> Service<http::Request<tonic::body::Body>> for Fake<SERVICE> {
             type Response = http::Response<tonic::body::Body>;
@@ -4292,7 +4295,8 @@ mod tests {
                         .add_service(Fake::<1>(routes.clone()))
                         .add_service(Fake::<2>(routes.clone()))
                         .add_service(Fake::<3>(routes.clone()))
-                        .add_service(Fake::<4>(routes))
+                        .add_service(Fake::<4>(routes.clone()))
+                        .add_service(Fake::<5>(routes))
                         .serve_with_incoming(ReceiverStream::new(conn_rx))
                         .await;
                 });
@@ -4366,10 +4370,10 @@ mod tests {
             let auth = GrpcAuth::owner("desktop-local", "secret-token");
             let transport = harness.transport(Some(auth)).await;
             let sent = call_all(&transport).await;
-            assert_eq!(sent.len(), 20);
+            assert_eq!(sent.len(), 25);
 
             let calls = harness.calls();
-            assert_eq!(calls.len(), 20);
+            assert_eq!(calls.len(), 25);
             for (call, (path, body)) in calls.iter().zip(&sent) {
                 assert_eq!(&call.path, path);
                 assert_eq!(&call.body, body, "{path}");
@@ -4391,13 +4395,20 @@ mod tests {
                     .count(),
                 4
             );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.path.starts_with("/akort.v1.ProjectService/"))
+                    .count(),
+                5
+            );
         }
 
         #[tokio::test]
         async fn pairing_only_transport_refuses_every_extended_rpc() {
             let mut transport = GrpcTransport::lazy("grpc://127.0.0.1:1").unwrap();
             transport.pairing_only = true;
-            assert_eq!(refuse_all(&transport).await, 20);
+            assert_eq!(refuse_all(&transport).await, 25);
         }
 
         #[tokio::test]

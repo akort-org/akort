@@ -334,6 +334,7 @@ pub fn decode_attachment_proto(bytes: &[u8]) -> Result<v1::Attachment, ClientErr
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Collection {
     All,
+    Projects,
     Missions,
     Agents,
     Waves,
@@ -355,8 +356,9 @@ pub enum Collection {
 }
 
 impl Collection {
-    pub const ALL: [Collection; 19] = [
+    pub const ALL: [Collection; 20] = [
         Self::All,
+        Self::Projects,
         Self::Missions,
         Self::Agents,
         Self::Waves,
@@ -380,6 +382,7 @@ impl Collection {
     pub fn wire(self) -> &'static str {
         match self {
             Self::All => "*",
+            Self::Projects => "projects",
             Self::Missions => "missions",
             Self::Agents => "agents",
             Self::Waves => "waves",
@@ -862,7 +865,7 @@ mod tests {
 
     #[test]
     fn collection_wire_round_trips_for_all_variants() {
-        assert_eq!(Collection::ALL.len(), 19);
+        assert_eq!(Collection::ALL.len(), 20);
         for collection in Collection::ALL {
             assert_eq!(Collection::from_wire(collection.wire()), Some(collection));
         }
@@ -870,6 +873,11 @@ mod tests {
         assert_eq!(
             Collection::from_wire("scheduled_tasks"),
             Some(Collection::ScheduledTasks)
+        );
+        assert_eq!(Collection::Projects.wire(), "projects");
+        assert_eq!(
+            Collection::from_wire("projects"),
+            Some(Collection::Projects)
         );
         assert_eq!(Collection::PrThreads.wire(), "review_threads");
         assert_eq!(Collection::from_wire("pr_hunks"), Some(Collection::PrHunks));

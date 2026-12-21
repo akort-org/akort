@@ -8,6 +8,7 @@ import "akort/v1/mesh.proto";
 import "akort/v1/mission.proto";
 import "akort/v1/plan.proto";
 import "akort/v1/pr.proto";
+import "akort/v1/project.proto";
 import "akort/v1/routing.proto";
 import "akort/v1/schedule.proto";
 import "akort/v1/tree.proto";
@@ -124,5 +125,6 @@ message Event {
     ConnectionRoute connection_route = 22;
     PullRequest pull_request = 23;
     ScheduledTask scheduled_task = 24;
+    Project project = 25;
   }
 }

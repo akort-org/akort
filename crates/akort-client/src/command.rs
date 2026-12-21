@@ -193,6 +193,8 @@ define_commands! {
         UpsertScheduledTask(UpsertScheduledTaskRequest) => upsert_scheduled_task,
         DeleteScheduledTask(DeleteScheduledTaskRequest) => delete_scheduled_task,
         RunScheduledTaskNow(RunScheduledTaskNowRequest) => run_scheduled_task_now,
+        UpsertProject(UpsertProjectRequest) => upsert_project,
+        UpdateProject(UpdateProjectRequest) => update_project,
     }
     keyed {
         SetAccountStatus(SetAccountStatusRequest) => set_account_status,
@@ -936,6 +938,130 @@ impl Command {
         Ok(Self::Send(request))
     }
 
+    pub fn upsert_project(
+        meta: Option<v1::CommandMeta>,
+        name: impl Into<String>,
+        workspace_ref: Option<v1::Ref>,
+        settings: v1::ProjectSettings,
+    ) -> Result<Self, ClientError> {
+        let name = require_nonempty("name", name)?;
+        if name.chars().any(char::is_control) {
+            return Err(ClientError::InvalidArgument(
+                "name must not contain control characters".into(),
+            ));
+        }
+        let workspace_ref = workspace_ref
+            .map(|r| require_ref_id("workspace_ref", r))
+            .transpose()?;
+        akort_proto::validate_project_settings(&settings)?;
+        Ok(Self::UpsertProject(v1::UpsertProjectRequest {
+            meta,
+            name,
+            workspace_ref,
+            settings: Some(settings),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project(
+        meta: Option<v1::CommandMeta>,
+        name: Option<String>,
+        archived: Option<bool>,
+        set_icon: bool,
+        icon: Option<v1::ProjectIcon>,
+        favicon_path: Option<String>,
+        set_tracked_folders: bool,
+        tracked_folders: Vec<v1::TrackedFolder>,
+    ) -> Result<Self, ClientError> {
+        if let Some(ref name) = name {
+            require_nonempty("name", name)?;
+            if name.chars().any(char::is_control) {
+                return Err(ClientError::InvalidArgument(
+                    "name must not contain control characters".into(),
+                ));
+            }
+        }
+        if !set_icon && icon.is_some() {
+            return Err(ClientError::InvalidArgument(
+                "icon requires set_icon = true".into(),
+            ));
+        }
+        if let Some(ref icon) = icon {
+            akort_proto::validate_project_icon(icon)?;
+        }
+        if let Some(ref favicon_path) = favicon_path {
+            akort_proto::validate_favicon_path(favicon_path)?;
+        }
+        if !set_tracked_folders && !tracked_folders.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "tracked_folders requires set_tracked_folders = true".into(),
+            ));
+        }
+        if set_tracked_folders {
+            akort_proto::validate_tracked_folders(&tracked_folders)?;
+        }
+        Ok(Self::UpdateProject(v1::UpdateProjectRequest {
+            meta,
+            name,
+            archived,
+            set_icon,
+            icon,
+            favicon_path,
+            set_tracked_folders,
+            tracked_folders,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission(
+        meta: Option<v1::CommandMeta>,
+        goal: impl Into<String>,
+        stages_ref: Option<v1::Ref>,
+        runtime_mode: v1::RuntimeMode,
+        interaction_mode: v1::InteractionMode,
+        worktree_policy: v1::WorktreePolicy,
+        title: Option<String>,
+        initial_route: Option<v1::RouteTarget>,
+    ) -> Result<Self, ClientError> {
+        Self::create_mission_with_folders(
+            meta,
+            goal,
+            stages_ref,
+            runtime_mode,
+            interaction_mode,
+            worktree_policy,
+            title,
+            initial_route,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission_with_folders(
+        meta: Option<v1::CommandMeta>,
+        goal: impl Into<String>,
+        stages_ref: Option<v1::Ref>,
+        runtime_mode: v1::RuntimeMode,
+        interaction_mode: v1::InteractionMode,
+        worktree_policy: v1::WorktreePolicy,
+        title: Option<String>,
+        initial_route: Option<v1::RouteTarget>,
+        target_folders: Vec<String>,
+    ) -> Result<Self, ClientError> {
+        akort_proto::validate_target_folders(&target_folders)?;
+        Ok(Self::CreateMission(v1::CreateMissionRequest {
+            meta,
+            goal: goal.into(),
+            stages_ref,
+            runtime_mode: Some(runtime_mode as i32),
+            interaction_mode: Some(interaction_mode as i32),
+            worktree_policy: Some(worktree_policy as i32),
+            title,
+            initial_route,
+            target_folders,
+        }))
+    }
+
     /// The inner `SendRequest` carries no meta: the daemon sends with the outer meta, and an inner target
     /// that `bind` has not also filled in would make the daemon refuse the request.
     pub fn send_with_attachments(
@@ -1649,6 +1775,24 @@ mod tests {
             .unwrap(),
             Command::launch_local_account_login(meta(), "", "claude", Some("profile".into()), None)
                 .unwrap(),
+            Command::upsert_project(
+                meta(),
+                "Atlas",
+                Some(workspace_ref()),
+                v1::ProjectSettings::default(),
+            )
+            .unwrap(),
+            Command::update_project(
+                meta(),
+                Some("Atlas Renamed".into()),
+                Some(true),
+                false,
+                None,
+                Some("favicon.svg".into()),
+                false,
+                Vec::new(),
+            )
+            .unwrap(),
         ]
     }
 
@@ -1674,13 +1818,13 @@ mod tests {
             };
         }
         crate::client::for_each_extended_unary_rpc!(check);
-        assert_eq!(receipts, 10);
+        assert_eq!(receipts, 15);
     }
 
     #[test]
     fn remediation_commands_round_trip_bind_and_are_not_resend_eligible() {
         let commands = remediation_commands();
-        assert_eq!(commands.len(), 7);
+        assert_eq!(commands.len(), 9);
         for command in commands {
             assert!(!command.resend_eligible(), "{}", command.method());
             assert_round_trip(command);
@@ -1799,6 +1943,83 @@ mod tests {
         assert!(login("", "").is_err());
         assert!(login("", "unknown").is_err());
         assert!(login("source-1", "unknown").is_err());
+
+        assert!(
+            Command::upsert_project(meta(), " ", None, v1::ProjectSettings::default()).is_err()
+        );
+        assert!(
+            Command::upsert_project(
+                meta(),
+                "Atlas",
+                None,
+                v1::ProjectSettings {
+                    favicon_path: "../bad.png".into(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            Command::update_project(
+                meta(),
+                None,
+                None,
+                false,
+                Some(v1::ProjectIcon {
+                    kind: Some(v1::project_icon::Kind::Lucide(v1::ProjectIconLucide {
+                        name: "folder".into(),
+                        color: "blue".into(),
+                    })),
+                }),
+                None,
+                false,
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            Command::update_project(
+                meta(),
+                None,
+                None,
+                false,
+                None,
+                Some("../bad.svg".into()),
+                false,
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            Command::update_project(
+                meta(),
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                vec![v1::TrackedFolder {
+                    path: "/repo/app".into(),
+                    name: "app".into(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            Command::create_mission_with_folders(
+                meta(),
+                "ship it",
+                None,
+                v1::RuntimeMode::FullAccess,
+                v1::InteractionMode::Default,
+                v1::WorktreePolicy::IsolatedPerLane,
+                None,
+                None,
+                vec!["relative/bad".into()],
+            )
+            .is_err()
+        );
     }
 
     #[test]

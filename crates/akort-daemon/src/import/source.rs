@@ -146,6 +146,23 @@ pub enum Uncontained {
     Missing,
 }
 
+/// Strips the Windows verbatim `\\?\` prefix from standard drive-letter paths (`\\?\X:\...` -> `X:\...`).
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() >= 7
+        && s.starts_with(r"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && bytes[6] == b'\\'
+    {
+        return PathBuf::from(&s[4..]);
+    }
+    path.to_path_buf()
+}
+
 /// The one containment rule for a source or bound repo root: absolute, no `.`/`..`, already canonical (no
 /// symlinked component), existing, and disjoint from the daemon state dir.
 pub fn contained_path(given: &Path, state_dir: &Path) -> Result<PathBuf, Uncontained> {
@@ -162,14 +179,21 @@ pub fn contained_path(given: &Path, state_dir: &Path) -> Result<PathBuf, Unconta
         Err(error) if error.kind() == ErrorKind::NotFound => return Err(Uncontained::Missing),
         Err(_) => return Err(Uncontained::Invalid),
     };
-    if canonical != given {
+    let canon_norm = strip_windows_verbatim(&canonical);
+    let given_norm = strip_windows_verbatim(given);
+    if canon_norm != given_norm {
         return Err(Uncontained::Invalid);
     }
     let state = fs::canonicalize(state_dir).map_err(|_| Uncontained::Invalid)?;
-    if canonical.starts_with(&state) || state.starts_with(&canonical) {
+    let state_norm = strip_windows_verbatim(&state);
+    if canon_norm.starts_with(&state_norm) || state_norm.starts_with(&canon_norm) {
         return Err(Uncontained::Invalid);
     }
-    Ok(canonical)
+    if cfg!(windows) && given_norm == given {
+        Ok(canon_norm)
+    } else {
+        Ok(canonical)
+    }
 }
 
 /// [`contained_path`] that is also a git work tree root.

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 const PROTOS: [&str; 15] = [
     "common",
+    "project",
     "mission",
     "tree",
     "plan",

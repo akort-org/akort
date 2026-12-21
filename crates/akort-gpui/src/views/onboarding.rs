@@ -576,6 +576,7 @@ pub fn apply_create_project_receipt(
                         environment_id: env_id.clone(),
                     }),
                     created_at: None,
+                    settings: None,
                 };
                 upsert_cached_project(&env_id, project);
             }
