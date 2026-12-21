@@ -69,6 +69,7 @@ def _make_screen(
     page: str | None = None,
     page_id: str | None = None,
     size: manifest.Dimensions | None = manifest.Dimensions(1512, 960),
+    engine: str = "akort-design",
     scale: float = 1.0,
     backend: str = "shadow",
     seed_atlas: bool = False,
@@ -84,6 +85,7 @@ def _make_screen(
         page=page,
         page_id=page_id,
         size=size,
+        engine=engine,
         scale=scale,
         backend=backend,
         seed_atlas=seed_atlas,
@@ -919,7 +921,7 @@ class RunnerTests(unittest.TestCase):
 
         with mock.patch("subprocess.run", side_effect=write_export((800, 600))):
             dims = runner.export_screen(
-                _make_screen(fig=fig_rel, size=None),
+                _make_screen(fig=fig_rel, size=None, engine="openpencil"),
                 self.tmp,
                 out_png,
                 openpencil_bin=op_bin,
@@ -929,7 +931,11 @@ class RunnerTests(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=write_export((800, 600))):
             with self.assertRaisesRegex(runner.RunnerError, "does not match manifest size"):
                 runner.export_screen(
-                    _make_screen(fig=fig_rel, size=manifest.Dimensions(1024, 768)),
+                    _make_screen(
+                        fig=fig_rel,
+                        size=manifest.Dimensions(1024, 768),
+                        engine="openpencil",
+                    ),
                     self.tmp,
                     out_png,
                     openpencil_bin=op_bin,
@@ -937,7 +943,7 @@ class RunnerTests(unittest.TestCase):
 
         with self.assertRaisesRegex(runner.RunnerError, "fig file not found"):
             runner.export_screen(
-                _make_screen(fig="missing.fig"),
+                _make_screen(fig="missing.fig", engine="openpencil"),
                 self.tmp,
                 out_png,
                 openpencil_bin=op_bin,
@@ -949,7 +955,7 @@ class RunnerTests(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=_fail_run):
             with self.assertRaisesRegex(runner.RunnerError, "boom"):
                 runner.export_screen(
-                    _make_screen(fig=fig_rel, size=None),
+                    _make_screen(fig=fig_rel, size=None, engine="openpencil"),
                     self.tmp,
                     out_png,
                     openpencil_bin=op_bin,
@@ -962,7 +968,7 @@ class RunnerTests(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=_noop_run):
             with self.assertRaises(runner.RunnerError):
                 runner.export_screen(
-                    _make_screen(fig=fig_rel, size=None),
+                    _make_screen(fig=fig_rel, size=None, engine="openpencil"),
                     self.tmp,
                     out_png,
                     openpencil_bin=op_bin,
@@ -1206,7 +1212,7 @@ class RunnerTests(unittest.TestCase):
         _write_rgba_png(ref_png, _solid_rgba(320, 320, (1, 2, 3, 255)))
         with self.assertRaisesRegex(runner.RunnerError, "fig file not found"):
             runner.export_screen(
-                _make_screen(fig="missing.fig"),
+                _make_screen(fig="missing.fig", engine="openpencil"),
                 self.tmp,
                 ref_png,
                 openpencil_bin=op_bin,
@@ -1226,7 +1232,11 @@ class RunnerTests(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=_fail_export_after_write):
             with self.assertRaisesRegex(runner.RunnerError, "export boom"):
                 runner.export_screen(
-                    _make_screen(fig=fig_rel, size=manifest.Dimensions(320, 320)),
+                    _make_screen(
+                        fig=fig_rel,
+                        size=manifest.Dimensions(320, 320),
+                        engine="openpencil",
+                    ),
                     self.tmp,
                     ref_png,
                     openpencil_bin=op_bin,
@@ -1299,7 +1309,7 @@ class RunnerTests(unittest.TestCase):
 
         with self.assertRaisesRegex(runner.RunnerError, "outside repository root"):
             runner.export_screen(
-                _make_screen(fig="design/screens/escape.fig"),
+                _make_screen(fig="design/screens/escape.fig", engine="openpencil"),
                 repo_root,
                 out_png,
                 openpencil_bin=op_bin,
@@ -1331,7 +1341,11 @@ class RunnerTests(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=_write_trunc_export):
             with self.assertRaises(runner.RunnerError):
                 runner.export_screen(
-                    _make_screen(fig=fig_rel, size=manifest.Dimensions(320, 320)),
+                    _make_screen(
+                        fig=fig_rel,
+                        size=manifest.Dimensions(320, 320),
+                        engine="openpencil",
+                    ),
                     self.tmp,
                     ref_png,
                     openpencil_bin=op_bin,
@@ -1405,7 +1419,12 @@ class RunnerTests(unittest.TestCase):
             contextlib.redirect_stderr(stderr_buf),
         ):
             runner.export_screen(
-                _make_screen(fig=fig_rel, size=manifest.Dimensions(320, 320), font_policy="warn"),
+                _make_screen(
+                    fig=fig_rel,
+                    size=manifest.Dimensions(320, 320),
+                    font_policy="warn",
+                    engine="openpencil",
+                ),
                 self.tmp,
                 out_png,
                 openpencil_bin=op_bin,
@@ -1418,7 +1437,12 @@ class RunnerTests(unittest.TestCase):
             contextlib.redirect_stderr(stderr_allow),
         ):
             runner.export_screen(
-                _make_screen(fig=fig_rel, size=manifest.Dimensions(320, 320), font_policy="allow"),
+                _make_screen(
+                    fig=fig_rel,
+                    size=manifest.Dimensions(320, 320),
+                    font_policy="allow",
+                    engine="openpencil",
+                ),
                 self.tmp,
                 out_png,
                 openpencil_bin=op_bin,
@@ -1899,6 +1923,8 @@ enabled = true
                 str(mpath),
                 "--out-dir",
                 str(out_dir),
+                "--engine",
+                "openpencil",
                 "--openpencil-bin",
                 str(op_fail),
                 "--skip-capture",
@@ -2055,6 +2081,8 @@ enabled = true
                 str(mpath),
                 "--out-dir",
                 str(out_dir),
+                "--engine",
+                "openpencil",
                 "--openpencil-bin",
                 "./missing-prog",
             ],

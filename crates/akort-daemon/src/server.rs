@@ -1049,6 +1049,13 @@ service! {
             self.serves_environment(r.target.as_ref())?;
             self.daemon.upload_artifact(&actor, r).await.map(Response::new)
         }
+        async fn render_design_preview(&self, request: Request<v1::RenderDesignPreviewRequest>) -> Result<Response<v1::RenderDesignPreviewResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let r = request.into_inner();
+            self.serves_environment(r.target.as_ref())?;
+            self.daemon.render_design_preview(&actor, r).await.map(Response::new)
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Single-agent chat surface shared by inline Control Panel drill-in and detached agent pop-outs.
 
 pub mod decode;
+pub mod design_card;
 mod input;
 pub mod links;
 pub mod media;
@@ -1174,8 +1175,9 @@ fn render_text_item(
     }
 
     let message_key = format!("{}:{}:{}", target.thread_id, seg.author_id, item_key);
-    let body_element = rich_text::render_rich_message_body_for_window(
+    let body_element = rich_text::render_rich_message_body_for_target(
         session,
+        Some(target),
         &message_key,
         &seg.text,
         body_color,

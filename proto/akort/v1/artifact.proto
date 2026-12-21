@@ -9,6 +9,7 @@ import "akort/v1/common.proto";
 service ArtifactService {
   rpc FetchArtifact(FetchArtifactRequest) returns (stream ArtifactChunk);
   rpc UploadArtifact(UploadArtifactRequest) returns (UploadArtifactResponse);
+  rpc RenderDesignPreview(RenderDesignPreviewRequest) returns (RenderDesignPreviewResponse);
 }
 
 // Metadata only, never inline bytes; bounded by akort_proto::validate_attachments.
@@ -55,4 +56,42 @@ message UploadArtifactResponse {
   Ref artifact_ref = 1;
   string sha256 = 2;
   uint64 size_bytes = 3;
+}
+
+message RenderDesignPreviewRequest {
+  Target target = 1;
+  string project_id = 2;
+  oneof source {
+    string workspace_path = 3;
+    string inline_source = 4;
+  }
+  string node_id = 5;
+  string title = 6;
+  float scale = 7;
+  uint32 max_edge = 8;
+}
+
+message DesignDiagnosticItem {
+  string rule = 1;
+  string severity = 2;
+  string message = 3;
+  string node_id = 4;
+}
+
+message RenderDesignPreviewResponse {
+  string content_sha256 = 1;
+  bool cache_hit = 2;
+  string title = 3;
+  string png_artifact_id = 4;
+  string png_sha256 = 5;
+  uint32 png_byte_len = 6;
+  uint32 width = 7;
+  uint32 height = 8;
+  string inspector_json = 9;
+  bool check_passed = 10;
+  uint32 error_count = 11;
+  uint32 warning_count = 12;
+  uint32 info_count = 13;
+  repeated DesignDiagnosticItem diagnostics = 14;
+  string unavailable_reason = 15;
 }

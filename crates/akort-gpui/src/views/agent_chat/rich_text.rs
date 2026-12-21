@@ -16,6 +16,7 @@ use crate::components;
 use crate::session::DesktopSession;
 use crate::theme::{self, AgentState};
 
+use super::design_card;
 use super::links;
 use super::media;
 use super::overlays;
@@ -45,6 +46,10 @@ pub enum RichBlock {
     InertSvgBlock {
         raw: String,
     },
+    AkDesignBlock {
+        language: String,
+        source: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +60,7 @@ enum PreparedRichBlock {
     Html(InertHtmlResult),
     SvgSanitized(Arc<sanitize::SanitizedSvg>),
     SvgBlocked(String),
+    AkDesign { title: String, source: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +162,10 @@ fn prepare_rich_block(block: RichBlock) -> PreparedRichBlock {
         RichBlock::InertSvgBlock { raw } => match sanitize::sanitize_svg(raw.as_bytes()) {
             Ok(sanitized) => PreparedRichBlock::SvgSanitized(Arc::new(sanitized)),
             Err(violation) => PreparedRichBlock::SvgBlocked(violation.to_string()),
+        },
+        RichBlock::AkDesignBlock { source, .. } => PreparedRichBlock::AkDesign {
+            title: design_card::infer_inline_design_title(&source),
+            source,
         },
         other => PreparedRichBlock::Plain(other),
     }
@@ -296,6 +306,10 @@ pub fn parse_rich_blocks(text: &str) -> Vec<RichBlock> {
                 "mermaid" => blocks.push(RichBlock::MermaidBlock { source: joined }),
                 "html" => blocks.push(RichBlock::InertHtmlBlock { raw: joined }),
                 "svg" => blocks.push(RichBlock::InertSvgBlock { raw: joined }),
+                "akdesign" | "akd" => blocks.push(RichBlock::AkDesignBlock {
+                    language: lowered,
+                    source: joined,
+                }),
                 _ => blocks.push(RichBlock::CodeBlock {
                     language,
                     code: joined,
@@ -946,16 +960,20 @@ fn inline_code_ranges(text: &str) -> Vec<Range<usize>> {
 
 #[allow(clippy::too_many_arguments)]
 fn render_paragraph(
+    session: &DesktopSession,
     session_entity: &Entity<DesktopSession>,
+    target: Option<&crate::session::AgentTarget>,
     message_key: &str,
     block_idx: usize,
     text: &str,
     root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let code_ranges = inline_code_ranges(text);
     let mut clickable: Vec<(Range<usize>, String)> = Vec::new();
+    let mut design_paths: Vec<String> = Vec::new();
     if let Some(root) = root {
         for (range, token) in links::extract_file_line_tokens(text) {
             if code_ranges
@@ -969,6 +987,23 @@ fn render_paragraph(
             }
         }
     }
+    for (range, token) in links::extract_design_file_tokens_for_root(text, root) {
+        let Some(rel) = links::normalize_design_rel_path_for_root(root, &token) else {
+            continue;
+        };
+        if !design_paths.contains(&rel) {
+            design_paths.push(rel);
+        }
+        let overlaps_code = code_ranges
+            .iter()
+            .any(|code| code.start < range.end && range.start < code.end);
+        let overlaps_click = clickable
+            .iter()
+            .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
+        if !overlaps_code && !overlaps_click {
+            clickable.push((range, token));
+        }
+    }
 
     let wrapper = div()
         .w_full()
@@ -978,7 +1013,7 @@ fn render_paragraph(
         .line_height(px(21.7 + bump))
         .text_color(body_color);
 
-    if code_ranges.is_empty() && clickable.is_empty() {
+    if code_ranges.is_empty() && clickable.is_empty() && design_paths.is_empty() {
         return wrapper.child(text.to_owned()).into_any_element();
     }
 
@@ -1021,49 +1056,100 @@ fn render_paragraph(
         )
     };
 
-    if clickable.is_empty() {
-        return wrapper.child(styled).into_any_element();
-    }
-
-    let click_ranges: Vec<Range<usize>> =
-        clickable.iter().map(|(range, _)| range.clone()).collect();
-    let linked: Vec<String> = clickable.into_iter().map(|(_, raw)| raw).collect();
-    let entity = session_entity.clone();
-    let resolve_root = root.map(Path::to_path_buf);
-    let element_id = ElementId::Name(SharedString::from(format!(
-        "rich-link-{message_key}-{block_idx}"
-    )));
-    let interactive = InteractiveText::new(element_id, styled).on_click(
-        click_ranges,
-        move |index, _window, cx| {
-            let Some(raw) = linked.get(index).cloned() else {
-                return;
-            };
-            let Some(root) = resolve_root.as_deref() else {
-                return;
-            };
-            match links::resolve_workspace_file_link(root, &raw) {
-                Ok(verified) => {
-                    let display = verified.display.clone();
-                    links::activate_workspace_link(verified, cx);
-                    cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+    let paragraph_el = if clickable.is_empty() {
+        wrapper.child(styled).into_any_element()
+    } else {
+        let click_ranges: Vec<Range<usize>> =
+            clickable.iter().map(|(range, _)| range.clone()).collect();
+        let linked: Vec<String> = clickable.into_iter().map(|(_, raw)| raw).collect();
+        let entity = session_entity.clone();
+        let click_target = target.cloned();
+        let resolve_root = root.map(Path::to_path_buf);
+        let element_id = ElementId::Name(SharedString::from(format!(
+            "rich-link-{message_key}-{block_idx}"
+        )));
+        let interactive = InteractiveText::new(element_id, styled).on_click(
+            click_ranges,
+            move |index, _window, cx| {
+                let Some(raw) = linked.get(index).cloned() else {
+                    return;
+                };
+                if let Some(rel_path) =
+                    links::normalize_design_rel_path_for_root(resolve_root.as_deref(), &raw)
+                {
+                    let target_for_click = click_target.clone();
                     entity.update(cx, |session, cx| {
-                        session.push_info_toast(format!("Copied {display}"), None, cx);
-                    });
-                }
-                Err(error) => {
-                    entity.update(cx, |session, cx| {
-                        session.push_error_toast(
-                            "Link blocked",
-                            Some(error.to_string().into()),
+                        let (scoped_target, project_id) =
+                            session.build_preview_target_for_agent(target_for_click.as_ref());
+                        crate::views::details::open_design_inspector_akdesign_with_target(
+                            session,
+                            crate::views::design_inspector::akdesign::AkDesignSource::WorkspaceFile {
+                                project_id,
+                                rel_path,
+                            },
+                            Some(scoped_target),
                             cx,
                         );
                     });
+                    return;
                 }
-            }
-        },
-    );
-    wrapper.child(interactive).into_any_element()
+                let Some(root) = resolve_root.as_deref() else {
+                    return;
+                };
+                match links::resolve_workspace_file_link(root, &raw) {
+                    Ok(verified) => {
+                        let display = verified.display.clone();
+                        links::activate_workspace_link(verified, cx);
+                        cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+                        entity.update(cx, |session, cx| {
+                            session.push_info_toast(format!("Copied {display}"), None, cx);
+                        });
+                    }
+                    Err(error) => {
+                        entity.update(cx, |session, cx| {
+                            session.push_error_toast(
+                                "Link blocked",
+                                Some(error.to_string().into()),
+                                cx,
+                            );
+                        });
+                    }
+                }
+            },
+        );
+        wrapper.child(interactive).into_any_element()
+    };
+
+    if design_paths.is_empty() {
+        return paragraph_el;
+    }
+
+    let (_, project_id) = session.build_preview_target_for_agent(target);
+    let mut stack = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(paragraph_el);
+    for (link_idx, rel_path) in design_paths.into_iter().take(4).enumerate() {
+        let card_key = format!("link-{message_key}-{block_idx}-{link_idx}");
+        let source = crate::views::design_inspector::akdesign::AkDesignSource::WorkspaceFile {
+            project_id: project_id.clone(),
+            rel_path,
+        };
+        stack = stack.child(design_card::render_inline_design_card(
+            session,
+            session_entity,
+            target,
+            card_key,
+            source,
+            None,
+            bump,
+            cx,
+        ));
+    }
+    stack.into_any_element()
 }
 
 fn security_banner(
@@ -1803,7 +1889,9 @@ fn render_inline_svg_block(
 
 #[allow(clippy::too_many_arguments)]
 fn render_prepared_block(
+    session: &DesktopSession,
     session_entity: &Entity<DesktopSession>,
+    target: Option<&crate::session::AgentTarget>,
     message_key: &str,
     block_idx: usize,
     block: &PreparedRichBlock,
@@ -1815,13 +1903,16 @@ fn render_prepared_block(
 ) -> AnyElement {
     match block {
         PreparedRichBlock::Plain(RichBlock::Paragraph(text)) => render_paragraph(
+            session,
             session_entity,
+            target,
             message_key,
             block_idx,
             text,
             root,
             body_color,
             bump,
+            cx,
         ),
         PreparedRichBlock::Plain(RichBlock::CodeBlock { language, code }) => {
             render_code_block(message_key, block_idx, language.as_deref(), code, bump)
@@ -1845,12 +1936,33 @@ fn render_prepared_block(
         PreparedRichBlock::SvgBlocked(reason) => {
             security_banner("circle-x", "SVG blocked", reason.clone(), bump)
         }
+        PreparedRichBlock::AkDesign { title, source } => design_card::render_inline_design_card(
+            session,
+            session_entity,
+            target,
+            format!("fence-{message_key}-{block_idx}"),
+            crate::views::design_inspector::akdesign::AkDesignSource::Inline {
+                title: title.clone(),
+                source: source.clone(),
+            },
+            Some(source.as_str()),
+            bump,
+            cx,
+        ),
         PreparedRichBlock::Plain(
             RichBlock::MermaidBlock { .. }
             | RichBlock::InertHtmlBlock { .. }
-            | RichBlock::InertSvgBlock { .. },
+            | RichBlock::InertSvgBlock { .. }
+            | RichBlock::AkDesignBlock { .. },
         ) => unreachable!("rich media blocks are prepared before render"),
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn has_markdown_or_rich_syntax(text: &str) -> bool {
@@ -1869,7 +1981,9 @@ fn has_markdown_or_rich_syntax(text: &str) -> bool {
     {
         return true;
     }
-    !links::extract_file_line_tokens(text).is_empty()
+    contains_ascii_case_insensitive(text, b".akdesign")
+        || !links::extract_file_line_tokens(text).is_empty()
+        || !links::extract_design_file_tokens(text).is_empty()
 }
 
 fn plain_body_element(text: &str, body_color: theme::Token, bump: f32) -> AnyElement {
@@ -1892,12 +2006,44 @@ pub fn render_rich_message_body(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    render_rich_message_body_for_window(session, message_key, text, body_color, bump, None, cx)
+    render_rich_message_body_for_target(
+        session,
+        None,
+        message_key,
+        text,
+        body_color,
+        bump,
+        None,
+        cx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_rich_message_body_for_window(
     session: &DesktopSession,
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_rich_message_body_for_target(
+        session,
+        None,
+        message_key,
+        text,
+        body_color,
+        bump,
+        window_id,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_rich_message_body_for_target(
+    session: &DesktopSession,
+    target: Option<&crate::session::AgentTarget>,
     message_key: &str,
     text: &str,
     body_color: theme::Token,
@@ -1914,7 +2060,7 @@ pub fn render_rich_message_body_for_window(
         return plain_body_element(text, body_color, bump);
     }
 
-    let root = links::workspace_root_for_session(session, cx);
+    let root = links::workspace_root_for_target(session, target, cx);
     let entity = cx.entity();
     let mut column = div()
         .w_full()
@@ -1927,7 +2073,9 @@ pub fn render_rich_message_body_for_window(
         .text_color(body_color);
     for (idx, block) in prepared.blocks.iter().enumerate() {
         column = column.child(render_prepared_block(
+            session,
             &entity,
+            target,
             message_key,
             idx,
             block,

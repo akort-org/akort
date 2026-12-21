@@ -21,13 +21,19 @@ _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 _LOOPBACK_GRPC_RE = re.compile(r"grpc://(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})")
 _MAX_SIZE_DIGITS = 5
 
+DEFAULT_ENGINE = "akort-design"
+VALID_ENGINES = frozenset({"akort-design", "openpencil"})
+
 _TOP_LEVEL_KEYS = frozenset({"defaults", "screen"})
 _SHARED_OPTION_KEYS = frozenset(
     {
+        "engine",
         "scale",
         "backend",
         "seed_atlas",
         "mode",
+        "design_mode",
+        "theme",
         "max_diff_pct",
         "color_threshold",
         "min_ssim",
@@ -36,10 +42,14 @@ _SHARED_OPTION_KEYS = frozenset(
         "enabled",
     }
 )
-_SCREEN_KEYS = _SHARED_OPTION_KEYS | frozenset({"id", "fig", "node", "page", "page_id", "view", "size"})
+_SCREEN_KEYS = _SHARED_OPTION_KEYS | frozenset(
+    {"id", "fig", "source", "node", "page", "page_id", "view", "size"}
+)
 _MODES = frozenset({"dense", "guided"})
 _FONT_POLICIES = frozenset({"warn", "strict", "allow"})
 _TARGET_KEYS = ("node", "page", "page_id")
+_FIG_SUFFIXES = frozenset({".fig"})
+_SOURCE_SUFFIXES = frozenset({".akdesign", ".fig"})
 
 
 class ManifestError(ValueError):
@@ -60,31 +70,48 @@ class Dimensions:
 
 @dataclass(frozen=True)
 class DefaultsConfig:
+    engine: str = DEFAULT_ENGINE
     scale: float = 1.0
     backend: str = "shadow"
     seed_atlas: bool = False
     mode: str | None = "dense"
+    design_mode: str | None = None
+    theme: str | None = None
     max_diff_pct: float = 2.0
     color_threshold: float = 0.10
     min_ssim: float | None = 0.95
     ignore_aa: bool = True
     font_policy: str = "warn"
     enabled: bool = True
+
+
+def _resolve_jailed_path(repo_root: Path, rel_path: str, field: str, context: str) -> Path:
+    root = repo_root.resolve()
+    resolved = (root / rel_path).resolve()
+    if not resolved.is_relative_to(root):
+        raise ManifestError(
+            f"{context}: {field} path resolves outside repository root: {rel_path} -> {resolved}"
+        )
+    return resolved
 
 
 @dataclass(frozen=True)
 class ScreenConfig:
     id: str
-    fig: str
-    view: str
+    fig: str = ""
+    view: str = ""
+    source: str | None = None
     node: str | None = None
     page: str | None = None
     page_id: str | None = None
     size: Dimensions | None = None
+    engine: str = DEFAULT_ENGINE
     scale: float = 1.0
     backend: str = "shadow"
     seed_atlas: bool = False
     mode: str | None = "dense"
+    design_mode: str | None = None
+    theme: str | None = None
     max_diff_pct: float = 2.0
     color_threshold: float = 0.10
     min_ssim: float | None = 0.95
@@ -92,14 +119,26 @@ class ScreenConfig:
     font_policy: str = "warn"
     enabled: bool = True
 
+    def __post_init__(self) -> None:
+        resolved_source = self.source if self.source is not None else self.fig
+        if not resolved_source:
+            raise ManifestError(f"screen '{self.id}': missing required source or fig path")
+        if not self.fig:
+            object.__setattr__(self, "fig", resolved_source)
+        if self.source is None:
+            object.__setattr__(self, "source", resolved_source)
+
+    def source_path(self, repo_root: Path) -> Path:
+        assert self.source is not None
+        return _resolve_jailed_path(repo_root, self.source, "source", f"screen '{self.id}'")
+
     def fig_path(self, repo_root: Path) -> Path:
-        root = repo_root.resolve()
-        resolved = (root / self.fig).resolve()
-        if not resolved.is_relative_to(root):
-            raise ManifestError(
-                f"screen '{self.id}': fig path resolves outside repository root: {self.fig} -> {resolved}"
-            )
-        return resolved
+        return self.source_path(repo_root)
+
+    def theme_path(self, repo_root: Path) -> Path | None:
+        if self.theme is None:
+            return None
+        return _resolve_jailed_path(repo_root, self.theme, "theme", f"screen '{self.id}'")
 
     def scale_arg(self) -> str:
         if self.scale.is_integer():
@@ -211,15 +250,41 @@ def _require_number(value: Any, field: str, context: str) -> float:
     return number
 
 
-def _parse_relative_fig(value: Any, context: str) -> str:
-    fig = _require_nonempty_str(value, "fig", context)
-    posix = PurePosixPath(fig)
-    win = PureWindowsPath(fig)
-    if posix.is_absolute() or win.is_absolute() or Path(fig).is_absolute():
-        raise ManifestError(f"{context}: fig path {fig!r} must be relative")
+def _parse_relative_path(
+    value: Any,
+    field: str,
+    context: str,
+    *,
+    allowed_suffixes: frozenset[str] | None = None,
+) -> str:
+    raw = _require_nonempty_str(value, field, context)
+    posix = PurePosixPath(raw)
+    win = PureWindowsPath(raw)
+    if posix.is_absolute() or win.is_absolute() or Path(raw).is_absolute():
+        raise ManifestError(f"{context}: {field} path {raw!r} must be relative")
     if ".." in posix.parts or ".." in win.parts:
-        raise ManifestError(f"{context}: fig path {fig!r} must not contain '..'")
-    return fig
+        raise ManifestError(f"{context}: {field} path {raw!r} must not contain '..'")
+    if allowed_suffixes is not None:
+        suffix = posix.suffix.lower()
+        if suffix not in allowed_suffixes:
+            expected = ", ".join(sorted(allowed_suffixes))
+            raise ManifestError(
+                f"{context}: {field} path {raw!r} must end with one of: {expected}"
+            )
+    return raw
+
+
+def _parse_engine(value: Any, context: str) -> str:
+    if isinstance(value, str) and value in VALID_ENGINES:
+        return value
+    expected = ", ".join(sorted(VALID_ENGINES))
+    raise ManifestError(f"{context}: engine must be one of: {expected}")
+
+
+def _parse_optional_str(value: Any, field: str, context: str) -> str | None:
+    if value is False:
+        return None
+    return _require_nonempty_str(value, field, context)
 
 
 def _parse_mode(value: Any, context: str) -> str | None:
@@ -242,6 +307,10 @@ def _parse_min_ssim(value: Any, context: str) -> float | None:
 def _parse_shared_options(
     table: Mapping[str, Any], base: DefaultsConfig, context: str
 ) -> DefaultsConfig:
+    engine = base.engine
+    if "engine" in table:
+        engine = _parse_engine(table["engine"], context)
+
     scale = base.scale
     if "scale" in table:
         scale = _require_number(table["scale"], "scale", context)
@@ -259,6 +328,15 @@ def _parse_shared_options(
     mode = base.mode
     if "mode" in table:
         mode = _parse_mode(table["mode"], context)
+
+    design_mode = base.design_mode
+    if "design_mode" in table:
+        design_mode = _parse_optional_str(table["design_mode"], "design_mode", context)
+
+    theme = base.theme
+    if "theme" in table:
+        raw_theme = table["theme"]
+        theme = None if raw_theme is False else _parse_relative_path(raw_theme, "theme", context)
 
     max_diff_pct = base.max_diff_pct
     if "max_diff_pct" in table:
@@ -294,10 +372,13 @@ def _parse_shared_options(
     validate_backend_and_seed(backend, seed_atlas, context)
 
     return DefaultsConfig(
+        engine=engine,
         scale=scale,
         backend=backend,
         seed_atlas=seed_atlas,
         mode=mode,
+        design_mode=design_mode,
+        theme=theme,
         max_diff_pct=max_diff_pct,
         color_threshold=color_threshold,
         min_ssim=min_ssim,
@@ -322,9 +403,20 @@ def _parse_screen(
         )
     context = f"screen '{screen_id}'"
 
-    if "fig" not in table:
-        raise ManifestError(f"{context}: missing required key 'fig'")
-    fig = _parse_relative_fig(table["fig"], context)
+    has_fig = "fig" in table
+    has_source = "source" in table
+    if has_fig and has_source:
+        raise ManifestError(f"{context}: 'fig' and 'source' are mutually exclusive; specify only one")
+    if not has_fig and not has_source:
+        raise ManifestError(f"{context}: missing required key 'source' (or legacy 'fig')")
+    if has_source:
+        source = _parse_relative_path(
+            table["source"], "source", context, allowed_suffixes=_SOURCE_SUFFIXES
+        )
+    else:
+        source = _parse_relative_path(
+            table["fig"], "fig", context, allowed_suffixes=_FIG_SUFFIXES
+        )
 
     if "view" not in table:
         raise ManifestError(f"{context}: missing required key 'view'")
@@ -350,16 +442,20 @@ def _parse_screen(
     opts = _parse_shared_options(table, defaults, context)
     return ScreenConfig(
         id=screen_id,
-        fig=fig,
+        fig=source,
+        source=source,
         view=view,
         node=targets["node"],
         page=targets["page"],
         page_id=targets["page_id"],
         size=size,
+        engine=opts.engine,
         scale=opts.scale,
         backend=opts.backend,
         seed_atlas=opts.seed_atlas,
         mode=opts.mode,
+        design_mode=opts.design_mode,
+        theme=opts.theme,
         max_diff_pct=opts.max_diff_pct,
         color_threshold=opts.color_threshold,
         min_ssim=opts.min_ssim,
@@ -397,6 +493,8 @@ def load_manifest(path: Path, repo_root: Path | None = None) -> ParityManifest:
             raise ManifestError("manifest: 'defaults' must be a table")
         _check_keys(defaults_table, _SHARED_OPTION_KEYS, "defaults")
         defaults = _parse_shared_options(defaults_table, defaults, "defaults")
+        if defaults.theme is not None:
+            _resolve_jailed_path(resolved_root, defaults.theme, "theme", "defaults")
 
     screens: list[ScreenConfig] = []
     seen_ids: set[str] = set()
@@ -410,7 +508,8 @@ def load_manifest(path: Path, repo_root: Path | None = None) -> ParityManifest:
             screen = _parse_screen(entry, defaults, index)
             if screen.id in seen_ids:
                 raise ManifestError(f"duplicate screen id {screen.id!r}")
-            screen.fig_path(resolved_root)
+            screen.source_path(resolved_root)
+            screen.theme_path(resolved_root)
             seen_ids.add(screen.id)
             screens.append(screen)
 

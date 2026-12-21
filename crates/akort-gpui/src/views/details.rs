@@ -99,11 +99,39 @@ pub fn open_design_inspector(
     }
     {
         let ui = cx.default_global::<DetailsUiState>();
+        ui.last_details_sub_view = session.active_details;
         ui.design_tab_active = true;
         ui.route_tab_active = false;
     }
     session.set_tab(PanelTab::Details, cx);
     cx.notify();
+}
+
+/// Opens Design Inspector inside Details for a standalone `.akdesign` or `.fig` source with an optional target scope.
+pub fn open_design_inspector_akdesign_with_target(
+    session: &mut DesktopSession,
+    source: design_inspector::akdesign::AkDesignSource,
+    target: Option<v1::Target>,
+    cx: &mut Context<DesktopSession>,
+) {
+    design_inspector::akdesign::open_akdesign_source_with_target(session, source, target, cx);
+    {
+        let ui = cx.default_global::<DetailsUiState>();
+        ui.last_details_sub_view = session.active_details;
+        ui.design_tab_active = true;
+        ui.route_tab_active = false;
+    }
+    session.set_tab(PanelTab::Details, cx);
+    cx.notify();
+}
+
+/// Opens Design Inspector inside Details for a standalone `.akdesign` or `.fig` source.
+pub fn open_design_inspector_akdesign(
+    session: &mut DesktopSession,
+    source: design_inspector::akdesign::AkDesignSource,
+    cx: &mut Context<DesktopSession>,
+) {
+    open_design_inspector_akdesign_with_target(session, source, None, cx);
 }
 
 /// Fills `layout.panel` (36px switcher toolbar + selected-agent scope strip + active Details sub-view).

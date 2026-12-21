@@ -51,6 +51,7 @@ pub struct DaemonConfig {
     /// Pattern A work dirs (quarantine, WIP, mirrors); must sit outside `state_dir`.
     pub mesh_work_root: Option<PathBuf>,
     pub workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
+    pub akd_bridge: crate::design::akd_bridge::AkortDesignBridgeConfig,
 }
 
 mod instance;
@@ -80,6 +81,7 @@ impl DaemonConfig {
             credentials: Default::default(),
             mesh_work_root: None,
             workspaces: None,
+            akd_bridge: crate::design::akd_bridge::AkortDesignBridgeConfig::default(),
         }
     }
 
@@ -156,6 +158,14 @@ impl DaemonConfig {
         workspaces: Arc<crate::harness::workspace::WorkspaceResolver>,
     ) -> Self {
         self.workspaces = Some(workspaces);
+        self
+    }
+
+    pub fn with_akd_bridge(
+        mut self,
+        config: crate::design::akd_bridge::AkortDesignBridgeConfig,
+    ) -> Self {
+        self.akd_bridge = config;
         self
     }
 
@@ -1264,6 +1274,7 @@ pub struct AkortDaemon {
     mesh_work_root: Option<PathBuf>,
     workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
     verify: plan_engine::verify::VerifyConfig,
+    akd_bridge: crate::design::akd_bridge::AkortDesignBridge,
     /// Serializes bridge mints so `reconcile_bridge_token_files` never sweeps a concurrent mint's pending secret.
     bridge_mint: Arc<tokio::sync::Mutex<()>>,
     /// Signalled after an `ApplyUpdate(Daemon)` intent commits; the activation dispatcher waits on it.
@@ -1653,6 +1664,7 @@ impl AkortDaemon {
             mesh_work_root,
             workspaces: config.workspaces,
             verify: config.verify,
+            akd_bridge: crate::design::akd_bridge::AkortDesignBridge::new(config.akd_bridge),
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
             draining_for_update: Arc::new(AtomicBool::new(false)),
@@ -2472,6 +2484,14 @@ impl AkortDaemon {
             sha256,
             size_bytes,
         })
+    }
+
+    pub async fn render_design_preview(
+        &self,
+        actor: &Actor,
+        request: v1::RenderDesignPreviewRequest,
+    ) -> Result<v1::RenderDesignPreviewResponse, Status> {
+        self.akd_bridge.render_preview(self, actor, request).await
     }
 
     /// `ListChanges` from the `pr_changes` projection, filtered to PRs the caller may see.
