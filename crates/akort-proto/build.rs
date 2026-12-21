@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-const PROTOS: [&str; 15] = [
+const PROTOS: [&str; 16] = [
     "common",
     "project",
     "mission",

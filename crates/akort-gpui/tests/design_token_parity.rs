@@ -97,11 +97,17 @@ fn parse_akdesign_color_tokens(source: &str) -> BTreeMap<String, u32> {
 
         if brace_depth == 0 {
             if line.starts_with("tokens ") {
-                assert!(!saw_tokens_block, "line {line_no}: multiple `tokens` blocks");
+                assert!(
+                    !saw_tokens_block,
+                    "line {line_no}: multiple `tokens` blocks"
+                );
                 saw_tokens_block = true;
                 let opens = line.matches('{').count();
                 let closes = line.matches('}').count();
-                assert!(opens >= 1, "line {line_no}: expected `{{` to open `tokens` block");
+                assert!(
+                    opens >= 1,
+                    "line {line_no}: expected `{{` to open `tokens` block"
+                );
                 brace_depth = (brace_depth + opens)
                     .checked_sub(closes)
                     .unwrap_or_else(|| panic!("line {line_no}: unbalanced `}}`"));
@@ -144,13 +150,22 @@ fn parse_akdesign_color_tokens(source: &str) -> BTreeMap<String, u32> {
     }
 
     assert!(saw_tokens_block, "missing `tokens` block in .akdesign file");
-    assert!(brace_depth == 0, "unclosed `tokens` block in .akdesign file");
-    assert!(!parsed.is_empty(), "parsed zero color tokens from .akdesign file");
+    assert!(
+        brace_depth == 0,
+        "unclosed `tokens` block in .akdesign file"
+    );
+    assert!(
+        !parsed.is_empty(),
+        "parsed zero color tokens from .akdesign file"
+    );
     parsed
 }
 
 fn validate_akdesign_manifest(source: &str) {
-    assert!(!source.trim().is_empty(), "design/akdesign.toml must not be empty");
+    assert!(
+        !source.trim().is_empty(),
+        "design/akdesign.toml must not be empty"
+    );
 
     let mut current_section: Option<String> = None;
     let mut top_keys = BTreeMap::new();
@@ -267,7 +282,11 @@ fn akdesign_oled_tokens_match_theme_colors_bidirectionally() {
             ));
         }
     }
-    assert!(mismatches.is_empty(), "color value mismatches:\n{}", mismatches.join("\n"));
+    assert!(
+        mismatches.is_empty(),
+        "color value mismatches:\n{}",
+        mismatches.join("\n")
+    );
 
     assert_eq!(theme_tokens.len(), 46);
 }
