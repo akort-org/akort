@@ -222,7 +222,7 @@ fn strip_cfg_test<'a>(toks: &[&'a str]) -> Vec<&'a str> {
             continue;
         }
         let end = match_delim(toks, i + 1, "[", "]");
-        if &toks[i + 2..end] != ["cfg", "(", "test", ")"] {
+        if toks[i + 2..end] != ["cfg", "(", "test", ")"] {
             out.extend_from_slice(&toks[i..=end]);
             i = end + 1;
             continue;
