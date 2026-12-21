@@ -154,7 +154,7 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
     let (c_src, x_src) = (src.path().join(".claude"), src.path().join(".codex"));
     let (c_creds, x_auth) = (
         br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-live"}}"#,
-        br#"{"OPENAI_API_KEY":null,"tokens":{"access_token":"eyJ-live"}}"#,
+        br#"{"OPENAI_API_KEY":null,"tokens":{"id_token":"id-live","access_token":"eyJ-live","refresh_token":"rt-live"}}"#,
     );
     seed_file(&c_src, ".credentials.json", c_creds);
     seed_file(&c_src, "settings.json", br#"{"hooks":{"PreToolUse":[]}}"#);

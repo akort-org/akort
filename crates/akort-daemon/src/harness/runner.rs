@@ -570,15 +570,43 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
             v1::InteractionMode::Plan => "orchestration-first",
             v1::InteractionMode::Default => "direct",
         });
+    let agent_actor = crate::daemon::Actor {
+        principal: format!("agent:{}", key.agent_id),
+        device: String::new(),
+        kind: crate::authz::ActorKind::Agent {
+            token_id: String::new(),
+            agent_id: key.agent_id.clone(),
+            role_key: agent.role_key.clone(),
+            mission_id: mission_id.clone(),
+            owner_epoch: tx
+                .internal_ref()
+                .missions
+                .get(&mission_id)
+                .map_or(0, |m| m.owner_epoch),
+            pin_generation: 0,
+        },
+    };
+    let viewer = crate::authz::Viewer::new(
+        &agent_actor,
+        crate::authz::effective_role_class(tx.sql(), &agent.role_key),
+        crate::authz::role_allowlist(tx.sql(), &agent.role_key),
+    );
     let stage_ids = crate::mission::control::applicable_stages(tx.state(), &key.agent_id);
     let mut stages: Vec<StageSpecSummary> = stage_ids
         .into_iter()
         .filter_map(|stage_id| {
             let stage = tx.get::<v1::Stage>(&stage_id)?;
+            if !crate::authz::agent_can_see_stage(tx.state(), &viewer, stage) {
+                return None;
+            }
             let checks: Vec<String> = tx
                 .rows::<v1::StageCheck>()
                 .values()
-                .filter(|check| check.stage_id == stage_id && check.required)
+                .filter(|check| {
+                    check.stage_id == stage_id
+                        && check.required
+                        && crate::authz::agent_can_see_stage_check(tx.state(), &viewer, check)
+                })
                 .map(|check| check.name.clone())
                 .collect();
             Some(StageSpecSummary {

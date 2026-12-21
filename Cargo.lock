@@ -303,6 +303,7 @@ dependencies = [
  "chrono",
  "gpui",
  "parking_lot",
+ "rustix",
  "serde_json",
  "smallvec",
  "tokio",

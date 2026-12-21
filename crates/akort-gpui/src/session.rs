@@ -5333,12 +5333,46 @@ async fn execute_workspace_import_op(
                     return Err(format!("{label}: {e}"));
                 }
             };
-            touched.push(manifest_ref_from_receipt(
-                &label,
-                "commit",
-                &committed,
-                Some(&staged_ref),
-            )?);
+            let committed_ref =
+                manifest_ref_from_receipt(&label, "commit", &committed, Some(&staged_ref))?;
+            touched.push(committed_ref.clone());
+            let committed_items = store
+                .import_items(committed_ref.clone())
+                .await
+                .map_err(|e| {
+                    format!(
+                        "{label}: failed to verify committed items ({e}); original staged import was preserved"
+                    )
+                })?;
+            if !committed_items.complete {
+                return Err(format!(
+                    "{label}: committed item list was truncated; original staged import was preserved"
+                ));
+            }
+            let confirmed_paths: std::collections::BTreeSet<&str> = committed_items
+                .rows
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.disposition
+                            .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok()),
+                        Some(
+                            v1::ImportItemDisposition::Imported
+                                | v1::ImportItemDisposition::Duplicate
+                        )
+                    )
+                })
+                .map(|item| item.source_path.as_str())
+                .collect();
+            let unconfirmed = expected_paths
+                .iter()
+                .filter(|p| !confirmed_paths.contains(*p))
+                .count();
+            if unconfirmed > 0 {
+                return Err(format!(
+                    "{label}: committed replacement skipped or omitted {unconfirmed} selected item(s); original staged import was preserved"
+                ));
+            }
             let cancelled = store
                 .cancel_import(manifest_ref.clone())
                 .await

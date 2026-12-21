@@ -215,6 +215,9 @@ fn probe_local_providers_requires_usable_auth_files_and_honors_ollama_and_existi
         &b"{}"[..],
         br#"{"hello":"world"}"#,
         br#"{"tokens":{"access_token":"   "}}"#,
+        br#"{"tokens":{"id_token":"only-id"}}"#,
+        br#"{"tokens":{"id_token":"id-1","access_token":"at-1"}}"#,
+        br#"{"tokens":{"id_token":"id-1","access_token":"at-1","refresh_token":"rt-1","access_token":""}}"#,
     ] {
         std::fs::write(root.join(".codex/auth.json"), bad).unwrap();
         let res = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
@@ -243,7 +246,7 @@ fn probe_local_providers_requires_usable_auth_files_and_honors_ollama_and_existi
     .unwrap();
     std::fs::write(
         root.join(".codex/auth.json"),
-        br#"{"tokens":{"access_token":"eyJ-test"}}"#,
+        br#"{"tokens":{"id_token":"id-test","access_token":"eyJ-test","refresh_token":"rt-test"}}"#,
     )
     .unwrap();
     std::fs::create_dir_all(root.join(".config/opencode")).unwrap();

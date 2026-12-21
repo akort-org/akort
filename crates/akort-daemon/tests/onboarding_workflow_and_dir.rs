@@ -442,11 +442,22 @@ fn validate_provider_auth_json_enforces_strict_provider_schemas() {
         ("codex", br#"{"OPENAI_API_KEY":"sk-live"}"#, true),
         (
             "codex",
-            br#"{"OPENAI_API_KEY":null,"tokens":{"access_token":"eyJ-live"}}"#,
+            br#"{"OPENAI_API_KEY":null,"tokens":{"id_token":"id-live","access_token":"eyJ-live","refresh_token":"rt-live"}}"#,
             true,
         ),
-        ("codex", br#"{"tokens":{"refresh_token":"rt-live"}}"#, true),
-        ("codex", br#"{"tokens":{"id_token":"id-live"}}"#, true),
+        ("codex", br#"{"tokens":{"access_token":"eyJ-live"}}"#, false),
+        (
+            "codex",
+            br#"{"tokens":{"id_token":"id-live","access_token":"eyJ-live"}}"#,
+            false,
+        ),
+        ("codex", br#"{"tokens":{"refresh_token":"rt-live"}}"#, false),
+        ("codex", br#"{"tokens":{"id_token":"id-live"}}"#, false),
+        (
+            "codex",
+            br#"{"tokens":{"id_token":"id-live","access_token":"eyJ-live","refresh_token":"rt-live","access_token":""}}"#,
+            false,
+        ),
         ("claude", br#"{"hello":"world"}"#, false),
         ("claude", br#"{"claudeAiOauth":{}}"#, false),
         (

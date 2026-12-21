@@ -551,10 +551,9 @@ mod admit {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
         if let Some(raw) = request.import_source_path.as_deref() {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if raw.trim().is_empty() || raw != raw.trim() {
                 return Err(Status::invalid_argument(
-                    "import_source_path must not be empty or whitespace",
+                    "import_source_path must not be empty or have leading/trailing whitespace",
                 ));
             }
             if !is_local {
@@ -568,15 +567,12 @@ mod admit {
                     source.harness_key
                 )));
             }
-            if raw.contains('\0')
-                || raw.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES
-                || trimmed.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES
-            {
+            if raw.contains('\0') || raw.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES {
                 return Err(Status::invalid_argument(
                     "import_source_path must not contain NUL bytes or exceed 4096 bytes",
                 ));
             }
-            let path = std::path::Path::new(trimmed);
+            let path = std::path::Path::new(raw);
             if !path.is_absolute() {
                 return Err(Status::invalid_argument(
                     "import_source_path must be an absolute path",
@@ -587,7 +583,7 @@ mod admit {
                     c,
                     std::path::Component::CurDir | std::path::Component::ParentDir
                 )
-            }) || trimmed.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
+            }) || raw.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
             {
                 return Err(Status::invalid_argument(
                     "import_source_path must not contain `.` or `..` components",

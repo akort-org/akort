@@ -1,3 +1,4 @@
+#[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
@@ -16,25 +17,6 @@ use super::catalog_ops::validate_custom_v1_url;
 
 const MAX_AUTH_FILE_BYTES: u64 = 1_048_576;
 const MAX_JSON_DEPTH: usize = 64;
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm", target_arch = "m68k")
-))]
-const UNIX_OPEN_FLAGS: i32 = 0x1_0000 | 0x8_0000 | 0x800;
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "m68k"))
-))]
-const UNIX_OPEN_FLAGS: i32 = 0x2_0000 | 0x8_0000 | 0x800;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const UNIX_OPEN_FLAGS: i32 = 0x100 | 0x100_0000 | 0x4;
-#[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-const UNIX_OPEN_FLAGS: i32 = 0x100 | 0x10_0000 | 0x4;
-#[cfg(target_os = "openbsd")]
-const UNIX_OPEN_FLAGS: i32 = 0x100 | 0x1_0000 | 0x4;
-#[cfg(target_os = "netbsd")]
-const UNIX_OPEN_FLAGS: i32 = 0x100 | 0x40_0000 | 0x4;
 
 #[derive(Clone, Copy)]
 enum AuthShape {
@@ -224,74 +206,104 @@ fn validate_auth_json(bytes: &[u8], shape: AuthShape) -> bool {
     let Ok(src) = std::str::from_utf8(bytes) else {
         return false;
     };
-    let (mut s, mut valid) = (
-        JsonScanner {
-            src,
-            pos: 0,
-            depth: 0,
-        },
-        false,
-    );
+    let mut s = JsonScanner {
+        src,
+        pos: 0,
+        depth: 0,
+    };
+    let (mut top_mask, mut nested_ok, mut any_key) = (0u8, false, false);
     let ok = s.object(|s, key| {
-        let nested: Option<&[&str]> = match (shape, key) {
-            (AuthShape::Claude, Some("claudeAiOauth")) => Some(&["accessToken", "refreshToken"]),
+        any_key = true;
+        let nested: Option<(&[&str], bool)> = match (shape, key) {
+            (AuthShape::Claude, Some("claudeAiOauth")) => {
+                Some((&["accessToken", "refreshToken"], false))
+            }
             (AuthShape::Codex, Some("tokens")) => {
-                Some(&["access_token", "refresh_token", "id_token"])
+                Some((&["access_token", "refresh_token", "id_token"], true))
             }
             _ => None,
         };
-        if let Some(keys) = nested {
+        if let Some((keys, require_all)) = nested {
             s.ws();
             if s.peek() == Some(b'{') {
+                let mut sub_mask = 0u8;
                 s.object(|s, k| {
-                    if k.is_some_and(|n| keys.contains(&n)) {
-                        valid |= s.non_empty_str()?;
+                    if let Some(idx) = k.and_then(|n| keys.iter().position(|want| want == &n)) {
+                        if s.non_empty_str()? {
+                            sub_mask |= 1 << idx;
+                        } else {
+                            sub_mask &= !(1 << idx);
+                        }
                     } else {
                         s.skip()?;
                     }
                     Some(())
                 })?;
+                nested_ok = if require_all {
+                    sub_mask == (1u8 << keys.len()) - 1
+                } else {
+                    sub_mask != 0
+                };
             } else {
+                nested_ok = false;
                 s.skip()?;
             }
-        } else if matches!(
-            (shape, key),
-            (AuthShape::Claude, Some("accessToken" | "apiKey"))
-                | (AuthShape::Codex, Some("OPENAI_API_KEY"))
-        ) {
-            valid |= s.non_empty_str()?;
+        } else if let Some(slot) = match (shape, key) {
+            (AuthShape::Claude, Some("accessToken")) => Some(0u8),
+            (AuthShape::Claude, Some("apiKey")) => Some(1u8),
+            (AuthShape::Codex, Some("OPENAI_API_KEY")) => Some(0u8),
+            _ => None,
+        } {
+            if s.non_empty_str()? {
+                top_mask |= 1 << slot;
+            } else {
+                top_mask &= !(1 << slot);
+            }
         } else {
-            valid |= matches!(shape, AuthShape::NonEmptyObject);
             s.skip()?;
         }
         Some(())
     });
     s.ws();
+    let valid = match shape {
+        AuthShape::NonEmptyObject => any_key,
+        AuthShape::Claude | AuthShape::Codex => nested_ok || top_mask != 0,
+    };
     ok.is_some() && valid && s.pos == s.src.len()
 }
 
+#[cfg(unix)]
+fn open_auth_file_readonly(path: &Path) -> Option<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .ok()?;
+    Some(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_auth_file_readonly(path: &Path) -> Option<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    OpenOptions::new().read(true).open(path).ok()
+}
+
 fn has_usable_json_auth_file(dir: &Path, filename: &str, shape: AuthShape) -> bool {
-    let ok_meta = |p: &Path, dir: bool| {
-        std::fs::symlink_metadata(p).is_ok_and(|m| {
-            !m.file_type().is_symlink() && if dir { m.is_dir() } else { m.is_file() }
-        })
-    };
+    let dir_ok =
+        std::fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    if !dir_ok {
+        return false;
+    }
     let path = dir.join(filename);
-    if !ok_meta(dir, true) {
+    let Some(file) = open_auth_file_readonly(&path) else {
         return false;
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(UNIX_OPEN_FLAGS);
-    }
-    #[cfg(not(unix))]
-    if !ok_meta(&path, false) {
-        return false;
-    }
-    let Ok((file, meta)) = opts.open(&path).and_then(|f| f.metadata().map(|m| (f, m))) else {
+    };
+    let Ok(meta) = file.metadata() else {
         return false;
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_AUTH_FILE_BYTES {

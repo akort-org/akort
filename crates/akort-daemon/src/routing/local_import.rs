@@ -157,7 +157,8 @@ enum AuthCheck {
     NonEmptyStr,
     Obj(
         &'static [&'static str],
-        Option<&'static [&'static str]>,
+        Option<(&'static [&'static str], bool)>,
+        bool,
         bool,
     ),
 }
@@ -166,7 +167,7 @@ impl<'de> DeserializeSeed<'de> for AuthCheck {
     type Value = bool;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
         match self {
-            Self::Obj(_, _, true) => d.deserialize_map(self),
+            Self::Obj(_, _, _, true) => d.deserialize_map(self),
             _ => d.deserialize_any(self),
         }
     }
@@ -199,15 +200,15 @@ impl<'de> Visitor<'de> for AuthCheck {
         Ok(false)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        let Self::Obj(keys, nested, _) = self else {
+        let Self::Obj(keys, nested, require_all, _) = self else {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
             return Ok(false);
         };
         let (mut mask, mut nested_ok) = (0u8, false);
         while let Some(slot) = map.next_key_seed(KeyMatch(keys))? {
             match (slot, nested) {
-                (Some(0), Some(sub)) => {
-                    nested_ok = map.next_value_seed(Self::Obj(sub, None, false))?;
+                (Some(0), Some((sub, sub_all))) => {
+                    nested_ok = map.next_value_seed(Self::Obj(sub, None, sub_all, false))?;
                 }
                 (Some(i), _) if map.next_value_seed(Self::NonEmptyStr)? => mask |= 1 << i,
                 (Some(i), _) => mask &= !(1 << i),
@@ -216,26 +217,33 @@ impl<'de> Visitor<'de> for AuthCheck {
                 }
             }
         }
-        Ok(nested_ok || mask != 0)
+        let own_ok = if require_all {
+            mask == (1u8 << keys.len()) - 1
+        } else {
+            mask != 0
+        };
+        Ok(nested_ok || own_ok)
     }
 }
 
 pub fn validate_provider_auth_json(provider: &str, bytes: &[u8]) -> Result<(), &'static str> {
-    let (keys, nested, missing) = match provider {
+    let (keys, nested, nested_all, missing) = match provider {
         "claude" => (
             &["claudeAiOauth", "accessToken", "apiKey"][..],
             &["accessToken", "refreshToken"][..],
+            false,
             "claude credentials lack a non-empty OAuth token or API key",
         ),
         "codex" => (
             &["tokens", "OPENAI_API_KEY"][..],
             &["access_token", "refresh_token", "id_token"][..],
-            "codex auth.json lacks a non-empty OPENAI_API_KEY or OAuth token",
+            true,
+            "codex auth.json lacks a non-empty OPENAI_API_KEY or complete OAuth tokens",
         ),
         _ => return Err("unsupported credential provider"),
     };
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let valid = AuthCheck::Obj(keys, Some(nested), true)
+    let valid = AuthCheck::Obj(keys, Some((nested, nested_all)), false, true)
         .deserialize(&mut de)
         .map_err(|_| "credential file must be a valid JSON object")?;
     de.end()
