@@ -164,9 +164,26 @@ pub struct DiscoveredWorkspace {
     pub manifest_bindings: Vec<WorkspaceManifestBinding>,
 }
 
+fn strip_windows_verbatim_drive(path: &str) -> &str {
+    let stripped = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"));
+    if let Some(rest) = stripped {
+        let b = rest.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\')
+        {
+            return rest;
+        }
+    }
+    path
+}
+
 pub fn normalize_workspace_key(path: &str) -> Option<String> {
     const FORBIDDEN: [&str; 5] = [r"\\?\", "//?/", r"\\.\", "//./", r"\\"];
-    let trimmed = path.trim();
+    let trimmed = strip_windows_verbatim_drive(path.trim());
     let b = trimmed.as_bytes();
     let is_abs = trimmed.starts_with('/')
         || (b.len() >= 3
@@ -482,5 +499,10 @@ mod tests {
         assert_eq!(solo.thread_count, 20);
         assert_eq!(ak.sources, [T3Code, ClaudeCode, Codex]);
         assert_eq!(ak.manifest_bindings.len(), 5);
+        assert_eq!(
+            normalize_workspace_key(r"\\?\C:\Users\dev\akort\"),
+            Some(r"C:\Users\dev\akort".to_owned())
+        );
+        assert_eq!(normalize_workspace_key(r"\\?\UNC\server\share\akort"), None);
     }
 }

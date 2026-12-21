@@ -50,7 +50,7 @@ pub fn is_supported_account_provider(provider_key: Option<&str>) -> bool {
 }
 
 pub fn supports_local_credential_import(provider_key: Option<&str>) -> bool {
-    matches!(provider_key, Some("claude" | "codex"))
+    cfg!(unix) && matches!(provider_key, Some("claude" | "codex"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

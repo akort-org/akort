@@ -16,7 +16,7 @@ use super::catalog::{
 use super::catalog_ops::validate_custom_v1_url;
 
 const MAX_AUTH_FILE_BYTES: u64 = 1_048_576;
-const MAX_JSON_DEPTH: usize = 64;
+const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Clone, Copy)]
 enum AuthShape {

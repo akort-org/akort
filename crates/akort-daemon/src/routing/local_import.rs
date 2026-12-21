@@ -32,6 +32,7 @@ pub fn provider_credential_allowlist(provider: &str) -> Option<&'static [&'stati
     }
 }
 
+#[cfg(unix)]
 type StagedFiles = Vec<(&'static str, Zeroizing<Vec<u8>>)>;
 
 #[derive(Debug)]

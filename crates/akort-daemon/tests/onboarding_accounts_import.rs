@@ -136,6 +136,7 @@ async fn multi_subscription_derived_isolated_homes_and_invalid_component_guards(
     daemon.shutdown();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_never_overwrites() {
     for (prov, expected) in [

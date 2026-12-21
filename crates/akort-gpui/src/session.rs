@@ -5353,14 +5353,16 @@ async fn execute_workspace_import_op(
                 .rows
                 .iter()
                 .filter(|item| {
-                    matches!(
-                        item.disposition
-                            .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok()),
-                        Some(
-                            v1::ImportItemDisposition::Imported
-                                | v1::ImportItemDisposition::Duplicate
+                    item.selected != Some(false)
+                        && matches!(
+                            item.disposition
+                                .and_then(|raw| v1::ImportItemDisposition::try_from(raw).ok()),
+                            Some(
+                                v1::ImportItemDisposition::Imported
+                                    | v1::ImportItemDisposition::Duplicate
+                                    | v1::ImportItemDisposition::Skipped
+                            )
                         )
-                    )
                 })
                 .map(|item| item.source_path.as_str())
                 .collect();
