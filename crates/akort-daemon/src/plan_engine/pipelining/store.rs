@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Params, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -110,7 +111,18 @@ fn load_upstream(key: &str, row: &rusqlite::Row) -> Result<Upstream, DaemonError
     const TABLE: &str = "node_upstreams";
     let disposition: String = row.get(2)?;
     match disposition.as_str() {
-        AFTER_DONE => return Ok(Upstream::AfterDone),
+        AFTER_DONE => {
+            for column in 3..=11 {
+                if row.get_ref(column)? != ValueRef::Null {
+                    return Err(undecodable(
+                        TABLE,
+                        key,
+                        "after_done with speculative columns",
+                    ));
+                }
+            }
+            return Ok(Upstream::AfterDone);
+        }
         SPECULATIVE => {}
         other => return Err(undecodable(TABLE, key, other)),
     }
@@ -153,7 +165,13 @@ fn to_json<T: Serialize>(value: &T) -> Result<String, Rejection> {
     serde_json::to_string(value).map_err(|error| failed(error.into()))
 }
 
+/// Refuses to write once SQLite has ended the transaction: the statement would autocommit.
 fn execute(tx: &Tx, sql: &str, params: impl Params) -> Result<(), Rejection> {
+    if tx.sql.is_autocommit() {
+        return Err(failed(DaemonError::Invalid(
+            "pipelining store write outside a transaction".to_owned(),
+        )));
+    }
     tx.sql
         .prepare_cached(sql)
         .and_then(|mut stmt| stmt.execute(params))
@@ -333,62 +351,83 @@ pub(crate) fn close_move(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
 }
 
 /// Deletes every row of the nodes, including the rows in which one of them is the prerequisite.
+/// The mirror follows each statement, so a failure part-way leaves both sides equal.
 pub(crate) fn remove_nodes(tx: &mut Tx, node_ids: &BTreeSet<String>) -> Result<(), Rejection> {
     let known = current(tx);
-    let touched: Vec<&String> = node_ids
-        .iter()
-        .filter(|id| {
-            known.nodes.contains_key(*id)
-                || known.upstreams.contains_key(*id)
-                || known.baselines.contains_key(*id)
-                || known.moves.contains_key(*id)
-                || known.upstreams.values().any(|rows| rows.contains_key(*id))
-        })
+    let prerequisites: BTreeSet<String> = known
+        .upstreams
+        .values()
+        .flat_map(|rows| rows.keys())
+        .filter(|id| node_ids.contains(*id))
+        .cloned()
         .collect();
-    if touched.is_empty() {
-        return Ok(());
+    let marks: Vec<&String> = node_ids
+        .iter()
+        .filter(|id| known.nodes.contains_key(*id))
+        .collect();
+    let dependents: Vec<&String> = node_ids
+        .iter()
+        .filter(|id| known.upstreams.contains_key(*id))
+        .collect();
+    let baselines: Vec<&String> = node_ids
+        .iter()
+        .filter(|id| known.baselines.contains_key(*id))
+        .collect();
+    let moves: Vec<&String> = node_ids
+        .iter()
+        .filter(|id| known.moves.contains_key(*id))
+        .collect();
+    for id in marks {
+        execute(tx, "DELETE FROM node_pipelining WHERE node_id = ?1", [id])?;
+        mirror(tx).nodes.remove(id);
     }
-    for id in &touched {
-        for sql in [
-            "DELETE FROM node_pipelining WHERE node_id = ?1",
+    for id in dependents {
+        execute(
+            tx,
             "DELETE FROM node_upstreams WHERE dependent_id = ?1",
+            [id],
+        )?;
+        mirror(tx).upstreams.remove(id);
+    }
+    for id in &prerequisites {
+        execute(
+            tx,
             "DELETE FROM node_upstreams WHERE prerequisite_id = ?1",
+            [id],
+        )?;
+        mirror(tx).upstreams.retain(|_, rows: &mut BTreeMap<_, _>| {
+            rows.remove(id);
+            !rows.is_empty()
+        });
+    }
+    for id in baselines {
+        execute(
+            tx,
             "DELETE FROM node_reconcile_baselines WHERE node_id = ?1",
-            "DELETE FROM node_reconcile_moves WHERE node_id = ?1",
-        ] {
-            execute(tx, sql, [id.as_str()])?;
-        }
+            [id],
+        )?;
+        mirror(tx).baselines.remove(id);
     }
-    let state = mirror(tx);
-    for id in touched {
-        state.nodes.remove(id);
-        state.upstreams.remove(id);
-        state.baselines.remove(id);
-        state.moves.remove(id);
+    for id in moves {
+        close_move(tx, id)?;
     }
-    state.upstreams.retain(|_, rows: &mut BTreeMap<_, _>| {
-        rows.retain(|prerequisite, _| !node_ids.contains(prerequisite));
-        !rows.is_empty()
-    });
     Ok(())
 }
 
+/// Deletes by id, so an explicit `verified` row, which the mirror omits, goes too.
 pub(crate) fn remove_edge_policies(
     tx: &mut Tx,
     edge_ids: &BTreeSet<String>,
 ) -> Result<(), Rejection> {
-    let stored = &current(tx).edge_policies;
-    let touched: Vec<&String> = edge_ids
-        .iter()
-        .filter(|id| stored.contains_key(*id))
-        .collect();
-    for id in touched {
+    for id in edge_ids {
         execute(
             tx,
             "DELETE FROM plan_edge_policies WHERE edge_id = ?1",
-            [id.as_str()],
+            [id],
         )?;
-        mirror(tx).edge_policies.remove(id);
+        if current(tx).edge_policies.contains_key(id) {
+            mirror(tx).edge_policies.remove(id);
+        }
     }
     Ok(())
 }

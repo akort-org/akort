@@ -310,6 +310,13 @@ fn load_fails_closed_on_an_undecodable_row() {
         ),
         (
             "node_upstreams",
+            format!(
+                "INSERT INTO node_upstreams (dependent_id, prerequisite_id, disposition, base_sha)
+                 VALUES ('n', 'p', 'after_done', '{sha}')"
+            ),
+        ),
+        (
+            "node_upstreams",
             format!("{speculative}, '{{', 'none', NULL, NULL)"),
         ),
         (
@@ -380,4 +387,83 @@ async fn an_undecodable_row_refuses_to_open_the_daemon() {
             .to_string()
             .contains("undecodable node_upstreams row n/p2")
     );
+}
+
+#[tokio::test]
+async fn nothing_is_written_after_sqlite_ends_the_transaction() {
+    let dir = StateDir::new();
+    let daemon = open(&dir.0);
+    let outcome = daemon
+        .host(|tx| {
+            let fatal = tx.savepoint(|tx| -> Result<(), DaemonError> {
+                tx.sql().execute_batch("ROLLBACK")?;
+                Ok(())
+            });
+            assert!(fatal.is_err(), "the savepoint is gone");
+            for refused in [
+                put_edge_policy(tx, "leaked", UnlockOn::CodeReady),
+                put_baseline(tx, "leaked", baseline()),
+                open_move(tx, "leaked", a_move()),
+            ] {
+                assert!(refused.is_err(), "it would autocommit");
+            }
+            Ok(())
+        })
+        .await;
+    assert!(outcome.is_err(), "the writer refuses to commit");
+    assert_eq!(mirrored(&daemon), PipeliningState::default());
+    assert_eq!(stored(&daemon).await, PipeliningState::default());
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_removal_that_fails_part_way_leaves_both_copies_equal() {
+    let dir = StateDir::new();
+    let daemon = open(&dir.0);
+    write(&daemon, |tx| {
+        seed(tx)?;
+        tx.sql()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON node_reconcile_baselines
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("trigger");
+        Ok(())
+    })
+    .await
+    .expect("seed");
+    write(&daemon, |tx| {
+        remove_nodes(tx, &ids(&["n", "p1"])).expect_err("the baseline delete fails");
+        Ok(())
+    })
+    .await
+    .expect("the caller swallowed the error");
+    let left = mirrored(&daemon);
+    assert!(left.upstreams.is_empty() && left.baselines.contains_key("n"));
+    assert_eq!(stored(&daemon).await, left);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn an_explicit_verified_row_is_removed_with_its_edge() {
+    let dir = StateDir::new();
+    let daemon = open(&dir.0);
+    let rows = daemon
+        .host(|tx| {
+            tx.sql()
+                .execute_batch("INSERT INTO plan_edge_policies VALUES ('e', 'verified')")
+                .expect("legal row");
+            remove_edge_policies(tx, &ids(&["e"]))?;
+            Ok(tx
+                .sql()
+                .query_row("SELECT COUNT(*) FROM plan_edge_policies", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .expect("count"))
+        })
+        .await
+        .expect("host")
+        .expect("removed");
+    assert_eq!(rows, 0);
+    daemon.shutdown();
 }
