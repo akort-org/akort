@@ -34,7 +34,7 @@ pub(super) fn render_connect_panel(
                 .child(render_tailscale(session, bump, cx))
                 .child(render_sync(session, bump, cx)),
         )
-        .child(render_direct(bump, cx));
+        .child(render_direct(session, bump, cx));
     page_scroll("env-connect-scroll", COLUMN_W, content).into_any_element()
 }
 
@@ -71,7 +71,7 @@ fn render_tailscale(session: &DesktopSession, bump: f32, cx: &mut Context<Deskto
         st.ts_code = next;
     });
     let peer = {
-        let st = ui_state().lock();
+        let st = ui_state(cx);
         tailscale_peer_state(&session.snapshot, &st.ts_ip, &st.ts_code)
     };
     let (fingerprint, badge) = tailscale_fingerprint_copy(&peer);
@@ -125,14 +125,25 @@ fn render_tailscale(session: &DesktopSession, bump: f32, cx: &mut Context<Deskto
 
 fn render_sync(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let coord = &session.coordination_account;
+    let live = !session.is_shadow();
     let card = components::card().gap(px(16.0)).p(px(16.0)).child(method_header(
         "network",
         "Sync server",
-        "Encrypted",
+        if live { "Not available yet" } else { "Encrypted" },
         Tone::Neutral,
         "Finds your machines for you. Use ours or host your own; only your devices can read the data.",
         bump,
     ));
+    if live {
+        return card.child(
+            components::text(
+                theme::size::CHROME_SMALL + bump,
+                theme::BODY,
+                SYNC_UNAVAILABLE,
+            )
+            .debug_selector(|| "env-coord-unavailable".to_owned()),
+        );
+    }
     if !coord.enabled || !coord.signed_in {
         let (id, copy, label) = if coord.enabled {
             (
@@ -153,11 +164,15 @@ fn render_sync(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSess
                 theme::BODY,
                 copy,
             ))
-            .child(row().child(
-                components::secondary_button(id, label).on_click(cx.listener(
-                    |s, _: &ClickEvent, _, cx| open_settings_tab(s, SettingsTab::Remote, cx),
-                )),
-            ));
+            .child(
+                row().child(
+                    components::secondary_button(id, label)
+                        .debug_selector(move || id.to_owned())
+                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                            open_settings_tab(s, SettingsTab::Remote, cx);
+                        })),
+                ),
+            );
     }
     let envs = live_environments(session, "");
     let mut list = col().gap(px(2.0)).child(components::metadata(
@@ -186,24 +201,20 @@ fn render_sync(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSess
                 env_summary(session, env),
             ))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                machines::open_machine(s, &env_id, false, cx);
+                machines::open_machine(s, &env_id, cx);
             })),
         );
     }
     card.child(list)
 }
 
-fn render_direct(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let (expanded, tls, firewall) = {
-        let st = ui_state().lock();
-        (
-            st.direct_ip_expanded,
-            st.direct_tls_verified,
-            st.direct_firewall_configured,
-        )
-    };
+fn render_direct(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let expanded = session.remote_connect_mode == RemoteConnectMode::DirectPublicIp;
+    let st = ui_state(cx);
+    let (tls, firewall) = (st.direct_tls_verified, st.direct_firewall_configured);
     let toggle = row()
         .id("env-direct-ip-disclosure")
+        .debug_selector(|| "env-direct-ip-disclosure".to_owned())
         .gap(px(12.0))
         .px(px(16.0))
         .py(px(14.0))
@@ -229,9 +240,11 @@ fn render_direct(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             Tone::Warn.fg(),
             Tone::Warn.fill(),
         ))
-        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
-            let mut st = ui_state().lock();
-            st.direct_ip_expanded = !st.direct_ip_expanded;
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            s.remote_connect_mode = match s.remote_connect_mode {
+                RemoteConnectMode::DirectPublicIp => RemoteConnectMode::default(),
+                _ => RemoteConnectMode::DirectPublicIp,
+            };
             cx.notify();
         }));
     let card = components::card().child(toggle);
@@ -253,12 +266,13 @@ fn render_direct(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             .gap(px(12.0))
             .child(components::text(theme::size::CHROME + bump, theme::BODY, label).flex_1())
             .child(
-                switch(id, checked).on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                    let mut st = ui_state().lock();
-                    let value = pick(&mut st);
-                    *value = !*value;
-                    cx.notify();
-                })),
+                switch(id, checked)
+                    .debug_selector(move || id.to_owned())
+                    .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                        let value = pick(ui_state(cx));
+                        *value = !*value;
+                        cx.notify();
+                    })),
             )
     };
     let tls_row = check(
@@ -285,10 +299,15 @@ fn render_direct(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             .child(field("Address and port", host_input, bump).flex_none())
             .child(tls_row)
             .child(firewall_row)
-            .child(row().child(components::disabled_cta(
-                "env-direct-connect-disabled",
-                "Connect",
-                direct_connect_disabled_reason(tls, firewall),
-            ))),
+            .child(
+                row().child(
+                    components::disabled_cta(
+                        "env-direct-connect-disabled",
+                        "Connect",
+                        direct_connect_disabled_reason(tls, firewall),
+                    )
+                    .debug_selector(|| "env-direct-connect-disabled".to_owned()),
+                ),
+            ),
     )
 }

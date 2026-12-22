@@ -1,4 +1,4 @@
-//! Environments: 3-mode remote connect, sovereign machines, real routes, and thread handoffs.
+//! Environments: 3-mode remote connect, sovereign machines and their real routes.
 
 mod connect;
 mod detail;
@@ -6,19 +6,17 @@ mod devices;
 mod machines;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use akort_client::StoreSnapshot;
 use chrono::DateTime;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, EntityId, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, ClickEvent, Context, Div, Entity, EntityId, Global, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
-use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects};
-use crate::session::{DesktopSession, EnvTab, ManagementView, SettingsTab};
+use crate::session::{DesktopSession, EnvTab, ManagementView, RemoteConnectMode, SettingsTab};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, Token};
 use crate::v1;
@@ -30,58 +28,38 @@ const TS_IP_INPUT_KEY: &str = "env-connect-ts-ip";
 const TS_CODE_INPUT_KEY: &str = "env-connect-ts-code";
 const DIRECT_HOST_INPUT_KEY: &str = "env-connect-direct-host";
 const LINK_UNAVAILABLE: &str = "Pairing from the app is not available yet";
+const HANDOFF_UNAVAILABLE: &str = "Moving a thread to another machine is not available yet";
+/// Why a live session cannot sign in to sync; no RPC backs the coordination account.
+pub(in crate::views) const SYNC_UNAVAILABLE: &str =
+    "Signing in to sync is not available in the app yet. Your workspace stays on this machine.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum MachinesSubTab {
+    #[default]
     Machines,
     PairedDevices,
     Handoffs,
 }
 
+#[derive(Default)]
 struct EnvUiState {
     sub_tab: MachinesSubTab,
     selected_env: String,
     search_query: String,
     portrait_picker_open: bool,
-    direct_ip_expanded: bool,
     direct_tls_verified: bool,
     direct_firewall_configured: bool,
     ts_ip: String,
     ts_code: String,
     direct_host: String,
-    handoff_confirm_env: Option<String>,
-    paired_devices_cache: HashMap<String, (u64, Vec<v1::Device>)>,
-    paired_devices_fetching: HashSet<(String, u64)>,
+    paired_devices: HashMap<String, devices::PairedDevices>,
+    subscribed_inputs: HashSet<EntityId>,
 }
 
-impl Default for EnvUiState {
-    fn default() -> Self {
-        Self {
-            sub_tab: MachinesSubTab::Machines,
-            selected_env: String::new(),
-            search_query: String::new(),
-            portrait_picker_open: false,
-            direct_ip_expanded: false,
-            direct_tls_verified: false,
-            direct_firewall_configured: false,
-            ts_ip: String::new(),
-            ts_code: String::new(),
-            direct_host: String::new(),
-            handoff_confirm_env: None,
-            paired_devices_cache: HashMap::new(),
-            paired_devices_fetching: HashSet::new(),
-        }
-    }
-}
+impl Global for EnvUiState {}
 
-fn ui_state() -> &'static Mutex<EnvUiState> {
-    static STATE: OnceLock<Mutex<EnvUiState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(EnvUiState::default()))
-}
-
-fn subscribed_inputs() -> &'static Mutex<HashSet<EntityId>> {
-    static IDS: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
+fn ui_state(cx: &mut App) -> &mut EnvUiState {
+    cx.default_global()
 }
 
 fn bound_input(
@@ -105,10 +83,10 @@ fn bound_input(
     };
     let input = input_for(key, cfg, cx);
     let id = input.entity_id();
-    if subscribed_inputs().lock().insert(id) {
+    if ui_state(cx).subscribed_inputs.insert(id) {
         cx.subscribe(&input, move |_session, _entity, event, cx| {
             if let TextInputEvent::Change(next) = event {
-                on_change(&mut ui_state().lock(), next.clone());
+                on_change(ui_state(cx), next.clone());
                 cx.notify();
             }
         })
@@ -248,12 +226,12 @@ fn thread_environment_id<'a>(session: &'a DesktopSession, mission: &'a v1::Missi
         .unwrap_or(session.snapshot.environment_id.as_str())
 }
 
-fn thread_display_title(mission: &v1::Mission) -> String {
+fn thread_display_title(session: &DesktopSession, mission: &v1::Mission) -> String {
     let project_id = mission.project_id.trim();
     if project_id.is_empty() {
         mission.title.clone()
     } else {
-        let name = super::overlays::project_display_name(project_id);
+        let name = session.project_name(project_id);
         format!("{name} / {}", mission.title)
     }
 }
@@ -376,7 +354,7 @@ pub fn render_environments(
     let connect_open =
         session.active_management == Some(ManagementView::Environments(EnvTab::Connect));
     let bump = layout.type_bump;
-    let sub_tab = ui_state().lock().sub_tab;
+    let sub_tab = ui_state(cx).sub_tab;
     let shows_machine = !connect_open && sub_tab == MachinesSubTab::Machines;
 
     let detail = if connect_open {
@@ -385,7 +363,7 @@ pub fn render_environments(
         match sub_tab {
             MachinesSubTab::Machines => detail::render_machine_detail(session, bump, cx),
             MachinesSubTab::PairedDevices => devices::render_paired_devices(session, bump, cx),
-            MachinesSubTab::Handoffs => devices::render_handoffs(session, bump, cx),
+            MachinesSubTab::Handoffs => detail::render_handoffs(session),
         }
     };
     let mut column = col().flex_1().h_full();
@@ -419,11 +397,11 @@ fn render_header(
                 label,
                 !connect_open && sub_tab == target,
             )
+            .debug_selector(move || format!("env-tab-{label}"))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let mut st = ui_state().lock();
+                let st = ui_state(cx);
                 st.sub_tab = target;
                 st.portrait_picker_open = false;
-                drop(st);
                 s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
             }))
         }),
@@ -450,68 +428,18 @@ fn render_header(
         .child(tabs)
         .child(
             button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                ui_state().lock().portrait_picker_open = false;
+                ui_state(cx).portrait_picker_open = false;
                 s.open_management(Some(ManagementView::Environments(next_tab)), cx);
             })),
         )
 }
 
-/// Title of the open thread, or its id while the title is still unknown.
+/// Title of the open thread, once it is known.
 fn active_thread_title(session: &DesktopSession) -> Option<String> {
     session
         .active_mission()
-        .map(|m| m.title.as_str())
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| Some(session.active_mission_id.as_str()).filter(|id| !id.trim().is_empty()))
-        .map(ToOwned::to_owned)
-}
-
-fn ensure_paired_devices_fetched(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let env_id = session.snapshot.environment_id.clone();
-    let rev = session.snapshot.revision;
-    let key = (env_id.clone(), rev);
-    {
-        let mut st = ui_state().lock();
-        if st
-            .paired_devices_cache
-            .get(&env_id)
-            .is_some_and(|(r, _)| *r == rev)
-            || !st.paired_devices_fetching.insert(key.clone())
-        {
-            return;
-        }
-    }
-    let client = session.store.client();
-    let window = Some(v1::Window {
-        target: Some(v1::Target {
-            environment_id: env_id.clone(),
-            ..Default::default()
-        }),
-        page: Some(v1::PageRequest {
-            page_size: 100,
-            page_token: String::new(),
-        }),
-        ..Default::default()
-    });
-    let handle = session
-        .rt
-        .spawn(async move { client.list_devices(v1::ListDevicesRequest { window }).await });
-    cx.spawn(async move |this, cx| {
-        let result = handle.await;
-        let mut updated = false;
-        {
-            let mut st = ui_state().lock();
-            st.paired_devices_fetching.remove(&key);
-            if let Ok(Ok(resp)) = result {
-                st.paired_devices_cache.insert(env_id, (rev, resp.rows));
-                updated = true;
-            }
-        }
-        if updated {
-            let _ = this.update(cx, |_, cx| cx.notify());
-        }
-    })
-    .detach();
+        .map(|m| m.title.trim().to_owned())
+        .filter(|title| !title.is_empty())
 }
 
 #[cfg(test)]
@@ -562,7 +490,10 @@ mod tests {
     #[test]
     fn default_ui_state_keeps_direct_public_ip_collapsed_and_unchecked() {
         let state = EnvUiState::default();
-        assert!(!state.direct_ip_expanded);
+        assert_ne!(
+            RemoteConnectMode::default(),
+            RemoteConnectMode::DirectPublicIp
+        );
         assert!(!state.direct_tls_verified);
         assert!(!state.direct_firewall_configured);
         assert!(!state.portrait_picker_open);
@@ -662,22 +593,6 @@ mod tests {
         );
         assert!(!state.selected_env.contains("studio"));
         assert!(!state.selected_env.contains("ENV_STUDIO"));
-
-        let mission = v1::Mission {
-            r#ref: Some(v1::Ref {
-                kind: "mission".to_owned(),
-                id: "mission-usage".to_owned(),
-                revision: 1,
-                environment_id: String::new(),
-            }),
-            project_id: "proj-custom".to_owned(),
-            title: "Nightly sync".to_owned(),
-            ..Default::default()
-        };
-        let title = thread_display_title(&mission);
-        assert_eq!(title, "Custom / Nightly sync");
-        assert!(!title.contains("Atlas"));
-        assert!(!title.contains("Beacon"));
     }
 
     #[test]
@@ -755,6 +670,13 @@ mod tests {
         session.update(cx, |s, _| {
             let mut snap = (*s.snapshot).clone();
             snap.environment_id = "env-live-box".to_owned();
+            snap.projects = Arc::new(BTreeMap::from([(
+                "proj-7f3a".to_owned(),
+                v1::Project {
+                    name: "Acme Billing".to_owned(),
+                    ..Default::default()
+                },
+            )]));
             snap.environments = Arc::new(BTreeMap::from([(
                 "env-live-box".to_owned(),
                 v1::Environment {
@@ -789,6 +711,21 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(thread_environment_id(s, &mission), "env-live-box");
+
+            let unnamed = v1::Mission {
+                project_id: "proj-custom".to_owned(),
+                title: "Nightly sync".to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(thread_display_title(s, &unnamed), "Custom / Nightly sync");
+            let named = v1::Mission {
+                project_id: "proj-7f3a".to_owned(),
+                ..unnamed
+            };
+            assert_eq!(
+                thread_display_title(s, &named),
+                "Acme Billing / Nightly sync"
+            );
         });
     }
 }

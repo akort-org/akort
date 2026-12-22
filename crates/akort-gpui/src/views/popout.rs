@@ -1,8 +1,9 @@
 //! Pop-out window: one surface of the shared session in its own OS window; closing it never stops work.
 
+mod breadcrumb;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{AkortStore, Collection, InterestSpec, StoreSnapshot};
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, FocusHandle, FontWeight,
@@ -369,7 +370,7 @@ fn render_popout_chrome(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let breadcrumb = popout_breadcrumb(session, key);
+    let breadcrumb = breadcrumb::label(session, key);
     let return_key = key.clone();
     let return_target = agent_target.cloned();
     let return_local = local.clone();
@@ -414,35 +415,6 @@ fn render_popout_chrome(
                 })),
         )
         .into_any_element()
-}
-
-fn popout_breadcrumb(session: &DesktopSession, key: &WindowKey) -> String {
-    let mission = session.snapshot.missions.get(&key.mission_id);
-    let project_name = match mission.map(|m| m.project_id.as_str()) {
-        Some(PROJECT_ATLAS) => "Atlas",
-        Some(PROJECT_BEACON) => "Beacon",
-        Some(other) => other,
-        None => "Atlas",
-    };
-    let mission_title = mission.map_or(key.mission_id.as_str(), |m| m.title.as_str());
-    let target = match key.surface {
-        PopoutSurface::Agent => session
-            .agent(&key.target_id)
-            .map_or(key.target_id.as_str(), |a| a.title.as_str()),
-        surface => surface.label(),
-    };
-    let machine = if session.snapshot.environment_id == ENV_LOCAL {
-        "Local"
-    } else {
-        session
-            .snapshot
-            .environments
-            .get(&session.snapshot.environment_id)
-            .map_or(session.snapshot.environment_id.as_str(), |e| {
-                e.name.as_str()
-            })
-    };
-    format!("{project_name} · {mission_title} · {target} · {machine}")
 }
 
 /// Renders the pop-out's surface into `layout.panel`, bound to `key` and this window's local state.
@@ -494,6 +466,7 @@ fn render_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use akort_client::shadow::atlas::ENV_LOCAL;
     use akort_client::shadow::atlas::{AGENT_MAP_VIEW, MISSION_LIVE, THREAD_MAP_VIEW};
     use akort_client::{BackendMode, DeviceScope, connect};
 
