@@ -12,6 +12,8 @@ mod jump;
 pub(crate) mod late;
 mod mentions;
 mod model;
+mod older;
+mod older_search;
 pub(crate) mod registry;
 mod route_switch;
 mod rows;
@@ -23,8 +25,9 @@ mod test_host;
 pub(in crate::views) mod test_rows;
 mod view;
 
-pub(crate) use jump::{CitationJump, jump_to_citation};
 pub(crate) use model::{ChatModel, ChatStyle, CoordinatorModel, RouteSwitch};
+pub(crate) use older::load_ahead;
+pub(crate) use older_search::{cancel_searches, follow_citation, render_search};
 pub(crate) use route_switch::switch_index;
 #[cfg(test)]
 pub(crate) use rows::Row;

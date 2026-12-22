@@ -51,8 +51,8 @@ use akort_client::{QueueEdit, QueueEntry, StoreSnapshot};
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window, WindowId, div, px,
+    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    WindowId, div, px,
 };
 
 use crate::components;

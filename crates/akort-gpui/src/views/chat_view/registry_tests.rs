@@ -2,6 +2,7 @@
 
 use gpui::{TestAppContext, WindowId};
 
+use super::super::older_search::Search;
 use super::super::state::CodeBlock;
 use super::*;
 
@@ -97,5 +98,30 @@ fn code_scroll_belongs_to_a_block_and_not_to_its_element(cx: &mut TestAppContext
             assert_eq!(view.code_scroll(block(0)).offset(), offset);
             assert_eq!(view.code_scroll(block(1)).offset(), gpui::Point::default());
         });
+    });
+}
+
+#[gpui::test]
+fn a_search_ends_when_its_conversation_leaves_the_surface(cx: &mut TestAppContext) {
+    let (main, popout) = (window(cx), window(cx));
+    cx.update(|cx| {
+        let search = |view: &Entity<ChatView>, cx: &mut App| {
+            view.update(cx, |view, _| view.search = Some(Search::new("m-1".into())));
+        };
+        let runs = |view: &Entity<ChatView>, cx: &App| view.read(cx).search.is_some();
+        let elsewhere = open(Surface::Popout, popout, "t-1", GAP, cx);
+        let view = open(Surface::Coordinator, main, "t-1", GAP, cx);
+        search(&elsewhere, cx);
+        search(&view, cx);
+        open(Surface::Coordinator, main, "t-1", GAP, cx);
+        assert!(runs(&view, cx), "the same thread");
+        open(Surface::Coordinator, main, "t-2", GAP, cx);
+        assert!(!runs(&view, cx), "another thread");
+        open(Surface::Coordinator, main, "t-1", GAP, cx);
+        search(&view, cx);
+        close(Surface::Coordinator, main, cx);
+        assert!(!runs(&view, cx), "closed");
+        assert!(runs(&elsewhere, cx), "another surface goes on");
+        assert!(is_shown("t-1", cx) && !is_shown("t-2", cx));
     });
 }

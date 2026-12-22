@@ -5,7 +5,8 @@ use gpui::{Edges, Entity};
 use super::*;
 use crate::views::chat_view::registry::{self, Surface};
 use crate::views::chat_view::{
-    ChatModel, ChatRows, ChatStyle, ChatView, CitationJump, RowId, RowScope, jump_to_citation,
+    ChatModel, ChatRows, ChatStyle, ChatView, RowId, RowScope, follow_citation, load_ahead,
+    render_search,
 };
 
 /// Consecutive tools or workers sit together; everything else gets the full turn gap.
@@ -80,7 +81,12 @@ impl ChatScope {
         cx: &mut Context<DesktopSession>,
     ) -> Option<AnyElement> {
         match &scope.row.id {
-            RowId::Older => Some(older_notice::render_older_notice(self.bump)),
+            RowId::Older => Some(older_notice::render_older_row(
+                session,
+                &self.target.thread_id,
+                self.bump,
+                cx,
+            )),
             RowId::Outgoing(request_id) => {
                 let Some(message) = session.outgoing(request_id) else {
                     tracing::error!(%request_id, "a sent message left the session before its row");
@@ -230,21 +236,9 @@ pub(super) fn render_transcript(
     };
     let view = registry::open(surface, window_id, &target.thread_id, row_gap, cx);
     let tail = view.update(cx, |view, _| view.sync(&model));
-    let has_jumped = match jump_to_citation(&target.thread_id, &view, cx) {
-        CitationJump::None => false,
-        CitationJump::Jumped => true,
-        CitationJump::NotLoaded(item_id) => {
-            tracing::warn!(thread_id = %target.thread_id, %item_id, "the quoted message is not loaded");
-            false
-        }
-    };
-    if has_jumped {
-        // Whether the end is still on screen is known after this layout.
-        let view = view.clone();
-        cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
-    }
+    let has_jumped = follow_citation(session, &target.thread_id, &view, cx);
 
-    let is_empty = model.window.is_empty() && model.outgoing.is_empty();
+    let is_empty = model.window.is_empty() && model.outgoing.is_empty() && !model.shows_older();
     let content = if is_empty {
         div()
             .size_full()
@@ -273,6 +267,8 @@ pub(super) fn render_transcript(
         rows.into_any_element()
     };
 
+    let load_ahead = load_ahead(&target.thread_id, &view, cx);
+    let search = render_search(&view, bump, cx);
     let jump_view = view.clone();
     let pill = (!is_empty && !has_jumped && !tail.is_at_end).then(|| {
         render_new_messages_pill(
@@ -297,7 +293,9 @@ pub(super) fn render_transcript(
         .child(selectable_text::track_drag(view.clone()))
         .child(on_screen::keep_on_screen(view, surface, window_id))
         .child(content)
+        .child(load_ahead)
         .children(pill)
+        .children(search)
         .into_any_element()
 }
 

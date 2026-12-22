@@ -95,7 +95,8 @@ impl ChatModel {
         self.filter() != JumpFilter::Errors
     }
 
-    pub(super) fn shows_older(&self) -> bool {
+    /// A row above the messages offers or loads older ones.
+    pub(crate) fn shows_older(&self) -> bool {
         let older = self.window.older();
         self.filter() == JumpFilter::Latest
             && (older.has_more || older.loading || older.error.is_some())

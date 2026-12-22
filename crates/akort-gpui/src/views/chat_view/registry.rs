@@ -57,6 +57,15 @@ impl ChatViews {
         });
     }
 
+    /// The view that leaves the screen when `slot` shows `next` instead.
+    fn leaving(&self, slot: Slot, next: Option<&str>) -> Option<Entity<ChatView>> {
+        let shown = self
+            .shown
+            .get(&slot)
+            .filter(|id| Some(id.as_ref()) != next)?;
+        Some(self.entries[self.position(slot, shown)?].view.clone())
+    }
+
     fn drop_closed_windows(&mut self, open: &HashSet<WindowId>) {
         let is_open = |slot: &Slot| slot.1.is_none_or(|window| open.contains(&window));
         self.entries.retain(|entry| is_open(&entry.slot));
@@ -81,6 +90,7 @@ pub(crate) fn open(
     {
         return first.view.clone();
     }
+    let left = views.leaving(slot, Some(thread_id));
     let entry = match views.position(slot, thread_id) {
         Some(position) => views.entries.remove(position),
         None => {
@@ -106,15 +116,26 @@ pub(crate) fn open(
     views.shown.insert(slot, entry.thread_id.clone());
     views.entries.insert(0, entry);
     views.evict();
+    end_search(left, cx);
     view
+}
+
+/// A search belongs to the conversation on screen.
+fn end_search(left: Option<Entity<ChatView>>, cx: &mut App) {
+    if let Some(left) = left {
+        left.update(cx, |left, _| left.search = None);
+    }
 }
 
 /// The surface shows no conversation now; the last one stays among the recent ones.
 pub(crate) fn close(surface: Surface, window_id: impl Into<Option<WindowId>>, cx: &mut App) {
+    let slot = (surface, window_id.into());
     let views = cx.default_global::<ChatViews>();
-    if views.shown.remove(&(surface, window_id.into())).is_some() {
+    let left = views.leaving(slot, None);
+    if views.shown.remove(&slot).is_some() {
         views.evict();
     }
+    end_search(left, cx);
 }
 
 /// Every conversation kept, on screen or not.
@@ -122,6 +143,12 @@ pub(super) fn views(cx: &App) -> Vec<Entity<ChatView>> {
     let entries = cx.try_global::<ChatViews>().map(|views| &views.entries);
     let entries = entries.into_iter().flatten();
     entries.map(|entry| entry.view.clone()).collect()
+}
+
+/// Whether any surface shows this thread now.
+pub(crate) fn is_shown(thread_id: &str, cx: &App) -> bool {
+    let views = cx.try_global::<ChatViews>();
+    views.is_some_and(|views| views.shown.values().any(|id| *id == *thread_id))
 }
 
 /// Every open view of a thread, on any surface.
