@@ -87,8 +87,7 @@ impl IndexedTranscriptTable {
             .into_iter()
             .flat_map(move |keys| keys.range(range.clone()))
             .map(|(_, id)| {
-                #[cfg(test)]
-                tests::count_lookup();
+                crate::transcript_work::visited();
                 &self.rows[id]
             })
     }

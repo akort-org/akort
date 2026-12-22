@@ -593,6 +593,7 @@ service! {
             let thread = target.thread_id.unwrap_or_default();
             let project_id = target.project_id.unwrap_or_default();
             let mut markers: Vec<(String, v1::Marker)> = s.rows::<v1::TranscriptItem>().values()
+                .inspect(|_| crate::transcript_work::visited())
                 .filter(|item| (thread.is_empty() || item.thread_id == thread) && thread_in_project(s, &item.thread_id, &project_id) && authz::agent_can_see_thread(s, actor, &item.thread_id))
                 .filter_map(|item| match &item.body {
                     Some(v1::transcript_item::Body::Marker(marker)) => Some((

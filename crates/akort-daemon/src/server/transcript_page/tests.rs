@@ -5,8 +5,9 @@ use super::{MAX_PADDED_ORDINAL, Page, list, scan, seek};
 use crate::authz::{ActorKind, Viewer};
 use crate::daemon::Actor;
 use crate::paging::ReadCut;
-use crate::state::transcript_index::tests::{Rng, lookups, row};
+use crate::state::transcript_index::tests::{Rng, row};
 use crate::state::{AgentMeta, DaemonState};
+use crate::transcript_work;
 
 const THREAD: &str = "thread-sub";
 
@@ -315,8 +316,9 @@ fn a_page_reads_only_its_own_rows_however_long_the_thread_is() {
             for _ in 0..3 {
                 let window = window(THREAD, direction, 10, &token);
                 let viewer = Viewer::canonical(&owner);
-                let (page, read) =
-                    lookups(|| seek(&state, &viewer, &cut(5), Some(&window)).expect("seek"));
+                transcript_work::reset();
+                let page = seek(&state, &viewer, &cut(5), Some(&window)).expect("seek");
+                let read = transcript_work::take().rows_visited;
                 let (page, info) = page.expect("sought");
                 assert_eq!((page.len(), read), (10, 11), "page plus the has_more probe");
                 assert_eq!(info.total_count_hint, Some(rows));

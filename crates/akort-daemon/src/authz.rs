@@ -3618,6 +3618,7 @@ fn index_imported_threads(
     let mut index: std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>> =
         std::collections::HashMap::new();
     for item in state.tables.transcript.values() {
+        crate::transcript_work::visited();
         if !is_imported_thread(&item.thread_id) {
             continue;
         }
@@ -3650,6 +3651,7 @@ fn imported_thread_scope(
         .tables
         .transcript
         .values()
+        .inspect(|_| crate::transcript_work::visited())
         .filter(|item| item.thread_id == thread_id)
     {
         let scope = verified_item_import_scope(item)?;
@@ -3809,6 +3811,7 @@ fn artifact_linked_to_mission(state: &DaemonState, mission_id: &str, artifact_id
         }
     }
     for item in state.tables.transcript.values() {
+        crate::transcript_work::visited();
         let body_linked = match item.body.as_ref() {
             Some(v1::transcript_item::Body::Text(text)) => matches_ref(&text.continuation_ref),
             Some(v1::transcript_item::Body::Tool(tool)) => matches_ref(&tool.detail_ref),

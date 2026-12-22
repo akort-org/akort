@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
@@ -7,21 +6,6 @@ use super::IndexedTranscriptTable;
 use crate::error::{DaemonError, issue};
 use crate::state::DaemonState;
 use crate::storage::{Tx, run_detached};
-
-thread_local! {
-    static LOOKUPS: Cell<usize> = const { Cell::new(0) };
-}
-
-pub(super) fn count_lookup() {
-    LOOKUPS.set(LOOKUPS.get() + 1);
-}
-
-/// Rows `thread_range` iterators looked up on this thread while `body` ran.
-pub(crate) fn lookups<R>(body: impl FnOnce() -> R) -> (R, usize) {
-    let before = LOOKUPS.get();
-    let result = body();
-    (result, LOOKUPS.get() - before)
-}
 
 /// Deterministic xorshift generator.
 pub(crate) struct Rng(pub u64);

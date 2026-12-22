@@ -124,6 +124,7 @@ fn scan(
         state
             .rows::<v1::TranscriptItem>()
             .values()
+            .inspect(|_| crate::transcript_work::visited())
             .filter(|item| {
                 (thread.is_empty() || item.thread_id == thread)
                     && visible(state, viewer, &item.thread_id, &project)

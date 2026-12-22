@@ -630,6 +630,8 @@ fn lookup_attempt_before(
         else {
             break;
         };
+        crate::transcript_work::visited();
+        crate::transcript_work::decoded();
         let item = v1::TranscriptItem::decode(blob.as_slice())?;
         if item.thread_id != thread_id {
             break;
@@ -683,6 +685,8 @@ fn lookup_attempt_after(
         else {
             break;
         };
+        crate::transcript_work::visited();
+        crate::transcript_work::decoded();
         let item = v1::TranscriptItem::decode(blob.as_slice())?;
         if item.thread_id != thread_id {
             break;
@@ -936,6 +940,7 @@ fn select_transcript_window_sql_with_stats(
                                blob: &[u8]|
      -> Result<(), DaemonError> {
         if tracker.might_improve(key) {
+            crate::transcript_work::decoded();
             let item = v1::TranscriptItem::decode(blob)?;
             tracker.record(classify_row(&item), key);
         }
@@ -946,6 +951,7 @@ fn select_transcript_window_sql_with_stats(
                               blob: &[u8]|
      -> Result<(), DaemonError> {
         if tracker.might_improve(key) {
+            crate::transcript_work::decoded();
             let item = v1::TranscriptItem::decode(blob)?;
             tracker.record(classify_row(&item), key);
         }
@@ -965,6 +971,7 @@ fn select_transcript_window_sql_with_stats(
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
                 stats.entities_visited += 1;
+                crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
                 let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
@@ -1028,6 +1035,7 @@ fn select_transcript_window_sql_with_stats(
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
                 stats.entities_visited += 1;
+                crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
                 let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
@@ -1103,6 +1111,7 @@ fn select_transcript_window_sql_with_stats(
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
                 stats.entities_visited += 1;
+                crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
                 let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
@@ -1160,6 +1169,7 @@ fn select_transcript_window_sql_with_stats(
     let decode_blob =
         |blob: &[u8], stats: &mut SelectStats| -> Result<v1::TranscriptItem, DaemonError> {
             stats.rows_decoded += 1;
+            crate::transcript_work::decoded();
             Ok(v1::TranscriptItem::decode(blob)?)
         };
 

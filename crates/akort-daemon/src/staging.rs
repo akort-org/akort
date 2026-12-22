@@ -337,6 +337,7 @@ fn live_staged_references(tx: &Tx) -> std::collections::BTreeSet<String> {
     let continued = tx
         .rows::<v1::TranscriptItem>()
         .values()
+        .inspect(|_| crate::transcript_work::visited())
         .filter_map(|item| match &item.body {
             Some(v1::transcript_item::Body::Text(segment)) => segment.continuation_ref.as_ref(),
             _ => None,
