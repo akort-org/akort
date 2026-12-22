@@ -11,6 +11,9 @@ use crate::import::encode_imported_author;
 use crate::state::{AgentMeta, MissionMeta};
 use crate::transcript::test_support::{broken_ledger, ledger, seed};
 
+mod artifact_links;
+mod import_attacks;
+
 const THREAD: &str = "import-i";
 
 fn reference(kind: &str, id: &str) -> v1::Ref {

@@ -1834,6 +1834,9 @@ fn create_transcript(
 }
 
 #[cfg(test)]
+mod removal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::Command;

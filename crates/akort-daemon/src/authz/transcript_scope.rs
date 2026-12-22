@@ -124,6 +124,17 @@ fn artifact_linked_to_mission(
     if artifact_id.is_empty() {
         return false;
     }
+    artifact_candidates(transcripts, artifact_id)
+        .is_some_and(|items| linked_through(state, &items, mission_id, artifact_id))
+}
+
+/// Whether the projection and `items`, which hold every row linking the artifact, link it to this mission alone.
+fn linked_through(
+    state: &DaemonState,
+    items: &[v1::TranscriptItem],
+    mission_id: &str,
+    artifact_id: &str,
+) -> bool {
     let mut matched = false;
     let mut record = |linked: Option<&str>| -> bool {
         match linked {
@@ -168,10 +179,7 @@ fn artifact_linked_to_mission(
             return false;
         }
     }
-    let Some(items) = artifact_candidates(transcripts, artifact_id) else {
-        return false;
-    };
-    for item in &items {
+    for item in items {
         let body_linked = match item.body.as_ref() {
             Some(v1::transcript_item::Body::Text(text)) => matches_ref(&text.continuation_ref),
             Some(v1::transcript_item::Body::Tool(tool)) => matches_ref(&tool.detail_ref),

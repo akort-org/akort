@@ -351,6 +351,9 @@ fn live_staged_references<'q>(
 }
 
 #[cfg(test)]
+mod gc_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
