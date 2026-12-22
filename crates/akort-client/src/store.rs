@@ -4688,6 +4688,20 @@ impl AkortStore {
     }
 
     pub fn edit_queue(&self, item_id: &str, edit: QueueEdit) -> Rpc<v1::Receipt> {
+        self.edit_queue_from(item_id, edit, None)
+    }
+
+    /// Edits the item only if it is still at `revision`; the host refuses it otherwise.
+    pub fn edit_queue_at(&self, item_id: &str, revision: u64, edit: QueueEdit) -> Rpc<v1::Receipt> {
+        self.edit_queue_from(item_id, edit, Some(revision))
+    }
+
+    fn edit_queue_from(
+        &self,
+        item_id: &str,
+        edit: QueueEdit,
+        revision: Option<u64>,
+    ) -> Rpc<v1::Receipt> {
         use v1::edit_queue_request::Edit;
         let store = self.clone();
         let item_id = item_id.to_owned();
@@ -4763,7 +4777,7 @@ impl AkortStore {
                 ),
             };
             let request = v1::EditQueueRequest {
-                meta: store.meta(target, rrev(&item.r#ref)),
+                meta: store.meta(target, revision.unwrap_or_else(|| rrev(&item.r#ref))),
                 item_id,
                 edit: Some(edit),
                 before_id: before,

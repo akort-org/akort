@@ -52,6 +52,9 @@ fn carry_forward(ui: &mut DesignInspectorUiState, from: &ArtifactCacheKey, to: &
             .get_mut(&from.node_id)
             .map(pin::SendingPin::artifact_mut),
         ui.feedback_artifact.as_mut(),
+        ui.pending_decisions
+            .get_mut(&from.node_id)
+            .and_then(PendingDecision::artifact_mut),
     ];
     for key in bound.into_iter().flatten().filter(|key| *key == from) {
         *key = to.clone();

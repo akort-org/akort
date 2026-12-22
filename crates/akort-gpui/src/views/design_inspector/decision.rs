@@ -56,8 +56,22 @@ impl GateDecision {
 #[derive(Debug, Clone)]
 pub struct PendingDecision {
     decision: GateDecision,
+    /// What the owner wrote with it, and the revision a change request is about.
+    feedback: Option<SentFeedback>,
     retry: Retry,
     awaiting_reply: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SentFeedback {
+    text: String,
+    artifact: Option<ArtifactCacheKey>,
+}
+
+impl PendingDecision {
+    pub(super) fn artifact_mut(&mut self) -> Option<&mut ArtifactCacheKey> {
+        self.feedback.as_mut()?.artifact.as_mut()
+    }
 }
 
 fn new_meta(session: &DesktopSession, node_id: &str) -> Option<v1::CommandMeta> {
@@ -87,7 +101,7 @@ fn submit(
     session: &DesktopSession,
     node_id: &str,
     decision: GateDecision,
-    sent_text: Option<String>,
+    feedback: Option<SentFeedback>,
     command: Result<Command, ClientError>,
     cx: &mut Context<DesktopSession>,
 ) -> Result<(), &'static str> {
@@ -107,11 +121,12 @@ fn submit(
             }
         },
         cx,
-        move |session, result, cx| finish(session, &done_node, sent_text, result, cx),
+        move |session, result, cx| finish(session, &done_node, result, cx),
     );
     let ui = cx.default_global::<DesignInspectorUiState>();
     let pending = PendingDecision {
         decision,
+        feedback,
         retry,
         awaiting_reply: false,
     };
@@ -123,20 +138,20 @@ fn submit(
 fn finish(
     session: &mut DesktopSession,
     node_id: &str,
-    sent_text: Option<String>,
     result: Result<(), String>,
     cx: &mut Context<DesktopSession>,
 ) {
     let ui = cx.default_global::<DesignInspectorUiState>();
-    let Some(PendingDecision { decision, .. }) = ui.pending_decisions.remove(node_id) else {
+    let Some(sent) = ui.pending_decisions.remove(node_id) else {
         return;
     };
+    let decision = sent.decision;
     let on_screen = ui.is_showing(node_id);
     match result {
         Ok(()) => {
             ui.say_on(node_id, decision.done());
             if on_screen {
-                close_feedback(decision, sent_text, cx);
+                close_feedback(sent, cx);
             }
         }
         Err(message) => {
@@ -147,17 +162,18 @@ fn finish(
     session.refresh_design_gate(node_id, cx);
 }
 
-fn close_feedback(
-    decision: GateDecision,
-    sent_text: Option<String>,
-    cx: &mut Context<DesktopSession>,
-) {
+/// Closes the field only if it still holds what was accepted, for the revision it was accepted for.
+fn close_feedback(sent: PendingDecision, cx: &mut Context<DesktopSession>) {
+    let Some(feedback) = sent.feedback else {
+        return;
+    };
     let ui = cx.default_global::<DesignInspectorUiState>();
-    if decision.feedback_mode().is_none() || ui.feedback_mode != decision.feedback_mode() {
+    let is_moved = feedback.artifact.is_some() && ui.feedback_artifact != feedback.artifact;
+    if is_moved || ui.feedback_mode != sent.decision.feedback_mode() {
         return;
     }
     let input = gate::feedback_input(cx);
-    if Some(input.read(cx).text().trim()) != sent_text.as_deref() {
+    if input.read(cx).text().trim() != feedback.text {
         return;
     }
     input.update(cx, |input, cx| input.clear(cx));
@@ -208,7 +224,10 @@ pub fn trigger_revise(
     }
     let meta = new_meta(session, node_id);
     let command = Command::revise_design(meta, reviewed.revision, feedback);
-    let sent = Some(feedback.to_owned());
+    let sent = Some(SentFeedback {
+        text: feedback.to_owned(),
+        artifact: Some(reviewed.clone()),
+    });
     submit(session, node_id, GateDecision::Revise, sent, command, cx)
 }
 
@@ -226,7 +245,10 @@ pub fn trigger_waive(
         return Err(blocked);
     }
     let command = Command::waive_design_gate(new_meta(session, node_id), reason);
-    let sent = Some(reason.to_owned());
+    let sent = Some(SentFeedback {
+        text: reason.to_owned(),
+        artifact: None,
+    });
     submit(session, node_id, GateDecision::Waive, sent, command, cx)
 }
 
@@ -257,7 +279,10 @@ pub fn trigger_revoke_waiver(
         .filter(|revision| *revision > 0)
         .ok_or("waiver revision is missing")?;
     let command = Command::revise_design(new_meta(session, node_id), waiver_revision, reason);
-    let sent = Some(reason.to_owned());
+    let sent = Some(SentFeedback {
+        text: reason.to_owned(),
+        artifact: None,
+    });
     submit(
         session,
         node_id,

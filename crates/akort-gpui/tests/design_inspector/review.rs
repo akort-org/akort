@@ -576,3 +576,36 @@ fn an_unanswered_review_is_retried_never_repeated(cx: &mut TestAppContext) {
         bench.store.close();
     }
 }
+
+#[gpui::test]
+fn an_accepted_change_request_keeps_the_text_carried_to_a_newer_revision(cx: &mut TestAppContext) {
+    for carried in [true, false] {
+        let mut bench = Bench::open_loaded(cx);
+        bench
+            .client
+            .state
+            .accept_revisions
+            .store(true, Ordering::SeqCst);
+        bench.click("design-revise");
+        bench.write(FEEDBACK_INPUT, "Tighten the padding");
+        let release = bench.hold_next();
+        bench.click("design-gate-submit");
+        bench.settle();
+        if carried {
+            bench.arrive(version(2, 'b'));
+            bench.review_newer();
+            bench.settle_loaded();
+            bench.click("design-confirm-feedback");
+        } else {
+            bench.arrive(version(2, 'a'));
+        }
+        release.send(()).expect("the request still waits");
+        bench.settle();
+        assert_eq!(bench.revisions().len(), 1);
+        let kept = if carried { "Tighten the padding" } else { "" };
+        assert_eq!(bench.text(FEEDBACK_INPUT), kept, "carried: {carried}");
+        let written_for = bench.ui(|ui| ui.feedback_artifact.as_ref().map(|key| key.revision));
+        assert_eq!(written_for, carried.then_some(2));
+        bench.store.close();
+    }
+}

@@ -7,16 +7,17 @@ mod harness;
 #[allow(dead_code)]
 mod refusing_client;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use akort_client::shadow::atlas::{
     ACCOUNT_CLAUDE_MAX, AGENT_MAP_VIEW, ENV_LOCAL, HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE,
+    THREAD_COORDINATOR,
 };
 use akort_client::{
-    DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage, Rpc, ScenarioInput,
-    SendOptions,
+    ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage,
+    QueueEdit, Rpc, ScenarioInput, SendOptions,
 };
 use akort_gpui::session::{AgentTarget, HandoffContextMode, HandoffTiming, StagedHandoff};
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
@@ -29,37 +30,58 @@ use refusing_client::{Fault, Faults, RefusingClient};
 
 const WAITING: &str = "composer-awaiting-reply";
 
-/// Holds back the next body upload; the store records it before sending it.
-#[derive(Default)]
-struct HeldUploads {
-    inner: MemoryDeviceStorage,
-    hold: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+const UPLOAD: &str = "stage_batch";
+const SEND: &str = "send";
+
+struct Hold {
+    method: &'static str,
+    started: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
-impl HeldUploads {
-    /// Returns when the upload starts, and what lets it finish.
-    fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let ((started, on_start), (release, on_release)) = (oneshot::channel(), oneshot::channel());
-        *self.hold.lock().unwrap() = Some((started, on_release));
-        (on_start, release)
+/// Device storage that can be slow or fail; the store records every command here before sending it.
+#[derive(Default)]
+struct FaultyStorage {
+    inner: MemoryDeviceStorage,
+    hold: Mutex<Option<Hold>>,
+    /// Forgetting an answered send fails while set; its IDs are kept in `sends`.
+    fail_cleanup: AtomicBool,
+    sends: Mutex<Vec<String>>,
+}
+
+impl FaultyStorage {
+    /// Returns when the next `method` is recorded, and what lets it go on.
+    fn hold_next(&self, method: &'static str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let ((started, on_start), (go, release)) = (oneshot::channel(), oneshot::channel());
+        *self.hold.lock().unwrap() = Some(Hold {
+            method,
+            started,
+            release,
+        });
+        (on_start, go)
     }
 }
 
-impl DeviceStorage for HeldUploads {
+impl DeviceStorage for FaultyStorage {
     fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
         self.inner.load(scope)
     }
 
     fn commit(&self, batch: LocalBatch) -> Rpc<()> {
-        let is_upload = batch.put_intents.iter().any(|i| i.method == "stage_batch");
-        let held = is_upload
-            .then(|| self.hold.lock().unwrap().take())
-            .flatten();
+        let records = |method: &str| batch.put_intents.iter().any(|i| i.method == method);
+        let held = self.hold.lock().unwrap().take_if(|h| records(h.method));
+        let mut sends = self.sends.lock().unwrap();
+        let recorded = batch.put_intents.iter().filter(|i| i.method == SEND);
+        sends.extend(recorded.map(|i| i.client_request_id.clone()));
+        let forgets_send = batch.remove_intents.iter().any(|id| sends.contains(id));
+        if forgets_send && self.fail_cleanup.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(ClientError::DeviceStorage("disk full".into())) });
+        }
         let commit = self.inner.commit(batch);
         Box::pin(async move {
-            if let Some((started, release)) = held {
-                started.send(()).ok();
-                release.await.ok();
+            if let Some(hold) = held {
+                hold.started.send(()).ok();
+                hold.release.await.ok();
             }
             commit.await
         })
@@ -69,7 +91,7 @@ impl DeviceStorage for HeldUploads {
 struct Chat {
     h: Harness,
     faults: Arc<Faults>,
-    uploads: Arc<HeldUploads>,
+    storage: Arc<FaultyStorage>,
     target: AgentTarget,
 }
 
@@ -77,19 +99,19 @@ impl Chat {
     fn open(cx: &mut TestAppContext) -> Self {
         let faults = Arc::new(Faults::default());
         let shared = faults.clone();
-        let uploads = Arc::new(HeldUploads::default());
+        let storage = Arc::new(FaultyStorage::default());
         let wrap = |inner| {
             Arc::new(RefusingClient {
                 inner,
                 faults: shared,
             }) as Arc<dyn akort_client::AkortClient>
         };
-        let mut h = open_harness_on(cx, wrap, uploads.clone());
+        let mut h = open_harness_on(cx, wrap, storage.clone());
         let target = open_inline(&mut h, AGENT_MAP_VIEW);
         let mut chat = Self {
             h,
             faults,
-            uploads,
+            storage,
             target,
         };
         chat.wait_for_turn();
@@ -482,7 +504,7 @@ fn a_turn_that_changes_while_the_body_uploads_is_left_alone(cx: &mut TestAppCont
     ] {
         let mut chat = Chat::open(cx);
         assert!(chat.select(mode));
-        let (started, release) = chat.uploads.hold_next();
+        let (started, release) = chat.storage.hold_next(UPLOAD);
         if clear {
             chat.submit("/clear For turn one");
         } else {
@@ -611,4 +633,52 @@ fn no_mode_is_bound_while_the_turn_is_unknown(cx: &mut TestAppContext) {
         find_text_item(s, &tid, "Turn three").is_some()
     });
     assert_eq!(chat.mode(), Mode::Queue);
+}
+
+#[gpui::test]
+fn an_accepted_send_counts_even_if_its_local_record_cannot_be_cleared(cx: &mut TestAppContext) {
+    // Whether the stored receipt or the storage error is seen first is up to the runtime.
+    for _ in 0..8 {
+        let mut chat = Chat::open(cx);
+        chat.storage.fail_cleanup.store(true, Ordering::SeqCst);
+        chat.quote();
+        chat.submit("Accepted, then a full disk");
+        chat.wait_until_sent(1);
+        chat.wait_until_settled();
+        assert_eq!(chat.count("send"), 1);
+        assert_eq!(chat.draft(), "", "nothing invites a second send");
+        assert_eq!(chat.quotes(), 0);
+    }
+}
+
+#[gpui::test]
+fn saving_a_queued_prompt_never_overwrites_a_newer_one(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.h.session.update(&mut chat.h.vcx, |s, cx| {
+        s.back_to_tree(cx);
+        s.queue_editor_open = true;
+    });
+    chat.h.vcx.run_until_parked();
+    let (id, original) = chat.h.session.read_with(&chat.h.vcx, |s, _| {
+        let first = s.snapshot.queue_view(THREAD_COORDINATOR)[0].clone();
+        (first.item_id, first.text.unwrap())
+    });
+    chat.click("q-edit-0");
+    chat.click("q-input-0");
+    chat.h.vcx.simulate_keystrokes("end");
+    chat.h.vcx.simulate_input(" mine");
+    let (started, release) = chat.storage.hold_next(UPLOAD);
+    chat.h.vcx.simulate_keystrokes("enter");
+    chat.h.rt.block_on(started).expect("the save started");
+
+    let theirs = format!("{original} theirs");
+    let competing = chat.h.session.read_with(&chat.h.vcx, |s, _| {
+        s.store.edit_queue(&id, QueueEdit::Replace(theirs.clone()))
+    });
+    chat.h.rt.block_on(competing).expect("the other edit lands");
+    release.send(()).expect("the save still waits");
+    pump_until(&mut chat.h, |s| s.last_error.is_some());
+    chat.pump();
+    assert_eq!(queued(&chat.h, THREAD_COORDINATOR)[0], theirs);
+    assert_eq!(chat.count("edit_queue"), 1);
 }

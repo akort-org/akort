@@ -747,3 +747,30 @@ async fn regenerate_mission_title_uses_shared_window_and_fallback() {
         "Wave 03 · Live updates · 4/6 leads done · Barrier armed"
     );
 }
+
+#[tokio::test]
+async fn an_edit_from_an_older_version_never_replaces_a_newer_one() {
+    let (_client, _controls, store) = setup_store().await;
+    let (_, _, tid) = new_mission(&store, "Queue versions").await;
+    send_mode(&store, &tid, "Start turn", v1::SendDeliveryMode::Auto).await;
+    ok(&send_mode(&store, &tid, "Original", v1::SendDeliveryMode::Queue).await);
+    let thread = tid.clone();
+    let snap = until(&store, move |s| !s.queue_view(&thread).is_empty()).await;
+    let opened = snap.queue_view(&tid)[0].clone();
+
+    let theirs = akort_client::QueueEdit::Replace("Theirs".into());
+    ok(&store.edit_queue(&opened.item_id, theirs).await.unwrap());
+    let (thread, seen) = (tid.clone(), opened.revision);
+    let snap = until(&store, move |s| s.queue_view(&thread)[0].revision > seen).await;
+    let current = snap.queue_view(&tid)[0].revision;
+
+    let mine = || akort_client::QueueEdit::Replace("Mine".into());
+    let late = store.edit_queue_at(&opened.item_id, opened.revision, mine());
+    assert_rejected(&late.await.unwrap(), v1::IssueCode::RevisionConflict);
+    let kept = store.snapshot().queue_view(&tid)[0].text.clone();
+    assert_eq!(kept.as_deref(), Some("Theirs"));
+    ok(&store
+        .edit_queue_at(&opened.item_id, current, mine())
+        .await
+        .unwrap());
+}

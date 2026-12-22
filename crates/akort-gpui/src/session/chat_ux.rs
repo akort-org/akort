@@ -240,7 +240,7 @@ impl DesktopSession {
                 ));
             }
             store
-                .edit_queue(&base.item_id, QueueEdit::Replace(text))
+                .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text))
                 .await
         });
         self.run_receipt_with_result("edit queue", rpc, cx, move |session, result, cx| {

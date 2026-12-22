@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use akort_client::{AkortStore, ClientError, Command, ConnectionState};
+use akort_client::{AkortStore, ClientError, Command, ConnectionState, StoreSnapshot};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -102,6 +102,12 @@ fn is_superseded(receipt: &v1::Receipt) -> bool {
             .is_some_and(|issue| issue.code == Some(v1::IssueCode::IdempotencyConflict as i32))
 }
 
+/// The host's answer to `id`, if the store already has it.
+fn recorded(snapshot: &StoreSnapshot, id: &str) -> Option<Box<v1::Receipt>> {
+    let receipt = snapshot.receipts.get(id).filter(|r| !is_superseded(r))?;
+    Some(Box::new(receipt.clone()))
+}
+
 async fn look_up(store: &AkortStore, id: &str) -> Option<v1::Receipt> {
     let query = store.receipt(v1::ReceiptQuery {
         environment_id: store.scope().environment_id.clone(),
@@ -148,8 +154,8 @@ async fn settle(store: &AkortStore, command: Command, attempts: &mut Attempts) -
     running.spawn(store.submit(attempts.command(store, &command)));
     let settled = loop {
         let snapshot = store.snapshot();
-        if let Some(receipt) = snapshot.receipts.get(&id).filter(|r| !is_superseded(r)) {
-            break Outcome::Answered(Box::new(receipt.clone()));
+        if let Some(receipt) = recorded(&snapshot, &id) {
+            break Outcome::Answered(receipt);
         }
         let live = snapshot.connection == ConnectionState::Live;
         if live && !was_live {
@@ -161,6 +167,11 @@ async fn settle(store: &AkortStore, command: Command, attempts: &mut Attempts) -
                 Ok(Ok(receipt)) if !is_superseded(&receipt) => break Outcome::Answered(Box::new(receipt)),
                 Ok(Ok(_)) => next_lookup = Instant::now(),
                 Ok(Err(error)) => {
+                    // Clearing the outbox can fail after the host answered; that answer stands.
+                    if let Some(receipt) = recorded(&store.snapshot(), &id) {
+                        tracing::warn!(%error, request = %id, "answered, but its local record remains");
+                        break Outcome::Answered(receipt);
+                    }
                     let unanswered = retried
                         || error.is_transport()
                         || store.snapshot().pending.contains_key(&id);

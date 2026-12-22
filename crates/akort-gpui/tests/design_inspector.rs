@@ -273,6 +273,8 @@ struct InterceptState {
     revisions: Mutex<Vec<v1::ReviseDesignRequest>>,
     messages: AtomicUsize,
     refuse_messages: AtomicBool,
+    /// Answers change requests itself; the shadow backend has no such design.
+    accept_revisions: AtomicBool,
     /// Keeps the next message, approval or change request from arriving until released.
     hold_next: Mutex<Option<oneshot::Receiver<()>>>,
     /// Client request ID of every message, approval and change request, in order.
@@ -300,6 +302,7 @@ impl InterceptClient {
                 revisions: Mutex::new(Vec::new()),
                 messages: AtomicUsize::new(0),
                 refuse_messages: AtomicBool::new(false),
+                accept_revisions: AtomicBool::new(false),
                 hold_next: Mutex::new(None),
                 sent: Mutex::new(Vec::new()),
             }),
@@ -371,7 +374,17 @@ macro_rules! delegate_client {
             fn revise_design(&self, request: v1::ReviseDesignRequest) -> Rpc<v1::Receipt> {
                 self.state.revisions.lock().push(request.clone());
                 let meta = request.meta.clone();
-                self.arrive(meta.as_ref(), self.inner.revise_design(request))
+                let accepted = v1::Receipt {
+                    client_request_id: meta.clone().unwrap_or_default().client_request_id,
+                    phase: Some(v1::ReceiptPhase::Completed as i32),
+                    ..Default::default()
+                };
+                let call = if self.state.accept_revisions.load(Ordering::SeqCst) {
+                    Box::pin(async { Ok(accepted) }) as Rpc<v1::Receipt>
+                } else {
+                    self.inner.revise_design(request)
+                };
+                self.arrive(meta.as_ref(), call)
             }
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
