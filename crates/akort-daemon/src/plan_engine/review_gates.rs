@@ -6,6 +6,7 @@ use prost::Message;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::pipelining::command::TipAdmission;
+use super::pipelining::{gate, hooks, launch};
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
 use super::{contracts, scope};
 use crate::error::{
@@ -14,7 +15,7 @@ use crate::error::{
 };
 use crate::mission::{bump, control, enum_field, expect_revision, required, revision, target};
 use crate::staging::read_sealed;
-use crate::state::{DaemonState, ReviewBinding, ref_id};
+use crate::state::{Attestation, DaemonState, ReviewBinding, ref_id};
 use crate::storage::{self, Accepted, Decision, Tx};
 use crate::telemetry;
 
@@ -24,6 +25,8 @@ pub const FIX_NOW_UNRESOLVED: &str = "fix_now_unresolved";
 pub const FIX_NOW_REREVIEW_REQUIRED: &str = "fix_now_rereview_required";
 pub const USE_LAND_LANE: &str = "use_land_lane";
 pub const BLOCKING_FINDING_OPEN: &str = "blocking_finding_open";
+pub const REVIEW_MISSING_OR_STALE: &str = "review_missing_or_stale";
+pub const VERIFICATION_MISSING: &str = "verification_missing";
 pub const CI_EVIDENCE_MISSING: &str = "ci_evidence_missing";
 pub const WAITING_ON_CROSS_FAMILY_QUOTA: &str = "waiting_on_cross_family_quota";
 pub const REVIEW_ROUND_CAP: &str = "review_round_cap";
@@ -674,6 +677,7 @@ pub fn compute_review_and_finding_blockers(
         ));
     }
     out.extend(contracts::required_outputs_blockers(state, env, node_id));
+    out.extend(gate::blockers(state, env, node_id));
     out.extend(scope::completion_gate(state, sql, env, node_id)?);
     if let Some(node) = state.get::<v1::PlanNode>(node_id) {
         out.extend(control::stage_blockers(state, env, &node.owner));
@@ -702,8 +706,31 @@ pub fn requires_pr(node: &v1::PlanNode) -> bool {
     })
 }
 
+fn is_merged(pr: &v1::PullRequest) -> bool {
+    pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
+}
+
+/// The lane's first PR; with speculative obligations an unmerged follow-up wins over a merged one, which cannot be unlinked.
 pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
-    state.tables.prs.values().find(|pr| pr.lane_id == lane_id)
+    let mut linked = state.tables.prs.values().filter(|pr| pr.lane_id == lane_id);
+    if gate::has_obligations(state, lane_id) {
+        linked.min_by_key(|pr| is_merged(pr))
+    } else {
+        linked.next()
+    }
+}
+
+/// The node's passing attestation, if it was taken at the current `evidence_revision`.
+pub(super) fn current_attestation<'a>(
+    state: &'a DaemonState,
+    node_id: &str,
+) -> Option<&'a Attestation> {
+    let evidence_revision = state
+        .get::<v1::PlanNode>(node_id)
+        .map_or(0, |node| node.evidence_revision);
+    let attestation = state.internal.nodes.get(node_id)?.attestation.as_ref()?;
+    (attestation.passed == Some(true) && attestation.evidence_revision == evidence_revision)
+        .then_some(attestation)
 }
 
 fn pr_blockers(
@@ -734,7 +761,7 @@ fn pr_blockers(
                 env,
                 lane_id,
                 lane_ref.clone(),
-                "review_missing_or_stale",
+                REVIEW_MISSING_OR_STALE,
             ));
         }
     }
@@ -765,21 +792,10 @@ fn pr_blockers(
             CI_EVIDENCE_MISSING,
         ));
     }
-    let evidence_revision = state
-        .get::<v1::PlanNode>(lane_id)
-        .map_or(0, |node| node.evidence_revision);
-    let attested = state
-        .internal
-        .nodes
-        .get(lane_id)
-        .and_then(|meta| meta.attestation.as_ref())
-        .is_some_and(|attestation| {
-            attestation.head_sha == head
-                && attestation.passed == Some(true)
-                && attestation.evidence_revision == evidence_revision
-        });
+    let attested =
+        current_attestation(state, lane_id).is_some_and(|attestation| attestation.head_sha == head);
     if !attested {
-        out.push(blocker(env, lane_id, lane_ref, "verification_missing"));
+        out.push(blocker(env, lane_id, lane_ref, VERIFICATION_MISSING));
     }
     out
 }
@@ -813,8 +829,7 @@ pub fn mark_done_blockers(
         return compute_review_and_finding_blockers(state, sql, env, node_id);
     }
     let mut out = lane_blockers(state, sql, env, node_id, None)?;
-    let unmerged_pr = lane_pr(state, node_id)
-        .is_some_and(|pr| pr.queue_state != Some(v1::MergeQueueState::Merged as i32));
+    let unmerged_pr = lane_pr(state, node_id).is_some_and(|pr| !is_merged(pr));
     if unmerged_pr {
         out.push(blocker(env, node_id, node_ref(env, node_id), USE_LAND_LANE));
     }
@@ -1062,10 +1077,11 @@ pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision 
 pub(crate) fn mark_done_admitted(
     tx: &mut Tx,
     request: &v1::MarkDoneRequest,
-    _tip: TipAdmission,
+    tip: TipAdmission,
 ) -> Decision {
     let evidence = witnessed_evidence(request.attestation.as_ref())?;
     let node_id = node_target(&request.meta)?;
+    launch::record(tx, &node_id, launch::LaunchKind::Late)?;
     if let Some((attestation, record)) = evidence {
         evidence_binds_to_head(tx.state(), &node_id, attestation, record)?;
     }
@@ -1076,6 +1092,7 @@ pub(crate) fn mark_done_admitted(
     if let Some(nudged) = completion_rejection(tx, &node, &blockers)? {
         return Ok(nudged);
     }
+    let final_sha = gate::completion_head(tx, &node, &tip)?;
     if let Some((attestation, record)) = evidence {
         record_witness(tx, &node_id, attestation, record)?;
     }
@@ -1089,6 +1106,7 @@ pub(crate) fn mark_done_admitted(
     }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
+    hooks::on_done(tx, &node_id, final_sha.as_deref())?;
     Ok(Accepted::completed(rev, result))
 }
 
@@ -1099,6 +1117,7 @@ pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision 
     if request.head_sha.is_empty() || !requires_pr(&node) {
         return Err(invalid());
     }
+    launch::record(tx, &lane_id, launch::LaunchKind::Late)?;
     let blockers = lane_blockers(
         tx.state(),
         tx.sql,
