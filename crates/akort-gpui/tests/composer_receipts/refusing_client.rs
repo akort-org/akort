@@ -17,6 +17,8 @@ pub enum Fault {
     HoldRequest(oneshot::Receiver<()>),
     /// Takes effect at once; the reply waits.
     HoldReply(oneshot::Receiver<()>),
+    /// Takes effect at once; the reply is lost.
+    LoseReply,
     /// Never reaches the host.
     LoseRequest,
     /// The host refuses it outright.
@@ -30,11 +32,45 @@ pub struct Faults {
     pub refuse_next_edit: AtomicBool,
     /// Receipts are neither streamed nor found by lookup.
     pub hide_receipts: AtomicBool,
+    /// Request changes are not streamed, so the store keeps the rows it has.
+    pub hide_requests: AtomicBool,
+    pub refuse_request_lists: AtomicBool,
+    /// This request is on the second page of every request list, or on none.
+    pub paged_out: Mutex<Option<PagedOut>>,
     pub next: Mutex<VecDeque<Fault>>,
     /// Like `next`, for request answers only.
     pub next_answer: Mutex<VecDeque<Fault>>,
     /// Client request ID of every send, steer and route switch, in order.
     pub sent: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+pub enum PagedOut {
+    Second(&'static str),
+    Unlisted(&'static str),
+}
+
+impl PagedOut {
+    /// Splits one complete listing the way a host with more requests would.
+    fn split(
+        self,
+        second_page: bool,
+        mut listed: v1::ListRequestsResponse,
+    ) -> v1::ListRequestsResponse {
+        const TOKEN: &str = "second-page";
+        let (id, listed_later) = match self {
+            Self::Second(id) => (id, true),
+            Self::Unlisted(id) => (id, false),
+        };
+        let is_it = |row: &v1::OwnerRequest| row.r#ref.as_ref().is_some_and(|r| r.id == id);
+        listed.rows.retain(|row| is_it(row) == second_page);
+        listed.page = Some(v1::PageInfo {
+            has_more: listed_later && !second_page,
+            next_page_token: if second_page { "" } else { TOKEN }.to_owned(),
+            ..Default::default()
+        });
+        listed
+    }
 }
 
 impl Faults {
@@ -85,6 +121,10 @@ fn run(
                 release.await.ok();
                 reply
             }
+            Fault::LoseReply => {
+                call().await?;
+                Err(ClientError::Transport("link down".into()))
+            }
             Fault::LoseRequest => Err(ClientError::Transport("link down".into())),
             Fault::Refuse => Err(ClientError::InvalidArgument("refused".into())),
             Fault::Reject => Ok(rejection(id)),
@@ -108,12 +148,18 @@ fn as_shadow_answer(mut request: v1::AnswerRequestRequest) -> v1::AnswerRequestR
     request
 }
 
-fn without_receipt(mut frame: v1::ServerFrame) -> v1::ServerFrame {
+fn censor(mut frame: v1::ServerFrame, faults: &Faults) -> v1::ServerFrame {
     if let Some(v1::server_frame::Frame::Delta(delta)) = &mut frame.frame
         && let Some(event) = &mut delta.event
-        && matches!(event.change, Some(v1::event::Change::Receipt(_)))
     {
-        event.change = None;
+        let hidden = match event.change {
+            Some(v1::event::Change::Receipt(_)) => faults.is_hiding(),
+            Some(v1::event::Change::OwnerRequest(_)) => faults.hide_requests.load(Ordering::SeqCst),
+            _ => false,
+        };
+        if hidden {
+            event.change = None;
+        }
     }
     frame
 }
@@ -126,7 +172,7 @@ macro_rules! delegate_client {
                 let (events, faults) = (self.inner.sync_events(out), self.faults.clone());
                 Box::pin(async move {
                     let frames = events.await?.map(move |frame| {
-                        if faults.is_hiding() { frame.map(without_receipt) } else { frame }
+                        frame.map(|frame| censor(frame, &faults))
                     });
                     Ok(Box::pin(frames) as Inbound)
                 })
@@ -156,6 +202,19 @@ macro_rules! delegate_client {
                 let inner = self.inner.clone();
                 self.faults.apply(r.meta.clone().as_ref(), move || inner.set_agent_route(r))
             }
+            fn list_requests(&self, mut r: v1::ListRequestsRequest) -> Rpc<v1::ListRequestsResponse> {
+                if self.faults.refuse_request_lists.load(Ordering::SeqCst) {
+                    return Box::pin(async { Err(ClientError::Transport("link down".into())) });
+                }
+                let Some(paged_out) = *self.faults.paged_out.lock().unwrap() else {
+                    return self.inner.list_requests(r);
+                };
+                let page = r.window.as_mut().and_then(|window| window.page.as_mut());
+                let token = page.map(|page| std::mem::take(&mut page.page_token));
+                let listed = self.inner.list_requests(r);
+                let second_page = token.is_some_and(|token| !token.is_empty());
+                Box::pin(async move { Ok(paged_out.split(second_page, listed.await?)) })
+            }
             fn get_receipt(&self, r: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
                 if self.faults.is_hiding() {
                     return Box::pin(async { Err(ClientError::Transport("link down".into())) });
@@ -169,7 +228,7 @@ macro_rules! delegate_client {
 delegate_client! {
     list_projects(ListProjectsRequest) -> ListProjectsResponse; list_imports(ListImportsRequest) -> ListImportsResponse; list_import_items(ListImportItemsRequest) -> ListImportItemsResponse; list_missions(ListMissionsRequest) -> ListMissionsResponse;
     list_waves(ListWavesRequest) -> ListWavesResponse; list_transcript(ListTranscriptRequest) -> ListTranscriptResponse; list_markers(ListMarkersRequest) -> ListMarkersResponse; list_queue(ListQueueRequest) -> ListQueueResponse;
-    list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse; list_requests(ListRequestsRequest) -> ListRequestsResponse;
+    list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse;
     list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse; list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
     stage_batch(StageBatchRequest) -> Receipt; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt; commit_import(CommitImportRequest) -> Receipt; cancel_import(CancelImportRequest) -> Receipt; remove_import(RemoveImportRequest) -> Receipt;

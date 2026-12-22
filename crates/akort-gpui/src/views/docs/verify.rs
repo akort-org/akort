@@ -38,7 +38,7 @@ fn open_form<'a>(cx: &'a mut Cx<'_>) -> Option<&'a mut CheckForm> {
 }
 
 pub(super) fn commit_input(cx: &mut Cx) -> Entity<TextInput> {
-    let mut cfg = TextInputConfig::single_line("Commit");
+    let mut cfg = TextInputConfig::single_line("For example 4f2a91c");
     cfg.monospace = true;
     cfg.font_size = size::MONO_LOG;
     cfg.line_height = size::MONO_LOG_LINE;

@@ -35,8 +35,8 @@ pub use model::{
 };
 
 pub(crate) use outcome::{
-    outcome_label, render_answer_notice, render_answer_outcomes, request_question,
-    send_again_button, sending_button,
+    answering_actions, outcome_label, render_answer_notice, render_answer_outcomes,
+    request_question, send_again_button,
 };
 pub use selection::focused_request_id;
 pub(crate) use selection::reveal_request;

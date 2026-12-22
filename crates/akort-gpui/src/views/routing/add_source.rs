@@ -163,6 +163,17 @@ pub(super) fn is_open(session_id: EntityId) -> bool {
         .is_some_and(|form| form.open)
 }
 
+/// Forgets the last outcome; a request still running keeps its slot so its result is handled.
+fn drop_settled_outcome(session_id: EntityId) {
+    let pending = matches!(
+        add_source_submission_state(session_id),
+        AddSourceSubmissionState::Pending { .. }
+    );
+    if !pending {
+        reset_add_source_submission_state(session_id);
+    }
+}
+
 /// Opens the form for `binding`, or moves an open form there; only ever a user's choice.
 pub(super) fn open_form(
     session: &DesktopSession,
@@ -173,13 +184,7 @@ pub(super) fn open_form(
     with_form(session_id, |form| form.bind(binding));
     let harness = binding.target(&session.snapshot).harness;
     account_setup::select_provider(&harness, cx);
-    let submitting = matches!(
-        add_source_submission_state(session_id),
-        AddSourceSubmissionState::Pending { .. }
-    );
-    if !submitting {
-        reset_add_source_submission_state(session_id);
-    }
+    drop_settled_outcome(session_id);
     sync_inputs(cx);
     cx.notify();
 }
@@ -199,21 +204,22 @@ pub fn open_add_source_form(
 pub(super) fn close_form(cx: &mut Context<DesktopSession>) {
     let session_id = cx.entity_id();
     with_form(session_id, AddSourceForm::close);
-    reset_add_source_submission_state(session_id);
+    drop_settled_outcome(session_id);
     cx.notify();
 }
 
-/// Empties the form after its draft was stored, unless the user already started another one.
-pub(super) fn clear_sent_draft(provider: &str, source_id: &str, cx: &mut Context<DesktopSession>) {
-    let sent = with_form(cx.entity_id(), |form| {
-        let sent = form.id.trim() == source_id
-            && form.binding.is_some_and(|bound| bound.provider == provider);
-        if sent {
+/// Empties the form after `sent` was stored, unless the user changed anything since sending it.
+pub(super) fn clear_sent_draft(sent: &AddSourceDraft, cx: &mut Context<DesktopSession>) {
+    let unchanged = with_form(cx.entity_id(), |form| {
+        let unchanged = form
+            .binding
+            .is_some_and(|bound| form.draft(bound.provider) == *sent);
+        if unchanged {
             form.clear_text();
         }
-        sent
+        unchanged
     });
-    if sent {
+    if unchanged {
         sync_inputs(cx);
     }
 }
@@ -440,7 +446,7 @@ fn render_actions(
         .child(
             components::ghost_button("add-source-clear", "Clear").on_click(cx.listener(
                 |_s, _: &ClickEvent, _, cx| {
-                    reset_add_source_submission_state(cx.entity_id());
+                    drop_settled_outcome(cx.entity_id());
                     with_form(cx.entity_id(), AddSourceForm::clear_text);
                     sync_inputs(cx);
                     cx.notify();

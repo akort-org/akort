@@ -8,8 +8,10 @@ mod harness;
 mod refusing_client;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use akort_client::ScenarioInput;
 use akort_client::shadow::atlas::{REQUEST_REFRESH, REQUEST_SNAPSHOTS};
 use akort_gpui::session::{DesktopSession, ManagementView, PanelTab};
 use akort_gpui::text_input::{self, TextInputConfig};
@@ -18,7 +20,7 @@ use gpui::{Modifiers, TestAppContext};
 use tokio::sync::oneshot;
 
 use harness::*;
-use refusing_client::{Fault, Faults, RefusingClient};
+use refusing_client::{Fault, Faults, PagedOut, RefusingClient};
 
 struct Form {
     h: Harness,
@@ -137,6 +139,29 @@ impl Form {
             s.answer_request(request, answer, cx);
         });
         self.h.vcx.run_until_parked();
+    }
+
+    fn deny_elsewhere(&mut self) {
+        let elsewhere = self.h.session.read_with(&self.h.vcx, |s, _| {
+            let answer = v1::request_answer::Answer::Approval(ApprovalDecision::Deny as i32);
+            let answer = v1::RequestAnswer {
+                answer: Some(answer),
+            };
+            s.store.answer_request(self.request, answer)
+        });
+        self.h.rt.block_on(elsewhere).expect("denied elsewhere");
+    }
+
+    fn set_page(&self, page: PagedOut) {
+        *self.faults.paged_out.lock().unwrap() = Some(page);
+    }
+
+    /// The host answers no question about commands or requests while `down`.
+    fn set_reads_down(&self, down: bool) {
+        self.faults.hide_receipts.store(down, Ordering::SeqCst);
+        self.faults
+            .refuse_request_lists
+            .store(down, Ordering::SeqCst);
     }
 
     fn told(&self, title: &str) -> bool {
@@ -288,14 +313,113 @@ fn another_answer_recorded_first_is_reported_as_it_is(cx: &mut TestAppContext) {
     form.plan(Fault::HoldRequest(held));
     form.answer(ApprovalDecision::AllowOnce);
     form.pump();
-    let elsewhere = form.h.session.read_with(&form.h.vcx, |s, _| {
-        let answer = v1::request_answer::Answer::Approval(ApprovalDecision::Deny as i32);
-        let answer = v1::RequestAnswer {
-            answer: Some(answer),
-        };
-        s.store.answer_request(REQUEST_SNAPSHOTS, answer)
-    });
-    form.h.rt.block_on(elsewhere).expect("denied elsewhere");
+    form.deny_elsewhere();
     form.settle();
     assert!(form.told("Denied") && form.shows("request-outcome"));
+}
+
+#[gpui::test]
+fn a_request_resolved_beyond_the_first_page_is_never_answered_again(cx: &mut TestAppContext) {
+    let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
+    form.faults.hide_requests.store(true, Ordering::SeqCst);
+    form.set_page(PagedOut::Second(REQUEST_SNAPSHOTS));
+    form.deny_elsewhere();
+    form.pump();
+    assert!(form.shows("inbox-card"), "the cache still says open");
+
+    form.plan(Fault::LoseRequest);
+    form.answer(ApprovalDecision::AllowOnce);
+    form.settle();
+    assert!(!form.shows("request-send-again"));
+    assert!(!form.shows("inbox-card"));
+    assert!(form.told("Denied") && form.shows("request-outcome"));
+    assert_eq!(form.sent(), 1, "only the one from elsewhere");
+}
+
+#[gpui::test]
+fn an_answer_that_cannot_be_checked_can_be_checked_later(cx: &mut TestAppContext) {
+    let mut form = unconfirmed_allow(cx);
+    form.h.session.update(&mut form.h.vcx, |s, cx| {
+        s.set_tab(PanelTab::Plan, cx);
+    });
+    form.pump();
+    form.h.session.update(&mut form.h.vcx, |s, cx| {
+        s.set_tab(PanelTab::NeedsYou, cx);
+    });
+    form.pump();
+    assert!(form.answering() && form.shows("request-no-reply"));
+    form.click("request-check-again");
+    form.pump();
+    assert!(form.shows("request-check-again"), "still down");
+
+    form.set_reads_down(false);
+    form.click("request-check-again");
+    form.settle();
+    assert!(form.told("Allowed") && form.shows("request-outcome"));
+    assert!(!form.shows("inbox-card"));
+    assert_eq!(form.sent(), 1);
+}
+
+#[gpui::test]
+fn a_reconnect_checks_an_unconfirmed_answer(cx: &mut TestAppContext) {
+    let mut form = unconfirmed_allow(cx);
+    form.set_reads_down(false);
+    let shadow = form
+        .h
+        .session
+        .read_with(&form.h.vcx, |s, _| s.shadow.clone().expect("shadow"));
+    form.h
+        .rt
+        .block_on(shadow.inject(ScenarioInput::DisconnectClients))
+        .expect("disconnected");
+    form.settle();
+    assert!(form.told("Allowed"));
+    assert_eq!(form.sent(), 1);
+}
+
+/// An Allow the host committed, while its reply, its receipt and the request are all unreadable.
+fn unconfirmed_allow(cx: &mut TestAppContext) -> Form {
+    let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
+    form.faults.hide_requests.store(true, Ordering::SeqCst);
+    form.set_page(PagedOut::Second(REQUEST_SNAPSHOTS));
+    form.set_reads_down(true);
+    form.plan(Fault::LoseReply);
+    form.answer(ApprovalDecision::AllowOnce);
+    form.pump();
+    assert!(form.answering() && form.shows("request-check-again"));
+    assert!(form.shows("request-no-reply") && !form.shows("request-send-again"));
+    form.answer(ApprovalDecision::Deny);
+    form
+}
+
+#[gpui::test]
+fn a_request_the_host_does_not_list_stays_unknown(cx: &mut TestAppContext) {
+    let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
+    form.set_page(PagedOut::Unlisted(REQUEST_SNAPSHOTS));
+    form.plan(Fault::LoseRequest);
+    form.answer(ApprovalDecision::AllowOnce);
+    form.pump();
+    assert!(form.answering() && form.shows("request-check-again"));
+    assert!(!form.shows("request-send-again") && !form.shows("request-error"));
+}
+
+#[gpui::test]
+fn an_option_that_reads_like_the_typed_answer_is_not_that_answer(cx: &mut TestAppContext) {
+    let mut form = Form::open(cx);
+    form.type_answer("Every 5s");
+    let (_never, held) = oneshot::channel();
+    form.plan(Fault::HoldRequest(held));
+    form.h.vcx.simulate_keystrokes("enter");
+    form.pump();
+    let elsewhere = form.h.session.read_with(&form.h.vcx, |s, _| {
+        let option = v1::request_answer::Answer::OptionKey("every-5s".to_owned());
+        let answer = v1::RequestAnswer {
+            answer: Some(option),
+        };
+        s.store.answer_request(REQUEST_REFRESH, answer)
+    });
+    form.h.rt.block_on(elsewhere).expect("answered elsewhere");
+    form.settle();
+    assert_eq!(form.text(), "Every 5s", "the typed answer never won");
+    assert!(form.told("Answered: Every 5s") && form.shows("request-outcome"));
 }

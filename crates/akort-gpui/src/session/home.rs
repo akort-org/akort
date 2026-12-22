@@ -71,7 +71,7 @@ impl DesktopSession {
         if self.capture_home_zero {
             return Vec::new();
         }
-        self.snapshot.open_requests()
+        self.open_requests_at_host()
     }
 
     pub(super) fn reset_page_state(&mut self) {

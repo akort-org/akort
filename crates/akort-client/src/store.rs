@@ -5810,6 +5810,31 @@ impl AkortStore {
         })
     }
 
+    /// Reads every fallback policy again; a late older reply never replaces a newer revision.
+    pub fn refresh_policies(&self) -> Rpc<PagedList<v1::FallbackPolicy>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let client = inner.client.clone();
+            let listed = collect_pages(MAX_LIST_PAGES, usize::MAX, None, |token, size| {
+                let call = client.list_policies(v1::ListPoliciesRequest {
+                    window: Some(window(token, size)),
+                });
+                async move { call.await.map(|r| (r.rows, r.page)) }
+            })
+            .await?;
+            let mut state = inner.state.lock();
+            for policy in &listed.rows {
+                let (id, rev) = (rid(&policy.r#ref).to_owned(), rrev(&policy.r#ref));
+                upsert(&mut state.view.policies, &id, rev, policy.clone(), |x| {
+                    rrev(&x.r#ref)
+                });
+            }
+            inner.publish(&mut state);
+            Ok(listed)
+        })
+    }
+
     pub fn refresh_imports(&self) -> Rpc<PagedList<v1::ImportManifest>> {
         self.list_imports_page(None)
     }
