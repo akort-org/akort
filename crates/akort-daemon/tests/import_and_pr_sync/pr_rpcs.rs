@@ -382,7 +382,7 @@ async fn a_relink_into_another_mission_never_exposes_the_earlier_missions_histor
 
     let outsider = Actor::agent("token", "agent-x", "lead", ids::MISSION_SEARCH, 1, 1);
     daemon.read(|s| {
-        let viewer = akort_daemon::authz::Viewer::new(&outsider, None, None);
+        let viewer = akort_daemon::authz::Viewer::new(&outsider, None, None, None);
         let visible = |pr_id: &str| akort_daemon::authz::agent_can_see_pr_id(s, &viewer, pr_id);
         let held = |pr_id: &str| {
             s.rows::<v1::ReviewThread>()
@@ -1111,7 +1111,7 @@ async fn an_agent_outside_the_prs_mission_cannot_see_its_guide() {
     let insider = Actor::agent("token", "agent-y", "lead", ids::MISSION_LIVE, 1, 1);
     daemon.read(|s| {
         let visible = |actor: &Actor| {
-            let viewer = akort_daemon::authz::Viewer::new(actor, None, None);
+            let viewer = akort_daemon::authz::Viewer::new(actor, None, None, None);
             s.rows::<v1::GuideEntry>()
                 .values()
                 .filter(|e| akort_daemon::authz::agent_can_see_pr_id(s, &viewer, &e.pr_id))
@@ -2813,6 +2813,9 @@ async fn owner_and_device_attachments_are_readable_by_the_mission_only_and_emit_
         })
         .await
         .expect("read events");
+    let akort_daemon::storage::EventPage::Events(events) = events else {
+        panic!("nothing was pruned: {events:?}");
+    };
     for (item_id, artifact_id, size) in
         [(&owner_item, &owner_id, 11), (&device_item, &device_id, 12)]
     {

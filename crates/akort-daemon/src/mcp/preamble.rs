@@ -11,7 +11,7 @@ use crate::mcp::advisories::ADVISORY_MARKER_PREFIX;
 use crate::mcp::catalog::{McpTool, tool_access};
 use crate::mission::rotation;
 use crate::state::{DaemonState, ref_id};
-use crate::storage::read_events;
+use crate::storage::{EventPage, LogBounds, LoggedEvent, log_bounds, read_events};
 use crate::stream::EventScope;
 
 const ROTATION_SEED_LABEL_PREFIX: &str = "rotation_seed:";
@@ -1494,24 +1494,12 @@ impl DeltaPreambleBuilder {
         let epoch = daemon.stream_epoch().to_owned();
         let env_q = env.clone();
         let epoch_q = epoch.clone();
-        let (min_cursor, max_cursor): (Option<u64>, Option<u64>) = daemon
-            .query_ledger(move |conn| {
-                conn.query_row(
-                    "SELECT MIN(cursor), MAX(cursor) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
-                    params![env_q, epoch_q],
-                    |row| {
-                        let min_c: Option<i64> = row.get(0)?;
-                        let max_c: Option<i64> = row.get(1)?;
-                        Ok((
-                            min_c.map(|v| v.max(0) as u64),
-                            max_c.map(|v| v.max(0) as u64),
-                        ))
-                    },
-                )
-                .map_err(Into::into)
-            })
+        let LogBounds {
+            head,
+            pruned_through,
+        } = daemon
+            .query_ledger(move |conn| log_bounds(conn, &env_q, &epoch_q))
             .await?;
-        let head = max_cursor.unwrap_or(0);
 
         let ctx = daemon.read(|state| {
             let agent = state
@@ -1551,9 +1539,8 @@ impl DeltaPreambleBuilder {
             Some("stream_epoch_changed")
         } else if cursors.critical_cursor_seq > head || cursors.normal_cursor_seq > head {
             Some("cursor_ahead_of_head")
-        } else if let Some(min_c) = min_cursor
-            && min_c > 1
-            && (cursors.critical_cursor_seq < min_c - 1 || cursors.normal_cursor_seq < min_c - 1)
+        } else if cursors.critical_cursor_seq < pruned_through
+            || cursors.normal_cursor_seq < pruned_through
         {
             Some("event_log_pruned")
         } else if head.saturating_sub(cursors.critical_cursor_seq) > self.max_cursor_lag
@@ -1564,16 +1551,13 @@ impl DeltaPreambleBuilder {
             None
         };
 
-        if let Some(reason) = expired_reason {
+        let expired = |reason: &str| {
             let (digest, recommended_tools) = daemon
                 .read(|state| synthesize_snapshot_expired(state, &ctx, head, reason, max_tokens));
-            return Ok(snapshot_expired_result(
-                digest,
-                recommended_tools,
-                reason,
-                head,
-                cursors,
-            ));
+            snapshot_expired_result(digest, recommended_tools, reason, head, cursors)
+        };
+        if let Some(reason) = expired_reason {
+            return Ok(expired(reason));
         }
 
         if cursors.critical_cursor_seq == head && cursors.normal_cursor_seq == head {
@@ -1587,7 +1571,7 @@ impl DeltaPreambleBuilder {
         }
 
         let mut scan_after = cursors.critical_cursor_seq.min(cursors.normal_cursor_seq);
-        let mut raw_events: Vec<(u64, v1::Event, Option<EventScope>)> = Vec::new();
+        let mut raw_events: Vec<LoggedEvent> = Vec::new();
         while scan_after < head {
             let env_p = env.clone();
             let epoch_p = epoch.clone();
@@ -1597,22 +1581,19 @@ impl DeltaPreambleBuilder {
                     read_events(conn, &env_p, &epoch_p, after, head, EVENT_SCAN_PAGE_SIZE)
                 })
                 .await?;
-            if page.is_empty() {
-                let (digest, recommended_tools) = daemon.read(|state| {
-                    synthesize_snapshot_expired(state, &ctx, head, "replay_gap", max_tokens)
-                });
-                return Ok(snapshot_expired_result(
-                    digest,
-                    recommended_tools,
-                    "replay_gap",
-                    head,
-                    cursors,
-                ));
-            }
-            if let Some((last_cursor, _, _)) = page.last() {
-                scan_after = *last_cursor;
-            }
+            let page = match page {
+                EventPage::Pruned { .. } => return Ok(expired("event_log_pruned")),
+                EventPage::Events(events) => events,
+            };
+            let Some((last_cursor, _, _)) = page.last() else {
+                return Ok(expired("replay_gap"));
+            };
+            scan_after = *last_cursor;
             raw_events.extend(page);
+            crate::failpoint_async!(
+                daemon.mesh(),
+                crate::mesh::failpoint::Point::PreambleBetweenEventPages
+            )?;
         }
 
         let (critical_items, normal_items) = daemon.read(|state| {
@@ -2195,20 +2176,18 @@ mod tests {
                 .expect("host")
                 .expect("emit events");
         }
-        let current_head = daemon.head();
-        daemon
-            .host(move |tx| {
-                tx.sql
-                    .execute(
-                        "DELETE FROM event_log WHERE cursor < ?1",
-                        params![(current_head.saturating_sub(1)) as i64],
-                    )
-                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-                Ok(())
-            })
+        let limits = crate::storage::PruneLimits {
+            max_age_ms: -1,
+            ..crate::retention::LIMITS.prune
+        };
+        let now_ms = daemon.now().timestamp_millis();
+        let pruned = daemon
+            .store
+            .run(move |writer| writer.prune_events(&limits, now_ms))
             .await
-            .expect("host")
+            .expect("writer")
             .expect("prune event_log");
+        assert!(pruned.pruned_through > 1);
         commit_delivered_cursors(
             &daemon,
             "agent-w001",

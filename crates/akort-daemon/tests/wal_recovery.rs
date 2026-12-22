@@ -182,6 +182,9 @@ async fn receipts_events_and_projection_survive_restart() {
         })
         .await
         .expect("replay events");
+    let akort_daemon::storage::EventPage::Events(events) = events else {
+        panic!("nothing was pruned: {events:?}");
+    };
     assert_eq!(events.len() as i64, events_before);
     assert!(
         events.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0),

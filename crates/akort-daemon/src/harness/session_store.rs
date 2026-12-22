@@ -12,10 +12,12 @@ use super::pool::{
     TurnAttempt, new_bind_token,
 };
 use crate::daemon::AkortDaemon;
+use crate::error::DaemonError;
 use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
 use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
 use crate::state::{ActiveAttempt, AttemptPhase, ref_id};
 use crate::storage::Tx;
+use crate::transcript::saturated_range;
 
 /// `OwnedProcess` ids for harness session processes; other agent processes are background commands.
 pub const SESSION_PROCESS_PREFIX: &str = "harness-session:";
@@ -293,6 +295,15 @@ fn check_turn_fence(tx: &Tx, agent_id: &str, expected: TurnFence) -> Result<(), 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sql(error.to_string())
+    }
+}
+
+impl From<DaemonError> for StoreError {
+    fn from(error: DaemonError) -> Self {
+        match error {
+            DaemonError::Sqlite(error) => error.into(),
+            other => Self::Sql(other.to_string()),
+        }
     }
 }
 
@@ -2345,7 +2356,7 @@ fn write_handoff_packet(
 ) -> Result<String, StoreError> {
     let key = &handle.key;
     let thread_id = agent_thread(tx, &key.agent_id)?;
-    let covered_to = ordinal(tx.state().tables.transcript.max_ordinal(&thread_id));
+    let covered_to = ordinal(tx.transcripts().max_ordinal(&thread_id)?);
     let packet_id = format!("{}{from_gen}", handoff::packet_prefix(key));
     tx.sql.execute(
         "INSERT OR IGNORE INTO handoff_packets (packet_id, thread_id, from_generation, to_generation, covered_from, covered_to, artifact_ref)
@@ -2426,35 +2437,17 @@ pub fn prepare_delivery(
 ) -> Result<PreparedDelivery, StoreError> {
     let handle = require(tx.sql, key)?;
     let thread_id = agent_thread(tx, &key.agent_id)?;
-    let items: Vec<&v1::TranscriptItem> = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .collect();
-    let input: Vec<i64> = items
-        .iter()
-        .filter(|item| item.turn_id == attempt.turn_id)
-        .map(|item| ordinal(item.ordinal))
-        .collect();
-    let newest = items
-        .iter()
-        .map(|item| ordinal(item.ordinal))
-        .max()
-        .unwrap_or(0);
-    let delivered_through = input.iter().copied().max().unwrap_or(newest);
-    let current_input = input.iter().copied().min();
-    let replay = replay_before(tx, &handle, &thread_id, &items, current_input, newest)?;
+    let newest = ordinal(tx.transcripts().max_ordinal(&thread_id)?);
+    let input = tx
+        .transcripts()
+        .turn_ordinals(&thread_id, &attempt.turn_id)?;
+    let delivered_through = input.map_or(newest, |(_, last)| ordinal(last));
+    let current_input = input.map(|(first, _)| ordinal(first));
+    let replay = replay_before(tx, &handle, &thread_id, current_input, newest)?;
     let (replay, is_migration_continuation) = match replay {
         Some(existing) => (Some(existing), false),
         None if handle.last_delivered_ordinal == 0 => {
-            match migrated_continuation_replay(
-                tx,
-                &handle,
-                &thread_id,
-                &items,
-                current_input,
-                newest,
-            )? {
+            match migrated_continuation_replay(tx, &handle, &thread_id, current_input, newest)? {
                 Some(migrated) => (Some(migrated), true),
                 None => (None, false),
             }
@@ -2549,7 +2542,6 @@ fn migrated_continuation_replay(
     tx: &Tx,
     handle: &SessionHandle,
     thread_id: &str,
-    items: &[&v1::TranscriptItem],
     current_input: Option<i64>,
     newest: i64,
 ) -> Result<Option<HandoffReplay>, StoreError> {
@@ -2570,7 +2562,6 @@ fn migrated_continuation_replay(
         tx,
         &handle.key.agent_id,
         thread_id,
-        items,
         covered_from,
         covered_to,
     )?;
@@ -2863,7 +2854,6 @@ fn replay_before(
     tx: &Tx,
     handle: &SessionHandle,
     thread_id: &str,
-    items: &[&v1::TranscriptItem],
     current_input: Option<i64>,
     newest: i64,
 ) -> Result<Option<HandoffReplay>, StoreError> {
@@ -2922,14 +2912,7 @@ fn replay_before(
         ),
         PacketPayload::Transcript => (
             None,
-            replay_messages(
-                tx,
-                &key.agent_id,
-                thread_id,
-                items,
-                covered_from,
-                covered_to,
-            )?,
+            replay_messages(tx, &key.agent_id, thread_id, covered_from, covered_to)?,
         ),
     };
     Ok(Some(HandoffReplay {
@@ -2941,24 +2924,20 @@ fn replay_before(
     }))
 }
 
-/// The replayable messages of `items` in `[covered_from, covered_to]`, in ordinal order, without undelivered wakes.
+/// The thread's replayable messages in `[covered_from, covered_to]`, in ordinal order, without undelivered wakes.
 fn replay_messages(
     tx: &Tx,
     agent_id: &str,
     thread_id: &str,
-    items: &[&v1::TranscriptItem],
     covered_from: i64,
     covered_to: i64,
 ) -> Result<Vec<ReplayMessage>, StoreError> {
-    let mut covered: Vec<&v1::TranscriptItem> = items
-        .iter()
-        .copied()
-        .filter(|item| (covered_from..=covered_to).contains(&ordinal(item.ordinal)))
-        .filter(|item| !crate::mission::waves::is_undelivered_wake(item))
-        .collect();
-    covered.sort_by_key(|item| item.ordinal);
+    let mut covered = tx
+        .transcripts()
+        .thread_range(thread_id, saturated_range(covered_from, covered_to))?;
+    covered.retain(|item| !crate::mission::waves::is_undelivered_wake(item));
     let mut messages = Vec::with_capacity(covered.len());
-    for item in covered {
+    for item in &covered {
         if let Some(message) = replay_message(tx, agent_id, thread_id, item)? {
             messages.push(message);
         }
@@ -2974,19 +2953,7 @@ pub fn transcript_replay(
     covered_to: i64,
 ) -> Result<Vec<ReplayMessage>, StoreError> {
     let thread_id = agent_thread(tx, &key.agent_id)?;
-    let items: Vec<&v1::TranscriptItem> = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .collect();
-    replay_messages(
-        tx,
-        &key.agent_id,
-        &thread_id,
-        &items,
-        covered_from,
-        covered_to,
-    )
+    replay_messages(tx, &key.agent_id, &thread_id, covered_from, covered_to)
 }
 
 fn ordinal(raw: u64) -> i64 {

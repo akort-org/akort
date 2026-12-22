@@ -1433,8 +1433,9 @@ fn verify_removable(tx: &Tx, row: &ImportRow, copy: &v1::Ref) -> Result<(), Reje
             }
             TRANSCRIPT => {
                 created_transcripts.insert(created.id.as_str());
-                tx.get::<v1::TranscriptItem>(&created.id)
-                    .and_then(|t| t.r#ref.clone())
+                let row = tx.transcripts().get(&created.id);
+                row.map_err(crate::transcript::unreadable)?
+                    .and_then(|t| t.r#ref)
             }
             MCP_SERVERS => tx
                 .get::<v1::McpServer>(&created.id)
@@ -1463,13 +1464,7 @@ fn verify_removable(tx: &Tx, row: &ImportRow, copy: &v1::Ref) -> Result<(), Reje
 
     if row.kind == SourceKind::Session {
         let thread_id = format!("{IMPORT_THREAD_PREFIX}{}", row.id);
-        let extra = tx
-            .rows::<v1::TranscriptItem>()
-            .iter()
-            .filter(|(id, item)| {
-                item.thread_id == thread_id && !created_transcripts.contains(id.as_str())
-            })
-            .count() as u64;
+        let extra = extra_transcripts(tx, &thread_id, &created_transcripts)?;
         if extra > 0 {
             return Err(gate_blocked(copy.clone(), extra));
         }
@@ -1481,6 +1476,16 @@ fn verify_removable(tx: &Tx, row: &ImportRow, copy: &v1::Ref) -> Result<(), Reje
         }
     }
     Ok(())
+}
+
+/// How many of the thread's rows the import did not create.
+fn extra_transcripts(tx: &Tx, thread_id: &str, created: &HashSet<&str>) -> Result<u64, Rejection> {
+    let ids = tx.transcripts().thread_item_ids(thread_id);
+    let ids = ids.map_err(crate::transcript::unreadable)?;
+    Ok(ids
+        .iter()
+        .filter(|id| !created.contains(id.as_str()))
+        .count() as u64)
 }
 
 fn verify_mission_removable(
@@ -1579,15 +1584,9 @@ fn verify_mission_removable(
         return Err(gate_blocked(mission_ref.clone(), 1));
     }
 
-    let extra_transcripts = tx
-        .rows::<v1::TranscriptItem>()
-        .iter()
-        .filter(|(id, item)| {
-            item.thread_id == root_thread_id && !created_transcripts.contains(id.as_str())
-        })
-        .count() as u64;
-    if extra_transcripts > 0 {
-        return Err(gate_blocked(mission_ref.clone(), extra_transcripts));
+    let extra = extra_transcripts(tx, &root_thread_id, created_transcripts)?;
+    if extra > 0 {
+        return Err(gate_blocked(mission_ref.clone(), extra));
     }
 
     if tx.internal_ref().agents.get(root_id).is_some_and(|meta| {
@@ -1833,6 +1832,9 @@ fn create_transcript(
     }
     (tx.make_ref(THREADS, &thread_id, 0), created)
 }
+
+#[cfg(test)]
+mod removal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2184,13 +2186,12 @@ mod tests {
         assert_eq!(primary.kind, MISSIONS);
 
         // Verify projects & bindings.
-        let (projects, missions, agents, pins, transcripts, mcps) = daemon.read(|s| {
+        let (projects, missions, agents, pins, mcps) = daemon.read(|s| {
             (
                 s.rows::<v1::Project>().clone(),
                 s.rows::<v1::Mission>().clone(),
                 s.rows::<v1::Agent>().clone(),
                 s.rows::<v1::Pin>().clone(),
-                s.rows::<v1::TranscriptItem>().clone(),
                 s.rows::<v1::McpServer>().clone(),
             )
         });
@@ -2249,9 +2250,10 @@ mod tests {
         assert!(!unparsed_mission.archived);
 
         let unparsed_thread_id = format!("thread-{}", unparsed_mission.root_id);
-        let unparsed_texts: Vec<String> = transcripts
-            .values()
-            .filter(|t| t.thread_id == unparsed_thread_id)
+        let unparsed_texts: Vec<String> = daemon
+            .transcript_rows(&unparsed_thread_id)
+            .expect("rows")
+            .iter()
             .filter_map(|t| match &t.body {
                 Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.clone()),
                 _ => None,
@@ -2329,11 +2331,14 @@ mod tests {
             assert!(s.rows::<v1::Mission>().is_empty());
             assert!(s.rows::<v1::Agent>().is_empty());
             assert!(s.rows::<v1::Pin>().is_empty());
-            assert!(s.rows::<v1::TranscriptItem>().is_empty());
             assert!(s.rows::<v1::McpServer>().is_empty());
             assert!(s.internal.agents.is_empty());
             assert!(s.internal.missions.is_empty());
         });
+        for agent in agents.values() {
+            let left = daemon.transcript_rows(&agent.thread_id).expect("rows");
+            assert!(left.is_empty());
+        }
         let (mig_after, prefs_after, cfg_after, gen_after) = daemon
             .store
             .read_sql({

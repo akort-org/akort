@@ -20,6 +20,7 @@ use super::session_store::{
 };
 use super::settle::{TurnLedger, accept_attempt_in_tx, clear_attempt_in_tx};
 use crate::daemon::AkortDaemon;
+use crate::handoff::SeedError;
 use crate::mcp::preamble::DocHintSource;
 use crate::routing::governance::DispatchKind;
 use rusqlite::OptionalExtension;
@@ -476,11 +477,9 @@ impl Restarter<'_> {
                     .map(|agent| agent.thread_id.clone())
                     .unwrap_or_default();
                 let input_from = tx
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .filter(|item| item.thread_id == thread_id && item.turn_id == attempt.turn_id)
-                    .map(|item| i64::try_from(item.ordinal).unwrap_or(i64::MAX))
-                    .min();
+                    .transcripts()
+                    .turn_ordinals(&thread_id, &attempt.turn_id)?
+                    .map(|(first, _)| i64::try_from(first).unwrap_or(i64::MAX));
                 // Validated before any replay lookup, so a missing seed or chunk holds instead of surfacing as transient.
                 let handoff = match handoff_compact(policy, &envelopes) {
                     false => None,
@@ -492,11 +491,14 @@ impl Restarter<'_> {
                                 envelopes.seed.as_ref(),
                                 from - 1,
                             ),
-                            None => Err("restart turn has no transcript marker".into()),
+                            None => Err(SeedError::Unproven(
+                                "restart turn has no transcript marker".into(),
+                            )),
                         };
                         match resolved {
                             Ok(packet) => packet,
-                            Err(reason) => {
+                            Err(SeedError::Storage(error)) => return Err(error.into()),
+                            Err(SeedError::Unproven(reason)) => {
                                 store::hold_for_recovery(tx, &key, handle.fence())?;
                                 tracing::error!(agent_id = %key.agent_id, %reason, "compact restart seed unproven; session held");
                                 return Ok(SeedPrep::SeedHeld(reason));

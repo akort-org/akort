@@ -1197,22 +1197,15 @@ async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_NORTH);
 
     let thread_id = daemon.read(|s| s.get::<v1::Agent>(&agent).expect("agent").thread_id.clone());
-    let handoffs: Vec<v1::HandoffNotice> = daemon.read(|s| {
-        let mut items: Vec<_> = s
-            .tables
-            .transcript
-            .values()
-            .filter(|t| t.thread_id == thread_id)
-            .collect();
-        items.sort_by_key(|t| t.ordinal);
-        items
-            .into_iter()
-            .filter_map(|t| match &t.body {
-                Some(v1::transcript_item::Body::Handoff(h)) => Some(h.clone()),
-                _ => None,
-            })
-            .collect()
-    });
+    let handoffs: Vec<v1::HandoffNotice> = daemon
+        .transcript_rows(&thread_id)
+        .expect("rows")
+        .into_iter()
+        .filter_map(|t| match &t.body {
+            Some(v1::transcript_item::Body::Handoff(h)) => Some(h.clone()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(handoffs.len(), 2, "the no-op reapply wrote no handoff");
     assert_eq!(handoffs[0].reason, Some(v1::HandoffReason::Manual as i32));
     assert_eq!(handoffs[0].cache_impact, Some(v1::CacheImpact::Cold as i32));
@@ -1397,22 +1390,15 @@ async fn outage_failover_enforces_45s_minimum_and_emits_all_four_handoff_reasons
         .expect("manual route");
     assert_accepted(&manual);
 
-    let reasons: Vec<i32> = daemon.read(|s| {
-        let mut items: Vec<_> = s
-            .tables
-            .transcript
-            .values()
-            .filter(|t| t.thread_id == thread_id)
-            .collect();
-        items.sort_by_key(|t| t.ordinal);
-        items
-            .into_iter()
-            .filter_map(|t| match &t.body {
-                Some(v1::transcript_item::Body::Handoff(h)) => h.reason,
-                _ => None,
-            })
-            .collect()
-    });
+    let reasons: Vec<i32> = daemon
+        .transcript_rows(&thread_id)
+        .expect("rows")
+        .into_iter()
+        .filter_map(|t| match &t.body {
+            Some(v1::transcript_item::Body::Handoff(h)) => h.reason,
+            _ => None,
+        })
+        .collect();
     assert_eq!(
         reasons,
         vec![
@@ -1955,50 +1941,32 @@ mod handoff_synthesis {
 
     fn newest_ordinal(daemon: &AkortDaemon, agent: &str) -> u64 {
         let thread = thread_of(daemon, agent);
-        daemon.read(|s| {
-            s.tables
-                .transcript
-                .values()
-                .filter(|item| item.thread_id == thread)
-                .map(|item| item.ordinal)
-                .max()
-                .unwrap_or(0)
-        })
+        let rows = daemon.transcript_rows(&thread).expect("rows");
+        rows.last().map_or(0, |item| item.ordinal)
     }
 
     fn handoff_notices(daemon: &AkortDaemon, agent: &str) -> Vec<v1::HandoffNotice> {
         let thread = thread_of(daemon, agent);
-        daemon.read(|s| {
-            let mut items: Vec<_> = s
-                .tables
-                .transcript
-                .values()
-                .filter(|item| item.thread_id == thread)
-                .collect();
-            items.sort_by_key(|item| item.ordinal);
-            items
-                .into_iter()
-                .filter_map(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Handoff(notice)) => Some(notice.clone()),
-                    _ => None,
-                })
-                .collect()
-        })
+        daemon
+            .transcript_rows(&thread)
+            .expect("rows")
+            .into_iter()
+            .filter_map(|item| match &item.body {
+                Some(v1::transcript_item::Body::Handoff(notice)) => Some(notice.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn markers(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
         let thread = thread_of(daemon, agent);
-        daemon.read(|s| {
-            s.tables
-                .transcript
-                .values()
-                .filter(|item| item.thread_id == thread)
-                .filter_map(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label.clone()),
-                    _ => None,
-                })
-                .collect()
-        })
+        let rows = daemon.transcript_rows(&thread).expect("rows");
+        rows.into_iter()
+            .filter_map(|item| match item.body {
+                Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
+                _ => None,
+            })
+            .collect()
     }
 
     fn packet_text(daemon: &AkortDaemon, agent: &str, pin_generation: u64) -> Option<String> {
@@ -2020,13 +1988,7 @@ mod handoff_synthesis {
                     .expect("agent")
                     .thread_id
                     .clone();
-                let newest = tx
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .filter(|item| item.thread_id == thread)
-                    .map(|item| item.ordinal)
-                    .max()
-                    .unwrap_or(0);
+                let newest = tx.transcripts().max_ordinal(&thread).expect("newest");
                 for index in 0..items {
                     let ordinal = newest + index as u64 + 1;
                     let body = match index % 3 {

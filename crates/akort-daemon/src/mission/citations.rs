@@ -76,8 +76,9 @@ pub fn decode_queued_attachments(raw: &[Vec<u8>]) -> Vec<v1::Attachment> {
         .collect()
 }
 
-pub(super) fn next_ordinal(tx: &Tx, thread_id: &str) -> u64 {
-    tx.state().tables.transcript.max_ordinal(thread_id) + 1
+pub(super) fn next_ordinal(tx: &Tx, thread_id: &str) -> Result<u64, Rejection> {
+    let newest = tx.transcripts().max_ordinal(thread_id);
+    Ok(newest.map_err(crate::transcript::unreadable)? + 1)
 }
 
 fn read_sealed_for_targets(
@@ -159,7 +160,7 @@ pub(super) fn put_owner_item(
     citations: Vec<v1::MessageCitation>,
 ) -> Result<Option<v1::Ref>, Rejection> {
     let id = tx.next_id("transcript");
-    let ordinal = next_ordinal(tx, &agent.thread_id);
+    let ordinal = next_ordinal(tx, &agent.thread_id)?;
     persist_attachments(tx, &id, &attachments)?;
     let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
         (

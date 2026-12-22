@@ -586,11 +586,7 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
             pin_generation: 0,
         },
     };
-    let viewer = crate::authz::Viewer::new(
-        &agent_actor,
-        crate::authz::effective_role_class(tx.sql(), &agent.role_key),
-        crate::authz::role_allowlist(tx.sql(), &agent.role_key),
-    );
+    let viewer = crate::authz::Viewer::resolve(tx.sql(), &agent_actor);
     let stage_ids = crate::mission::control::applicable_stages(tx.state(), &key.agent_id);
     let mut stages: Vec<StageSpecSummary> = stage_ids
         .into_iter()
@@ -3258,7 +3254,7 @@ mod tests {
     }
 
     fn transcript_rows(daemon: &AkortDaemon) -> usize {
-        daemon.read(|state| state.rows::<v1::TranscriptItem>().len())
+        crate::transcript::test_support::agent_rows(daemon).len()
     }
 
     #[tokio::test]

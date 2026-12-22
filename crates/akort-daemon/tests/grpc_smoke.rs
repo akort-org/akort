@@ -995,13 +995,11 @@ async fn deleted_queue_and_transcript_rows_reach_only_their_threads_live_and_on_
         .expect("client thread");
     assert_ne!(other_thread, ids::THREAD_COORDINATOR);
     let transcript_id = daemon
-        .read(|s| {
-            s.tables
-                .transcript
-                .iter()
-                .find(|(_, item)| item.thread_id == ids::THREAD_COORDINATOR)
-                .map(|(id, _)| id.clone())
-        })
+        .transcript_rows(ids::THREAD_COORDINATOR)
+        .expect("transcript rows")
+        .into_iter()
+        .filter_map(|item| item.r#ref.map(|r| r.id))
+        .min()
         .expect("coordinator transcript item");
     let start = daemon.head();
 
@@ -2283,14 +2281,9 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
             .is_some_and(|m| m.turn_settled)
     }));
     assert!(daemon.read(|s| s.get::<v1::Pin>(&root_id).is_some()));
-    let goal_items: Vec<v1::TranscriptItem> = daemon.read(|s| {
-        s.tables
-            .transcript
-            .values()
-            .filter(|t| t.thread_id == root_agent.thread_id)
-            .cloned()
-            .collect()
-    });
+    let goal_items: Vec<v1::TranscriptItem> = daemon
+        .transcript_rows(&root_agent.thread_id)
+        .expect("transcript rows");
     assert_eq!(goal_items.len(), 1);
     assert!(matches!(
         goal_items[0].body.as_ref(),
@@ -2507,15 +2500,18 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         .read(|s| s.internal.agents.get(&root_id).map(|m| m.turn_id.clone()))
         .expect("new turn");
     assert_ne!(new_turn, old_turn);
-    assert!(daemon.read(|s| {
-        s.tables.transcript.values().any(|t| {
-            t.thread_id == root_agent.thread_id
-                && matches!(
+    assert!(
+        daemon
+            .transcript_rows(&root_agent.thread_id)
+            .expect("transcript rows")
+            .iter()
+            .any(|t| {
+                matches!(
                     t.body.as_ref(),
                     Some(v1::transcript_item::Body::Marker(m)) if m.label == "restarted:compact"
                 )
-        })
-    }));
+            })
+    );
 
     // SetWatcher by watcher_id AND by linked agent_id syncs Watcher.enabled and Agent.state.
     let disabled_w = tree

@@ -1,0 +1,39 @@
+//! Tests of the storage internals, grouped by subject.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use akort_proto::v1;
+use akort_proto::v1::event::Change;
+use chrono::Utc;
+use rusqlite::{Connection, params};
+use tokio::sync::{Notify, oneshot};
+
+use super::migrations::*;
+use super::scrub::*;
+use super::store::*;
+use super::tx::*;
+use super::writer::*;
+use super::*;
+use crate::error::DaemonError;
+use crate::state::DaemonState;
+
+mod account_fences;
+mod account_rows;
+mod bindings;
+mod caps;
+mod event_reads;
+mod event_usage;
+mod grants;
+mod guardrail_rows;
+mod interlock;
+mod model_approval;
+mod readers;
+mod receipts;
+mod rowids;
+mod savepoints;
+mod transcript_rows;
+mod update_resume;
+mod wal;
+mod wave4_history;
+mod wave4_rows;

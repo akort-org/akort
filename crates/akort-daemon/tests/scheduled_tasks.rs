@@ -125,21 +125,17 @@ fn outbox_send_count(daemon: &AkortDaemon, target_agent_id: &str) -> i64 {
 }
 
 fn root_transcript_texts(daemon: &AkortDaemon, root_agent_id: &str) -> Vec<String> {
-    daemon.read(|s| {
-        let thread_id = s
-            .get::<v1::Agent>(root_agent_id)
-            .expect("root agent")
-            .thread_id
-            .clone();
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == thread_id)
-            .filter_map(|item| match item.body.as_ref() {
-                Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.clone()),
-                _ => None,
-            })
-            .collect()
-    })
+    let thread_id = daemon.read(|s| {
+        let root = s.get::<v1::Agent>(root_agent_id).expect("root agent");
+        root.thread_id.clone()
+    });
+    let rows = daemon.transcript_rows(&thread_id).expect("rows");
+    rows.into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn seed_live_mission(daemon: &AkortDaemon, project_id: &str) -> (String, String) {

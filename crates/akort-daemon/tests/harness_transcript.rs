@@ -121,20 +121,14 @@ impl Rig {
 
     /// The attempt's rows, in ordinal order.
     fn rows(&self, attempt: &TurnAttempt) -> Vec<v1::TranscriptItem> {
-        let turn = attempt.turn_id.clone();
-        let mut rows: Vec<_> = self.daemon.read(|s| {
-            s.rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| {
-                    item.turn_id == turn
-                        && match &item.body {
-                            Some(v1::transcript_item::Body::Text(t)) => t.author_id == AGENT,
-                            Some(v1::transcript_item::Body::Tool(_)) => true,
-                            _ => false,
-                        }
-                })
-                .cloned()
-                .collect()
+        let mut rows = agent_transcripts(&self.daemon);
+        rows.retain(|item| {
+            item.turn_id == attempt.turn_id
+                && match &item.body {
+                    Some(v1::transcript_item::Body::Text(t)) => t.author_id == AGENT,
+                    Some(v1::transcript_item::Body::Tool(_)) => true,
+                    _ => false,
+                }
         });
         rows.sort_by_key(|item| item.ordinal);
         rows
@@ -461,13 +455,7 @@ async fn intervening_row_closes_the_open_segment() {
     let thread = rig.rows(&attempt)[0].thread_id.clone();
     rig.daemon
         .host(move |tx| {
-            let max = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == thread)
-                .map(|item| item.ordinal)
-                .max()
-                .unwrap_or(0);
+            let max = tx.transcripts().max_ordinal(&thread).expect("newest");
             tx.put(v1::TranscriptItem {
                 r#ref: Some(tx.make_ref("transcript", "owner-note", 1)),
                 thread_id: thread,
@@ -497,10 +485,7 @@ async fn intervening_row_closes_the_open_segment() {
         "a new segment follows the owner row"
     );
     assert_eq!(rows[0].r#ref.as_ref().map(|r| r.revision), Some(1));
-    let owner = rig.daemon.read(|s| {
-        s.get::<v1::TranscriptItem>("owner-note")
-            .map(|item| item.ordinal)
-    });
+    let owner = transcript_item(&rig.daemon, "owner-note").map(|item| item.ordinal);
     assert!(rows[0].ordinal < owner.unwrap() && owner.unwrap() < rows[1].ordinal);
 }
 
@@ -668,7 +653,7 @@ impl Rig {
     /// `intent`'s transcript rows fail in its savepoint while its usage and hold would not.
     fn fail_rows_of(&self, intent: &str) {
         self.exec(&format!(
-            "CREATE TRIGGER fail_rows BEFORE INSERT ON entities WHEN NEW.kind = 'transcript' AND NEW.id LIKE 'transcript-{intent}-%' BEGIN SELECT RAISE(ABORT, 'rows'); END"
+            "CREATE TRIGGER fail_rows BEFORE INSERT ON transcript_items WHEN NEW.id LIKE 'transcript-{intent}-%' BEGIN SELECT RAISE(ABORT, 'rows'); END"
         ));
     }
 
@@ -1371,19 +1356,16 @@ async fn an_attempt_lost_before_its_terminal_loses_its_usage_with_its_transcript
 impl Rig {
     /// The agent's own text for `attempt`'s turn, in ordinal order.
     fn text_of(&self, agent: &str, attempt: &TurnAttempt) -> String {
-        let (agent, turn) = (agent.to_owned(), attempt.turn_id.clone());
-        let mut rows: Vec<(u64, String)> = self.daemon.read(|s| {
-            s.rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.turn_id == turn)
-                .filter_map(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Text(t)) if t.author_id == agent => {
-                        Some((item.ordinal, t.text.clone()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        });
+        let mut rows: Vec<(u64, String)> = agent_transcripts(&self.daemon)
+            .into_iter()
+            .filter(|item| item.turn_id == attempt.turn_id)
+            .filter_map(|item| match item.body {
+                Some(v1::transcript_item::Body::Text(t)) if t.author_id == agent => {
+                    Some((item.ordinal, t.text))
+                }
+                _ => None,
+            })
+            .collect();
         rows.sort();
         rows.into_iter().map(|(_, text)| text).collect()
     }

@@ -1,5 +1,7 @@
 //! Keyset paging over sorted projection rows with opaque, scope-bound continuation tokens.
 
+use std::borrow::Cow;
+
 use akort_proto::v1;
 use prost::Message;
 use tonic::Status;
@@ -120,6 +122,11 @@ impl ResolvedPage {
     pub(crate) fn after(&self) -> Option<&str> {
         self.after.as_deref()
     }
+
+    /// The most rows [`fill`] looks at: a full page and the row that proves another follows.
+    pub(crate) fn reach(&self) -> usize {
+        self.size + 1
+    }
 }
 
 /// Validates `window` and its token against `cut` and `scope`, before any row is read.
@@ -134,7 +141,7 @@ pub(crate) fn resolve_window(
     resolve(cut, page, scope, backward, window)
 }
 
-fn filter_and_anchor(window: Option<&v1::Window>) -> (&str, &str) {
+pub(crate) fn filter_and_anchor(window: Option<&v1::Window>) -> (&str, &str) {
     let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
     let anchor = window
         .and_then(|w| w.anchor_id.as_deref())
@@ -228,16 +235,18 @@ fn page_rows<T: Message + Clone>(
             .unwrap_or(rows.len()),
     };
     let rows = rows.into_iter().skip(start);
-    fill(cut, request, total, rows, |key| key)
+    fill(cut, request, Some(total), rows, |row| {
+        Ok(Cow::Borrowed(row))
+    })
 }
 
-/// Takes one page from `rows`, already in page order and starting after the token's key; reads at most one row past it and renders only the last key.
-pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
+/// Takes one page from `rows`, already in page order and starting after the token's key; loads at most one row past it.
+pub(crate) fn fill<'a, T: Message + Clone + 'a, R>(
     cut: &ReadCut,
     request: &ResolvedPage,
-    total: u64,
-    rows: impl Iterator<Item = (K, &'a T)>,
-    render_key: impl FnOnce(K) -> String,
+    total: Option<u64>,
+    rows: impl Iterator<Item = (String, R)>,
+    mut load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let mut out = Vec::new();
     let mut bytes = 0usize;
@@ -248,6 +257,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
             has_more = true;
             break;
         }
+        let row = load(row)?;
         let len = row.encoded_len();
         if len > MAX_PAGE_BYTES {
             if out.is_empty() {
@@ -263,7 +273,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
             break;
         }
         bytes += len;
-        out.push(row.clone());
+        out.push(row.into_owned());
         last = Some(key);
     }
     let next_page_token = match (has_more, last) {
@@ -271,7 +281,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
             "{:016x}.{}.{}",
             request.scope_hash,
             cut.head,
-            hex(render_key(last).as_bytes())
+            hex(last.as_bytes())
         ),
         _ => String::new(),
     };
@@ -280,7 +290,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
         v1::PageInfo {
             next_page_token,
             has_more,
-            total_count_hint: Some(total),
+            total_count_hint: total,
         },
     ))
 }

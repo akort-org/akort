@@ -1080,7 +1080,7 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
         },
     );
     let scoped_actor = Actor::agent("tok", "agent-m", "implementer", "m", 1, 1);
-    let viewer = Viewer::new(&scoped_actor, Some(CanonicalRole::Implementer), None);
+    let viewer = Viewer::new(&scoped_actor, Some(CanonicalRole::Implementer), None, None);
     let mut before_stats = ValidateStats::default();
     let before = validate_plan_visible_instrumented(&isolated, &viewer, "m", &mut before_stats)
         .expect("small mission succeeds");
@@ -1149,7 +1149,7 @@ fn ownership_metadata_and_cross_mission_cutoff_bounds_follow_synthetic_state() {
         );
     }
     let big_actor = Actor::agent("tok", "agent-big", "implementer", "big", 1, 1);
-    let big_viewer = Viewer::new(&big_actor, Some(CanonicalRole::Implementer), None);
+    let big_viewer = Viewer::new(&big_actor, Some(CanonicalRole::Implementer), None, None);
     let mut big_stats = ValidateStats::default();
     let big_err =
         validate_plan_visible_instrumented(&oversized_mission, &big_viewer, "big", &mut big_stats)

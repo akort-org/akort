@@ -579,16 +579,9 @@ impl Rotation {
     }
 
     fn markers(&self) -> Vec<v1::TranscriptItem> {
-        self.daemon.read(|s| {
-            let mut items: Vec<_> = s
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == self.thread)
-                .cloned()
-                .collect();
-            items.sort_by_key(|item| item.ordinal);
-            items
-        })
+        self.daemon
+            .transcript_rows(&self.thread)
+            .expect("transcript rows")
     }
 
     fn marker_ids(&self, prefix: &str) -> Vec<String> {

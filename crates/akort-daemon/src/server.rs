@@ -22,7 +22,7 @@ use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
 use crate::mesh::policy::{self, Rpc, Verdict};
 use crate::mesh::transport::MeshConnectInfo;
 use crate::mesh::{self, ConnCtx};
-use crate::state::{DaemonState, Entity, ref_id};
+use crate::state::{DaemonState, TableEntity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
 mod transcript_page;
@@ -161,7 +161,7 @@ impl AkortService {
     }
 }
 
-fn all<T: Entity>(state: &DaemonState) -> Vec<(String, &T)> {
+fn all<T: TableEntity>(state: &DaemonState) -> Vec<(String, &T)> {
     state
         .rows::<T>()
         .iter()
@@ -169,7 +169,7 @@ fn all<T: Entity>(state: &DaemonState) -> Vec<(String, &T)> {
         .collect()
 }
 
-fn by<T: Entity>(state: &DaemonState, keep: impl Fn(&T) -> bool) -> Vec<(String, &T)> {
+fn by<T: TableEntity>(state: &DaemonState, keep: impl Fn(&T) -> bool) -> Vec<(String, &T)> {
     state
         .rows::<T>()
         .iter()
@@ -587,38 +587,16 @@ service! {
                 .collect())
         };
     }
-    owned {
-        list_markers(ListMarkersRequest) -> ListMarkersResponse |s, r, env, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [with_project_scope(format!("markers:{}", opt(&window_target(&r.window).thread_id)), &window_project_id(&r.window))] {
-            let target = window_target(&r.window);
-            let thread = target.thread_id.unwrap_or_default();
-            let project_id = target.project_id.unwrap_or_default();
-            let mut markers: Vec<(String, v1::Marker)> = s.rows::<v1::TranscriptItem>().values()
-                .filter(|item| (thread.is_empty() || item.thread_id == thread) && thread_in_project(s, &item.thread_id, &project_id) && authz::agent_can_see_thread(s, actor, &item.thread_id))
-                .filter_map(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Marker(marker)) => Some((
-                        format!("{}/{:012}/{}", item.thread_id, item.ordinal, marker.marker_id),
-                        v1::Marker {
-                            r#ref: Some(v1::Ref {
-                                kind: "markers".to_owned(),
-                                id: marker.marker_id.clone(),
-                                revision: item.r#ref.as_ref().map_or(0, |r| r.revision),
-                                environment_id: env.clone(),
-                            }),
-                            thread_id: item.thread_id.clone(),
-                            turn_id: item.turn_id.clone(),
-                            ordinal: item.ordinal,
-                            label: marker.label.clone(),
-                            occurred_at: item.occurred_at,
-                        },
-                    )),
-                    _ => None,
-                })
-                .collect();
-            markers.sort_by(|a, b| a.0.cmp(&b.0));
-            markers
-        };
-    }
+    owned {}
     custom {
+        async fn list_markers(&self, request: Request<v1::ListMarkersRequest>) -> Result<Response<v1::ListMarkersResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let cut = self.daemon.cut();
+            let (rows, page) = transcript_page::markers(&self.daemon, &actor, cut.clone(), request.into_inner().window).await?;
+            Ok(Response::new(v1::ListMarkersResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
+        }
+
         async fn list_transcript(&self, request: Request<v1::ListTranscriptRequest>) -> Result<Response<v1::ListTranscriptResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
@@ -636,11 +614,7 @@ service! {
                 return Ok(Response::new(v1::ListTranscriptResponse { rows: page.rows, page: None, at: Some(page.at), next_after_ordinal: page.next_after_ordinal }));
             }
             let cut = self.daemon.cut();
-            let auth_scope = ReadScope::Thread { thread_id: window_target(&r.window).thread_id };
-            let cut_for_read = cut.clone();
-            let (rows, page) = self.daemon.read_visible(&actor, auth_scope, move |s, actor| {
-                transcript_page::list(s, actor, &cut_for_read, r.window.as_ref())
-            }).await??;
+            let (rows, page) = transcript_page::transcript(&self.daemon, &actor, cut.clone(), r.window).await?;
             Ok(Response::new(v1::ListTranscriptResponse { rows, page: Some(page), at: Some(cut.cursor()), next_after_ordinal: None }))
         }
 

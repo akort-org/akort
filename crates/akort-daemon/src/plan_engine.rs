@@ -309,6 +309,7 @@ pub(super) fn check_evidence_ref(
     {
         if !crate::authz::artifact_readable_by_mission(
             tx.state(),
+            Some(tx.transcripts()),
             agent_mission,
             tx.actor,
             artifact,
@@ -2922,7 +2923,13 @@ pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
             && (artifact_kind || !chunks.is_empty())
         {
             let readable = tx.get::<v1::Artifact>(&msg_ref.id).is_some_and(|artifact| {
-                crate::authz::artifact_readable_by_mission(tx.state(), mission, tx.actor, artifact)
+                crate::authz::artifact_readable_by_mission(
+                    tx.state(),
+                    Some(tx.transcripts()),
+                    mission,
+                    tx.actor,
+                    artifact,
+                )
             });
             if !readable {
                 return Err(issue(IssueCode::PermissionDenied));
