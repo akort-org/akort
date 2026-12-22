@@ -116,6 +116,8 @@ const LANE_COMPLETE_ACTIONS: &[ActionSpec] = &[
     write_action("mark_done"),
     write_action("land_lane"),
     write_action("retry_landing"),
+    write_action("mark_code_ready"),
+    write_action("reconcile_upstream"),
 ];
 const PR_ACTIONS: &[ActionSpec] = &[
     read_action("list_prs"),
@@ -831,6 +833,7 @@ pub(super) async fn dispatch_plan_edit(
     let mission_override = opt_str(args, "mission_id")?;
     let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
     let target = default_target(daemon, actor, mission_override, node_id, None, None, None);
+    let mission_id = target.mission_id.clone();
     let meta = build_meta(request_id, actor, target, expected_revision);
     let receipt = match action {
         "edit_node" => {
@@ -848,15 +851,26 @@ pub(super) async fn dispatch_plan_edit(
         }
         "run_ready" => {
             let selection_ref = opt_ref(args, "selection_ref")?;
-            daemon
+            let receipt = daemon
                 .submit(
                     actor,
                     v1::RunReadyRequest {
                         meta,
-                        selection_ref,
+                        selection_ref: selection_ref.clone(),
                     },
                 )
-                .await?
+                .await?;
+            let (mut payload, is_error) = receipt_to_json(&receipt);
+            if !is_error {
+                super::pipelining::attach_speculative_lanes(
+                    daemon,
+                    actor,
+                    mission_id.as_deref(),
+                    selection_ref.as_ref(),
+                    &mut payload,
+                );
+            }
+            return Ok((payload, is_error));
         }
         "review_delta" => {
             let structural_revision = req_u64(args, "structural_revision")?;
@@ -1309,11 +1323,16 @@ pub(super) async fn dispatch_lane_verify(
                         let pr_head = plan_engine::lane_pr(state, node_id)
                             .map(|pr| pr.head_sha.as_str())
                             .filter(|s| valid_sha(s));
-                        let base = adopted
-                            .or(att_head)
-                            .or(reviewed)
-                            .or(pr_head)
-                            .map(str::to_owned);
+                        let mut deps = state.internal.pipelining.deps_of(node_id);
+                        // `plan_verify_lane` picks the baseline of a lane with speculative deps.
+                        let base = match deps.next() {
+                            Some(_) => None,
+                            None => adopted
+                                .or(att_head)
+                                .or(reviewed)
+                                .or(pr_head)
+                                .map(str::to_owned),
+                        };
                         let head = pr_head
                             .or(att_head)
                             .or(reviewed)
@@ -1445,6 +1464,15 @@ pub(super) async fn dispatch_lane_complete(
     args: &Map<String, Value>,
     request_id: &str,
 ) -> Result<(Value, bool), McpError> {
+    match opt_str(args, "action")? {
+        Some("mark_code_ready") => {
+            return super::pipelining::mark_code_ready(daemon, actor, args, request_id).await;
+        }
+        Some("reconcile_upstream") => {
+            return super::pipelining::reconcile_upstream(daemon, actor, args, request_id).await;
+        }
+        _ => {}
+    }
     reject_unknown_keys(
         args,
         &[
