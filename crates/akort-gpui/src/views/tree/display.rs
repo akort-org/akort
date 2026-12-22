@@ -269,7 +269,7 @@ pub(super) fn wave_status_label(session: &DesktopSession, root_id: &str) -> Stri
             "Batch {} · Waiting on {}/{} leads",
             w.generation, w.finished_count, w.required_count
         ),
-        None => "Batch 1 · Ready".to_owned(),
+        None => "No batches".to_owned(),
     }
 }
 

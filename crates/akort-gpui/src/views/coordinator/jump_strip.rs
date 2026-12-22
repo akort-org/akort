@@ -11,13 +11,14 @@ pub(super) fn render_jump_strip(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let state = root_agent
-        .and_then(DesktopSession::agent_state)
-        .unwrap_or(AgentState::Waiting);
-    let wire_overlay =
-        root_agent.and_then(|a| theme::reconnecting_overlay(state, a.overlay.as_ref()));
+    let state = root_agent.and_then(DesktopSession::agent_state);
+    let wire_overlay = root_agent
+        .zip(state)
+        .and_then(|(a, state)| theme::reconnecting_overlay(state, a.overlay.as_ref()));
     let conn_attempt = match session.snapshot.connection {
-        akort_client::ConnectionState::Reconnecting { attempt } if state.accepts_reconnecting() => {
+        akort_client::ConnectionState::Reconnecting { attempt }
+            if state.is_some_and(AgentState::accepts_reconnecting) =>
+        {
             Some(attempt)
         }
         _ => None,
@@ -39,13 +40,16 @@ pub(super) fn render_jump_strip(
                 .flex_none()
                 .size(px(6.0))
                 .rounded_full()
-                .bg(state.color()),
+                .bg(state.map_or(theme::TERTIARY, AgentState::color)),
         )
         .child(
             components::text(
                 theme::size::CHROME_SMALL + bump,
                 theme::MUTED,
-                format!("Coordinator · {}", state.label()),
+                state.map_or_else(
+                    || "Coordinator".to_owned(),
+                    |state| format!("Coordinator · {}", state.label()),
+                ),
             )
             .min_w_0()
             .truncate(),
@@ -68,6 +72,7 @@ pub(super) fn render_jump_strip(
             let ui_clone = ui.cloned();
             let button = div()
                 .id(id)
+                .debug_selector(|| id.to_owned())
                 .flex()
                 .items_center()
                 .h(px(22.0))

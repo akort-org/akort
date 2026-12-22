@@ -33,13 +33,16 @@ impl CoordinatorTimelineEntry {
     }
 }
 
-pub(super) fn latest_fallback_route_event_entry(
+/// Latest route switch by an agent of the thread that `root_id` coordinates.
+fn latest_fallback_route_event_entry(
     snapshot: &StoreSnapshot,
     root_id: &str,
 ) -> Option<CoordinatorTimelineEntry> {
+    let mission = snapshot.agent_mission(root_id);
     let event = snapshot
         .route_events
         .values()
+        .filter(|e| snapshot.agent_mission(&e.agent_id) == mission)
         .filter(|e| e.from_route.is_some() || !e.from_account_key.is_empty())
         .max_by_key(|e| {
             (
@@ -114,13 +117,7 @@ pub(super) fn ordered_coordinator_timeline(
         let Some(item) = snapshot.transcript.get(key) else {
             continue;
         };
-        match item.body.as_ref() {
-            Some(v1::transcript_item::Body::Spawn(_)) | None => continue,
-            Some(v1::transcript_item::Body::Handoff(_)) => {
-                has_transcript_handoff = true;
-            }
-            _ => {}
-        }
+        has_transcript_handoff |= matches!(item.body, Some(v1::transcript_item::Body::Handoff(_)));
         let ts = item
             .occurred_at
             .as_ref()
@@ -179,18 +176,29 @@ pub(super) fn render_latest_handoff_divider(
         ));
     }
 
+    let entry = latest_fallback_route_event_entry(&session.snapshot, root_id)?;
+    render_fallback_handoff(session, &entry, bump, cx)
+}
+
+/// `None` for a transcript entry, which renders through its own row.
+pub(super) fn render_fallback_handoff(
+    session: &DesktopSession,
+    entry: &CoordinatorTimelineEntry,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<AnyElement> {
     let CoordinatorTimelineEntry::FallbackHandoff {
         agent_id,
         key,
         notice,
         occurred_at,
         ..
-    } = latest_fallback_route_event_entry(&session.snapshot, root_id)?
+    } = entry
     else {
         return None;
     };
-    let time = agent_chat::format_timestamp(occurred_at);
+    let time = agent_chat::format_timestamp(*occurred_at);
     Some(agent_chat::render_handoff_divider_concise(
-        session, &agent_id, &key, &notice, &time, bump, cx,
+        session, agent_id, key, notice, &time, bump, cx,
     ))
 }

@@ -98,7 +98,7 @@ pub(super) fn render_queue_section(
         let label = entry
             .text
             .clone()
-            .unwrap_or_else(|| queue_fallback_label(&entry.item_id, idx));
+            .unwrap_or_else(|| format!("Queued message {}", idx + 1));
         let is_editing = editing_id.as_deref() == Some(entry.item_id.as_str());
 
         if is_editing {
@@ -304,12 +304,4 @@ pub(super) fn render_queue_section(
         .child(summary_row)
         .child(list)
         .into_any_element()
-}
-
-fn queue_fallback_label(item_id: &str, idx: usize) -> String {
-    match item_id {
-        "queue-001" => "Add a fallback marker test".to_owned(),
-        "queue-002" => "Summarize Batch 3 when all leads finish".to_owned(),
-        _ => format!("Queued message {}", idx + 1),
-    }
 }
