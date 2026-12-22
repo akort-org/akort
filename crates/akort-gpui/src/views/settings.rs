@@ -8,6 +8,10 @@ mod general;
 mod keyboard;
 pub(in crate::views) mod nav;
 mod remote;
+#[cfg(test)]
+mod safety_tests;
+#[cfg(test)]
+pub(in crate::views) mod test_support;
 mod update_policy;
 mod updates;
 pub(in crate::views) mod widgets;
@@ -18,21 +22,24 @@ pub use approval_rule::{
     strict_default_model_policy,
 };
 pub use bridge::{
-    BridgeTokenDisplay, BridgeTokenUiState, bridge_token_ui_state, format_bridge_token_response,
-    reset_bridge_token_ui_state, trigger_mint_bridge_token, trigger_revoke_bridge_token,
+    BridgeOperation, BridgeTokenDisplay, BridgeTokenState, BridgeTokenUi, bridge_token_ui_state,
+    format_bridge_token_response, reset_bridge_token_ui_state, trigger_mint_bridge_token,
+    trigger_revoke_bridge_token,
 };
-pub use update_policy::{UpdatePolicyPatch, build_updated_policy};
+pub use update_policy::{
+    UpdatePolicyEdit, UpdatePolicyPatch, build_updated_policy, trigger_update_policy_edit,
+    update_policy_edit,
+};
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, Global,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div, px,
 };
-use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{LayoutRects, PORTRAIT_TOP_FRACTION};
@@ -47,9 +54,6 @@ use crate::views::{routing, shortcuts};
 
 const SETTINGS_COORD_URL_KEY: &str = "settings-coord-url";
 const SETTINGS_FORGE_REF_KEY: &str = "settings-forge-ref";
-const SETTINGS_BRIDGE_PROFILE_KEY: &str = "settings-bridge-profile";
-const SETTINGS_MODEL_ROLE_KEY: &str = "settings-model-role-key";
-const SETTINGS_MODEL_MODEL_KEY: &str = "settings-model-model-key";
 
 const PAGE_W: f32 = 960.0;
 const DEFAULT_DRAIN_GRACE_SECS: u32 = 60;
@@ -370,45 +374,13 @@ fn format_utc_timestamp(seconds: i64, nanos: i32) -> String {
         .unwrap_or_else(|| "Unknown".to_owned())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct SettingsUiState {
     forge_ref_draft: String,
     forge_command: Option<String>,
     forge_error: Option<String>,
-    bridge_profile_draft: String,
-    bridge_ttl_secs: Option<u32>,
-    bridge_req_seq: u64,
-    bridge_state: BridgeTokenUiState,
-    model_role_draft: String,
-    model_model_draft: String,
-    model_require_approval: bool,
-    model_min_quota_pct: Option<u32>,
-    model_policy_req_seq: u64,
-    model_policy_error: Option<String>,
-    model_policy_notice: Option<String>,
+    subscribed_inputs: HashSet<EntityId>,
     open_details: HashSet<&'static str>,
-}
-
-impl Default for SettingsUiState {
-    fn default() -> Self {
-        Self {
-            forge_ref_draft: String::new(),
-            forge_command: None,
-            forge_error: None,
-            bridge_profile_draft: "default".to_owned(),
-            bridge_ttl_secs: None,
-            bridge_req_seq: 0,
-            bridge_state: BridgeTokenUiState::Idle,
-            model_role_draft: String::new(),
-            model_model_draft: String::new(),
-            model_require_approval: true,
-            model_min_quota_pct: None,
-            model_policy_req_seq: 0,
-            model_policy_error: None,
-            model_policy_notice: None,
-            open_details: HashSet::new(),
-        }
-    }
 }
 
 impl Global for SettingsUiState {}
@@ -419,9 +391,7 @@ fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
     cfg.font_size = theme::size::MONO_LOG;
     cfg.line_height = theme::size::MONO_LOG_LINE;
     let input = input_for(SETTINGS_FORGE_REF_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
+    if needs_subscription(&input, cx) {
         let initial = cx
             .try_global::<SettingsUiState>()
             .map(|ui| ui.forge_ref_draft.clone())
@@ -438,9 +408,11 @@ fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
     input
 }
 
-fn subscribed_inputs() -> &'static Mutex<HashSet<EntityId>> {
-    static IDS: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
+/// True the first time `input` is seen, so its change handler is attached once.
+fn needs_subscription(input: &Entity<TextInput>, cx: &mut App) -> bool {
+    cx.default_global::<SettingsUiState>()
+        .subscribed_inputs
+        .insert(input.entity_id())
 }
 
 fn coord_url_input(
@@ -452,9 +424,7 @@ fn coord_url_input(
     cfg.font_size = theme::size::MONO_LOG;
     cfg.line_height = theme::size::MONO_LOG_LINE;
     let input = input_for(SETTINGS_COORD_URL_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
+    if needs_subscription(&input, cx) {
         let initial = session.coordination_account.server_url.clone();
         input.update(cx, |field, cx| field.sync_external(&initial, cx));
         cx.subscribe(&input, |session, _entity, event, cx| {

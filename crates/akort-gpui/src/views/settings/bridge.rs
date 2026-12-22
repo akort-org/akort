@@ -1,5 +1,7 @@
 //! Browser extension pairing card; bearer tokens stay in the host file.
 
+use std::collections::HashMap;
+
 use super::remote::credential_header;
 use super::widgets::{
     code_row, col, disclosure, field, notice, row, rows_card, setting_row, value_row,
@@ -15,19 +17,83 @@ pub struct BridgeTokenDisplay {
     pub profile_id: String,
 }
 
+/// Last state the host confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum BridgeTokenUiState {
+pub enum BridgeTokenState {
     #[default]
     Idle,
-    Minting {
-        request_seq: u64,
-        profile_id: String,
-    },
     Minted(BridgeTokenDisplay),
-    Revoked {
-        token_id: String,
-    },
-    Error(String),
+    Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeOperation {
+    Minting { profile_id: String },
+    Revoking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BridgeTokenUi {
+    pub confirmed: BridgeTokenState,
+    pub pending: Option<BridgeOperation>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BridgeUi {
+    profile_draft: String,
+    ttl_secs: Option<u32>,
+    op_seq: u64,
+    token: BridgeTokenUi,
+}
+
+impl Default for BridgeUi {
+    fn default() -> Self {
+        Self {
+            profile_draft: "default".to_owned(),
+            ttl_secs: None,
+            op_seq: 0,
+            token: BridgeTokenUi::default(),
+        }
+    }
+}
+
+impl BridgeUi {
+    /// Claims the card for one operation; `None` while another is still running.
+    fn begin(&mut self, operation: BridgeOperation) -> Option<u64> {
+        if self.token.pending.is_some() {
+            return None;
+        }
+        self.op_seq = self.op_seq.wrapping_add(1);
+        self.token.pending = Some(operation);
+        self.token.error = None;
+        Some(self.op_seq)
+    }
+
+    /// Settles operation `seq`; a failure keeps the last confirmed token on screen.
+    fn finish(&mut self, seq: u64, result: Result<BridgeTokenState, String>) -> bool {
+        if self.op_seq != seq {
+            return false;
+        }
+        self.token.pending = None;
+        match result {
+            Ok(confirmed) => self.token.confirmed = confirmed,
+            Err(message) => self.token.error = Some(message),
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct BridgeUis(HashMap<EntityId, BridgeUi>);
+
+impl Global for BridgeUis {}
+
+fn bridge_ui(session_id: EntityId, cx: &mut App) -> &mut BridgeUi {
+    cx.default_global::<BridgeUis>()
+        .0
+        .entry(session_id)
+        .or_default()
 }
 
 pub fn format_bridge_token_response(
@@ -60,18 +126,28 @@ pub fn format_bridge_token_response(
     })
 }
 
-pub fn bridge_token_ui_state(cx: &App) -> BridgeTokenUiState {
-    cx.try_global::<SettingsUiState>()
-        .map(|ui| ui.bridge_state.clone())
+pub fn bridge_token_ui_state(session_id: EntityId, cx: &App) -> BridgeTokenUi {
+    cx.try_global::<BridgeUis>()
+        .and_then(|uis| uis.0.get(&session_id))
+        .map(|ui| ui.token.clone())
         .unwrap_or_default()
 }
 
-pub fn reset_bridge_token_ui_state(cx: &mut App) {
-    let ui = cx.default_global::<SettingsUiState>();
-    ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
-    ui.bridge_state = BridgeTokenUiState::Idle;
-    ui.bridge_profile_draft = "default".to_owned();
-    ui.bridge_ttl_secs = None;
+pub fn reset_bridge_token_ui_state(session_id: EntityId, cx: &mut App) {
+    let ui = bridge_ui(session_id, cx);
+    *ui = BridgeUi {
+        op_seq: ui.op_seq.wrapping_add(1),
+        ..BridgeUi::default()
+    };
+}
+
+#[cfg(test)]
+pub(super) fn confirm_token_for_test(
+    session_id: EntityId,
+    token: BridgeTokenDisplay,
+    cx: &mut App,
+) {
+    bridge_ui(session_id, cx).token.confirmed = BridgeTokenState::Minted(token);
 }
 
 pub fn trigger_mint_bridge_token(
@@ -80,40 +156,28 @@ pub fn trigger_mint_bridge_token(
     ttl_secs: Option<u32>,
     cx: &mut Context<DesktopSession>,
 ) {
+    let session_id = cx.entity_id();
     let profile = profile_id.trim().to_owned();
-    let seq = {
-        let ui = cx.default_global::<SettingsUiState>();
-        ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
-        let seq = ui.bridge_req_seq;
-        ui.bridge_state = BridgeTokenUiState::Minting {
-            request_seq: seq,
-            profile_id: profile.clone(),
-        };
-        seq
+    let Some(seq) = bridge_ui(session_id, cx).begin(BridgeOperation::Minting {
+        profile_id: profile.clone(),
+    }) else {
+        return;
     };
     let rpc = session.mint_bridge_token(&profile, ttl_secs);
     let handle = session.rt.spawn(rpc);
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
         this.update(cx, |_, cx| {
-            let ui = cx.default_global::<SettingsUiState>();
-            if ui.bridge_req_seq != seq {
-                return;
-            }
-            match outcome {
-                Ok(Ok(response)) => match format_bridge_token_response(&profile, &response) {
-                    Ok(display) => ui.bridge_state = BridgeTokenUiState::Minted(display),
-                    Err(err) => ui.bridge_state = BridgeTokenUiState::Error(err),
-                },
-                Ok(Err(err)) => {
-                    ui.bridge_state = BridgeTokenUiState::Error(format!("mint bridge token: {err}"))
+            let result = match outcome {
+                Ok(Ok(response)) => {
+                    format_bridge_token_response(&profile, &response).map(BridgeTokenState::Minted)
                 }
-                Err(join) => {
-                    ui.bridge_state =
-                        BridgeTokenUiState::Error(format!("mint bridge token: {join}"))
-                }
+                Ok(Err(err)) => Err(format!("mint bridge token: {err}")),
+                Err(join) => Err(format!("mint bridge token: {join}")),
+            };
+            if bridge_ui(session_id, cx).finish(seq, result) {
+                cx.notify();
             }
-            cx.notify();
         })
         .ok();
     })
@@ -126,45 +190,34 @@ pub fn trigger_revoke_bridge_token(
     token_id: &str,
     cx: &mut Context<DesktopSession>,
 ) {
-    let token_id_owned = token_id.trim().to_owned();
-    let seq = {
-        let ui = cx.default_global::<SettingsUiState>();
-        ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
-        ui.bridge_req_seq
+    let session_id = cx.entity_id();
+    let Some(seq) = bridge_ui(session_id, cx).begin(BridgeOperation::Revoking) else {
+        return;
     };
-    let rpc = session.store.revoke_bridge_token(&token_id_owned);
+    let rpc = session.store.revoke_bridge_token(token_id.trim());
     let handle = session.rt.spawn(rpc);
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
         this.update(cx, |session, cx| {
-            let stale = cx.default_global::<SettingsUiState>().bridge_req_seq != seq;
-            if stale {
-                return;
-            }
-            match outcome {
+            let result = match outcome {
                 Ok(Ok(receipt)) => match classify_receipt("revoke bridge token", &receipt) {
                     ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                        cx.default_global::<SettingsUiState>().bridge_state =
-                            BridgeTokenUiState::Revoked {
-                                token_id: token_id_owned,
-                            };
-                        session.refresh_tab_bindings(cx);
+                        Ok(BridgeTokenState::Revoked)
                     }
                     ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        cx.default_global::<SettingsUiState>().bridge_state =
-                            BridgeTokenUiState::Error(message);
+                        Err(message)
                     }
                 },
-                Ok(Err(err)) => {
-                    cx.default_global::<SettingsUiState>().bridge_state =
-                        BridgeTokenUiState::Error(format!("revoke bridge token: {err}"));
+                Ok(Err(err)) => Err(format!("revoke bridge token: {err}")),
+                Err(join) => Err(format!("revoke bridge token: {join}")),
+            };
+            let revoked = result.is_ok();
+            if bridge_ui(session_id, cx).finish(seq, result) {
+                if revoked {
+                    session.refresh_tab_bindings(cx);
                 }
-                Err(join) => {
-                    cx.default_global::<SettingsUiState>().bridge_state =
-                        BridgeTokenUiState::Error(format!("revoke bridge token: {join}"));
-                }
+                cx.notify();
             }
-            cx.notify();
         })
         .ok();
     })
@@ -173,22 +226,18 @@ pub fn trigger_revoke_bridge_token(
 }
 
 fn bridge_profile_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
+    let session_id = cx.entity_id();
     let mut cfg = TextInputConfig::single_line("Profile ID (e.g. default)");
     cfg.monospace = true;
     cfg.font_size = theme::size::MONO_LOG;
     cfg.line_height = theme::size::MONO_LOG_LINE;
-    let input = input_for(SETTINGS_BRIDGE_PROFILE_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
-        let initial = cx
-            .try_global::<SettingsUiState>()
-            .map(|ui| ui.bridge_profile_draft.clone())
-            .unwrap_or_else(|| "default".to_owned());
+    let input = input_for(&format!("settings-bridge-profile-{session_id}"), cfg, cx);
+    if needs_subscription(&input, cx) {
+        let initial = bridge_ui(session_id, cx).profile_draft.clone();
         input.update(cx, |field, cx| field.sync_external(&initial, cx));
-        cx.subscribe(&input, |_, _entity, event, cx| {
+        cx.subscribe(&input, move |_, _entity, event, cx| {
             if let TextInputEvent::Change(next) = event {
-                cx.default_global::<SettingsUiState>().bridge_profile_draft = next.clone();
+                bridge_ui(session_id, cx).profile_draft = next.clone();
                 cx.notify();
             }
         })
@@ -202,14 +251,16 @@ pub(super) fn render_bridge_card(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let ui = cx.default_global::<SettingsUiState>().clone();
+    let session_id = cx.entity_id();
+    let ui = bridge_ui(session_id, cx).clone();
     let shared_tabs = session.snapshot.tab_bindings.len();
-    let (label, tone) = match &ui.bridge_state {
-        BridgeTokenUiState::Idle => ("Not paired here", Tone::Neutral),
-        BridgeTokenUiState::Minting { .. } => ("Pairing", Tone::Info),
-        BridgeTokenUiState::Minted(_) => ("Ready to pair", Tone::Positive),
-        BridgeTokenUiState::Revoked { .. } => ("Access removed", Tone::Neutral),
-        BridgeTokenUiState::Error(_) => ("Failed", Tone::Danger),
+    let (label, tone) = match (&ui.token.pending, &ui.token.confirmed) {
+        (Some(BridgeOperation::Minting { .. }), _) => ("Pairing", Tone::Info),
+        (Some(BridgeOperation::Revoking), _) => ("Removing access", Tone::Info),
+        (None, BridgeTokenState::Minted(_)) => ("Ready to pair", Tone::Positive),
+        (None, _) if ui.token.error.is_some() => ("Failed", Tone::Danger),
+        (None, BridgeTokenState::Idle) => ("Not paired here", Tone::Neutral),
+        (None, BridgeTokenState::Revoked) => ("Access removed", Tone::Neutral),
     };
     let header = credential_header(
         "Browser pairing",
@@ -222,10 +273,10 @@ pub(super) fn render_bridge_card(
         components::segment(
             SharedString::from(format!("settings-bridge-ttl-{label}")),
             label,
-            ui.bridge_ttl_secs == ttl,
+            ui.ttl_secs == ttl,
         )
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-            cx.default_global::<SettingsUiState>().bridge_ttl_secs = ttl;
+            bridge_ui(session_id, cx).ttl_secs = ttl;
             cx.notify();
         }))
     }));
@@ -242,14 +293,14 @@ pub(super) fn render_bridge_card(
         )
         .into_any_element(),
     ];
-    if let Some(outcome) = render_outcome(&ui.bridge_state, bump) {
+    if let Some(outcome) = render_outcome(&ui.token, bump) {
         rows.push(col().p(px(12.0)).child(outcome).into_any_element());
     }
     rows.push(
         disclosure("settings-bridge-advanced", "Advanced", bump, cx, |cx| {
             let profile = bridge_profile_input(cx);
             let mut body = col().child(field("Browser profile", profile, bump));
-            if let BridgeTokenUiState::Minted(display) = &ui.bridge_state {
+            if let BridgeTokenState::Minted(display) = &ui.token.confirmed {
                 body = body.child(
                     col()
                         .child(code_row("Token id", display.token_id.clone(), bump))
@@ -266,61 +317,87 @@ pub(super) fn render_bridge_card(
 
 fn render_actions(
     session: &DesktopSession,
-    ui: &SettingsUiState,
+    ui: &BridgeUi,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let coord = &session.coordination_account;
     let sign_in_is_primary = coord.enabled && !coord.signed_in;
+    let minted = match &ui.token.confirmed {
+        BridgeTokenState::Minted(display) => Some(display.token_id.clone()),
+        _ => None,
+    };
+    let (revoke_label, mint_label, reason) = match &ui.token.pending {
+        Some(BridgeOperation::Revoking) => (
+            "Removing…",
+            "Replace token",
+            Some("Waiting for the host to remove access"),
+        ),
+        Some(BridgeOperation::Minting { .. }) => (
+            "Remove access",
+            "Creating…",
+            Some("Waiting for the host to create the token"),
+        ),
+        None if minted.is_some() => ("Remove access", "Replace token", None),
+        None => ("Remove access", "Create token", None),
+    };
     let mut actions = row().gap(px(8.0));
-    if let BridgeTokenUiState::Minted(display) = &ui.bridge_state {
-        let token_id = display.token_id.clone();
-        actions = actions.child(
-            components::danger_button("settings-bridge-revoke", "Remove access").on_click(
+    if let Some(token_id) = minted.clone() {
+        let revoke = match reason {
+            Some(reason) => {
+                components::disabled_cta("settings-bridge-revoke", revoke_label, reason)
+            }
+            None => components::danger_button("settings-bridge-revoke", revoke_label).on_click(
                 cx.listener(move |s, _: &ClickEvent, _, cx| {
                     trigger_revoke_bridge_token(s, &token_id, cx);
                 }),
             ),
-        );
+        };
+        actions = actions.child(revoke.debug_selector(|| "settings-bridge-revoke".to_owned()));
     }
-    if matches!(ui.bridge_state, BridgeTokenUiState::Minting { .. }) {
-        return actions.child(components::disabled_cta(
-            "settings-bridge-mint",
-            "Creating…",
-            "Waiting for the host to create the token",
-        ));
-    }
-    let button = match (&ui.bridge_state, sign_in_is_primary) {
-        (BridgeTokenUiState::Minted(_), _) => {
-            components::secondary_button("settings-bridge-mint", "Replace token")
+    let mint = match reason {
+        Some(reason) => components::disabled_cta("settings-bridge-mint", mint_label, reason),
+        None => {
+            let button = if minted.is_some() || sign_in_is_primary {
+                components::secondary_button("settings-bridge-mint", mint_label)
+            } else {
+                components::primary_button("settings-bridge-mint", mint_label)
+            };
+            button.on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                let ui = bridge_ui(cx.entity_id(), cx);
+                let (profile, ttl) = (ui.profile_draft.clone(), ui.ttl_secs);
+                trigger_mint_bridge_token(s, &profile, ttl, cx);
+            }))
         }
-        (_, true) => components::secondary_button("settings-bridge-mint", "Create token"),
-        (_, false) => components::primary_button("settings-bridge-mint", "Create token"),
     };
-    actions.child(button.on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-        let ui = cx.default_global::<SettingsUiState>();
-        let (profile, ttl) = (ui.bridge_profile_draft.clone(), ui.bridge_ttl_secs);
-        trigger_mint_bridge_token(s, &profile, ttl, cx);
-    })))
+    actions.child(mint.debug_selector(|| "settings-bridge-mint".to_owned()))
 }
 
-fn render_outcome(state: &BridgeTokenUiState, bump: f32) -> Option<Div> {
-    Some(match state {
-        BridgeTokenUiState::Idle => return None,
-        BridgeTokenUiState::Minting { profile_id, .. } => notice(
+fn render_outcome(token: &BridgeTokenUi, bump: f32) -> Option<Div> {
+    let confirmed = match (&token.pending, &token.confirmed) {
+        (Some(BridgeOperation::Minting { profile_id }), _) => Some(notice(
             Tone::Info,
             format!("Creating a token for the {profile_id} profile…"),
             bump,
-        ),
-        BridgeTokenUiState::Minted(display) => notice(
+        )),
+        (Some(BridgeOperation::Revoking), _) => {
+            Some(notice(Tone::Info, "Removing the extension's access…", bump))
+        }
+        (None, BridgeTokenState::Idle) => None,
+        (None, BridgeTokenState::Minted(display)) => Some(notice(
             Tone::Positive,
             format!("Token ready. Expires {}.", display.expires_at_label),
             bump,
-        ),
-        BridgeTokenUiState::Revoked { token_id } => notice(
+        )),
+        (None, BridgeTokenState::Revoked) => Some(notice(
             Tone::Neutral,
-            format!("Token {token_id} no longer works. Create a new one to pair again."),
+            "The last token no longer works. Create a new one to pair again.",
             bump,
-        ),
-        BridgeTokenUiState::Error(err) => notice(Tone::Danger, err.clone(), bump),
-    })
+        )),
+    };
+    let failed = token
+        .error
+        .as_ref()
+        .map(|error| notice(Tone::Danger, error.clone(), bump));
+    (confirmed.is_some() || failed.is_some())
+        .then(|| col().gap(px(8.0)).children(failed).children(confirmed))
 }

@@ -46,8 +46,8 @@ pub(super) fn render_roles(
             bump,
             cx,
         ))
-        .child(render_pool_rules(bump, cx))
-        .child(render_guidelines(bump, cx))
+        .children(session.is_shadow().then(|| render_pool_rules(bump, cx)))
+        .child(render_guidelines(session.is_shadow(), bump, cx))
         .children(
             (session.dev_mode && session.is_shadow())
                 .then(|| role_chain::render_fault_simulator(bump, cx)),
@@ -253,6 +253,7 @@ fn render_switch_back(
     ))
 }
 
+/// Prototype rules: no host setting stores them yet, so only the shadow build shows them.
 fn render_pool_rules(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let (sticky, brief, tier1) = {
         let st = ui_state().lock();
@@ -303,10 +304,21 @@ fn render_pool_rules(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             |st| &mut st.pool_exhaust_tier1,
         ),
     ];
-    titled_card("Accounts", rows, bump)
+    titled_card("Accounts", rows, bump).debug_selector(|| "roles-pool-rules".to_owned())
 }
 
-fn render_guidelines(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+const GUIDELINES_UNAVAILABLE: &str = "Viewing and editing them here is not available yet.";
+
+/// The scope switch only picks which guidelines would be shown, so live users get the note alone.
+fn render_guidelines(shadow: bool, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    if !shadow {
+        return components::card().child(setting_row(
+            "Guidelines",
+            Some(GUIDELINES_UNAVAILABLE.into()),
+            div(),
+            bump,
+        ));
+    }
     let scope = ui_state().lock().guidelines_scope;
     let detail = match scope {
         GuidelinesScope::Global => "Apply to this role in every project.",
@@ -331,9 +343,10 @@ fn render_guidelines(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             }))
         }),
     );
+    let control = control.debug_selector(|| "roles-guideline-scope".to_owned());
     components::card().child(setting_row(
         "Guidelines",
-        Some(format!("{detail} Viewing and editing them here is not available yet.").into()),
+        Some(format!("{detail} {GUIDELINES_UNAVAILABLE}").into()),
         control,
         bump,
     ))

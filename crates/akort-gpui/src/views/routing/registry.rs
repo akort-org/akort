@@ -35,6 +35,32 @@ fn group(title: &'static str, count: usize, rows: Vec<AnyElement>, bump: f32) ->
         .child(divided(rows))
 }
 
+/// Copy for a registry with nothing to list: unknown, all connected and all turned off differ.
+pub(super) fn nothing_to_connect(snapshot: &StoreSnapshot) -> (&'static str, String) {
+    let connected = providers::provider_groups(snapshot).connected.len() as u64;
+    if snapshot.harnesses.is_empty() {
+        (
+            "No providers registered",
+            "Providers known to this machine appear here.".to_owned(),
+        )
+    } else if connected > 0 {
+        (
+            "No other providers to connect",
+            format!(
+                "{} already connected. Manage {} under Accounts.",
+                plural(connected, "provider is", "providers are"),
+                if connected == 1 { "it" } else { "them" }
+            ),
+        )
+    } else {
+        (
+            "Every provider is turned off",
+            "The providers this machine knows are turned off, so there is nothing to connect."
+                .to_owned(),
+        )
+    }
+}
+
 pub(super) fn render_registry(
     session: &DesktopSession,
     bump: f32,
@@ -69,14 +95,11 @@ pub(super) fn render_registry(
         ));
     let mut content = col().gap(px(16.0)).child(header);
     if available.is_empty() && custom.is_empty() && local.is_empty() {
+        let (title, body) = nothing_to_connect(&session.snapshot);
         return page_scroll(
             "registry-scroll",
             frame::PAGE_W,
-            content.child(components::card().child(components::empty_state(
-                "blocks",
-                "No providers registered",
-                "Providers known to this machine appear here.",
-            ))),
+            content.child(components::card().child(components::empty_state("blocks", title, body))),
         )
         .into_any_element();
     }

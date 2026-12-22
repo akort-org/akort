@@ -8,9 +8,6 @@ fn toggle_add_source_panel(cx: &mut Context<DesktopSession>) {
     let mut st = ui_state().lock();
     let next_open = !st.add_source_panel_open;
     st.add_source_panel_open = next_open;
-    if next_open {
-        st.add_source_harness = st.selected_harness.clone();
-    }
     let entry = st.add_source_submissions.entry(session_id).or_default();
     entry.req_seq = entry.req_seq.wrapping_add(1);
     if next_open || matches!(entry.state, AddSourceSubmissionState::Failed { .. }) {
@@ -34,14 +31,21 @@ pub(super) fn render_pools(
         )
     };
     let snapshot = &session.snapshot;
-    let Some(harness) = providers::resolve_provider(snapshot, &selected) else {
+    let Some(target) = account_setup::resolve_account_target(snapshot, &selected) else {
         return components::empty_state(
             "user-round",
             "No providers connected",
             "Connect a provider to see its accounts, quota and the agents using them.",
         )
+        .child(
+            components::secondary_button("pools-open-registry", "See all providers")
+                .debug_selector(|| "pools-open-registry".to_owned())
+                .mt(px(8.0))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| providers::open_registry(s, cx))),
+        )
         .into_any_element();
     };
+    let harness = target.harness.clone();
     let mut accounts: Vec<&v1::Account> = snapshot
         .accounts
         .values()
@@ -58,7 +62,7 @@ pub(super) fn render_pools(
         .map_or(0, |d| d.as_secs() as i64);
     let mut content = col().gap(px(16.0)).child(render_header(
         session,
-        &harness,
+        &target,
         accounts.len(),
         panel_open,
         force_target.is_some(),
@@ -68,17 +72,19 @@ pub(super) fn render_pools(
     if let Some(strip) = sources::render_login_state(bump, cx) {
         content = content.child(strip);
     }
-    if panel_open {
-        content = content.child(add_source::render_add_source_panel(session, bump, cx));
+    if let Some(provider) = target.provider.filter(|_| panel_open) {
+        content = content.child(add_source::render_add_source_panel(
+            session, provider, bump, cx,
+        ));
     }
     if let Some(target) = force_target {
         content = content.child(render_force_confirm(target, bump, cx));
     }
     content = content
-        .child(render_accounts_card(session, &accounts, bump, cx))
+        .child(render_accounts_card(session, &target, &accounts, bump, cx))
         .child(sources::render_sources_card(
             session,
-            &harness,
+            &normalize_account_harness(&harness),
             now_unix_secs,
             bump,
             cx,
@@ -96,29 +102,48 @@ fn account_rank(label: &str) -> usize {
 
 fn render_header(
     session: &DesktopSession,
-    harness: &str,
+    target: &account_setup::AccountTarget,
     account_count: usize,
     panel_open: bool,
     confirm_open: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let login_harness = normalize_account_harness(harness);
-    let sign_in = components::secondary_button("unified-sources-add-local-cli", "Sign in via CLI")
-        .tooltip(components::text_tooltip(
-            "Opens the provider's own sign-in on this machine",
-        ))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            trigger_local_account_login(s, "", &login_harness, None, None, cx);
-        }));
-    let add = if panel_open {
-        components::secondary_button("pools-add-source", "Close form")
-    } else if confirm_open {
-        components::secondary_button("pools-add-source", "Add account")
-    } else {
-        components::primary_button("pools-add-source", "Add account")
-    }
-    .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| toggle_add_source_panel(cx)));
+    let label = providers::provider_label(&session.snapshot, &target.harness);
+    let (sign_in, add) = match target.provider {
+        Some(provider) => {
+            let sign_in =
+                components::secondary_button("unified-sources-add-local-cli", "Sign in via CLI")
+                    .tooltip(components::text_tooltip(
+                        "Opens the provider's own sign-in on this machine",
+                    ))
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        trigger_local_account_login(s, "", provider, None, None, cx);
+                    }));
+            let add = if panel_open {
+                components::secondary_button("pools-add-source", "Close form")
+            } else if confirm_open {
+                components::secondary_button("pools-add-source", "Add account")
+            } else {
+                components::primary_button("pools-add-source", "Add account")
+            }
+            .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| toggle_add_source_panel(cx)));
+            (sign_in, add)
+        }
+        None => {
+            let reason = unsupported_reason(&label);
+            (
+                components::disabled_cta(
+                    "unified-sources-add-local-cli",
+                    "Sign in via CLI",
+                    reason.clone(),
+                ),
+                components::disabled_cta("pools-add-source", "Add account", reason),
+            )
+        }
+    };
+    let sign_in = sign_in.debug_selector(|| "unified-sources-add-local-cli".to_owned());
+    let add = add.debug_selector(|| "pools-add-source".to_owned());
     let count = match account_count {
         0 => "No accounts yet".to_owned(),
         1 => "1 account".to_owned(),
@@ -131,13 +156,7 @@ fn render_header(
             col()
                 .flex_1()
                 .gap(px(3.0))
-                .child(
-                    components::heading(
-                        theme::size::HEADING + bump,
-                        providers::provider_label(&session.snapshot, harness),
-                    )
-                    .truncate(),
-                )
+                .child(components::heading(theme::size::HEADING + bump, label).truncate())
                 .child(components::metadata(
                     theme::size::CHROME_SMALL + bump,
                     count,
@@ -146,51 +165,68 @@ fn render_header(
         .child(row().flex_none().gap(px(8.0)).child(sign_in).child(add))
 }
 
+fn unsupported_reason(label: &str) -> String {
+    format!("Accounts for {label} cannot be added from Akort")
+}
+
 fn render_accounts_card(
     session: &DesktopSession,
+    target: &account_setup::AccountTarget,
     accounts: &[&v1::Account],
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     if accounts.is_empty() {
+        let body = if target.provider.is_some() {
+            "Add an account so agents can run on this provider.".to_owned()
+        } else {
+            let label = providers::provider_label(&session.snapshot, &target.harness);
+            format!("{}.", unsupported_reason(&label))
+        };
         return components::card().child(components::empty_state(
             "user-round",
             "No accounts connected",
-            "Add an account so agents can run on this provider.",
+            body,
         ));
     }
-    let handoff_mode = ui_state().lock().handoff_mode;
     let mut rows: Vec<AnyElement> = accounts
         .iter()
         .map(|account| pool_account::render_account(session, account, bump, cx).into_any_element())
         .collect();
-    rows.push(
-        setting_row(
-            "Agents stay on one account",
-            Some("They move to another only when it runs out of quota.".into()),
-            components::segmented(
-                [
-                    ("Handoff by headroom", "Most quota left"),
-                    ("Handoff by reset time", "Resets soonest"),
-                ]
-                .into_iter()
-                .map(|(mode, label)| {
-                    components::segment(
-                        SharedString::from(format!("handoff-mode-{mode}")),
-                        label,
-                        handoff_mode == mode,
-                    )
-                    .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                        ui_state().lock().handoff_mode = mode;
-                        cx.notify();
-                    }))
-                }),
-            ),
-            bump,
-        )
-        .into_any_element(),
-    );
+    if session.is_shadow() {
+        rows.push(render_handoff_preference(bump, cx).into_any_element());
+    }
     rows_card(rows)
+}
+
+/// Prototype preference: no host setting stores it yet, so only the shadow build shows it.
+fn render_handoff_preference(bump: f32, cx: &mut Context<DesktopSession>) -> gpui::Stateful<Div> {
+    let handoff_mode = ui_state().lock().handoff_mode;
+    setting_row(
+        "Agents stay on one account",
+        Some("They move to another only when it runs out of quota.".into()),
+        components::segmented(
+            [
+                ("Handoff by headroom", "Most quota left"),
+                ("Handoff by reset time", "Resets soonest"),
+            ]
+            .into_iter()
+            .map(|(mode, label)| {
+                components::segment(
+                    SharedString::from(format!("handoff-mode-{mode}")),
+                    label,
+                    handoff_mode == mode,
+                )
+                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                    ui_state().lock().handoff_mode = mode;
+                    cx.notify();
+                }))
+            }),
+        ),
+        bump,
+    )
+    .id("pools-handoff-preference")
+    .debug_selector(|| "pools-handoff-preference".to_owned())
 }
 
 fn render_force_confirm(

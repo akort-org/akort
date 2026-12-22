@@ -1,5 +1,6 @@
-//! Routing & Accounts: pools, 9-column capability matrix, registry, roles/fallback, usage and MCP.
+//! Routing & accounts: pools, 9-column capability matrix, registry, roles/fallback, usage and MCP.
 
+mod account_setup;
 mod add_source;
 mod frame;
 mod matrix;
@@ -11,6 +12,8 @@ mod providers;
 mod registry;
 mod role_chain;
 mod roles;
+#[cfg(test)]
+mod safety_tests;
 mod sources;
 mod usage;
 mod usage_detail;
@@ -255,7 +258,6 @@ struct RoutingUiState {
     usage_breakdown_cache: Option<(String, RoiFingerprint, UsageBreakdown)>,
     add_source_panel_open: bool,
     add_source_kind: v1::AccountSourceKind,
-    add_source_harness: String,
     add_source_submissions: HashMap<EntityId, AddSourceSubmissionEntry>,
     add_source_id: String,
     add_source_label: String,
@@ -300,7 +302,6 @@ impl Default for RoutingUiState {
             usage_breakdown_cache: None,
             add_source_panel_open: false,
             add_source_kind: v1::AccountSourceKind::Local,
-            add_source_harness: HARNESS_CLAUDE.to_owned(),
             add_source_submissions: HashMap::new(),
             add_source_id: String::new(),
             add_source_label: String::new(),
@@ -580,6 +581,19 @@ pub fn trigger_local_account_login(
     } else {
         "local account".to_owned()
     };
+    if let Err(message) =
+        account_setup::check_login(&session.snapshot, &trimmed_source, &normalized_provider)
+    {
+        let mut st = ui_state().lock();
+        let entry = st.local_login_states.entry(session_id).or_default();
+        entry.req_seq = entry.req_seq.wrapping_add(1);
+        entry.state = LocalLoginUiState::Failed {
+            target_label,
+            message,
+        };
+        cx.notify();
+        return;
+    }
     let seq = {
         let mut st = ui_state().lock();
         let entry = st.local_login_states.entry(session_id).or_default();
@@ -928,20 +942,12 @@ pub struct AddSourceDraft {
 }
 
 pub fn set_selected_harness(harness_key: &str) {
-    let mut st = ui_state().lock();
-    st.selected_harness = harness_key.to_owned();
-    st.add_source_harness = harness_key.to_owned();
+    ui_state().lock().selected_harness = harness_key.to_owned();
 }
 
 pub fn set_add_source_panel_open(open: bool) {
-    let mut st = ui_state().lock();
-    st.add_source_panel_open = open;
-    if open {
-        st.add_source_harness = st.selected_harness.clone();
-    }
+    ui_state().lock().add_source_panel_open = open;
 }
-
-const ACCOUNT_PROVIDERS: [&str; 5] = ["claude", "codex", "antigravity", "opencode", "local_v1"];
 
 fn normalize_account_harness(harness_key: &str) -> String {
     let trimmed = harness_key.trim();
@@ -1132,10 +1138,10 @@ pub fn build_new_account_source(
         return Err("Upstream identity is longer than 256 bytes.".to_owned());
     }
     let harness_key = normalize_account_harness(&draft.harness_key);
-    if !ACCOUNT_PROVIDERS.contains(&harness_key.as_str()) {
+    if account_setup::supported_provider(&harness_key).is_none() {
         return Err(format!(
             "Harness key must be one of {}.",
-            ACCOUNT_PROVIDERS.join(", ")
+            account_setup::SUPPORTED.map(|(key, _)| key).join(", ")
         ));
     }
 
@@ -1592,7 +1598,9 @@ pub fn submit_add_account_source(
     cx: &mut Context<DesktopSession>,
 ) {
     let session_id = cx.entity_id();
-    match build_new_account_source(&draft, next_priority) {
+    let built = account_setup::check_provider(&session.snapshot, &draft.harness_key)
+        .and_then(|_| build_new_account_source(&draft, next_priority));
+    match built {
         Ok(source) => {
             let source_id = source
                 .r#ref
@@ -2499,9 +2507,12 @@ fn scoped_delegation_efficiency(
     selected_harness: &str,
 ) -> DelegationEfficiency {
     match scope {
-        UsageScope::Thread => {
-            snapshot.delegation_efficiency_scoped(None, active_agent_id, None, None)
-        }
+        UsageScope::Thread => match active_agent_id.filter(|id| !id.is_empty()) {
+            Some(agent_id) => {
+                snapshot.delegation_efficiency_scoped(None, Some(agent_id), None, None)
+            }
+            None => DelegationEfficiency::default(),
+        },
         // The Tree page renders the ROI cards instead, so it never pays for the usage scan.
         UsageScope::Tree => DelegationEfficiency::default(),
         UsageScope::Account => match selected_account_key {
@@ -2510,12 +2521,10 @@ fn scoped_delegation_efficiency(
             }
             None => DelegationEfficiency::default(),
         },
-        UsageScope::Provider => snapshot.delegation_efficiency_scoped(
-            None,
-            None,
-            None,
-            (!selected_harness.is_empty()).then_some(selected_harness),
-        ),
+        UsageScope::Provider if selected_harness.is_empty() => DelegationEfficiency::default(),
+        UsageScope::Provider => {
+            snapshot.delegation_efficiency_scoped(None, None, None, Some(selected_harness))
+        }
     }
 }
 
@@ -2841,7 +2850,7 @@ fn roi_cards(
                 });
             let fix_round = s.repo_median_fix_round_micros.map(|median| {
                 format!(
-                    "Median fix round: {} ({} measured)",
+                    "Median fix-round cost: {} ({} measured)",
                     format_cost_micros(median),
                     s.repo_fix_round_sample_count
                 )
@@ -2953,7 +2962,7 @@ fn roi_drawer(summary: Option<&v1::MissionRoiSummary>) -> RoiDrawer {
         None => {
             for label in [
                 "Problems caught in specs",
-                "Median cost of a fix round",
+                "Median fix-round cost",
                 "Saved by reviewing only changes",
                 "File conflicts prevented",
             ] {
@@ -2970,7 +2979,7 @@ fn roi_drawer(summary: Option<&v1::MissionRoiSummary>) -> RoiDrawer {
                 ),
             ));
             guardrails.push((
-                "Median cost of a fix round".to_owned(),
+                "Median fix-round cost".to_owned(),
                 format!(
                     "{} (n={})",
                     s.repo_median_fix_round_micros
@@ -4253,7 +4262,7 @@ mod tests {
             [
                 "22 compactions avoided (estimate)",
                 "One long thread would cost 33% more (estimate)",
-                "Median fix round: $3.51 (7 measured)",
+                "Median fix-round cost: $3.51 (7 measured)",
             ]
         );
     }
@@ -4283,7 +4292,7 @@ mod tests {
         assert_eq!(cards[2].value, "—");
         assert_eq!(
             cards[3].sub,
-            ["Median fix round: $3.51 (7 measured)"],
+            ["Median fix-round cost: $3.51 (7 measured)"],
             "values without data are omitted"
         );
         let drawer = roi_drawer(Some(&single_model));

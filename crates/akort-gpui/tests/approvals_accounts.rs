@@ -30,7 +30,7 @@ use akort_gpui::views::routing::{
     trigger_local_account_login, unified_account_rows_for_harness,
 };
 use akort_gpui::views::settings::{
-    BridgeTokenUiState, FORGE_VAULT_MANAGED_BADGE, ForgeCredentialSourceView,
+    BridgeOperation, BridgeTokenState, FORGE_VAULT_MANAGED_BADGE, ForgeCredentialSourceView,
     ForgeCredentialStatusView, ModelPolicyDraft, UpdatePolicyPatch, bridge_token_ui_state,
     build_model_approval_policy, build_updated_policy, forge_ref_cli_command,
     format_bridge_token_response, format_forge_cli_command, model_policy_editor_feedback,
@@ -2007,7 +2007,9 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
     cx: &mut TestAppContext,
 ) {
     let mut h = open_harness(cx);
-    h.vcx.update(|_, cx| reset_bridge_token_ui_state(cx));
+    let session_id = h.session.entity_id();
+    h.vcx
+        .update(|_, cx| reset_bridge_token_ui_state(session_id, cx));
     h.session.update(&mut h.vcx, |s, cx| {
         s.set_settings_open(true, cx);
         s.set_settings_tab(SettingsTab::Remote, cx);
@@ -2018,12 +2020,18 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
         trigger_mint_bridge_token(s, "profile-browser", Some(3600), cx);
     });
     assert!(matches!(
-        h.vcx.read(bridge_token_ui_state),
-        BridgeTokenUiState::Minting { .. }
+        h.vcx
+            .read(|cx| bridge_token_ui_state(session_id, cx))
+            .pending,
+        Some(BridgeOperation::Minting { .. })
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
     let first = loop {
-        if let BridgeTokenUiState::Minted(display) = h.vcx.read(bridge_token_ui_state) {
+        if let BridgeTokenState::Minted(display) = h
+            .vcx
+            .read(|cx| bridge_token_ui_state(session_id, cx))
+            .confirmed
+        {
             break display;
         }
         assert!(Instant::now() < deadline, "timed out minting bridge token");
@@ -2039,7 +2047,10 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let rotated = loop {
-        if let BridgeTokenUiState::Minted(display) = h.vcx.read(bridge_token_ui_state)
+        if let BridgeTokenState::Minted(display) = h
+            .vcx
+            .read(|cx| bridge_token_ui_state(session_id, cx))
+            .confirmed
             && display.token_id != first.token_id
         {
             break display;
@@ -2054,8 +2065,11 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let BridgeTokenUiState::Revoked { token_id } = h.vcx.read(bridge_token_ui_state) {
-            assert_eq!(token_id, rotated.token_id);
+        if h.vcx
+            .read(|cx| bridge_token_ui_state(session_id, cx))
+            .confirmed
+            == BridgeTokenState::Revoked
+        {
             break;
         }
         assert!(Instant::now() < deadline, "timed out revoking bridge token");
@@ -2067,7 +2081,7 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let bad_profile_err = loop {
-        if let BridgeTokenUiState::Error(err) = h.vcx.read(bridge_token_ui_state) {
+        if let Some(err) = h.vcx.read(|cx| bridge_token_ui_state(session_id, cx)).error {
             break err;
         }
         assert!(
@@ -2083,7 +2097,7 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let bad_ttl_err = loop {
-        if let BridgeTokenUiState::Error(err) = h.vcx.read(bridge_token_ui_state) {
+        if let Some(err) = h.vcx.read(|cx| bridge_token_ui_state(session_id, cx)).error {
             break err;
         }
         assert!(
@@ -2093,7 +2107,8 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
         h.drive_rt(cx);
     };
     assert!(bad_ttl_err.contains("ttl_secs"), "{bad_ttl_err}");
-    h.vcx.update(|_, cx| reset_bridge_token_ui_state(cx));
+    h.vcx
+        .update(|_, cx| reset_bridge_token_ui_state(session_id, cx));
 }
 
 #[gpui::test]
@@ -2101,14 +2116,17 @@ fn shadow_settings_reset_to_strict_dispatches_real_policy_and_rejects_empty_draf
     cx: &mut TestAppContext,
 ) {
     let mut h = open_harness(cx);
+    let session_id = h.session.entity_id();
     h.vcx.update(|_, cx| {
-        set_model_policy_editor_draft_for_test("", "", false, Some(25), cx);
+        set_model_policy_editor_draft_for_test(session_id, "", "", cx);
     });
     let empty_res = h.session.update(&mut h.vcx, |s, cx| {
         reset_model_policy_editor_to_strict(s, cx)
     });
     assert!(empty_res.is_err());
-    let (notice, err) = h.vcx.read(model_policy_editor_feedback);
+    let (notice, err) = h
+        .vcx
+        .read(|cx| model_policy_editor_feedback(session_id, cx));
     assert_eq!(
         notice, None,
         "must never claim submission when nothing was sent"
@@ -2133,7 +2151,7 @@ fn shadow_settings_reset_to_strict_dispatches_real_policy_and_rejects_empty_draf
     });
 
     h.vcx.update(|_, cx| {
-        set_model_policy_editor_draft_for_test("builder", "gpt-6.3-astra", false, Some(20), cx);
+        set_model_policy_editor_draft_for_test(session_id, "builder", "gpt-6.3-astra", cx);
     });
     let dispatched = h
         .session
@@ -2150,11 +2168,13 @@ fn shadow_settings_reset_to_strict_dispatches_real_policy_and_rejects_empty_draf
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let (notice, err) = h.vcx.read(model_policy_editor_feedback);
+        let (notice, err) = h
+            .vcx
+            .read(|cx| model_policy_editor_feedback(session_id, cx));
         if err.is_none()
             && notice
                 .as_deref()
-                .is_some_and(|n| !n.contains("awaiting daemon confirmation"))
+                .is_some_and(|n| n.contains("always asks for approval now"))
         {
             break;
         }

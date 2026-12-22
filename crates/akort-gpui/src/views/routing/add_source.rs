@@ -4,14 +4,6 @@ use super::*;
 use crate::components::Tone;
 use crate::views::settings::widgets::field;
 
-const HARNESSES: [(&str, &str); 5] = [
-    ("claude", "Claude"),
-    ("codex", "Codex"),
-    ("antigravity", "Antigravity"),
-    ("opencode", "OpenCode"),
-    ("local_v1", "Local endpoint"),
-];
-
 fn form_row(label: &'static str, control: Div, bump: f32) -> Div {
     row()
         .flex_wrap()
@@ -26,18 +18,15 @@ fn form_row(label: &'static str, control: Div, bump: f32) -> Div {
 
 pub(super) fn render_add_source_panel(
     session: &DesktopSession,
+    provider: &'static str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let session_id = cx.entity_id();
     let submission = add_source_submission_state(session_id);
-    let (kind, harness, scheme) = {
+    let (kind, scheme) = {
         let st = ui_state().lock();
-        (
-            st.add_source_kind,
-            st.add_source_harness.clone(),
-            st.add_source_secret_scheme.clone(),
-        )
+        (st.add_source_kind, st.add_source_secret_scheme.clone())
     };
     let local = kind == v1::AccountSourceKind::Local;
 
@@ -60,15 +49,17 @@ pub(super) fn render_add_source_panel(
             }))
         }),
     );
-    let harnesses = components::segmented(HARNESSES.into_iter().map(|(key, label)| {
+    let choices = account_setup::setup_choices(&session.snapshot);
+    let harnesses = components::segmented(choices.into_iter().map(|choice| {
+        let selector = format!("add-source-harness-{}", choice.provider);
         components::segment(
-            SharedString::from(format!("add-source-harness-{key}")),
-            label,
-            normalize_account_harness(&harness) == key,
+            SharedString::from(selector.clone()),
+            choice.label,
+            choice.provider == provider,
         )
+        .debug_selector(move || selector)
         .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-            ui_state().lock().add_source_harness = key.to_owned();
-            cx.notify();
+            account_setup::select_provider(&choice.harness, cx);
         }))
     }));
 
@@ -100,13 +91,7 @@ pub(super) fn render_add_source_panel(
         |st| &mut st.add_source_endpoint,
         cx,
     );
-    let next_priority = session
-        .snapshot
-        .account_sources_for_harness(&harness)
-        .iter()
-        .map(|src| src.priority)
-        .max()
-        .map_or(0, |p| p.saturating_add(1));
+    let next_priority = account_setup::next_source_priority(&session.snapshot, provider);
 
     let mut panel = components::card()
         .gap(px(14.0))
@@ -160,18 +145,18 @@ pub(super) fn render_add_source_panel(
             .child(field("Secret reference", secret_input, bump));
     }
     panel
-        .children(render_submission(&submission, bump, cx))
+        .children(render_submission(&submission, provider, bump, cx))
         .child(render_actions(
-            harness,
+            provider,
             local,
             matches!(submission, AddSourceSubmissionState::Pending { .. }),
-            next_priority,
             cx,
         ))
 }
 
 fn render_submission(
     submission: &AddSourceSubmissionState,
+    provider: &'static str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<Div> {
@@ -188,7 +173,7 @@ fn render_submission(
             message,
         } => {
             let strip = notice(Tone::Positive, message.clone(), bump);
-            if *kind != v1::AccountSourceKind::Local {
+            if *kind != v1::AccountSourceKind::Local || harness_key != provider {
                 return Some(strip);
             }
             let (source_id, harness_key) = (source_id.clone(), harness_key.clone());
@@ -203,10 +188,9 @@ fn render_submission(
 }
 
 fn render_actions(
-    harness: String,
+    provider: &'static str,
     local: bool,
     submitting: bool,
-    next_priority: u32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let submit = if submitting {
@@ -215,24 +199,26 @@ fn render_actions(
     } else {
         components::primary_button("add-source-submit", "Add account")
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                submit_add_account_source(s, draft_from_form(), next_priority, cx);
+                let next_priority = account_setup::next_source_priority(&s.snapshot, provider);
+                submit_add_account_source(s, draft_from_form(provider), next_priority, cx);
             }))
+            .debug_selector(|| "add-source-submit".to_owned())
             .into_any_element()
     };
     let mut actions = row().flex_wrap().gap(px(8.0)).child(submit);
     if local {
         actions = actions.child(
-            components::secondary_button("add-source-cli-login", "Sign in via CLI").on_click(
-                cx.listener(move |s, _: &ClickEvent, _, cx| {
+            components::secondary_button("add-source-cli-login", "Sign in via CLI")
+                .debug_selector(|| "add-source-cli-login".to_owned())
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     let entered = ui_state().lock().add_source_id.trim().to_owned();
                     if !entered.is_empty() && s.snapshot.account_sources.contains_key(&entered) {
-                        trigger_local_account_login(s, &entered, &harness, None, None, cx);
+                        trigger_local_account_login(s, &entered, provider, None, None, cx);
                     } else {
                         let profile = (!entered.is_empty()).then_some(entered);
-                        trigger_local_account_login(s, "", &harness, profile, None, cx);
+                        trigger_local_account_login(s, "", provider, profile, None, cx);
                     }
-                }),
-            ),
+                })),
         );
     }
     actions
@@ -260,7 +246,7 @@ fn render_actions(
         )
 }
 
-fn draft_from_form() -> AddSourceDraft {
+fn draft_from_form(provider: &str) -> AddSourceDraft {
     let st = ui_state().lock();
     let endpoint = st.add_source_endpoint.trim().to_owned();
     let (base_url, home_path) = if st.add_source_kind == v1::AccountSourceKind::Local {
@@ -270,7 +256,7 @@ fn draft_from_form() -> AddSourceDraft {
     };
     AddSourceDraft {
         source_id: st.add_source_id.clone(),
-        harness_key: st.add_source_harness.clone(),
+        harness_key: provider.to_owned(),
         kind: st.add_source_kind,
         label: st.add_source_label.clone(),
         upstream_identity: st.add_source_upstream.clone(),
