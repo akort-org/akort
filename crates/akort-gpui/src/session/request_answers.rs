@@ -1,14 +1,17 @@
-//! Answers to owner requests: one in flight per request, settled only by a receipt or the request itself.
+//! Answers to owner requests: one in flight per request, settled only by a receipt or the host's own row.
+
+mod host;
 
 use std::collections::HashMap;
 
-use akort_client::{AkortStore, ClientError, Collection, InterestSpec, Rpc};
+use akort_client::{ClientError, Command};
 use gpui::{Context, Task};
 
-use super::{DesktopSession, ReceiptOutcome, ToastKind, classify_receipt, interest_live_at_least};
+use super::{DesktopSession, ReceiptOutcome, ToastKind, classify_receipt};
 use crate::v1;
 use crate::v1::request_answer::Answer;
 use crate::views::needs_you::{outcome_label, request_question};
+use host::{HostReading, HostReceipt, read_answer};
 
 type OnAccepted = Box<dyn FnOnce(&mut DesktopSession, &mut Context<DesktopSession>)>;
 type Reply = Result<Result<v1::Receipt, ClientError>, tokio::task::JoinError>;
@@ -31,13 +34,20 @@ impl SentAnswer {
         }
     }
 
-    fn rpc(&self, store: &AkortStore, request_id: &str) -> Rpc<v1::Receipt> {
+    fn command(&self, meta: v1::CommandMeta, request_id: &str) -> Result<Command, ClientError> {
+        let meta = Some(meta);
         match self {
-            Self::Answer(answer) => store.answer_request(request_id, answer.clone()),
-            Self::ApproveModel(binding) => store.approve_model(request_id, binding.clone()),
-            Self::DenyModel => store.deny_model(request_id),
+            Self::Answer(answer) => Ok(Command::AnswerRequest(v1::AnswerRequestRequest {
+                meta,
+                request_id: request_id.to_owned(),
+                answer: Some(answer.clone()),
+            })),
+            Self::ApproveModel(binding) => {
+                Command::approve_model(meta, request_id, binding.clone())
+            }
+            Self::DenyModel => Command::deny_model(meta, request_id),
             Self::BrowserOrigin(decision) => {
-                store.answer_browser_origin_approval(request_id, *decision)
+                Command::answer_browser_origin_approval(meta, request_id, *decision)
             }
         }
     }
@@ -58,12 +68,12 @@ enum Phase {
     Sending,
     /// No reply in time; the command is still running.
     Overdue,
-    /// The command ended without a known outcome; the request is being read again.
+    /// The host is being asked what became of it.
     Checking,
-    /// Read again after an unknown outcome, and still open.
+    /// The host could not be asked, or did not say; it can be asked again.
+    Unconfirmed,
+    /// The host returned the request as still open, and never committed the command.
     StillOpen,
-    /// Accepted at this request revision; its resolution has not arrived yet.
-    Accepted(u64),
     Refused(String),
     Resolved(AnswerOutcome),
 }
@@ -86,7 +96,11 @@ pub(crate) enum AnswerNotice {
 
 struct TrackedAnswer {
     attempt: u64,
-    revision: u64,
+    command_id: String,
+    /// The command returned without an outcome, so nothing more will come from it.
+    ended: bool,
+    /// Numbers the latest question to the host; answers to earlier ones are ignored.
+    check: u64,
     sent: SentAnswer,
     phase: Phase,
     in_doubt: bool,
@@ -98,6 +112,14 @@ struct TrackedAnswer {
 pub(super) struct RequestAnswers {
     attempts: u64,
     by_request: HashMap<String, TrackedAnswer>,
+    /// Rows known to be newer than the cached ones, until the cache catches up.
+    host_rows: HashMap<String, v1::OwnerRequest>,
+    /// The environment subscription last seen; every reconnect starts a new generation of it.
+    link_generation: u64,
+}
+
+fn revision(request: &v1::OwnerRequest) -> u64 {
+    request.r#ref.as_ref().map_or(0, |r| r.revision)
 }
 
 impl RequestAnswers {
@@ -108,35 +130,85 @@ impl RequestAnswers {
 }
 
 impl DesktopSession {
-    fn request_revision(&self, request_id: &str) -> u64 {
-        let request = self.snapshot.requests.get(request_id);
-        request
-            .and_then(|r| r.r#ref.as_ref())
-            .map_or(0, |r| r.revision)
+    /// The newest version of a request this session has seen, cached or read from the host.
+    fn known_request(&self, request_id: &str) -> Option<&v1::OwnerRequest> {
+        let read = self.request_answers.host_rows.get(request_id);
+        read.or_else(|| self.snapshot.requests.get(request_id))
+    }
+
+    /// Replaces cached open rows the host is known to have changed, and drops the resolved ones.
+    pub(super) fn open_requests_at_host(&self) -> Vec<&v1::OwnerRequest> {
+        let cached = self.snapshot.open_requests().into_iter();
+        cached
+            .map(|request| {
+                let id = request.r#ref.as_ref().map_or("", |r| r.id.as_str());
+                self.request_answers.host_rows.get(id).unwrap_or(request)
+            })
+            .filter(|request| request.resolution.is_none())
+            .collect()
+    }
+
+    fn keep_host_row(&mut self, request_id: &str, row: v1::OwnerRequest) {
+        let is_news = self.known_request(request_id).is_none_or(|known| {
+            revision(&row) > revision(known)
+                || row.resolution.is_some() && known.resolution.is_none()
+        });
+        if is_news {
+            self.request_answers
+                .host_rows
+                .insert(request_id.to_owned(), row);
+        }
+    }
+
+    /// An accepted receipt settles the request even before, or without, a newer row.
+    fn record_accepted(&mut self, request_id: &str, sent: &SentAnswer, receipt: &v1::Receipt) {
+        let Some(mut row) = self.known_request(request_id).cloned() else {
+            return;
+        };
+        if row.resolution.is_some() {
+            return;
+        }
+        let result = receipt.result.as_ref().filter(|r| r.id == request_id);
+        let next = result.map_or(revision(&row) + 1, |r| r.revision);
+        if let Some(row_ref) = row.r#ref.as_mut() {
+            row_ref.revision = next;
+        }
+        row.resolution = Some(v1::RequestResolution {
+            answer: Some(v1::RequestAnswer {
+                answer: sent.answer(),
+            }),
+            ..Default::default()
+        });
+        self.keep_host_row(request_id, row);
     }
 
     /// True while an answer may still take effect, so no other one can be sent.
     pub fn is_answering(&self, request_id: &str) -> bool {
         let tracked = self.request_answers.by_request.get(request_id);
         tracked.is_some_and(|tracked| match &tracked.phase {
-            Phase::Sending | Phase::Overdue | Phase::Checking => true,
-            Phase::Accepted(revision) => self.request_revision(request_id) == *revision,
+            Phase::Sending | Phase::Overdue | Phase::Checking | Phase::Unconfirmed => true,
             Phase::StillOpen | Phase::Refused(_) | Phase::Resolved(_) => false,
         })
     }
 
-    /// True once an unanswered command's request was read again and is still open.
+    /// True once the host returned the request as open and holds no receipt for the answer.
     pub(crate) fn can_send_again(&self, request_id: &str) -> bool {
         let tracked = self.request_answers.by_request.get(request_id);
         tracked.is_some_and(|tracked| tracked.phase == Phase::StillOpen)
     }
 
+    /// True when only the user or a reconnect can move this answer on.
+    pub(crate) fn can_check_again(&self, request_id: &str) -> bool {
+        let tracked = self.request_answers.by_request.get(request_id);
+        tracked.is_some_and(|tracked| matches!(tracked.phase, Phase::Overdue | Phase::Unconfirmed))
+    }
+
     pub(crate) fn answer_notice(&self, request_id: &str) -> Option<AnswerNotice> {
         let tracked = self.request_answers.by_request.get(request_id)?;
         match &tracked.phase {
-            Phase::Overdue | Phase::Checking => Some(AnswerNotice::NoReply),
+            Phase::Overdue | Phase::Checking | Phase::Unconfirmed => Some(AnswerNotice::NoReply),
             Phase::StillOpen => {
-                let request = self.snapshot.requests.get(request_id)?;
+                let request = self.known_request(request_id)?;
                 let sent = tracked.sent.answer();
                 Some(AnswerNotice::StillOpen(outcome_label(
                     request,
@@ -144,7 +216,7 @@ impl DesktopSession {
                 )))
             }
             Phase::Refused(reason) => Some(AnswerNotice::Refused(reason.clone())),
-            Phase::Sending | Phase::Accepted(_) | Phase::Resolved(_) => None,
+            Phase::Sending | Phase::Resolved(_) => None,
         }
     }
 
@@ -184,7 +256,27 @@ impl DesktopSession {
         let id = request_id.to_owned();
         self.request_answers.attempts += 1;
         let attempt = self.request_answers.attempts;
-        let reply = self.rt.spawn(sent.rpc(&self.store, request_id));
+        let command_id = akort_proto::new_request_id();
+        let meta = v1::CommandMeta {
+            client_request_id: command_id.clone(),
+            target: Some(v1::Target {
+                environment_id: self.store.scope().environment_id.clone(),
+                entity_id: Some(id.clone()),
+                ..Default::default()
+            }),
+            expected_revision: self.known_request(request_id).map_or(0, revision),
+            device_id: self.store.scope().device_id.clone(),
+        };
+        let command = match sent.command(meta, request_id) {
+            Ok(command) => command,
+            Err(error) => {
+                let reason = format!("{}: {error}", sent.label());
+                self.fail(reason.clone(), cx);
+                self.push_error_toast(reason, None, cx);
+                return;
+            }
+        };
+        let reply = self.rt.spawn(self.store.submit(command));
         let late_id = id.clone();
         let late_notice = self.notice_when_late(
             move |session, _| {
@@ -199,7 +291,9 @@ impl DesktopSession {
         );
         let tracked = TrackedAnswer {
             attempt,
-            revision: self.request_revision(request_id),
+            command_id,
+            ended: false,
+            check: 0,
             sent,
             phase: Phase::Sending,
             in_doubt: false,
@@ -229,62 +323,86 @@ impl DesktopSession {
         let Some(tracked) = self.request_answers.current(request_id, attempt) else {
             return;
         };
-        let label = tracked.sent.label();
+        tracked.ended = true;
         let settled = matches!(tracked.phase, Phase::Resolved(_));
-        match known_outcome(label, reply) {
-            Some(Ok(())) => {
-                if !settled {
-                    tracked.phase = Phase::Accepted(tracked.revision);
-                }
-                let on_accepted = tracked.on_accepted.take();
-                self.last_error = None;
-                if let Some(on_accepted) = on_accepted {
-                    on_accepted(self, cx);
-                }
-            }
-            _ if settled => {}
-            Some(Err(reason)) => {
-                tracked.phase = Phase::Refused(reason.clone());
-                self.status_notice = None;
-                self.last_error = Some(reason.clone());
-                self.push_error_toast(reason, None, cx);
-            }
+        match known_outcome(tracked.sent.label(), reply) {
+            Some(outcome) => self.take_receipt(request_id, attempt, outcome, cx),
+            None if settled => {}
             None => {
-                tracked.phase = Phase::Checking;
                 tracked.in_doubt = true;
-                self.read_request_again(request_id.to_owned(), attempt, cx);
+                self.ask_host(request_id, attempt, cx);
             }
         }
         self.apply_store_snapshot(self.store.snapshot(), cx);
         self.settle_resolved_answers(cx);
     }
 
-    /// Waits for a listing taken after the unknown outcome; offline, that is the next reconnect.
-    fn read_request_again(&mut self, request_id: String, attempt: u64, cx: &mut Context<Self>) {
-        let interest = format!("answer-check-{attempt}");
-        self.store.open_interest(InterestSpec {
-            interest_id: interest.clone(),
-            collection: Collection::Requests,
-            target: v1::Target::default(),
-            filter: String::new(),
-            page_size: 0,
-        });
-        let live = interest.clone();
-        let wait = self
-            .store
-            .wait_for(move |snapshot| interest_live_at_least(snapshot, &live, 0));
-        let listed = self.rt.spawn(wait);
+    fn take_receipt(
+        &mut self,
+        request_id: &str,
+        attempt: u64,
+        outcome: Result<v1::Receipt, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tracked) = self.request_answers.current(request_id, attempt) else {
+            return;
+        };
+        match outcome {
+            Ok(receipt) => {
+                let (sent, on_accepted) = (tracked.sent.clone(), tracked.on_accepted.take());
+                self.last_error = None;
+                self.record_accepted(request_id, &sent, &receipt);
+                if self.known_request(request_id).is_none() {
+                    self.request_answers.by_request.remove(request_id);
+                }
+                if let Some(on_accepted) = on_accepted {
+                    on_accepted(self, cx);
+                }
+            }
+            Err(_) if matches!(tracked.phase, Phase::Resolved(_)) => {}
+            Err(reason) => {
+                tracked.phase = Phase::Refused(reason.clone());
+                self.status_notice = None;
+                self.last_error = Some(reason.clone());
+                self.push_error_toast(reason, None, cx);
+            }
+        }
+    }
+
+    pub(crate) fn check_answer_again(&mut self, request_id: &str, cx: &mut Context<Self>) {
+        if self.can_check_again(request_id)
+            && let Some(tracked) = self.request_answers.by_request.get(request_id)
+        {
+            self.ask_host(request_id, tracked.attempt, cx);
+        }
+    }
+
+    fn ask_host(&mut self, request_id: &str, attempt: u64, cx: &mut Context<Self>) {
+        let Some(tracked) = self.request_answers.current(request_id, attempt) else {
+            return;
+        };
+        tracked.phase = Phase::Checking;
+        tracked.check += 1;
+        let check = tracked.check;
+        let id = request_id.to_owned();
+        let reading = read_answer(self.store.clone(), tracked.command_id.clone(), id.clone());
+        let reading = self.rt.spawn(reading);
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let listed = listed.await;
+            let reading = reading.await;
             this.update(cx, |session, cx| {
-                session.store.close_interest(&interest);
-                if !matches!(listed, Ok(Ok(_))) {
-                    tracing::warn!(%request_id, "request not read again; its answer stays unknown");
+                let current = session.request_answers.current(&id, attempt);
+                if current.is_none_or(|tracked| tracked.check != check) {
                     return;
                 }
-                session.apply_store_snapshot(session.store.snapshot(), cx);
+                match reading {
+                    Ok(reading) => session.take_reading(&id, attempt, reading, cx),
+                    Err(error) => {
+                        tracing::warn!(%error, "host check ended; the answer stays unknown");
+                        session.leave_unconfirmed(&id, attempt);
+                    }
+                }
                 session.settle_resolved_answers(cx);
-                session.settle_reread_request(&request_id, attempt);
                 cx.notify();
             })
             .ok();
@@ -292,36 +410,93 @@ impl DesktopSession {
         .detach();
     }
 
-    fn settle_reread_request(&mut self, request_id: &str, attempt: u64) {
-        let listed = self.snapshot.requests.contains_key(request_id);
+    /// The command may still arrive unless it ended, so only then is an open request open to answers.
+    fn take_reading(
+        &mut self,
+        request_id: &str,
+        attempt: u64,
+        reading: HostReading,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = reading.request.as_ref().map(|row| row.resolution.is_some());
+        if let Some(row) = reading.request {
+            self.keep_host_row(request_id, row);
+        }
+        self.leave_unconfirmed(request_id, attempt);
         let Some(tracked) = self.request_answers.current(request_id, attempt) else {
             return;
         };
-        if tracked.phase == Phase::Checking {
-            tracked.phase = if listed {
-                Phase::StillOpen
+        let outcome = match reading.receipt {
+            HostReceipt::Found(receipt) => known_outcome(tracked.sent.label(), Ok(Ok(*receipt))),
+            HostReceipt::Absent => {
+                if tracked.ended && resolved == Some(false) {
+                    tracked.phase = Phase::StillOpen;
+                }
+                None
+            }
+            HostReceipt::Unread => None,
+        };
+        match outcome {
+            Some(Err(_)) if resolved == Some(true) => {}
+            Some(outcome) => self.take_receipt(request_id, attempt, outcome, cx),
+            None => {}
+        }
+    }
+
+    fn leave_unconfirmed(&mut self, request_id: &str, attempt: u64) {
+        if let Some(tracked) = self.request_answers.current(request_id, attempt)
+            && tracked.phase == Phase::Checking
+        {
+            tracked.phase = if tracked.ended {
+                Phase::Unconfirmed
             } else {
-                Phase::Resolved(AnswerOutcome {
-                    question: None,
-                    label: "This request is no longer open".to_owned(),
-                })
+                Phase::Overdue
             };
+        }
+    }
+
+    fn drop_caught_up_rows(&mut self) {
+        let cached = &self.snapshot.requests;
+        self.request_answers.host_rows.retain(|id, row| {
+            cached.get(id).is_none_or(|cached| {
+                cached.resolution.is_none() && revision(cached) < revision(row)
+            })
+        });
+    }
+
+    /// Asks again about every unconfirmed answer once the host is reachable again.
+    fn recheck_after_reconnect(&mut self, cx: &mut Context<Self>) {
+        let link = self.snapshot.interest("environment");
+        let generation = link.map_or(0, |interest| interest.generation);
+        let seen = std::mem::replace(&mut self.request_answers.link_generation, generation);
+        if generation <= seen {
+            return;
+        }
+        let tracked = self.request_answers.by_request.iter();
+        let waiting: Vec<_> = tracked
+            .filter(|(_, tracked)| tracked.phase == Phase::Unconfirmed)
+            .map(|(id, tracked)| (id.clone(), tracked.attempt))
+            .collect();
+        for (id, attempt) in waiting {
+            self.ask_host(&id, attempt, cx);
         }
     }
 
     /// Closes every tracked answer whose request now carries a resolution, and says what it was.
     pub(super) fn settle_resolved_answers(&mut self, cx: &mut Context<Self>) {
+        self.drop_caught_up_rows();
+        self.recheck_after_reconnect(cx);
         let resolved: Vec<_> = self
             .request_answers
             .by_request
             .iter()
             .filter(|(_, tracked)| !matches!(tracked.phase, Phase::Resolved(_)))
             .filter_map(|(id, tracked)| {
-                let request = self.snapshot.requests.get(id)?;
+                let request = self.known_request(id)?;
                 let resolution = request.resolution.as_ref()?;
                 let recorded = resolution.answer.as_ref().and_then(|a| a.answer.as_ref());
                 let label = outcome_label(request, recorded);
-                let as_sent = label == outcome_label(request, tracked.sent.answer().as_ref());
+                let as_sent = recorded == tracked.sent.answer().as_ref();
                 let question = request_question(request);
                 Some((id.clone(), as_sent, AnswerOutcome { question, label }))
             })
@@ -401,7 +576,7 @@ impl DesktopSession {
 }
 
 /// Accepted or refused by a receipt; `None` when nothing proves what happened to the command.
-fn known_outcome(label: &'static str, reply: Reply) -> Option<Result<(), String>> {
+fn known_outcome(label: &'static str, reply: Reply) -> Option<Result<v1::Receipt, String>> {
     let receipt = match reply {
         Ok(Ok(receipt)) => receipt,
         Ok(Err(error)) => {
@@ -421,7 +596,7 @@ fn known_outcome(label: &'static str, reply: Reply) -> Option<Result<(), String>
         return None;
     }
     Some(match classify_receipt(label, &receipt) {
-        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => Ok(()),
+        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => Ok(receipt),
         ReceiptOutcome::Rejected(reason) | ReceiptOutcome::Failed(reason) => {
             tracing::warn!(%reason, action = label, "receipt rejected");
             Err(reason)
