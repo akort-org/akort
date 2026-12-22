@@ -35,9 +35,11 @@ pub use agent::{
     sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
+pub(crate) use chat_ux::QueueItemBase;
 #[cfg(test)]
 pub(crate) use home::OWNER_REQUEST_READS;
 pub use pr_guides::GuideLoad;
+pub(crate) use request_answers::AnswerNotice;
 pub use schedules::SchedulesUi;
 pub use thread_launch::ThreadLaunch;
 
@@ -1164,6 +1166,7 @@ impl DesktopSession {
         }
         self.snapshot = next;
         self.reconcile_delivery_selections(cx);
+        self.settle_resolved_answers(cx);
         self.projects_hydrated = self.snapshot.projects_hydrated;
         if self.projects_hydrated {
             self.projects = self.snapshot.projects.values().cloned().collect();

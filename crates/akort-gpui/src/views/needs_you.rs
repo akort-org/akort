@@ -6,6 +6,7 @@ mod decision;
 mod history;
 mod model;
 mod model_approval;
+mod outcome;
 mod requests;
 mod selection;
 #[cfg(test)]
@@ -33,7 +34,10 @@ pub use model::{
     resolved_model_approvals,
 };
 
-pub(crate) use card::{answer_error, sending_button};
+pub(crate) use outcome::{
+    outcome_label, render_answer_notice, render_answer_outcomes, request_question,
+    send_again_button, sending_button,
+};
 pub use selection::focused_request_id;
 pub(crate) use selection::reveal_request;
 use selection::{InboxCard, InboxSelection, focus_when_revealed, selectable};
@@ -533,7 +537,12 @@ pub fn render_needs_you(
     } = visible_cards(session, filter);
     ui.selection.resolve(&order);
 
-    let mut column = components::page_column(PAGE_W).flex_none().gap(px(12.0));
+    let outcomes = render_answer_outcomes(session, bump, cx);
+    let has_outcomes = !outcomes.is_empty();
+    let mut column = components::page_column(PAGE_W)
+        .flex_none()
+        .gap(px(12.0))
+        .children(outcomes);
     let empty = requests.is_empty() && failbacks.is_empty();
     for (idx, card) in order.into_iter().enumerate() {
         let mark = cx.default_global::<NeedsYouUiState>().selection.mark(&card);
@@ -573,7 +582,7 @@ pub fn render_needs_you(
             cx,
         ));
     }
-    if !empty || has_history {
+    if !empty || has_history || has_outcomes {
         body = body.child(div().flex_none().w_full().p(px(20.0)).child(column));
     }
 

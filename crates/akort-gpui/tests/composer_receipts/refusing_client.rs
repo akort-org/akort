@@ -1,7 +1,7 @@
 //! Shadow client whose next queue edit or request answer can be refused.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use akort_client::{AkortClient, ClientError, Inbound, Rpc};
 use akort_gpui::v1;
@@ -10,7 +10,39 @@ use tokio_stream::wrappers::ReceiverStream;
 pub struct RefusingClient {
     pub inner: Arc<dyn AkortClient>,
     pub refuse_next_edit: Arc<AtomicBool>,
-    pub refuse_next_answer: Arc<AtomicBool>,
+    pub next_answer: Arc<Mutex<NextAnswer>>,
+}
+
+/// What happens to the next request answer; later ones are delivered.
+#[derive(Default)]
+#[allow(dead_code)]
+pub enum NextAnswer {
+    #[default]
+    Deliver,
+    /// A rejection receipt.
+    Refuse,
+    /// Never delivered, and the connection drops.
+    Lose,
+    /// Delivered once notified.
+    Hold(Arc<tokio::sync::Notify>),
+    /// Delivered, but its receipt never comes back.
+    Mute,
+}
+
+fn rejection(request: &v1::AnswerRequestRequest) -> v1::Receipt {
+    v1::Receipt {
+        client_request_id: request
+            .meta
+            .as_ref()
+            .map(|m| m.client_request_id.clone())
+            .unwrap_or_default(),
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(v1::Issue {
+            code: Some(v1::IssueCode::InvalidArgument as i32),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// The daemon accepts any custom text; the shadow only knows option keys, so send it one.
@@ -36,10 +68,23 @@ macro_rules! delegate_client {
                 self.inner.edit_queue(request)
             }
             fn answer_request(&self, request: v1::AnswerRequestRequest) -> Rpc<v1::Receipt> {
-                if self.refuse_next_answer.swap(false, Ordering::SeqCst) {
-                    return Box::pin(async { Err(ClientError::InvalidArgument("refused".into())) });
+                let refused = rejection(&request);
+                let delivered = self.inner.answer_request(as_shadow_answer(request));
+                match std::mem::take(&mut *self.next_answer.lock().unwrap()) {
+                    NextAnswer::Deliver => delivered,
+                    NextAnswer::Refuse => Box::pin(async { Ok(refused) }),
+                    NextAnswer::Lose => {
+                        Box::pin(async { Err(ClientError::Transport("lost".into())) })
+                    }
+                    NextAnswer::Hold(release) => Box::pin(async move {
+                        release.notified().await;
+                        delivered.await
+                    }),
+                    NextAnswer::Mute => Box::pin(async {
+                        delivered.await?;
+                        std::future::pending().await
+                    }),
                 }
-                self.inner.answer_request(as_shadow_answer(request))
             }
         }
     };

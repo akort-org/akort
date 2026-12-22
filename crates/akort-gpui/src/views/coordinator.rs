@@ -37,7 +37,7 @@ pub(crate) use batches::batch_progress_label;
 use batches::{render_batch_divider, render_folded_wave, render_needs_you_strip};
 use composer::render_composer;
 use jump_strip::render_jump_strip;
-use queue::render_queue_section;
+use queue::{QueueEditing, render_queue_section};
 use timeline::{
     CoordinatorTimelineEntry, ordered_coordinator_timeline, render_fallback_handoff,
     render_latest_handoff_divider, transcript_item,
@@ -73,7 +73,7 @@ pub struct CoordinatorUiState {
     pub expanded_waves: HashSet<String>,
     pub queue_editor_open: bool,
     pub jump_filter: JumpFilter,
-    pub editing_queue_item: Option<String>,
+    pub(crate) editing_queue_item: Option<QueueEditing>,
 }
 
 impl CoordinatorUiState {
@@ -91,7 +91,7 @@ struct CoordinatorComposerState {
     subscriptions: HashMap<String, (EntityId, String, Subscription)>,
     last_synced_drafts: HashMap<String, String>,
     queue_edit_subs: HashMap<String, (EntityId, Subscription)>,
-    editing_queue_fallback: Option<String>,
+    editing_queue_fallback: Option<QueueEditing>,
 }
 
 impl Global for CoordinatorComposerState {}
@@ -247,6 +247,7 @@ pub fn render_coordinator_with_state(
     );
     let queue_strip = (!queue_entries.is_empty()).then(|| {
         render_queue_section(
+            session,
             &composer_target,
             &queue_entries,
             queue_editor_open,

@@ -14,8 +14,7 @@ use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::v1::owner_request::Body;
 use crate::views::needs_you::{
-    self, InboxFilter, NeedsYouUiState, build_decision_answer, format_model_approval_labels,
-    request_id,
+    self, InboxFilter, NeedsYouUiState, build_decision_answer, request_id, request_question,
 };
 use crate::views::sidebar::{ProjectGroup, resolve_project_favicon};
 
@@ -85,25 +84,6 @@ fn kind(req: &v1::OwnerRequest) -> (&'static str, Tone) {
         ) => ("Approval", Tone::Warn),
         None => ("Request", Tone::Warn),
     }
-}
-
-fn question(req: &v1::OwnerRequest) -> Option<String> {
-    let text = match req.body.as_ref()? {
-        Body::Decision(b) => b.question.clone(),
-        Body::Escalation(b) => b.question.clone(),
-        Body::Grant(b) => b.reason.clone(),
-        Body::Approval(b) => b.summary.clone(),
-        Body::FailedCi(b) if b.check_name.trim().is_empty() => String::new(),
-        Body::FailedCi(b) => format!("{} failed", b.check_name.trim()),
-        Body::ModelApproval(b) => format!("{}?", format_model_approval_labels(b).allow_label),
-        Body::BrowserOrigin(b) if !b.summary.trim().is_empty() => b.summary.clone(),
-        Body::BrowserOrigin(b) if !b.target_origin.trim().is_empty() => {
-            format!("Allow the browser to open {}?", b.target_origin.trim())
-        }
-        Body::BrowserOrigin(_) => String::new(),
-    };
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn recommended_option(req: &v1::OwnerRequest) -> Option<&v1::DecisionOption> {
@@ -237,7 +217,10 @@ fn render_card(
 
     let mut actions = row().gap(px(8.0));
     if session.is_answering(&req_id) {
-        actions = actions.child(needs_you::sending_button(format!("home-sending-{req_id}")));
+        let id = format!("home-sending-{req_id}");
+        actions = actions.child(needs_you::sending_button(session, &req_id, id));
+    } else if session.can_send_again(&req_id) {
+        actions = actions.child(needs_you::send_again_button(&req_id, cx));
     } else if let Some(option) = recommended_option(req) {
         let (answer_id, option_key) = (req_id.clone(), option.option_key.clone());
         let id = SharedString::from(format!("home-answer-{req_id}"));
@@ -290,7 +273,7 @@ fn render_card(
                 .child(heading)
                 .child(components::state_pill(kind_label, tone.fg(), tone.fill())),
         );
-    if let Some(question) = question(req) {
+    if let Some(question) = request_question(req) {
         card = card.child(
             components::text(theme::size::CONVERSATION + bump, theme::BODY, question)
                 .font_weight(FontWeight::NORMAL)
@@ -298,8 +281,8 @@ fn render_card(
                 .line_clamp(2),
         );
     }
-    if let Some(reason) = session.answer_error(&req_id) {
-        card = card.child(needs_you::answer_error(&req_id, reason, bump));
-    }
-    card.child(div().flex_1()).child(actions).into_any_element()
+    card.children(needs_you::render_answer_notice(session, &req_id, bump))
+        .child(div().flex_1())
+        .child(actions)
+        .into_any_element()
 }

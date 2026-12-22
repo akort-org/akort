@@ -7,12 +7,15 @@ use gpui::{
 };
 
 use super::card::{
-    RequestCard, SourceInfo, answer_error, body_text, confirm_button, detail_block,
-    resolve_source_info, row, sending_button, switch_back_button,
+    RequestCard, SourceInfo, body_text, confirm_button, detail_block, resolve_source_info, row,
+    switch_back_button,
 };
 use super::model::{approval_preview_lines, failed_ci_display};
 use super::selection::CardMark;
-use super::{NeedsYouUiState, decision, format_browser_origin_card, model_approval, request_id};
+use super::{
+    NeedsYouUiState, decision, format_browser_origin_card, model_approval, render_answer_notice,
+    request_id, send_again_button, sending_button,
+};
 use crate::components::{self, Tone};
 use crate::session::{DesktopSession, DetailsSubView, PanelTab, resolve_agent_route_view};
 use crate::theme;
@@ -29,7 +32,7 @@ pub(super) fn render_request(
 ) -> Option<AnyElement> {
     let source = resolve_source_info(session, req);
     let mut card = match req.body.as_ref()? {
-        Body::Decision(body) => decision::decision_card(req, source, body, mark, bump, cx),
+        Body::Decision(body) => decision::decision_card(session, req, source, body, mark, bump, cx),
         Body::Approval(body) => approval_card(req, source, body, mark, bump, cx),
         Body::FailedCi(body) => failed_ci_card(session, req, source, body, mark, bump, cx),
         Body::Grant(body) => grant_card(req, source, body, mark, bump, cx),
@@ -41,11 +44,14 @@ pub(super) fn render_request(
     };
     let req_id = request_id(req);
     if session.is_answering(&req_id) {
-        card.actions = vec![sending_button(format!("request-sending-{req_id}")).into_any_element()];
+        let id = format!("request-sending-{req_id}");
+        card.actions = vec![sending_button(session, &req_id, id).into_any_element()];
+    } else if session.can_send_again(&req_id) && !matches!(req.body, Some(Body::Decision(_))) {
+        let again = send_again_button(&req_id, cx).into_any_element();
+        card.actions.insert(0, again);
     }
-    if let Some(reason) = session.answer_error(&req_id) {
-        card.body.push(answer_error(&req_id, reason, bump));
-    }
+    card.body
+        .extend(render_answer_notice(session, &req_id, bump));
     Some(card.render(bump, cx))
 }
 

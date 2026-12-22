@@ -18,6 +18,7 @@ use crate::components;
 use crate::layout::{LayoutMode, LayoutRects};
 use crate::session::DesktopSession;
 use crate::theme;
+use crate::views::needs_you;
 use crate::views::onboarding;
 use crate::views::sidebar::{ProjectGroup, grouped_projects};
 
@@ -102,6 +103,7 @@ pub fn render_home(
         .gap(px(PAGE_PAD))
         .child(render_top_row(session, &groups, filter, bump, cx));
 
+    page = page.children(needs_you::render_answer_outcomes(session, bump, cx));
     if groups.is_empty() {
         page = page.child(render_no_projects(session, cx));
     } else {

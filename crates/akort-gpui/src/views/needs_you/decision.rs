@@ -27,6 +27,7 @@ fn recommended_pill(bump: f32) -> AnyElement {
 }
 
 pub(super) fn decision_card(
+    session: &DesktopSession,
     req: &v1::OwnerRequest,
     source: SourceInfo,
     decision: &v1::DecisionBody,
@@ -130,7 +131,12 @@ pub(super) fn decision_card(
         .into_any_element()
     } else {
         let request = req.clone();
-        confirm_button(send_id, "Send answer", mark)
+        let label = if session.can_send_again(&req_id) {
+            "Send again"
+        } else {
+            "Send answer"
+        };
+        confirm_button(send_id, label, mark)
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 confirm_focused_request(s, &request, cx);
             }))

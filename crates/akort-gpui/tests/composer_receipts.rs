@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use akort_client::shadow::atlas::{
     AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_PR_WATCH, THREAD_COORDINATOR,
 };
-use akort_client::{SendOptions, ShadowControls};
+use akort_client::{QueueEdit, SendOptions, ShadowControls};
 use akort_gpui::session::{AgentAction, AgentTarget, PanelTab};
 use akort_gpui::text_input::{self, TextInputConfig};
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
@@ -382,7 +382,7 @@ fn a_failed_queue_edit_keeps_the_editor_and_its_text(cx: &mut TestAppContext) {
         Arc::new(refusing_client::RefusingClient {
             inner,
             refuse_next_edit: refuse_next_edit.clone(),
-            refuse_next_answer: Default::default(),
+            next_answer: Default::default(),
         })
     });
     h.session.update(&mut h.vcx, |s, cx| {
@@ -417,6 +417,56 @@ fn a_failed_queue_edit_keeps_the_editor_and_its_text(cx: &mut TestAppContext) {
         h.vcx.debug_bounds("q-save-0").is_none(),
         "accepted edit closes"
     );
+}
+
+#[gpui::test]
+fn a_prompt_that_changed_during_an_edit_is_not_overwritten(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.queue_editor_open = true;
+        cx.notify();
+    });
+    h.vcx.run_until_parked();
+    let item_id = h.session.read_with(&h.vcx, |s, _| {
+        s.snapshot.queue_view(THREAD_COORDINATOR)[0].item_id.clone()
+    });
+    let original = queued(&h, THREAD_COORDINATOR)[0].clone();
+    click(&mut h, "q-edit-0");
+    click(&mut h, "q-input-0");
+    h.vcx.simulate_keystrokes("end");
+    h.vcx.simulate_input(" mine");
+
+    let elsewhere = QueueEdit::Replace("Newer from elsewhere".to_owned());
+    let rpc = h
+        .session
+        .read_with(&h.vcx, |s, _| s.store.edit_queue(&item_id, elsewhere));
+    h.rt.block_on(rpc).expect("edited elsewhere");
+    let edits = shadow(&h).dispatch_count("edit_queue");
+    pump_until(&mut h, |s| {
+        s.snapshot.queue[&item_id].text_preview == "Newer from elsewhere"
+    });
+    h.vcx.run_until_parked();
+    assert!(h.vcx.debug_bounds("q-changed-0").is_some());
+    assert!(h.vcx.debug_bounds("q-save-0").is_none(), "Save is blocked");
+    h.vcx.simulate_keystrokes("enter");
+    for _ in 0..5 {
+        pump_once(&h);
+        h.vcx.run_until_parked();
+    }
+    assert_eq!(shadow(&h).dispatch_count("edit_queue"), edits);
+    assert_eq!(
+        queued(&h, THREAD_COORDINATOR)[0],
+        "Newer from elsewhere",
+        "the newer prompt stands"
+    );
+    let kept = h.vcx.update(|_, cx| {
+        let config = TextInputConfig::single_line("Edit queued prompt…");
+        text_input::input_for(&format!("queue-edit:{item_id}"), config, cx)
+            .read(cx)
+            .text()
+            .to_owned()
+    });
+    assert_eq!(kept, format!("{original} mine"));
 }
 
 #[gpui::test]

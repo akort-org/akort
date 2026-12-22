@@ -3,6 +3,7 @@
 use akort_client::QueueEdit;
 
 use super::*;
+use crate::session::QueueItemBase;
 use crate::views::agent_chat::queue as strip;
 
 /// The daemon cuts queue previews at this many bytes, on a character boundary.
@@ -13,7 +14,17 @@ fn is_whole_prompt(preview: &str) -> bool {
     preview.len() + char::MAX.len_utf8() <= PREVIEW_LIMIT
 }
 
-fn current_editing_queue_item(ui: Option<&Entity<CoordinatorUiState>>, cx: &App) -> Option<String> {
+/// The open editor: the version it was opened on, and whether its save has no receipt yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueEditing {
+    base: QueueItemBase,
+    saving: bool,
+}
+
+fn current_editing_queue_item(
+    ui: Option<&Entity<CoordinatorUiState>>,
+    cx: &App,
+) -> Option<QueueEditing> {
     if let Some(ui_entity) = ui {
         ui_entity.read(cx).editing_queue_item.clone()
     } else {
@@ -24,24 +35,23 @@ fn current_editing_queue_item(ui: Option<&Entity<CoordinatorUiState>>, cx: &App)
 
 fn set_editing_queue_item(
     ui: Option<&Entity<CoordinatorUiState>>,
-    item_id: Option<String>,
+    editing: Option<QueueEditing>,
     cx: &mut App,
 ) {
     if let Some(ui_entity) = ui {
         ui_entity.update(cx, |s, cx| {
-            s.editing_queue_item = item_id;
+            s.editing_queue_item = editing;
             cx.notify();
         });
     } else {
         cx.default_global::<CoordinatorComposerState>()
-            .editing_queue_fallback = item_id;
+            .editing_queue_fallback = editing;
     }
 }
 
-/// Saves the open editor; it closes on the accepted receipt, and only if its text is still what was saved.
+/// Saves the open editor over the version it was opened on; a changed prompt is never overwritten.
 fn save_queue_edit(
     session: &mut DesktopSession,
-    item_id: &str,
     input: &Entity<TextInput>,
     ui: Option<&Entity<CoordinatorUiState>>,
     cx: &mut Context<DesktopSession>,
@@ -52,17 +62,47 @@ fn save_queue_edit(
         session.push_error_toast("A queued prompt can't be empty", None, cx);
         return;
     }
-    let (saved_id, input, ui) = (item_id.to_owned(), input.clone(), ui.cloned());
-    session.edit_queue_item(item_id, QueueEdit::Replace(text), cx, move |_, cx| {
-        let still_open =
-            current_editing_queue_item(ui.as_ref(), cx).as_deref() == Some(saved_id.as_str());
-        if still_open && input.read(cx).text() == submitted {
-            set_editing_queue_item(ui.as_ref(), None, cx);
+    let Some(editing) = current_editing_queue_item(ui, cx) else {
+        return;
+    };
+    if editing.saving || editing.base.is_superseded(&session.store.snapshot()) {
+        cx.notify();
+        return;
+    }
+    let base = editing.base.clone();
+    set_editing_queue_item(
+        ui,
+        Some(QueueEditing {
+            saving: true,
+            ..editing
+        }),
+        cx,
+    );
+    let (input, ui, saved) = (input.clone(), ui.cloned(), text.clone());
+    session.replace_queue_item(base.clone(), text, cx, move |_, receipt, cx| {
+        let editing = current_editing_queue_item(ui.as_ref(), cx);
+        if editing.is_none_or(|editing| editing.base != base) {
+            return;
         }
+        let next = match receipt {
+            Some(_) if input.read(cx).text() == submitted => None,
+            Some(receipt) => Some(QueueItemBase {
+                revision: receipt.result.map_or(receipt.revision, |r| r.revision),
+                preview: saved,
+                ..base
+            }),
+            None => Some(base),
+        };
+        let next = next.map(|base| QueueEditing {
+            base,
+            saving: false,
+        });
+        set_editing_queue_item(ui.as_ref(), next, cx);
     });
 }
 
 pub(super) fn render_queue_section(
+    session: &DesktopSession,
     target: &AgentTarget,
     entries: &[akort_client::QueueEntry],
     editor_open: bool,
@@ -112,7 +152,7 @@ pub(super) fn render_queue_section(
         return strip::queue_strip().child(summary_row).into_any_element();
     }
 
-    let editing_id = current_editing_queue_item(ui, cx);
+    let editing = current_editing_queue_item(ui, cx);
 
     let mut list = div()
         .id("coordinator-queue-list")
@@ -128,9 +168,10 @@ pub(super) fn render_queue_section(
             .text
             .clone()
             .unwrap_or_else(|| format!("Queued message {}", idx + 1));
-        let is_editing = editing_id.as_deref() == Some(entry.item_id.as_str());
-
-        if is_editing {
+        if let Some(editing) = editing
+            .as_ref()
+            .filter(|editing| editing.base.item_id == entry.item_id)
+        {
             let edit_key = format!("queue-edit:{}", entry.item_id);
             let mut cfg = TextInputConfig::single_line("Edit queued prompt…");
             cfg.font_size = theme::size::CHROME_SMALL + bump;
@@ -142,12 +183,11 @@ pub(super) fn render_queue_section(
                 .and_then(|s| s.queue_edit_subs.get(&edit_key))
                 .is_none_or(|(id, _)| *id != entity_id);
             if needs_sub {
-                input_entity.update(cx, |ti, cx| ti.sync_external(&label, cx));
-                let item_id_sub = entry.item_id.clone();
+                input_entity.update(cx, |ti, cx| ti.sync_external(&editing.base.preview, cx));
                 let ui_sub = ui.cloned();
                 let sub = cx.subscribe(&input_entity, move |s, entity, ev: &TextInputEvent, cx| {
                     if *ev == TextInputEvent::Submit {
-                        save_queue_edit(s, &item_id_sub, &entity, ui_sub.as_ref(), cx);
+                        save_queue_edit(s, &entity, ui_sub.as_ref(), cx);
                     }
                 });
                 cx.default_global::<CoordinatorComposerState>()
@@ -155,66 +195,70 @@ pub(super) fn render_queue_section(
                     .insert(edit_key.clone(), (entity_id, sub));
             }
             let save_input = input_entity.clone();
-            let save_item_id = entry.item_id.clone();
             let ui_save = ui.cloned();
             let ui_cancel = ui.cloned();
 
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(theme::radius::BTN))
-                    .bg(theme::PANEL)
-                    .border_1()
-                    .border_color(theme::BORDER_PRIMARY)
-                    .child(
-                        div()
-                            .debug_selector(move || format!("q-input-{idx}"))
-                            .flex_1()
-                            .min_w_0()
-                            .child(input_entity),
-                    )
-                    .child(
-                        components::secondary_button(
-                            SharedString::from(format!("q-save-{idx}")),
-                            "Save",
-                        )
-                        .debug_selector(move || format!("q-save-{idx}"))
-                        .h(px(22.0))
-                        .px(px(8.0))
-                        .on_click(cx.listener(
-                            move |s, _: &ClickEvent, _, cx| {
-                                let ui = ui_save.as_ref();
-                                save_queue_edit(s, &save_item_id, &save_input, ui, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        components::secondary_button(
-                            SharedString::from(format!("q-cancel-{idx}")),
-                            "Cancel",
-                        )
-                        .h(px(22.0))
-                        .px(px(8.0))
-                        .on_click(cx.listener(
-                            move |_, _: &ClickEvent, _, cx| {
-                                set_editing_queue_item(ui_cancel.as_ref(), None, cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
+            let superseded = !editing.saving && editing.base.is_superseded(&session.snapshot);
+            let save = if editing.saving {
+                components::disabled_cta("q-saving", "Saving…", "Waiting for the queue to answer")
+            } else if superseded {
+                components::disabled_cta("q-save-blocked", "Save", "This prompt has changed")
+            } else {
+                components::secondary_button(SharedString::from(format!("q-save-{idx}")), "Save")
+                    .debug_selector(move || format!("q-save-{idx}"))
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        save_queue_edit(s, &save_input, ui_save.as_ref(), cx);
+                    }))
+            };
+            let cancel = components::secondary_button(
+                SharedString::from(format!("q-cancel-{idx}")),
+                "Cancel",
+            )
+            .h(px(22.0))
+            .px(px(8.0))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                set_editing_queue_item(ui_cancel.as_ref(), None, cx);
+                cx.notify();
+            }));
+            let editor = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(theme::radius::BTN))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::BORDER_PRIMARY)
+                .child(
+                    div()
+                        .debug_selector(move || format!("q-input-{idx}"))
+                        .flex_1()
+                        .min_w_0()
+                        .child(input_entity),
+                )
+                .child(save.h(px(22.0)).px(px(8.0)))
+                .child(cancel);
+            let notice = superseded.then(|| {
+                components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::BODY,
+                    "This prompt changed while you were editing, so your text wasn't saved. \
+                     Copy it, then cancel and edit the new version.",
+                )
+                .debug_selector(move || format!("q-changed-{idx}"))
+                .px(px(8.0))
+                .py(px(4.0))
+            });
+            list = list.child(editor).children(notice);
             continue;
         }
 
         let text = if entry.held {
             format!("{label} · held")
         } else {
-            label.clone()
+            label
         };
         if strip::is_confirming_removal(&entry.item_id, cx) {
             let confirm = strip::removal_confirmation("q", idx, &entry.item_id, bump, cx);
@@ -227,7 +271,6 @@ pub(super) fn render_queue_section(
         let steer_target = target.clone();
         let steer_item_id = entry.item_id.clone();
         let edit_item_id = entry.item_id.clone();
-        let edit_seed_text = label;
         let ui_edit = ui.cloned();
 
         let mut actions = div().flex_none().flex().flex_row().items_center();
@@ -259,15 +302,24 @@ pub(super) fn render_queue_section(
 
         let edit = strip::queue_action(format!("q-edit-{idx}"), "Edit", bump);
         let edit = if entry.text.as_deref().is_some_and(is_whole_prompt) {
-            edit.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                let edit_key = format!("queue-edit:{edit_item_id}");
+            edit.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                let base = QueueItemBase::of(&s.snapshot, &edit_item_id)
+                    .filter(|base| is_whole_prompt(&base.preview));
+                let Some(base) = base else {
+                    s.push_error_toast("This prompt changed; try again", None, cx);
+                    return;
+                };
                 let input = text_input::input_for(
-                    &edit_key,
+                    &format!("queue-edit:{edit_item_id}"),
                     TextInputConfig::single_line("Edit queued prompt…"),
                     cx,
                 );
-                input.update(cx, |ti, cx| ti.sync_external(&edit_seed_text, cx));
-                set_editing_queue_item(ui_edit.as_ref(), Some(edit_item_id.clone()), cx);
+                input.update(cx, |ti, cx| ti.sync_external(&base.preview, cx));
+                let editing = QueueEditing {
+                    base,
+                    saving: false,
+                };
+                set_editing_queue_item(ui_edit.as_ref(), Some(editing), cx);
                 cx.notify();
             }))
         } else {

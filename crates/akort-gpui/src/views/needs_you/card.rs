@@ -195,28 +195,6 @@ pub(super) fn switch_back_button(
         .into_any_element()
 }
 
-/// Stands in for a request's actions while its answer has no receipt yet.
-pub(crate) fn sending_button(id: String) -> Stateful<Div> {
-    components::disabled_cta(
-        SharedString::from(id.clone()),
-        "Sending…",
-        "Waiting for your answer to be accepted",
-    )
-    .debug_selector(move || id)
-}
-
-/// Why the last answer was refused, shown on the card that is still open.
-pub(crate) fn answer_error(req_id: &str, reason: &str, bump: f32) -> AnyElement {
-    let selector = format!("request-error-{req_id}");
-    components::text(
-        theme::size::CHROME_SMALL + bump,
-        theme::DANGER,
-        format!("Your answer wasn't accepted — {reason}"),
-    )
-    .debug_selector(move || selector)
-    .into_any_element()
-}
-
 pub(super) fn body_text(text: impl Into<SharedString>, bump: f32) -> AnyElement {
     components::text(theme::size::NODE_TITLE + bump, theme::MUTED, text)
         .line_height(px(theme::size::CONVERSATION_LINE + bump))

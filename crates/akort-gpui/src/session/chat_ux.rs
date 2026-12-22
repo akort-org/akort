@@ -1,14 +1,39 @@
 mod submission;
 
-pub(super) use submission::bounded_receipt;
-
-use akort_client::{QueueEdit, SendOptions};
+use akort_client::{ClientError, QueueEdit, Rpc, SendOptions, StoreSnapshot};
 use gpui::{App, Context};
 
 use super::{DesktopSession, interest_live};
 use crate::theme::AgentState;
 use crate::v1;
 use crate::views::agent_chat::delivery::{self, ActiveTurn};
+
+/// The version of a queued prompt that an editor was opened on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueItemBase {
+    pub(crate) item_id: String,
+    pub(crate) revision: u64,
+    pub(crate) preview: String,
+}
+
+impl QueueItemBase {
+    pub(crate) fn of(snapshot: &StoreSnapshot, item_id: &str) -> Option<Self> {
+        let item = snapshot.queue.get(item_id)?;
+        Some(Self {
+            item_id: item_id.to_owned(),
+            revision: item.r#ref.as_ref().map_or(0, |r| r.revision),
+            preview: item.text_preview.clone(),
+        })
+    }
+
+    /// True once `snapshot` holds a later version, or none; an older snapshot proves nothing.
+    pub(crate) fn is_superseded(&self, snapshot: &StoreSnapshot) -> bool {
+        Self::of(snapshot, &self.item_id).is_none_or(|now| {
+            now.revision > self.revision
+                || now.revision == self.revision && now.preview != self.preview
+        })
+    }
+}
 
 impl DesktopSession {
     pub fn agent_for_thread(&self, thread_id: &str) -> Option<&v1::Agent> {
@@ -151,6 +176,33 @@ impl DesktopSession {
         let rpc = self.store.edit_queue(item_id, edit);
         self.run_receipt_with_toast("edit queue", rpc, None, cx, move |session, _, cx| {
             on_accepted(session, cx);
+        });
+    }
+
+    /// Replaces a queued prompt unless it changed since `base`.
+    pub(crate) fn replace_queue_item(
+        &mut self,
+        base: QueueItemBase,
+        text: String,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Option<v1::Receipt>, &mut Context<Self>) + 'static,
+    ) {
+        let store = self.store.clone();
+        let rpc: Rpc<v1::Receipt> = Box::pin(async move {
+            if base.is_superseded(&store.snapshot()) {
+                return Err(ClientError::Conflict(
+                    "this prompt changed; nothing was saved".to_owned(),
+                ));
+            }
+            store
+                .edit_queue(&base.item_id, QueueEdit::Replace(text))
+                .await
+        });
+        self.run_receipt_with_result("edit queue", rpc, cx, move |session, result, cx| {
+            if let Err(message) = &result {
+                session.push_error_toast(message.clone(), None, cx);
+            }
+            on_done(session, result.ok(), cx);
         });
     }
 

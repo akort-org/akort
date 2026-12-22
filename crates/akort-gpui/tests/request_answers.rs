@@ -6,23 +6,23 @@ mod harness;
 #[path = "composer_receipts/refusing_client.rs"]
 mod refusing_client;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use akort_client::shadow::atlas::REQUEST_REFRESH;
+use akort_client::shadow::atlas::{REQUEST_REFRESH, REQUEST_SNAPSHOTS};
 use akort_gpui::session::{DesktopSession, ManagementView, PanelTab};
 use akort_gpui::text_input::{self, TextInputConfig};
+use akort_gpui::v1::{self, ApprovalDecision};
 use gpui::{Modifiers, TestAppContext};
+use tokio::sync::Notify;
 
 use harness::*;
+use refusing_client::NextAnswer;
 
 struct Form {
     h: Harness,
-    refuse: Arc<AtomicBool>,
-}
-
-fn selector(kind: &str) -> &'static str {
-    Box::leak(format!("{kind}-{REQUEST_REFRESH}").into_boxed_str())
+    next: Arc<Mutex<NextAnswer>>,
+    request: &'static str,
 }
 
 fn open(s: &DesktopSession) -> bool {
@@ -31,26 +31,39 @@ fn open(s: &DesktopSession) -> bool {
 
 impl Form {
     fn open(cx: &mut TestAppContext) -> Self {
-        let refuse = Arc::new(AtomicBool::new(false));
+        Self::open_for(cx, REQUEST_REFRESH)
+    }
+
+    fn open_for(cx: &mut TestAppContext, request: &'static str) -> Self {
+        let next = Arc::new(Mutex::new(NextAnswer::Deliver));
         let mut h = open_harness_with(cx, |inner| {
             Arc::new(refusing_client::RefusingClient {
                 inner,
                 refuse_next_edit: Default::default(),
-                refuse_next_answer: refuse.clone(),
+                next_answer: next.clone(),
             })
         });
         h.session
             .update(&mut h.vcx, |s, cx| s.set_tab(PanelTab::NeedsYou, cx));
         h.vcx.run_until_parked();
-        Self { h, refuse }
+        Self { h, next, request }
+    }
+
+    fn next(&self, next: NextAnswer) {
+        *self.next.lock().unwrap() = next;
+    }
+
+    fn selector(&self, kind: &str) -> &'static str {
+        Box::leak(format!("{kind}-{}", self.request).into_boxed_str())
     }
 
     fn shows(&mut self, kind: &str) -> bool {
-        self.h.vcx.debug_bounds(selector(kind)).is_some()
+        self.h.vcx.debug_bounds(self.selector(kind)).is_some()
     }
 
     fn click(&mut self, kind: &str) {
-        let bounds = self.h.vcx.debug_bounds(selector(kind)).expect(kind);
+        let selector = self.selector(kind);
+        let bounds = self.h.vcx.debug_bounds(selector).expect(kind);
         self.h
             .vcx
             .simulate_click(bounds.center(), Modifiers::none());
@@ -63,9 +76,10 @@ impl Form {
     }
 
     fn text(&mut self) -> String {
+        let key = self.selector("needs-you-answer");
         self.h.vcx.update(|_, cx| {
             let config = TextInputConfig::single_line("Type a custom answer…");
-            text_input::input_for(selector("needs-you-answer"), config, cx)
+            text_input::input_for(key, config, cx)
                 .read(cx)
                 .text()
                 .to_owned()
@@ -82,7 +96,7 @@ impl Form {
     fn answering(&self) -> bool {
         self.h
             .session
-            .read_with(&self.h.vcx, |s, _| s.is_answering(REQUEST_REFRESH))
+            .read_with(&self.h.vcx, |s, _| s.is_answering(self.request))
     }
 
     fn error_toasts(&self) -> usize {
@@ -93,7 +107,41 @@ impl Form {
     }
 
     fn settle(&mut self) {
-        pump_until(&mut self.h, |s| !s.is_answering(REQUEST_REFRESH));
+        let request = self.request;
+        pump_until(&mut self.h, |s| !s.is_answering(request));
+        self.pump();
+    }
+
+    /// Lets everything already on its way arrive, the original receipt included.
+    fn pump(&mut self) {
+        for _ in 0..5 {
+            pump_once(&self.h);
+            self.h.vcx.run_until_parked();
+        }
+    }
+
+    fn wait_past_the_deadline(&mut self) {
+        self.pump();
+        self.h.vcx.executor().advance_clock(Duration::from_secs(61));
+        self.h.vcx.run_until_parked();
+    }
+
+    fn answer(&mut self, decision: ApprovalDecision) {
+        let request = self.request;
+        self.h.session.update(&mut self.h.vcx, |s, cx| {
+            let answer = v1::request_answer::Answer::Approval(decision as i32);
+            let answer = v1::RequestAnswer {
+                answer: Some(answer),
+            };
+            s.answer_request(request, answer, cx);
+        });
+        self.h.vcx.run_until_parked();
+    }
+
+    fn told(&self, title: &str) -> bool {
+        self.h.session.read_with(&self.h.vcx, |s, _| {
+            s.toasts.iter().any(|t| t.title == title.to_owned())
+        })
     }
 }
 
@@ -101,7 +149,7 @@ impl Form {
 fn a_refused_custom_answer_keeps_its_text_and_says_why(cx: &mut TestAppContext) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
-    form.refuse.store(true, Ordering::SeqCst);
+    form.next(NextAnswer::Refuse);
     form.h.vcx.simulate_keystrokes("enter");
     assert!(form.answering());
     assert_eq!(form.text(), "Every minute", "kept while waiting");
@@ -143,7 +191,9 @@ fn an_edit_made_while_waiting_survives_an_acceptance(cx: &mut TestAppContext) {
 fn edit_while_waiting(cx: &mut TestAppContext, refused: bool) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
-    form.refuse.store(refused, Ordering::SeqCst);
+    if refused {
+        form.next(NextAnswer::Refuse);
+    }
     form.h.vcx.simulate_keystrokes("enter");
     form.h.vcx.simulate_input(" or so");
     form.settle();
@@ -161,7 +211,7 @@ fn the_recommended_answer_on_home_is_sent_once_and_shows_a_refusal(cx: &mut Test
         s.open_management(Some(ManagementView::Home), cx);
     });
     form.h.vcx.run_until_parked();
-    form.refuse.store(true, Ordering::SeqCst);
+    form.next(NextAnswer::Refuse);
     form.click("home-answer");
     assert!(form.shows("home-sending") && !form.shows("home-answer"));
     form.settle();
@@ -173,4 +223,76 @@ fn the_recommended_answer_on_home_is_sent_once_and_shows_a_refusal(cx: &mut Test
     form.settle();
     assert_eq!(form.sent(), 1);
     assert!(!form.h.session.read_with(&form.h.vcx, |s, _| open(s)));
+}
+
+#[gpui::test]
+fn a_late_allow_stands_and_no_deny_can_follow_it(cx: &mut TestAppContext) {
+    let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
+    let release = Arc::new(Notify::new());
+    form.next(NextAnswer::Hold(release.clone()));
+    form.click("inbox-card");
+    form.h.vcx.simulate_keystrokes("ctrl-enter");
+    assert!(form.answering() && !form.shows("request-no-reply"));
+    form.wait_past_the_deadline();
+    assert!(form.shows("request-no-reply") && form.shows("request-sending"));
+    assert!(!form.shows("request-error"), "a deadline is not a refusal");
+    assert_eq!(form.error_toasts(), 0);
+
+    form.answer(ApprovalDecision::Deny);
+    form.h.vcx.simulate_keystrokes("ctrl-enter");
+    release.notify_one();
+    form.settle();
+    assert_eq!(form.sent(), 1);
+    assert!(form.shows("request-outcome") && !form.shows("inbox-card"));
+    assert!(form.told("Allowed"));
+}
+
+#[gpui::test]
+fn a_resolved_request_settles_an_answer_without_a_receipt(cx: &mut TestAppContext) {
+    let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
+    form.next(NextAnswer::Mute);
+    form.answer(ApprovalDecision::Deny);
+    form.settle();
+    assert!(!form.shows("inbox-card"));
+    assert_eq!((form.sent(), form.error_toasts()), (1, 0));
+}
+
+#[gpui::test]
+fn a_lost_answer_can_be_sent_again_once_the_request_is_seen_open(cx: &mut TestAppContext) {
+    let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
+    form.next(NextAnswer::Lose);
+    form.answer(ApprovalDecision::Deny);
+    form.settle();
+    assert_eq!(form.sent(), 0);
+    assert!(form.shows("request-still-open") && !form.shows("request-error"));
+    assert_eq!(form.error_toasts(), 0);
+
+    form.click("request-send-again");
+    form.settle();
+    assert_eq!(form.sent(), 1);
+    assert!(!form.shows("inbox-card"));
+    let recorded = form.h.session.read_with(&form.h.vcx, |s, _| {
+        let resolution = s.snapshot.requests[REQUEST_SNAPSHOTS].resolution.clone();
+        resolution.and_then(|r| r.answer).and_then(|a| a.answer)
+    });
+    let denied = v1::request_answer::Answer::Approval(ApprovalDecision::Deny as i32);
+    assert_eq!(recorded, Some(denied));
+}
+
+#[gpui::test]
+fn another_answer_recorded_first_is_reported_as_it_is(cx: &mut TestAppContext) {
+    let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
+    form.next(NextAnswer::Hold(Arc::new(Notify::new())));
+    form.answer(ApprovalDecision::AllowOnce);
+    form.pump();
+    let elsewhere = form.h.session.read_with(&form.h.vcx, |s, _| {
+        let answer = v1::request_answer::Answer::Approval(ApprovalDecision::Deny as i32);
+        let answer = v1::RequestAnswer {
+            answer: Some(answer),
+        };
+        s.store.answer_request(REQUEST_SNAPSHOTS, answer)
+    });
+    form.h.rt.block_on(elsewhere).expect("denied elsewhere");
+    form.settle();
+    assert!(form.told("Denied") && form.shows("request-outcome"));
 }
