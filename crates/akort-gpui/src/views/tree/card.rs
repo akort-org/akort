@@ -181,6 +181,7 @@ fn render_card_body(
     };
 
     card = card
+        .debug_selector(|| format!("tree-card-{agent_id}"))
         .flex()
         .flex_col()
         .bg(fill)

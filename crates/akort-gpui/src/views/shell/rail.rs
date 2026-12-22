@@ -22,6 +22,8 @@ pub(super) fn render_rail(
     shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Rail);
     if layout.folded {
         return render_folded_rail(session, cx);
     }

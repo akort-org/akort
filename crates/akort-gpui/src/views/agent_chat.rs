@@ -310,6 +310,11 @@ fn cmp_transcript_items(a: &v1::TranscriptItem, b: &v1::TranscriptItem) -> Order
 }
 
 fn ordered_thread_transcript_keys(snapshot: &StoreSnapshot, thread_id: &str) -> Vec<String> {
+    #[cfg(test)]
+    crate::views::scale_counters::visited(
+        crate::views::scale_counters::Surface::AgentChat,
+        snapshot.transcript.len(),
+    );
     let mut entries: Vec<(&String, &v1::TranscriptItem)> = snapshot
         .transcript
         .iter()
@@ -681,6 +686,8 @@ fn render_transcript(
             let Some(item) = session.snapshot.transcript.get(key) else {
                 continue;
             };
+            #[cfg(test)]
+            crate::views::scale_counters::built(crate::views::scale_counters::Surface::AgentChat);
             let idx = window.start_index + offset;
             let item_id = item
                 .r#ref

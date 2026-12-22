@@ -29,7 +29,13 @@ pub(super) fn transcript_item<'a>(
     key: &str,
 ) -> Option<&'a v1::TranscriptItem> {
     #[cfg(test)]
-    ITEM_LOOKUPS.with(|count| count.set(count.get() + 1));
+    {
+        ITEM_LOOKUPS.with(|count| count.set(count.get() + 1));
+        crate::views::scale_counters::visited(
+            crate::views::scale_counters::Surface::Coordinator,
+            1,
+        );
+    }
     snapshot.transcript.get(key)
 }
 

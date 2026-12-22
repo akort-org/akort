@@ -91,6 +91,10 @@ pub fn render_home(
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    let _reader = crate::views::scale_counters::project_list_read_by(
+        crate::views::scale_counters::Surface::Home,
+    );
     let bump = layout.type_bump;
     let two_column = is_two_column(layout);
     let groups = grouped_projects(session, false).active;

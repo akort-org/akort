@@ -167,6 +167,7 @@ pub(super) fn render_live_conversation(
         #[cfg(test)]
         {
             cx.default_global::<LiveConversations>().rows_built += 1;
+            crate::views::scale_counters::built(crate::views::scale_counters::Surface::Coordinator);
         }
         let scope = ThreadScope {
             session,

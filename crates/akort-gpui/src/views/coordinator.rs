@@ -166,6 +166,11 @@ fn cached_thread_item_keys(
     if let Some(keys) = cache.threads.get(thread_id) {
         return Arc::clone(keys);
     }
+    #[cfg(test)]
+    crate::views::scale_counters::visited(
+        crate::views::scale_counters::Surface::Coordinator,
+        snapshot.transcript.len(),
+    );
     let keys: Arc<Vec<String>> = Arc::new(
         snapshot
             .transcript
@@ -218,6 +223,8 @@ pub fn render_coordinator_with_state(
     ui: Option<&Entity<CoordinatorUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Chat);
     agent_chat::media::begin_media_frame(cx);
     agent_chat::rich_text::begin_rich_text_frame(cx);
     let bump = layout.type_bump;

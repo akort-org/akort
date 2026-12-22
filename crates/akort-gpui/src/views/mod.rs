@@ -17,6 +17,12 @@ pub mod popout;
 pub mod project_settings;
 pub mod prs;
 pub mod routing;
+#[cfg(test)]
+pub(crate) mod scale_counters;
+#[cfg(test)]
+pub(crate) mod scale_support;
+#[cfg(test)]
+mod scale_tests;
 pub(crate) mod scan_slot;
 pub mod schedules;
 pub mod settings;

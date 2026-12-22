@@ -28,6 +28,8 @@ pub(super) fn render_chrome(
     shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Header);
     let bump = layout.type_bump;
     let mut left = div()
         .debug_selector(|| "chrome-left".to_owned())

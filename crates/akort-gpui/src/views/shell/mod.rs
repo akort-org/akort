@@ -432,6 +432,8 @@ fn render_panel(
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Panel);
     if let Some(target) = &session.inline_agent {
         return agent_chat::render_agent_chat(
             session,

@@ -206,6 +206,8 @@ fn group_env_id(session: &DesktopSession, missions: &[(String, String)], fallbac
 pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> GroupedProjects {
     let mut meta: BTreeMap<String, ProjectMeta> = BTreeMap::new();
     for project in session.all_projects() {
+        #[cfg(test)]
+        crate::views::scale_counters::project_list_visited();
         let Some(r) = project.r#ref.as_ref().filter(|r| !r.id.trim().is_empty()) else {
             continue;
         };
@@ -231,6 +233,8 @@ pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> GroupedP
     let mut by_project: BTreeMap<String, Vec<(String, String)>> =
         meta.keys().map(|pid| (pid.clone(), Vec::new())).collect();
     for (id, m) in session.snapshot.missions.iter() {
+        #[cfg(test)]
+        crate::views::scale_counters::project_list_visited();
         if m.archived
             || (active_only && !mission_is_active(session, id) && id != &session.active_mission_id)
         {
@@ -369,6 +373,8 @@ fn render_mission_row(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Sidebar);
     let active = id == session.active_mission_id && !session.full_page_open();
     let summary = mission_status_summary(session, &id, env_id);
     let count = open_agent_count(session, &id);
@@ -429,6 +435,8 @@ fn render_project_group(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Sidebar);
     let collapsed = collapsed_projects.contains(&group.id);
     let favicon = resolve_project_favicon(&group, session, cx);
     let icon_tile = render_project_icon(&group.name, group.settings.as_ref(), favicon, 20.0);

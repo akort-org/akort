@@ -169,6 +169,8 @@ pub(super) fn render_status(
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Status);
     let bump = layout.type_bump;
     let snapshot = &session.snapshot;
     let host = snapshot.environments.get(&snapshot.environment_id);

@@ -58,6 +58,11 @@ fn splice_rows(list: &ListState, old: &[LiveRow], new: &[LiveRow]) {
         .take(shared - prefix)
         .take_while(|(a, b)| a == b)
         .count();
+    #[cfg(test)]
+    crate::views::scale_counters::visited(
+        crate::views::scale_counters::Surface::Coordinator,
+        prefix + suffix,
+    );
     let replaced = prefix..old.len() - suffix;
     if replaced.is_empty() && old.len() == new.len() {
         return;
@@ -110,6 +115,11 @@ impl LiveConversations {
             splice_rows(&scroll.list, &scroll.rows, rows);
             // Any row may have changed height, and offscreen heights are cached.
             scroll.list.remeasure_items(0..rows.len());
+            #[cfg(test)]
+            crate::views::scale_counters::visited(
+                crate::views::scale_counters::Surface::Coordinator,
+                rows.len(),
+            );
             scroll.rows = Arc::clone(rows);
         }
         if scroll.bump != bump {

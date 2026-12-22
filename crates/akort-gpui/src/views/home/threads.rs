@@ -189,6 +189,8 @@ fn render_project(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Home);
     let favicon = resolve_project_favicon(&group, session, cx);
     let count = group.missions.len();
     let local = group.env_id.is_empty() || group.env_id == session.snapshot.environment_id;
@@ -302,6 +304,8 @@ fn render_thread(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Stateful<Div> {
+    #[cfg(test)]
+    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Home);
     let counts = session
         .snapshot
         .missions

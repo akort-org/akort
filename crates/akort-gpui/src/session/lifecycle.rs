@@ -34,9 +34,7 @@ impl DesktopSession {
             while changes.changed().await.is_ok() {
                 let next = listener_store.snapshot();
                 let alive = this.update(cx, |session, cx| {
-                    if session.apply_store_snapshot(next, cx) {
-                        cx.notify();
-                    }
+                    session.receive_store_snapshot(next, cx);
                 });
                 if alive.is_err() {
                     break;
@@ -215,6 +213,23 @@ impl DesktopSession {
             self.dev_mode = dev;
             cx.notify();
         }
+    }
+
+    /// Folds a published store revision in and tells every observer, unless it changes nothing.
+    pub(crate) fn receive_store_snapshot(
+        &mut self,
+        next: Arc<StoreSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_store_snapshot(next, cx) {
+            cx.notify();
+        }
+    }
+
+    /// Stops following the store, so a test's snapshots are not replaced by the store's own.
+    #[cfg(test)]
+    pub(crate) fn detach_store_feed(&mut self) {
+        self._store_listener = gpui::Task::ready(());
     }
 
     pub(super) fn apply_store_snapshot(

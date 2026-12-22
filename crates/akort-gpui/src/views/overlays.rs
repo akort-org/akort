@@ -286,6 +286,8 @@ pub fn render_overlays_for_window(
     palette_focus: Option<&FocusHandle>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Overlays);
     let mut layers = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
     let mut any = false;
 

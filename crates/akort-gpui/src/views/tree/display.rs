@@ -31,6 +31,11 @@ fn build_facts(
     transcript: &BTreeMap<String, v1::TranscriptItem>,
     usage: &BTreeMap<String, v1::UsageSample>,
 ) -> HashMap<String, AgentFacts> {
+    #[cfg(test)]
+    crate::views::scale_counters::visited(
+        crate::views::scale_counters::Surface::Tree,
+        transcript.len(),
+    );
     let mut facts: HashMap<String, AgentFacts> = HashMap::new();
     let mut by_thread: HashMap<&str, &str> = HashMap::new();
     for (id, agent) in agents {
