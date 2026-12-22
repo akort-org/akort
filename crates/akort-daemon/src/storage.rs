@@ -20,7 +20,7 @@ mod tx;
 mod update_resume;
 mod writer;
 
-pub use events::{change_identity, read_events};
+pub use events::{EventPage, LogBounds, LoggedEvent, change_identity, log_bounds, read_events};
 pub use flush::CommitBatch;
 pub use grants::{
     LaneCompletionWitness, ThreadReadGrant, active_thread_read_grant, insert_thread_read_grant,
@@ -50,6 +50,7 @@ pub use update_resume::{
 };
 pub use writer::{Accepted, CommandEnvelope, Decision};
 
+pub(crate) use events::with_coherent_snapshot;
 pub(crate) use flush::blob_payload;
 #[cfg(test)]
 pub(crate) use migrations::migrate_probed;

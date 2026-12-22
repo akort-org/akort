@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::source::{Fingerprint, SourceKind};
 use crate::error::{DaemonError, Rejection, issue, not_found, revision_conflict};
 use crate::paging::ReadCut;
+use crate::storage::{log_bounds, with_coherent_snapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -310,39 +311,15 @@ pub(super) fn copied_item_paths_for_source(
     .collect())
 }
 
-/// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, `MAX(cursor)`) inside the active snapshot.
+/// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, head) inside the active snapshot.
 fn read_cut_in_snapshot(sql: &Connection) -> Result<ReadCut, DaemonError> {
     let (env, epoch): (String, String) = sql.query_row(
         "SELECT environment_id, stream_epoch FROM environment WHERE singleton = 1",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let head: i64 = sql.query_row(
-        "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
-        params![env, epoch],
-        |row| row.get(0),
-    )?;
-    Ok(ReadCut {
-        env,
-        epoch,
-        head: u64::try_from(head).unwrap_or(0),
-    })
-}
-
-/// Runs `read` inside a single SQLite read transaction when `sql` is in autocommit mode, or
-/// directly on `sql` when the caller already holds an open read transaction.
-fn with_coherent_snapshot<R>(
-    sql: &Connection,
-    read: impl FnOnce(&Connection) -> Result<R, DaemonError>,
-) -> Result<R, DaemonError> {
-    if sql.is_autocommit() {
-        let tx = sql.unchecked_transaction()?;
-        let out = read(&tx);
-        let _ = tx.rollback();
-        out
-    } else {
-        read(sql)
-    }
+    let head = log_bounds(sql, &env, &epoch)?.head;
+    Ok(ReadCut { env, epoch, head })
 }
 
 fn manifests_in_tx(

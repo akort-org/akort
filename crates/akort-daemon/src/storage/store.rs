@@ -8,9 +8,10 @@ use std::thread::JoinHandle;
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
+use super::events::log_bounds;
 use super::flush::CommitBatch;
 use super::migrations::{configure, migrate};
 use super::open::{DATABASE_FILE, OpenOptions, PreflightStore, StoreRuntime, load_state};
@@ -90,11 +91,7 @@ impl Store {
             });
         }
         let head = match &existing {
-            Some((env, epoch)) => conn.query_row(
-                "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
-                params![env, epoch],
-                |row| row.get::<_, i64>(0),
-            )? as u64,
+            Some((env, epoch)) => log_bounds(&conn, env, epoch)?.head,
             None => 0,
         };
         let state = load_state(&conn)?;

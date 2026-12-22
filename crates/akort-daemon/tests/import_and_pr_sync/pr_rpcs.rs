@@ -2813,6 +2813,9 @@ async fn owner_and_device_attachments_are_readable_by_the_mission_only_and_emit_
         })
         .await
         .expect("read events");
+    let akort_daemon::storage::EventPage::Events(events) = events else {
+        panic!("nothing was pruned: {events:?}");
+    };
     for (item_id, artifact_id, size) in
         [(&owner_item, &owner_id, 11), (&device_item, &device_id, 12)]
     {

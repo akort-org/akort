@@ -22,6 +22,7 @@ mod account_fences;
 mod account_rows;
 mod bindings;
 mod caps;
+mod event_reads;
 mod event_usage;
 mod grants;
 mod guardrail_rows;

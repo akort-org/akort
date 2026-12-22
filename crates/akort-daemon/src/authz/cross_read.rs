@@ -1023,16 +1023,8 @@ pub(crate) fn read_cut_from_sql(sql: &rusqlite::Connection) -> Result<ReadCut, D
             head: 0,
         });
     };
-    let head: i64 = sql.query_row(
-        "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
-        rusqlite::params![&env, &epoch],
-        |row| row.get(0),
-    )?;
-    Ok(ReadCut {
-        env,
-        epoch,
-        head: head.max(0) as u64,
-    })
+    let head = crate::storage::log_bounds(sql, &env, &epoch)?.head;
+    Ok(ReadCut { env, epoch, head })
 }
 
 fn paging_status_to_daemon_error(status: Status) -> DaemonError {

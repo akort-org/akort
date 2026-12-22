@@ -25,7 +25,7 @@ use crate::mesh::read_auth::{
 };
 use crate::mesh::{BootClock, ConnCtx, Scope};
 use crate::state::DaemonState;
-use crate::storage::{change_identity, read_events};
+use crate::storage::{EventPage, change_identity, read_events};
 
 mod imports;
 
@@ -1015,8 +1015,14 @@ async fn serve_interest(
             .read_sql(move |conn| read_events(conn, &env, &epoch, after, head, REPLAY_PAGE))
             .await;
         let events = match page {
-            Ok(events) if !events.is_empty() => events,
-            _ => {
+            Ok(EventPage::Events(events)) if !events.is_empty() => events,
+            unavailable => {
+                tracing::warn!(
+                    after,
+                    head,
+                    ?unavailable,
+                    "event replay unavailable; the client must reload"
+                );
                 let _ = out.frame(gap(last, head, "replay_unavailable")).await;
                 return;
             }

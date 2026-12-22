@@ -38,6 +38,64 @@ pub fn change_identity(change: &Change) -> (String, String) {
     (kind.to_owned(), id)
 }
 
+/// One logged event with its cursor; the scope is `None` on events older than migration 0003.
+pub type LoggedEvent = (u64, v1::Event, Option<EventScope>);
+
+/// What one snapshot of `event_log` still answers for one stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogBounds {
+    /// The highest cursor ever committed, even if its event is gone.
+    pub head: u64,
+    /// The highest cursor retention deleted, 0 when it deleted none.
+    pub pruned_through: u64,
+}
+
+/// A ranged read of `event_log`.
+#[derive(Debug)]
+pub enum EventPage {
+    /// Events past the asked cursor, up to this one, are gone: the reader must reload state instead.
+    Pruned { pruned_through: u64 },
+    /// Every event still logged in the range, in cursor order; a cursor missing here was never logged.
+    Events(Vec<LoggedEvent>),
+}
+
+const BOUNDS: &str = "SELECT
+     (SELECT MAX(cursor) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2),
+     (SELECT pruned_through FROM event_log_floor WHERE environment_id = ?1 AND stream_epoch = ?2)";
+
+/// The only read of the head: one statement, so both bounds come from one snapshot.
+pub fn log_bounds(conn: &Connection, env: &str, epoch: &str) -> Result<LogBounds, DaemonError> {
+    let (newest, pruned_through): (Option<i64>, Option<i64>) = conn
+        .prepare_cached(BOUNDS)?
+        .query_row([env, epoch], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let cursor = |value: Option<i64>| {
+        let value = value.unwrap_or(0);
+        u64::try_from(value)
+            .map_err(|_| DaemonError::Corrupt(format!("event log cursor {value} is negative")))
+    };
+    let pruned_through = cursor(pruned_through)?;
+    Ok(LogBounds {
+        head: cursor(newest)?.max(pruned_through),
+        pruned_through,
+    })
+}
+
+/// Runs `read` on one snapshot: the caller's open transaction, or a read transaction of its own.
+pub(crate) fn with_coherent_snapshot<R>(
+    sql: &Connection,
+    read: impl FnOnce(&Connection) -> Result<R, DaemonError>,
+) -> Result<R, DaemonError> {
+    if sql.is_autocommit() {
+        let tx = sql.unchecked_transaction()?;
+        let out = read(&tx);
+        let _ = tx.rollback();
+        out
+    } else {
+        read(sql)
+    }
+}
+
+/// Up to `limit` events in `(after, through]`, or [`EventPage::Pruned`] when some past `after` were deleted.
 pub fn read_events(
     conn: &Connection,
     env: &str,
@@ -45,7 +103,24 @@ pub fn read_events(
     after: u64,
     through: u64,
     limit: usize,
-) -> Result<Vec<(u64, v1::Event, Option<EventScope>)>, DaemonError> {
+) -> Result<EventPage, DaemonError> {
+    with_coherent_snapshot(conn, |conn| {
+        let LogBounds { pruned_through, .. } = log_bounds(conn, env, epoch)?;
+        if after < pruned_through {
+            return Ok(EventPage::Pruned { pruned_through });
+        }
+        logged_events(conn, env, epoch, after, through, limit).map(EventPage::Events)
+    })
+}
+
+fn logged_events(
+    conn: &Connection,
+    env: &str,
+    epoch: &str,
+    after: u64,
+    through: u64,
+    limit: usize,
+) -> Result<Vec<LoggedEvent>, DaemonError> {
     let mut stmt = conn.prepare(
         "SELECT cursor, body, scope FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2 AND cursor > ?3 AND cursor <= ?4 ORDER BY cursor LIMIT ?5",
     )?;
