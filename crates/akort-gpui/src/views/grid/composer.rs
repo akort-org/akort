@@ -1,6 +1,8 @@
 //! Message box at the foot of a pane.
 
 use super::*;
+use crate::session::SubmissionStatus;
+use crate::views::agent_chat::delivery;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_composer(
@@ -14,24 +16,43 @@ pub(super) fn render_composer(
 ) -> gpui::Stateful<gpui::Div> {
     let input = ensure_pane_input(session, detached, mission_id, &pane.id, &pane.thread_id, cx);
     if focused {
-        focused_composer(mission_id, detached, &pane.id, input, cx)
+        focused_composer(session, mission_id, detached, pane, input, cx)
     } else {
         resting_composer(mission_id, detached, &pane.id, input, bump, cx)
     }
 }
 
 fn focused_composer(
+    session: &DesktopSession,
     mission_id: &str,
     detached: bool,
-    agent_id: &str,
+    pane: &PaneModel,
     input: Entity<TextInput>,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<gpui::Div> {
+    let agent_id = pane.id.as_str();
     let draft_empty = !can_submit_pane_draft(input.read(cx).text());
+    let submission = session.submission_status(&pane.thread_id, cx);
+    let steer_block = match submission {
+        Some(status) => Some(status.label()),
+        None => session.pane_steer_block(agent_id, &pane.thread_id),
+    };
     let queue_id = SharedString::from(format!("grid-queue-{agent_id}"));
     let steer_btn_id = SharedString::from(format!("grid-steer-{agent_id}"));
 
-    let send_btn = if draft_empty {
+    let send_btn = if submission == Some(SubmissionStatus::Sending) {
+        components::disabled_cta(queue_id, "Queue", SubmissionStatus::Sending.label())
+            .into_any_element()
+    } else if submission == Some(SubmissionStatus::AwaitingReply) {
+        let retry_thread = pane.thread_id.clone();
+        components::primary_button(queue_id, "Retry")
+            .tooltip(components::text_tooltip(delivery::RETRY_HINT))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                s.retry_unanswered(&retry_thread, cx);
+            }))
+            .into_any_element()
+    } else if draft_empty {
         components::disabled_cta(queue_id, "Queue", "Type a message to send or queue")
             .into_any_element()
     } else {
@@ -50,7 +71,9 @@ fn focused_composer(
             .into_any_element()
     };
 
-    let steer_btn = if draft_empty {
+    let steer_btn = if let Some(reason) = steer_block {
+        components::disabled_cta(steer_btn_id, "Steer", reason).into_any_element()
+    } else if draft_empty {
         components::disabled_cta(steer_btn_id, "Steer", "Type a message to steer this agent")
             .into_any_element()
     } else {
@@ -106,6 +129,10 @@ fn focused_composer(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .children(
+                            (submission == Some(SubmissionStatus::AwaitingReply))
+                                .then(delivery::render_awaiting_reply),
+                        )
                         .child(steer_btn)
                         .child(send_btn),
                 ),

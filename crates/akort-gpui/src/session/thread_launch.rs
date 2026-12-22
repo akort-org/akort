@@ -43,6 +43,7 @@ pub(super) struct LaunchOrigin {
 impl DesktopSession {
     pub(super) fn note_navigation(&mut self) {
         self.navigation_gen = self.navigation_gen.wrapping_add(1);
+        self.release_grid_turns(&None);
     }
 
     pub(super) fn launch_origin(&self) -> LaunchOrigin {

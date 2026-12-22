@@ -4,10 +4,11 @@
 #[allow(dead_code)]
 mod harness;
 #[path = "composer_receipts/refusing_client.rs"]
+#[allow(dead_code)]
 mod refusing_client;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use akort_client::shadow::atlas::REQUEST_REFRESH;
 use akort_gpui::session::{DesktopSession, ManagementView, PanelTab};
@@ -18,7 +19,7 @@ use harness::*;
 
 struct Form {
     h: Harness,
-    refuse: Arc<AtomicBool>,
+    faults: Arc<refusing_client::Faults>,
 }
 
 fn selector(kind: &str) -> &'static str {
@@ -31,18 +32,18 @@ fn open(s: &DesktopSession) -> bool {
 
 impl Form {
     fn open(cx: &mut TestAppContext) -> Self {
-        let refuse = Arc::new(AtomicBool::new(false));
+        let faults = Arc::new(refusing_client::Faults::default());
+        let shared = faults.clone();
         let mut h = open_harness_with(cx, |inner| {
             Arc::new(refusing_client::RefusingClient {
                 inner,
-                refuse_next_edit: Default::default(),
-                refuse_next_answer: refuse.clone(),
+                faults: shared,
             })
         });
         h.session
             .update(&mut h.vcx, |s, cx| s.set_tab(PanelTab::NeedsYou, cx));
         h.vcx.run_until_parked();
-        Self { h, refuse }
+        Self { h, faults }
     }
 
     fn shows(&mut self, kind: &str) -> bool {
@@ -101,7 +102,7 @@ impl Form {
 fn a_refused_custom_answer_keeps_its_text_and_says_why(cx: &mut TestAppContext) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
-    form.refuse.store(true, Ordering::SeqCst);
+    form.faults.refuse_next_answer.store(true, Ordering::SeqCst);
     form.h.vcx.simulate_keystrokes("enter");
     assert!(form.answering());
     assert_eq!(form.text(), "Every minute", "kept while waiting");
@@ -143,7 +144,9 @@ fn an_edit_made_while_waiting_survives_an_acceptance(cx: &mut TestAppContext) {
 fn edit_while_waiting(cx: &mut TestAppContext, refused: bool) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
-    form.refuse.store(refused, Ordering::SeqCst);
+    form.faults
+        .refuse_next_answer
+        .store(refused, Ordering::SeqCst);
     form.h.vcx.simulate_keystrokes("enter");
     form.h.vcx.simulate_input(" or so");
     form.settle();
@@ -161,7 +164,7 @@ fn the_recommended_answer_on_home_is_sent_once_and_shows_a_refusal(cx: &mut Test
         s.open_management(Some(ManagementView::Home), cx);
     });
     form.h.vcx.run_until_parked();
-    form.refuse.store(true, Ordering::SeqCst);
+    form.faults.refuse_next_answer.store(true, Ordering::SeqCst);
     form.click("home-answer");
     assert!(form.shows("home-sending") && !form.shows("home-answer"));
     form.settle();

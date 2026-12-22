@@ -4,7 +4,7 @@ use gpui::{Div, Entity, Stateful};
 
 use super::verification::owned_lane;
 use super::*;
-use crate::session::AgentRouteView;
+use crate::session::{AgentRouteView, SubmissionStatus};
 use crate::text_input::TextInput;
 use crate::theme::radius;
 
@@ -167,6 +167,7 @@ pub(crate) fn send_button(
             .child("Send"),
     };
     button
+        .debug_selector(|| id.to_owned())
         .flex_none()
         .h(px(CONTROL_H))
         .px(px(14.0))
@@ -210,17 +211,30 @@ pub(crate) fn stop_button(id: &'static str, spec: StopButtonSpec, bump: f32) -> 
         .child(spec.label)
 }
 
-/// The mode control for a running turn; Send performs the mode it shows.
+/// What Send says and does while the last message of its thread has no reply yet.
+pub(crate) fn unanswered(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    cx: &App,
+) -> Option<&'static str> {
+    (session.submission_status(&target.thread_id, cx) == Some(SubmissionStatus::AwaitingReply))
+        .then_some(delivery::RETRY_HINT)
+}
+
+/// The mode control for a running turn, replaced by the waiting notice while a message has no reply.
 pub(crate) fn mode_control(
     session: &DesktopSession,
     target: &AgentTarget,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
+    if unanswered(session, target, cx).is_some() {
+        return Some(delivery::render_awaiting_reply().into_any_element());
+    }
     let thread_id = target.thread_id.clone();
     let entity = cx.entity();
     delivery::render_delivery_mode_pills(
         &target.thread_id,
-        session.is_thread_running(&target.thread_id),
+        &session.turn_state(&target.thread_id),
         session.delivery_mode(&target.thread_id, cx),
         session.composer_steer_native,
         move |mode, _, cx| {

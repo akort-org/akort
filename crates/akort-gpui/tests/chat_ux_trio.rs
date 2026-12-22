@@ -7,7 +7,9 @@ mod harness;
 use std::sync::Arc;
 
 use akort_client::SendOptions;
-use akort_client::shadow::atlas::{AGENT_EVENTS, AGENT_PR_WATCH, MISSION_LIVE, THREAD_COORDINATOR};
+use akort_client::shadow::atlas::{
+    AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_PR_WATCH, MISSION_LIVE, THREAD_COORDINATOR,
+};
 use akort_gpui::session::DesktopSession;
 use akort_gpui::v1;
 use akort_gpui::v1::SendDeliveryMode as Mode;
@@ -234,7 +236,8 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
 #[gpui::test]
 fn running_turn_delivery_mode_pills_dispatch_and_clear_steer_rejection(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
-    let target = open_inline(&mut h, AGENT_EVENTS);
+    let target = open_inline(&mut h, AGENT_MAP_VIEW);
+    pump_until(&mut h, |s| s.known_turn(&target.thread_id).is_some());
     assert!(
         h.session
             .read_with(&h.vcx, |s, _| s.is_thread_running(&target.thread_id))
@@ -243,16 +246,20 @@ fn running_turn_delivery_mode_pills_dispatch_and_clear_steer_rejection(cx: &mut 
         assert_eq!(s.delivery_mode(&target.thread_id, cx), Mode::Queue);
     });
     h.vcx.update(|_, _| {
-        let pills = |running| {
+        let turn = delivery::TurnState::Running(delivery::ActiveTurn {
+            agent_id: target.agent_id.clone(),
+            turn_id: "turn-1".into(),
+        });
+        let pills = |turn: &delivery::TurnState| {
             delivery::render_delivery_mode_pills(
                 &target.thread_id,
-                running,
+                turn,
                 Mode::Queue,
                 true,
                 |_, _, _| {},
             )
         };
-        assert!(pills(true).is_some() && pills(false).is_none());
+        assert!(pills(&turn).is_some() && pills(&delivery::TurnState::Idle).is_none());
     });
     assert_eq!(
         set_mode(&mut h, &target.thread_id, Mode::Steer),
@@ -507,7 +514,8 @@ fn selectable_text_links_rich_blocks_coordinator_and_steer_citations(cx: &mut Te
         )
     });
 
-    let running = open_inline(&mut h, AGENT_EVENTS);
+    let running = open_inline(&mut h, AGENT_MAP_VIEW);
+    pump_until(&mut h, |s| s.known_turn(&running.thread_id).is_some());
     attach_quote(&mut h, &running.thread_id, "m-ev", "steer quote");
     set_draft(&mut h, &running.thread_id, "/clear steer attempt");
     send_inline(&mut h, &running, "/clear steer attempt", true);
@@ -549,10 +557,9 @@ fn selectable_text_links_rich_blocks_coordinator_and_steer_citations(cx: &mut Te
 #[gpui::test]
 fn restart_and_steer_toggle_dispatches_steer_or_restart(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
-    let (running, idle) = (
-        open_inline(&mut h, AGENT_EVENTS),
-        open_inline(&mut h, AGENT_PR_WATCH),
-    );
+    let idle = open_inline(&mut h, AGENT_PR_WATCH);
+    let running = open_inline(&mut h, AGENT_MAP_VIEW);
+    pump_until(&mut h, |s| s.known_turn(&running.thread_id).is_some());
     let (rt, it) = (&running.thread_id, &idle.thread_id);
     let mode = |h: &Harness| h.session.read_with(&h.vcx, |s, _| s.steer_delivery_mode());
 
@@ -587,6 +594,8 @@ fn restart_and_steer_toggle_dispatches_steer_or_restart(cx: &mut TestAppContext)
     send_inline(&mut h, &coord, "/clear Coordinator restart steer", true);
     pump_text(&mut h, THREAD_COORDINATOR, "Coordinator restart steer");
     assert!(markers(&h, THREAD_COORDINATOR) > cm0);
+    open_inline(&mut h, AGENT_PR_WATCH);
+    pump_until(&mut h, |s| s.is_active_transcript_ready());
     send_inline(&mut h, &idle, "Idle restart steer succeeds", true);
     pump_text(&mut h, it, "Idle restart steer succeeds");
 }
@@ -634,7 +643,8 @@ fn in_flight_attachment_and_comment_edits_preserve_citations(cx: &mut TestAppCon
 #[gpui::test]
 fn steer_mode_refuses_attachments_from_send_and_shortcut(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
-    let target = open_inline(&mut h, AGENT_EVENTS);
+    let target = open_inline(&mut h, AGENT_MAP_VIEW);
+    pump_until(&mut h, |s| s.known_turn(&target.thread_id).is_some());
     h.vcx.update(|_, cx| {
         let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
         stage_pasted_image(&target.thread_id, &png, cx).expect("stage png");
