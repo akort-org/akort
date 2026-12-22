@@ -18,7 +18,9 @@ mod agent;
 mod chat_ux;
 mod home;
 mod layers;
+mod pr_guides;
 mod projects;
+mod schedules;
 mod thread_launch;
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
@@ -34,6 +36,8 @@ pub use agent::{
 };
 #[cfg(test)]
 pub(crate) use home::OWNER_REQUEST_READS;
+pub use pr_guides::GuideLoad;
+pub use schedules::SchedulesUi;
 pub use thread_launch::ThreadLaunch;
 
 use crate::theme::AgentState;
@@ -486,6 +490,8 @@ pub struct DesktopSession {
     pub schedule_form_draft_gen: u64,
     pub schedule_form_error: Option<String>,
     pub schedule_busy_ids: HashSet<String>,
+    pub schedules_ui: SchedulesUi,
+    pr_guide_fetches: pr_guides::GuideFetches,
     pub selected_agent_id: Option<String>,
     pub inline_agent: Option<AgentTarget>,
     pub inline_transcript_interest: Option<String>,
@@ -664,6 +670,8 @@ impl DesktopSession {
             schedule_form_draft_gen: 0,
             schedule_form_error: None,
             schedule_busy_ids: HashSet::new(),
+            schedules_ui: SchedulesUi::default(),
+            pr_guide_fetches: pr_guides::GuideFetches::default(),
             selected_agent_id: None,
             inline_agent: None,
             inline_transcript_interest: None,
@@ -4136,242 +4144,6 @@ impl DesktopSession {
         self.run_account_source_receipt("launch local account login", rpc, cx);
     }
 
-    pub fn scheduled_tasks_live_synced(&self) -> bool {
-        settled(&self.snapshot) && !self.snapshot.stale.contains("scheduled_tasks")
-    }
-
-    fn refresh_scheduled_tasks_if_needed(&mut self, cx: &mut Context<Self>) {
-        if !self.scheduled_tasks_live_synced() {
-            self.refresh_scheduled_tasks(None, cx);
-        }
-    }
-
-    pub fn refresh_scheduled_tasks(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
-        let rpc = self.store.refresh_scheduled_tasks(project_id.as_deref());
-        self.run("refresh scheduled tasks", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn mutate_schedule_draft(
-        &mut self,
-        f: impl FnOnce(&mut crate::views::schedules::ScheduleFormDraft),
-        cx: &mut Context<Self>,
-    ) {
-        f(&mut self.schedule_form_draft);
-        self.schedule_form_draft_gen = self.schedule_form_draft_gen.wrapping_add(1);
-        self.schedule_form_error = None;
-        cx.notify();
-    }
-
-    pub fn reset_schedule_form_draft(&mut self, cx: &mut Context<Self>) {
-        self.schedule_form_draft = crate::views::schedules::ScheduleFormDraft::default();
-        self.schedule_form_draft_gen = self.schedule_form_draft_gen.wrapping_add(1);
-        self.schedule_form_error = None;
-        crate::views::schedules::sync_schedule_form_inputs(&self.schedule_form_draft, cx);
-        cx.notify();
-    }
-
-    pub fn open_schedules(&mut self, cx: &mut Context<Self>) {
-        self.schedule_form_open = false;
-        self.open_management(Some(ManagementView::Schedules), cx);
-        self.refresh_scheduled_tasks_if_needed(cx);
-        if !self.projects_loaded {
-            self.refresh_projects(cx);
-        }
-    }
-
-    pub fn open_new_schedule_form(&mut self, cx: &mut Context<Self>) {
-        self.schedule_form_open = true;
-        self.open_management(Some(ManagementView::Schedules), cx);
-        self.refresh_scheduled_tasks_if_needed(cx);
-        if !self.projects_loaded {
-            self.refresh_projects(cx);
-        }
-    }
-
-    pub fn select_schedule(&mut self, task_id: String, cx: &mut Context<Self>) {
-        self.selected_schedule_id = Some(task_id);
-        self.schedule_form_open = false;
-        if self.active_management != Some(ManagementView::Schedules) {
-            self.open_management(Some(ManagementView::Schedules), cx);
-            self.refresh_scheduled_tasks_if_needed(cx);
-            if !self.projects_loaded {
-                self.refresh_projects(cx);
-            }
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub fn set_schedule_form_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.schedule_form_open != open {
-            self.schedule_form_open = open;
-            if !open {
-                self.schedule_form_error = None;
-            }
-            cx.notify();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_schedule_receipt(
-        &mut self,
-        label: &'static str,
-        busy_key: String,
-        surface_form_error: bool,
-        build_rpc: impl FnOnce(&AkortStore) -> Rpc<v1::Receipt>,
-        success_toast: String,
-        cx: &mut Context<Self>,
-        on_ok: impl FnOnce(&mut Self, v1::Receipt, &mut Context<Self>) + 'static,
-    ) {
-        if !self.schedule_busy_ids.insert(busy_key.clone()) {
-            return;
-        }
-        if surface_form_error {
-            self.schedule_form_error = None;
-        }
-        cx.notify();
-        let handle = self.rt.spawn(build_rpc(&self.store));
-        cx.spawn(async move |this, cx| {
-            let outcome = handle.await;
-            this.update(cx, |session, cx| {
-                session.schedule_busy_ids.remove(&busy_key);
-                match outcome {
-                    Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
-                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
-                            if surface_form_error {
-                                session.schedule_form_error = None;
-                            }
-                            on_ok(session, receipt, cx);
-                            if !success_toast.is_empty() {
-                                session.push_info_toast(success_toast, None, cx);
-                            }
-                            session.refresh_scheduled_tasks_if_needed(cx);
-                        }
-                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                            tracing::warn!(reason = %message, action = label, "receipt rejected");
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
-                            if surface_form_error {
-                                session.schedule_form_error = Some(message.clone());
-                            }
-                            session.push_error_toast(message, None, cx);
-                        }
-                    },
-                    Ok(Err(error)) => {
-                        let message = format!("{label}: {error}");
-                        tracing::warn!(%error, action = label, "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        if surface_form_error {
-                            session.schedule_form_error = Some(message.clone());
-                        }
-                        session.push_error_toast(message, None, cx);
-                    }
-                    Err(join) => {
-                        let message = format!("{label}: {join}");
-                        tracing::warn!(%join, action = label, "mutation task failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        if surface_form_error {
-                            session.schedule_form_error = Some(message.clone());
-                        }
-                        session.push_error_toast(message, None, cx);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    pub fn upsert_scheduled_task(
-        &mut self,
-        req: v1::UpsertScheduledTaskRequest,
-        success_toast: impl Into<String>,
-        on_success_close_form: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let busy_key = req
-            .scheduled_task_id
-            .clone()
-            .unwrap_or_else(|| SCHEDULE_CREATE_BUSY_KEY.to_owned());
-        let submit_draft_gen = self.schedule_form_draft_gen;
-        self.run_schedule_receipt(
-            "save schedule",
-            busy_key,
-            on_success_close_form,
-            move |store| store.upsert_scheduled_task(req),
-            success_toast.into(),
-            cx,
-            move |session, receipt, cx| {
-                if let Some(id) = receipt
-                    .result
-                    .as_ref()
-                    .map(|r| r.id.clone())
-                    .filter(|id| !id.is_empty())
-                {
-                    session.selected_schedule_id = Some(id);
-                }
-                if on_success_close_form && session.schedule_form_draft_gen == submit_draft_gen {
-                    session.reset_schedule_form_draft(cx);
-                    session.schedule_form_open = false;
-                }
-            },
-        );
-    }
-
-    pub fn toggle_scheduled_task_enabled(
-        &mut self,
-        task: &v1::ScheduledTask,
-        cx: &mut Context<Self>,
-    ) {
-        let next_enabled = !task.enabled;
-        let toast = if next_enabled {
-            "Schedule resumed"
-        } else {
-            "Schedule paused"
-        };
-        let req = v1::UpsertScheduledTaskRequest {
-            scheduled_task_id: Some(task.id.clone()),
-            enabled: Some(next_enabled),
-            ..Default::default()
-        };
-        self.upsert_scheduled_task(req, toast, false, cx);
-    }
-
-    pub fn run_scheduled_task_now(&mut self, task_id: String, cx: &mut Context<Self>) {
-        let rpc_id = task_id.clone();
-        self.run_schedule_receipt(
-            "run schedule now",
-            task_id,
-            false,
-            move |store| store.run_scheduled_task_now(rpc_id),
-            "Schedule run started".to_owned(),
-            cx,
-            |_, _, _| {},
-        );
-    }
-
-    pub fn delete_scheduled_task(&mut self, task_id: String, cx: &mut Context<Self>) {
-        let target_id = task_id.clone();
-        let rpc_id = task_id.clone();
-        self.run_schedule_receipt(
-            "delete schedule",
-            task_id,
-            false,
-            move |store| store.delete_scheduled_task(rpc_id),
-            "Schedule deleted".to_owned(),
-            cx,
-            move |session, _, _cx| {
-                if session.selected_schedule_id.as_deref() == Some(target_id.as_str()) {
-                    session.selected_schedule_id = None;
-                }
-            },
-        );
-    }
-
     fn hydrate_seeded_shadow_imports(&mut self) {
         let Some(shadow) = &self.shadow else {
             return;
@@ -4736,19 +4508,6 @@ impl DesktopSession {
     }
 
     // ---- Wave 4 PR guides ------------------------------------------------
-
-    pub fn refresh_pr_guide(&mut self, pr_id: &str, cx: &mut Context<Self>) {
-        let rpc = self.store.review_guide(pr_id);
-        self.run("refresh PR guide", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn generate_pr_guide(&mut self, pr_id: &str, head_sha: &str, cx: &mut Context<Self>) {
-        let rpc = self.store.generate_guide(pr_id, head_sha);
-        let pr_id = pr_id.to_owned();
-        self.run_receipt("generate PR guide", rpc, cx, move |s, _, cx| {
-            s.refresh_pr_guide(&pr_id, cx)
-        });
-    }
 
     // ---- Remediation PR details & markers --------------------------------
 
