@@ -4,7 +4,8 @@ use akort_proto::v1::{self, IssueCode, PlanNodeKind};
 
 use super::types::MAX_HINT_BYTES;
 use super::*;
-use crate::plan_engine::{grants, shape};
+use crate::plan_engine::pipelining::CodeReady;
+use crate::plan_engine::{grants, node_launchable, shape};
 use crate::{
     AkortDaemon,
     clock::ManualClock,
@@ -81,6 +82,13 @@ fn edge(from: &str, to: &str, out: &str) -> CommitDagEdgeInput {
         prerequisite_id: from.into(),
         dependent_id: to.into(),
         required_output: out.into(),
+        unlock_on: None,
+    }
+}
+fn unlock_edge(from: &str, to: &str, out: &str, unlock_on: &str) -> CommitDagEdgeInput {
+    CommitDagEdgeInput {
+        unlock_on: Some(unlock_on.into()),
+        ..edge(from, to, out)
     }
 }
 fn contract(name: &str, pub_id: &str, ver: u64) -> CommitDagContractInput {
@@ -630,6 +638,247 @@ async fn atomic_commit_handoff_and_durable_outcome_replay_across_reopen() {
     };
     assert_eq!(conflict.code, IssueCode::IdempotencyConflict);
 
+    reopened.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const LEGACY_REQUEST: &str = concat!(
+    r#"{"mission_id":"m1","repo_id":"atlas-app","expected_revision":0,"#,
+    r#""nodes":[{"id":"p","title":"Node p","kind":"seam","spec":null,"summary":null,"owned_files":["src/p.rs"],"repo_id":null}],"#,
+    r#""edges":[{"prerequisite_id":"p","dependent_id":"n","required_output":"contract:api@>=1"}],"#,
+    r#""contracts":[{"name":"api","publisher_node_id":"p","version":1,"signature_ref":null}]}"#,
+);
+
+#[test]
+fn canonical_bytes_without_unlock_on_are_unchanged() {
+    let mut input = CommitDagInput {
+        nodes: vec![node("p", PlanNodeKind::Seam, &["src/p.rs"])],
+        edges: vec![edge("p", "n", "contract:api@>=1")],
+        contracts: vec![contract("api", "p", 1)],
+        ..valid_dag("m1", "req", false)
+    };
+    let bytes = |input: &CommitDagInput| {
+        String::from_utf8(canonical_request_bytes(input).expect("bytes")).expect("utf8")
+    };
+    assert_eq!(bytes(&input), LEGACY_REQUEST);
+
+    input.edges[0].unlock_on = Some("code_ready".into());
+    assert_eq!(
+        bytes(&input),
+        LEGACY_REQUEST.replace(
+            r#""contract:api@>=1"}"#,
+            r#""contract:api@>=1","unlock_on":"code_ready"}"#
+        )
+    );
+}
+
+/// `p` marked code-ready with contract `api` v1, `d` done, `r` running, `u` untouched.
+fn pipelined_state() -> DaemonState {
+    let mut state = base_state("m1");
+    for id in ["p", "d", "r", "u"] {
+        add_existing_node(&mut state, "m1", id, PlanNodeKind::Lane, "");
+    }
+    state.internal.nodes.modify("d", |meta| meta.done = true);
+    state.internal.nodes.modify("r", |meta| meta.running = true);
+    for (name, publisher) in [("api", "p"), ("done_api", "d"), ("u_api", "u")] {
+        state.tables.contracts.insert(
+            format!("m1:{name}"),
+            v1::Contract {
+                name: name.into(),
+                publisher_node_id: publisher.into(),
+                version: 1,
+                mission_id: "m1".into(),
+                ..Default::default()
+            },
+        );
+    }
+    Arc::make_mut(&mut state.internal.pipelining).nodes.insert(
+        "p".into(),
+        CodeReady {
+            code_ready: true,
+            sha: "a".repeat(40),
+            branch: None,
+            final_sha: None,
+        },
+    );
+    state
+}
+
+fn pipelined_dag(edges: Vec<CommitDagEdgeInput>) -> CommitDagInput {
+    CommitDagInput {
+        nodes: ["n1", "n2", "n3", "n4"]
+            .map(|id| node(id, PlanNodeKind::Lane, &[]))
+            .to_vec(),
+        edges,
+        contracts: vec![],
+        ..valid_dag("m1", "req-pipe", true)
+    }
+}
+
+#[test]
+fn code_ready_edges_unlock_on_the_mark_and_verified_edges_on_done() {
+    let state = pipelined_state();
+    let dag = pipelined_dag(vec![
+        unlock_edge("p", "n1", "contract:api@>=1", "code_ready"),
+        edge("p", "n2", "contract:api@>=1"),
+        unlock_edge("u", "n3", "contract:u_api@>=1", "code_ready"),
+        unlock_edge("p", "n4", "contract:api@>=1", "code_ready"),
+        unlock_edge("d", "n4", "contract:done_api@>=1", "verified"),
+    ]);
+    let CommitDagOutcome::Accepted(ok) = evaluate_dry_run(None, &state, &Actor::owner(), &dag, 0)
+    else {
+        panic!("accepted")
+    };
+    assert_eq!(ok.ready_node_ids, vec!["n1", "n4"]);
+}
+
+#[test]
+fn bad_unlock_on_and_launched_dependents_are_diagnosed() {
+    let state = pipelined_state();
+    let long = "é".repeat(100);
+    let dag = pipelined_dag(vec![
+        unlock_edge("p", "n1", "contract:api@>=1", &long),
+        unlock_edge("p", "r", "contract:api@>=1", "code_ready"),
+        unlock_edge("p", "d", "contract:api@>=1", "code_ready"),
+        unlock_edge("p", "u", "contract:api@>=1", "code_ready"),
+    ]);
+    let CommitDagOutcome::Rejected(r) = evaluate_dry_run(None, &state, &Actor::owner(), &dag, 0)
+    else {
+        panic!("rejected")
+    };
+    assert_eq!(r.code, IssueCode::InvalidArgument);
+    assert_eq!((r.diagnostics.len(), r.diagnostics_total), (3, 3));
+    assert_eq!(
+        r.diagnostics[0],
+        serde_json::json!({
+            "code": "invalid_unlock_on", "severity": "error",
+            "detail": "unlock_on must be verified or code_ready",
+            "prerequisite_id": "p", "dependent_id": "n1",
+            "value": "é".repeat(60), "allowed": ["verified", "code_ready"],
+        })
+    );
+    for (diagnostic, dependent) in r.diagnostics[1..].iter().zip(["r", "d"]) {
+        assert_eq!(diagnostic["code"], "unlock_on_launched_dependent");
+        assert_eq!(diagnostic["prerequisite_id"], "p");
+        assert_eq!(diagnostic["dependent_id"], dependent);
+    }
+    assert!(r.next_step.hint.contains("unlock_on"));
+    assert!(r.next_step.hint.len() <= MAX_HINT_BYTES);
+
+    let default_edges = pipelined_dag(vec![
+        edge("p", "r", "contract:api@>=1"),
+        unlock_edge("p", "d", "contract:api@>=1", "verified"),
+    ]);
+    assert!(matches!(
+        evaluate_dry_run(None, &state, &Actor::owner(), &default_edges, 0),
+        CommitDagOutcome::Accepted(_)
+    ));
+}
+
+#[test]
+fn unlock_on_diagnostics_are_bounded_with_an_exact_total() {
+    let state = pipelined_state();
+    let ids: Vec<String> = (0..200).map(|i| format!("{i:0>120}")).collect();
+    let dag = CommitDagInput {
+        nodes: ids
+            .iter()
+            .map(|id| node(id, PlanNodeKind::Lane, &[]))
+            .collect(),
+        edges: ids
+            .iter()
+            .map(|id| unlock_edge("p", id, "contract:api@>=1", "nope"))
+            .collect(),
+        ..pipelined_dag(vec![])
+    };
+    let CommitDagOutcome::Rejected(r) = evaluate_dry_run(None, &state, &Actor::owner(), &dag, 0)
+    else {
+        panic!("rejected")
+    };
+    assert_eq!(r.diagnostics_total, 200);
+    assert!(r.diagnostics_truncated && !r.diagnostics.is_empty());
+    assert!(
+        serde_json::to_string(&r.diagnostics).unwrap().len()
+            <= shape::MAX_VALIDATE_RESPONSE_BYTES / 2 + 1
+    );
+}
+
+#[tokio::test]
+async fn edge_policies_are_written_only_by_an_accepted_commit() {
+    let dir = std::env::temp_dir().join(format!("akort-dag-policy-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let open = || {
+        AkortDaemon::open(
+            DaemonConfig::new(&dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
+        )
+        .expect("open")
+    };
+    let daemon = open();
+    let owner = Actor::owner();
+    let mid = "mission-policy";
+    seed_clean_mission(&daemon, mid).await;
+    let policies = |daemon: &AkortDaemon| {
+        let memory = daemon.read(|s| s.internal.pipelining.edge_policies.clone());
+        let conn = rusqlite::Connection::open(dir.join(crate::storage::DATABASE_FILE)).expect("db");
+        let stored = store::load(&conn).expect("load").edge_policies;
+        assert_eq!(memory, stored);
+        memory
+    };
+
+    let mut bad = valid_dag(mid, "req-bad-policy", false);
+    bad.edges[0].unlock_on = Some("code_ready".into());
+    bad.edges[1].unlock_on = Some("soon".into());
+    let CommitDagOutcome::Rejected(rejected) =
+        daemon.commit_dag(&owner, bad).await.expect("bad policy")
+    else {
+        panic!("rejected")
+    };
+    assert_eq!(rejected.diagnostics[0]["code"], "invalid_unlock_on");
+    assert!(policies(&daemon).is_empty());
+    daemon.read(|s| {
+        assert!(s.get::<v1::PlanNode>("seam").is_none());
+        assert_eq!(s.internal.missions.get(mid).unwrap().plan_revision, 0);
+    });
+
+    let mut good = valid_dag(mid, "req-policy", true);
+    good.edges[0].unlock_on = Some("code_ready".into());
+    good.edges[1].unlock_on = Some("verified".into());
+    assert!(matches!(
+        daemon.commit_dag(&owner, good.clone()).await.expect("dry"),
+        CommitDagOutcome::Accepted(_)
+    ));
+    assert!(policies(&daemon).is_empty());
+
+    good.dry_run = false;
+    let CommitDagOutcome::Accepted(committed) = daemon
+        .commit_dag(&owner, good.clone())
+        .await
+        .expect("commit")
+    else {
+        panic!("accepted")
+    };
+    let expected = std::collections::BTreeMap::from([(
+        commit_dag_edge_key("seam", "lane-a"),
+        UnlockOn::CodeReady,
+    )]);
+    assert_eq!(policies(&daemon), expected);
+    daemon.read(|s| {
+        let launchable: Vec<&str> = ["lane-a", "lane-b", "seam"]
+            .into_iter()
+            .filter(|id| node_launchable(s, mid, s.get::<v1::PlanNode>(id).unwrap()))
+            .collect();
+        assert_eq!(committed.ready_node_ids, launchable);
+    });
+
+    daemon.shutdown();
+    let reopened = open();
+    let CommitDagOutcome::Accepted(replayed) =
+        reopened.commit_dag(&owner, good).await.expect("replay")
+    else {
+        panic!("replayed")
+    };
+    assert!(replayed.replayed);
+    assert_eq!(replayed.ready_node_ids, committed.ready_node_ids);
+    assert_eq!(policies(&reopened), expected);
     reopened.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

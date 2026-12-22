@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1::{self, IssueCode, PlanNodeKind};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::super::shape::{
     DagShapeInput, MAX_VALIDATE_DIAGNOSTICS, MAX_VALIDATE_INCIDENT_EDGE_VISITS, MAX_VALIDATE_NODES,
@@ -11,7 +11,7 @@ use super::super::shape::{
     MAX_VALIDATE_RESPONSE_BYTES, ShapeError, ShapeEvaluation, collect_node_owned_paths,
     evaluate_dag_shape, has_bit, truncate_utf8,
 };
-use super::super::{contracts, grants, is_node_archived};
+use super::super::{contracts, grants, is_node_archived, pipelining::UnlockOn};
 use super::types::{CommitDagInput, CommitDagRejected, DEFAULT_REPO_ID, MAX_NODE_ID_BYTES};
 use super::{resolve_canonical_repo, resolve_commit_dag_auth};
 use crate::authz;
@@ -37,6 +37,33 @@ pub(super) struct ValidatedCommitDag {
     pub(super) existing_count: usize,
     pub(super) ready_node_ids: Vec<String>,
     pub(super) committed_node_ids: Vec<String>,
+    /// Parallel to `CommitDagInput::edges`.
+    pub(super) edge_policies: Vec<UnlockOn>,
+}
+
+/// Exact count of every diagnostic, keeping only those that fit the response bounds.
+#[derive(Default)]
+struct BoundedDiagnostics {
+    items: Vec<Value>,
+    total: usize,
+    bytes: usize,
+}
+
+impl BoundedDiagnostics {
+    const MAX_BYTES: usize = MAX_VALIDATE_RESPONSE_BYTES / 2;
+
+    fn record(&mut self, build: impl FnOnce() -> Value) {
+        self.total += 1;
+        if self.items.len() >= MAX_VALIDATE_DIAGNOSTICS || self.bytes >= Self::MAX_BYTES {
+            return;
+        }
+        let entry = build();
+        let size = serde_json::to_string(&entry).map_or(usize::MAX, |s| s.len() + 1);
+        if self.bytes.saturating_add(size) <= Self::MAX_BYTES {
+            self.bytes += size;
+            self.items.push(entry);
+        }
+    }
 }
 
 pub(super) fn validate_commit_dag(
@@ -272,6 +299,9 @@ pub(super) fn validate_commit_dag(
         Ok(())
     };
 
+    let existing_edge_count = edges.len();
+    let mut edge_policies = Vec::with_capacity(input.edges.len());
+    let mut policy_diags = BoundedDiagnostics::default();
     let mut candidate_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     for edge in &input.edges {
         if edge.prerequisite_id.is_empty() || edge.dependent_id.is_empty() {
@@ -301,6 +331,49 @@ pub(super) fn validate_commit_dag(
             )));
         }
         edges.push((from, to, edge.required_output.as_str()));
+        let policy = UnlockOn::parse(edge.unlock_on.as_deref()).unwrap_or_else(|value| {
+            policy_diags.record(|| {
+                json!({
+                    "code": "invalid_unlock_on", "severity": "error",
+                    "detail": "unlock_on must be verified or code_ready",
+                    "prerequisite_id": edge.prerequisite_id, "dependent_id": edge.dependent_id,
+                    "value": truncate_utf8(value, MAX_VALIDATE_PATH_BYTES),
+                    "allowed": UnlockOn::VALUES,
+                })
+            });
+            UnlockOn::default()
+        });
+        if policy == UnlockOn::CodeReady
+            && to < existing_count
+            && state
+                .internal
+                .nodes
+                .get(&edge.dependent_id)
+                .is_some_and(|m| m.running || m.done)
+        {
+            policy_diags.record(|| {
+                json!({
+                    "code": "unlock_on_launched_dependent", "severity": "error",
+                    "detail": "unlock_on code_ready cannot apply to a dependent that is already running or done",
+                    "prerequisite_id": edge.prerequisite_id, "dependent_id": edge.dependent_id,
+                })
+            });
+        }
+        edge_policies.push(policy);
+    }
+    if policy_diags.total > 0 {
+        return Err(Box::new(CommitDagRejected::with_diagnostics(
+            input,
+            IssueCode::InvalidArgument,
+            None,
+            format!(
+                "commit_dag rejected: {} unlock_on diagnostic(s)",
+                policy_diags.total
+            ),
+            policy_diags.items,
+            policy_diags.total,
+            Default::default(),
+        )));
     }
 
     let mut candidate_contracts: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
@@ -354,14 +427,15 @@ pub(super) fn validate_commit_dag(
         check_nodes_from: 0,
         check_edges_from: 0,
     };
-    let eval = match evaluate_dag_shape(&shape_input, |name| {
+    let contract_lookup = |name: &str| {
         candidate_contracts.get(name).copied().or_else(|| {
             let cid = contracts::contract_id(&input.mission_id, name);
             state
                 .get::<v1::Contract>(&cid)
                 .map(|c| (c.publisher_node_id.as_str(), c.version))
         })
-    }) {
+    };
+    let eval = match evaluate_dag_shape(&shape_input, contract_lookup) {
         Ok(eval) => eval,
         Err(ShapeError::BoundsExceeded(_)) => {
             return Err(inv("plan DAG exceeds validation bounds".into()));
@@ -388,34 +462,26 @@ pub(super) fn validate_commit_dag(
     let viewer = agent_auth
         .as_ref()
         .map(|auth| authz::Viewer::new(actor, Some(auth.role), auth.allow.clone()));
-    let (mut overlap_diags, mut overlap_total, mut overlap_bytes) = (Vec::new(), 0usize, 0usize);
-    let diag_byte_cap = MAX_VALIDATE_RESPONSE_BYTES / 2;
+    let mut overlaps = BoundedDiagnostics::default();
     let mut record_overlap = |node_a: &str,
                               node_b: &str,
                               path_a: &str,
                               path_b: &str,
                               redact_b: bool| {
-        overlap_total += 1;
-        if overlap_diags.len() >= MAX_VALIDATE_DIAGNOSTICS || overlap_bytes >= diag_byte_cap {
-            return;
-        }
-        let (shown_b, shown_path_b) = if redact_b {
-            (REDACTED, REDACTED)
-        } else {
-            (node_b, truncate_utf8(path_b, MAX_VALIDATE_PATH_BYTES))
-        };
-        let shown_path_a = truncate_utf8(path_a, MAX_VALIDATE_PATH_BYTES);
-        let entry = json!({
-            "code": "concurrent_file_overlap", "severity": "error",
-            "detail": format!("concurrent nodes {node_a} and {shown_b} own overlapping paths {shown_path_a} and {shown_path_b}"),
-            "node_a": node_a, "node_b": shown_b,
-            "path_a": shown_path_a, "path_b": shown_path_b,
+        overlaps.record(|| {
+            let (shown_b, shown_path_b) = if redact_b {
+                (REDACTED, REDACTED)
+            } else {
+                (node_b, truncate_utf8(path_b, MAX_VALIDATE_PATH_BYTES))
+            };
+            let shown_path_a = truncate_utf8(path_a, MAX_VALIDATE_PATH_BYTES);
+            json!({
+                "code": "concurrent_file_overlap", "severity": "error",
+                "detail": format!("concurrent nodes {node_a} and {shown_b} own overlapping paths {shown_path_a} and {shown_path_b}"),
+                "node_a": node_a, "node_b": shown_b,
+                "path_a": shown_path_a, "path_b": shown_path_b,
+            })
         });
-        let size = serde_json::to_string(&entry).map_or(usize::MAX, |s| s.len() + 1);
-        if overlap_bytes.saturating_add(size) <= diag_byte_cap {
-            overlap_bytes += size;
-            overlap_diags.push(entry);
-        }
     };
 
     let node_count = node_ids.len();
@@ -475,9 +541,10 @@ pub(super) fn validate_commit_dag(
         }
     }
 
+    let overlap_total = overlaps.total;
     let diagnostics_total = overlap_total.saturating_add(eval.diagnostics_total);
     if diagnostics_total > 0 {
-        let mut combined = overlap_diags;
+        let mut combined = overlaps.items;
         let rem = MAX_VALIDATE_DIAGNOSTICS.saturating_sub(combined.len());
         combined.extend(eval.diagnostics.iter().take(rem).cloned());
         let code = if overlap_total > 0 {
@@ -510,14 +577,23 @@ pub(super) fn validate_commit_dag(
     }
 
     let mut blocked = vec![false; node_count];
-    for &(from, to, _) in &edges {
-        if !(from < existing_count
-            && state
-                .internal
-                .nodes
-                .get(node_ids[from])
-                .is_some_and(|m| m.done))
-        {
+    // Same rule as `run_ready`; every edge into a new node is a candidate edge.
+    for (&(from, to, required_output), &policy) in
+        edges[existing_edge_count..].iter().zip(&edge_policies)
+    {
+        let from_id = node_ids[from];
+        let unlocked = from < existing_count
+            && (state.internal.nodes.get(from_id).is_some_and(|m| m.done)
+                || (policy == UnlockOn::CodeReady
+                    && state.internal.pipelining.mark(from_id).is_some()));
+        let contract_met = match contracts::parse_requirement(required_output) {
+            None => true,
+            Some(None) => false,
+            Some(Some((name, minimum))) => {
+                contract_lookup(name).is_some_and(|(_, version)| version >= minimum)
+            }
+        };
+        if !(unlocked && contract_met) {
             blocked[to] = true;
         }
     }
@@ -534,5 +610,6 @@ pub(super) fn validate_commit_dag(
         existing_count,
         ready_node_ids,
         committed_node_ids,
+        edge_policies,
     })
 }
