@@ -7,6 +7,7 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use super::row_height::RowRef;
 use crate::components;
 use crate::text_input::{TextInput, TextInputConfig, clamp_utf8_boundary};
 use crate::theme::{self, Token, radius};
@@ -185,12 +186,24 @@ pub fn take_proto_citations_for_thread(thread_id: &str, cx: &mut App) -> Vec<v1:
     protos
 }
 
+/// The highlight has a border and padding, so the row changes height with it.
+fn highlight_changed(cx: &mut App) {
+    let ui = cx.try_global::<TranscriptCitationUiState>();
+    let highlighted = ui.and_then(|ui| ui.highlighted_item.as_ref());
+    if let Some(row) = highlighted.map(|(thread, item, _)| RowRef::new(thread, item)) {
+        row.height_changed(cx);
+    }
+}
+
 pub fn schedule_highlight_expiry_refresh(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(HIGHLIGHT_DURATION + Duration::from_millis(25))
             .await;
-        cx.update(|cx| cx.refresh_windows());
+        cx.update(|cx| {
+            highlight_changed(cx);
+            cx.refresh_windows();
+        });
     })
     .detach();
 }
@@ -393,6 +406,7 @@ pub fn render_message_citations(
             thread_id.to_owned(),
             c.source_item_id.clone(),
         );
+        let toggle_thread = thread_id.to_owned();
         let body = if exp {
             c.quoted_text.clone()
         } else {
@@ -405,6 +419,7 @@ pub fn render_message_citations(
             .on_click(move |_, w, cx| {
                 cx.default_global::<TranscriptCitationUiState>()
                     .toggle_expanded(&ti, &tc);
+                RowRef::new(&toggle_thread, &ti).height_changed(cx);
                 w.refresh();
             })
             .child(components::icon(chevron, 11.0, theme::TERTIARY))
@@ -419,6 +434,7 @@ pub fn render_message_citations(
             .text_size(px(theme::size::TRAY_LABEL))
             .font_weight(FontWeight::MEDIUM)
             .on_click(move |_, w, cx| {
+                highlight_changed(cx);
                 cx.default_global::<TranscriptCitationUiState>()
                     .request_jump(&jt, &js);
                 schedule_highlight_expiry_refresh(cx);

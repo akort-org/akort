@@ -13,9 +13,11 @@ use crate::components::Tone;
 use crate::session::{AgentTarget, DesktopSession};
 use crate::theme::{self, radius};
 use crate::v1::{self, Attachment, TranscriptItem};
+use crate::views::chat_view::late;
 use crate::views::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSource};
 use crate::views::details;
 
+use super::super::row_height::RowRef;
 use super::{
     AkDesignCardCache, AkDesignCardStatus, AkDesignCardViewMode, attachment_card_cache_key,
     attachment_design_ext, attachment_display_title, card_view_mode, refresh_design_card,
@@ -111,15 +113,17 @@ struct CardShell<'a> {
     raw_source: Option<&'a str>,
     open_target: Option<AkDesignSource>,
     retry: RetryAction,
+    row: Option<RowRef>,
     bump: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_inline_design_card(
+pub(crate) fn render_inline_design_card(
     session: &DesktopSession,
     session_entity: &Entity<DesktopSession>,
     target: Option<&AgentTarget>,
     card_key: String,
+    row: Option<RowRef>,
     source: &AkDesignSource,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -143,6 +147,7 @@ pub fn render_inline_design_card(
             raw_source,
             open_target: Some(source.clone()),
             retry: RetryAction::Source(scope, Box::new(scoped_target), source.clone()),
+            row,
             bump,
         },
         cx,
@@ -150,13 +155,14 @@ pub fn render_inline_design_card(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_attachment_design_card(
+pub(crate) fn render_attachment_design_card(
     session: &DesktopSession,
     session_entity: &Entity<DesktopSession>,
     target: &AgentTarget,
     item: &TranscriptItem,
     attachment: &Attachment,
     card_key: String,
+    row: Option<RowRef>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -188,6 +194,7 @@ pub fn render_attachment_design_card(
                 Box::new(item.clone()),
                 Box::new(attachment.clone()),
             ),
+            row,
             bump,
         },
         cx,
@@ -199,6 +206,11 @@ fn render_card_shell(
     mut shell: CardShell<'_>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    match shell.status {
+        AkDesignCardStatus::Loading { generation: 0 } => late::waits_for_slot(cx),
+        AkDesignCardStatus::Loading { .. } => late::waits_for(&shell.cache_key, cx),
+        _ => {}
+    }
     let bump = shell.bump;
     let view_mode = shell.raw_source.map_or(AkDesignCardViewMode::Preview, |_| {
         card_view_mode(&shell.card_key, cx)
@@ -213,6 +225,7 @@ fn render_card_shell(
     let mut controls = hrow(2.0).flex_none();
     if shell.raw_source.is_some() {
         let (k, ent) = (shell.card_key.clone(), session_entity.clone());
+        let row = shell.row.clone();
         let lbl = if view_mode == AkDesignCardViewMode::Source {
             "Preview"
         } else {
@@ -222,6 +235,9 @@ fn render_card_shell(
             card_button(format!("akd-toggle-{k}"), Some("file-text"), lbl, bump).on_click(
                 move |_: &ClickEvent, _, cx| {
                     toggle_card_view_mode(&k, cx);
+                    if let Some(row) = &row {
+                        row.height_changed(cx);
+                    }
                     ent.update(cx, |_, cx| cx.notify());
                 },
             ),

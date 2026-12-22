@@ -180,11 +180,11 @@ pub(super) fn render_folded_wave(
         return row.into_any_element();
     }
 
-    let mut turns: Vec<String> = session
-        .snapshot
-        .transcript
-        .values()
-        .filter(|item| item.thread_id == thread_id && item.wave_id == wave_id)
+    let window = session.snapshot.transcript.thread(thread_id);
+    let mut turns: Vec<String> = window
+        .into_iter()
+        .flat_map(|window| window.rows())
+        .filter(|item| item.wave_id == wave_id)
         .filter_map(|item| match &item.body {
             Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.clone()),
             _ => None,

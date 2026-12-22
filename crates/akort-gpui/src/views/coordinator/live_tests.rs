@@ -2,12 +2,12 @@ use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{AkortStore, BackendMode, DeviceScope, InterestPhase, InterestStatus, connect};
 use gpui::{AppContext as _, Render, TestAppContext, VisualTestContext, Window, size};
 
-use super::super::timeline::ITEM_LOOKUPS;
 use super::*;
 use crate::layout::compute_layout;
 use crate::session::TURN_ITEMS_READ;
 use crate::session::bootstrap_store;
 use crate::views::agent_chat::delivery::{ActiveTurn, TurnState};
+use crate::views::scale_counters;
 
 const ITEMS: usize = 30_000;
 const WAVES: usize = 200;
@@ -87,17 +87,10 @@ fn big_snapshot() -> StoreSnapshot {
     snapshot
 }
 
-/// Transcript lookups, index rebuilds, rows built and items read for turns since the last call.
-fn take_counts(vcx: &mut VisualTestContext) -> (usize, usize, usize, usize) {
-    vcx.update(|_, cx| {
-        let state = cx.default_global::<LiveConversations>();
-        (
-            ITEM_LOOKUPS.take(),
-            std::mem::take(&mut state.index.rebuilds),
-            std::mem::take(&mut state.rows_built),
-            TURN_ITEMS_READ.take(),
-        )
-    })
+/// Messages read outside building rows, rows built and items read for turns since the last call.
+fn take_counts() -> (usize, usize, usize) {
+    let rows = scale_counters::take().rows(scale_counters::Surface::Coordinator);
+    (rows.visited, rows.built, TURN_ITEMS_READ.take())
 }
 
 #[gpui::test]
@@ -138,17 +131,15 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
         })
     };
     let turn_state = |vcx: &VisualTestContext| session.read_with(vcx, |s, _| s.turn_state(THREAD));
-    ITEM_LOOKUPS.take();
-    TURN_ITEMS_READ.take();
+    take_counts();
     let (host, vcx) = cx.add_window_view(|_, _| Host(session.clone()));
     let mut vcx = vcx.clone();
     vcx.simulate_resize(size(px(1512.0), px(960.0)));
     vcx.run_until_parked();
 
-    let (lookups, rebuilds, built, turn_items) = take_counts(&mut vcx);
-    println!("first frames: {lookups} lookups, {rebuilds} rebuilds, {built} rows built");
-    assert_eq!(rebuilds, 1);
-    assert_eq!(lookups, 2 * ITEMS, "one ordering and one indexing pass");
+    let (visited, built, turn_items) = take_counts();
+    println!("first frames: {visited} messages read, {built} rows built");
+    assert_eq!(visited, ITEMS, "one pass finds batches and spawn notices");
     assert!((1..200).contains(&built), "{built} rows built");
     assert!(vcx.debug_bounds("delivery-mode-Restart").is_some());
     assert_eq!(turn_items, 0, "the window knows its latest turn");
@@ -163,9 +154,9 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
         host.update(&mut vcx, |_, cx| cx.notify());
         vcx.run_until_parked();
     }
-    let (lookups, rebuilds, built, turn_items) = take_counts(&mut vcx);
-    println!("five unchanged frames: {lookups} lookups, {rebuilds} rebuilds, {built} rows built");
-    assert_eq!((lookups, rebuilds, turn_items), (0, 0, 0));
+    let (visited, built, turn_items) = take_counts();
+    println!("five unchanged frames: {visited} messages read, {built} rows built");
+    assert_eq!((visited, turn_items), (0, 0));
     assert!((5..500).contains(&built), "{built} rows built");
 
     session.update(&mut vcx, |session, _| {
@@ -181,9 +172,9 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
     });
     host.update(&mut vcx, |_, cx| cx.notify());
     vcx.run_until_parked();
-    let (lookups, rebuilds, built, turn_items) = take_counts(&mut vcx);
-    println!("one streamed update: {lookups} lookups, {rebuilds} rebuilds, {built} rows built");
-    assert_eq!((lookups, rebuilds), (2 * (ITEMS + 1), 1));
+    let (visited, built, turn_items) = take_counts();
+    println!("one streamed update: {visited} messages read, {built} rows built");
+    assert!(visited <= 4, "the changed and the new message: {visited}");
     assert_eq!(turn_items, 0);
     assert_eq!(turn_state(&vcx), running(ITEMS / 10));
     assert!(built < 100, "{built} rows built");

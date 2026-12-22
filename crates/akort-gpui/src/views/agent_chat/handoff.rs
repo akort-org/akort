@@ -2,6 +2,7 @@
 
 use super::header::{harness_display, model_display};
 use super::message::inset;
+use super::row_height::RowRef;
 use super::*;
 
 #[derive(Default)]
@@ -293,6 +294,7 @@ fn render_handoff_divider_inner(
     let show_switch_back = route_view.can_switch_back && !is_failback;
 
     let toggle_key = item_key.to_owned();
+    let toggle_agent = agent_id.to_owned();
     let failback_agent = agent_id.to_owned();
 
     let action = |id: String, label: &'static str| {
@@ -328,8 +330,11 @@ fn render_handoff_divider_inner(
                     12.0,
                     theme::TERTIARY,
                 ))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     toggle_handoff_disclosure(&toggle_key, default_open, cx);
+                    if let Some(agent) = s.agent(&toggle_agent) {
+                        RowRef::new(&agent.thread_id, &toggle_key).height_changed(cx);
+                    }
                     cx.notify();
                 }))
         }));

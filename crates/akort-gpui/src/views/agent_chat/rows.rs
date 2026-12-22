@@ -216,7 +216,7 @@ pub(crate) fn worker_card(card: WorkerCard, bump: f32) -> Stateful<Div> {
 pub(super) fn render_spawn_item(
     session: &DesktopSession,
     notice: &v1::SpawnNotice,
-    idx: usize,
+    item_key: &str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -234,7 +234,7 @@ pub(super) fn render_spawn_item(
     };
     let role = role_label(role_key);
     let card = WorkerCard {
-        id: SharedString::from(format!("agent-chat-spawn-{idx}-{child_id}")),
+        id: SharedString::from(format!("agent-chat-spawn-{item_key}-{child_id}")),
         role_key: role_key.to_owned(),
         title,
         meta: match live_child {
@@ -267,7 +267,7 @@ pub(crate) fn render_approval_item(
     session: &DesktopSession,
     notice: &v1::ApprovalNotice,
     time: &str,
-    idx: usize,
+    item_key: &str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -286,7 +286,7 @@ pub(crate) fn render_approval_item(
     if is_open {
         side = side.child(
             components::secondary_button(
-                SharedString::from(format!("agent-chat-approval-{idx}")),
+                SharedString::from(format!("agent-chat-approval-{item_key}")),
                 "Review",
             )
             .h(px(24.0))

@@ -104,10 +104,6 @@ impl Scale {
         self.other_rows / others + usize::from(thread - 1 < self.other_rows % others)
     }
 
-    pub(crate) fn total_rows(&self) -> usize {
-        self.visible_rows + self.other_rows
-    }
-
     /// The only place that builds a whole transcript.
     fn fill_transcript(&self, snapshot: &mut StoreSnapshot) {
         let rows = (0..self.threads).flat_map(|thread| {

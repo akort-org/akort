@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::session::{OutgoingMessage, OutgoingPhase};
+use crate::views::chat_view::registry;
 
 /// Rows of the messages `scope`'s thread sent and the host has not shown yet, in send order.
 pub(crate) fn render_outgoing_rows(
@@ -112,13 +113,7 @@ fn render_status(
 
 /// Scrolls the open conversations of `thread_id` to their end at the next layout.
 pub(crate) fn show_latest(thread_id: &str, cx: &mut App) {
-    if !cx.has_global::<TranscriptScrollState>() {
-        return;
-    }
-    let entries = &mut cx.global_mut::<TranscriptScrollState>().entries;
-    for surface in ["agent-chat", "coordinator"] {
-        if let Some(entry) = entries.get_mut(&format!("{surface}:{thread_id}")) {
-            entry.jump_to_end = true;
-        }
+    for view in registry::views_of(thread_id, cx) {
+        view.read(cx).scroll_to_end();
     }
 }
