@@ -88,7 +88,7 @@ fn a_filter_kept_in_a_global_repaints_the_panel(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn shell_ui_repaints_its_three_readers(cx: &mut TestAppContext) {
+fn shell_ui_repaints_its_two_readers(cx: &mut TestAppContext) {
     let mut app = open(cx);
     let shell_ui = app
         .root
@@ -99,7 +99,7 @@ fn shell_ui_repaints_its_three_readers(cx: &mut TestAppContext) {
             cx.notify();
         });
         app.vcx.run_until_parked();
-        assert_eq!(app.take_counts().renders, [1, 1, 0, 0, 0, 1]);
+        assert_eq!(app.take_counts().renders, [1, 0, 0, 0, 0, 1]);
     });
 
     assert_eq!(app.vcx.debug_bounds("thread-menu"), None);

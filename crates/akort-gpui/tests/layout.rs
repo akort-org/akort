@@ -483,7 +483,7 @@ fn fresh_empty_shell_auto_enters_create_project_onboarding_and_surfaces_real_pro
 
     // Real projects appear dynamically in the rail without any Atlas/Beacon hardcoding.
     session.update(&mut vcx, |s, cx| {
-        s.projects.push(v1::Project {
+        Arc::make_mut(&mut s.projects).push(v1::Project {
             r#ref: Some(v1::Ref {
                 kind: "projects".to_owned(),
                 id: "project-acme-core".to_owned(),

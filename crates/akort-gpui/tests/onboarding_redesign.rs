@@ -451,7 +451,7 @@ fn step_03_workflow_reaches_create_thread_and_step_04_redirects_without_project(
         s.active_mission_id.clear();
         let mut snap = (*s.snapshot).clone();
         Arc::make_mut(&mut snap.projects).clear();
-        (s.snapshot, s.projects) = (Arc::new(snap), Vec::new());
+        (s.snapshot, s.projects) = (Arc::new(snap), Arc::default());
         s.open_management(Some(Onb(Step::Launch)), cx);
         assert!(!launch_first_thread_from_onboarding(s, cx));
         assert_eq!(s.active_management, Some(Onb(Step::Project)));

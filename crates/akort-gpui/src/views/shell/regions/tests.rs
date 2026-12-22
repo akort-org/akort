@@ -1,6 +1,8 @@
 //! A region that misses a change keeps its old picture, so each drawn frame is compared with a full redraw.
 
 mod during_draw;
+mod header_status;
+mod rail;
 mod routes;
 mod signals;
 

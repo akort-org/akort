@@ -12,6 +12,7 @@ use crate::session::{AgentPresentation, DesktopSession, ManagementView, PanelTab
 use crate::views::coordinator::{CoordinatorUiState, render_coordinator_with_state};
 use crate::views::shell::ShellUiState;
 use crate::views::shell::menus::render_shell_dropdowns;
+use crate::views::shell::models::header::MenuModel;
 use crate::views::{
     agent_chat, details, docs, environments, grid, home, needs_you, onboarding, overlays, plan,
     prs, routing, schedules, settings, tree,
@@ -177,7 +178,8 @@ impl RegionBody for Overlays {
             .shell_ui
             .as_ref()
             .filter(|_| Page::of(session) != Page::Onboarding)
-            .map(|ui| render_shell_dropdowns(session, layout, ui, cx));
+            .and_then(|ui| Some((ui, MenuModel::of(session, ui.read(cx))?)))
+            .map(|(ui, menu)| render_shell_dropdowns(&menu, layout, ui, cx));
         let layers = overlays::render_overlays_for_window(
             session,
             layout,

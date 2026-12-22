@@ -121,15 +121,10 @@ impl Regions {
         cx: &mut App,
     ) -> Self {
         let rail = |in_drawer, cx: &mut App| {
-            let body = Rail {
-                shell_ui: Some(shell_ui.clone()),
-                in_drawer,
-            };
+            let body = Rail::new(Some(shell_ui.clone()), in_drawer);
             Region::reading(Region::open(session, body, cx), shell_ui, cx)
         };
-        let header = Header {
-            shell_ui: Some(shell_ui.clone()),
-        };
+        let header = Header::new(Some(shell_ui.clone()));
         let chat = Chat {
             coordinator_ui: Some(coordinator_ui.clone()),
         };
@@ -142,10 +137,10 @@ impl Regions {
         Self {
             rail: rail(false, cx),
             drawer: rail(true, cx),
-            header: Region::reading(Region::open(session, header, cx), shell_ui, cx),
+            header: Region::open(session, header, cx),
             chat: Region::reading(Region::open(session, chat, cx), coordinator_ui, cx),
             panel: Region::open(session, Panel, cx),
-            status: Region::open(session, Status, cx),
+            status: Region::open(session, Status::default(), cx),
             overlays: Region::reading(Region::open(session, overlays, cx), shell_ui, cx),
         }
     }

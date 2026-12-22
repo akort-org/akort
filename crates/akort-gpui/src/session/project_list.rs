@@ -1,6 +1,7 @@
 //! The project list, and creating or configuring projects.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use gpui::Context;
 
@@ -86,11 +87,14 @@ impl DesktopSession {
                         } else {
                             rows
                         };
-                        let changed = session.projects != next_projects
+                        let is_new_list = *session.projects != next_projects;
+                        let changed = is_new_list
                             || !session.projects_loaded
                             || session.projects_hydrated != was_hydrated
                             || snapshot_changed;
-                        session.projects = next_projects;
+                        if is_new_list {
+                            session.projects = Arc::new(next_projects);
+                        }
                         session.projects_loaded = true;
                         if changed {
                             cx.notify();

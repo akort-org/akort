@@ -24,6 +24,8 @@ use crate::views::shortcuts::DismissTarget;
 
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
 
+#[cfg(test)]
+pub(crate) use models::OpenRequests;
 pub use rail::grouped_projects;
 pub use status::{UpdatePillModel, footer_update_pill};
 
@@ -162,18 +164,20 @@ pub fn compose(
         &Splitter::default(),
         &entity,
         |part| match part {
-            Part::Rail | Part::Drawer => Rail {
-                shell_ui: None,
-                in_drawer: part == Part::Drawer,
+            Part::Rail | Part::Drawer => {
+                Rail::new(None, part == Part::Drawer).render(session, layout, cx)
             }
-            .render(session, layout, cx),
-            Part::Header => Header { shell_ui: None }.render(session, layout, cx),
+            Part::Header => {
+                let header = Header::new(None);
+                header.prepare(session, cx);
+                header.render(session, layout, cx)
+            }
             Part::Chat => Chat {
                 coordinator_ui: None,
             }
             .render(session, layout, cx),
             Part::Panel => Panel.render(session, layout, cx),
-            Part::Status => Status.render(session, layout, cx),
+            Part::Status => Status::default().render(session, layout, cx),
             Part::Overlays => Overlays::default().render(session, layout, cx),
         },
     )

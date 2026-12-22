@@ -10,11 +10,12 @@ use crate::views::scale_support::{coordinator_id, mission_id, put_row};
 use crate::views::shell::root::AGE_TICK;
 use crate::views::tree::hover::TreeWindowRegistry;
 
-const EVERY_REGION: [usize; 6] = [1; 6];
+/// Regions that draw on any notify; the rail, header and status compare what they show.
+const UNCOMPARED: [usize; 6] = [0, 0, 1, 1, 0, 1];
 const PANEL_ONLY: [usize; 6] = [0, 0, 0, 1, 0, 0];
 
 #[gpui::test]
-fn a_store_change_that_drops_a_staged_switch_repaints_everything(cx: &mut TestAppContext) {
+fn a_store_change_that_drops_a_staged_switch_counts_as_a_notify(cx: &mut TestAppContext) {
     let mut app = open(cx);
     let agent = coordinator_id(0);
     app.act(|session, cx| {
@@ -37,7 +38,7 @@ fn a_store_change_that_drops_a_staged_switch_repaints_everything(cx: &mut TestAp
         };
         Arc::make_mut(&mut snapshot.pins).insert(agent.clone(), pin);
     });
-    assert_eq!(app.take_counts().renders, EVERY_REGION);
+    assert_eq!(app.take_counts().renders, UNCOMPARED);
     app.session.read_with(&app.vcx, |session, _| {
         assert!(session.staged_handoffs.is_empty());
     });
@@ -45,16 +46,16 @@ fn a_store_change_that_drops_a_staged_switch_repaints_everything(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn a_store_change_that_replaces_the_project_list_repaints_everything(cx: &mut TestAppContext) {
+fn a_store_change_that_replaces_the_project_list_counts_as_a_notify(cx: &mut TestAppContext) {
     let mut app = open(cx);
     // A page's own read can run ahead of the store.
     app.act(|session, cx| {
-        session.projects.clear();
+        session.projects = Arc::default();
         cx.notify();
     });
     app.take_counts();
     app.publish(|_| {});
-    assert_eq!(app.take_counts().renders, EVERY_REGION);
+    assert_eq!(app.take_counts().renders, UNCOMPARED);
     let projects = app.session.read_with(&app.vcx, |s, _| s.projects.len());
     assert_eq!(projects, app.scale.projects);
 }
@@ -74,7 +75,7 @@ fn a_store_change_that_opens_another_page_moves_the_whole_window(cx: &mut TestAp
     });
     assert!(app.vcx.debug_bounds("home-composer-field").is_some());
     assert_eq!(notified.get(), 1);
-    assert_eq!(app.take_counts().renders, [1, 1, 0, 0, 1, 1]);
+    assert_eq!(app.take_counts().renders, [1, 1, 0, 0, 0, 1]);
     assert_fresh(&mut app, "landed on Home");
 }
 
@@ -82,7 +83,7 @@ fn a_store_change_that_opens_another_page_moves_the_whole_window(cx: &mut TestAp
 fn closed_overlays_ignore_the_store(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.publish(|snapshot| add_request(snapshot, "request-1"));
-    assert_eq!(app.take_counts().renders, [1, 1, 1, 1, 1, 0]);
+    assert_eq!(app.take_counts().renders, [1, 1, 1, 1, 0, 0]);
 }
 
 #[gpui::test]

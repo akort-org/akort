@@ -170,7 +170,7 @@ pub struct DesktopSession {
     palette_search_in_flight: bool,
     palette_search_pending: Option<String>,
     palette_search_last_query: Option<String>,
-    pub projects: Vec<v1::Project>,
+    pub projects: Arc<Vec<v1::Project>>,
     pub projects_loaded: bool,
     pub projects_hydrated: bool,
     projects_fetch_in_flight: bool,

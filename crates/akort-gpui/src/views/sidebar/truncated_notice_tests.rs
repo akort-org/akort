@@ -1,16 +1,22 @@
-use gpui::{Render, TestAppContext, Window, size};
+use std::sync::Arc;
 
-use super::*;
-use crate::layout::compute_layout;
+use gpui::{
+    Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px,
+    size,
+};
+
+use crate::session::DesktopSession;
+use crate::views::sidebar::{ContentMemo, ProjectsModel, RailScroll, render_projects_section};
 use crate::views::test_support::test_session;
 
 struct Host(Entity<DesktopSession>);
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let layout = compute_layout(1512.0, 960.0, false, false);
         let body = self.0.update(cx, |session, cx| {
-            render_projects_section(session, &layout, None, false, cx)
+            let model = ProjectsModel::of(session, None, false, &mut ContentMemo::default(), cx);
+            let list = RailScroll::default().sync(&model.content, 0.0);
+            render_projects_section(&model, list, None, false, 0.0, cx)
         });
         div().flex().flex_col().w(px(280.0)).h_full().child(body)
     }

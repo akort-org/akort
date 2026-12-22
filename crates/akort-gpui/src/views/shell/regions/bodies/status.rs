@@ -1,18 +1,22 @@
 use gpui::{AnyElement, App, Context};
 
-use super::super::keys::SnapshotArcs;
 use super::RegionBody;
 use crate::layout::LayoutRects;
 use crate::session::DesktopSession;
+use crate::views::shell::models::status::{StatusModel, UsageTotals};
 use crate::views::shell::status::render_status;
 
-pub(crate) struct Status;
+#[derive(Default)]
+pub(crate) struct Status {
+    usage: UsageTotals,
+}
 
 impl RegionBody for Status {
-    type Key = SnapshotArcs;
+    type Key = StatusModel;
+    const KEY_COVERS_UI: bool = true;
 
-    fn key(&self, session: &DesktopSession, _: &App) -> SnapshotArcs {
-        SnapshotArcs::of(session)
+    fn key(&self, session: &DesktopSession, _: &App) -> StatusModel {
+        StatusModel::of(session, &self.usage)
     }
 
     fn render(
@@ -21,6 +25,6 @@ impl RegionBody for Status {
         layout: &LayoutRects,
         cx: &mut Context<DesktopSession>,
     ) -> AnyElement {
-        render_status(session, layout, cx)
+        render_status(&self.key(session, cx), layout, cx)
     }
 }

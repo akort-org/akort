@@ -80,9 +80,9 @@ impl DesktopSession {
         };
         let projects_hydrated = snapshot.projects_hydrated;
         let projects = if projects_hydrated {
-            snapshot.projects.values().cloned().collect()
+            Arc::new(snapshot.projects.values().cloned().collect())
         } else {
-            Vec::new()
+            Arc::default()
         };
         let mut session = Self {
             rt,
@@ -283,7 +283,7 @@ impl DesktopSession {
         let mut changed = snapshot.projects_hydrated != self.projects_hydrated;
         self.projects_hydrated = snapshot.projects_hydrated;
         if self.projects_hydrated && !self.projects.iter().eq(snapshot.projects.values()) {
-            self.projects = snapshot.projects.values().cloned().collect();
+            self.projects = Arc::new(snapshot.projects.values().cloned().collect());
             changed = true;
         }
         if changed {

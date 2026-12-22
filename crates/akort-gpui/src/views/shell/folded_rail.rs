@@ -1,7 +1,7 @@
 //! The 60px folded sidebar.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ListState, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 
@@ -10,20 +10,26 @@ use crate::components::{self, Tone};
 use crate::session::{DesktopSession, ManagementView, PanelTab};
 use crate::theme::{self, AgentState, radius};
 use crate::views::shortcuts::{chord, shift_chord};
-use crate::views::{schedules, sidebar};
+use crate::views::sidebar;
 
+use super::models::rail::RailModel;
 use super::rail::{rail_icon_button, render_account_avatar_button};
 
 pub(super) fn render_folded_rail(
-    session: &DesktopSession,
+    model: &RailModel,
+    list: ListState,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let home_active = session.visible_management() == Some(ManagementView::Home);
-    let needs_active = session.active_tab == PanelTab::NeedsYou
-        && !session.panel_collapsed
-        && !session.full_page_open();
-    let requests = session.owner_requests().len();
-    let active_mgmt = session.active_management;
+    let RailModel {
+        home_active,
+        needs_you_active: needs_active,
+        open_requests: requests,
+        import_active,
+        docs_active,
+        schedules_active,
+        settings_active,
+        ..
+    } = *model;
 
     let mut rail = div()
         .flex()
@@ -100,26 +106,15 @@ pub(super) fn render_folded_rail(
                 ),
         )
         .child(components::hairline_h().w(px(32.0)))
-        .child(
-            div()
-                .id("folded-projects-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .items_center()
-                .gap(px(4.0))
-                .overflow_y_scroll()
-                .children(sidebar::render_folded_project_tiles(session, cx)),
-        );
+        .child(sidebar::render_folded_project_tiles(
+            &model.projects,
+            list,
+            cx,
+        ));
 
-    let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
-    let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
-    let active_schedules = schedules::count_active_schedules(&session.snapshot.scheduled_tasks);
-    let schedule_dot = (active_schedules > 0).then_some(AgentState::Running.color());
-    let import_active = session.import_modal_open;
-    let settings_active = session.settings_open && active_mgmt.is_none();
+    let schedule_dot = model
+        .has_running_schedule
+        .then_some(AgentState::Running.color());
 
     rail = rail.child(
         div()
@@ -165,7 +160,7 @@ pub(super) fn render_folded_rail(
             )
             .child(render_account_avatar_button(
                 "folded-account-avatar",
-                session,
+                model,
                 cx,
             ))
             .child(
