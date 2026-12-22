@@ -85,6 +85,7 @@ fn render_row(
                 session, agent_id, notice, bump, cx,
             )))
         }
+        LiveRow::OlderNotLoaded => Some(agent_chat::older_notice::render_older_notice(bump)),
         LiveRow::MoreWorkers { batch, hidden } => Some(message::inset(render_hidden_workers(
             batch.as_deref(),
             *hidden,

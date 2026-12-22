@@ -19,6 +19,8 @@ pub(super) enum LiveRow {
         hidden: usize,
     },
     Entry(CoordinatorTimelineEntry),
+    /// Stands above the first row while older messages are not loaded.
+    OlderNotLoaded,
 }
 
 impl LiveRow {
@@ -46,6 +48,7 @@ impl LiveRow {
                 CoordinatorTimelineEntry::Transcript { key }
                 | CoordinatorTimelineEntry::FallbackHandoff { key, .. },
             ) => (3, key),
+            Self::OlderNotLoaded => (4, ""),
         }
     }
 }
@@ -55,6 +58,7 @@ struct IndexInputs {
     thread_id: String,
     root_id: String,
     filter: JumpFilter,
+    older_not_loaded: bool,
     maps: SourceMaps,
 }
 
@@ -103,19 +107,27 @@ impl LiveIndex {
         item_keys: &[String],
         filter: JumpFilter,
     ) -> Arc<Vec<LiveRow>> {
+        let older_not_loaded = filter == JumpFilter::Latest
+            && agent_chat::older_notice::has_unloaded_history(snapshot, thread_id, 0);
         if let Some((inputs, rows)) = &self.built
             && inputs.thread_id == thread_id
             && inputs.root_id == root_id
             && inputs.filter == filter
+            && inputs.older_not_loaded == older_not_loaded
             && inputs.maps.is_same(snapshot)
         {
             return Arc::clone(rows);
         }
-        let rows = Arc::new(live_rows(snapshot, root_id, item_keys, filter));
+        let mut rows = live_rows(snapshot, root_id, item_keys, filter);
+        if older_not_loaded {
+            rows.insert(0, LiveRow::OlderNotLoaded);
+        }
+        let rows = Arc::new(rows);
         let inputs = IndexInputs {
             thread_id: thread_id.to_owned(),
             root_id: root_id.to_owned(),
             filter,
+            older_not_loaded,
             maps: SourceMaps::of(snapshot),
         };
         self.built = Some((inputs, Arc::clone(&rows)));

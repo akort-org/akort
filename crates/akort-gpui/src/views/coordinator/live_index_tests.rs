@@ -135,6 +135,7 @@ impl Fixture {
         rows.chunk_by(|a, b| a.is_worker() && b.is_worker())
             .map(|group| match &group[0] {
                 LiveRow::Batch(id) => format!("batch:{id}"),
+                LiveRow::OlderNotLoaded => "older".to_owned(),
                 LiveRow::Entry(_) => group[0].id().1.to_owned(),
                 LiveRow::Worker { .. } | LiveRow::MoreWorkers { .. } => {
                     let mut ids = Vec::new();

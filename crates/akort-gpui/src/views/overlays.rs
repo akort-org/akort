@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use akort_client::StoreSnapshot;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Global,
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -26,6 +25,7 @@ mod new_thread;
 mod palette_view;
 mod recovery_banner;
 mod route_picker;
+mod thread_recency;
 mod toasts;
 
 pub use context_menu::{handle_context_menu_key, handle_context_menu_key_for_window};
@@ -42,6 +42,7 @@ pub(crate) use new_thread::{
 };
 
 use palette_view::footer_hint;
+use thread_recency::{Recency, cached_thread_recency};
 
 pub const PALETTE_W: f32 = 640.0;
 pub const PALETTE_MAX_H: f32 = 480.0;
@@ -698,60 +699,6 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
     }
 }
 
-fn thread_latest_timestamp(snapshot: &StoreSnapshot, mission_id: &str) -> (i64, i32, u64) {
-    let mut best = (0i64, 0i32);
-    let mut consider = |ts: (i64, i32)| {
-        if ts > best {
-            best = ts;
-        }
-    };
-
-    if let Some(mission) = snapshot.missions.get(mission_id)
-        && let Some(ts) = mission.stale_since.as_ref()
-    {
-        consider((ts.seconds, ts.nanos));
-    }
-
-    let mission_threads: std::collections::HashSet<&str> = snapshot
-        .agents
-        .iter()
-        .filter(|(agent_id, _)| snapshot.agent_mission(agent_id).as_deref() == Some(mission_id))
-        .map(|(_, a)| a.thread_id.as_str())
-        .collect();
-
-    for item in snapshot.transcript.values() {
-        if mission_threads.contains(item.thread_id.as_str())
-            && let Some(ts) = item.occurred_at.as_ref()
-        {
-            consider((ts.seconds, ts.nanos));
-        }
-    }
-
-    for event in snapshot.route_events.values() {
-        if snapshot.agent_mission(&event.agent_id).as_deref() == Some(mission_id)
-            && let Some(ts) = event.occurred_at.as_ref()
-        {
-            consider((ts.seconds, ts.nanos));
-        }
-    }
-
-    for req in snapshot.requests.values() {
-        let source = snapshot.needs_you_source(req);
-        if source.mission_id == Some(mission_id)
-            && let Some(ts) = req.created_at.as_ref()
-        {
-            consider((ts.seconds, ts.nanos));
-        }
-    }
-
-    let rev = snapshot
-        .missions
-        .get(mission_id)
-        .and_then(|m| m.r#ref.as_ref())
-        .map_or(0, |r| r.revision);
-    (best.0, best.1, rev)
-}
-
 fn request_title(req: &v1::OwnerRequest) -> String {
     match req.body.as_ref() {
         Some(v1::owner_request::Body::Decision(d)) => d.question.clone(),
@@ -850,12 +797,13 @@ pub fn build_palette_sections(
     let mut seen_actions: Vec<PaletteAction> = Vec::new();
 
     if scope.is_none() || scope == Some("t:") {
-        let mut threads: Vec<(&String, &v1::Mission, (i64, i32, u64))> = session
+        let recency = cached_thread_recency(&session.snapshot);
+        let mut threads: Vec<(&String, &v1::Mission, Recency)> = session
             .snapshot
             .missions
             .iter()
             .filter(|(_, m)| !m.archived)
-            .map(|(id, m)| (id, m, thread_latest_timestamp(&session.snapshot, id)))
+            .map(|(id, m)| (id, m, recency.get(id).copied().unwrap_or_default()))
             .collect();
         threads.sort_by(|(a_id, a_m, a_ts), (b_id, b_m, b_ts)| {
             b_ts.cmp(a_ts)

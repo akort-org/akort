@@ -13,6 +13,7 @@ mod link_open;
 pub mod links;
 pub mod media;
 pub(crate) mod message;
+pub(crate) mod older_notice;
 pub mod overlays;
 pub(crate) mod queue;
 pub mod rich_text;
@@ -667,6 +668,13 @@ fn render_transcript(
                     )
                     .into_any_element(),
             );
+        }
+        if older_notice::has_unloaded_history(
+            &session.snapshot,
+            &target.thread_id,
+            window.hidden_count,
+        ) {
+            rows.push(older_notice::render_older_notice(bump));
         }
         let mut previous: Option<RowGroup> = None;
         for (offset, key) in window.visible.iter().enumerate() {

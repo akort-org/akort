@@ -20,6 +20,8 @@ use crate::v1;
 use crate::views::onboarding;
 use crate::views::shell::ShellUiState;
 
+mod truncated_notice;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectGroup {
     pub id: String,
@@ -772,7 +774,8 @@ pub(crate) fn render_projects_section(
         }
         list = list.child(archived_box);
     }
-    list.into_any_element()
+    list.children(truncated_notice::render_truncated_notice(session, bump))
+        .into_any_element()
 }
 
 pub(crate) fn render_folded_project_tiles(
