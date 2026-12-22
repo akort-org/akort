@@ -23,11 +23,11 @@ use akort_gpui::views::routing::{
     clear_local_login_state, cooldown_remaining_secs, dismiss_mcp_toggle_error,
     ensure_cooldown_ticker, format_cooldown_countdown, hydrate_role_fallback_chain,
     local_login_state, mcp_fetch_count_for_session, mcp_pending_toggles_for_session,
-    mcp_toggle_error_for_session, move_source_by_delta, reorder_source_ids,
+    mcp_toggle_error_for_session, move_source_by_delta, open_add_source_form, reorder_source_ids,
     reset_add_source_submission_state, reset_cooldown_ticker_for_test, reset_mcp_cache_for_test,
-    rows_have_active_countdown, set_add_source_panel_open, set_selected_harness,
-    should_advance_cooldown_tick, submit_add_account_source, toggle_mcp_server_state,
-    trigger_local_account_login, unified_account_rows_for_harness,
+    rows_have_active_countdown, set_selected_harness, should_advance_cooldown_tick,
+    submit_add_account_source, toggle_mcp_server_state, trigger_local_account_login,
+    unified_account_rows_for_harness,
 };
 use akort_gpui::views::settings::{
     BridgeOperation, BridgeTokenState, FORGE_VAULT_MANAGED_BADGE, ForgeCredentialSourceView,
@@ -1385,8 +1385,8 @@ fn unified_accounts_render_pools_and_account_popover(cx: &mut TestAppContext) {
     assert_eq!(rows[1].source_id, "src-proxy");
 
     set_selected_harness("claude");
-    set_add_source_panel_open(true);
     h.session.update(&mut h.vcx, |s, cx| {
+        open_add_source_form(s, "claude", cx);
         s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
     });
     h.vcx.run_until_parked();

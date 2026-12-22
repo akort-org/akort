@@ -41,7 +41,8 @@ pub(super) fn nothing_to_connect(snapshot: &StoreSnapshot) -> (&'static str, Str
     if snapshot.harnesses.is_empty() {
         (
             "No providers registered",
-            "Providers known to this machine appear here.".to_owned(),
+            "Providers known to this machine appear here. You can already add an account under Accounts."
+                .to_owned(),
         )
     } else if connected > 0 {
         (

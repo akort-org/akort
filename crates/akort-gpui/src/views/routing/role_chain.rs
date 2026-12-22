@@ -4,6 +4,9 @@ use super::*;
 use crate::components::Tone;
 use crate::views::settings::widgets::disclosure;
 
+const ROLE_RULES_CHANGED: &str =
+    "These rules changed while you were editing. Discard your changes to see them.";
+
 pub(super) fn render_role_header(
     session: &DesktopSession,
     role: &str,
@@ -23,7 +26,10 @@ pub(super) fn render_role_header(
         components::secondary_button("chain-add", "Add route")
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 let mut st = ui_state().lock();
-                let d = st.role_drafts.entry(key.clone()).or_default();
+                let d = st
+                    .role_drafts
+                    .entry((cx.entity_id(), key.clone()))
+                    .or_default();
                 if try_add_fallback_entry(&s.snapshot, &key, d) {
                     cx.notify();
                 }
@@ -37,13 +43,34 @@ pub(super) fn render_role_header(
         };
         components::disabled_cta("chain-add-loading", "Add route", reason).into_any_element()
     };
-    let save = if saveable {
+    let outdated = draft.base != role_policy_base(snapshot, role_key);
+    let reload = outdated.then(|| {
+        let key = role_key.to_owned();
+        components::secondary_button("chain-reload", "Discard my changes")
+            .debug_selector(|| "chain-reload".to_owned())
+            .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                let draft_key = (cx.entity_id(), key.clone());
+                ui_state().lock().role_drafts.remove(&draft_key);
+                cx.notify();
+            }))
+    });
+    let save = if outdated {
+        components::disabled_cta("chain-save", "Save", ROLE_RULES_CHANGED).into_any_element()
+    } else if saveable {
         let (name, key) = (role.to_owned(), role_key.to_owned());
         components::primary_button("chain-save", "Save")
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                let base = role_policy_base(&s.snapshot, &key);
                 let current = {
                     let mut st = ui_state().lock();
-                    let d = st.role_drafts.entry(key.clone()).or_default();
+                    let d = st
+                        .role_drafts
+                        .entry((cx.entity_id(), key.clone()))
+                        .or_default();
+                    if d.base != base {
+                        cx.notify();
+                        return;
+                    }
                     let snap = d.clone();
                     d.dirty = false;
                     d.chain_dirty = false;
@@ -57,7 +84,9 @@ pub(super) fn render_role_header(
         components::disabled_cta("chain-save-empty", "Save", "Add a route before saving")
             .into_any_element()
     };
-    let detail = if draft.dirty || draft.chain_dirty {
+    let detail = if outdated {
+        ROLE_RULES_CHANGED
+    } else if draft.dirty || draft.chain_dirty {
         "Unsaved changes"
     } else if policy.is_some() {
         "How agents in this role pick a model"
@@ -85,7 +114,14 @@ pub(super) fn render_role_header(
                         )),
                 ),
         )
-        .child(row().flex_none().gap(px(8.0)).child(add).child(save))
+        .child(
+            row()
+                .flex_none()
+                .gap(px(8.0))
+                .children(reload)
+                .child(add)
+                .child(div().debug_selector(|| "chain-save".to_owned()).child(save)),
+        )
 }
 
 type ChainEdit = fn(&StoreSnapshot, &str, &mut PolicyDraft, usize) -> bool;
@@ -115,7 +151,10 @@ fn chain_action(
     .tooltip(components::text_tooltip(tip))
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         let mut st = ui_state().lock();
-        let d = st.role_drafts.entry(key.clone()).or_default();
+        let d = st
+            .role_drafts
+            .entry((cx.entity_id(), key.clone()))
+            .or_default();
         if edit(&s.snapshot, &key, d, idx) {
             cx.notify();
         }
