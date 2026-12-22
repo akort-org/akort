@@ -28,6 +28,9 @@ pub(super) struct Alignment {
     pub(super) runs: Vec<Run>,
     /// Sorted, disjoint ranges of new indices.
     pub(super) changed: Vec<Range<usize>>,
+    /// Messages read to find the runs.
+    #[cfg(test)]
+    pub(super) compared: usize,
 }
 
 impl Alignment {
@@ -46,6 +49,8 @@ impl Alignment {
                     len: old.len() - trimmed_front,
                 }],
                 changed: changed.clone(),
+                #[cfg(test)]
+                compared: 0,
             },
         }
     }
@@ -59,12 +64,13 @@ impl Alignment {
             .map(|(chunk, _)| chunk.len())
             .sum();
         let mut changed = Vec::new();
+        #[cfg(test)]
+        let mut compared = 0;
         let mut is_same = |was: usize, is: usize| {
             #[cfg(test)]
-            crate::views::scale_counters::visited(
-                crate::views::scale_counters::Surface::Coordinator,
-                1,
-            );
+            {
+                compared += 1;
+            }
             if old.id(was) != new.id(is) {
                 return false;
             }
@@ -94,6 +100,8 @@ impl Alignment {
                 },
             ],
             changed,
+            #[cfg(test)]
+            compared,
         }
     }
 }

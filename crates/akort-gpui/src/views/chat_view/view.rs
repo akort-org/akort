@@ -1,5 +1,6 @@
 //! The state of one conversation, and the only place that edits its list.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -90,7 +91,11 @@ impl ChatView {
         }
         self.model = model.clone();
         if is_at_end {
-            self.scroll_to_end();
+            if self.list.is_following_tail() {
+                self.hold.clear();
+            } else {
+                self.scroll_to_end();
+            }
             let newest = model.window.len().checked_sub(1);
             self.last_seen = newest.and_then(|index| model.window.id(index).cloned());
         }
@@ -147,6 +152,40 @@ impl ChatView {
 
     pub(crate) fn rows(&self) -> &ChatRows {
         &self.rows
+    }
+
+    /// Where a row was in the last layout: above the viewport, on screen, or below it or not measured yet.
+    pub(crate) fn side_of_row(&self, id: &RowId) -> Option<Ordering> {
+        let position = self.rows.position_of(id)?;
+        let top = self.list.logical_scroll_top().item_ix;
+        let viewport = self.list.viewport_bounds();
+        if viewport.size.height <= px(0.0) {
+            return Some(Ordering::Greater);
+        }
+        if position < top {
+            // A list told to go to its end has its top there until the next layout.
+            let is_end = top == self.rows.len() && position + 1 == top;
+            return Some(if is_end {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            });
+        }
+        let bounds = |position| self.list.bounds_for_item(position);
+        // A row due to be measured again still starts where the one before it ends.
+        let start = bounds(position).map(|row| row.top()).or_else(|| {
+            let before = position.checked_sub(1).filter(|before| *before >= top)?;
+            Some(bounds(before)?.bottom())
+        });
+        let is_below = match start {
+            Some(start) => start + self.model.style.padding.top >= viewport.bottom(),
+            None => position != top,
+        };
+        Some(if is_below {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        })
     }
 
     /// Follows new messages again.
@@ -231,6 +270,8 @@ impl ChatView {
             map: self.next_map(model, &diff),
         };
         let alignment = Alignment::of(&old.window, &rows.window, &diff);
+        #[cfg(test)]
+        crate::views::scale_counters::visited(counted_as(self.surface), alignment.compared);
         // A list of errors shares no run of rows with the full conversation.
         let has_runs = self.model.shows_tail() == model.shows_tail();
         let runs = if has_runs { &*alignment.runs } else { &[] };

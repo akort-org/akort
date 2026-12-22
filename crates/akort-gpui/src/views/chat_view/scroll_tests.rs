@@ -383,3 +383,66 @@ fn the_error_list_starts_at_the_message_that_was_on_top(cx: &mut TestAppContext)
     show(&mut screen, JumpFilter::Latest);
     assert_eq!(screen.y(&next_error), y);
 }
+
+#[gpui::test]
+fn a_row_is_above_on_or_below_the_screen(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(200, Surface::InlineAgent, cx);
+    let side = |screen: &Screen, row: RowId| {
+        let view = screen
+            .view
+            .read_with(&screen.vcx, |view, _| view.side_of_row(&row));
+        view.map(|side| side as i8)
+    };
+    let message =
+        |screen: &Screen, index: usize| RowId::Item(id(screen.thread.ordinals[index]).into());
+    assert_eq!(side(&screen, message(&screen, 199)), Some(0), "at the end");
+    assert_eq!(side(&screen, message(&screen, 100)), Some(-1));
+    assert_eq!(side(&screen, RowId::Outgoing("none".into())), None);
+
+    let mut model = screen.model();
+    model.verification = Some("agent".into());
+    screen.show_model(model);
+    let card = RowId::Verification("agent".into());
+    assert_eq!(side(&screen, card.clone()), Some(0));
+    // The card is measured again in every sync, and is asked for between the sync and the layout.
+    screen.scroll(200.0);
+    let model = screen.model();
+    screen.view.update(&mut screen.vcx, |view, _| {
+        view.sync(&model);
+    });
+    assert_eq!(side(&screen, card.clone()), Some(1), "scrolled away");
+    screen.scroll(-150.0);
+    screen.view.update(&mut screen.vcx, |view, _| {
+        view.sync(&model);
+    });
+    assert_eq!(side(&screen, card.clone()), Some(0), "partly on screen");
+
+    screen.scroll_to_top(0.0);
+    assert_eq!(side(&screen, message(&screen, 0)), Some(0));
+    assert_eq!(
+        side(&screen, message(&screen, 199)),
+        Some(1),
+        "not measured"
+    );
+    assert_eq!(side(&screen, card.clone()), Some(1));
+    screen
+        .view
+        .update(&mut screen.vcx, |view, _| view.scroll_to_end());
+    assert_eq!(
+        side(&screen, card),
+        Some(0),
+        "sent to the end, not laid out"
+    );
+}
+
+#[gpui::test]
+fn reads_count_for_the_surface_that_makes_them(cx: &mut TestAppContext) {
+    use crate::views::scale_counters::{self, Surface as Counted};
+    let mut screen = Screen::new(50, Surface::InlineAgent, cx);
+    scale_counters::take();
+    screen.thread.remove(20);
+    screen.show();
+    let counts = scale_counters::take();
+    assert!(counts.rows(Counted::AgentChat).visited > 0);
+    assert_eq!(counts.rows(Counted::Coordinator).visited, 0);
+}
