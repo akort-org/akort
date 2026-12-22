@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use akort_client::OlderState;
 use gpui::{Context, Entity, Render, TestAppContext, VisualTestContext, Window, px, size};
 
 use super::*;
@@ -71,7 +72,9 @@ fn snapshot(items: usize, has_older: bool) -> StoreSnapshot {
         );
     }
     if has_older {
-        Arc::make_mut(&mut snapshot.threads_with_older).insert(THREAD.to_owned());
+        let mut older = OlderState::default();
+        older.has_more = true;
+        snapshot.set_thread_older(THREAD, older);
     }
     snapshot
 }
