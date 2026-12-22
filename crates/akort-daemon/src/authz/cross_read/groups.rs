@@ -80,7 +80,7 @@ pub(super) fn classify_row(item: &v1::TranscriptItem) -> RowClass {
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct RedactionGroup {
     pub(super) before: String,
     pub(super) members: Vec<usize>,

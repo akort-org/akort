@@ -617,4 +617,8 @@ pub(super) fn select_transcript_window_sql_with_stats(
 }
 
 #[cfg(test)]
+mod comparison;
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;
