@@ -383,11 +383,34 @@ fn a_lagging_host_is_resumed_only_while_that_makes_progress() {
 fn a_gap_the_log_may_not_cover_loads_again() {
     for reason in ["replay_unavailable", "replay_unscoped", "", "something new"] {
         let mut t = loading_at(1, 1024);
+        assert_eq!(reopened_after(&mut t, reason), None, "loading: {reason}");
+        let mut t = loading_at(1, 1024);
         install(&mut t);
-        assert_eq!(reopened_after(&mut t, reason), None, "{reason}");
+        assert_eq!(reopened_after(&mut t, reason), None, "live: {reason}");
     }
-    let mut t = loading_at(1, 1024);
-    assert_eq!(reopened_after(&mut t, "overflow"), None, "still loading");
+}
+
+#[test]
+fn a_lag_during_a_load_keeps_the_load_and_what_it_buffered() {
+    for (deltas, last) in [(vec![], 1), (vec![2, 3], 3)] {
+        let mut t = loading_at(1, 1024);
+        for cursor in &deltas {
+            t.on_delta(delta_frame(*cursor, "evt"));
+        }
+        let lag = v1::GapFrame {
+            interest_id: "A".into(),
+            generation: 1,
+            from_cursor: last,
+            to_cursor: 90,
+            reason: "overflow".into(),
+        };
+        assert!(t.on_gap(lag).is_empty(), "the load goes on");
+        assert_eq!(install(&mut t), (last, deltas.len()));
+        assert_eq!(
+            resumed_after(t.resume_after_overflow("A", 1)),
+            (2, Some(last))
+        );
+    }
 }
 
 #[test]

@@ -140,21 +140,63 @@ async fn a_disconnect_before_the_pages_arrive_loads_at_a_fresh_cut() {
 }
 
 #[tokio::test]
-async fn a_gap_in_answer_to_the_resume_loads_at_a_fresh_cut() {
+async fn a_replay_the_log_no_longer_covers_loads_exactly_once_more() {
     let (host, store, _) = Host::start(true);
     let load = host.next_load().await;
     let kept = host.flood();
-    host.drained().await;
+    let page = host.page();
     host.commit(mission("m-1", 2));
+    host.commit(mission("m-lost", 1));
+    host.drained().await;
     {
         let mut world = host.world.lock();
         world.log_floor = world.head();
     }
-    load.send(host.page()).unwrap();
+    load.send(page).unwrap();
+
     let load = host.next_load().await;
-    load.send(host.page()).unwrap();
+    let page = host.page();
+    let kept_again = host.flood();
+    host.commit(mission("m-late", 1));
+    host.drained().await;
+    load.send(page).unwrap();
+    until(&store, live_env).await;
+    for revision in 3..20 {
+        host.commit(mission("m-1", revision));
+        tokio::task::yield_now().await;
+    }
     host.assert_in_step(&store).await;
-    assert_eq!(host.subscribes(), [None, Some(kept), None]);
+    let seen = store.snapshot();
+    for id in ["m-lost", "m-late"] {
+        assert!(seen.missions.contains_key(id), "{id}");
+    }
+    assert_eq!(
+        host.subscribes(),
+        [None, Some(kept), None, Some(kept_again)],
+        "one gap, one more load"
+    );
+    store.close();
+}
+
+#[tokio::test]
+async fn a_host_that_lags_during_the_load_is_still_loaded_once() {
+    let (host, store, _) = Host::start(true);
+    let load = host.next_load().await;
+    host.commit(mission("m-1", 2));
+    let kept = host.head();
+    let page = host.page();
+    host.world.lock().lag();
+    host.commit(mission("m-1", 3));
+    host.commit(deleted("missions", "m-2"));
+    host.drained().await;
+    host.world.lock().lags = 3;
+    load.send(page).unwrap();
+    host.assert_in_step(&store).await;
+    let resumes = host.subscribes();
+    assert_eq!(
+        (resumes.len(), resumes[0], resumes[1]),
+        (5, None, Some(kept))
+    );
     store.close();
 }
 

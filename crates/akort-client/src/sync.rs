@@ -487,10 +487,30 @@ struct Interest {
     applied: Option<u64>,
     acknowledged: Option<u64>,
     caught_up: bool,
-    /// The load's buffer ran full: this generation takes no more frames and a resume replays what it missed.
+    /// The load missed deltas: this generation takes no more frames and a resume replays them.
     is_overflowed: bool,
     /// Where the last resume after a lag started; the next one must start later, or the interest loads again.
     lag_resume: Option<u64>,
+}
+
+impl Interest {
+    /// Ends the buffer of a load at its last delta; the load goes on and a resume replays what follows.
+    fn stop_buffering(&mut self, cause: &str) {
+        let Phase::Loading {
+            cut, buffer, bytes, ..
+        } = &self.phase
+        else {
+            return;
+        };
+        self.is_overflowed = true;
+        tracing::warn!(
+            interest = %self.spec.interest_id,
+            cause,
+            buffered_bytes = *bytes,
+            cursor = buffer.keys().next_back().unwrap_or(cut),
+            "changes dropped while a snapshot loads; the host replays those after this cursor"
+        );
+    }
 }
 
 /// Pure `(interest_id, generation)` state machine; never acks loading interests and drops retired generations.
@@ -753,13 +773,7 @@ impl InterestTable {
                 }
                 let next_bytes = bytes.saturating_add(delta.encoded_len());
                 if next_bytes > budget {
-                    interest.is_overflowed = true;
-                    tracing::warn!(
-                        interest = %delta.interest_id,
-                        buffered_bytes = *bytes,
-                        cursor = buffer.keys().next_back().unwrap_or(cut),
-                        "too many changes while a snapshot loads; the host replays those after this cursor"
-                    );
+                    interest.stop_buffering("the buffer is full");
                     return Vec::new();
                 }
                 *bytes = next_bytes;
@@ -794,6 +808,10 @@ impl InterestTable {
             return Vec::new();
         }
         let after = match interest.phase {
+            Phase::Loading { .. } if gap.reason == LAGGED => {
+                interest.stop_buffering("the host fell behind");
+                return Vec::new();
+            }
             Phase::Live { .. } if gap.reason == LAGGED => interest.applied,
             _ => None,
         };
