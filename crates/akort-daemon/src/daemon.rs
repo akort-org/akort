@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use crate::authz::{self, ActorKind, CommandAction, ReadScope};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{DaemonError, unsupported};
+use crate::file_lock::HeldFileLock;
 use crate::mesh;
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
@@ -1418,7 +1419,7 @@ pub struct AkortDaemon {
     active_title_jobs: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<AkortDaemon>>,
     state_dir: PathBuf,
-    state_lock: parking_lot::Mutex<Option<std::fs::File>>,
+    state_lock: parking_lot::Mutex<Option<HeldFileLock>>,
     /// This daemon's process, stamped on every attempt it reserves.
     instance: String,
     /// Earlier daemon processes of this store not yet proven gone when this one took the lock.
@@ -1536,33 +1537,31 @@ fn mint_session_token() -> Result<Zeroizing<String>, DaemonError> {
     Ok(Zeroizing::new(hex::encode(*bytes)))
 }
 
-fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
-    let file = crate::ipc::open_private_lock_file(state_dir, LOCK_FILE)?;
-    // A child forked by this process keeps a dup of a released lock fd until its exec closes it.
+fn acquire_state_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
+    let mut file = crate::ipc::open_private_lock_file(state_dir, LOCK_FILE)?;
+    // A holder killed before it could unlock leaves the lock to any child it forked until that child execs.
     let deadline = std::time::Instant::now() + STATE_LOCK_WAIT;
     let mut backoff = std::time::Duration::from_millis(5);
-    loop {
-        match file.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(DaemonError::Invalid(format!(
-                    "state directory {} is already locked by another akortd instance",
-                    state_dir.display()
-                )));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    let lock = loop {
+        file = match HeldFileLock::try_exclusive(file)? {
+            Ok(lock) => break lock,
+            Err(busy) => busy,
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(DaemonError::Invalid(format!(
+                "state directory {} is already locked by another akortd instance",
+                state_dir.display()
+            )));
         }
-    }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        lock.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    Ok(file)
+    Ok(lock)
 }
 
 /// A session a multiplexed host keeps alive across a daemon restart, reattached through its channel and bind token.
@@ -1636,7 +1635,7 @@ impl UpdateResumeCandidates {
 }
 
 /// Holds `akortd.lock` for `akortd --update-preflight`, so a preflight never shares the state directory with a daemon or a recovery.
-pub fn acquire_preflight_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
+pub fn acquire_preflight_state_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
     crate::updater::activate::acquire_daemon_state_lock(state_dir)
 }
 
@@ -1655,8 +1654,8 @@ fn check_update_admits_open(state_dir: &Path) -> Result<(), DaemonError> {
 /// Takes `akortd.lock` between two update-lock checks, so an activation that began while this open waited still wins.
 fn lock_state_dir_for_open(
     state_dir: &Path,
-    acquire: impl FnOnce(&Path) -> Result<std::fs::File, DaemonError>,
-) -> Result<std::fs::File, DaemonError> {
+    acquire: impl FnOnce(&Path) -> Result<HeldFileLock, DaemonError>,
+) -> Result<HeldFileLock, DaemonError> {
     check_update_admits_open(state_dir)?;
     let lock = acquire(state_dir)?;
     check_update_admits_open(state_dir)?;
@@ -3706,6 +3705,9 @@ mod tests {
     use super::*;
     use crate::clock::ManualClock;
 
+    #[cfg(unix)]
+    mod update_lock_release;
+
     #[test]
     fn design_feedback_and_waiver_ledger_bytes_drop_free_text() {
         let revise = v1::ReviseDesignRequest {
@@ -4009,12 +4011,14 @@ mod tests {
     #[test]
     fn a_held_update_lock_keeps_every_other_open_out() {
         let dir = TempDir::new("update-lock");
-        let lock = crate::ipc::open_private_lock_file(
+        let file = crate::ipc::open_private_lock_file(
             &dir.0,
             crate::updater::activate::UPDATE_LOCK_GUARD_FILE,
         )
         .unwrap();
-        lock.try_lock().unwrap();
+        let lock = HeldFileLock::try_exclusive(file)
+            .unwrap()
+            .expect("the update lock is free");
         let refused = AkortDaemon::open(DaemonConfig::new(&dir.0));
         assert!(
             refused.as_ref().is_err_and(|error| error
