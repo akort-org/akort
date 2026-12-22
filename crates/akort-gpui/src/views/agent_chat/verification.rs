@@ -178,6 +178,7 @@ pub(super) fn render_verification_card(
     Some(inset(
         components::card()
             .id(SharedString::from(format!("verification-card-{pr_id}")))
+            .debug_selector(|| "verification-card".to_owned())
             .w_full()
             .gap(px(12.0))
             .p(px(14.0))

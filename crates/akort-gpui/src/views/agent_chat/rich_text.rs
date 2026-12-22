@@ -1284,6 +1284,19 @@ fn security_banner(
         .into_any_element()
 }
 
+/// Shows lines wider than the block by scrolling; a vertical wheel stays with the conversation.
+fn sideways(id: String, lines: gpui::Div, scroll: Option<ScrollHandle>) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
+        .child(lines)
+}
+
 /// The sideways scroll of a block, kept by the conversation while the row is off screen.
 fn code_scroll(live: Option<&LiveScope<'_>>, block: usize, cx: &mut App) -> Option<ScrollHandle> {
     let row = live?.row?;
@@ -1323,15 +1336,10 @@ fn render_code_block(
         ));
 
     let mut lines = div()
-        .id(SharedString::from(format!(
-            "rich-code-{message_key}-{block_idx}"
-        )))
+        .flex_none()
+        .min_w_full()
         .flex()
         .flex_col()
-        .w_full()
-        .min_w_0()
-        .overflow_x_scroll()
-        .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
         .px(px(10.0))
         .py(px(8.0));
 
@@ -1370,7 +1378,11 @@ fn render_code_block(
         .border_color(theme::LINE)
         .overflow_hidden()
         .child(header)
-        .child(lines)
+        .child(sideways(
+            format!("rich-code-{message_key}-{block_idx}"),
+            lines,
+            scroll,
+        ))
         .into_any_element()
 }
 
@@ -1400,17 +1412,7 @@ fn render_diff_block(
             "Diff",
         ));
 
-    let mut rows = div()
-        .id(SharedString::from(format!(
-            "rich-diff-{message_key}-{block_idx}"
-        )))
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .overflow_x_scroll()
-        .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
-        .py(px(6.0));
+    let mut rows = div().flex_none().min_w_full().flex().flex_col().py(px(6.0));
 
     for (line_idx, line) in lines.iter().enumerate() {
         let (bg, fg) = match line.kind {
@@ -1451,7 +1453,11 @@ fn render_diff_block(
         .border_color(theme::LINE)
         .overflow_hidden()
         .child(header)
-        .child(rows)
+        .child(sideways(
+            format!("rich-diff-{message_key}-{block_idx}"),
+            rows,
+            scroll,
+        ))
         .into_any_element()
 }
 

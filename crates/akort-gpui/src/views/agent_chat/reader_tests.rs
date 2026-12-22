@@ -5,6 +5,7 @@ use gpui::{Bounds, Pixels, TestAppContext, point, px};
 use super::selectable_text::active_selection;
 use super::test_chat::{Chat, Screen};
 use super::*;
+use crate::views::chat_view::CodeBlock;
 use crate::views::scale_support::{row_id, thread_id};
 
 const ROWS: usize = 120;
@@ -118,6 +119,55 @@ fn windows_on_one_thread_do_not_share_a_selection(cx: &mut TestAppContext) {
     let end = drag_in(&mut chat.inline, ROWS - 1);
     chat.inline.release(end);
     assert!(!holds(&mut popout) && holds(&mut chat.inline));
+
+    chat.app.take_counts();
+    let end = drag_in(&mut popout, ROWS - 1);
+    popout.release(end);
+    assert!(holds(&mut popout) && !holds(&mut chat.inline));
+    // Of the main window only the panel, which shows that the old selection is gone.
+    assert_eq!(chat.app.take_counts().renders[..5], [0, 0, 0, 1, 0]);
+}
+
+/// Scrolls a block sideways, then its row away and back.
+fn assert_block_keeps_its_scroll(text: &str, cx: &mut TestAppContext) {
+    let mut chat = Chat::open(ROWS, cx);
+    chat.put(ROWS - 1, text);
+    let block = row(&mut chat.inline, ROWS - 1);
+    let at = point(block.center().x, block.bottom() - px(14.0));
+    let view = chat.inline.view(0);
+    let offset = |chat: &mut Chat| {
+        view.update(&mut chat.app.vcx, |view, _| {
+            let item = SharedString::from(row_id(0, ROWS - 1));
+            view.code_scroll(CodeBlock { item, block: 0 }).offset().x
+        })
+    };
+    chat.inline.scroll_at(at, 0.0, 50.0);
+    let moved = row(&mut chat.inline, ROWS - 1);
+    assert_eq!(
+        moved.top(),
+        block.top() + px(50.0),
+        "a vertical wheel moves the chat"
+    );
+    assert_eq!(moved.size, block.size);
+    chat.inline.scroll_at(at, 0.0, -50.0);
+    assert_eq!(offset(&mut chat), px(0.0));
+
+    chat.inline.scroll_at(at, -200.0, 0.0);
+    assert_eq!(offset(&mut chat), px(-200.0));
+    chat.inline.scroll(3000.0);
+    assert_eq!(chat.inline.y(ROWS - 1), None);
+    chat.inline.scroll(-9000.0);
+    assert!(chat.inline.y(ROWS - 1).is_some());
+    assert_eq!(offset(&mut chat), px(-200.0));
+}
+
+#[gpui::test]
+fn code_scrolled_sideways_stays_so_when_its_row_returns(cx: &mut TestAppContext) {
+    let wide = "wide ".repeat(120);
+    let code = format!("```rust\nlet a = 1;\nlet wide = \"{wide}\";\n```");
+    assert_block_keeps_its_scroll(&code, cx);
+    let diff = format!("```diff\n-let a = 1;\n+let wide = \"{wide}\";\n```");
+    assert_block_keeps_its_scroll(&diff, cx);
 }
 
 #[gpui::test]

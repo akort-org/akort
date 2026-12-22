@@ -148,9 +148,13 @@ impl Chat {
     }
 
     pub(super) fn pop_out(&mut self, cx: &mut TestAppContext) -> Screen {
+        self.pop_out_of_height(700.0, cx)
+    }
+
+    pub(super) fn pop_out_of_height(&mut self, height: f32, cx: &mut TestAppContext) -> Screen {
         let key = WindowKey::agent(mission_id(0), coordinator_id(0));
         let session = self.app.session.clone();
-        let window = cx.open_window(size(px(900.0), px(700.0)), move |window, cx| {
+        let window = cx.open_window(size(px(900.0), px(height)), move |window, cx| {
             PopoutView::new(session, key, window, cx)
         });
         let vcx = VisualTestContext::from_window(window.into(), cx);

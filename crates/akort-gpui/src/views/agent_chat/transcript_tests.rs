@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use gpui::{TestAppContext, px};
 
-use super::super::test_chat::Chat;
+use super::super::test_chat::{Chat, Screen};
 use super::*;
 use crate::views::scale_counters::Surface as Counted;
 use crate::views::scale_support::{coordinator_id, put_row, row_id, thread_id};
@@ -209,4 +209,45 @@ fn a_citation_jump_shows_and_marks_a_message_far_above(cx: &mut TestAppContext) 
         assert!(ui.is_highlighted(&thread_id(1), &source));
     });
     assert!(chat.inline.bounds("jump-to-latest-message").is_some());
+}
+
+#[gpui::test]
+fn a_low_window_puts_turns_closer_together(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(20, cx);
+    let step = |screen: &mut Screen| screen.y(19).unwrap() - screen.y(18).unwrap();
+    let mut roomy = chat.pop_out(cx);
+    let mut low = chat.pop_out_of_height(420.0, cx);
+    assert_eq!(step(&mut roomy) - step(&mut low), px(TURN_GAP - 14.0));
+}
+
+#[gpui::test]
+fn the_verification_card_closes_the_conversation(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(20, cx);
+    assert!(chat.inline.bounds("verification-card").is_none());
+    let lane = |snapshot: &mut StoreSnapshot| {
+        let node = v1::PlanNode {
+            id: "node-a".to_owned(),
+            owner: coordinator_id(0),
+            verdict: Some(v1::Verdict::Approve as i32),
+            ..Default::default()
+        };
+        let pr = v1::PullRequest {
+            r#ref: Some(v1::Ref {
+                id: "pr-1".to_owned(),
+                ..Default::default()
+            }),
+            lane_id: "node-a".to_owned(),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut snapshot.plan_nodes).insert("node-a".to_owned(), node);
+        Arc::make_mut(&mut snapshot.prs).insert("pr-1".to_owned(), pr);
+    };
+    chat.app.publish(lane);
+    for last in [19, 20] {
+        chat.put(last, "The newest message");
+        let row = format!("agent-chat-row-{}", row_id(0, last));
+        let row = chat.inline.bounds(&row).expect("the end is on screen");
+        let card = chat.inline.bounds("verification-card").expect("below it");
+        assert_eq!(card.top() - row.bottom(), px(2.0 * GROUP_GAP));
+    }
 }
