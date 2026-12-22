@@ -1,6 +1,6 @@
 //! A merge the forge performed is recorded, but it finishes a speculative lane only through the full gate.
 
-use akort_daemon::pr_sync::{ForgeMergeOutcome, ForgePrState};
+use akort_daemon::pr_sync::{ForgeMergeOutcome, ForgePr, ForgePrState};
 use akort_daemon::v1::{self, LandingStageState as Stage};
 
 use crate::roles::{Forge, green};
@@ -83,24 +83,71 @@ async fn bump_while_queued_keeps_the_lane_open() {
     land_a_follow_up(&world).await;
 }
 
-/// N's old landing outlives N, which finished on a follow-up PR, and the compaction of what N owed.
-#[tokio::test]
-async fn compaction_never_revives_a_superseded_landing() {
-    let (world, c2) = landing("pipe-5e-compacted").await;
+/// N finishes on PR 3 while the landing of PR 2 is open; P is ready to be folded.
+async fn finished_on_a_follow_up(world: &World, c2: &str) {
     world.link_pr(N, 3).await;
-    world.push(3, &c2).await;
-    world.observe(3, ForgePrState::Merged, &c2).await;
+    world.push(3, c2).await;
+    world.observe(3, ForgePrState::Merged, c2).await;
     assert_done(&world.mark_done(N).await);
     world.release(P).await;
-    let folded = world.compact("m1", P).await;
-    assert_ne!(phase(&folded), "rejected", "{folded}");
-    assert_eq!(world.upstream(N, P), None, "nothing is owed any more");
+}
+
+/// PR 1 is green at the same head and sorts before the PR of the old landing.
+#[tokio::test]
+async fn an_old_landing_never_merges_another_pr_and_holds_back_compaction() {
+    let (world, c2) = landing("pipe-5e-compacted").await;
+    finished_on_a_follow_up(&world, &c2).await;
+    assert_blocked(&world.compact("m1", P).await, "speculative_deps");
+    world.link_pr(N, 1).await;
+    world.push(1, &c2).await;
+
     let forge = Forge::default();
     world.drain_forge(&forge).await;
     assert_eq!(forge.merges(), []);
     assert_eq!(world.landing(2, &c2), [Stage::Failed; 3]);
     assert_eq!(queue_state(&world, 2), v1::MergeQueueState::Failed);
+    assert_eq!(queue_state(&world, 1), v1::MergeQueueState::NotQueued);
     assert!(world.is_done(N));
+
+    let folded = world.compact("m1", P).await;
+    assert_ne!(phase(&folded), "rejected", "{folded}");
+    assert_eq!(world.upstream(N, P), None, "nothing is owed any more");
+    world.drain_forge(&forge).await;
+    assert_eq!(forge.merges(), []);
+}
+
+/// The forge queued the old merge; it stops waiting on any final answer, and the owner can withdraw an unsent one.
+#[tokio::test]
+async fn every_landing_ends_and_then_lets_compaction_through() {
+    let closed = |c2: &str| Some(green(ForgePrState::Closed, c2));
+    let pushed = |_: &str| Some(green(ForgePrState::Open, &"9".repeat(40)));
+    let landed = |c2: &str| Some(green(ForgePrState::Merged, c2));
+    let gone = |_: &str| None;
+    let answers: [fn(&str) -> Option<ForgePr>; 4] = [closed, pushed, landed, gone];
+    for (index, answer) in answers.into_iter().enumerate() {
+        let (world, c2) = landing(&format!("pipe-5e-queued-{index}")).await;
+        let forge = Forge::default();
+        let queued = ForgeMergeOutcome::Queued;
+        forge.answers.lock().expect("answers").push_back(queued);
+        world.drain_forge(&forge).await;
+        finished_on_a_follow_up(&world, &c2).await;
+        *forge.pull.lock().expect("pull") = Some(green(ForgePrState::Open, &c2));
+        world.drain_forge(&forge).await;
+        assert_blocked(&world.compact("m1", P).await, "speculative_deps");
+
+        *forge.pull.lock().expect("pull") = answer(&c2);
+        world.drain_forge(&forge).await;
+        assert_eq!(forge.merges(), [(2, c2.clone())], "asked once, {index}");
+        let folded = world.compact("m1", P).await;
+        assert_ne!(phase(&folded), "rejected", "{index}: {folded}");
+    }
+
+    let (world, c2) = landing("pipe-5e-withdrawn").await;
+    finished_on_a_follow_up(&world, &c2).await;
+    assert_blocked(&world.compact("m1", P).await, "speculative_deps");
+    world.withdraw(2, &c2).await;
+    let folded = world.compact("m1", P).await;
+    assert_ne!(phase(&folded), "rejected", "{folded}");
 }
 
 /// 5e

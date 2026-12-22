@@ -167,16 +167,18 @@ pub(crate) fn record(tx: &mut Tx, node_id: &str, kind: LaunchKind) -> Result<(),
     hooks::drop_foreign_baseline(tx, node_id)
 }
 
-/// How many unfinished dependents still need a node in `ids` as their upstream.
-pub(crate) fn compaction_blockers(state: &DaemonState, ids: &BTreeSet<String>) -> u64 {
+/// How many dependents still need a node in `ids`: unfinished ones, and those whose open landing only the obligation keeps from another PR.
+pub(crate) fn compaction_blockers(tx: &Tx, ids: &BTreeSet<String>) -> Result<u64, Rejection> {
+    let state = tx.state();
     let pipelining = &state.internal.pipelining;
     if pipelining.is_empty() {
-        return 0;
+        return Ok(0);
     }
+    let landing = crate::pr_sync::lanes_with_open_landings(tx)?;
     let unfinished = |node_id: &str| is_live(state, node_id) && !is_done(state, node_id);
     let mut blocked: BTreeSet<(&str, &str)> = BTreeSet::new();
     for (dependent, rows) in &pipelining.upstreams {
-        if !unfinished(dependent) {
+        if !unfinished(dependent) && !landing.contains(dependent) {
             continue;
         }
         for (prerequisite, row) in rows {
@@ -199,7 +201,7 @@ pub(crate) fn compaction_blockers(state: &DaemonState, ids: &BTreeSet<String>) -
             blocked.insert((dependent, prerequisite));
         }
     }
-    blocked.len() as u64
+    Ok(blocked.len() as u64)
 }
 
 /// Runs after the fold removed its edges: drops the rows of folded nodes and the policies of removed edges.

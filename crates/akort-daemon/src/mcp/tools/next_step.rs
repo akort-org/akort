@@ -440,7 +440,8 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
         let attested = meta
             .attestation
             .as_ref()
-            .filter(|att| att.passed == Some(true));
+            .filter(|att| att.passed == Some(true))
+            .filter(|_| !plan_engine::pipelining::gate::refuses_evidence(state, &lane.id));
         let mine = lane.owner == view.agent_id;
         match attested {
             None if mine || (coordinates && owner_finished(state, lane)) => {

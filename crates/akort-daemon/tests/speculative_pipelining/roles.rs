@@ -233,6 +233,21 @@ impl World {
         assert_accepted(&watched.expect("watch PR"));
     }
 
+    /// The owner takes back a landing of the PR that has not reached the forge.
+    pub async fn withdraw(&self, number: u64, head: &str) {
+        let id = format!("pr-{REPO}-{number}");
+        let revision = self.daemon.read(|s| {
+            let pr = s.get::<v1::PullRequest>(&id).expect("linked PR");
+            pr.r#ref.as_ref().expect("ref").revision
+        });
+        let request = v1::WithdrawMergeRequest {
+            meta: meta(entity(&id), revision),
+            head_sha: head.to_owned(),
+        };
+        let withdrawn = within(self.daemon.submit(&owner(), request)).await;
+        assert_accepted(&withdrawn.expect("withdraw"));
+    }
+
     /// The forge reports the PR; `Open` stands for a push of `head`.
     pub async fn observe(&self, number: u64, state: ForgePrState, head: &str) {
         let (id, seen) = (format!("pr-{REPO}-{number}"), green(state, head));

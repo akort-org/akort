@@ -135,6 +135,13 @@ fn measured_against_itself(state: &DaemonState, node_id: &str) -> bool {
     })
 }
 
+/// Whether the gate refuses the lane's passing attestation whatever else holds; an ordinary lane is not judged here.
+pub(crate) fn refuses_evidence(state: &DaemonState, node_id: &str) -> bool {
+    has_obligations(state, node_id)
+        && (current_attestation(state, node_id).is_none()
+            || measured_against_itself(state, node_id))
+}
+
 /// Everything speculation adds to the gate core; empty for a node without obligations or a mark.
 pub fn blockers(state: &DaemonState, env: &str, node_id: &str) -> Vec<v1::Blocker> {
     let pipelining = &state.internal.pipelining;

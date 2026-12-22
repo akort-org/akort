@@ -83,14 +83,6 @@ pub(crate) fn on_unlinked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
     store(tx, lane_id, order);
 }
 
-/// Whether another PR is known to have been linked after `pr_id`.
-pub(crate) fn replaced(state: &DaemonState, lane_id: &str, pr_id: &str) -> bool {
-    let order = state.internal.lane_pr_order.get(lane_id);
-    order
-        .and_then(|order| order.last())
-        .is_some_and(|last| last != pr_id)
-}
-
 #[cfg(test)]
 #[path = "pr_order_tests.rs"]
 mod tests;

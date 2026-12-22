@@ -24,7 +24,6 @@ use crate::error::{Rejection, issue, not_found};
 use crate::mesh::SecretVault;
 use crate::mission::bump;
 use crate::plan_engine::pipelining::{gate, hooks};
-use crate::plan_engine::pr_order;
 use crate::plan_engine::review_gates::{is_merged, lane_blockers, lane_pr};
 use crate::state::ref_id;
 use crate::storage::Tx;
@@ -1587,6 +1586,20 @@ fn open_forge_rows(sql: &rusqlite::Connection) -> Result<Vec<OutboxRow>, rusqlit
     .collect()
 }
 
+/// Lanes with a landing that has not ended, so it may still send or await a merge.
+pub(crate) fn lanes_with_open_landings(tx: &Tx) -> Result<BTreeSet<String>, Rejection> {
+    let mut stmt = tx
+        .sql
+        .prepare_cached(
+            "SELECT DISTINCT target_id FROM outbox
+             WHERE target_kind = 'plan_nodes' AND state != 'done' AND kind IN (?1, ?2)",
+        )
+        .map_err(sql_error)?;
+    let kinds = params![OUTBOX_KIND_LAND_LANE, OUTBOX_KIND_RETRY_LANDING];
+    let lanes = stmt.query_map(kinds, |row| row.get(0));
+    lanes.and_then(Iterator::collect).map_err(sql_error)
+}
+
 /// Claims a live row; the returned generation fences the settle that follows the forge call.
 fn claim(tx: &Tx, intent_key: &str) -> Result<Option<i64>, Rejection> {
     let claimed = tx
@@ -1826,15 +1839,16 @@ fn landing_blockers(tx: &Tx, landing: &Landing) -> Result<Vec<v1::Blocker>, Reje
     .map_err(|_| issue(IssueCode::Unsupported))
 }
 
-/// The PR a landing acts on; with obligations it is the one named by the landing key, never another PR at the same head.
+/// The PR the landing key names, at the landing head; without obligations it must still be the lane's PR as well.
 fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
+    let named = |pr: &&v1::PullRequest| {
+        pr.lane_id == landing.lane_id
+            && landing.key == format!("land:{}:{}:{}", pr.repo_id, pr.number, landing.head)
+    };
     let pr = if gate::has_obligations(tx.state(), &landing.lane_id) {
-        tx.rows::<v1::PullRequest>().values().find(|pr| {
-            pr.lane_id == landing.lane_id
-                && landing.key == format!("land:{}:{}:{}", pr.repo_id, pr.number, landing.head)
-        })
+        tx.rows::<v1::PullRequest>().values().find(named)
     } else {
-        lane_pr(tx.state(), &landing.lane_id)
+        lane_pr(tx.state(), &landing.lane_id).filter(named)
     };
     pr.filter(|pr| {
         !landing.head.is_empty()
@@ -1848,16 +1862,6 @@ fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
 fn superseded(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
     gate::has_obligations(tx.state(), &landing.lane_id)
         && lane_pr(tx.state(), &landing.lane_id).is_none_or(|pr| ref_id(&pr.r#ref) != pr_id)
-}
-
-/// Whether the landing may no longer send a merge: its node is gone, or finished while a later PR was linked.
-/// An ordinary lane may still land its last linked PR after it is done.
-fn retired(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
-    let state = tx.state();
-    let nodes = &state.internal.nodes;
-    state.get::<v1::PlanNode>(&landing.lane_id).is_none()
-        || nodes.get(&landing.lane_id).is_some_and(|meta| meta.done)
-            && pr_order::replaced(state, &landing.lane_id, pr_id)
 }
 
 fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
@@ -1941,10 +1945,12 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
     let merged = is_merged(&pr);
     let states: Vec<Option<S>> = ids.iter().map(|id| stage_state(tx, id)).collect();
     let sent = !merged && states[1] == Some(S::Running);
-    let replaced = superseded(tx, &landing, &pr_id) || !merged && retired(tx, &landing, &pr_id);
+    // A removed node has no blockers left, so its gate says nothing.
+    let removed = tx.get::<v1::PlanNode>(&landing.lane_id).is_none();
+    let replaced = superseded(tx, &landing, &pr_id) || !merged && removed;
     // The result of a merge that was already sent is still recorded.
     if replaced && !sent {
-        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane is gone, done or lands through another PR, or its current PR is unknown; this landing never finishes it");
+        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane is gone, lands through another PR, or its current PR is unknown; this landing never finishes it");
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
         }
@@ -2347,6 +2353,7 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     mod follow_up;
+    mod ordinary;
 
     use super::*;
     use crate::DaemonConfig;

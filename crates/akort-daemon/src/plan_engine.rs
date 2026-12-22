@@ -3366,7 +3366,7 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         ));
     }
 
-    let speculative_deps = pipelining::launch::compaction_blockers(tx.state(), &ids);
+    let speculative_deps = pipelining::launch::compaction_blockers(tx, &ids)?;
     if speculative_deps > 0 {
         return Err(gate_blocked(
             tx.make_ref("speculative_deps", &request.milestone_id, 0),

@@ -242,3 +242,52 @@ async fn a_reconciled_lane_is_sent_to_verification_not_back_to_reconcile() {
     assert_eq!(hidden.recommended_args, None);
     daemon.shutdown();
 }
+
+/// The gate refuses evidence measured against its own head, so an approved lane still needs a verification.
+#[tokio::test]
+async fn evidence_the_gate_refuses_sends_an_obliged_lane_back_to_verification() {
+    let (_dir, daemon) = open();
+    let head = "c2".repeat(20);
+    seed_lane(&daemon, Some(&head), true).await;
+    let own_head = head.clone();
+    daemon
+        .host(move |tx| {
+            tx.internal().nodes.modify(LANE, |meta| {
+                meta.attestation.as_mut().expect("attested").baseline_id = own_head;
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("self-measured");
+    let ordinary = rail_for(&daemon, LEAD, CanonicalRole::Lead, None);
+    assert!(ordinary.hint.contains("mark it done"), "{ordinary:?}");
+
+    let Upstream::Speculative(dep) = conflicted() else {
+        unreachable!("conflicted is speculative")
+    };
+    let settled = SpeculativeDep {
+        proof: Some(Proof {
+            upstream_sha: "f1".repeat(20),
+            tip: head.clone(),
+        }),
+        state: ReconcileState::Reconciled {
+            reconciled_sha: head,
+        },
+        ..dep
+    };
+    daemon
+        .host(|tx| store::put_upstream(tx, LANE, UPSTREAM, Upstream::Speculative(settled)))
+        .await
+        .expect("host")
+        .expect("upstream row");
+    for (agent, role) in [
+        (LEAD, CanonicalRole::Lead),
+        (WORKER, CanonicalRole::Implementer),
+    ] {
+        let step = rail_for(&daemon, agent, role, None);
+        assert!(step.hint.contains("lane_verify"), "{step:?}");
+        assert!(!step.hint.contains("mark it done"), "{step:?}");
+    }
+    daemon.shutdown();
+}

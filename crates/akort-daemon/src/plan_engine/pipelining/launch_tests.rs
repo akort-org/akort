@@ -340,55 +340,6 @@ async fn absent_prerequisite_needs_no_row_and_a_missing_final_sha_is_refused() {
     fixture.run(body).await.expect("decide");
 }
 
-fn compact(tx: &mut Tx) -> crate::storage::Decision {
-    let revision = tx.get::<v1::PlanNode>("p").expect("node").revision;
-    let request = v1::CompactPlanRequest {
-        meta: command_meta(v1::Target::default()),
-        milestone_id: "m1".into(),
-        selection: vec![v1::NodeRevisionPrecondition {
-            node_id: "p".into(),
-            expected_revision: revision,
-        }],
-        ..Default::default()
-    };
-    plan_engine::compact_plan(tx, &request)
-}
-
-#[tokio::test]
-async fn compaction_waits_for_unfinished_dependents() {
-    let fixture = Fixture::new();
-    let body = |tx: &mut Tx| {
-        let edge = pair(tx, UnlockOn::CodeReady, "")?;
-        finish(tx, "p");
-        assert_eq!(compaction_blockers(tx.state(), &ids(&["p"])), 0, "unmarked");
-        mark(tx, Some(sha('1')))?;
-        assert_eq!(compaction_blockers(tx.state(), &ids(&["p"])), 1, "no row");
-        let Some(Upstream::Speculative(dep)) = speculative(&[], Some(sha('1'))) else {
-            unreachable!()
-        };
-        let settled = SpeculativeDep {
-            state: ReconcileState::Clean,
-            ..dep
-        };
-        store::put_upstream(tx, "n", "p", Upstream::Speculative(settled))?;
-        let refused = compact(tx).expect_err("settled but unfinished");
-        assert_eq!(refused.code(), Some(v1::IssueCode::GateBlocked));
-        assert!(tx.get::<v1::PlanNode>("p").is_some());
-
-        finish(tx, "n");
-        compact(tx)?;
-        let left = &tx.internal_ref().pipelining;
-        assert!(left.nodes.is_empty() && left.upstreams.is_empty());
-        let key = ref_id(&edge.r#ref);
-        assert_eq!(left.policy(&key), UnlockOn::CodeReady, "the edge survives");
-        tx.remove::<v1::Edge>(&key);
-        on_compacted(tx, &ids(&["p"]))?;
-        assert!(tx.internal_ref().pipelining.is_empty());
-        Ok(())
-    };
-    fixture.run(body).await.expect("decide");
-}
-
 /// `n` attested at one tip while `p` holds a path `n` planned; `stale` attests an older evidence revision.
 async fn attestation_is_current_after(
     stale: bool,
@@ -475,3 +426,5 @@ async fn stale_evidence_and_explicit_grants_are_not_carried() {
 
 #[path = "adoption_tests.rs"]
 mod adoption;
+#[path = "compaction_tests.rs"]
+mod compaction;
