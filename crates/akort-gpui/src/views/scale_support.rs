@@ -1,6 +1,7 @@
 //! A main window over a snapshot of any size, driven the way the store drives the app.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use akort_client::{ConnectionState, InterestPhase, InterestStatus, StoreSnapshot};
 use gpui::{Context, Entity, TestAppContext, VisualTestContext, px, size};
@@ -21,6 +22,10 @@ const INTERESTS: [&str; 4] = [
     "coordinator-queue",
     COORDINATOR_TRANSCRIPT,
 ];
+
+/// The Tree's layout cache is shared by every test in the process and keyed by revision.
+const REVISIONS_PER_SNAPSHOT: u64 = 1_000_000;
+static SNAPSHOTS: AtomicU64 = AtomicU64::new(1);
 
 /// Size of a generated snapshot. Thread 0 is the visible one.
 #[derive(Clone, Copy, Debug)]
@@ -109,7 +114,7 @@ impl Scale {
     pub(crate) fn snapshot(&self) -> StoreSnapshot {
         assert!(self.threads > 1 && self.projects > 0 && self.agents >= self.threads);
         let mut snapshot = StoreSnapshot {
-            revision: 1,
+            revision: SNAPSHOTS.fetch_add(1, Ordering::Relaxed) * REVISIONS_PER_SNAPSHOT,
             environment_id: ENVIRONMENT.to_owned(),
             connection: ConnectionState::Live,
             projects_hydrated: true,
@@ -241,6 +246,11 @@ impl ScaleApp {
     ) {
         self.session.update(&mut self.vcx, action);
         self.vcx.run_until_parked();
+    }
+
+    pub(crate) fn window_id(&mut self) -> gpui::WindowId {
+        self.vcx
+            .update(|window, _| window.window_handle().window_id())
     }
 
     /// Work done since the last call.

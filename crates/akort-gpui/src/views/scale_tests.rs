@@ -22,6 +22,8 @@ const PROJECTS: usize = 10;
 const EVERY_REGION_ONCE: [usize; REGIONS] = [1; REGIONS];
 /// Home replaces the chat and the panel.
 const HOME_REGIONS: [usize; REGIONS] = [1, 1, 0, 0, 1, 1];
+/// Chat and Panel. A row of any thread draws both until the store keeps the rows of threads apart.
+const ROW_READERS: [usize; REGIONS] = [0, 0, 1, 1, 0, 0];
 /// Most short rows that fit in the viewport and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;
 /// Rows the coordinator list adds to the transcript: eight workers and "more in the tree".
@@ -44,6 +46,13 @@ impl Step {
         assert_eq!(self.counts.renders, regions);
     }
 
+    /// Nothing on screen changed, so no frame was drawn and no row read.
+    fn assert_nothing_drawn(&self) {
+        assert_eq!(self.frames, 0);
+        assert_eq!(self.counts, Counts::default());
+        assert_eq!(self.turn_rows, 0);
+    }
+
     /// Budget: rows built per frame <= visible + overdraw. Already met by the coordinator chat.
     fn assert_coordinator_built_is_bounded(&self) {
         let built = self.counts.rows(Surface::Coordinator).built;
@@ -63,12 +72,16 @@ impl Step {
 
     /// The sidebar reads and builds every project and thread on each render.
     fn assert_sidebar_rebuilt(&self) {
-        // TARGET rows built per frame <= visible + overdraw; an unchanged list visits 0 rows.
+        // TARGET rows built per frame <= visible + overdraw.
         let every_row = Rows {
             built: PROJECTS + THREADS,
             visited: PROJECTS + THREADS,
         };
         assert_eq!(self.counts.rows(Surface::Sidebar), every_row);
+    }
+
+    fn assert_sidebar_untouched(&self) {
+        assert_eq!(self.counts.rows(Surface::Sidebar), Rows::default());
     }
 }
 
@@ -155,22 +168,15 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
     assert_eq!(first.turn_rows, total);
 
     report.app.publish(|_| {});
-    let unchanged = report.step("unchanged frame");
-    // TARGET 0 renders of Chat, Rail and Header when nothing they show changed.
-    unchanged.assert_one_frame(EVERY_REGION_ONCE);
-    unchanged.assert_coordinator_built_is_bounded();
-    unchanged.assert_sidebar_rebuilt();
-    assert_eq!(unchanged.visited(Surface::Coordinator), 0);
-    assert_eq!(unchanged.turn_rows, 0);
+    report.step("unchanged frame").assert_nothing_drawn();
 
     // Scan every row, look the thread's up twice, compare the list and remeasure all of it.
     let rebuilt = total + 2 * rows + 2 * (rows + WORKER_ROWS);
     let streamed = "A longer streamed answer";
     let delta = report.put_row("delta, visible thread", 0, rows - 1, streamed);
-    // TARGET one delta renders Chat, not Rail or Header.
-    delta.assert_one_frame(EVERY_REGION_ONCE);
+    delta.assert_one_frame(ROW_READERS);
     delta.assert_coordinator_built_is_bounded();
-    delta.assert_sidebar_rebuilt();
+    delta.assert_sidebar_untouched();
     // TARGET one delta: <= 64 rows visited, 0 rows of other threads touched.
     assert_eq!(delta.visited(Surface::Coordinator), rebuilt);
     delta.assert_tree_visited_at_least(total);
@@ -178,21 +184,20 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
 
     let last = scale.rows_in(1) - 1;
     let background = report.put_row("delta, background thread", 1, last, streamed);
-    // TARGET background delta: 0 renders of ChatView, Rail and Header.
-    background.assert_one_frame(EVERY_REGION_ONCE);
+    // TARGET background delta: 0 renders of ChatView.
+    background.assert_one_frame(ROW_READERS);
     // TARGET 0 rows built, since the chat does not render.
     background.assert_coordinator_built_is_bounded();
-    background.assert_sidebar_rebuilt();
+    background.assert_sidebar_untouched();
     // TARGET 0 rows of other threads touched, here the visible one.
     assert_eq!(background.visited(Surface::Coordinator), rebuilt);
     background.assert_tree_visited_at_least(total);
     assert_eq!(background.turn_rows, total);
 
     let appended = report.put_row("appended row", 0, rows, "One more row");
-    // TARGET one append renders Chat, not Rail or Header.
-    appended.assert_one_frame(EVERY_REGION_ONCE);
+    appended.assert_one_frame(ROW_READERS);
     appended.assert_coordinator_built_is_bounded();
-    appended.assert_sidebar_rebuilt();
+    appended.assert_sidebar_untouched();
     // TARGET append: the same rows visited at 1k and 100k. The new row itself is not compared.
     assert_eq!(appended.visited(Surface::Coordinator), rebuilt + 4);
     appended.assert_tree_visited_at_least(total + 1);
@@ -258,7 +263,8 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
     assert_eq!(chat.counts.rows(Surface::AgentChat), newest_sixty);
 
     let delta = report.put_row("agent chat, delta", 0, rows - 1, "A longer streamed answer");
-    delta.assert_one_frame(EVERY_REGION_ONCE);
+    delta.assert_one_frame(ROW_READERS);
+    delta.assert_sidebar_untouched();
     // TARGET one delta: <= 64 rows visited, 0 rows of other threads touched.
     assert_eq!(delta.counts.rows(Surface::AgentChat), newest_sixty);
 
@@ -267,18 +273,20 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
         .act(|session, cx| session.open_management(Some(ManagementView::Home), cx));
     let home = report.step("home opened");
     report.app.publish(|_| {});
-    let home_again = report.step("home, unchanged frame");
-    // TARGET rows built per frame <= visible + overdraw; an unchanged list visits 0 rows.
+    report.step("home, unchanged frame").assert_nothing_drawn();
+    // TARGET rows built per frame <= visible + overdraw.
     let every_card = Rows {
         built: PROJECTS * (1 + super::home::MAX_THREADS_PER_PROJECT),
         visited: PROJECTS + THREADS,
     };
-    for step in [home, home_again] {
-        step.assert_one_frame(HOME_REGIONS);
-        step.assert_sidebar_rebuilt();
-        assert_eq!(step.counts.rows(Surface::Home), every_card);
-        assert_eq!(step.visited(Surface::Coordinator), 0);
-    }
+    home.assert_one_frame(HOME_REGIONS);
+    home.assert_sidebar_rebuilt();
+    assert_eq!(home.counts.rows(Surface::Home), every_card);
+    assert_eq!(home.visited(Surface::Coordinator), 0);
+    let last = scale.rows_in(1) - 1;
+    report
+        .put_row("home, delta", 1, last, "A longer streamed answer")
+        .assert_nothing_drawn();
 }
 
 #[gpui::test]

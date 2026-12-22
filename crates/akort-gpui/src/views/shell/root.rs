@@ -1,5 +1,7 @@
 //! `RootView` lifecycle, focus arbitration, portrait splitter drag and render.
 
+use std::time::Duration;
+
 use gpui::{
     AppContext as _, Context, CursorStyle, Entity, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window, div,
@@ -10,12 +12,15 @@ use crate::session::{DesktopSession, SessionEvent};
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use crate::views::shortcuts::ROOT_KEY_CONTEXT;
-use crate::views::{details, onboarding};
+use crate::views::{details, onboarding, repaint};
 
 use super::{
-    RootView, ShellRegion, ShellUiState, compose_with_state, layout_for,
+    Regions, RootModel, RootView, ShellRegion, ShellUiState, Splitter, arrange, layout_for,
     should_auto_enter_create_project,
 };
+
+/// How often relative ages such as "4m ago" are drawn again.
+pub(super) const AGE_TICK: Duration = Duration::from_secs(30);
 
 impl RootView {
     pub fn new(
@@ -34,11 +39,18 @@ impl RootView {
                     }
                 });
             }
+            this.model = RootModel::of(session.read(cx));
             cx.notify();
         });
-        let observe_store = cx.subscribe(&session, |_, _, _: &SessionEvent, cx| cx.notify());
-        let observe_shell = cx.observe(&shell_ui, |_, _, cx| cx.notify());
-        let observe_coordinator = cx.observe(&coordinator_ui, |_, _, cx| cx.notify());
+        let observe_store =
+            cx.subscribe(&session, |this, session, SessionEvent::StoreChanged, cx| {
+                let model = RootModel::of(session.read(cx));
+                if model != this.model {
+                    this.model = model;
+                    // Another page is a UI change for all who read which one is open, not only the root.
+                    session.update(cx, |_, cx| cx.notify());
+                }
+            });
         let observe_activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.cancel_splitter_drag(cx);
@@ -66,40 +78,47 @@ impl RootView {
                 true
             }
         });
-        let (
-            last_inline_target,
-            last_active_tab,
-            last_settings_open,
-            last_full_page_open,
-            last_mission_id,
-        ) = {
-            let s = session.read(cx);
-            (
-                s.inline_agent.clone(),
-                s.active_tab,
-                s.settings_open,
-                s.full_page_open(),
-                s.active_mission_id.clone(),
-            )
-        };
+        let model = RootModel::of(session.read(cx));
         let focus = cx.focus_handle();
         let palette_focus = cx.focus_handle();
         let overlay_focus = cx.focus_handle();
         focus.focus(window, cx);
+        let regions = Regions::open(
+            &session,
+            &shell_ui,
+            &coordinator_ui,
+            &palette_focus,
+            &overlay_focus,
+            window,
+            cx,
+        );
+        repaint::register(main_window_id, regions.surfaces(), cx);
+        cx.on_release(move |this, cx| {
+            repaint::unregister(main_window_id, this.regions.surfaces(), cx);
+        })
+        .detach();
+        let age_ticks = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AGE_TICK).await;
+                if this
+                    .update(cx, |this, cx| this.regions.refresh_ages(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             session,
             shell_ui,
-            coordinator_ui,
             focus,
             palette_focus,
             overlay_focus,
             prior_focus: None,
             focused_overlay: None,
-            last_inline_target,
-            last_active_tab,
-            last_settings_open,
-            last_full_page_open,
-            last_mission_id,
+            drawn_model: model.clone(),
+            model,
+            regions,
             splitter_dragging: false,
             splitter_grab_offset: 0.0,
             splitter_hovered: false,
@@ -108,10 +127,9 @@ impl RootView {
             fresh_onboarding_evaluated,
             _observe_session: observe_session,
             _observe_store: observe_store,
-            _observe_shell: observe_shell,
-            _observe_coordinator: observe_coordinator,
             _observe_activation: observe_activation,
             _observe_focus_lost: observe_focus_lost,
+            _age_ticks: age_ticks,
         }
     }
 
@@ -215,36 +233,23 @@ impl Render for RootView {
             self.splitter_grab_offset = 0.0;
         }
 
-        let (inline_target, active_tab, settings_open, full_page_open, mission_id) = {
-            let s = self.session.read(cx);
-            (
-                s.inline_agent.clone(),
-                s.active_tab,
-                s.settings_open,
-                s.full_page_open(),
-                s.active_mission_id.clone(),
-            )
+        let (model, layout) = {
+            let session = self.session.read(cx);
+            (RootModel::of(session), layout_for(session, width, height))
         };
-
-        let inline_left =
-            self.last_inline_target.is_some() && self.last_inline_target != inline_target;
-        let tab_changed = self.last_active_tab != active_tab;
-        let settings_changed = self.last_settings_open != settings_open;
-        let full_page_changed = self.last_full_page_open != full_page_open;
-        let same_mission = self.last_mission_id == mission_id;
-        let surface_transitioned =
-            inline_left || tab_changed || settings_changed || full_page_changed || !same_mission;
-
-        self.last_inline_target = inline_target;
-        self.last_active_tab = active_tab;
-        self.last_settings_open = settings_open;
-        self.last_full_page_open = full_page_open;
-        self.last_mission_id = mission_id;
+        let drawn = &self.drawn_model;
+        let same_mission = drawn.mission_id == model.mission_id;
+        let surface_transitioned = !same_mission
+            || drawn.inline_target.is_some() && drawn.inline_target != model.inline_target
+            || drawn.active_tab != model.active_tab
+            || drawn.settings_open != model.settings_open
+            || drawn.full_page_open() != model.full_page_open();
+        self.drawn_model = model.clone();
 
         let coordinator_focus = coordinator_composer_focus_handle(cx);
         let focused = window.focused(cx);
         let on_coordinator =
-            !full_page_open && same_mission && focused.as_ref() == Some(&coordinator_focus);
+            !model.full_page_open() && same_mission && focused.as_ref() == Some(&coordinator_focus);
 
         let overlay_involved =
             self.sync_overlay_focus(surface_transitioned, on_coordinator, window, cx);
@@ -257,32 +262,13 @@ impl Render for RootView {
             self.focus.focus(window, cx);
         }
 
-        let shell_ui = self.shell_ui.clone();
-        let coordinator_ui = self.coordinator_ui.clone();
-        let palette_focus = self.palette_focus.clone();
-        let overlay_focus = self
-            .session
-            .read(cx)
-            .main_window_overlay_open()
-            .then(|| self.overlay_focus.clone());
-        let weak_root = cx.weak_entity();
-        let splitter_visual = (self.splitter_dragging, self.splitter_hovered);
-        let window_id = window.window_handle().window_id();
-
-        let body = self.session.update(cx, |session, cx| {
-            let layout = layout_for(session, width, height);
-            compose_with_state(
-                session,
-                &layout,
-                Some(window_id),
-                Some(&shell_ui),
-                Some(&coordinator_ui),
-                Some(&palette_focus),
-                overlay_focus.as_ref(),
-                Some(&weak_root),
-                splitter_visual,
-                cx,
-            )
+        let splitter = Splitter {
+            root: Some(cx.weak_entity()),
+            dragging: self.splitter_dragging,
+            hovered: self.splitter_hovered,
+        };
+        let body = arrange(&model, &layout, &splitter, &self.session, |part| {
+            self.regions.element(part)
         });
 
         let mut root = div()

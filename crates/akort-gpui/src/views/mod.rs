@@ -16,6 +16,7 @@ pub mod plan;
 pub mod popout;
 pub mod project_settings;
 pub mod prs;
+pub mod repaint;
 pub mod routing;
 #[cfg(test)]
 pub(crate) mod scale_counters;

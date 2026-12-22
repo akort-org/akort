@@ -22,7 +22,7 @@ use crate::theme;
 use crate::v1;
 use crate::views::prs::PrInteractionTarget;
 use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
-use crate::views::{agent_chat, grid, overlays, placed, plan, prs, tree};
+use crate::views::{agent_chat, grid, overlays, placed, plan, prs, repaint, tree};
 
 static NEXT_POPOUT_INTEREST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -132,7 +132,14 @@ impl PopoutView {
             }
         };
 
-        cx.on_release(|view, cx| {
+        let window_id = window.window_handle().window_id();
+        let surfaces = repaint::Surfaces {
+            panel: cx.entity_id(),
+            chat: cx.entity_id(),
+        };
+        repaint::register(window_id, surfaces, cx);
+        cx.on_release(move |view, cx| {
+            repaint::unregister(window_id, surfaces, cx);
             view.store.close_interest(&view.tree_interest_id);
             if matches!(view.key.surface, PopoutSurface::Grid) {
                 view.session
