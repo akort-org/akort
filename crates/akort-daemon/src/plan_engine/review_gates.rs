@@ -5,6 +5,7 @@ use akort_proto::v1::{CheckStatus, CodeKind, IssueCode, PlanNodeKind, TriageDisp
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension};
 
+use super::pipelining::command::TipAdmission;
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
 use super::{contracts, scope};
 use crate::error::{
@@ -484,7 +485,7 @@ pub(crate) fn triage_finding(tx: &mut Tx, request: &v1::TriageFindingRequest) ->
 }
 
 /// FixNow: the prior verdict no longer covers the node; an APPROVE at the new review generation is required.
-fn invalidate_review(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
+pub(super) fn invalidate_review(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
     let Some(mut node) = tx.get::<v1::PlanNode>(node_id).cloned() else {
         return Ok(());
     };
@@ -540,7 +541,7 @@ pub fn untriaged<'a>(state: &'a DaemonState, node_id: &str) -> Vec<&'a v1::Findi
         .collect()
 }
 
-fn blocker(env: &str, lane_id: &str, blocking: v1::Ref, reason: &str) -> v1::Blocker {
+pub(super) fn blocker(env: &str, lane_id: &str, blocking: v1::Ref, reason: &str) -> v1::Blocker {
     v1::Blocker {
         r#ref: Some(v1::Ref {
             kind: "blockers".to_owned(),
@@ -559,7 +560,7 @@ fn blocker(env: &str, lane_id: &str, blocking: v1::Ref, reason: &str) -> v1::Blo
     }
 }
 
-fn node_ref(env: &str, node_id: &str) -> v1::Ref {
+pub(super) fn node_ref(env: &str, node_id: &str) -> v1::Ref {
     v1::Ref {
         kind: "plan_nodes".to_owned(),
         id: node_id.to_owned(),
@@ -1055,6 +1056,14 @@ fn record_witness(
 }
 
 pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
+    mark_done_admitted(tx, request, TipAdmission::NotNeeded)
+}
+
+pub(crate) fn mark_done_admitted(
+    tx: &mut Tx,
+    request: &v1::MarkDoneRequest,
+    _tip: TipAdmission,
+) -> Decision {
     let evidence = witnessed_evidence(request.attestation.as_ref())?;
     let node_id = node_target(&request.meta)?;
     if let Some((attestation, record)) = evidence {

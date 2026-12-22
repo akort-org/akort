@@ -23,6 +23,7 @@ use crate::storage::{Accepted, Decision, Tx};
 pub mod commit_dag;
 pub mod contracts;
 pub(crate) mod grants;
+pub mod pipelining;
 pub mod review_gates;
 pub mod scope;
 pub mod shape;
@@ -36,7 +37,7 @@ pub use review_gates::{
     lane_pr, untriaged,
 };
 pub(crate) use review_gates::{
-    land_lane, mark_done, review_submit, triage_finding, update_finding,
+    land_lane, mark_done, mark_done_admitted, review_submit, triage_finding, update_finding,
 };
 pub(crate) use verify::plan_verify_lane;
 

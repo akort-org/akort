@@ -61,7 +61,7 @@ pub fn publish_contract(tx: &mut Tx, request: &v1::PublishContractRequest) -> De
 }
 
 /// `None`: not a contract output. `Some(None)`: a malformed contract requirement. Otherwise `(name, minimum version)`.
-fn parse_requirement(required_output: &str) -> Option<Option<(&str, u64)>> {
+pub(super) fn parse_requirement(required_output: &str) -> Option<Option<(&str, u64)>> {
     let rest = required_output.strip_prefix(REQUIRED_PREFIX)?;
     let (name, minimum) = match rest.split_once(VERSION_SEPARATOR) {
         Some((name, version)) => (name, version.parse().ok()),

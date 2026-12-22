@@ -1,0 +1,272 @@
+//! Speculative stacked-branch pipelining: code-ready unlocks, dependency lineage and reconciliation.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub mod command;
+pub mod gate;
+mod git;
+pub(crate) mod hooks;
+pub(crate) mod launch;
+mod locate;
+mod reconcile;
+pub(crate) mod store;
+mod worker;
+
+pub(crate) use locate::{Locator, RepoBinding};
+#[allow(unused_imports)]
+pub(crate) use worker::wait_intent;
+pub use worker::{StopAt, recover, run_one, spawn_reconcile_worker};
+
+/// When an edge stops blocking the launch of its dependent. It never relaxes landing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockOn {
+    #[default]
+    Verified,
+    CodeReady,
+}
+
+impl UnlockOn {
+    pub const VALUES: [&'static str; 2] = ["verified", "code_ready"];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::CodeReady => "code_ready",
+        }
+    }
+
+    /// `None` means the default; an unknown value is returned as the error.
+    pub fn parse(raw: Option<&str>) -> Result<Self, &str> {
+        match raw {
+            None | Some("verified") => Ok(Self::Verified),
+            Some("code_ready") => Ok(Self::CodeReady),
+            Some(other) => Err(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeReady {
+    pub code_ready: bool,
+    pub sha: String,
+    pub branch: Option<String>,
+    /// F1, set in the transaction that makes the node done.
+    pub final_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileReason {
+    Conflict,
+    ContractBumped,
+    UpstreamNotContained,
+    NoSafeBase,
+    FinalShaUnavailable,
+    WorktreeUnresolved,
+    WorktreeDirty,
+    WorktreeDetached,
+    WorktreeCollision,
+    MoveInterrupted,
+    RemoteWorktree,
+    ContentFilter,
+    GitUnsupported,
+    GitFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractBump {
+    pub name: String,
+    pub consumed: u64,
+    pub published: u64,
+}
+
+/// The first lane tip at which this exact set of bumps was seen; background runs never rewrite it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BumpObservation {
+    pub bumps: Vec<ContractBump>,
+    pub observed_tip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeedsReconcile {
+    pub reason: ReconcileReason,
+    /// At most `MAX_DETAIL_BYTES`.
+    pub detail: String,
+    /// Conflicting, dirty or colliding paths, at most `MAX_PATHS`; `paths_total` is exact.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub paths_total: u64,
+    #[serde(default)]
+    pub bumped_contracts: Vec<ContractBump>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReconcileState {
+    /// Upstream not done, or done and not yet reconciled (`final_sha` tells which).
+    #[default]
+    None,
+    /// `final_sha == base_sha` and the lane was proven to contain it.
+    Clean,
+    NeedsReconcile(NeedsReconcile),
+    Reconciled {
+        reconciled_sha: String,
+    },
+}
+
+impl ReconcileState {
+    pub const fn settled(&self) -> bool {
+        matches!(self, Self::Clean | Self::Reconciled { .. })
+    }
+}
+
+/// Git showed that lane commit `tip` contains `upstream_sha`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proof {
+    pub upstream_sha: String,
+    pub tip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeDep {
+    /// C1. Fixed when recorded; re-marking the prerequisite never changes it.
+    pub base_sha: String,
+    /// Contract name to the version taken at launch, the required minimum when recorded late, or the last acknowledged.
+    pub consumed_contracts: BTreeMap<String, u64>,
+    /// F1. Set once.
+    pub final_sha: Option<String>,
+    pub proof: Option<Proof>,
+    pub bump: Option<BumpObservation>,
+    pub state: ReconcileState,
+}
+
+/// What a launched lane owes to one `code_ready` prerequisite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Upstream {
+    /// Launched after the prerequisite was done: no obligation.
+    AfterDone,
+    Speculative(SpeculativeDep),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileBaseline {
+    pub sha: String,
+    /// Every path on which building it conflicted, never truncated; the lane must own them all to verify.
+    pub conflicts: Vec<String>,
+}
+
+/// What one explicit `reconcile_upstream` call saw. A bump is acknowledged only if both still hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplicitRequest {
+    /// The lane's branch tip; `None` when it could not be read.
+    pub tip: Option<String>,
+    /// Live bumps by prerequisite id.
+    pub bumps: BTreeMap<String, Vec<ContractBump>>,
+}
+
+/// Payload of a `RECONCILE_KIND` outbox row; background triggers carry no request.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intent {
+    #[serde(default)]
+    pub explicit: Option<ExplicitRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepUpdate {
+    pub prerequisite_id: String,
+    pub state: ReconcileState,
+    pub proof: Option<Proof>,
+    /// Versions an explicit run acknowledged.
+    #[serde(default)]
+    pub acknowledged: Option<BTreeMap<String, u64>>,
+}
+
+/// Everything a settle writes; journaled whole before a move so recovery applies the same result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub updates: Vec<DepUpdate>,
+    /// Set only when it changes.
+    pub baseline: Option<ReconcileBaseline>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    pub repo_root: String,
+    pub worktree_path: String,
+    pub branch: String,
+    pub old_tip: String,
+    pub new_tip: String,
+    pub plan: Plan,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PipeliningState {
+    /// Edge storage key to policy; only non-default policies are stored.
+    pub edge_policies: BTreeMap<String, UnlockOn>,
+    pub nodes: BTreeMap<String, CodeReady>,
+    /// Dependent id, then prerequisite id.
+    pub upstreams: BTreeMap<String, BTreeMap<String, Upstream>>,
+    pub baselines: BTreeMap<String, ReconcileBaseline>,
+    pub moves: BTreeMap<String, Move>,
+}
+
+pub const MAX_PATHS: usize = 50;
+pub const MAX_DETAIL_BYTES: usize = 512;
+/// Outbox kind of every reconcile intent; its target is `("plan_nodes", dependent_id)`.
+#[allow(dead_code)]
+pub(crate) const RECONCILE_KIND: &str = "plan_reconcile";
+
+impl PipeliningState {
+    pub fn is_empty(&self) -> bool {
+        self.edge_policies.is_empty() && self.nodes.is_empty() && self.upstreams.is_empty()
+    }
+
+    pub fn mark(&self, node_id: &str) -> Option<&CodeReady> {
+        self.nodes.get(node_id).filter(|mark| mark.code_ready)
+    }
+
+    pub fn policy(&self, edge_id: &str) -> UnlockOn {
+        self.edge_policies.get(edge_id).copied().unwrap_or_default()
+    }
+
+    pub fn upstream(&self, node_id: &str, prerequisite_id: &str) -> Option<&Upstream> {
+        self.upstreams.get(node_id)?.get(prerequisite_id)
+    }
+
+    pub fn deps_of(&self, node_id: &str) -> impl Iterator<Item = (&str, &SpeculativeDep)> {
+        self.upstreams
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, upstream)| match upstream {
+                Upstream::Speculative(dep) => Some((id.as_str(), dep)),
+                Upstream::AfterDone => None,
+            })
+    }
+
+    /// `(dependent id, dep)` for every speculative dep on `prerequisite_id`.
+    pub fn dependents_of(&self, prerequisite_id: &str) -> Vec<(&str, &SpeculativeDep)> {
+        self.upstreams
+            .iter()
+            .filter_map(|(id, rows)| match rows.get(prerequisite_id)? {
+                Upstream::Speculative(dep) => Some((id.as_str(), dep)),
+                Upstream::AfterDone => None,
+            })
+            .collect()
+    }
+
+    /// Node-level projection: `NeedsReconcile`, then `None`, then `Reconciled`, then `Clean`.
+    pub fn node_state(&self, node_id: &str) -> Option<&ReconcileState> {
+        self.deps_of(node_id)
+            .map(|(_, dep)| &dep.state)
+            .min_by_key(|state| match state {
+                ReconcileState::NeedsReconcile(_) => 0,
+                ReconcileState::None => 1,
+                ReconcileState::Reconciled { .. } => 2,
+                ReconcileState::Clean => 3,
+            })
+    }
+}

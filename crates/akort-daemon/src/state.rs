@@ -1113,6 +1113,9 @@ pub struct InternalState {
     pub queued_send_meta: BTreeMap<String, QueuedSendMeta>,
     #[serde(default)]
     pub node_specs: BTreeMap<String, NodeSpecMeta>,
+    /// Mirror of the 0019 tables, loaded by `load_state`; never part of the JSON snapshot.
+    #[serde(skip)]
+    pub pipelining: std::sync::Arc<crate::plan_engine::pipelining::PipeliningState>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
