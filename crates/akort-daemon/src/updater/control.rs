@@ -14,7 +14,9 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
+use tonic::Status;
 
+use crate::authz::ReadScope;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
 use crate::file_lock::HeldFileLock;
@@ -2247,9 +2249,12 @@ async fn reconcile_handoff_for_status(
 
 pub async fn get_update_status(
     daemon: &AkortDaemon,
-    _actor: &Actor,
+    actor: &Actor,
     request: &v1::GetUpdateStatusRequest,
-) -> Result<v1::UpdateStatus, DaemonError> {
+) -> Result<v1::UpdateStatus, Status> {
+    let mut persisted = daemon
+        .read_sql_authorized(actor, ReadScope::OwnerOnly, read_persisted_state)
+        .await?;
     if let Some(target) = request.target.as_ref()
         && !target.environment_id.is_empty()
         && target.environment_id != daemon.environment_id()
@@ -2258,12 +2263,12 @@ pub async fn get_update_status(
             "target environment_id {:?} does not match daemon environment {:?}",
             target.environment_id,
             daemon.environment_id()
-        )));
+        ))
+        .into());
     }
 
     // Status never queues behind post-commit work or a held handoff lock; the overlay and cancel_epoch reconcile it.
     let state_dir = daemon.state_dir().to_path_buf();
-    let mut persisted = daemon.store.read_sql(read_persisted_state).await?;
     // Best effort: a transient reconciliation error never fails status.
     let settled = match reconcile_handoff_for_status(daemon, &persisted).await {
         Some(ReconciledHandoff::AlreadyConsumed(update_id)) => {
@@ -2277,7 +2282,9 @@ pub async fn get_update_status(
         _ => false,
     };
     if settled {
-        persisted = daemon.store.read_sql(read_persisted_state).await?;
+        persisted = daemon
+            .read_sql_authorized(actor, ReadScope::OwnerOnly, read_persisted_state)
+            .await?;
     }
     let overrides = effective_overrides(&state_dir);
 

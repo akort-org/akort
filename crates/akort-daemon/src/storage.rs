@@ -58,6 +58,8 @@ pub(crate) use migrations::migrate_probed;
 pub(crate) use open::OpenOptions;
 pub(crate) use projection::Projection;
 pub(crate) use prune::{PruneLimits, PrunedBatch, Removed};
+#[cfg(test)]
+pub(crate) use readers::READERS;
 pub(crate) use rows::{read_commit_dag_outcome, write_commit_dag_outcome};
 pub(crate) use scrub::{
     read_meta, schema_version_conn, scrub_legacy_pairing_credentials, set_meta,

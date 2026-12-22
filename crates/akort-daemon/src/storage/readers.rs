@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use super::migrations::STATEMENT_CACHE;
 use crate::error::DaemonError;
 
-pub(super) const READERS: usize = 4;
+pub(crate) const READERS: usize = 4;
 
 /// A pooled connection, or `None` after a damaged one was dropped: the next read opens its replacement.
 type Slot = Option<Connection>;

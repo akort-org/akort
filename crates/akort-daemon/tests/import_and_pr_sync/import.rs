@@ -1526,11 +1526,9 @@ async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
     let expected_env = daemon.environment_id().to_owned();
     let expected_epoch = daemon.stream_epoch().to_owned();
 
-    // 1. Works in autocommit mode (`read_sql_authorized`).
+    // 1. Works in autocommit mode (`query_ledger`).
     let (owner_rows, owner_cut) = daemon
-        .read_sql_authorized(&owner(), akort_daemon::authz::ReadScope::HostAdmin, |sql| {
-            akort_daemon::import::list_manifests_with_cut(sql, None)
-        })
+        .query_ledger(|sql| akort_daemon::import::list_manifests_with_cut(sql, None))
         .await
         .expect("owner list_manifests_with_cut");
     assert_eq!(owner_cut.env, expected_env);
@@ -1541,7 +1539,7 @@ async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
     expected_ids.sort();
     assert_eq!(owner_ids, expected_ids);
 
-    // 2. Works inside an already-open SQLite read transaction (`read_state_and_sql_authorized`).
+    // 2. Works inside an already-open SQLite read transaction (`read_state_and_sql_authorized`, `read_sql_authorized`).
     let mine_for_tx = mine.clone();
     let (items, item_cut) = daemon
         .read_state_and_sql_authorized(

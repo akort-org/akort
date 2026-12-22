@@ -33,17 +33,20 @@ fn browser() -> ReadScope {
     }
 }
 
-/// What a projection-only read and a projection-and-ledger read each answer.
-async fn both(daemon: &AkortDaemon, actor: &Actor, scope: ReadScope) -> [Result<(), Status>; 2] {
+/// What a projection-only read, a ledger-only read and a projection-and-ledger read each answer.
+async fn every(daemon: &AkortDaemon, actor: &Actor, scope: ReadScope) -> [Result<(), Status>; 3] {
     [
         daemon.read_visible(actor, scope.clone(), |_, _| ()).await,
+        daemon
+            .read_sql_authorized(actor, scope.clone(), |_| Ok(()))
+            .await,
         daemon
             .read_state_and_sql_authorized(actor, scope, |_, _| Ok(()))
             .await,
     ]
 }
 
-fn refused(results: [Result<(), Status>; 2]) -> [(Code, String); 2] {
+fn refused(results: [Result<(), Status>; 3]) -> [(Code, String); 3] {
     results.map(|result| {
         let status = result.expect_err("refused");
         (status.code(), status.message().to_owned())
@@ -58,8 +61,9 @@ async fn inactive_actors_are_refused_before_their_scope_is_judged() {
     let unknown = Actor::bridge("no-such-token", "default");
     for scope in [browser(), ReadScope::OwnerOnly] {
         assert_eq!(
-            refused(both(daemon, &unknown, scope).await),
+            refused(every(daemon, &unknown, scope).await),
             [
+                (Code::Unauthenticated, "unknown bridge token".into()),
                 (Code::Unauthenticated, "unknown bridge token".into()),
                 (
                     Code::PermissionDenied,
@@ -75,8 +79,8 @@ async fn inactive_actors_are_refused_before_their_scope_is_judged() {
         "agent token revoked or inactive".to_owned(),
     );
     assert_eq!(
-        refused(both(daemon, &agent, ReadScope::HostAdmin).await),
-        [inactive.clone(), inactive]
+        refused(every(daemon, &agent, ReadScope::HostAdmin).await),
+        [inactive.clone(), inactive.clone(), inactive]
     );
 
     daemon
@@ -94,8 +98,8 @@ async fn inactive_actors_are_refused_before_their_scope_is_judged() {
     let lost = Actor::device("owner", "lost");
     let revoked = (Code::PermissionDenied, "device revoked".to_owned());
     assert_eq!(
-        refused(both(daemon, &lost, ReadScope::OwnerOnly).await),
-        [revoked.clone(), revoked]
+        refused(every(daemon, &lost, ReadScope::OwnerOnly).await),
+        [revoked.clone(), revoked.clone(), revoked]
     );
     let live = Actor::device("owner", "live");
     let scope = (
@@ -103,8 +107,8 @@ async fn inactive_actors_are_refused_before_their_scope_is_judged() {
         "owner-only read denied for paired device".to_owned(),
     );
     assert_eq!(
-        refused(both(daemon, &live, ReadScope::OwnerOnly).await),
-        [scope.clone(), scope]
+        refused(every(daemon, &live, ReadScope::OwnerOnly).await),
+        [scope.clone(), scope.clone(), scope]
     );
 }
 
