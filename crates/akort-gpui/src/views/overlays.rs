@@ -3491,8 +3491,8 @@ mod tests {
                 s.snapshot
                     .missions
                     .values()
-                    .any(|m| m.title == "Untitled thread"),
-                "empty thread creation must title mission Untitled thread"
+                    .any(|m| m.title == "New thread"),
+                "an empty prompt must create a thread with the placeholder title"
             );
         });
 
