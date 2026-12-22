@@ -80,10 +80,7 @@ pub(crate) const QUOTE_SHORTCUT_HINT: &str = "⌘⇧Q";
 pub(crate) const QUOTE_SHORTCUT_HINT: &str = "Ctrl+⇧+Q";
 
 pub fn quote_active_assistant_selection(window: &mut Window, cx: &mut App) -> bool {
-    let Some(active) = cx
-        .try_global::<selectable_text::AssistantSelectionState>()
-        .and_then(|s| s.active.clone())
-    else {
+    let Some(active) = selectable_text::active_selection(cx) else {
         return false;
     };
     let Some(citation) = selectable_text::build_citation_from_selection(&active, String::new())

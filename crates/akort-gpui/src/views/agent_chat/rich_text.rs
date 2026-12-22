@@ -8,13 +8,14 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, Global, HighlightStyle,
     ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText, TextAlign,
-    UnderlineStyle, WindowId, div, img, prelude::FluentBuilder as _, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
+    TextAlign, UnderlineStyle, WindowId, div, img, prelude::FluentBuilder as _, px,
 };
 
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme::{self, AgentState};
+use crate::views::chat_view::{ChatView, CodeBlock};
 use crate::views::design_inspector::akdesign::AkDesignSource;
 
 use super::design_card;
@@ -25,10 +26,13 @@ use super::overlays;
 use super::sanitize::{self, InertHtmlResult, SanitizeViolation};
 use super::selectable_text;
 
+/// The message a body belongs to, and the conversation that keeps what the reader did in it.
 #[derive(Clone, Copy)]
-struct SelectionCtx<'a> {
-    thread_id: &'a str,
-    source_item_id: &'a str,
+pub(crate) struct BodyRow<'a> {
+    pub(crate) view: Option<&'a Entity<ChatView>>,
+    pub(crate) thread_id: &'a str,
+    pub(crate) item_key: &'a str,
+    pub(crate) is_selectable: bool,
 }
 
 /// What a rendered body may act on: open links, fetch designs, show overlays. Inert bodies have none.
@@ -38,6 +42,7 @@ struct LiveScope<'a> {
     target: Option<&'a crate::session::AgentTarget>,
     root: Option<PathBuf>,
     window_id: Option<WindowId>,
+    row: Option<BodyRow<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1008,7 +1013,7 @@ fn activate_paragraph_link(
 }
 
 fn build_selectable_text(
-    sel: SelectionCtx<'_>,
+    sel: BodyRow<'_>,
     block_id: String,
     styled: StyledText,
     full_text: &str,
@@ -1020,11 +1025,12 @@ fn build_selectable_text(
     selectable_text::SelectableText::new(
         eid,
         sel.thread_id,
-        sel.source_item_id,
+        sel.item_key,
         block_id,
         styled,
         full_text,
     )
+    .in_view(sel.view)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1035,7 +1041,7 @@ fn render_paragraph(
     text: &str,
     body_color: theme::Token,
     bump: f32,
-    selection: Option<SelectionCtx<'_>>,
+    selection: Option<BodyRow<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let code_ranges = inline_code_ranges(text);
@@ -1089,7 +1095,7 @@ fn render_paragraph(
             let styled = StyledText::new(SharedString::from(text.to_owned()));
             return selectable_paragraph_element(
                 sel,
-                format!("{}:p:{block_idx}", sel.source_item_id),
+                format!("{}:p:{block_idx}", sel.item_key),
                 styled,
                 text,
                 body_color,
@@ -1145,7 +1151,7 @@ fn render_paragraph(
         if let Some(sel) = selection {
             selectable_paragraph_element(
                 sel,
-                format!("{}:p:{block_idx}", sel.source_item_id),
+                format!("{}:p:{block_idx}", sel.item_key),
                 styled,
                 text,
                 body_color,
@@ -1159,7 +1165,7 @@ fn render_paragraph(
         let click_target = live.target.cloned();
         let resolve_root = root.map(Path::to_path_buf);
         if let Some(sel) = selection {
-            let block_id = format!("{}:p:{block_idx}", sel.source_item_id);
+            let block_id = format!("{}:p:{block_idx}", sel.item_key);
             let selectable = build_selectable_text(sel, block_id, styled, text).with_links(
                 clickable,
                 move |raw, _window, cx| {
@@ -1270,13 +1276,22 @@ fn security_banner(
         .into_any_element()
 }
 
+/// The sideways scroll of a block, kept by the conversation while the row is off screen.
+fn code_scroll(live: Option<&LiveScope<'_>>, block: usize, cx: &mut App) -> Option<ScrollHandle> {
+    let row = live?.row?;
+    let item = SharedString::from(row.item_key.to_owned());
+    let view = row.view?;
+    Some(view.update(cx, |view, _| view.code_scroll(CodeBlock { item, block })))
+}
+
 fn render_code_block(
     message_key: &str,
     block_idx: usize,
     language: Option<&str>,
     code: &str,
     bump: f32,
-    selection: Option<SelectionCtx<'_>>,
+    selection: Option<BodyRow<'_>>,
+    scroll: Option<ScrollHandle>,
 ) -> AnyElement {
     let label = language
         .filter(|s| !s.is_empty())
@@ -1308,6 +1323,7 @@ fn render_code_block(
         .w_full()
         .min_w_0()
         .overflow_x_scroll()
+        .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
         .px(px(10.0))
         .py(px(8.0));
 
@@ -1329,7 +1345,7 @@ fn render_code_block(
             .line_height(px(theme::size::MONO_LOG_LINE + bump))
             .text_color(theme::BODY);
         let row = if let Some(sel) = selection {
-            let block_id = format!("{}:code:{block_idx}:{line_idx}", sel.source_item_id);
+            let block_id = format!("{}:code:{block_idx}:{line_idx}", sel.item_key);
             row.child(build_selectable_text(sel, block_id, styled, line))
         } else {
             row.child(styled)
@@ -1355,7 +1371,8 @@ fn render_diff_block(
     block_idx: usize,
     lines: &[DiffLine],
     bump: f32,
-    selection: Option<SelectionCtx<'_>>,
+    selection: Option<BodyRow<'_>>,
+    scroll: Option<ScrollHandle>,
 ) -> AnyElement {
     let header = div()
         .flex()
@@ -1384,6 +1401,7 @@ fn render_diff_block(
         .w_full()
         .min_w_0()
         .overflow_x_scroll()
+        .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
         .py(px(6.0));
 
     for (line_idx, line) in lines.iter().enumerate() {
@@ -1404,7 +1422,7 @@ fn render_diff_block(
             .line_height(px(theme::size::MONO_LOG_LINE + bump - 0.5))
             .text_color(fg);
         row = if let Some(sel) = selection {
-            let block_id = format!("{}:diff:{block_idx}:{line_idx}", sel.source_item_id);
+            let block_id = format!("{}:diff:{block_idx}:{line_idx}", sel.item_key);
             let styled = StyledText::new(SharedString::from(line.text.clone()));
             row.child(build_selectable_text(sel, block_id, styled, &line.text))
         } else {
@@ -1443,7 +1461,7 @@ fn render_table_block(
     alignments: &[TableAlign],
     rows: &[Vec<String>],
     bump: f32,
-    selection: Option<SelectionCtx<'_>>,
+    selection: Option<BodyRow<'_>>,
 ) -> AnyElement {
     let mut header_row = div()
         .flex()
@@ -1471,7 +1489,7 @@ fn render_table_block(
             .line_height(px(16.0 + bump))
             .text_color(theme::INK);
         let cell = if let Some(sel) = selection {
-            let block_id = format!("{}:tbl:{block_idx}:h:{col}", sel.source_item_id);
+            let block_id = format!("{}:tbl:{block_idx}:h:{col}", sel.item_key);
             let styled = StyledText::new(SharedString::from(header.clone()));
             cell.child(build_selectable_text(sel, block_id, styled, header))
         } else {
@@ -1510,7 +1528,7 @@ fn render_table_block(
                 .line_height(px(16.0 + bump))
                 .text_color(theme::BODY);
             let cell = if let Some(sel) = selection {
-                let block_id = format!("{}:tbl:{block_idx}:{row_idx}:{col}", sel.source_item_id);
+                let block_id = format!("{}:tbl:{block_idx}:{row_idx}:{col}", sel.item_key);
                 let styled = StyledText::new(SharedString::from(cell_text.clone()));
                 cell.child(build_selectable_text(sel, block_id, styled, &cell_text))
             } else {
@@ -2002,7 +2020,7 @@ fn render_prepared_block(
     block: &PreparedRichBlock,
     body_color: theme::Token,
     bump: f32,
-    selection: Option<SelectionCtx<'_>>,
+    selection: Option<BodyRow<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     match block {
@@ -2023,9 +2041,11 @@ fn render_prepared_block(
             code,
             bump,
             selection,
+            code_scroll(live, block_idx, cx),
         ),
         PreparedRichBlock::Plain(RichBlock::DiffBlock { lines }) => {
-            render_diff_block(message_key, block_idx, lines, bump, selection)
+            let scroll = code_scroll(live, block_idx, cx);
+            render_diff_block(message_key, block_idx, lines, bump, selection, scroll)
         }
         PreparedRichBlock::Plain(RichBlock::TableBlock {
             headers,
@@ -2097,7 +2117,7 @@ fn has_markdown_or_rich_syntax(text: &str) -> bool {
 }
 
 fn selectable_paragraph_element(
-    sel: SelectionCtx<'_>,
+    sel: BodyRow<'_>,
     block_id: String,
     styled: StyledText,
     full_text: &str,
@@ -2119,12 +2139,12 @@ fn plain_body_element(
     text: &str,
     body_color: theme::Token,
     bump: f32,
-    selection: Option<SelectionCtx<'_>>,
+    selection: Option<BodyRow<'_>>,
 ) -> AnyElement {
     if let Some(sel) = selection {
         return selectable_paragraph_element(
             sel,
-            format!("{}:p:0", sel.source_item_id),
+            format!("{}:p:0", sel.item_key),
             StyledText::new(SharedString::from(text.to_owned())),
             text,
             body_color,
@@ -2197,12 +2217,17 @@ pub fn render_selectable_assistant_body_for_window(
     window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    render_selectable_assistant_body_for_target(
+    let row = BodyRow {
+        view: None,
+        thread_id,
+        item_key: source_item_id,
+        is_selectable: true,
+    };
+    render_body_in_row(
         session,
         None,
         message_key,
-        thread_id,
-        source_item_id,
+        row,
         text,
         body_color,
         bump,
@@ -2212,12 +2237,11 @@ pub fn render_selectable_assistant_body_for_window(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_selectable_assistant_body_for_target(
+pub(crate) fn render_body_in_row(
     session: &DesktopSession,
     target: Option<&crate::session::AgentTarget>,
     message_key: &str,
-    thread_id: &str,
-    source_item_id: &str,
+    row: BodyRow<'_>,
     text: &str,
     body_color: theme::Token,
     bump: f32,
@@ -2232,10 +2256,7 @@ pub fn render_selectable_assistant_body_for_target(
         body_color,
         bump,
         window_id,
-        Some(SelectionCtx {
-            thread_id,
-            source_item_id,
-        }),
+        Some(row),
         cx,
     )
 }
@@ -2273,7 +2294,7 @@ fn render_rich_message_body_inner(
     body_color: theme::Token,
     bump: f32,
     window_id: Option<WindowId>,
-    selection: Option<SelectionCtx<'_>>,
+    row: Option<BodyRow<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let live = LiveScope {
@@ -2282,6 +2303,7 @@ fn render_rich_message_body_inner(
         target,
         root: links::workspace_root_for_target(session, target, cx),
         window_id,
+        row,
     };
     render_body(
         Some(&live),
@@ -2289,7 +2311,7 @@ fn render_rich_message_body_inner(
         text,
         body_color,
         bump,
-        selection,
+        row.filter(|row| row.is_selectable),
         cx,
     )
 }
@@ -2311,7 +2333,7 @@ fn render_body(
     text: &str,
     body_color: theme::Token,
     bump: f32,
-    selection: Option<SelectionCtx<'_>>,
+    selection: Option<BodyRow<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if !has_markdown_or_rich_syntax(text) {

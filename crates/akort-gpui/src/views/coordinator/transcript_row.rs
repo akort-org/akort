@@ -77,7 +77,7 @@ fn render_item_body(
     scope: ThreadScope<'_>,
     item: &v1::TranscriptItem,
     item_key: &str,
-    idx: usize,
+    _idx: usize,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     use v1::transcript_item::Body;
@@ -96,6 +96,7 @@ fn render_item_body(
                 agent: None,
                 thread_id,
                 window_id: session.main_window_id,
+                view: None,
             },
             seg,
             &item.citations,
@@ -108,7 +109,9 @@ fn render_item_body(
             session, root_id, item_key, notice, &time, bump, cx,
         ),
         Body::Tool(tool) => rows::render_tool_item(tool, &time, bump),
-        Body::Approval(notice) => rows::render_approval_item(session, notice, &time, idx, bump, cx),
+        Body::Approval(notice) => {
+            rows::render_approval_item(session, notice, &time, item_key, bump, cx)
+        }
         Body::Marker(notice) => rows::render_marker_item(notice, bump),
         Body::Evidence(evidence) => rows::render_evidence_item(evidence, &time, bump),
         Body::Spawn(_) => return None,

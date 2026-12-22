@@ -567,6 +567,7 @@ fn render_thread_column(
         agent: None,
         thread_id,
         window_id: session.main_window_id,
+        view: None,
     };
     rows.extend(agent_chat::outgoing_row::render_outgoing_rows(
         session, turns, bump, cx,

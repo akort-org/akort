@@ -91,6 +91,7 @@ pub(super) fn render_transcript(
             agent,
             thread_id: &target.thread_id,
             window_id,
+            view: None,
         },
         bump,
         cx,
@@ -372,6 +373,7 @@ fn render_transcript_item(
                 agent,
                 thread_id: &target.thread_id,
                 window_id,
+                view: None,
             },
             seg,
             &item.citations,
@@ -383,11 +385,11 @@ fn render_transcript_item(
         Some(v1::transcript_item::Body::Tool(tool)) => {
             Some(rows::render_tool_item(tool, &time, bump))
         }
-        Some(v1::transcript_item::Body::Spawn(notice)) => {
-            Some(rows::render_spawn_item(session, notice, idx, bump, cx))
-        }
+        Some(v1::transcript_item::Body::Spawn(notice)) => Some(rows::render_spawn_item(
+            session, notice, &item_key, bump, cx,
+        )),
         Some(v1::transcript_item::Body::Approval(notice)) => Some(rows::render_approval_item(
-            session, notice, &time, idx, bump, cx,
+            session, notice, &time, &item_key, bump, cx,
         )),
         Some(v1::transcript_item::Body::Marker(notice)) => {
             Some(rows::render_marker_item(notice, bump))

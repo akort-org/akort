@@ -4,17 +4,19 @@ use std::sync::Arc;
 use akort_proto::{MAX_CITATION_CONTEXT_BYTES, MAX_CITATION_QUOTED_TEXT_BYTES};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Bounds, ClickEvent, CursorStyle, DispatchPhase, Element, ElementId, FontWeight, Global,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, StatefulInteractiveElement, Styled, StyledText, TextLayout, Window, fill, point, px,
-    size,
+    App, Bounds, ClickEvent, CursorStyle, DispatchPhase, Element, ElementId, Entity, FontWeight,
+    Global, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, StyledText, TextLayout,
+    Window, fill, point, px, size,
 };
 
 use crate::components;
 use crate::text_input::clamp_utf8_boundary;
 use crate::theme;
 use crate::v1;
+use crate::views::chat_view::registry;
+use crate::views::chat_view::{ChatView, RowId};
 
 const CONTEXT_CHAR_WINDOW: usize = 64;
 
@@ -65,17 +67,90 @@ impl AssistantSelectionState {
     }
 }
 
+/// The one selection there is, in whichever conversation holds it.
+pub fn active_selection(cx: &App) -> Option<ActiveAssistantSelection> {
+    let in_view = registry::active_selection(cx).map(|(_, selection)| selection);
+    in_view.or_else(|| selection_in(None, cx).cloned())
+}
+
+/// Selects in the conversation of the selection's thread that was opened last; false when none is open.
+pub fn select_in_thread(selection: ActiveAssistantSelection, cx: &mut App) -> bool {
+    let views = registry::views_of(&selection.thread_id, cx);
+    let Some(view) = views.first() else {
+        return false;
+    };
+    select_in(Some(view), Some(selection), cx);
+    true
+}
+
 pub fn clear_selection(cx: &mut App) {
-    if cx.has_global::<AssistantSelectionState>() {
-        cx.global_mut::<AssistantSelectionState>().active = None;
+    if let Some((view, _)) = registry::active_selection(cx) {
+        select_in(Some(&view), None, cx);
+    }
+    select_in(None, None, cx);
+}
+
+pub(super) fn selection_in<'a>(
+    view: Option<&Entity<ChatView>>,
+    cx: &'a App,
+) -> Option<&'a ActiveAssistantSelection> {
+    match view {
+        Some(view) => view.read(cx).selection(),
+        None => cx.try_global::<AssistantSelectionState>()?.active.as_ref(),
     }
 }
 
+/// Replaces the selection of `view`; one that another conversation held is gone.
+fn select_in(
+    view: Option<&Entity<ChatView>>,
+    selection: Option<ActiveAssistantSelection>,
+    cx: &mut App,
+) {
+    let Some(view) = view else {
+        if selection.is_some()
+            && let Some((held, _)) = registry::active_selection(cx)
+        {
+            held.update(cx, |held, cx| held.set_selection(None, cx));
+        }
+        if selection.is_some() || cx.has_global::<AssistantSelectionState>() {
+            cx.default_global::<AssistantSelectionState>().active = selection;
+        }
+        return;
+    };
+    if selection.is_some() && cx.has_global::<AssistantSelectionState>() {
+        cx.global_mut::<AssistantSelectionState>().active = None;
+    }
+    let held = registry::active_selection(cx);
+    let changes_pill = |old: &ActiveAssistantSelection| {
+        selection.as_ref().is_none_or(|new| {
+            new.source_item_id != old.source_item_id
+                || new.selected_range().is_some() != old.selected_range().is_some()
+        })
+    };
+    let next_row = selection
+        .as_ref()
+        .filter(|_| held.as_ref().is_none_or(|(_, old)| changes_pill(old)))
+        .map(row_of);
+    if let Some((held, old)) = held.filter(|(_, old)| changes_pill(old)) {
+        held.read(cx).remeasure_row(&row_of(&old));
+        if held != *view {
+            // It can be in another window, which nothing else redraws.
+            cx.refresh_windows();
+        }
+    }
+    registry::select(view, selection, cx);
+    if let Some(row) = next_row {
+        view.read(cx).remeasure_row(&row);
+    }
+}
+
+/// The row that shows the quote pill, which is taller than the title it stands beside.
+fn row_of(selection: &ActiveAssistantSelection) -> RowId {
+    RowId::Item(selection.source_item_id.clone().into())
+}
+
 pub fn copy_active_selection(cx: &mut App) -> bool {
-    let Some(text) = cx
-        .try_global::<AssistantSelectionState>()
-        .and_then(AssistantSelectionState::selected_text)
-    else {
+    let Some(text) = active_selection(cx).and_then(|selection| selection.selected_text()) else {
         return false;
     };
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
@@ -176,6 +251,7 @@ pub struct SelectableText {
     styled: StyledText,
     link_ranges: Arc<[(Range<usize>, String)]>,
     on_link_click: Option<LinkClickHandler>,
+    view: Option<Entity<ChatView>>,
 }
 
 impl SelectableText {
@@ -201,7 +277,14 @@ impl SelectableText {
             styled,
             link_ranges: Arc::from([]),
             on_link_click: None,
+            view: None,
         }
+    }
+
+    /// Keeps the selection in the conversation the text belongs to.
+    pub(crate) fn in_view(mut self, view: Option<&Entity<ChatView>>) -> Self {
+        self.view = view.cloned();
+        self
     }
 
     pub fn with_links(
@@ -220,8 +303,13 @@ fn resolved_offset(layout: &TextLayout, text: &str, pos: Point<Pixels>) -> usize
     clamp_utf8_boundary(text, raw)
 }
 
-fn apply_mouse_down(tpl: &ActiveAssistantSelection, ev: &MouseDownEvent, idx: usize, cx: &mut App) {
-    let state = cx.default_global::<AssistantSelectionState>();
+fn apply_mouse_down(
+    view: Option<&Entity<ChatView>>,
+    tpl: &ActiveAssistantSelection,
+    ev: &MouseDownEvent,
+    idx: usize,
+    cx: &mut App,
+) {
     let (anchor, head, dragging) = if ev.click_count >= 2 {
         let r = if ev.click_count >= 3 {
             line_range_at(&tpl.full_text, idx)
@@ -230,7 +318,7 @@ fn apply_mouse_down(tpl: &ActiveAssistantSelection, ev: &MouseDownEvent, idx: us
         };
         (r.start, r.end, false)
     } else if ev.modifiers.shift
-        && let Some(cur) = state.active.as_ref().filter(|s| tpl.same_block(s))
+        && let Some(cur) = selection_in(view, cx).filter(|s| tpl.same_block(s))
     {
         (cur.anchor_offset, idx, true)
     } else {
@@ -238,7 +326,25 @@ fn apply_mouse_down(tpl: &ActiveAssistantSelection, ev: &MouseDownEvent, idx: us
     };
     let mut next = tpl.clone();
     (next.anchor_offset, next.head_offset, next.dragging) = (anchor, head, dragging);
-    state.active = Some(next);
+    select_in(view, Some(next), cx);
+}
+
+/// The selection of `view` while the mouse still extends it.
+fn dragged(view: Option<&Entity<ChatView>>, cx: &App) -> Option<ActiveAssistantSelection> {
+    selection_in(view, cx).filter(|s| s.dragging).cloned()
+}
+
+/// Ends a drag; returns the offset of one that selected nothing, which was a click.
+fn end_drag(
+    view: Option<&Entity<ChatView>>,
+    mut selection: ActiveAssistantSelection,
+    cx: &mut App,
+) -> Option<usize> {
+    let click = selection.anchor_offset == selection.head_offset;
+    let offset = click.then_some(selection.anchor_offset);
+    selection.dragging = false;
+    select_in(view, (!click).then_some(selection), cx);
+    offset
 }
 
 fn paint_selection_quads(text_layout: &TextLayout, range: Range<usize>, window: &mut Window) {
@@ -343,9 +449,7 @@ impl Element for SelectableText {
         };
         window.set_cursor_style(cursor, hitbox);
         let _ = layout.paint_background(window, cx);
-        if let Some(range) = cx
-            .try_global::<AssistantSelectionState>()
-            .and_then(|s| s.active.as_ref())
+        if let Some(range) = selection_in(self.view.as_ref(), cx)
             .filter(|s| self.template.same_block(s))
             .and_then(ActiveAssistantSelection::selected_range)
         {
@@ -353,57 +457,39 @@ impl Element for SelectableText {
         }
         let _ = layout.paint_foreground(window, cx);
 
-        let view = window.current_view();
+        let current = window.current_view();
         let (hb, d_lay, d_t) = (hitbox.clone(), layout.clone(), self.template.clone());
+        let d_view = self.view.clone();
         window.on_mouse_event(move |ev: &MouseDownEvent, ph, w, cx| {
             if ph == DispatchPhase::Bubble && ev.button == MouseButton::Left && hb.is_hovered(w) {
-                apply_mouse_down(
-                    &d_t,
-                    ev,
-                    resolved_offset(&d_lay, &d_t.full_text, ev.position),
-                    cx,
-                );
-                cx.notify(view);
+                let offset = resolved_offset(&d_lay, &d_t.full_text, ev.position);
+                apply_mouse_down(d_view.as_ref(), &d_t, ev, offset, cx);
+                cx.notify(current);
             }
         });
-        let (m_lay, m_t) = (layout, self.template.clone());
+        let (m_lay, m_t, m_view) = (layout, self.template.clone(), self.view.clone());
         window.on_mouse_event(move |ev: &MouseMoveEvent, ph, _, cx| {
             if ph == DispatchPhase::Bubble
-                && cx.has_global::<AssistantSelectionState>()
-                && let Some(a) = cx
-                    .global_mut::<AssistantSelectionState>()
-                    .active
-                    .as_mut()
-                    .filter(|s| s.dragging && m_t.same_block(s))
+                && let Some(mut selection) =
+                    dragged(m_view.as_ref(), cx).filter(|s| m_t.same_block(s))
             {
                 let idx = resolved_offset(&m_lay, &m_t.full_text, ev.position);
-                if a.head_offset != idx {
-                    a.head_offset = idx;
-                    cx.notify(view);
+                if selection.head_offset != idx {
+                    selection.head_offset = idx;
+                    select_in(m_view.as_ref(), Some(selection), cx);
+                    cx.notify(current);
                 }
             }
         });
-        let (u_hb, u_t) = (hitbox.clone(), self.template.clone());
+        let (u_hb, u_t, u_view) = (hitbox.clone(), self.template.clone(), self.view.clone());
         let (u_links, u_cb) = (self.link_ranges.clone(), self.on_link_click.clone());
         window.on_mouse_event(move |ev: &MouseUpEvent, ph, w, cx| {
             if ph == DispatchPhase::Bubble
                 && ev.button == MouseButton::Left
-                && cx.has_global::<AssistantSelectionState>()
+                && let Some(selection) = dragged(u_view.as_ref(), cx).filter(|s| u_t.same_block(s))
             {
-                let mut click_offset = None;
-                let st = cx.global_mut::<AssistantSelectionState>();
-                if let Some(a) = st
-                    .active
-                    .as_mut()
-                    .filter(|s| s.dragging && u_t.same_block(s))
-                {
-                    a.dragging = false;
-                    if a.anchor_offset == a.head_offset {
-                        click_offset = Some(a.anchor_offset);
-                        st.active = None;
-                    }
-                    cx.notify(view);
-                }
+                let click_offset = end_drag(u_view.as_ref(), selection, cx);
+                cx.notify(current);
                 if let Some(offset) = click_offset
                     && u_hb.is_hovered(w)
                     && let Some(target) = link_at_offset(&u_links, offset)

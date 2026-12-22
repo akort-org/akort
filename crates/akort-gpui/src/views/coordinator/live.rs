@@ -100,6 +100,7 @@ fn render_row(
                 agent: None,
                 thread_id: scope.thread_id,
                 window_id: session.main_window_id,
+                view: None,
             },
             bump,
             cx,
