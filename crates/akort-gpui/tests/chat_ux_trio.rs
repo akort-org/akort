@@ -621,23 +621,24 @@ fn in_flight_attachment_and_comment_edits_preserve_citations(cx: &mut TestAppCon
     h.vcx.update(|_, cx| {
         assert!(citations::render_composer_citation_strip_for_app(tid, cx).is_some())
     });
-    send_inline(&mut h, &target, "Message with edited quote", false);
     let live_input = h.vcx.update(|_, cx| {
         let st = cx.global::<citations::ComposerCitationsState>();
-        let ti = st.citations_for_thread(tid)[0]
+        st.citations_for_thread(tid)[0]
             .comment_input
             .clone()
-            .unwrap();
-        ti.update(cx, |ti, cx| ti.set_text("edited while in flight", cx));
-        ti
+            .unwrap()
+    });
+    send_inline(&mut h, &target, "Message with edited quote", false);
+    assert!(
+        quote_texts(&mut h, tid).is_empty(),
+        "the quote leaves with the message, so its comment cannot be edited in flight"
+    );
+    h.vcx.update(|_, cx| {
+        live_input.update(cx, |ti, cx| ti.set_text("edited while in flight", cx));
     });
     let sent2 = pump_text(&mut h, tid, "Message with edited quote");
     assert!(sent2.citations.len() == 1 && sent2.citations[0].comment == "Check this");
-    assert_eq!(quote_texts(&mut h, tid), ["added during upload"]);
-    assert_eq!(
-        live_input.read_with(&h.vcx, |ti, _| ti.text().to_owned()),
-        "edited while in flight"
-    );
+    assert!(quote_texts(&mut h, tid).is_empty());
 }
 
 #[gpui::test]

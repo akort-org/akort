@@ -114,6 +114,34 @@ impl StagedComposerAttachment {
         }
     }
 
+    /// Records how its upload ended; the bytes are kept until the host has them.
+    fn finish_upload(&mut self, outcome: UploadOutcome) -> UploadApplyResult {
+        let reason = match outcome {
+            Ok(Ok(response)) => match response.artifact_ref {
+                Some(artifact_ref)
+                    if artifact_ref.kind == "artifacts" && !artifact_ref.id.trim().is_empty() =>
+                {
+                    self.upload_state = AttachmentUploadState::Uploaded {
+                        artifact_ref: artifact_ref.clone(),
+                        sha256: response.sha256,
+                        size_bytes: response.size_bytes,
+                    };
+                    self.bytes = Arc::new(Vec::new());
+                    return UploadApplyResult::Uploaded(artifact_ref);
+                }
+                _ => "upload response missing valid artifact reference".to_owned(),
+            },
+            Ok(Err(error)) => error.to_string(),
+            Err(join) if join.is_cancelled() => {
+                self.upload_state = AttachmentUploadState::Pending;
+                return UploadApplyResult::Stale;
+            }
+            Err(join) => join.to_string(),
+        };
+        self.upload_state = AttachmentUploadState::Failed(reason.clone());
+        UploadApplyResult::Failed(reason)
+    }
+
     pub fn start_uploads_for_target(
         session: &DesktopSession,
         target: &AgentTarget,
@@ -225,6 +253,9 @@ impl StagedComposerAttachment {
     }
 }
 
+type UploadOutcome =
+    Result<Result<v1::UploadArtifactResponse, akort_client::ClientError>, tokio::task::JoinError>;
+
 enum UploadApplyResult {
     Uploaded(v1::Ref),
     Failed(String),
@@ -235,10 +266,7 @@ fn apply_upload_outcome(
     thread_id: &str,
     attachment_id: &str,
     expected_gen: u64,
-    outcome: Result<
-        Result<v1::UploadArtifactResponse, akort_client::ClientError>,
-        tokio::task::JoinError,
-    >,
+    outcome: UploadOutcome,
     cx: &mut App,
 ) -> UploadApplyResult {
     let state = cx.default_global::<ComposerAttachmentsState>();
@@ -258,40 +286,7 @@ fn apply_upload_outcome(
     else {
         return UploadApplyResult::Stale;
     };
-    match outcome {
-        Ok(Ok(response)) => match response.artifact_ref {
-            Some(artifact_ref)
-                if artifact_ref.kind == "artifacts" && !artifact_ref.id.trim().is_empty() =>
-            {
-                entry.upload_state = AttachmentUploadState::Uploaded {
-                    artifact_ref: artifact_ref.clone(),
-                    sha256: response.sha256,
-                    size_bytes: response.size_bytes,
-                };
-                entry.bytes = Arc::new(Vec::new());
-                UploadApplyResult::Uploaded(artifact_ref)
-            }
-            _ => {
-                let reason = "upload response missing valid artifact reference".to_owned();
-                entry.upload_state = AttachmentUploadState::Failed(reason.clone());
-                UploadApplyResult::Failed(reason)
-            }
-        },
-        Ok(Err(error)) => {
-            let reason = error.to_string();
-            entry.upload_state = AttachmentUploadState::Failed(reason.clone());
-            UploadApplyResult::Failed(reason)
-        }
-        Err(join) => {
-            if join.is_cancelled() {
-                entry.upload_state = AttachmentUploadState::Pending;
-                return UploadApplyResult::Stale;
-            }
-            let reason = join.to_string();
-            entry.upload_state = AttachmentUploadState::Failed(reason.clone());
-            UploadApplyResult::Failed(reason)
-        }
-    }
+    entry.finish_upload(outcome)
 }
 
 fn resolve_upload_mission_id(session: &DesktopSession, target: &AgentTarget) -> Option<String> {
@@ -423,10 +418,25 @@ pub fn remove_staged_attachment(thread_id: &str, attachment_id: &str, cx: &mut A
     }
 }
 
-pub(crate) fn discard_sent_attachments(thread_id: &str, sent_ids: &[String], cx: &mut App) {
-    for id in sent_ids {
-        remove_staged_attachment(thread_id, id, cx);
+/// Takes the staged attachments of a message being sent out of its composer.
+fn take_staged_attachments(thread_id: &str, cx: &mut App) -> Vec<StagedComposerAttachment> {
+    let state = cx.default_global::<ComposerAttachmentsState>();
+    state.by_thread.remove(thread_id).unwrap_or_default()
+}
+
+/// Puts the attachments of an unsent message back in front of what is staged now.
+pub(crate) fn restore_staged_attachments(
+    thread_id: &str,
+    mut taken: Vec<StagedComposerAttachment>,
+    cx: &mut App,
+) {
+    if taken.is_empty() {
+        return;
     }
+    let state = cx.default_global::<ComposerAttachmentsState>();
+    let entries = state.by_thread.entry(thread_id.to_owned()).or_default();
+    taken.append(entries);
+    *entries = taken;
 }
 
 pub fn clear_staged_attachments(thread_id: &str, cx: &mut App) {
@@ -504,7 +514,7 @@ pub fn focus_composer_for_thread(thread_id: &str, window: &mut Window, cx: &mut 
     false
 }
 
-/// Empties the mounted inputs of a thread whose accepted `draft` was just cleared.
+/// Empties the mounted inputs of a thread whose sent `draft` was just cleared.
 pub(crate) fn clear_composer_inputs(thread_id: &str, draft: &str, cx: &mut App) {
     let targets: Vec<(String, Entity<TextInput>)> = cx
         .try_global::<AgentChatInputState>()

@@ -14,6 +14,7 @@ pub mod links;
 pub mod media;
 pub(crate) mod message;
 pub(crate) mod older_notice;
+pub(crate) mod outgoing_row;
 pub mod overlays;
 pub(crate) mod queue;
 pub mod rich_text;
@@ -25,14 +26,16 @@ mod verification;
 pub(crate) use handoff::{render_handoff_divider, render_handoff_divider_concise};
 pub(crate) use header::{StopButtonSpec, stop_spec_for_session};
 pub use input::{
-    IncomingAttachment, ReadingAttachment, StagedComposerAttachment, clear_staged_attachments,
-    focus_composer_for_thread, is_any_composer_focused, is_any_composer_selecting,
-    prune_unmounted_composers, reading_attachments, remove_reading_attachment,
-    remove_staged_attachment, stage_in_background, stage_pasted_image, staged_attachments,
+    IncomingAttachment, MAX_STAGED_ATTACHMENTS, ReadingAttachment, StagedComposerAttachment,
+    clear_staged_attachments, focus_composer_for_thread, is_any_composer_focused,
+    is_any_composer_selecting, prune_unmounted_composers, reading_attachments,
+    remove_reading_attachment, remove_staged_attachment, stage_in_background, stage_pasted_image,
+    staged_attachments,
 };
 pub(crate) use input::{
-    clear_composer_inputs, discard_sent_attachments, render_staged_handoff_pill,
+    clear_composer_inputs, render_staged_handoff_pill, restore_staged_attachments,
 };
+pub(crate) use outgoing_row::show_latest;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -600,7 +603,18 @@ fn render_transcript(
     let mut target_child_ix: Option<usize> = None;
     let mut resolved_highlight_id: Option<String> = None;
 
-    if item_keys.is_empty() {
+    let outgoing = outgoing_row::render_outgoing_rows(
+        session,
+        TurnScope {
+            target: Some(target),
+            agent,
+            thread_id: &target.thread_id,
+            window_id,
+        },
+        bump,
+        cx,
+    );
+    if item_keys.is_empty() && outgoing.is_empty() {
         rows.push(
             div()
                 .flex_none()
@@ -737,6 +751,19 @@ fn render_transcript(
                     .into_any_element(),
             );
         }
+        let outgoing_gap = RowGroup::Turn.gap_after(previous, turn_gap);
+        rows.extend(outgoing.into_iter().map(|row| {
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .justify_center()
+                .px(px(pad_x))
+                .pt(px(outgoing_gap))
+                .child(div().w_full().max_w(px(CONTENT_MAX_W)).min_w_0().child(row))
+                .into_any_element()
+        }));
         if let Some(card) =
             verification::render_verification_card(session, &target.agent_id, bump, cx)
         {

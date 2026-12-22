@@ -1,5 +1,8 @@
 mod follow;
 pub(in crate::session) mod grid_turns;
+pub(in crate::session) mod outgoing;
+#[cfg(test)]
+mod outgoing_tests;
 mod request;
 mod settlement;
 mod submission;
@@ -15,6 +18,8 @@ use crate::theme::AgentState;
 use crate::v1;
 use crate::views::agent_chat::delivery::{self, ActiveTurn, TurnState};
 pub(crate) use follow::{Followed, Retry};
+pub(crate) use outgoing::OutgoingExtras;
+pub use outgoing::{OutgoingMessage, OutgoingPhase};
 use request::Delivery;
 use submission::Outgoing;
 pub(crate) use submission::SubmissionStatus;
@@ -155,11 +160,12 @@ impl DesktopSession {
         self.push_info_toast(title, Some(detail.into()), cx);
     }
 
-    /// Runs for every new snapshot; it notifies itself, because observers of the store do not see this change.
-    pub(super) fn reconcile_delivery_selections(&self, cx: &mut Context<Self>) {
+    /// Runs for every new snapshot; it notifies itself, because observers of the store see neither change.
+    pub(super) fn reconcile_delivery_selections(&mut self, cx: &mut Context<Self>) {
         if delivery::reconcile_selections(cx, |thread_id| self.turn_state(thread_id)) {
             cx.notify();
         }
+        self.reconcile_outgoing(cx);
     }
 
     pub fn send_message_with_ux(
@@ -178,7 +184,12 @@ impl DesktopSession {
             return;
         }
         let draft = self.expected_draft_snapshot(&thread_id, &body);
-        if let Some(submission) = self.begin_submission(&thread_id, draft, cx) {
+        if let Some(mut submission) = self.begin_submission(&thread_id, draft, cx) {
+            let extras = OutgoingExtras {
+                citations: options.citations.clone(),
+                ..Default::default()
+            };
+            self.publish_outgoing(&mut submission, trimmed.clone(), extras, cx);
             self.dispatch_submission(submission, trimmed, options, cx);
         }
     }

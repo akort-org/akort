@@ -96,7 +96,7 @@ struct CoordinatorComposerState {
 
 impl Global for CoordinatorComposerState {}
 
-/// Empties the mounted inputs of a thread whose accepted `draft` was just cleared.
+/// Empties the mounted inputs of a thread whose sent `draft` was just cleared.
 pub(crate) fn clear_coordinator_inputs(thread_id: &str, draft: &str, cx: &mut App) {
     let targets: Vec<(String, Entity<TextInput>)> = cx
         .try_global::<CoordinatorComposerState>()
@@ -558,7 +558,16 @@ fn render_thread_column(
             ))
             .into_any_element();
     }
-    let rows = demo::render_demo_rows(scope, &item_keys, jump_filter, expanded_waves, ui, cx);
+    let mut rows = demo::render_demo_rows(scope, &item_keys, jump_filter, expanded_waves, ui, cx);
+    let turns = TurnScope {
+        target: None,
+        agent: None,
+        thread_id,
+        window_id: session.main_window_id,
+    };
+    rows.extend(agent_chat::outgoing_row::render_outgoing_rows(
+        session, turns, bump, cx,
+    ));
     let col = div()
         .flex()
         .flex_col()

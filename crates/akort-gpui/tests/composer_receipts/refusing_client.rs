@@ -194,6 +194,11 @@ macro_rules! delegate_client {
                 let inner = self.inner.clone();
                 self.faults.apply(r.meta.clone().as_ref(), move || inner.send(r))
             }
+            fn send_with_attachments(&self, r: v1::SendWithAttachmentsRequest) -> Rpc<v1::Receipt> {
+                let inner = self.inner.clone();
+                let meta = r.meta.clone().or_else(|| r.send.as_ref()?.meta.clone());
+                self.faults.apply(meta.as_ref(), move || inner.send_with_attachments(r))
+            }
             fn steer(&self, r: v1::SteerRequest) -> Rpc<v1::Receipt> {
                 let inner = self.inner.clone();
                 self.faults.apply(r.meta.clone().as_ref(), move || inner.steer(r))
@@ -230,7 +235,7 @@ delegate_client! {
     list_waves(ListWavesRequest) -> ListWavesResponse; list_transcript(ListTranscriptRequest) -> ListTranscriptResponse; list_markers(ListMarkersRequest) -> ListMarkersResponse; list_queue(ListQueueRequest) -> ListQueueResponse;
     list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse;
     list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse; list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
-    stage_batch(StageBatchRequest) -> Receipt; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
+    upload_artifact(UploadArtifactRequest) -> UploadArtifactResponse; stage_batch(StageBatchRequest) -> Receipt; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt; commit_import(CommitImportRequest) -> Receipt; cancel_import(CancelImportRequest) -> Receipt; remove_import(RemoveImportRequest) -> Receipt;
     create_mission(CreateMissionRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; queue(QueueRequest) -> Receipt;
     update_stage(UpdateStageRequest) -> Receipt;

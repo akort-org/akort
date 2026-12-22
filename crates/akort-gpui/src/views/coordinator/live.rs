@@ -2,7 +2,7 @@
 
 use gpui::list;
 
-use super::live_index::LiveRow;
+use super::live_index::{LiveRow, ShownRows};
 use super::live_scroll::{LiveConversations, LiveView};
 use super::phase::{conversation_phase, render_phase_placeholder};
 use super::transcript_row::{CitationJump, ThreadScope, render_transcript_row};
@@ -92,6 +92,18 @@ fn render_row(
             bump,
             cx,
         ))),
+        LiveRow::Outgoing(request_id) => Some(agent_chat::outgoing_row::render_outgoing_row(
+            session,
+            session.outgoing(request_id)?,
+            TurnScope {
+                target: None,
+                agent: None,
+                thread_id: scope.thread_id,
+                window_id: session.main_window_id,
+            },
+            bump,
+            cx,
+        )),
         LiveRow::Entry(entry) => {
             let (key, el) = match entry {
                 CoordinatorTimelineEntry::Transcript { key } => (
@@ -128,19 +140,29 @@ pub(super) fn render_live_conversation(
         bump,
     } = scope;
     let snapshot = &session.snapshot;
-    let phase = conversation_phase(session, thread_id, !item_keys.is_empty());
+    let outgoing: Vec<LiveRow> = if filter == JumpFilter::Errors {
+        Vec::new()
+    } else {
+        let messages = session.outgoing_in(thread_id);
+        messages
+            .map(|message| LiveRow::Outgoing(message.request_id.clone()))
+            .collect()
+    };
+    let has_rows = !item_keys.is_empty() || !outgoing.is_empty();
+    let phase = conversation_phase(session, thread_id, has_rows);
     if let Some(placeholder) = render_phase_placeholder(phase) {
         return placeholder;
     }
     let conversations = cx.default_global::<LiveConversations>();
-    let rows = conversations
+    let indexed = conversations
         .index
         .rows(snapshot, root_id, thread_id, item_keys, filter);
-    if filter == JumpFilter::Errors && rows.is_empty() {
+    if filter == JumpFilter::Errors && indexed.is_empty() {
         return components::empty_state("info", "Nothing went wrong", NO_ERRORS_COPY)
             .debug_selector(|| "conversation-no-errors".to_owned())
             .into_any_element();
     }
+    let rows = ShownRows { indexed, outgoing };
     let LiveView {
         list: list_state,
         unread,
@@ -149,7 +171,7 @@ pub(super) fn render_live_conversation(
 
     if filter != JumpFilter::Errors {
         let mut jump = CitationJump::take(thread_id, cx);
-        if let Some(position) = jump.resolve_in(&rows, snapshot) {
+        if let Some(position) = jump.resolve_in(&rows.indexed, snapshot) {
             list_state.scroll_to(gpui::ListOffset {
                 item_ix: position,
                 offset_in_item: px(0.0),

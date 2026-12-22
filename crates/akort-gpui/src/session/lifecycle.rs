@@ -135,6 +135,7 @@ impl DesktopSession {
             backend_queued_handoffs: HashMap::new(),
             turns: chat_ux::turns::ThreadTurns::default(),
             grid_turns: chat_ux::grid_turns::GridTurns::default(),
+            outgoing: chat_ux::outgoing::OutgoingMessages::default(),
             coordination_account: CoordinationAccountState::default(),
             remote_connect_mode: RemoteConnectMode::default(),
             tree_expanded_decks: HashSet::new(),

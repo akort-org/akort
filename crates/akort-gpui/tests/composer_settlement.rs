@@ -19,7 +19,9 @@ use akort_client::{
     ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage,
     QueueEdit, Rpc, ScenarioInput, SendOptions,
 };
-use akort_gpui::session::{AgentTarget, HandoffContextMode, HandoffTiming, StagedHandoff};
+use akort_gpui::session::{
+    AgentTarget, HandoffContextMode, HandoffTiming, OutgoingPhase, StagedHandoff,
+};
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
 use akort_gpui::views::agent_chat::{citations, stage_pasted_image, staged_attachments};
 use gpui::{Image, ImageFormat, Modifiers, TestAppContext};
@@ -202,6 +204,17 @@ impl Chat {
         draft(&self.h, &self.target.thread_id)
     }
 
+    /// Whether `text` waits in the conversation, and only there, for the reply to its request.
+    fn assert_waits_as_a_row(&self, text: &str) {
+        self.h.session.read_with(&self.h.vcx, |s, cx| {
+            let rows: Vec<_> = s.outgoing_in(&self.target.thread_id).collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].body, text);
+            assert_eq!(s.outgoing_phase(rows[0], cx), OutgoingPhase::AwaitingReply);
+        });
+        assert_eq!(self.draft(), "");
+    }
+
     fn count(&self, method: &str) -> u64 {
         self.h.session.read_with(&self.h.vcx, |s, _| {
             s.shadow.as_ref().unwrap().dispatch_count(method)
@@ -324,7 +337,7 @@ fn a_restart_accepted_after_the_notice_and_a_retry_runs_once(cx: &mut TestAppCon
         chat.pass_a_minute();
         assert!(chat.is_submitting(), "the first request is still open");
         assert!(chat.shows_waiting());
-        assert_eq!(chat.draft(), "Only one restart");
+        chat.assert_waits_as_a_row("Only one restart");
 
         chat.h.vcx.simulate_keystrokes("enter");
         chat.wait_until_sent(2);
@@ -423,7 +436,7 @@ fn an_unanswered_send_survives_a_closed_chat_and_is_found_after_reconnecting(
     open_inline(&mut chat.h, AGENT_MAP_VIEW);
     chat.wait_for_turn();
     assert!(chat.is_submitting() && chat.shows_waiting());
-    assert_eq!(chat.draft(), "Is this there?");
+    chat.assert_waits_as_a_row("Is this there?");
 
     chat.faults.hide_receipts.store(false, Ordering::SeqCst);
     let shadow = chat
@@ -792,7 +805,8 @@ fn a_restart_refused_by_the_host_keeps_its_attachments(cx: &mut TestAppContext) 
 
     pump_until(&mut h, |s| s.known_turn(&tid).is_some());
     h.vcx.simulate_keystrokes("enter");
-    pump_until(&mut h, |s| s.thread_draft(&tid).is_empty());
+    assert_eq!(draft(&h, &tid), "", "the draft leaves with the key press");
     assert_eq!(staged(&mut h), 0);
+    pump_until(&mut h, |s| !s.snapshot.queue_view(&tid).is_empty());
     assert_eq!(queued(&h, &tid), ["With a picture"]);
 }

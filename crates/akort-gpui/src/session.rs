@@ -61,7 +61,8 @@ pub use agent::{
 };
 #[cfg(test)]
 pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
-pub(crate) use chat_ux::{Followed, QueueItemBase, Retry, SubmissionStatus};
+pub(crate) use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStatus};
+pub use chat_ux::{OutgoingMessage, OutgoingPhase};
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
 #[cfg(test)]
@@ -138,6 +139,7 @@ pub struct DesktopSession {
     backend_queued_handoffs: HashMap<String, String>,
     turns: chat_ux::turns::ThreadTurns,
     grid_turns: chat_ux::grid_turns::GridTurns,
+    outgoing: chat_ux::outgoing::OutgoingMessages,
     pub coordination_account: CoordinationAccountState,
     pub remote_connect_mode: RemoteConnectMode,
     pub tree_expanded_decks: HashSet<String>,

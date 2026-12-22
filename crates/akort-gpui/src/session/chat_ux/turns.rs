@@ -78,6 +78,14 @@ impl Interests {
     }
 }
 
+/// One live interest that keeps a thread's transcript current.
+pub(super) struct LiveInterest {
+    pub(super) id: String,
+    pub(super) generation: u64,
+    pub(super) applied: u64,
+    pub(super) caught_up: bool,
+}
+
 /// The turn a message is meant for, checked against the store itself right before it is sent.
 pub(super) struct TurnFence {
     turn: ActiveTurn,
@@ -146,6 +154,30 @@ impl ThreadTurns {
 
     pub(in crate::session) fn is_current(&self, snapshot: &StoreSnapshot, thread_id: &str) -> bool {
         self.interests.follow(snapshot, thread_id)
+    }
+
+    pub(super) fn live_interests(
+        &self,
+        snapshot: &StoreSnapshot,
+        thread_id: &str,
+    ) -> Vec<LiveInterest> {
+        self.interests.with(|interests| {
+            let covering = interests
+                .iter()
+                .filter(|(_, coverage)| coverage.thread_id == thread_id);
+            covering
+                .filter(|(id, c)| interest_live_at_least(snapshot, id, c.generation))
+                .filter_map(|(id, _)| {
+                    let status = snapshot.interest(id)?;
+                    Some(LiveInterest {
+                        id: id.clone(),
+                        generation: status.generation,
+                        applied: status.applied_cursor?,
+                        caught_up: status.caught_up,
+                    })
+                })
+                .collect()
+        })
     }
 
     pub(super) fn fence(&self, turn: &ActiveTurn, thread_id: &str, was_running: bool) -> TurnFence {

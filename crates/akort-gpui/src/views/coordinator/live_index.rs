@@ -21,6 +21,8 @@ pub(super) enum LiveRow {
     Entry(CoordinatorTimelineEntry),
     /// Stands above the first row while older messages are not loaded.
     OlderNotLoaded,
+    /// A sent message by request ID; it follows the indexed rows and is never part of the index.
+    Outgoing(String),
 }
 
 impl LiveRow {
@@ -49,7 +51,33 @@ impl LiveRow {
                 | CoordinatorTimelineEntry::FallbackHandoff { key, .. },
             ) => (3, key),
             Self::OlderNotLoaded => (4, ""),
+            Self::Outgoing(request_id) => (5, request_id),
         }
+    }
+}
+
+/// The rows a conversation shows: the index, then the sent messages without a host row.
+#[derive(Clone)]
+pub(super) struct ShownRows {
+    pub(super) indexed: Arc<Vec<LiveRow>>,
+    pub(super) outgoing: Vec<LiveRow>,
+}
+
+impl ShownRows {
+    pub(super) fn len(&self) -> usize {
+        self.indexed.len() + self.outgoing.len()
+    }
+
+    pub(super) fn get(&self, position: usize) -> Option<&LiveRow> {
+        let after = position.checked_sub(self.indexed.len());
+        match after {
+            Some(after) => self.outgoing.get(after),
+            None => self.indexed.get(position),
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &LiveRow> {
+        self.indexed.iter().chain(&self.outgoing)
     }
 }
 

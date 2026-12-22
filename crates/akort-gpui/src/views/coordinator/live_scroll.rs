@@ -2,7 +2,7 @@
 
 use gpui::{FollowMode, ListAlignment, ListOffset, ListState};
 
-use super::live_index::{LiveIndex, LiveRow};
+use super::live_index::{LiveIndex, ShownRows};
 use super::*;
 
 /// Rows this far outside the viewport are measured ahead of scrolling.
@@ -10,7 +10,7 @@ const OVERDRAW: f32 = 400.0;
 
 struct ThreadScroll {
     list: ListState,
-    rows: Arc<Vec<LiveRow>>,
+    rows: ShownRows,
     bump: f32,
     /// Transcript items the reader has been at the tail for.
     seen_items: usize,
@@ -48,9 +48,15 @@ fn is_at_tail(list: &ListState) -> bool {
 }
 
 /// Replaces only the rows that differ and keeps the row at the top of the viewport where it was.
-fn splice_rows(list: &ListState, old: &[LiveRow], new: &[LiveRow]) {
+fn splice_rows(list: &ListState, old: &ShownRows, new: &ShownRows) {
     let shared = old.len().min(new.len());
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let unchanged = if Arc::ptr_eq(&old.indexed, &new.indexed) {
+        old.indexed.len()
+    } else {
+        0
+    };
+    let both = old.iter().skip(unchanged).zip(new.iter().skip(unchanged));
+    let prefix = unchanged + both.take_while(|(a, b)| a == b).count();
     let suffix = old
         .iter()
         .rev()
@@ -61,7 +67,7 @@ fn splice_rows(list: &ListState, old: &[LiveRow], new: &[LiveRow]) {
     #[cfg(test)]
     crate::views::scale_counters::visited(
         crate::views::scale_counters::Surface::Coordinator,
-        prefix + suffix,
+        prefix - unchanged + suffix,
     );
     let replaced = prefix..old.len() - suffix;
     if replaced.is_empty() && old.len() == new.len() {
@@ -75,10 +81,13 @@ fn splice_rows(list: &ListState, old: &[LiveRow], new: &[LiveRow]) {
     let positions: HashMap<(u8, &str), usize> = new
         .iter()
         .enumerate()
+        .skip(unchanged)
         .map(|(ix, row)| (row.id(), ix))
         .collect();
-    let survivor = (top.item_ix..old.len())
-        .find_map(|ix| positions.get(&old[ix].id()).map(|new_ix| (ix, *new_ix)));
+    let survivor = (top.item_ix..old.len()).find_map(|ix| {
+        let position = positions.get(&old.get(ix)?.id())?;
+        Some((ix, *position))
+    });
     if let Some((old_ix, item_ix)) = survivor {
         list.scroll_to(ListOffset {
             item_ix,
@@ -96,7 +105,7 @@ impl LiveConversations {
     pub(super) fn sync(
         &mut self,
         thread_id: &str,
-        rows: &Arc<Vec<LiveRow>>,
+        rows: &ShownRows,
         item_count: usize,
         bump: f32,
     ) -> LiveView {
@@ -105,23 +114,32 @@ impl LiveConversations {
             list.set_follow_mode(FollowMode::Tail);
             ThreadScroll {
                 list,
-                rows: Arc::clone(rows),
+                rows: rows.clone(),
                 bump,
                 seen_items: item_count,
             }
         });
-        let at_tail = is_at_tail(&scroll.list);
-        if !Arc::ptr_eq(&scroll.rows, rows) {
-            splice_rows(&scroll.list, &scroll.rows, rows);
-            // Any row may have changed height, and offscreen heights are cached.
-            scroll.list.remeasure_items(0..rows.len());
+        let is_sent_now = rows
+            .outgoing
+            .iter()
+            .any(|row| !scroll.rows.outgoing.contains(row));
+        let at_tail = is_sent_now || is_at_tail(&scroll.list);
+        splice_rows(&scroll.list, &scroll.rows, rows);
+        // Any row may have changed height, and offscreen heights are cached.
+        let changed_from = if Arc::ptr_eq(&scroll.rows.indexed, &rows.indexed) {
+            rows.indexed.len()
+        } else {
+            0
+        };
+        if changed_from < rows.len() {
+            scroll.list.remeasure_items(changed_from..rows.len());
             #[cfg(test)]
             crate::views::scale_counters::visited(
                 crate::views::scale_counters::Surface::Coordinator,
-                rows.len(),
+                rows.len() - changed_from,
             );
-            scroll.rows = Arc::clone(rows);
         }
+        scroll.rows = rows.clone();
         if scroll.bump != bump {
             scroll.list.remeasure();
             scroll.bump = bump;
