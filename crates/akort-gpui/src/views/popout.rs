@@ -132,6 +132,11 @@ impl PopoutView {
 
         cx.on_release(|view, cx| {
             view.store.close_interest(&view.tree_interest_id);
+            if matches!(view.key.surface, PopoutSurface::Grid) {
+                view.session
+                    .read(cx)
+                    .release_grid_turns(&Some(view.key.mission_id.clone()));
+            }
             if let Some((transcript_id, queue_id)) = view.thread_interests.take() {
                 view.session
                     .read(cx)

@@ -1,11 +1,13 @@
 use akort_client::shadow::atlas::ENV_LOCAL;
-use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
+use akort_client::{AkortStore, BackendMode, DeviceScope, InterestPhase, InterestStatus, connect};
 use gpui::{AppContext as _, Render, TestAppContext, VisualTestContext, Window, size};
 
 use super::super::timeline::ITEM_LOOKUPS;
 use super::*;
 use crate::layout::compute_layout;
+use crate::session::TURN_ITEMS_READ;
 use crate::session::bootstrap_store;
+use crate::views::agent_chat::delivery::{ActiveTurn, TurnState};
 
 const ITEMS: usize = 30_000;
 const WAVES: usize = 200;
@@ -29,6 +31,7 @@ impl Render for Host {
 fn text_item(ordinal: usize, text: String) -> v1::TranscriptItem {
     v1::TranscriptItem {
         thread_id: THREAD.to_owned(),
+        turn_id: format!("turn-{}", ordinal / 10),
         ordinal: ordinal as u64,
         body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
             text,
@@ -52,6 +55,7 @@ fn big_snapshot() -> StoreSnapshot {
         ROOT.to_owned(),
         v1::Agent {
             thread_id: THREAD.to_owned(),
+            state: Some(v1::AgentState::Running as i32),
             ..Default::default()
         },
     );
@@ -83,14 +87,15 @@ fn big_snapshot() -> StoreSnapshot {
     snapshot
 }
 
-/// Transcript lookups, index rebuilds and rows built since the last call.
-fn take_counts(vcx: &mut VisualTestContext) -> (usize, usize, usize) {
+/// Transcript lookups, index rebuilds, rows built and items read for turns since the last call.
+fn take_counts(vcx: &mut VisualTestContext) -> (usize, usize, usize, usize) {
     vcx.update(|_, cx| {
         let state = cx.default_global::<LiveConversations>();
         (
             ITEM_LOOKUPS.take(),
             std::mem::take(&mut state.index.rebuilds),
             std::mem::take(&mut state.rows_built),
+            TURN_ITEMS_READ.take(),
         )
     })
 }
@@ -114,20 +119,40 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
     let session = cx.new(|cx| {
         let mut session =
             DesktopSession::new(rt, store, None, "live", MISSION.to_owned(), false, cx);
-        session.snapshot = Arc::new(big_snapshot());
+        session.assume_transcript_interest("big-transcript", THREAD);
+        let mut snapshot = big_snapshot();
+        snapshot.interests = Arc::new(vec![InterestStatus {
+            interest_id: "big-transcript".to_owned(),
+            generation: 1,
+            phase: InterestPhase::Live,
+            applied_cursor: Some(1),
+            caught_up: true,
+        }]);
+        session.snapshot = Arc::new(snapshot);
         session
     });
+    let running = |turn: usize| {
+        TurnState::Running(ActiveTurn {
+            agent_id: ROOT.to_owned(),
+            turn_id: format!("turn-{turn}"),
+        })
+    };
+    let turn_state = |vcx: &VisualTestContext| session.read_with(vcx, |s, _| s.turn_state(THREAD));
     ITEM_LOOKUPS.take();
+    TURN_ITEMS_READ.take();
     let (host, vcx) = cx.add_window_view(|_, _| Host(session.clone()));
     let mut vcx = vcx.clone();
     vcx.simulate_resize(size(px(1512.0), px(960.0)));
     vcx.run_until_parked();
 
-    let (lookups, rebuilds, built) = take_counts(&mut vcx);
+    let (lookups, rebuilds, built, turn_items) = take_counts(&mut vcx);
     println!("first frames: {lookups} lookups, {rebuilds} rebuilds, {built} rows built");
     assert_eq!(rebuilds, 1);
     assert_eq!(lookups, 2 * ITEMS, "one ordering and one indexing pass");
     assert!((1..200).contains(&built), "{built} rows built");
+    assert!(vcx.debug_bounds("delivery-mode-Restart").is_some());
+    assert_eq!(turn_items, ITEMS, "one pass finds every thread's turn");
+    assert_eq!(turn_state(&vcx), running((ITEMS - 1) / 10));
 
     for _ in 0..5 {
         session.update(&mut vcx, |session, _| {
@@ -138,9 +163,9 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
         host.update(&mut vcx, |_, cx| cx.notify());
         vcx.run_until_parked();
     }
-    let (lookups, rebuilds, built) = take_counts(&mut vcx);
+    let (lookups, rebuilds, built, turn_items) = take_counts(&mut vcx);
     println!("five unchanged frames: {lookups} lookups, {rebuilds} rebuilds, {built} rows built");
-    assert_eq!((lookups, rebuilds), (0, 0));
+    assert_eq!((lookups, rebuilds, turn_items), (0, 0, 0));
     assert!((5..500).contains(&built), "{built} rows built");
 
     session.update(&mut vcx, |session, _| {
@@ -148,13 +173,19 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
         let last = ITEMS - 1;
         Arc::make_mut(&mut snapshot.transcript)
             .insert(format!("item-{last}"), text_item(last, "Longer".repeat(40)));
+        Arc::make_mut(&mut snapshot.transcript).insert(
+            format!("item-{ITEMS}"),
+            text_item(ITEMS, "Next turn".into()),
+        );
         session.snapshot = Arc::new(snapshot);
     });
     host.update(&mut vcx, |_, cx| cx.notify());
     vcx.run_until_parked();
-    let (lookups, rebuilds, built) = take_counts(&mut vcx);
+    let (lookups, rebuilds, built, turn_items) = take_counts(&mut vcx);
     println!("one streamed update: {lookups} lookups, {rebuilds} rebuilds, {built} rows built");
-    assert_eq!((lookups, rebuilds), (2 * ITEMS, 1));
+    assert_eq!((lookups, rebuilds), (2 * (ITEMS + 1), 1));
+    assert_eq!(turn_items, ITEMS + 1);
+    assert_eq!(turn_state(&vcx), running(ITEMS / 10));
     assert!(built < 100, "{built} rows built");
 }
 

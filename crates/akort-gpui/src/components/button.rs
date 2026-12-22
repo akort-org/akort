@@ -187,12 +187,8 @@ pub fn segmented(items: impl IntoIterator<Item = impl IntoElement>) -> Div {
         .children(items)
 }
 
-pub fn segment(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-) -> Stateful<Div> {
-    let base = sans(theme::size::CHROME)
+fn segment_box(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    sans(theme::size::CHROME)
         .id(id)
         .flex()
         .flex_row()
@@ -203,8 +199,15 @@ pub fn segment(
         .h(px(24.0))
         .px(px(10.0))
         .rounded(px(radius::BTN))
-        .cursor_pointer()
-        .child(label.into());
+        .child(label.into())
+}
+
+pub fn segment(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    let base = segment_box(id, label).cursor_pointer();
     if active {
         base.bg(theme::RAISED)
             .text_color(theme::INK)
@@ -213,6 +216,18 @@ pub fn segment(
         base.text_color(theme::MUTED)
             .hover(|s| s.text_color(theme::INK))
     }
+}
+
+/// A [`segment`] that cannot be picked now, for `reason`.
+pub fn disabled_segment(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    reason: impl Into<SharedString>,
+) -> Stateful<Div> {
+    segment_box(id, label)
+        .text_color(theme::DISABLED)
+        .cursor_not_allowed()
+        .tooltip(text_tooltip(reason))
 }
 
 #[cfg(test)]

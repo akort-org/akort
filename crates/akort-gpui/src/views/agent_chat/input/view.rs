@@ -49,13 +49,17 @@ pub(crate) fn render_composer(
     let any_failed = staged.iter().any(StagedComposerAttachment::is_failed);
     let is_submitting = session.is_submitting(&target.thread_id, cx);
     let steer_blocks_staged = has_staged && mode == v1::SendDeliveryMode::Steer;
-    let can_send = (!draft_is_blank || has_staged)
-        && !any_uploading
-        && !any_failed
-        && !is_submitting
-        && !steer_blocks_staged;
+    let retry = composer::unanswered(session, target, cx);
+    let can_send = retry.is_some()
+        || (!draft_is_blank || has_staged)
+            && !any_uploading
+            && !any_failed
+            && !is_submitting
+            && !steer_blocks_staged;
 
-    let send_tooltip = if is_submitting {
+    let send_tooltip = if let Some(hint) = retry {
+        hint
+    } else if is_submitting {
         "Sending message…"
     } else if any_uploading {
         "Uploading attachments…"

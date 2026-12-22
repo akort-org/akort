@@ -1,6 +1,13 @@
+pub(in crate::session) mod grid_turns;
+mod receipt_limit;
+mod request;
+mod settlement;
 mod submission;
+#[cfg(test)]
+mod submission_tests;
+pub(crate) mod turns;
 
-pub(super) use submission::bounded_receipt;
+pub(super) use receipt_limit::bounded_receipt;
 
 use akort_client::{QueueEdit, SendOptions};
 use gpui::{App, Context};
@@ -8,7 +15,10 @@ use gpui::{App, Context};
 use super::{DesktopSession, interest_live};
 use crate::theme::AgentState;
 use crate::v1;
-use crate::views::agent_chat::delivery::{self, ActiveTurn};
+use crate::views::agent_chat::delivery::{self, ActiveTurn, TurnState};
+use request::Delivery;
+use submission::Outgoing;
+pub(crate) use submission::SubmissionStatus;
 
 impl DesktopSession {
     pub fn agent_for_thread(&self, thread_id: &str) -> Option<&v1::Agent> {
@@ -28,65 +38,105 @@ impl DesktopSession {
         }
     }
 
-    /// The turn `thread_id`'s agent is running, or `None` when it is not running.
-    pub fn active_turn(&self, thread_id: &str) -> Option<ActiveTurn> {
-        if !self.is_thread_running(thread_id) {
-            return None;
-        }
-        let turn_id = self
-            .is_transcript_caught_up(thread_id)
-            .then(|| self.current_turn(thread_id))
-            .flatten()
-            .filter(|turn_id| !turn_id.is_empty());
-        Some(ActiveTurn {
-            agent_id: self.agent_id_for_thread(thread_id)?,
-            turn_id,
-        })
+    /// Latest turn observed on `thread_id`, used to fence Steer and Stop against stale turns.
+    pub fn current_turn(&self, thread_id: &str) -> Option<String> {
+        self.turns.latest(&self.snapshot, thread_id)
     }
 
-    /// A reopened chat keeps its old transcript until its interest is live; that turn may be long over.
-    fn is_transcript_caught_up(&self, thread_id: &str) -> bool {
+    fn is_transcript_current(&self, thread_id: &str) -> bool {
         let inline = self
             .inline_agent
             .as_ref()
             .filter(|target| target.thread_id == thread_id)
-            .and(self.inline_transcript_interest.as_deref());
-        let coordinator = (self.coordinator_thread_id().as_deref() == Some(thread_id))
-            .then_some("coordinator-transcript");
-        let mut covering = [inline, coordinator].into_iter().flatten().peekable();
-        covering.peek().is_none() || covering.any(|id| interest_live(&self.snapshot, id))
+            .and(self.inline_transcript_interest.as_deref())
+            .is_some_and(|id| interest_live(&self.snapshot, id));
+        inline || self.turns.is_current(&self.snapshot, thread_id)
+    }
+
+    /// Takes `interest_id` for `thread_id` as given, without opening it on the store.
+    #[cfg(test)]
+    pub(crate) fn assume_transcript_interest(&self, interest_id: &str, thread_id: &str) {
+        self.turns.cover(
+            &akort_client::StoreSnapshot::default(),
+            interest_id,
+            thread_id,
+        );
+    }
+
+    /// The turn `thread_id` is on, known only while a live interest keeps its transcript current.
+    pub fn known_turn(&self, thread_id: &str) -> Option<String> {
+        self.is_transcript_current(thread_id)
+            .then(|| self.current_turn(thread_id))
+            .flatten()
+    }
+
+    pub fn turn_state(&self, thread_id: &str) -> TurnState {
+        if !self.is_thread_running(thread_id) {
+            return TurnState::Idle;
+        }
+        self.identified_turn(thread_id)
+            .map_or(TurnState::Loading, TurnState::Running)
+    }
+
+    fn identified_turn(&self, thread_id: &str) -> Option<ActiveTurn> {
+        Some(ActiveTurn {
+            agent_id: self.agent_id_for_thread(thread_id)?,
+            turn_id: self.known_turn(thread_id)?,
+        })
+    }
+
+    /// The turn a restart would replace: the running one, or the last one of an agent that waits.
+    fn restart_turn(&self, thread_id: &str) -> TurnState {
+        match self.agent_for_thread(thread_id).and_then(Self::agent_state) {
+            Some(AgentState::Waiting | AgentState::NeedsYou) => {
+                match self.identified_turn(thread_id) {
+                    Some(turn) => TurnState::Running(turn),
+                    None if self.is_transcript_current(thread_id) => TurnState::Idle,
+                    None => TurnState::Loading,
+                }
+            }
+            _ => self.turn_state(thread_id),
+        }
     }
 
     /// The mode Send and Enter perform: the selection for the running turn, else Queue, or Auto when idle.
     pub fn delivery_mode(&self, thread_id: &str, cx: &App) -> v1::SendDeliveryMode {
-        let turn = self.active_turn(thread_id);
-        delivery::effective_delivery_mode(thread_id, turn.as_ref(), cx)
+        delivery::effective_delivery_mode(thread_id, &self.turn_state(thread_id), cx)
     }
 
-    /// Picks `mode` for the running turn only; returns false when no turn is running.
+    /// Picks `mode` for the running turn only; returns false when there is no turn it could name.
     pub fn select_delivery_mode(
         &mut self,
         thread_id: &str,
         mode: v1::SendDeliveryMode,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(turn) = self.active_turn(thread_id) else {
-            return false;
-        };
-        delivery::select_delivery_mode(thread_id, turn, mode, cx);
+        match self.turn_state(thread_id) {
+            TurnState::Running(turn) => delivery::select_delivery_mode(thread_id, turn, mode, cx),
+            TurnState::Loading if !delivery::acts_on_turn(mode) => {
+                delivery::clear_selection(thread_id, cx);
+            }
+            TurnState::Loading | TurnState::Idle => return false,
+        }
         cx.notify();
         true
     }
 
     /// "Steer now" from an agent menu: the same turn-bound selection the mode control makes.
     pub(super) fn select_steer_for_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) {
-        if !self.select_delivery_mode(thread_id, self.steer_delivery_mode(), cx) {
-            self.push_info_toast("No turn is running — Send starts a new one", None, cx);
+        if self.select_delivery_mode(thread_id, self.steer_delivery_mode(), cx) {
+            return;
         }
+        let (title, detail) = if self.is_thread_running(thread_id) {
+            (delivery::TURN_LOADING, "Choose Steer once it has loaded")
+        } else {
+            (delivery::NO_TURN, "Send starts a new one")
+        };
+        self.push_info_toast(title, Some(detail.into()), cx);
     }
 
     pub(super) fn reconcile_delivery_selections(&self, cx: &mut Context<Self>) {
-        delivery::reconcile_selections(cx, |thread_id| self.active_turn(thread_id));
+        delivery::reconcile_selections(cx, |thread_id| self.turn_state(thread_id));
     }
 
     pub fn send_message_with_ux(
@@ -98,6 +148,10 @@ impl DesktopSession {
     ) {
         let trimmed = body.trim().to_owned();
         if trimmed.is_empty() {
+            return;
+        }
+        let mode = options.delivery_mode;
+        if mode.is_some_and(|mode| self.refuse_blocked_mode(&thread_id, mode, cx)) {
             return;
         }
         let draft = self.expected_draft_snapshot(&thread_id, &body);
@@ -127,18 +181,14 @@ impl DesktopSession {
         let Some(submission) = self.begin_submission(thread_id, draft, cx) else {
             return;
         };
-        let rpc = self.store.clear_context(thread_id);
-        self.run_submission(
-            "clear context",
-            rpc,
-            submission,
-            cx,
-            |session, accepted, cx| {
-                if accepted {
-                    session.push_info_toast(akort_proto::CONTEXT_CLEARED_MARKER_LABEL, None, cx);
-                }
-            },
-        );
+        let outgoing = Outgoing {
+            label: "clear context",
+            body: String::new(),
+            delivery: Delivery::ClearContext,
+            handoff: None,
+            accepted_notice: Some(akort_proto::CONTEXT_CLEARED_MARKER_LABEL),
+        };
+        self.launch_submission(submission, outgoing, cx);
     }
 
     pub(crate) fn edit_queue_item(
