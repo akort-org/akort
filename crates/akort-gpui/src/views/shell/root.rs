@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, SessionEvent};
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use crate::views::shortcuts::ROOT_KEY_CONTEXT;
@@ -36,6 +36,7 @@ impl RootView {
             }
             cx.notify();
         });
+        let observe_store = cx.subscribe(&session, |_, _, _: &SessionEvent, cx| cx.notify());
         let observe_shell = cx.observe(&shell_ui, |_, _, cx| cx.notify());
         let observe_coordinator = cx.observe(&coordinator_ui, |_, _, cx| cx.notify());
         let observe_activation = cx.observe_window_activation(window, |this, window, cx| {
@@ -106,6 +107,7 @@ impl RootView {
             render_count: 0,
             fresh_onboarding_evaluated,
             _observe_session: observe_session,
+            _observe_store: observe_store,
             _observe_shell: observe_shell,
             _observe_coordinator: observe_coordinator,
             _observe_activation: observe_activation,

@@ -12,12 +12,12 @@ use gpui::{App, Context};
 use super::{
     COORDINATOR_TRANSCRIPT, CoordinationAccountState, DesktopSession, DetailsSubView,
     OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, RemoteConnectMode, SchedulesUi,
-    SettingsTab, WindowSlot, chat_ux, pr_guides,
+    SessionEvent, SettingsTab, WindowSlot, chat_ux, pr_guides,
 };
 use crate::v1;
 
 impl DesktopSession {
-    /// Builds the session from a bootstrapped store and bridges `store.changes()` into `cx.notify()` per revision.
+    /// Builds the session from a bootstrapped store and folds in every revision `store.changes()` announces.
     pub fn new(
         rt: Arc<tokio::runtime::Runtime>,
         store: AkortStore,
@@ -215,14 +215,14 @@ impl DesktopSession {
         }
     }
 
-    /// Folds a published store revision in and tells every observer, unless it changes nothing.
+    /// Folds a published store revision in and emits `StoreChanged`, unless it changes nothing.
     pub(crate) fn receive_store_snapshot(
         &mut self,
         next: Arc<StoreSnapshot>,
         cx: &mut Context<Self>,
     ) {
         if self.apply_store_snapshot(next, cx) {
-            cx.notify();
+            cx.emit(SessionEvent::StoreChanged);
         }
     }
 
@@ -232,20 +232,15 @@ impl DesktopSession {
         self._store_listener = gpui::Task::ready(());
     }
 
+    /// Notifies by itself only for state outside the snapshot, which `StoreChanged` does not cover.
     pub(super) fn apply_store_snapshot(
         &mut self,
         next: Arc<StoreSnapshot>,
         cx: &mut Context<Self>,
     ) -> bool {
         if next.revision == self.snapshot.revision {
-            if next.projects_hydrated != self.projects_hydrated {
-                self.projects_hydrated = next.projects_hydrated;
-                if self.projects_hydrated {
-                    self.projects = next.projects.values().cloned().collect();
-                }
-                return true;
-            }
-            return false;
+            return next.projects_hydrated != self.projects_hydrated
+                && self.follow_snapshot_projects(&next, cx);
         }
         let advanced_local: Vec<String> = self
             .staged_handoffs
@@ -263,17 +258,36 @@ impl DesktopSession {
             })
             .cloned()
             .collect();
+        if !advanced_local.is_empty() {
+            cx.notify();
+        }
         for agent_id in advanced_local {
             self.staged_handoffs.remove(&agent_id);
         }
         self.snapshot = next;
         self.reconcile_delivery_selections(cx);
         self.settle_resolved_answers(cx);
-        self.projects_hydrated = self.snapshot.projects_hydrated;
-        if self.projects_hydrated {
-            self.projects = self.snapshot.projects.values().cloned().collect();
-        }
+        let snapshot = Arc::clone(&self.snapshot);
+        self.follow_snapshot_projects(&snapshot, cx);
         self.reconcile_backend_queued_handoffs(cx);
         true
+    }
+
+    /// Returns whether the project list or its hydration changed.
+    fn follow_snapshot_projects(
+        &mut self,
+        snapshot: &StoreSnapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut changed = snapshot.projects_hydrated != self.projects_hydrated;
+        self.projects_hydrated = snapshot.projects_hydrated;
+        if self.projects_hydrated && !self.projects.iter().eq(snapshot.projects.values()) {
+            self.projects = snapshot.projects.values().cloned().collect();
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 }

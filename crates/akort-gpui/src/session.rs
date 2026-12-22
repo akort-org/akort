@@ -14,6 +14,7 @@ mod design;
 mod doc_library;
 mod docs;
 mod drafts;
+mod events;
 mod grants;
 mod home;
 mod import_ops;
@@ -62,6 +63,7 @@ pub use agent::{
 pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
 pub(crate) use chat_ux::{Followed, QueueItemBase, Retry, SubmissionStatus};
 use drafts::coordinator_thread_id_in_snapshot;
+pub use events::SessionEvent;
 #[cfg(test)]
 pub(crate) use home::OWNER_REQUEST_READS;
 use import_ops::{execute_workspace_import_op, require_completed_receipt};

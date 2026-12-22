@@ -455,13 +455,17 @@ impl DesktopSession {
         }
     }
 
-    fn drop_caught_up_rows(&mut self) {
+    fn drop_caught_up_rows(&mut self, cx: &mut Context<Self>) {
         let cached = &self.snapshot.requests;
+        let kept = self.request_answers.host_rows.len();
         self.request_answers.host_rows.retain(|id, row| {
             cached.get(id).is_none_or(|cached| {
                 cached.resolution.is_none() && revision(cached) < revision(row)
             })
         });
+        if self.request_answers.host_rows.len() != kept {
+            cx.notify();
+        }
     }
 
     /// Asks again about every unconfirmed answer once the host is reachable again.
@@ -484,7 +488,7 @@ impl DesktopSession {
 
     /// Closes every tracked answer whose request now carries a resolution, and says what it was.
     pub(super) fn settle_resolved_answers(&mut self, cx: &mut Context<Self>) {
-        self.drop_caught_up_rows();
+        self.drop_caught_up_rows(cx);
         self.recheck_after_reconnect(cx);
         let resolved: Vec<_> = self
             .request_answers

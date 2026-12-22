@@ -142,6 +142,7 @@ pub struct RootView {
     render_count: u64,
     fresh_onboarding_evaluated: bool,
     _observe_session: Subscription,
+    _observe_store: Subscription,
     _observe_shell: Subscription,
     _observe_coordinator: Subscription,
     _observe_activation: Subscription,

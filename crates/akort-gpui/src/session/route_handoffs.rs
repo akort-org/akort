@@ -42,6 +42,9 @@ impl DesktopSession {
                 Some(v1::ReceiptPhase::Accepted) | None => {}
             }
         }
+        if !settled.is_empty() {
+            cx.notify();
+        }
         settled.sort_by(|a, b| a.0.cmp(&b.0));
         for (agent_id, outcome) in settled {
             self.backend_queued_handoffs.remove(&agent_id);

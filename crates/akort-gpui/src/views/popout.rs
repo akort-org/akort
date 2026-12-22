@@ -15,8 +15,8 @@ use crate::brand;
 use crate::components;
 use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
 use crate::session::{
-    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, PrSubTab, WindowKey,
-    close_thread_interest_pair,
+    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, PrSubTab,
+    SessionEvent, WindowKey, close_thread_interest_pair,
 };
 use crate::theme;
 use crate::v1;
@@ -60,6 +60,7 @@ pub struct PopoutView {
     agent_target: Option<AgentTarget>,
     thread_interests: Option<(String, String)>,
     _observe: Subscription,
+    _observe_store: Subscription,
     _observe_local: Subscription,
 }
 
@@ -72,6 +73,7 @@ impl PopoutView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
+        let observe_store = cx.subscribe(&session, |_, _, _: &SessionEvent, cx| cx.notify());
         let (selected_pr_id, pr_sub_tab, pr_diff_open) = {
             let s = session.read(cx);
             let pr_id = if matches!(key.surface, PopoutSurface::Prs) && !key.target_id.is_empty() {
@@ -155,6 +157,7 @@ impl PopoutView {
             agent_target,
             thread_interests,
             _observe: observe,
+            _observe_store: observe_store,
             _observe_local: observe_local,
         }
     }
