@@ -20,6 +20,7 @@ use super::chrome::{
     primary_cta_btn,
 };
 use super::custom_v1_form::render_custom_v1_form;
+use super::probe::CHECKING_PROVIDERS_COPY;
 use super::provider_row::render_provider_row;
 use super::state::{ProviderFilter, provider_search_input, ui_state};
 
@@ -129,10 +130,14 @@ pub(super) fn render_step_providers(
                         .child(components::mono(
                             11.5 + bump,
                             STATE_RUNNING,
-                            format!(
-                                "{} named · {} providers",
-                                summary.named_accounts, summary.checked_providers
-                            ),
+                            if summary.checking {
+                                "Checking…".to_owned()
+                            } else {
+                                format!(
+                                    "{} named · {} providers",
+                                    summary.named_accounts, summary.checked_providers
+                                )
+                            },
                         )),
                 ),
         )
@@ -142,6 +147,13 @@ pub(super) fn render_step_providers(
             "Import detected logins or add multiple named subscriptions — each lives in ~/.akort/accounts/<provider>/<name>.",
         ));
 
+    let counted = |label: &str, count: usize| {
+        if summary.checking {
+            label.to_owned()
+        } else {
+            format!("{label} ({count})")
+        }
+    };
     let toolbar = div()
         .flex()
         .flex_col()
@@ -237,7 +249,7 @@ pub(super) fn render_step_providers(
                         ))
                         .child(filter_pill(
                             "onboard-filter-detected",
-                            format!("Detected ({})", summary.detected_providers),
+                            counted("Detected", summary.detected_providers),
                             filter == ProviderFilter::Detected,
                             ProviderFilter::Detected,
                             bump,
@@ -245,7 +257,7 @@ pub(super) fn render_step_providers(
                         ))
                         .child(filter_pill(
                             "onboard-filter-other",
-                            format!("Other ({})", summary.other_providers),
+                            counted("Other", summary.other_providers),
                             filter == ProviderFilter::Other,
                             ProviderFilter::Other,
                             bump,
@@ -255,7 +267,11 @@ pub(super) fn render_step_providers(
                 .child(components::mono(
                     11.0 + bump,
                     TEXT_TERTIARY,
-                    format!("Showing {} of {}", indices.len(), summary.total_providers),
+                    if summary.checking {
+                        "Checking…".to_owned()
+                    } else {
+                        format!("Showing {} of {}", indices.len(), summary.total_providers)
+                    },
                 )),
         );
 
@@ -276,10 +292,17 @@ pub(super) fn render_step_providers(
                 .py(px(28.0))
                 .flex()
                 .justify_center()
+                .when(summary.checking, |el| {
+                    el.debug_selector(|| "onboarding-providers-checking".to_owned())
+                })
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     TEXT_MUTED,
-                    "No providers match your filter.",
+                    if summary.checking {
+                        CHECKING_PROVIDERS_COPY
+                    } else {
+                        "No providers match your filter."
+                    },
                 )),
         );
     } else {
@@ -293,7 +316,9 @@ pub(super) fn render_step_providers(
         }
     }
 
-    let overflow_hint = if summary.other_providers > 0 {
+    let overflow_hint = if summary.checking {
+        CHECKING_PROVIDERS_COPY.to_owned()
+    } else if summary.other_providers > 0 {
         format!(
             "+ {} more providers (Kiro, OpenRouter, LM Studio, Bedrock...) — scroll or filter",
             summary.other_providers
@@ -356,6 +381,13 @@ pub(super) fn render_step_providers(
             components::mono(11.5 + bump, TEXT_MUTED, progress.clone()).into_any_element(),
             false,
             progress,
+        )
+    } else if summary.checking {
+        (
+            components::mono(11.5 + bump, TEXT_TERTIARY, CHECKING_PROVIDERS_COPY)
+                .into_any_element(),
+            false,
+            "Checking providers…".to_owned(),
         )
     } else {
         match &validation {

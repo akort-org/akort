@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 
 use crate::session::DesktopSession;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use crate::views::scan_slot::ScanSlot;
 
 use super::catalog::ProviderEntry;
 use super::projects_cache::EnvProjectsCache;
@@ -85,7 +86,7 @@ pub(super) const WORKFLOW_STAGES: [StageSpec; 6] = [
 
 pub(super) struct OnboardingUiState {
     pub active_session_id: Option<EntityId>,
-    pub catalog_initialized: bool,
+    pub probe: ScanSlot,
     pub providers: Vec<ProviderEntry>,
     pub provider_filter: ProviderFilter,
     pub provider_search_query: String,
@@ -102,7 +103,7 @@ impl Default for OnboardingUiState {
     fn default() -> Self {
         Self {
             active_session_id: None,
-            catalog_initialized: false,
+            probe: ScanSlot::default(),
             providers: Vec::new(),
             provider_filter: ProviderFilter::All,
             provider_search_query: String::new(),
@@ -141,7 +142,7 @@ pub(super) fn bind_session_scope(session_id: EntityId) {
     let mut st = ui_state().lock();
     if st.active_session_id != Some(session_id) {
         st.active_session_id = Some(session_id);
-        st.catalog_initialized = false;
+        st.probe = ScanSlot::default();
         st.providers.clear();
         st.provider_filter = ProviderFilter::All;
         st.provider_search_query.clear();

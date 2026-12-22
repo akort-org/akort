@@ -14,7 +14,8 @@ use super::items::{
     ImportItemGroup, classify_import_item_group, item_id, parse_skipped_cap_summary,
 };
 use super::model::{ImportSourceKind, expand_leading_tilde};
-use super::state::{cached_local_git_repos, ensure_selection_initialized, ui_state};
+use super::scan::{cached_local_git_repos, first_scan_pending};
+use super::state::{ensure_session_selection, ui_state};
 
 #[derive(Debug, Clone)]
 pub struct WorkspacePickerOptions {
@@ -43,6 +44,8 @@ pub struct WorkspacePickerSummary {
     pub stale_count: usize,
     pub keep_older_history_background: bool,
     pub import_in_progress: bool,
+    /// Local repos are not known yet, so the counts are incomplete.
+    pub scanning: bool,
 }
 
 fn source_kind_to_workspace_source(kind: ImportSourceKind) -> WorkspaceSourceKind {
@@ -271,12 +274,14 @@ pub(super) fn summarize_workspaces(
     session: &DesktopSession,
     workspaces: &[DiscoveredWorkspace],
 ) -> WorkspacePickerSummary {
+    let scanning = first_scan_pending(session);
     let st = ui_state().lock();
     let mut summary = WorkspacePickerSummary {
         total_discovered: workspaces.len(),
         keep_older_history_background: st.keep_older_history_background,
         import_in_progress: session.onboarding_workspaces_batch.phase
             == OnboardingBatchPhase::Running,
+        scanning,
         ..WorkspacePickerSummary::default()
     };
     for ws in workspaces {
@@ -295,7 +300,7 @@ pub(super) fn summarize_workspaces(
 
 pub fn workspace_picker_summary(session: &DesktopSession) -> WorkspacePickerSummary {
     let workspaces = discover_workspaces_from_session(session);
-    ensure_selection_initialized(&workspaces);
+    ensure_session_selection(session, &workspaces);
     summarize_workspaces(session, &workspaces)
 }
 

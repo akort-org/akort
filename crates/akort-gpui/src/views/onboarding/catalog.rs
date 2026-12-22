@@ -3,8 +3,7 @@ use akort_proto::onboarding::isolated_account_display_path;
 
 use crate::session::DesktopSession;
 
-use super::catalog_probe::probe_local_providers_in;
-use super::projects_cache::user_home_dir;
+use super::probe::catalog_ready;
 use super::state::ui_state;
 
 pub(super) const ISOLATED_CLI_LOGIN_HINT: &str = "Isolated home · CLI login required";
@@ -55,6 +54,8 @@ pub fn supports_local_credential_import(provider_key: Option<&str>) -> bool {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OnboardingProviderSummary {
+    /// The machine is still being probed, so nothing is known to be set up or missing yet.
+    pub checking: bool,
     pub total_providers: usize,
     pub detected_providers: usize,
     pub other_providers: usize,
@@ -323,22 +324,6 @@ pub(super) fn build_shadow_catalog(next_uid: &mut u64) -> Vec<ProviderEntry> {
     entries
 }
 
-pub(super) fn ensure_catalog_initialized(session: &DesktopSession) {
-    let mut st = ui_state().lock();
-    if st.catalog_initialized {
-        return;
-    }
-    let mut uid = st.next_sub_uid;
-    st.providers = if session.is_shadow() {
-        build_shadow_catalog(&mut uid)
-    } else {
-        let home = user_home_dir();
-        probe_local_providers_in(home.as_deref(), &session.snapshot, &mut uid)
-    };
-    st.next_sub_uid = uid;
-    st.catalog_initialized = true;
-}
-
 pub(super) fn provider_path_summary(provider: &ProviderEntry) -> String {
     if !provider.is_supported() {
         if let Some(endpoint) = &provider.endpoint_label {
@@ -382,7 +367,13 @@ pub(super) fn provider_path_summary(provider: &ProviderEntry) -> String {
 }
 
 pub fn onboarding_provider_summary(session: &DesktopSession) -> OnboardingProviderSummary {
-    ensure_catalog_initialized(session);
+    if !catalog_ready(session) {
+        return OnboardingProviderSummary {
+            checking: true,
+            total_providers: BUILTIN_PROVIDERS.len(),
+            ..OnboardingProviderSummary::default()
+        };
+    }
     let st = ui_state().lock();
     let mut summary = OnboardingProviderSummary {
         total_providers: st.providers.len(),

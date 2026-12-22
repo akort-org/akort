@@ -8,11 +8,11 @@ use parking_lot::Mutex;
 use crate::session::DesktopSession;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::v1;
+use crate::views::scan_slot::ScanSlot;
 
-use super::detect::{
-    DetectedImportSource, DetectedLocalRepo, detect_local_git_repos, detect_local_sources,
-};
+use super::detect::DetectedImportSource;
 use super::model::ImportSourceKind;
+use super::scan::{LocalDiscovery, first_scan_pending};
 
 pub(super) const SOURCE_INPUT_KEY: &str = "import-wizard-source-path";
 pub(super) const WORKSPACE_FILTER_INPUT_KEY: &str = "import-wizard-workspace-filter";
@@ -29,8 +29,9 @@ pub(super) struct ImportWizardUiState {
     pub duplicate_policy: v1::DuplicatePolicy,
     pub selected_manifest_id: Option<String>,
     pub deselected_items: HashMap<String, HashSet<String>>,
-    pub detected_sources: Option<Vec<DetectedImportSource>>,
-    pub detected_local_repos: Option<Vec<DetectedLocalRepo>>,
+    pub scan: ScanSlot,
+    /// Last finished scan, kept on screen while a newer one runs.
+    pub discovered: Option<LocalDiscovery>,
 }
 
 impl Default for ImportWizardUiState {
@@ -47,8 +48,8 @@ impl Default for ImportWizardUiState {
             duplicate_policy: v1::DuplicatePolicy::Skip,
             selected_manifest_id: None,
             deselected_items: HashMap::new(),
-            detected_sources: None,
-            detected_local_repos: None,
+            scan: ScanSlot::default(),
+            discovered: None,
         }
     }
 }
@@ -56,6 +57,13 @@ impl Default for ImportWizardUiState {
 pub(super) fn ui_state() -> &'static Mutex<ImportWizardUiState> {
     static STATE: OnceLock<Mutex<ImportWizardUiState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(ImportWizardUiState::default()))
+}
+
+/// Serialises tests that touch the process-wide wizard state.
+#[cfg(test)]
+pub(super) fn test_state_guard() -> parking_lot::MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD.lock()
 }
 
 fn subscribed_inputs() -> &'static Mutex<HashSet<EntityId>> {
@@ -99,6 +107,16 @@ pub fn set_selected_workspace_paths(paths: impl IntoIterator<Item = String>) {
     let mut st = ui_state().lock();
     st.selected_paths = paths.into_iter().collect();
     st.selection_initialized = true;
+}
+
+/// Waits for the first scan, so its active repos are preselected with the rest.
+pub(super) fn ensure_session_selection(
+    session: &DesktopSession,
+    workspaces: &[DiscoveredWorkspace],
+) {
+    if !first_scan_pending(session) {
+        ensure_selection_initialized(workspaces);
+    }
 }
 
 pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace]) {
@@ -154,28 +172,9 @@ pub(super) fn ensure_initial_hydration(session: &DesktopSession, cx: &mut Contex
     }
 }
 
-pub(super) fn cached_detected_sources() -> Vec<DetectedImportSource> {
-    if let Some(cached) = ui_state().lock().detected_sources.clone() {
-        return cached;
-    }
-    let detected = detect_local_sources();
-    ui_state().lock().detected_sources = Some(detected.clone());
-    detected
-}
-
-pub(super) fn cached_local_git_repos() -> Vec<DetectedLocalRepo> {
-    if let Some(cached) = ui_state().lock().detected_local_repos.clone() {
-        return cached;
-    }
-    let detected = detect_local_git_repos();
-    ui_state().lock().detected_local_repos = Some(detected.clone());
-    detected
-}
-
 pub(super) fn invalidate_discovery_caches(session_id: EntityId) {
     let mut st = ui_state().lock();
-    st.detected_sources = None;
-    st.detected_local_repos = None;
+    st.scan.invalidate();
     hydrated_manifests()
         .lock()
         .retain(|(sid, _)| *sid != session_id);

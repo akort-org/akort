@@ -15,7 +15,8 @@ use super::model::{
     DISABLED_MCP_INERT_COPY_NOTICE, ImportSourceKind, build_import_source_ref,
     import_status_presentation, resolve_selected_manifest_id,
 };
-use super::state::{cached_detected_sources, maybe_prefill_detected_path, source_input, ui_state};
+use super::scan::cached_detected_sources;
+use super::state::{maybe_prefill_detected_path, source_input, ui_state};
 use super::{
     BG_ELEVATED, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE, TEXT_INK, TEXT_MUTED,
     TEXT_TERTIARY, badge_chip, notice_banner,

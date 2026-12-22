@@ -9,6 +9,7 @@ pub(crate) mod draft_quotes;
 mod handoff;
 pub(crate) mod header;
 mod input;
+mod link_open;
 pub mod links;
 pub mod media;
 pub(crate) mod message;
@@ -23,10 +24,10 @@ mod verification;
 pub(crate) use handoff::{render_handoff_divider, render_handoff_divider_concise};
 pub(crate) use header::{StopButtonSpec, stop_spec_for_session};
 pub use input::{
-    StagedComposerAttachment, clear_staged_attachments, focus_composer_for_thread,
-    is_any_composer_focused, is_any_composer_selecting, prune_unmounted_composers,
-    remove_staged_attachment, stage_clipboard_item, stage_dropped_paths, stage_pasted_image,
-    staged_attachments,
+    IncomingAttachment, ReadingAttachment, StagedComposerAttachment, clear_staged_attachments,
+    focus_composer_for_thread, is_any_composer_focused, is_any_composer_selecting,
+    prune_unmounted_composers, reading_attachments, remove_reading_attachment,
+    remove_staged_attachment, stage_in_background, stage_pasted_image, staged_attachments,
 };
 pub(crate) use input::{
     clear_composer_inputs, discard_sent_attachments, render_staged_handoff_pill,

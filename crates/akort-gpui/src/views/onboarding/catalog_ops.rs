@@ -8,8 +8,9 @@ use crate::session::{DesktopSession, OnboardingStep};
 
 use super::catalog::{
     ISOLATED_CLI_LOGIN_HINT, NamedSubscription, ProviderEntry, alloc_uid,
-    ensure_catalog_initialized, supports_local_credential_import,
+    supports_local_credential_import,
 };
+use super::probe::{catalog_ready, require_catalog};
 use super::state::{ProviderFilter, ui_state};
 
 pub(super) fn next_unique_slug_for(subs: &[NamedSubscription], default_first: &str) -> String {
@@ -124,7 +125,9 @@ pub fn set_provider_search_query(query: &str) {
 }
 
 pub fn filtered_provider_ids(session: &DesktopSession) -> Vec<String> {
-    ensure_catalog_initialized(session);
+    if !catalog_ready(session) {
+        return Vec::new();
+    }
     let st = ui_state().lock();
     filtered_provider_indices(&st.providers, st.provider_filter, &st.provider_search_query)
         .into_iter()
@@ -133,7 +136,9 @@ pub fn filtered_provider_ids(session: &DesktopSession) -> Vec<String> {
 }
 
 pub fn toggle_provider_checked(session: &DesktopSession, provider_id: &str) -> bool {
-    ensure_catalog_initialized(session);
+    if !catalog_ready(session) {
+        return false;
+    }
     let mut st = ui_state().lock();
     let mut uid = st.next_sub_uid;
     let Some(p) = st.providers.iter_mut().find(|p| p.id == provider_id) else {
@@ -181,7 +186,7 @@ pub fn add_named_sub_for_provider(
     provider_id: &str,
     explicit_slug: Option<&str>,
 ) -> Result<(u64, String), String> {
-    ensure_catalog_initialized(session);
+    require_catalog(session)?;
     let mut st = ui_state().lock();
     let mut uid = st.next_sub_uid;
     let Some(p) = st.providers.iter_mut().find(|p| p.id == provider_id) else {
@@ -241,7 +246,7 @@ pub fn set_named_sub_slug(
     sub_index: usize,
     raw_slug: &str,
 ) -> Result<(), String> {
-    ensure_catalog_initialized(session);
+    require_catalog(session)?;
     let mut st = ui_state().lock();
     let Some(p) = st.providers.iter_mut().find(|p| p.id == provider_id) else {
         return Err(format!("Unknown provider `{provider_id}`"));
@@ -264,7 +269,7 @@ pub fn add_custom_v1_provider(
     raw_slug: &str,
     raw_url: &str,
 ) -> Result<String, String> {
-    ensure_catalog_initialized(session);
+    require_catalog(session)?;
     let slug = validate_account_slug(raw_slug.trim()).map_err(str::to_owned)?;
     let url = validate_custom_v1_url(raw_url).map_err(str::to_owned)?;
     let account_id = provider_account_id("local_v1", &slug).map_err(str::to_owned)?;
@@ -317,7 +322,7 @@ pub fn add_custom_v1_provider(
 }
 
 pub fn validate_selected_onboarding_accounts(session: &DesktopSession) -> Result<usize, String> {
-    ensure_catalog_initialized(session);
+    require_catalog(session)?;
     let st = ui_state().lock();
     validate_selected_accounts(&st.providers)
 }
@@ -325,7 +330,7 @@ pub fn validate_selected_onboarding_accounts(session: &DesktopSession) -> Result
 pub(super) fn build_onboarding_account_batch(
     session: &DesktopSession,
 ) -> Result<Vec<(String, v1::AccountSource, Option<String>)>, String> {
-    ensure_catalog_initialized(session);
+    require_catalog(session)?;
     let providers = ui_state().lock().providers.clone();
     validate_selected_accounts(&providers)?;
 

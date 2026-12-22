@@ -17,11 +17,14 @@ pub mod popout;
 pub mod project_settings;
 pub mod prs;
 pub mod routing;
+pub(crate) mod scan_slot;
 pub mod schedules;
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;
 pub mod sidebar;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tree;
 
 use gpui::{

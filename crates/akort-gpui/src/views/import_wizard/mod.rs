@@ -3,6 +3,7 @@ mod history_detail;
 mod history_drawer;
 mod items;
 mod model;
+mod scan;
 mod state;
 mod workspace_card;
 mod workspace_data;
@@ -40,6 +41,7 @@ pub use model::{
     import_status_presentation, openable_mission_id, resolve_selected_manifest_id,
     step_pill_active,
 };
+pub(crate) use scan::ensure_discovery_scan;
 pub use state::{
     reset_import_wizard_ui_state, set_keep_older_history_background, set_selected_workspace_paths,
 };

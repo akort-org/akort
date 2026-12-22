@@ -61,11 +61,14 @@ pub(super) fn render_step_workspaces(
         ));
 
     let count = summary.selected_count;
+    let ready = !running && !summary.scanning;
     let cta_label = if running {
         format!(
             "Importing workspaces ({}/{})…",
             batch.completed, batch.total
         )
+    } else if summary.scanning {
+        "Scanning…".to_owned()
     } else if count > 0 {
         format!(
             "Continue with {count} repo{} →",
@@ -98,7 +101,7 @@ pub(super) fn render_step_workspaces(
             )),
         )
         .child(
-            primary_cta_btn("import-next", cta_label, !running, bump).when(!running, |el| {
+            primary_cta_btn("import-next", cta_label, ready, bump).when(ready, |el| {
                 el.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     s.status_notice = None;
                     trigger_workspace_import_with_advance(s, Some(OnboardingStep::Stages), cx);

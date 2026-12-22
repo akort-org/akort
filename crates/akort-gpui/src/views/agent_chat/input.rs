@@ -1,17 +1,21 @@
 //! Editable per-window, per-agent multi-line composer for inline and detached agent chat surfaces.
 
+mod intake;
 pub(super) mod staged;
 mod submit;
 mod view;
 
+pub use intake::{
+    IncomingAttachment, ReadingAttachment, reading_attachments, remove_reading_attachment,
+    stage_in_background, stage_pasted_image,
+};
 pub(crate) use staged::render_staged_handoff_pill;
 use staged::render_staged_strip;
 pub(super) use view::ROOMY_PANEL_W;
 pub(crate) use view::render_composer;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -332,6 +336,7 @@ fn sanitize_upload_filename(raw: &str, format: SupportedImageFormat) -> String {
 #[derive(Default)]
 pub struct ComposerAttachmentsState {
     by_thread: HashMap<String, Vec<StagedComposerAttachment>>,
+    reading: HashMap<String, Vec<ReadingAttachment>>,
     upload_generations: HashMap<String, u64>,
     active_uploads: HashMap<String, HashMap<String, tokio::task::AbortHandle>>,
 }
@@ -394,129 +399,6 @@ fn push_staged_attachment(
     Ok(attachment)
 }
 
-fn gpui_format_to_supported(format: gpui::ImageFormat) -> Option<SupportedImageFormat> {
-    match format {
-        gpui::ImageFormat::Png => Some(SupportedImageFormat::Png),
-        gpui::ImageFormat::Jpeg => Some(SupportedImageFormat::Jpeg),
-        gpui::ImageFormat::Webp => Some(SupportedImageFormat::Webp),
-        gpui::ImageFormat::Svg => Some(SupportedImageFormat::Svg),
-        _ => None,
-    }
-}
-
-pub fn stage_pasted_image(
-    thread_id: &str,
-    image: &gpui::Image,
-    cx: &mut App,
-) -> Result<StagedComposerAttachment, DecodeError> {
-    let format = gpui_format_to_supported(image.format).ok_or_else(|| {
-        DecodeError::UnsupportedFormat(format!("{:?}", image.format).to_ascii_lowercase())
-    })?;
-    let validated = decode::validate_image_bytes(format, &image.bytes)?;
-    let name = format!("pasted-image.{}", format.to_gpui_format().extension());
-    push_staged_attachment(thread_id, validated, name, cx)
-}
-
-fn read_bounded_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
-    let file = std::fs::File::open(path)
-        .map_err(|err| DecodeError::DecodeFailed(format!("{}: {err}", path.display())))?;
-    let mut buf = Vec::new();
-    file.take((MAX_IMAGE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|err| DecodeError::DecodeFailed(format!("{}: {err}", path.display())))?;
-    if buf.len() > MAX_IMAGE_BYTES {
-        return Err(DecodeError::ByteCapExceeded {
-            actual: buf.len(),
-            max: MAX_IMAGE_BYTES,
-        });
-    }
-    Ok(buf)
-}
-
-pub fn stage_dropped_paths(
-    thread_id: &str,
-    paths: &[PathBuf],
-    cx: &mut App,
-) -> Result<usize, DecodeError> {
-    let mut staged = 0usize;
-    for path in paths {
-        if path.is_dir() {
-            continue;
-        }
-        let extension_format = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(SupportedImageFormat::from_extension);
-        let bytes = match read_bounded_file(path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                if extension_format.is_none() {
-                    continue;
-                }
-                return Err(error);
-            }
-        };
-        let format = extension_format
-            .or_else(|| SupportedImageFormat::sniff_magic(&bytes))
-            .ok_or_else(|| {
-                DecodeError::UnsupportedFormat(path.file_name().map_or_else(
-                    || path.display().to_string(),
-                    |n| n.to_string_lossy().to_string(),
-                ))
-            })?;
-        let cap = max_bytes_for_format(format);
-        if bytes.len() > cap {
-            return Err(DecodeError::ByteCapExceeded {
-                actual: bytes.len(),
-                max: cap,
-            });
-        }
-        let validated = decode::validate_image_bytes(format, &bytes)?;
-        let name = path.file_name().map_or_else(
-            || format!("image.{}", format.to_gpui_format().extension()),
-            |n| n.to_string_lossy().to_string(),
-        );
-        push_staged_attachment(thread_id, validated, name, cx)?;
-        staged += 1;
-    }
-    Ok(staged)
-}
-
-pub fn stage_clipboard_item(
-    thread_id: &str,
-    item: &gpui::ClipboardItem,
-    cx: &mut App,
-) -> Result<usize, DecodeError> {
-    let mut staged = 0usize;
-    for entry in item.entries() {
-        match entry {
-            ClipboardEntry::Image(image) => {
-                stage_pasted_image(thread_id, image, cx)?;
-                staged += 1;
-            }
-            ClipboardEntry::ExternalPaths(paths) => {
-                let image_paths: Vec<PathBuf> = paths
-                    .paths()
-                    .iter()
-                    .filter(|path| {
-                        path.extension()
-                            .and_then(|ext| ext.to_str())
-                            .and_then(SupportedImageFormat::from_extension)
-                            .is_some()
-                            && !path.is_dir()
-                    })
-                    .cloned()
-                    .collect();
-                if !image_paths.is_empty() {
-                    staged += stage_dropped_paths(thread_id, &image_paths, cx)?;
-                }
-            }
-            ClipboardEntry::String(_) => {}
-        }
-    }
-    Ok(staged)
-}
-
 pub fn staged_attachments(thread_id: &str, cx: &App) -> Vec<StagedComposerAttachment> {
     cx.try_global::<ComposerAttachmentsState>()
         .and_then(|state| state.by_thread.get(thread_id).cloned())
@@ -549,9 +431,9 @@ pub(crate) fn discard_sent_attachments(thread_id: &str, sent_ids: &[String], cx:
 
 pub fn clear_staged_attachments(thread_id: &str, cx: &mut App) {
     cancel_uploads_for_thread(thread_id, cx);
-    cx.default_global::<ComposerAttachmentsState>()
-        .by_thread
-        .remove(thread_id);
+    let state = cx.default_global::<ComposerAttachmentsState>();
+    state.by_thread.remove(thread_id);
+    state.reading.remove(thread_id);
 }
 
 pub(crate) fn composer_stop_spec(session: &DesktopSession, agent_id: &str) -> StopButtonSpec {

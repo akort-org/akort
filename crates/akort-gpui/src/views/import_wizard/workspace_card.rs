@@ -348,12 +348,14 @@ pub(super) fn render_primary_footer(
 ) -> Div {
     let count = summary.selected_count;
     let running = batch.phase == OnboardingBatchPhase::Running;
-    let enabled = count > 0 && !running;
+    let enabled = count > 0 && !running && !summary.scanning;
     let cta_label = if running {
         format!(
             "Importing workspaces ({}/{})…",
             batch.completed, batch.total
         )
+    } else if summary.scanning {
+        "Scanning…".to_owned()
     } else if count > 0 {
         format!("Import {count} repo{} →", if count == 1 { "" } else { "s" })
     } else {

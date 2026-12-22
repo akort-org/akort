@@ -9,7 +9,8 @@ use crate::v1;
 use super::detect::DetectedImportSource;
 use super::items::item_id;
 use super::model::ImportSourceKind;
-use super::state::{cached_detected_sources, ensure_selection_initialized, ui_state};
+use super::scan::cached_detected_sources;
+use super::state::{ensure_session_selection, ui_state};
 use super::workspace_data::{
     canonical_source_path, discover_workspaces_from_session, manifest_covers_local_source,
 };
@@ -74,7 +75,7 @@ fn manifest_label(manifest: &v1::ImportManifest, manifest_id: &str) -> String {
 
 pub fn build_workspace_import_ops(session: &DesktopSession) -> (Vec<WorkspaceImportOp>, usize) {
     let workspaces = discover_workspaces_from_session(session);
-    ensure_selection_initialized(&workspaces);
+    ensure_session_selection(session, &workspaces);
     let (selected_paths, keep_older) = {
         let st = ui_state().lock();
         (st.selected_paths.clone(), st.keep_older_history_background)

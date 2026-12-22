@@ -11,8 +11,9 @@ use crate::session::DesktopSession;
 use crate::theme::{self, Token};
 
 use super::model::build_import_source_ref;
+use super::scan::{SCANNING_COPY, ensure_discovery_scan, scan_pending};
 use super::state::{
-    bind_session_scope, ensure_initial_hydration, ensure_selection_initialized, ui_state,
+    bind_session_scope, ensure_initial_hydration, ensure_session_selection, ui_state,
     workspace_filter_input,
 };
 use super::workspace_card::{
@@ -149,9 +150,10 @@ pub fn render_workspace_picker(
     let bump = layout.type_bump;
     bind_session_scope(cx.entity_id());
     ensure_initial_hydration(session, cx);
+    ensure_discovery_scan(cx);
 
     let workspaces = discover_workspaces_from_session(session);
-    ensure_selection_initialized(&workspaces);
+    ensure_session_selection(session, &workspaces);
     let summary = summarize_workspaces(session, &workspaces);
     let now_ms = reference_now_ms(session);
 
@@ -266,7 +268,9 @@ pub fn render_workspace_picker(
         .max_h(px(options.max_grid_height_px))
         .overflow_y_scroll();
     if visible.is_empty() {
-        let msg = if summary.total_discovered == 0 {
+        let msg = if summary.scanning {
+            "Scanning for local repos…"
+        } else if summary.total_discovered == 0 {
             "No discovered repos yet. Paste a folder path above or scan local sources."
         } else if !query.is_empty() {
             "No repos in this bucket match your filter."
@@ -278,6 +282,9 @@ pub fn render_workspace_picker(
                 .py(px(24.0))
                 .flex()
                 .justify_center()
+                .when(summary.scanning, |el| {
+                    el.debug_selector(|| "workspace-picker-scanning".to_owned())
+                })
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     TEXT_MUTED,
@@ -379,7 +386,11 @@ pub fn render_workspace_picker(
                     components::mono(
                         theme::size::MONO_COUNTER + bump,
                         TEXT_TERTIARY,
-                        format!("{} total discovered", summary.total_discovered),
+                        if !session.is_shadow() && scan_pending() {
+                            format!("{} discovered · {SCANNING_COPY}", summary.total_discovered)
+                        } else {
+                            format!("{} total discovered", summary.total_discovered)
+                        },
                     )
                     .flex_shrink_0(),
                 ),

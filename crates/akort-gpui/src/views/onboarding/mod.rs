@@ -5,6 +5,7 @@ mod catalog_ops;
 mod catalog_probe;
 mod chrome;
 mod custom_v1_form;
+mod probe;
 mod projects_cache;
 mod provider_row;
 mod state;
@@ -134,6 +135,7 @@ pub fn render_onboarding(
     let bump = layout.type_bump;
     let geo = onboarding_stage_geometry(layout);
     let narrow = layout.window.w < 760.0;
+    probe::ensure_catalog_probe(session, cx);
     let provider_summary = catalog::onboarding_provider_summary(session);
 
     let content = match step {

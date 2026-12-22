@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FontWeight, Global,
-    HighlightStyle, ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
-    TextAlign, UnderlineStyle, WindowId, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, Global, HighlightStyle,
+    ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText, TextAlign,
+    UnderlineStyle, WindowId, div, img, prelude::FluentBuilder as _, px,
 };
 
 use crate::components;
@@ -18,6 +18,7 @@ use crate::theme::{self, AgentState};
 use crate::views::design_inspector::akdesign::AkDesignSource;
 
 use super::design_card;
+use super::link_open;
 use super::links;
 use super::media;
 use super::overlays;
@@ -1001,21 +1002,9 @@ fn activate_paragraph_link(
     let Some(root) = resolve_root else {
         return;
     };
-    match links::resolve_workspace_file_link(root, raw) {
-        Ok(verified) => {
-            let display = verified.display.clone();
-            links::activate_workspace_link(verified, cx);
-            cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
-            entity.update(cx, |session, cx| {
-                session.push_info_toast(format!("Copied {display}"), None, cx);
-            });
-        }
-        Err(error) => {
-            entity.update(cx, |session, cx| {
-                session.push_error_toast("Link blocked", Some(error.to_string().into()), cx);
-            });
-        }
-    }
+    let root = root.to_path_buf();
+    let raw = raw.to_owned();
+    entity.update(cx, |_, cx| link_open::open_verified_link(root, raw, cx));
 }
 
 fn build_selectable_text(

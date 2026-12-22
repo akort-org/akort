@@ -75,12 +75,17 @@ impl StagedComposerAttachment {
             None => (outbound, false),
         };
         let staged = staged_attachments(thread_id, cx);
-        if mode == v1::SendDeliveryMode::Steer && !staged.is_empty() {
+        let reading = !reading_attachments(thread_id, cx).is_empty();
+        if mode == v1::SendDeliveryMode::Steer && (reading || !staged.is_empty()) {
             session.push_info_toast(
                 "Steer doesn't support attachments — use Send or remove staged attachments",
                 None,
                 cx,
             );
+            return;
+        }
+        if reading {
+            session.push_info_toast("Waiting for attachments to be read…", None, cx);
             return;
         }
         if staged.is_empty() && body.is_empty() {

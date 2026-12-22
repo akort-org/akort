@@ -126,6 +126,7 @@ fn detect_local_git_repos_in_roots_finds_repos_and_skips_hidden() {
 
 #[test]
 fn workspace_dedup_and_active_default_selection_work() {
+    let _guard = super::state::test_state_guard();
     reset_import_wizard_ui_state();
     let now_ms: i64 = 1_800_000_000_000;
     let day_ms: i64 = 86_400_000;

@@ -44,7 +44,9 @@ pub(crate) fn render_composer(
     let draft_text = draft_quotes::full_draft(session, &target.thread_id, &input_text);
     let staged = staged_attachments(&target.thread_id, cx);
     let draft_is_blank = draft_text.trim().is_empty();
-    let has_staged = !staged.is_empty();
+    let reading = reading_attachments(&target.thread_id, cx);
+    let any_reading = !reading.is_empty();
+    let has_staged = any_reading || !staged.is_empty();
     let any_uploading = staged.iter().any(StagedComposerAttachment::is_uploading);
     let any_failed = staged.iter().any(StagedComposerAttachment::is_failed);
     let is_submitting = session.is_submitting(&target.thread_id, cx);
@@ -52,6 +54,7 @@ pub(crate) fn render_composer(
     let retry = composer::unanswered(session, target, cx);
     let can_send = retry.is_some()
         || (!draft_is_blank || has_staged)
+            && !any_reading
             && !any_uploading
             && !any_failed
             && !is_submitting
@@ -61,6 +64,8 @@ pub(crate) fn render_composer(
         hint
     } else if is_submitting {
         "Sending message…"
+    } else if any_reading {
+        "Reading attachments…"
     } else if any_uploading {
         "Uploading attachments…"
     } else if any_failed {
@@ -174,7 +179,7 @@ pub(crate) fn render_composer(
         SharedString::from(format!("agent-chat-composer-{draft_key}")),
         compact,
     )
-    .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, _window, cx| {
+    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, _window, cx| {
         let ks = &event.keystroke;
         if ks.key == "escape"
             && !ks.modifiers.control
@@ -194,33 +199,13 @@ pub(crate) fn render_composer(
         if ks.key != "v" || !is_primary_mod(&ks.modifiers) || ks.modifiers.alt {
             return;
         }
-        let Some(item) = cx.read_from_clipboard() else {
-            return;
-        };
-        let has_image_entry = item.entries().iter().any(|entry| match entry {
-            ClipboardEntry::Image(_) => true,
-            ClipboardEntry::ExternalPaths(paths) => paths.paths().iter().any(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .and_then(SupportedImageFormat::from_extension)
-                    .is_some()
-                    && !path.is_dir()
-            }),
-            ClipboardEntry::String(_) => false,
-        });
-        if !has_image_entry {
-            return;
-        }
-        match stage_clipboard_item(&paste_target.thread_id, &item, cx) {
-            Ok(0) => {}
-            Ok(_) => {
-                StagedComposerAttachment::start_uploads_for_target(s, &paste_target, cx);
-                cx.stop_propagation();
-            }
-            Err(error) => {
-                s.push_error_toast("Attachment rejected", Some(error.to_string().into()), cx);
-                cx.stop_propagation();
-            }
+        let items = cx
+            .read_from_clipboard()
+            .map(IncomingAttachment::from_clipboard)
+            .unwrap_or_default();
+        if !items.is_empty() {
+            stage_in_background(&paste_target, items, "Attachment rejected", cx);
+            cx.stop_propagation();
         }
     }))
     .drag_over::<ExternalPaths>(|style, _, _, _| {
@@ -232,31 +217,21 @@ pub(crate) fn render_composer(
     .on_drop::<ExternalPaths>({
         let drop_target = target.clone();
         let drop_session = cx.entity();
-        move |paths: &ExternalPaths, _window, cx: &mut App| match stage_dropped_paths(
-            &drop_target.thread_id,
-            paths.paths(),
-            cx,
-        ) {
-            Ok(0) => {}
-            Ok(_) => {
-                drop_session.update(cx, |s, cx| {
-                    StagedComposerAttachment::start_uploads_for_target(s, &drop_target, cx);
-                });
-            }
-            Err(error) => {
-                drop_session.update(cx, |s, cx| {
-                    s.push_error_toast(
-                        "Dropped attachment rejected",
-                        Some(error.to_string().into()),
-                        cx,
-                    );
-                });
-            }
+        move |paths: &ExternalPaths, _window, cx: &mut App| {
+            let items = paths
+                .paths()
+                .iter()
+                .cloned()
+                .map(IncomingAttachment::File)
+                .collect();
+            drop_session.update(cx, |_, cx| {
+                stage_in_background(&drop_target, items, "Dropped attachment rejected", cx);
+            });
         }
     })
     .children(quote_chips)
     .children(citation_strip)
-    .children(has_staged.then(|| render_staged_strip(target, &staged, bump, cx)))
+    .children(has_staged.then(|| render_staged_strip(target, &staged, &reading, bump, cx)))
     .child(composer::input_slot(
         "agent-chat-input".into(),
         compact,

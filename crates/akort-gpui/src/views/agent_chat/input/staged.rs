@@ -13,6 +13,102 @@ fn format_staged_byte_size(bytes: usize) -> String {
     }
 }
 
+fn chip_frame(id: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("staged-attachment-{id}")))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .max_w(px(280.0))
+        .min_w_0()
+        .h(px(26.0))
+        .pl(px(7.0))
+        .pr(px(4.0))
+        .rounded(px(radius::CHIP))
+        .bg(theme::RAISED)
+        .border_1()
+}
+
+fn status_badge_box(
+    id: &str,
+    label: &'static str,
+    bg: impl Into<gpui::Hsla>,
+    fg: theme::Token,
+    bump: f32,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("staged-attachment-status-{id}")))
+        .flex_none()
+        .h(px(16.0))
+        .px(px(5.0))
+        .flex()
+        .items_center()
+        .rounded(px(radius::CHIP))
+        .bg(bg.into())
+        .child(components::text(
+            theme::size::TRAY_LABEL + bump - 1.0,
+            fg,
+            label,
+        ))
+}
+
+fn remove_button(id: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("staged-attachment-remove-{id}")))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(18.0))
+        .rounded(px(radius::CHIP))
+        .hover(|s| s.bg(theme::PANEL))
+        .cursor_pointer()
+        .child(components::icon("x", 11.0, theme::MUTED))
+}
+
+fn render_reading_chip(
+    target: &AgentTarget,
+    reading: &ReadingAttachment,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let thread_id = target.thread_id.clone();
+    let id = reading.id.clone();
+    chip_frame(&reading.id)
+        .debug_selector(|| "attachment-reading".to_owned())
+        .border_color(theme::CARD_EDGE.alpha(1.0))
+        .tooltip(components::text_tooltip("Reading attachment…"))
+        .child(components::icon("paperclip", 12.0, theme::MUTED))
+        .child(
+            components::text(
+                theme::size::TRAY_LABEL + bump,
+                theme::INK,
+                reading.name.clone(),
+            )
+            .flex_1()
+            .min_w_0()
+            .truncate(),
+        )
+        .child(status_badge_box(
+            &reading.id,
+            "Reading…",
+            theme::PANEL,
+            theme::MUTED,
+            bump,
+        ))
+        .child(
+            remove_button(&reading.id)
+                .debug_selector(|| "attachment-reading-remove".to_owned())
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    remove_reading_attachment(&thread_id, &id, cx);
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
 fn render_staged_chip(
     target: &AgentTarget,
     attachment: &StagedComposerAttachment,
@@ -54,23 +150,7 @@ fn render_staged_chip(
         };
     let status_badge = {
         let label = attachment.upload_status_label();
-        let base = div()
-            .id(SharedString::from(format!(
-                "staged-attachment-status-{}",
-                attachment.id
-            )))
-            .flex_none()
-            .h(px(16.0))
-            .px(px(5.0))
-            .flex()
-            .items_center()
-            .rounded(px(radius::CHIP))
-            .bg(badge_bg)
-            .child(components::text(
-                theme::size::TRAY_LABEL + bump - 1.0,
-                badge_fg,
-                label,
-            ));
+        let base = status_badge_box(&attachment.id, label, badge_bg, badge_fg, bump);
         if attachment.is_failed() {
             let retry_target = target.clone();
             let retry_id = attachment.id.clone();
@@ -88,24 +168,7 @@ fn render_staged_chip(
             base.into_any_element()
         }
     };
-    div()
-        .id(SharedString::from(format!(
-            "staged-attachment-{}",
-            attachment.id
-        )))
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .max_w(px(280.0))
-        .min_w_0()
-        .h(px(26.0))
-        .pl(px(7.0))
-        .pr(px(4.0))
-        .rounded(px(radius::CHIP))
-        .bg(theme::RAISED)
-        .border_1()
+    chip_frame(&attachment.id)
         .border_color(border_color)
         .tooltip(components::text_tooltip(tooltip_text))
         .child(components::icon("paperclip", 12.0, icon_color))
@@ -141,32 +204,19 @@ fn render_staged_chip(
                 ),
         )
         .child(status_badge)
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "staged-attachment-remove-{}",
-                    attachment.id
-                )))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(18.0))
-                .rounded(px(radius::CHIP))
-                .hover(|s| s.bg(theme::PANEL))
-                .cursor_pointer()
-                .child(components::icon("x", 11.0, theme::MUTED))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    remove_staged_attachment(&thread_for_remove, &id_for_remove, cx);
-                    cx.notify();
-                })),
-        )
+        .child(remove_button(&attachment.id).on_click(cx.listener(
+            move |_, _: &ClickEvent, _, cx| {
+                remove_staged_attachment(&thread_for_remove, &id_for_remove, cx);
+                cx.notify();
+            },
+        )))
         .into_any_element()
 }
 
 pub(super) fn render_staged_strip(
     target: &AgentTarget,
     entries: &[StagedComposerAttachment],
+    reading: &[ReadingAttachment],
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -180,6 +230,9 @@ pub(super) fn render_staged_strip(
         .min_w_0();
     for entry in entries {
         row = row.child(render_staged_chip(target, entry, bump, cx));
+    }
+    for entry in reading.iter().take(MAX_STAGED_ATTACHMENTS) {
+        row = row.child(render_reading_chip(target, entry, bump, cx));
     }
     row.into_any_element()
 }

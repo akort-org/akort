@@ -8,7 +8,9 @@ use gpui::{
 use crate::components;
 use crate::session::{DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingStep};
 use crate::theme;
-use crate::views::import_wizard::workspace_picker_summary;
+use crate::views::import_wizard::{
+    WorkspacePickerSummary, ensure_discovery_scan, workspace_picker_summary,
+};
 
 use super::catalog::OnboardingProviderSummary;
 use super::chrome::{
@@ -16,6 +18,7 @@ use super::chrome::{
     STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
     primary_cta_btn, secondary_btn,
 };
+use super::probe::CHECKING_PROVIDERS_COPY;
 use super::projects_cache::last_created_project_id_for_env;
 use super::state::{WORKFLOW_STAGES, sync_workflow_to_session, ui_state};
 
@@ -164,6 +167,9 @@ fn providers_summary_value(
             if saved_count == 1 { "" } else { "s" }
         );
     }
+    if providers.checking {
+        return CHECKING_PROVIDERS_COPY.to_owned();
+    }
     if providers.named_accounts > 0 {
         format!(
             "{} selected on Step 01 (not imported yet)",
@@ -174,7 +180,8 @@ fn providers_summary_value(
     }
 }
 
-fn workspaces_summary_value(session: &DesktopSession, selected_count: usize) -> String {
+fn workspaces_summary_value(session: &DesktopSession, picker: &WorkspacePickerSummary) -> String {
+    let selected_count = picker.selected_count;
     let all_projects = session.all_projects();
     let batch = &session.onboarding_workspaces_batch;
     if batch.phase == OnboardingBatchPhase::Failed {
@@ -206,6 +213,9 @@ fn workspaces_summary_value(session: &DesktopSession, selected_count: usize) -> 
             names.join(", ")
         );
     }
+    if picker.scanning {
+        return "Scanning for local repos…".to_owned();
+    }
     if selected_count > 0 {
         format!(
             "{selected_count} repo{} selected on Step 02 (not imported yet)",
@@ -226,9 +236,10 @@ pub(super) fn render_step_start(
         let st = ui_state().lock();
         (st.workflow_mode, st.enabled_stages)
     };
+    ensure_discovery_scan(cx);
     let ws_summary = workspace_picker_summary(session);
     let providers_value = providers_summary_value(session, providers);
-    let workspaces_value = workspaces_summary_value(session, ws_summary.selected_count);
+    let workspaces_value = workspaces_summary_value(session, &ws_summary);
 
     let enabled_names: Vec<&'static str> = WORKFLOW_STAGES
         .iter()
