@@ -85,6 +85,9 @@ pub struct DesignInspectorUiState {
     pub hovered_layer_id: Option<String>,
     pub collapsed_layers: BTreeSet<String>,
     pub collapsed_revision: u64,
+    /// `None` keeps the artboard fitted to the canvas.
+    pub canvas_zoom: Option<f64>,
+    pub canvas_pan: (f64, f64),
     pub pin_mode: bool,
     pub pending_pin: Option<PendingPin>,
     pub feedback_mode: Option<GateFeedbackMode>,
@@ -113,6 +116,8 @@ impl Default for DesignInspectorUiState {
             hovered_layer_id: None,
             collapsed_layers: BTreeSet::new(),
             collapsed_revision: 0,
+            canvas_zoom: None,
+            canvas_pan: (0.0, 0.0),
             pin_mode: false,
             pending_pin: None,
             feedback_mode: None,
@@ -496,6 +501,8 @@ fn reset_node_fields(ui: &mut DesignInspectorUiState) {
     ui.selected_artboard_id = None;
     ui.selected_layer_id = None;
     ui.hovered_layer_id = None;
+    ui.canvas_zoom = None;
+    ui.canvas_pan = (0.0, 0.0);
     ui.collapsed_layers.clear();
     ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
     ui.pin_mode = false;

@@ -13,9 +13,10 @@ use akort_gpui::session::{
 };
 use akort_gpui::text_input::{TextInputConfig, input_for};
 use akort_gpui::views::schedules::{
-    ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, build_upsert_request,
-    count_active_schedules, format_run_count, format_timestamp_ms, format_trigger_summary,
-    project_catalog, schedule_field_input, schedule_status, submit_schedule_form,
+    ScheduleField, ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, build_upsert_request,
+    count_active_schedules, form_errors, format_run_count, format_timestamp_ms,
+    format_trigger_summary, project_catalog, schedule_field_input, schedule_status,
+    submit_schedule_form,
 };
 use akort_gpui::views::shortcuts::register_keybindings;
 use chrono::NaiveDateTime;
@@ -151,17 +152,17 @@ fn trigger_timestamp_and_run_count_formatters_cover_all_variants() {
     assert_eq!(format_trigger_summary(None), "Unscheduled");
     assert_eq!(
         fmt(Kind::Interval(v1::IntervalTrigger { every_ms: 900_000 })),
-        "Every 15 min"
+        "Every 15 minutes"
     );
     assert_eq!(
         fmt(Kind::Interval(v1::IntervalTrigger {
             every_ms: 3_600_000
         })),
-        "Every 1 hr"
+        "Every hour"
     );
     assert_eq!(
         fmt(Kind::Interval(v1::IntervalTrigger { every_ms: 90_000 })),
-        "Every 90 sec"
+        "Every 90 seconds"
     );
     assert_eq!(
         fmt(Kind::FixedTime(v1::FixedTimeTrigger {
@@ -169,7 +170,7 @@ fn trigger_timestamp_and_run_count_formatters_cover_all_variants() {
             weekdays: vec![],
             timezone: "UTC".into(),
         })),
-        "Daily at 09:00 UTC"
+        "Every day at 09:00 UTC"
     );
     assert_eq!(
         fmt(Kind::FixedTime(v1::FixedTimeTrigger {
@@ -177,14 +178,14 @@ fn trigger_timestamp_and_run_count_formatters_cover_all_variants() {
             weekdays: vec![5, 1, 3],
             timezone: "America/New_York".into(),
         })),
-        "Mon, Wed, Fri at 09:00 America/New_York"
+        "Every Mon, Wed, Fri at 09:00 America/New_York"
     );
     assert_eq!(
         fmt(Kind::Cron(v1::CronTrigger {
             expression: "0 9 * * 1-5".into(),
             timezone: "UTC".into(),
         })),
-        "Cron: 0 9 * * 1-5 (UTC)"
+        "Every weekday at 09:00 UTC"
     );
     let ms = NaiveDateTime::parse_from_str("2026-12-21 10:00", "%Y-%m-%d %H:%M")
         .expect("valid date")
@@ -192,13 +193,64 @@ fn trigger_timestamp_and_run_count_formatters_cover_all_variants() {
         .timestamp_millis();
     assert_eq!(
         fmt(Kind::Once(v1::OnceTrigger { run_at_ms: ms })),
-        "Once: 2026-12-21 10:00 UTC"
+        "Once on Mon 21 Dec 2026, 10:00 UTC"
     );
     assert_eq!(format_timestamp_ms(None), "—");
-    assert_eq!(format_timestamp_ms(Some(ms)), "2026-12-21 10:00 UTC");
+    assert_eq!(format_timestamp_ms(Some(ms)), "Mon 21 Dec 2026, 10:00 UTC");
     assert_eq!(format_run_count(0, None), "0 runs");
     assert_eq!(format_run_count(1, None), "1 run");
     assert_eq!(format_run_count(3, Some(10)), "3 / 10");
+}
+
+#[test]
+fn cron_summaries_use_plain_words_or_keep_the_expression() {
+    let cases = [
+        ("0 9 * * *", "Every day at 09:00 UTC"),
+        ("30 18 * * 0,6", "Every weekend day at 18:30 UTC"),
+        ("30 18 * * 6-7", "Every weekend day at 18:30 UTC"),
+        ("*/15 * * * *", "Every 15 minutes"),
+        ("*/1 * * * *", "Every minute"),
+        ("5 * * * *", "Every hour at :05"),
+        ("*/7 * * * *", "Custom schedule */7 * * * * UTC"),
+        ("0 9 1 * *", "Custom schedule 0 9 1 * * UTC"),
+        ("0 9-17 * * *", "Custom schedule 0 9-17 * * * UTC"),
+        ("0 9 * * 1-5/2", "Custom schedule 0 9 * * 1-5/2 UTC"),
+    ];
+    for (expression, expected) in cases {
+        let kind = v1::scheduled_task_trigger::Kind::Cron(v1::CronTrigger {
+            expression: expression.into(),
+            timezone: String::new(),
+        });
+        let trigger = v1::ScheduledTaskTrigger { kind: Some(kind) };
+        assert_eq!(format_trigger_summary(Some(&trigger)), expected);
+    }
+}
+
+#[test]
+fn form_errors_report_every_field_at_once() {
+    let mut draft = ScheduleFormDraft {
+        trigger_kind: TriggerKindChoice::Cron,
+        cron_expression: "0 9 *".into(),
+        max_iterations: "0".into(),
+        ..Default::default()
+    };
+    let fields = |d: &ScheduleFormDraft| -> Vec<_> {
+        form_errors(d).into_iter().map(|(field, _)| field).collect()
+    };
+    assert_eq!(
+        fields(&draft),
+        [
+            ScheduleField::Title,
+            ScheduleField::Prompt,
+            ScheduleField::Cron,
+            ScheduleField::MaxRuns
+        ]
+    );
+    draft.title = "Triage".into();
+    draft.prompt = "Go".into();
+    draft.cron_expression = "0 9 * * *".into();
+    draft.max_iterations = String::new();
+    assert!(fields(&draft).is_empty());
 }
 
 #[test]

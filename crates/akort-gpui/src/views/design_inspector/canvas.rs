@@ -1,11 +1,12 @@
-//! Bounded, deterministic native artboard preview with hover bounds, redlines and pin badges.
+//! The design canvas: dotted stage, fit/zoom/pan, native artboard painting, hover bounds, redlines and pins.
 
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds as GpuiBounds, Context, Corners, CursorStyle,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    PathBuilder, Pixels, SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, font,
+    AnyElement, App, BorderStyle, Bounds as GpuiBounds, ClickEvent, Context, Corners, CursorStyle,
+    Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, PathBuilder, Pixels, RenderImage, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, canvas, div, fill, font,
     outline, point, prelude::FluentBuilder as _, px, size,
 };
 
@@ -16,9 +17,11 @@ use crate::components;
 use crate::session::DesktopSession;
 use crate::theme;
 
-const PREVIEW_MAX_W: f32 = 720.0;
-const PREVIEW_MAX_H: f32 = 480.0;
 const PREVIEW_PAD: f32 = 16.0;
+const DOT_PITCH: f32 = 20.0;
+const ZOOM_MIN: f64 = 0.1;
+const ZOOM_MAX: f64 = 4.0;
+const ZOOM_STEP: f64 = 1.25;
 
 #[derive(Default)]
 struct CanvasViewportState {
@@ -47,6 +50,41 @@ pub fn fit_artboard(artboard: Bounds, viewport_w: f32, viewport_h: f32) -> Canva
         scale,
         offset_x: (viewport_w as f64 - drawn_w) / 2.0 - artboard.x * scale,
         offset_y: (viewport_h as f64 - drawn_h) / 2.0 - artboard.y * scale,
+    }
+}
+
+/// Keeps some of the artboard in reach; a drawing smaller than the viewport does not pan.
+fn clamp_pan(artboard: Bounds, viewport: (f32, f32), scale: f64, pan: (f64, f64)) -> (f64, f64) {
+    let limit = |drawn: f64, room: f32| {
+        ((drawn * scale + f64::from(PREVIEW_PAD) * 2.0 - f64::from(room)) / 2.0).max(0.0)
+    };
+    let (x, y) = (
+        limit(artboard.width, viewport.0),
+        limit(artboard.height, viewport.1),
+    );
+    (pan.0.clamp(-x, x), pan.1.clamp(-y, y))
+}
+
+/// The artboard fitted to the viewport (never enlarged), or at an explicit zoom and pan.
+pub fn view_artboard(
+    artboard: Bounds,
+    viewport: (f32, f32),
+    zoom: Option<f64>,
+    pan: (f64, f64),
+) -> CanvasFit {
+    let scale = zoom.unwrap_or_else(|| {
+        fit_artboard(artboard, viewport.0, viewport.1)
+            .scale
+            .min(1.0)
+    });
+    let pan = clamp_pan(artboard, viewport, scale, pan);
+    let centre = |room: f32, at: f64, extent: f64, pan: f64| {
+        (f64::from(room) - extent.max(1.0) * scale) / 2.0 - at * scale + pan
+    };
+    CanvasFit {
+        scale,
+        offset_x: centre(viewport.0, artboard.x, artboard.width, pan.0),
+        offset_y: centre(viewport.1, artboard.y, artboard.height, pan.1),
     }
 }
 
@@ -157,21 +195,16 @@ fn paint_guide(
     paint_text(window, cx, (mid_x, mid_y), &guide.label, 10.0, color);
 }
 
-fn pinned_badge(window: &mut Window, cx: &mut App, position: (f32, f32), label: &str) {
+fn pinned_badge(window: &mut Window, position: (f32, f32)) {
     let badge = GpuiBounds::new(
-        point(px(position.0 - 5.0), px(position.1 - 5.0)),
-        size(px(10.0), px(10.0)),
+        point(px(position.0 - 6.0), px(position.1 - 6.0)),
+        size(px(12.0), px(12.0)),
     );
-    paint_quad(window, badge, theme::ACCENT.hsla(), 5.0);
-    outline_quad(window, badge, theme::INK.hsla(), 1.0);
-    paint_text(
-        window,
-        cx,
-        (position.0 + 8.0, position.1 - 12.0),
-        label,
-        10.0,
-        theme::INK.hsla(),
-    );
+    let mut quad = fill(badge, theme::ACCENT.hsla());
+    quad.corner_radii = Corners::all(px(6.0));
+    quad.border_widths = px(2.0).into();
+    quad.border_color = theme::INK.hsla();
+    window.paint_quad(quad);
 }
 
 fn paint_layer(
@@ -224,7 +257,7 @@ fn paint_layer(
                     f32::from(screen.origin.x) + 4.0,
                     f32::from(screen.origin.y) + 4.0,
                 ),
-                &format!("[asset] {asset}"),
+                asset,
                 10.0,
                 theme::MUTED.hsla(),
             );
@@ -232,7 +265,8 @@ fn paint_layer(
     }
 }
 
-fn redline_target<'a>(
+/// The layer spacing is measured against: hovered, else the parent, else the artboard.
+pub(super) fn redline_target<'a>(
     rows: &'a [FlatLayerRow],
     selected: &FlatLayerRow,
     hovered_id: Option<&str>,
@@ -252,15 +286,183 @@ fn redline_target<'a>(
         .find(|row| row.kind == LayerKind::Artboard && row.artboard_id == selected.artboard_id)
 }
 
-fn doc_title(doc: &DesignDocument, artboard_label: &str) -> String {
-    match doc.name.as_deref() {
-        Some(name) if !name.is_empty() => format!("{name} · {artboard_label}"),
-        _ => artboard_label.to_owned(),
+fn paint_dots(window: &mut Window, bounds: GpuiBounds<Pixels>) {
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let mut y = DOT_PITCH / 2.0;
+    while y < h {
+        let mut x = DOT_PITCH / 2.0;
+        while x < w {
+            let at = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+            window.paint_quad(fill(
+                GpuiBounds::new(at, size(px(1.5), px(1.5))),
+                theme::DOTS,
+            ));
+            x += DOT_PITCH;
+        }
+        y += DOT_PITCH;
     }
 }
 
+/// The dotted stage; `paint` draws in artboard space through the fit it receives.
+fn render_stage(
+    id: &'static str,
+    artboard: Bounds,
+    bump: f32,
+    paint: impl FnOnce(&mut Window, &mut App, &CanvasFit, (f64, f64)) + 'static,
+    cx: &mut Context<DesktopSession>,
+) -> Stateful<Div> {
+    let (zoom, pan) = {
+        let ui = cx.default_global::<DesignInspectorUiState>();
+        (ui.canvas_zoom, ui.canvas_pan)
+    };
+    let drawing = canvas(
+        move |bounds, _, cx| {
+            let room = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let fit = view_artboard(artboard, room, zoom, pan);
+            let viewport = cx.default_global::<CanvasViewportState>();
+            viewport.bounds = Some(bounds);
+            viewport.fit = Some(fit);
+            fit
+        },
+        move |bounds, fit, window, cx| {
+            paint_dots(window, bounds);
+            let origin = (f64::from(bounds.origin.x), f64::from(bounds.origin.y));
+            paint(window, cx, &fit, origin);
+        },
+    )
+    .size_full();
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .bg(theme::BG)
+        .overflow_hidden()
+        .on_scroll(cx.listener(move |_, event: &ScrollEvent, _, cx| {
+            let delta = event.delta.pixel_delta(px(20.0));
+            pan_by(artboard, f64::from(delta.x), f64::from(delta.y), cx);
+        }))
+        .child(drawing)
+        .child(
+            components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                format!("{:.0} × {:.0}", artboard.width, artboard.height),
+            )
+            .absolute()
+            .left(px(10.0))
+            .bottom(px(10.0))
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(theme::radius::CHIP))
+            .bg(theme::NAV),
+        )
+}
+
+fn pan_by(artboard: Bounds, dx: f64, dy: f64, cx: &mut Context<DesktopSession>) {
+    let Some((bounds, fit)) = cx
+        .try_global::<CanvasViewportState>()
+        .and_then(|v| Some((v.bounds?, v.fit?)))
+    else {
+        return;
+    };
+    let room = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    let from = clamp_pan(artboard, room, fit.scale, ui.canvas_pan);
+    let next = clamp_pan(artboard, room, fit.scale, (from.0 + dx, from.1 + dy));
+    if next != ui.canvas_pan {
+        ui.canvas_pan = next;
+        cx.notify();
+    }
+}
+
+fn zoom_by(factor: f64, cx: &mut Context<DesktopSession>) {
+    let fitted = cx
+        .try_global::<CanvasViewportState>()
+        .and_then(|v| v.fit)
+        .map_or(1.0, |fit| fit.scale);
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    let from = ui.canvas_zoom.unwrap_or(fitted);
+    let to = (from * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+    ui.canvas_zoom = Some(to);
+    ui.canvas_pan = (ui.canvas_pan.0 * to / from, ui.canvas_pan.1 * to / from);
+    cx.notify();
+}
+
+/// Zoom out, the current zoom (click to fit), zoom in.
+pub(super) fn render_zoom_control(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let zoom = cx.default_global::<DesignInspectorUiState>().canvas_zoom;
+    let label = zoom.map_or_else(|| "Fit".to_owned(), |z| format!("{:.0}%", z * 100.0));
+    let step = |id: &'static str, icon: &'static str, tip: &'static str, factor: f64| {
+        components::icon_button(id, icon, false)
+            .tooltip(components::text_tooltip(tip))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| zoom_by(factor, cx)))
+    };
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .child(step(
+            "design-zoom-out",
+            "minus",
+            "Zoom out",
+            1.0 / ZOOM_STEP,
+        ))
+        .child(
+            components::ghost_button("design-zoom-fit", "")
+                .min_w(px(48.0))
+                .px(px(6.0))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    label,
+                ))
+                .tooltip(components::text_tooltip("Fit to view"))
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    let ui = cx.default_global::<DesignInspectorUiState>();
+                    ui.canvas_zoom = None;
+                    ui.canvas_pan = (0.0, 0.0);
+                    cx.notify();
+                })),
+        )
+        .child(step("design-zoom-in", "plus", "Zoom in", ZOOM_STEP))
+}
+
+/// A rendered artboard image on the shared stage.
+pub(super) fn render_image_canvas(
+    id: &'static str,
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Stateful<Div> {
+    let artboard = Bounds {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(width),
+        height: f64::from(height),
+    };
+    render_stage(
+        id,
+        artboard,
+        bump,
+        move |window, _, fit, origin| {
+            let bounds = fit.artboard_to_screen(artboard, origin);
+            if let Err(error) =
+                window.paint_image(bounds, bounds, Corners::default(), image, 0, false)
+            {
+                tracing::warn!(%error, "design preview image could not be painted");
+            }
+        },
+        cx,
+    )
+}
+
 pub fn render_canvas(
-    _session: &DesktopSession,
     doc: &Arc<DesignDocument>,
     artboard_id: Option<&str>,
     bump: f32,
@@ -270,16 +472,12 @@ pub fn render_canvas(
         .and_then(|id| doc.artboards.iter().find(|board| board.id == id))
         .or_else(|| doc.artboards.first());
     let Some(artboard) = artboard else {
-        return div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(components::metadata(
-                theme::size::CHROME_SMALL + bump,
-                "Design document has no artboards.",
-            ))
-            .into_any_element();
+        return components::empty_state(
+            "drafting-compass",
+            "Nothing to show",
+            "This design has no artboards.",
+        )
+        .into_any_element();
     };
 
     let (selected_layer_id, hovered_layer_id, pin_mode, pending_pin) = {
@@ -291,17 +489,14 @@ pub fn render_canvas(
             ui.pending_pin.clone(),
         )
     };
-
     let flat = cached_canvas_layers(doc, &artboard.id, cx);
-    let rows = flat.rows.as_slice();
-    let selected_row = selected_layer_id
-        .as_deref()
-        .and_then(|id| rows.iter().find(|row| row.id == id));
-    let hovered_row = hovered_layer_id
-        .as_deref()
-        .and_then(|id| rows.iter().find(|row| row.id == id));
-    let redline_measurement = selected_row.and_then(|selected| {
-        redline_target(rows, selected, hovered_layer_id.as_deref()).map(|target| {
+    let find = |id: Option<&str>| id.and_then(|id| flat.rows.iter().find(|row| row.id == id));
+    let selected = find(selected_layer_id.as_deref()).cloned();
+    let hovered = find(hovered_layer_id.as_deref())
+        .filter(|row| selected.as_ref().is_none_or(|s| s.id != row.id))
+        .cloned();
+    let redlines = selected.as_ref().and_then(|selected| {
+        redline_target(&flat.rows, selected, hovered_layer_id.as_deref()).map(|target| {
             compute_redlines(
                 (selected.id.as_str(), selected.bounds),
                 (target.id.as_str(), target.bounds),
@@ -309,102 +504,49 @@ pub fn render_canvas(
         })
     });
 
-    let artboard_bounds = artboard.bounds;
-    let preview_w = artboard_bounds.width.clamp(64.0, PREVIEW_MAX_W as f64) as f32;
-    let preview_h = artboard_bounds.height.clamp(64.0, PREVIEW_MAX_H as f64) as f32;
-    let fit = fit_artboard(artboard_bounds, preview_w, preview_h);
-
     let paint_flat = Arc::clone(&flat);
-    let paint_selected = selected_row.cloned();
-    let paint_hovered = hovered_row.cloned();
-    let paint_redlines = redline_measurement.clone();
-    let paint_pin = pending_pin.clone();
-    let prepaint_fit = fit;
-    let paint_fit = fit;
-
-    let preview = canvas(
-        move |bounds, _, cx| {
-            let viewport = cx.default_global::<CanvasViewportState>();
-            viewport.bounds = Some(bounds);
-            viewport.fit = Some(prepaint_fit);
-            (bounds.origin, paint_fit)
-        },
-        move |bounds, (origin, fit), window, cx| {
-            let origin = (f64::from(origin.x), f64::from(origin.y));
-            paint_quad(window, bounds, theme::BG.hsla(), 0.0);
+    let stage = render_stage(
+        "design-inspector-canvas",
+        artboard.bounds,
+        bump,
+        move |window, cx, fit, origin| {
             for row in &paint_flat.rows {
-                paint_layer(window, cx, row, &fit, origin);
+                paint_layer(window, cx, row, fit, origin);
             }
-            if let Some(selected) = &paint_selected {
+            if let Some(selected) = &selected {
                 let screen = fit.artboard_to_screen(selected.bounds, origin);
                 outline_quad(window, screen, theme::PRIMARY.hsla(), 1.5);
             }
-            if let Some(hovered) = &paint_hovered
-                && paint_selected.as_ref().map(|s| s.id.as_str()) != Some(hovered.id.as_str())
-            {
+            if let Some(hovered) = &hovered {
                 let screen = fit.artboard_to_screen(hovered.bounds, origin);
                 outline_quad(window, screen, theme::ACCENT.alpha(0.85), 1.0);
             }
-            if let Some(measurement) = &paint_redlines {
-                let guide_color = theme::BRAND.hsla();
-                for guide in &measurement.guides {
-                    paint_guide(window, cx, origin, &fit, guide, guide_color);
-                }
+            for guide in redlines.iter().flat_map(|m| &m.guides) {
+                paint_guide(window, cx, origin, fit, guide, theme::BRAND.hsla());
             }
-            if let Some(pin) = &paint_pin {
+            if let Some(pin) = &pending_pin {
                 let sx = (origin.0 + fit.offset_x + pin.x * fit.scale) as f32;
                 let sy = (origin.1 + fit.offset_y + pin.y * fit.scale) as f32;
-                pinned_badge(window, cx, (sx, sy), &format!("pin ({}, {})", pin.x, pin.y));
+                pinned_badge(window, (sx, sy));
             }
         },
-    )
-    .w(px(preview_w))
-    .h(px(preview_h));
+        cx,
+    );
 
-    let hit_artboard_id = artboard.id.clone();
-    let interactive = div()
-        .id("design-inspector-canvas")
-        .debug_selector(|| "design-inspector-canvas".to_owned())
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w_full()
-        .h(px(preview_h))
-        .bg(theme::TILE)
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .overflow_hidden()
+    let (down_flat, move_flat) = (Arc::clone(&flat), flat);
+    let (down_board, move_board) = (artboard.id.clone(), artboard.id.clone());
+    stage
         .when(pin_mode, |el| el.cursor(CursorStyle::Crosshair))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener({
-                let flat = Arc::clone(&flat);
-                let artboard_id = hit_artboard_id.clone();
-                move |_, event: &MouseDownEvent, _, cx| {
-                    handle_canvas_pointer(
-                        &flat.rows,
-                        &artboard_id,
-                        event.position.x,
-                        event.position.y,
-                        cx,
-                    );
-                }
+            cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                let at = event.position;
+                handle_canvas_pointer(&down_flat.rows, &down_board, at.x, at.y, cx);
             }),
         )
-        .on_mouse_move(cx.listener({
-            let flat = Arc::clone(&flat);
-            let artboard_id = hit_artboard_id.clone();
-            move |_, event: &MouseMoveEvent, _, cx| {
-                handle_canvas_hover(
-                    &flat.rows,
-                    &artboard_id,
-                    event.position.x,
-                    event.position.y,
-                    cx,
-                );
-            }
+        .on_mouse_move(cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
+            let at = event.position;
+            handle_canvas_hover(&move_flat.rows, &move_board, at.x, at.y, cx);
         }))
         .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _, cx| {
             let ui = cx.default_global::<DesignInspectorUiState>();
@@ -412,61 +554,6 @@ pub fn render_canvas(
                 cx.notify();
             }
         }))
-        .child(preview);
-
-    let mut header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(components::icon("drafting-compass", 12.0, theme::MUTED))
-                .child(components::mono(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::INK,
-                    doc_title(doc, &artboard.label),
-                )),
-        )
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            format!(
-                "{:.0}×{:.0} · fit {:.0}%",
-                artboard_bounds.width,
-                artboard_bounds.height,
-                fit.scale * 100.0
-            ),
-        ));
-
-    if pin_mode {
-        header = header.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .child(components::icon("pin", 12.0, theme::ACCENT))
-                .child(components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::ACCENT,
-                    "Pin mode · click a layer",
-                )),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .w_full()
-        .child(header)
-        .child(interactive)
         .into_any_element()
 }
 
@@ -589,5 +676,26 @@ mod tests {
         );
         assert!((rx - center.x).abs() < 1e-4);
         assert!((ry - center.y).abs() < 1e-4);
+    }
+    #[test]
+    fn view_never_enlarges_to_fit_and_clamps_pan() {
+        let artboard = Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let fitted = view_artboard(artboard, (1000.0, 800.0), None, (50.0, 50.0));
+        assert_eq!(fitted.scale, 1.0);
+        assert_eq!((fitted.offset_x, fitted.offset_y), (300.0, 300.0));
+
+        let small = view_artboard(artboard, (232.0, 232.0), None, (0.0, 0.0));
+        assert_eq!(small, fit_artboard(artboard, 232.0, 232.0));
+
+        let zoomed = view_artboard(artboard, (432.0, 432.0), Some(2.0), (9_999.0, 9_999.0));
+        assert_eq!(zoomed.offset_x, 16.0);
+        assert_eq!(zoomed.offset_y, 16.0);
+        let (ax, ay) = zoomed.screen_to_artboard(16.0, 16.0, (0.0, 0.0));
+        assert_eq!((ax, ay), (0.0, 0.0));
     }
 }
