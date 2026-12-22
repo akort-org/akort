@@ -1,4 +1,4 @@
-//! Periodic and boot-time housekeeping: staged GC, verify orphans, lane reconcile recovery, docs reconcile, watcher runs.
+//! Periodic and boot-time housekeeping: staged GC, verify orphans, lane reconcile recovery, docs reconcile, watcher runs, event log retention.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +8,7 @@ use tonic::Status;
 
 use crate::daemon::AkortDaemon;
 use crate::plan_engine::verify::VerifyConfig;
+use crate::retention::Retention;
 
 /// Default `DaemonConfig.maintenance_interval`.
 pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(600);
@@ -40,7 +41,7 @@ pub async fn boot_pass(daemon: &AkortDaemon, verify: &VerifyConfig) -> Result<()
     crate::mission::watchers::recover_stranded(daemon, now).await
 }
 
-/// Ticks `run_maintenance` every `interval` (raised to `MIN_MAINTENANCE_INTERVAL`) until daemon shutdown.
+/// Ticks `run_maintenance`, then event log retention even if it failed, every `interval` (raised to `MIN_MAINTENANCE_INTERVAL`) until daemon shutdown.
 pub fn spawn_maintenance(
     daemon: Arc<AkortDaemon>,
     verify: VerifyConfig,
@@ -48,6 +49,7 @@ pub fn spawn_maintenance(
 ) -> tokio::task::JoinHandle<()> {
     let interval = interval.max(MIN_MAINTENANCE_INTERVAL);
     let mut shutdown = daemon.shutdown_tx.subscribe();
+    let mut retention = Retention::new(&daemon);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -61,6 +63,7 @@ pub fn spawn_maintenance(
             if let Err(status) = run_maintenance(&daemon, &verify, daemon.now()).await {
                 tracing::warn!(%status, "maintenance tick failed; retrying next tick");
             }
+            retention.tick(&daemon).await;
         }
     })
 }

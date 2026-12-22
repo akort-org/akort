@@ -23,6 +23,16 @@ pub(super) fn start(conn: &Connection, migrated_at_ms: i64) -> Result<(), Daemon
     Ok(())
 }
 
+/// `(logged_bytes, legacy_committed_at_ms)`.
+pub(super) fn read(conn: &Connection) -> Result<(i64, i64), DaemonError> {
+    let read =
+        "SELECT logged_bytes, legacy_committed_at_ms FROM event_log_usage WHERE singleton = 1";
+    Ok(conn
+        .prepare_cached(read)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?)
+}
+
+/// Adds a flush's bytes, or takes a prune's away as a negative count.
 pub(super) fn add(conn: &Connection, bytes: i64) -> Result<(), DaemonError> {
     let changed = conn
         .prepare_cached(

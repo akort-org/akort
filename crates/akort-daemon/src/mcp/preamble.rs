@@ -2176,27 +2176,18 @@ mod tests {
                 .expect("host")
                 .expect("emit events");
         }
-        let current_head = daemon.head();
-        daemon
-            .host(move |tx| {
-                tx.sql
-                    .execute(
-                        "DELETE FROM event_log WHERE cursor < ?1",
-                        params![(current_head.saturating_sub(1)) as i64],
-                    )
-                    .and_then(|_| {
-                        tx.sql.execute(
-                            "INSERT INTO event_log_floor (environment_id, stream_epoch, pruned_through)
-                             SELECT environment_id, stream_epoch, ?1 FROM environment",
-                            params![(current_head.saturating_sub(2)) as i64],
-                        )
-                    })
-                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-                Ok(())
-            })
+        let limits = crate::storage::PruneLimits {
+            max_age_ms: -1,
+            ..crate::retention::LIMITS.prune
+        };
+        let now_ms = daemon.now().timestamp_millis();
+        let pruned = daemon
+            .store
+            .run(move |writer| writer.prune_events(&limits, now_ms))
             .await
-            .expect("host")
+            .expect("writer")
             .expect("prune event_log");
+        assert!(pruned.pruned_through > 1);
         commit_delivered_cursors(
             &daemon,
             "agent-w001",

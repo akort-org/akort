@@ -23,6 +23,7 @@ pub mod pr_sync;
 pub mod process;
 pub mod projects;
 pub mod remote;
+mod retention;
 pub mod routing;
 pub mod scheduled_tasks;
 pub mod scheduler;
