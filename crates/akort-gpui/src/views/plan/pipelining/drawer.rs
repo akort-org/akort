@@ -152,14 +152,14 @@ fn upstream_section(session: &DesktopSession, upstream: &v1::NodeUpstream, bump:
 /// `None` for a node without pipelining state.
 pub(super) fn render_drawer(
     session: &DesktopSession,
+    mission_id: &str,
     node_id: &str,
-    width: f32,
-    max_height: f32,
+    (width, max_height): (f32, f32),
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let shown = node(node_id, cx)?;
-    let refused = state(cx)
+    let shown = node(mission_id, node_id, cx)?;
+    let refused = state(mission_id, cx)?
         .refused
         .clone()
         .filter(|(refused_id, _)| refused_id == node_id);
@@ -225,7 +225,14 @@ pub(super) fn render_drawer(
         }
     }
 
-    let button = reconcile_button("plan-drawer-reconcile", node_id, &shown, bump, cx);
+    let button = reconcile_button(
+        "plan-drawer-reconcile",
+        mission_id,
+        node_id,
+        &shown,
+        bump,
+        cx,
+    );
     let refused = refused.map(|(_, message)| notice(Tone::Danger, message, bump));
     let footer = (button.is_some() || refused.is_some()).then(|| {
         column(8.0)

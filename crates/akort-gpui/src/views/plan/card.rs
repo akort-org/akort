@@ -126,9 +126,9 @@ pub(super) fn node_notes(session: &DesktopSession, node: &v1::PlanNode) -> Strin
 
 pub(super) fn render_dag_card(
     session: &DesktopSession,
+    mission_id: &str,
     node: &v1::PlanNode,
-    card_w: f32,
-    card_h: f32,
+    (card_w, card_h): (f32, f32),
     lod: Lod,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -152,7 +152,7 @@ pub(super) fn render_dag_card(
             dag_card_border_color(status.state, is_conflict, has_design_block),
         )
     };
-    let marks = pipelining::card_marks(&node.id, lod, bump, cx);
+    let marks = pipelining::card_marks(mission_id, &node.id, lod, bump, cx);
     let selector = format!("plan-node-card-{}", node.id);
     let owner_id = node.owner.clone();
     let click_node_id = node.id.clone();

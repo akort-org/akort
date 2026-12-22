@@ -458,7 +458,7 @@ fn render_surface(
             )
         }
         PopoutSurface::Grid => grid::render_grid_for_mission(session, &key.mission_id, layout, cx),
-        PopoutSurface::Plan => plan::render_plan(session, layout, cx),
+        PopoutSurface::Plan => plan::render_plan_for_mission(session, &key.mission_id, layout, cx),
         PopoutSurface::Prs => prs::render_prs_for_target(
             session,
             layout,

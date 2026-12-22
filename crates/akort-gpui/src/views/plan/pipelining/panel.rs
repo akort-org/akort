@@ -45,22 +45,25 @@ fn place(layout: &LayoutRects) -> Place {
 }
 
 /// The selected node, unless its panel was closed or it has no pipelining state.
-fn open_node(cx: &mut Context<DesktopSession>) -> Option<String> {
+fn open_node(mission_id: &str, cx: &mut Context<DesktopSession>) -> Option<String> {
     let selected = {
         let ui = plan_ui_state().lock();
         let id = ui.selected_lane_id.clone()?;
         (ui.closed_panel.as_deref() != Some(id.as_str())).then_some(id)?
     };
-    node(&selected, cx).map(|_| selected)
+    node(mission_id, &selected, cx).map(|_| selected)
 }
 
 fn notices(
     session: &DesktopSession,
+    mission_id: &str,
     open: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Vec<AnyElement> {
-    let state = state(cx);
+    let Some(state) = state(mission_id, cx) else {
+        return Vec::new();
+    };
     let load = state.slot.load.clone();
     let has_rows = state.slot.rows.is_some();
     let unsupported = state.unsupported;
@@ -83,11 +86,14 @@ fn notices(
             } else {
                 format!("Couldn't load pipelining state: {message}")
             };
+            let retry_mission = mission_id.to_owned();
             let retry = components::secondary_button("plan-pipelining-retry", "Retry")
                 .debug_selector(|| "plan-pipelining-retry".to_owned())
                 .flex_none()
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    self::state(cx).slot.force();
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    if let Some(state) = self::state(&retry_mission, cx) {
+                        state.slot.force();
+                    }
                     cx.notify();
                 }));
             strips.push(
@@ -105,9 +111,12 @@ fn notices(
     }
     if let Some((node_id, message)) = refused {
         let title = plan_node_title_by_id(session, &node_id);
+        let mission_id = mission_id.to_owned();
         let dismiss = components::ghost_button("plan-reconcile-dismiss", "Dismiss").on_click(
-            cx.listener(|_, _: &ClickEvent, _, cx| {
-                self::state(cx).refused = None;
+            cx.listener(move |_, _: &ClickEvent, _, cx| {
+                if let Some(state) = self::state(&mission_id, cx) {
+                    state.refused = None;
+                }
                 cx.notify();
             }),
         );
@@ -123,14 +132,15 @@ fn notices(
 /// Floats over the canvas, whose camera is computed for the whole body.
 pub(in crate::views::plan) fn over_canvas(
     session: &DesktopSession,
+    mission_id: &str,
     layout: &LayoutRects,
     canvas: AnyElement,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
     let at = place(layout);
-    let open = open_node(cx);
-    let strips = notices(session, open.as_deref(), bump, cx);
+    let open = open_node(mission_id, cx);
+    let strips = notices(session, mission_id, open.as_deref(), bump, cx);
     let (vp_w, _, _) = plan_canvas_viewport(layout);
     let taken = if open.is_some() && at.beside {
         at.width + INSET
@@ -138,7 +148,16 @@ pub(in crate::views::plan) fn over_canvas(
         0.0
     };
     let strip_w = (vp_w - taken - INSET * 2.0).clamp(0.0, NOTICE_MAX_W);
-    let drawer = open.and_then(|id| render_drawer(session, &id, at.width, at.max_height, bump, cx));
+    let drawer = open.and_then(|id| {
+        render_drawer(
+            session,
+            mission_id,
+            &id,
+            (at.width, at.max_height),
+            bump,
+            cx,
+        )
+    });
     div()
         .relative()
         .size_full()
@@ -178,15 +197,25 @@ pub(in crate::views::plan) fn over_canvas(
 /// Shares the body with the list, so no row is covered.
 pub(in crate::views::plan) fn beside_list(
     session: &DesktopSession,
+    mission_id: &str,
     layout: &LayoutRects,
     list: AnyElement,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
     let at = place(layout);
-    let open = open_node(cx);
-    let strips = notices(session, open.as_deref(), bump, cx);
-    let drawer = open.and_then(|id| render_drawer(session, &id, at.width, at.max_height, bump, cx));
+    let open = open_node(mission_id, cx);
+    let strips = notices(session, mission_id, open.as_deref(), bump, cx);
+    let drawer = open.and_then(|id| {
+        render_drawer(
+            session,
+            mission_id,
+            &id,
+            (at.width, at.max_height),
+            bump,
+            cx,
+        )
+    });
     let list = div()
         .flex()
         .flex_col()

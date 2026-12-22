@@ -52,8 +52,19 @@ const PLAN_MAX_ROW_SPREAD: f32 = 1.6;
 const PLAN_DOT_PITCH: f32 = 20.0;
 const PLAN_ZOOM_STEP: f32 = 1.25;
 
+/// The Plan of the active mission.
 pub fn render_plan(
     session: &DesktopSession,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_plan_for_mission(session, &session.active_mission_id, layout, cx)
+}
+
+/// The Plan of `mission_id`, whichever mission is active.
+pub fn render_plan_for_mission(
+    session: &DesktopSession,
+    mission_id: &str,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -63,15 +74,15 @@ pub fn render_plan(
     let (vp_w, vp_h, _) = plan_canvas_viewport(layout);
     dag.spread_rows(vp_w, vp_h - PLAN_FIT_BOTTOM);
     let summary = compute_plan_summary_with_dag(&session.snapshot, &dag);
-    pipelining::watch(session, cx);
+    pipelining::watch(session, mission_id, cx);
     let body = match session.plan_sub_view {
         PlanSubView::Canvas => {
-            let canvas = render_canvas(session, layout, &dag, &summary, bump, cx);
-            pipelining::over_canvas(session, layout, canvas, cx)
+            let canvas = render_canvas(session, mission_id, layout, &dag, &summary, bump, cx);
+            pipelining::over_canvas(session, mission_id, layout, canvas, cx)
         }
         PlanSubView::List => {
-            let list = render_list(session, &dag, &summary, bump, cx);
-            pipelining::beside_list(session, layout, list, cx)
+            let list = render_list(session, mission_id, &dag, &summary, bump, cx);
+            pipelining::beside_list(session, mission_id, layout, list, cx)
         }
         PlanSubView::Findings => render_findings_view(session, bump, cx),
         PlanSubView::LandLane => render_land_lane_view(session, bump, cx),

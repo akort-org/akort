@@ -20,6 +20,7 @@ pub(super) struct StageGeometry {
 }
 
 pub(super) struct CanvasFrame {
+    pub(super) mission_id: String,
     pub(super) focus: FocusHandle,
     pub(super) camera: Camera,
     pub(super) space_held: bool,
@@ -28,6 +29,7 @@ pub(super) struct CanvasFrame {
 
 pub(super) fn resolve_canvas_frame(
     session: &DesktopSession,
+    mission_id: &str,
     surface: PlanSurfaceId,
     geometry: StageGeometry,
     cx: &mut Context<DesktopSession>,
@@ -52,11 +54,13 @@ pub(super) fn resolve_canvas_frame(
         .focus_handle
         .clone()
         .expect("plan canvas focus handle initialized");
-    let mission_changed = slot.last_mission_id != session.active_mission_id
-        || slot.last_mission_switch_seq != session.mission_switch_seq;
+    // A pop-out keeps its mission, so a switch in the main window leaves its camera alone.
+    let switched = surface == PlanSurfaceId::MainWindow
+        && slot.last_mission_switch_seq != session.mission_switch_seq;
+    let mission_changed = slot.last_mission_id != mission_id || switched;
     if mission_changed {
         slot.reset_for_mission_change();
-        slot.last_mission_id = session.active_mission_id.clone();
+        slot.last_mission_id = mission_id.to_owned();
         slot.last_mission_switch_seq = session.mission_switch_seq;
     }
     let camera = if let Some(tween) = slot.camera_tween {
@@ -79,6 +83,7 @@ pub(super) fn resolve_canvas_frame(
         plan_fit_camera(geometry.world, geometry.vp_w, geometry.vp_h)
     };
     CanvasFrame {
+        mission_id: mission_id.to_owned(),
         focus,
         camera,
         space_held: slot.space_held,

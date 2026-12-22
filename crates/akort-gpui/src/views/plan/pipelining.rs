@@ -13,7 +13,7 @@ mod panel;
 pub(super) use marks::{card_marks, list_badges};
 pub(super) use panel::{beside_list, over_canvas};
 
-use crate::session::{DesktopSession, ReceiptOutcome, classify_receipt};
+use crate::session::{DesktopSession, ReceiptOutcome, WindowKey, classify_receipt};
 use crate::v1;
 use crate::views::details::live::slot::{Due, Load, Slot};
 
@@ -40,8 +40,11 @@ enum Asked {
     Fetching(u64),
 }
 
+/// The state of one mission.
 #[derive(Default)]
 struct State {
+    /// Tells this state from an earlier one of the same mission, whose fetch may still answer.
+    number: u64,
     slot: Slot<Rows>,
     /// The host has no such RPC.
     unsupported: bool,
@@ -50,13 +53,43 @@ struct State {
     refused: Option<(String, String)>,
 }
 
+/// The missions whose Plan is on screen, each with its own state.
+#[derive(Default)]
+struct Missions {
+    by_id: HashMap<String, State>,
+    opened: u64,
+}
+
+impl Missions {
+    /// The state of `mission_id`, dropping missions that are neither `shown` nor awaiting a receipt.
+    fn open(&mut self, mission_id: &str, shown: impl Fn(&str) -> bool) -> &mut State {
+        self.by_id.retain(|id, state| {
+            let sending = state.asked.values().any(|asked| *asked == Asked::Sending);
+            let keep = id == mission_id || shown(id) || sending;
+            if !keep {
+                state.slot.show("");
+            }
+            keep
+        });
+        self.by_id.entry(mission_id.to_owned()).or_insert_with(|| {
+            self.opened += 1;
+            let mut state = State {
+                number: self.opened,
+                ..State::default()
+            };
+            state.slot.show(mission_id);
+            state
+        })
+    }
+}
+
 /// State per session entity, dropped with it.
 #[derive(Default)]
-struct Pipelining(HashMap<EntityId, State>);
+struct Pipelining(HashMap<EntityId, Missions>);
 
 impl Global for Pipelining {}
 
-fn state<'a>(cx: &'a mut Context<DesktopSession>) -> &'a mut State {
+fn missions<'a>(cx: &'a mut Context<DesktopSession>) -> &'a mut Missions {
     let id = cx.entity_id();
     if !cx.default_global::<Pipelining>().0.contains_key(&id) {
         cx.on_release(move |_, cx| {
@@ -67,16 +100,12 @@ fn state<'a>(cx: &'a mut Context<DesktopSession>) -> &'a mut State {
     cx.default_global::<Pipelining>().0.entry(id).or_default()
 }
 
-impl State {
-    fn show(&mut self, mission_id: &str) {
-        if self.slot.mission_id != mission_id {
-            self.slot.show(mission_id);
-            self.unsupported = false;
-            self.refused = None;
-            self.asked.retain(|_, asked| *asked == Asked::Sending);
-        }
-    }
+/// `None` for a mission whose Plan is not on screen.
+fn state<'a>(mission_id: &str, cx: &'a mut Context<DesktopSession>) -> Option<&'a mut State> {
+    missions(cx).by_id.get_mut(mission_id)
+}
 
+impl State {
     fn begin(&mut self, revision: u64) -> u64 {
         let ticket = self.slot.begin(revision);
         for asked in self.asked.values_mut() {
@@ -118,8 +147,8 @@ impl NodeState {
 }
 
 /// `None` for a node without pipelining state.
-fn node(node_id: &str, cx: &mut Context<DesktopSession>) -> Option<NodeState> {
-    let state = state(cx);
+fn node(mission_id: &str, node_id: &str, cx: &mut Context<DesktopSession>) -> Option<NodeState> {
+    let state = state(mission_id, cx)?;
     let row = state.slot.rows.as_ref()?.by_node.get(node_id)?.clone();
     Some(NodeState {
         reconciling: row.reconcile_running || state.asked.contains_key(node_id),
@@ -171,15 +200,19 @@ async fn load(
     Ok(rows)
 }
 
-/// Starts a fetch when one is due. Call it once per render of the Plan tab.
-pub(super) fn watch(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let now = cx.background_executor().now();
-    let revision = session.snapshot.revision;
-    let state = state(cx);
-    state.show(&session.active_mission_id);
-    if session.active_mission_id.is_empty() {
+/// Starts a fetch when one is due. Call it once per render of the Plan of `mission_id`.
+pub(super) fn watch(session: &DesktopSession, mission_id: &str, cx: &mut Context<DesktopSession>) {
+    if mission_id.is_empty() {
         return;
     }
+    let now = cx.background_executor().now();
+    let revision = session.snapshot.revision;
+    let state = missions(cx).open(mission_id, |id| {
+        id == session.active_mission_id
+            || session.window_registry.contains_key(&WindowKey::plan(id))
+    });
+    let number = state.number;
+    let mission_id = mission_id.to_owned();
     state.slot.polling = state.polls();
     match state.slot.due(revision, now) {
         Due::Fetch => {
@@ -187,7 +220,7 @@ pub(super) fn watch(session: &DesktopSession, cx: &mut Context<DesktopSession>) 
             let task = session.rt.spawn(load(
                 session.store.client(),
                 session.snapshot.environment_id.clone(),
-                session.active_mission_id.clone(),
+                mission_id.clone(),
             ));
             state.slot.running(task.abort_handle());
             cx.spawn(async move |this, cx| {
@@ -201,7 +234,11 @@ pub(super) fn watch(session: &DesktopSession, cx: &mut Context<DesktopSession>) 
                 };
                 this.update(cx, |_, cx| {
                     let now = cx.background_executor().now();
-                    let state = self::state(cx);
+                    let Some(state) =
+                        self::state(&mission_id, cx).filter(|state| state.number == number)
+                    else {
+                        return;
+                    };
                     let failure = result.as_ref().err().cloned();
                     if !state.slot.settle(ticket, result, now) {
                         return;
@@ -223,7 +260,11 @@ pub(super) fn watch(session: &DesktopSession, cx: &mut Context<DesktopSession>) 
             cx.spawn(async move |this, cx| {
                 timer.await;
                 this.update(cx, |_, cx| {
-                    self::state(cx).slot.waking = false;
+                    if let Some(state) =
+                        self::state(&mission_id, cx).filter(|state| state.number == number)
+                    {
+                        state.slot.waking = false;
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -234,20 +275,27 @@ pub(super) fn watch(session: &DesktopSession, cx: &mut Context<DesktopSession>) 
     }
 }
 
-/// Asks the host to reconcile `node_id`, once per run.
-fn reconcile(session: &DesktopSession, node_id: &str, cx: &mut Context<DesktopSession>) {
-    if node(node_id, cx).is_none_or(|node| node.reconciling) {
+/// Asks the host to reconcile `node_id` of `mission_id`, once per run.
+fn reconcile(
+    session: &DesktopSession,
+    mission_id: &str,
+    node_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if node(mission_id, node_id, cx).is_none_or(|node| node.reconciling) {
         return;
     }
-    let state = state(cx);
+    let Some(state) = state(mission_id, cx) else {
+        return;
+    };
     state.asked.insert(node_id.to_owned(), Asked::Sending);
     state.refused = None;
-    let mission_id = state.slot.mission_id.clone();
     // No expected revision: the command is idempotent, and any other edit of the node would refuse the click.
     let command = Command::ReconcileUpstream(v1::ReconcileUpstreamRequest {
         meta: Some(v1::CommandMeta {
             target: Some(v1::Target {
                 environment_id: session.snapshot.environment_id.clone(),
+                mission_id: Some(mission_id.to_owned()),
                 node_id: Some(node_id.to_owned()),
                 ..Default::default()
             }),
@@ -255,7 +303,7 @@ fn reconcile(session: &DesktopSession, node_id: &str, cx: &mut Context<DesktopSe
         }),
     });
     let task = session.rt.spawn(session.store.submit(command));
-    let node_id = node_id.to_owned();
+    let (mission_id, node_id) = (mission_id.to_owned(), node_id.to_owned());
     cx.notify();
     cx.spawn(async move |this, cx| {
         let refusal = match task.await {
@@ -274,18 +322,18 @@ fn reconcile(session: &DesktopSession, node_id: &str, cx: &mut Context<DesktopSe
                 session.status_notice = None;
             }
             session.last_error = refusal.clone();
-            let state = self::state(cx);
-            let shown = state.slot.mission_id == mission_id;
+            cx.notify();
+            let Some(state) = self::state(&mission_id, cx) else {
+                return;
+            };
             state.asked.remove(&node_id);
             match refusal {
-                Some(message) if shown => state.refused = Some((node_id, message)),
-                None if shown => {
+                Some(message) => state.refused = Some((node_id, message)),
+                None => {
                     state.asked.insert(node_id, Asked::Taken);
                 }
-                _ => {}
             }
             state.slot.force();
-            cx.notify();
         })
         .ok();
     })
@@ -300,7 +348,7 @@ mod tests {
     fn a_taken_reconcile_is_over_once_a_later_fetch_succeeds() {
         let now = std::time::Instant::now();
         let mut state = State::default();
-        state.show("m1");
+        state.slot.show("m1");
         let early = state.begin(1);
         state.asked.insert("n".into(), Asked::Taken);
         assert!(state.slot.settle(early, Ok(Rows::default()), now));
@@ -318,5 +366,22 @@ mod tests {
         assert!(state.slot.settle(later, Ok(Rows::default()), now));
         state.settled(later, true);
         assert!(state.asked.is_empty() && !state.polls());
+    }
+
+    #[test]
+    fn missions_no_longer_shown_are_dropped_unless_a_receipt_is_due() {
+        let mut missions = Missions::default();
+        let first = missions.open("a", |_| false).number;
+        missions.open("b", |id| id == "a");
+        assert_eq!(missions.by_id.len(), 2);
+
+        let asked = &mut missions.open("b", |id| id == "a").asked;
+        asked.insert("n".into(), Asked::Sending);
+        missions.open("c", |_| false);
+        assert!(!missions.by_id.contains_key("a") && missions.by_id.contains_key("b"));
+
+        missions.open("b", |_| false).asked.clear();
+        assert_ne!(missions.open("a", |_| false).number, first);
+        assert_eq!(missions.by_id.len(), 1);
     }
 }

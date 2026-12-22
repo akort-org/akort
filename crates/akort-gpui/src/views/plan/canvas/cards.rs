@@ -2,7 +2,7 @@
 
 use gpui::{Context, Div, ParentElement, Stateful, Styled, div, px};
 
-use super::frame::StageGeometry;
+use super::frame::{CanvasFrame, StageGeometry};
 use crate::perf::{Camera, lod_for_zoom};
 use crate::session::DesktopSession;
 use crate::views::plan::card::render_dag_card;
@@ -61,12 +61,14 @@ pub(super) fn with_node_cards(
     mut graph_layer: Stateful<Div>,
     session: &DesktopSession,
     dag: &PlanDagLayout,
-    camera: Camera,
+    frame: &CanvasFrame,
     geometry: StageGeometry,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Stateful<Div> {
     let StageGeometry { vp_w, vp_h, .. } = geometry;
+    let camera = frame.camera;
+    let mission_id = &frame.mission_id;
     let lod = lod_for_zoom(camera.zoom);
     for placed_node in &dag.nodes {
         if let Some(node) = session.snapshot.plan_nodes.get(&placed_node.id) {
@@ -76,13 +78,9 @@ pub(super) fn with_node_cards(
             if sx + sw < -120.0 || sx > vp_w + 120.0 || sy + sh < -120.0 || sy > vp_h + 120.0 {
                 continue;
             }
-            graph_layer = graph_layer.child(
-                div()
-                    .absolute()
-                    .left(px(sx))
-                    .top(px(sy))
-                    .child(render_dag_card(session, node, sw, sh, lod, bump, cx)),
-            );
+            graph_layer = graph_layer.child(div().absolute().left(px(sx)).top(px(sy)).child(
+                render_dag_card(session, mission_id, node, (sw, sh), lod, bump, cx),
+            ));
         }
     }
     graph_layer

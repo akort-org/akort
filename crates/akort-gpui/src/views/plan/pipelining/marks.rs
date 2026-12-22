@@ -90,12 +90,13 @@ pub(in crate::views::plan) struct CardMarks {
 
 /// What a card adds for its node; nothing without pipelining state. Small cards get a dot, not a label.
 pub(in crate::views::plan) fn card_marks(
+    mission_id: &str,
     node_id: &str,
     lod: Lod,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> CardMarks {
-    let Some(state) = node(node_id, cx) else {
+    let Some(state) = node(mission_id, node_id, cx) else {
         return CardMarks::default();
     };
     let all = badges(&state.row, state.reconciling);
@@ -113,7 +114,7 @@ pub(in crate::views::plan) fn card_marks(
         opener(node_id, &all, look, cx).into_any_element()
     });
     let reconcile = (lod != Lod::Micro)
-        .then(|| reconcile_button("plan-reconcile", node_id, &state, bump, cx))
+        .then(|| reconcile_button("plan-reconcile", mission_id, node_id, &state, bump, cx))
         .flatten()
         .map(|button| {
             button
@@ -128,11 +129,12 @@ pub(in crate::views::plan) fn card_marks(
 }
 
 pub(in crate::views::plan) fn list_badges(
+    mission_id: &str,
     node_id: &str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let state = node(node_id, cx)?;
+    let state = node(mission_id, node_id, cx)?;
     let all = badges(&state.row, state.reconciling);
     if all.is_empty() {
         return None;
@@ -149,6 +151,7 @@ pub(in crate::views::plan) fn list_badges(
 /// The button of a node that needs a reconcile, disabled while one is sent or runs.
 pub(super) fn reconcile_button(
     prefix: &str,
+    mission_id: &str,
     node_id: &str,
     state: &NodeState,
     bump: f32,
@@ -166,12 +169,13 @@ pub(super) fn reconcile_button(
             "The host is reconciling this node",
         )
     } else {
+        let mission_id = mission_id.to_owned();
         let node_id = node_id.to_owned();
         components::secondary_button(element_id, "Reconcile")
             .border_color(theme::BORDER_AMBER)
             .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                reconcile(session, &node_id, cx);
+                reconcile(session, &mission_id, &node_id, cx);
             }))
     };
     Some(

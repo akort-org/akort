@@ -10,7 +10,7 @@ use std::time::Duration;
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
 use akort_gpui::layout::{LayoutRects, compute_layout};
-use akort_gpui::session::{DesktopSession, bootstrap_store};
+use akort_gpui::session::{DesktopSession, WindowKey, WindowSlot, bootstrap_store};
 use akort_gpui::views::plan::render_plan;
 use gpui::{
     AppContext as _, Bounds, Context, DevicePixels, Entity, Font, FontId, FontMetrics, FontRun,
@@ -236,6 +236,26 @@ impl Harness {
 
     pub fn has(&mut self, selector: &'static str) -> bool {
         self.vcx.debug_bounds(selector).is_some()
+    }
+
+    /// Opens the Plan of `mission_id` in its own window, the way the app does.
+    pub fn detach_plan(&mut self, mission_id: &str, width: f32, height: f32) -> VisualTestContext {
+        let key = WindowKey::plan(mission_id);
+        let session = self.session.clone();
+        self.vcx.update(|window, cx| {
+            session.update(cx, |s, cx| {
+                s.open_or_focus_popout(key.clone(), window, cx);
+            });
+        });
+        self.vcx.run_until_parked();
+        let slot = session.read_with(&self.vcx, |s, _| s.window_registry.get(&key).copied());
+        let Some(WindowSlot::Open(handle)) = slot else {
+            panic!("the Plan window did not open: {slot:?}");
+        };
+        let window = VisualTestContext::from_window(handle, &self.app);
+        window.simulate_resize(size(px(width), px(height)));
+        self.settle();
+        window
     }
 
     pub fn close(self) {

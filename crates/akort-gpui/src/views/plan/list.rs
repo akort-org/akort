@@ -21,6 +21,7 @@ use crate::{components, theme, v1};
 
 pub(super) fn render_list(
     session: &DesktopSession,
+    mission_id: &str,
     dag: &PlanDagLayout,
     summary: &PlanSummaryStrip,
     bump: f32,
@@ -44,7 +45,9 @@ pub(super) fn render_list(
         let last = phase_nodes.len() - 1;
         let mut table = components::card().flex_none();
         for (index, node) in phase_nodes.into_iter().enumerate() {
-            table = table.child(list_row(session, node, index == 0, index == last, bump, cx));
+            let badges = pipelining::list_badges(mission_id, &node.id, bump, cx);
+            let row = list_row(session, node, badges, index == 0, index == last, bump, cx);
+            table = table.child(row);
         }
         rows = rows.child(
             div()
@@ -195,6 +198,7 @@ pub(super) fn render_list(
 fn list_row(
     session: &DesktopSession,
     node: &v1::PlanNode,
+    pipelining_badges: Option<AnyElement>,
     first: bool,
     last: bool,
     bump: f32,
@@ -269,6 +273,6 @@ fn list_row(
         )
         .child(components::text(small, theme::MUTED, owner_name).flex_none())
         .children(adopt_btn)
-        .children(pipelining::list_badges(&node.id, bump, cx))
+        .children(pipelining_badges)
         .child(node_status(session, node).pill(bump).flex_none())
 }

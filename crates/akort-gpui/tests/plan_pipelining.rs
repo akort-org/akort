@@ -5,10 +5,12 @@ mod plan_pipelining_support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_client::shadow::atlas::{MISSION_LIVE, NODE_LOCATION_STREAM, NODE_MAP_VIEW};
+use akort_client::shadow::atlas::{
+    MISSION_LIVE, MISSION_SEARCH, NODE_LOCATION_STREAM, NODE_MAP_VIEW,
+};
 use akort_client::{ClientError, v1};
 use akort_gpui::session::PlanSubView;
-use gpui::{Bounds, Pixels};
+use gpui::{Bounds, Modifiers, Pixels};
 use plan_pipelining_support::{Harness, Host};
 
 const CARD: &str = "plan-node-card-node-location-stream";
@@ -371,5 +373,80 @@ fn a_response_for_another_mission_is_dropped() {
     assert_eq!(h.scripts.list_node_pipelining.calls().len(), 2);
     assert!(!h.has(BADGE), "the old mission's node");
     assert!(h.has("plan-pipelining-node-map-view"));
+    h.close();
+}
+
+const OTHER_BUTTON: &str = "plan-reconcile-node-map-view";
+
+/// The live mission's location stream and the search mission's map view need a reconcile.
+fn answer_per_mission(host: &Host) {
+    host.list_node_pipelining.with(|request| {
+        let mission = request.window.and_then(|w| w.target?.mission_id);
+        let node = match mission.as_deref() {
+            Some(MISSION_LIVE) => NODE_LOCATION_STREAM,
+            Some(MISSION_SEARCH) => NODE_MAP_VIEW,
+            other => panic!("unexpected mission {other:?}"),
+        };
+        Box::pin(async move { Ok(listed(vec![needs(node)])) })
+    });
+}
+
+fn fetches_for(h: &Harness, mission_id: &str) -> usize {
+    let calls = h.scripts.list_node_pipelining.calls();
+    let missions = calls
+        .into_iter()
+        .filter_map(|call| call.window?.target?.mission_id);
+    missions.filter(|id| id == mission_id).count()
+}
+
+#[test]
+fn a_detached_plan_keeps_its_mission_when_the_main_window_switches() {
+    let mut h = open(|host| {
+        answer_per_mission(host);
+        answer(host, receipt(v1::ReceiptPhase::Accepted));
+    });
+    let mut detached = h.detach_plan(MISSION_LIVE, LARGE.0, LARGE.1);
+    assert!(detached.debug_bounds(BUTTON).is_some());
+
+    h.change(|s| s.active_mission_id = MISSION_SEARCH.to_owned());
+    assert!(h.has(OTHER_BUTTON) && !h.has(BUTTON), "the main window");
+    assert!(detached.debug_bounds(BADGE).is_some());
+    assert!(detached.debug_bounds(OTHER_BUTTON).is_none());
+
+    let button = detached.debug_bounds(BUTTON).expect(BUTTON);
+    detached.simulate_click(button.center(), Modifiers::default());
+    h.settle();
+    let calls = h.scripts.reconcile_upstream.calls();
+    assert_eq!(calls.len(), 1);
+    let target = calls[0].meta.clone().and_then(|m| m.target);
+    let target = target.expect("a target");
+    assert_eq!(target.mission_id.as_deref(), Some(MISSION_LIVE));
+    assert_eq!(target.node_id.as_deref(), Some(NODE_LOCATION_STREAM));
+    assert_eq!(fetches_for(&h, MISSION_LIVE), 2, "the result is fetched");
+    assert_eq!(fetches_for(&h, MISSION_SEARCH), 1);
+    h.close();
+}
+
+#[test]
+fn two_windows_on_different_missions_do_not_refetch_in_a_loop() {
+    let mut h = open(answer_per_mission);
+    let mut detached = h.detach_plan(MISSION_LIVE, LARGE.0, LARGE.1);
+    h.change(|s| s.active_mission_id = MISSION_SEARCH.to_owned());
+    // Opening the window changes the snapshot once, which is due one refetch.
+    h.advance(GAP);
+    let live = fetches_for(&h, MISSION_LIVE);
+    let search = fetches_for(&h, MISSION_SEARCH);
+    assert!(live <= 2 && search == 1, "{live} and {search}");
+    for _ in 0..5 {
+        h.advance(GAP);
+    }
+    assert!(h.has(OTHER_BUTTON) && detached.debug_bounds(BUTTON).is_some());
+    assert_eq!(fetches_for(&h, MISSION_LIVE), live);
+    assert_eq!(fetches_for(&h, MISSION_SEARCH), search);
+
+    bump_revision(&mut h);
+    h.advance(GAP);
+    assert_eq!(fetches_for(&h, MISSION_LIVE), live + 1);
+    assert_eq!(fetches_for(&h, MISSION_SEARCH), search + 1);
     h.close();
 }
