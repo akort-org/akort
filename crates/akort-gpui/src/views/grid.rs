@@ -1102,7 +1102,7 @@ mod tests {
                     ..Default::default()
                 },
             )]));
-            snap.transcript = Arc::new(BTreeMap::from([
+            snap.transcript = Arc::new(akort_client::Transcripts::from_iter([
                 (
                     "t-1".to_owned(),
                     v1::TranscriptItem {

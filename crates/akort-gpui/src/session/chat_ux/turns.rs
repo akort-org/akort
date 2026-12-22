@@ -1,7 +1,7 @@
 //! The turn each thread is on, read once per transcript change and trusted only while an interest keeps it current.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use akort_client::StoreSnapshot;
@@ -11,7 +11,7 @@ use super::super::interest_live_at_least;
 use crate::v1;
 use crate::views::agent_chat::delivery::ActiveTurn;
 
-type Transcript = BTreeMap<String, v1::TranscriptItem>;
+type Transcript = akort_client::Transcripts;
 
 #[cfg(test)]
 thread_local! {

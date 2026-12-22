@@ -140,7 +140,7 @@ pub fn coordinator_composer_focus_handle(cx: &mut App) -> FocusHandle {
 
 #[derive(Default)]
 struct CoordinatorTranscriptCache {
-    snapshot_transcript: Option<Arc<BTreeMap<String, v1::TranscriptItem>>>,
+    snapshot_transcript: Option<Arc<akort_client::Transcripts>>,
     threads: HashMap<String, Arc<Vec<String>>>,
     #[cfg(test)]
     rebuild_count: usize,
@@ -695,7 +695,7 @@ mod tests {
         );
         let mut snapshot = StoreSnapshot {
             revision: 10,
-            transcript: Arc::new(map),
+            transcript: Arc::new(map.into()),
             ..StoreSnapshot::default()
         };
 

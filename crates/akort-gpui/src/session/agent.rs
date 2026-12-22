@@ -1087,7 +1087,7 @@ mod tests {
             )
         };
         let snapshot = StoreSnapshot {
-            transcript: map([
+            transcript: std::sync::Arc::new(akort_client::Transcripts::from_iter([
                 item("t-a", "thread-1", 3, vec![attachment("late")]),
                 item(
                     "t-b",
@@ -1097,7 +1097,7 @@ mod tests {
                 ),
                 item("t-c", "thread-1", 2, vec![]),
                 item("t-d", "thread-2", 0, vec![attachment("other")]),
-            ]),
+            ])),
             ..Default::default()
         };
         let pairs: Vec<(&str, &str)> = transcript_attachments_for_thread(&snapshot, "thread-1")

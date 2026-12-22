@@ -132,7 +132,7 @@ fn thread_recency(snapshot: &StoreSnapshot) -> HashMap<String, Recency> {
 struct Sources {
     missions: Weak<BTreeMap<String, v1::Mission>>,
     agents: Weak<BTreeMap<String, v1::Agent>>,
-    transcript: Weak<BTreeMap<String, v1::TranscriptItem>>,
+    transcript: Weak<akort_client::Transcripts>,
     route_events: Weak<BTreeMap<String, v1::RouteEvent>>,
     requests: Weak<BTreeMap<String, v1::OwnerRequest>>,
 }
