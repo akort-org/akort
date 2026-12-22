@@ -1,9 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use akort_proto::onboarding::{DiscoveredWorkspace, RecencyBucket};
-use gpui::{Context, Entity, EntityId};
-use parking_lot::Mutex;
+use gpui::{App, Context, Entity, EntityId, Global};
 
 use crate::session::DesktopSession;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
@@ -32,7 +30,12 @@ pub(super) struct ImportWizardUiState {
     pub scan: ScanSlot,
     /// Last finished scan, kept on screen while a newer one runs.
     pub discovered: Option<LocalDiscovery>,
+    subscribed_inputs: HashSet<EntityId>,
+    initial_refreshed_sessions: HashSet<EntityId>,
+    hydrated_manifests: HashSet<(EntityId, String)>,
 }
+
+impl Global for ImportWizardUiState {}
 
 impl Default for ImportWizardUiState {
     fn default() -> Self {
@@ -50,46 +53,20 @@ impl Default for ImportWizardUiState {
             deselected_items: HashMap::new(),
             scan: ScanSlot::default(),
             discovered: None,
+            subscribed_inputs: HashSet::new(),
+            initial_refreshed_sessions: HashSet::new(),
+            hydrated_manifests: HashSet::new(),
         }
     }
 }
 
-pub(super) fn ui_state() -> &'static Mutex<ImportWizardUiState> {
-    static STATE: OnceLock<Mutex<ImportWizardUiState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(ImportWizardUiState::default()))
+/// Belongs to one gpui app, so a scan never changes what the windows of another app show.
+pub(super) fn ui_state(cx: &mut App) -> &mut ImportWizardUiState {
+    cx.default_global()
 }
 
-/// Serialises tests that touch the process-wide wizard state.
-#[cfg(test)]
-pub(super) fn test_state_guard() -> parking_lot::MutexGuard<'static, ()> {
-    static GUARD: Mutex<()> = Mutex::new(());
-    GUARD.lock()
-}
-
-fn subscribed_inputs() -> &'static Mutex<HashSet<EntityId>> {
-    static IDS: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn initial_refreshed_sessions() -> &'static Mutex<HashSet<EntityId>> {
-    static IDS: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn hydrated_manifests() -> &'static Mutex<HashSet<(EntityId, String)>> {
-    static IDS: OnceLock<Mutex<HashSet<(EntityId, String)>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-pub fn reset_import_wizard_ui_state() {
-    *ui_state().lock() = ImportWizardUiState::default();
-    subscribed_inputs().lock().clear();
-    initial_refreshed_sessions().lock().clear();
-    hydrated_manifests().lock().clear();
-}
-
-pub(super) fn bind_session_scope(session_id: EntityId) {
-    let mut st = ui_state().lock();
+pub(super) fn bind_session_scope(session_id: EntityId, cx: &mut App) {
+    let st = ui_state(cx);
     if st.active_session_id != Some(session_id) {
         st.active_session_id = Some(session_id);
         st.active_bucket = RecencyBucket::Active14d;
@@ -99,12 +76,12 @@ pub(super) fn bind_session_scope(session_id: EntityId) {
     }
 }
 
-pub fn set_keep_older_history_background(keep: bool) {
-    ui_state().lock().keep_older_history_background = keep;
+pub fn set_keep_older_history_background(keep: bool, cx: &mut App) {
+    ui_state(cx).keep_older_history_background = keep;
 }
 
-pub fn set_selected_workspace_paths(paths: impl IntoIterator<Item = String>) {
-    let mut st = ui_state().lock();
+pub fn set_selected_workspace_paths(paths: impl IntoIterator<Item = String>, cx: &mut App) {
+    let st = ui_state(cx);
     st.selected_paths = paths.into_iter().collect();
     st.selection_initialized = true;
 }
@@ -113,17 +90,18 @@ pub fn set_selected_workspace_paths(paths: impl IntoIterator<Item = String>) {
 pub(super) fn ensure_session_selection(
     session: &DesktopSession,
     workspaces: &[DiscoveredWorkspace],
+    cx: &mut App,
 ) {
-    if !first_scan_pending(session) {
-        ensure_selection_initialized(workspaces);
+    if !first_scan_pending(session, cx) {
+        ensure_selection_initialized(workspaces, cx);
     }
 }
 
-pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace]) {
+pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace], cx: &mut App) {
     if workspaces.is_empty() {
         return;
     }
-    let mut st = ui_state().lock();
+    let st = ui_state(cx);
     if st.selection_initialized {
         return;
     }
@@ -138,7 +116,7 @@ pub(super) fn ensure_selection_initialized(workspaces: &[DiscoveredWorkspace]) {
 pub(super) fn ensure_initial_hydration(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let session_id = cx.entity_id();
     let manifests = session.import_manifests();
-    if manifests.is_empty() && initial_refreshed_sessions().lock().insert(session_id) {
+    if manifests.is_empty() && ui_state(cx).initial_refreshed_sessions.insert(session_id) {
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = weak.update(cx, |s, cx| s.refresh_imports(cx));
@@ -147,7 +125,7 @@ pub(super) fn ensure_initial_hydration(session: &DesktopSession, cx: &mut Contex
     }
     let mut to_hydrate = Vec::new();
     {
-        let mut seen = hydrated_manifests().lock();
+        let seen = &mut ui_state(cx).hydrated_manifests;
         for manifest in manifests {
             let Some(m_ref) = manifest.r#ref.clone() else {
                 continue;
@@ -172,12 +150,10 @@ pub(super) fn ensure_initial_hydration(session: &DesktopSession, cx: &mut Contex
     }
 }
 
-pub(super) fn invalidate_discovery_caches(session_id: EntityId) {
-    let mut st = ui_state().lock();
+pub(super) fn invalidate_discovery_caches(session_id: EntityId, cx: &mut App) {
+    let st = ui_state(cx);
     st.scan.invalidate();
-    hydrated_manifests()
-        .lock()
-        .retain(|(sid, _)| *sid != session_id);
+    st.hydrated_manifests.retain(|(sid, _)| *sid != session_id);
 }
 
 pub(super) fn workspace_filter_input(
@@ -198,7 +174,7 @@ pub(super) fn workspace_filter_input(
         input.update(cx, |ti, cx| ti.set_placeholder(placeholder, cx));
     }
     let id = input.entity_id();
-    if subscribed_inputs().lock().insert(id) {
+    if ui_state(cx).subscribed_inputs.insert(id) {
         cx.subscribe(&input, |session, entity, event, cx| match event {
             TextInputEvent::Change(_) => cx.notify(),
             TextInputEvent::Submit => {
@@ -225,7 +201,7 @@ pub(super) fn source_input(
         cx,
     );
     let id = input.entity_id();
-    if subscribed_inputs().lock().insert(id) {
+    if ui_state(cx).subscribed_inputs.insert(id) {
         cx.subscribe(&input, |_session, _entity, event, cx| {
             if matches!(event, TextInputEvent::Change(_) | TextInputEvent::Submit) {
                 cx.notify();

@@ -4,8 +4,6 @@
 #[allow(dead_code)]
 mod harness;
 
-use std::sync::Arc;
-
 use akort_client::SendOptions;
 use akort_client::shadow::atlas::{
     AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_PR_WATCH, MISSION_LIVE, THREAD_COORDINATOR,
@@ -13,15 +11,10 @@ use akort_client::shadow::atlas::{
 use akort_gpui::session::DesktopSession;
 use akort_gpui::v1;
 use akort_gpui::v1::SendDeliveryMode as Mode;
-use akort_gpui::views::agent_chat::{
-    citations, delivery, rich_text, selectable_text, stage_pasted_image,
-};
+use akort_gpui::views::agent_chat::{citations, delivery, selectable_text, stage_pasted_image};
 use akort_gpui::views::overlays::{PaletteAction, activate_palette_action, build_palette_sections};
 use akort_gpui::views::shortcuts::QuoteSelection;
-use gpui::{
-    Context as GpuiContext, ElementId, Entity, Image, ImageFormat, IntoElement, MouseButton,
-    ParentElement, Render, Styled, StyledText, TestAppContext, Window, div, point, px, size,
-};
+use gpui::{Image, ImageFormat, TestAppContext};
 
 use harness::*;
 
@@ -71,60 +64,6 @@ fn quote_texts(h: &mut Harness, tid: &str) -> Vec<String> {
     })
 }
 
-struct RichView {
-    session: Entity<DesktopSession>,
-    clicked: Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-impl Render for RichView {
-    fn render(&mut self, _: &mut Window, cx: &mut GpuiContext<Self>) -> impl IntoElement {
-        let text = "See src/main.rs:12 now";
-        let l0 = text.find("src/main.rs:12").unwrap();
-        let cb = self.clicked.clone();
-        let link_el = selectable_text::SelectableText::new(
-            ElementId::Name("test-link-selectable".into()),
-            "t-rich",
-            "item-link",
-            "item-link:p:0",
-            StyledText::new(text),
-            text,
-        )
-        .with_links(
-            vec![(l0..l0 + 14, "src/main.rs:12".into())],
-            move |r, _, _| {
-                cb.lock().unwrap().push(r.to_owned());
-            },
-        );
-        let md = "Check Cargo.toml:1 here.\n\n```rust\nlet x = 42;\n```\n\n```diff\n+let y = 7;\n-let y = 6;\n```\n\n| Col | Val |\n| --- | --- |\n| one | two |";
-        let body = self.session.update(cx, |s, cx| {
-            let color = akort_gpui::theme::BODY;
-            rich_text::render_selectable_assistant_body_for_window(
-                s,
-                "rich-msg",
-                "t-rich",
-                "item-rich",
-                md,
-                color,
-                0.0,
-                None,
-                cx,
-            )
-        });
-        let row = div()
-            .w(px(320.0))
-            .h(px(28.0))
-            .text_size(px(14.0))
-            .child(link_el);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(row)
-            .child(body)
-    }
-}
-
 #[gpui::test]
 fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
@@ -140,8 +79,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
     let full = "Prefix text before quoted insight and trailing context.";
     let q0 = full.find("quoted insight").unwrap();
     h.vcx.update(|_, cx| {
-        cx.default_global::<selectable_text::AssistantSelectionState>()
-            .active = Some(selectable_text::ActiveAssistantSelection {
+        let selection = selectable_text::ActiveAssistantSelection {
             thread_id: target.thread_id.clone(),
             source_item_id: src_id.clone(),
             block_id: "p-0".into(),
@@ -149,7 +87,8 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
             anchor_offset: q0,
             head_offset: q0 + "quoted insight".len(),
             dragging: false,
-        });
+        };
+        assert!(selectable_text::select_in_thread(selection, cx));
     });
     h.vcx.run_until_parked();
     assert!(
@@ -167,11 +106,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
     h.vcx.dispatch_action(QuoteSelection);
     h.vcx.run_until_parked();
     h.vcx.update(|_, cx| {
-        assert!(
-            cx.global::<selectable_text::AssistantSelectionState>()
-                .active
-                .is_none()
-        );
+        assert!(selectable_text::active_selection(cx).is_none());
         let st = cx.global_mut::<citations::ComposerCitationsState>();
         let list = st.citations_for_thread(&target.thread_id);
         assert_eq!(list.len(), 1);
@@ -477,43 +412,8 @@ fn idle_auto_delivery_and_atomic_draft_citation_clearing(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn selectable_text_links_rich_blocks_coordinator_and_steer_citations(cx: &mut TestAppContext) {
+fn coordinator_and_steer_citations(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
-    let clicked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let (_view, vcx) = cx.add_window_view({
-        let (session, clicked) = (h.session.clone(), clicked.clone());
-        move |_, _| RichView { session, clicked }
-    });
-    vcx.simulate_resize(size(px(800.0), px(600.0)));
-    vcx.run_until_parked();
-    let (p_link, p0, p1) = (
-        point(px(100.0), px(10.0)),
-        point(px(4.0), px(10.0)),
-        point(px(140.0), px(10.0)),
-    );
-    vcx.simulate_click(p_link, Default::default());
-    vcx.run_until_parked();
-    assert_eq!(clicked.lock().unwrap().as_slice(), ["src/main.rs:12"]);
-    vcx.update(|_, cx| {
-        assert!(
-            cx.global::<selectable_text::AssistantSelectionState>()
-                .active
-                .is_none()
-        )
-    });
-    vcx.simulate_mouse_down(p0, MouseButton::Left, Default::default());
-    vcx.simulate_mouse_move(p1, Some(MouseButton::Left), Default::default());
-    vcx.simulate_mouse_up(p1, MouseButton::Left, Default::default());
-    vcx.run_until_parked();
-    assert_eq!(clicked.lock().unwrap().len(), 1);
-    vcx.update(|_, cx| {
-        assert!(
-            cx.global::<selectable_text::AssistantSelectionState>()
-                .selected_text()
-                .is_some()
-        )
-    });
-
     let running = open_inline(&mut h, AGENT_MAP_VIEW);
     pump_until(&mut h, |s| s.known_turn(&running.thread_id).is_some());
     attach_quote(&mut h, &running.thread_id, "m-ev", "steer quote");
@@ -621,23 +521,24 @@ fn in_flight_attachment_and_comment_edits_preserve_citations(cx: &mut TestAppCon
     h.vcx.update(|_, cx| {
         assert!(citations::render_composer_citation_strip_for_app(tid, cx).is_some())
     });
-    send_inline(&mut h, &target, "Message with edited quote", false);
     let live_input = h.vcx.update(|_, cx| {
         let st = cx.global::<citations::ComposerCitationsState>();
-        let ti = st.citations_for_thread(tid)[0]
+        st.citations_for_thread(tid)[0]
             .comment_input
             .clone()
-            .unwrap();
-        ti.update(cx, |ti, cx| ti.set_text("edited while in flight", cx));
-        ti
+            .unwrap()
+    });
+    send_inline(&mut h, &target, "Message with edited quote", false);
+    assert!(
+        quote_texts(&mut h, tid).is_empty(),
+        "the quote leaves with the message, so its comment cannot be edited in flight"
+    );
+    h.vcx.update(|_, cx| {
+        live_input.update(cx, |ti, cx| ti.set_text("edited while in flight", cx));
     });
     let sent2 = pump_text(&mut h, tid, "Message with edited quote");
     assert!(sent2.citations.len() == 1 && sent2.citations[0].comment == "Check this");
-    assert_eq!(quote_texts(&mut h, tid), ["added during upload"]);
-    assert_eq!(
-        live_input.read_with(&h.vcx, |ti, _| ti.text().to_owned()),
-        "edited while in flight"
-    );
+    assert!(quote_texts(&mut h, tid).is_empty());
 }
 
 #[gpui::test]

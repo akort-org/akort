@@ -1,9 +1,10 @@
 //! One conversation turn, shared by the Coordinator and every agent chat.
 
-use gpui::Div;
+use gpui::{Div, Entity};
 
 use super::*;
 use crate::theme::radius;
+use crate::views::chat_view::ChatView;
 
 pub(crate) enum AuthorIdentity<'a> {
     Owner,
@@ -263,6 +264,8 @@ pub(crate) struct TurnScope<'a> {
     pub(crate) agent: Option<&'a v1::Agent>,
     pub(crate) thread_id: &'a str,
     pub(crate) window_id: Option<WindowId>,
+    /// The conversation that keeps the selection and the sideways scroll of code.
+    pub(crate) view: &'a Entity<ChatView>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,20 +284,16 @@ pub(crate) fn render_text_turn(
         agent,
         thread_id,
         window_id,
+        view,
     } = scope;
     let identity = resolve_text_author(session, target, agent, seg);
     let is_assistant = !matches!(identity, AuthorIdentity::Owner);
     let color = body_color(&identity);
 
     let show_quote_pill = is_assistant
-        && cx
-            .try_global::<selectable_text::AssistantSelectionState>()
-            .and_then(|s| s.active.as_ref())
-            .is_some_and(|a| {
-                a.thread_id == thread_id
-                    && a.source_item_id == item_key
-                    && a.selected_range().is_some()
-            });
+        && view.read(cx).selection().is_some_and(|a| {
+            a.thread_id == thread_id && a.source_item_id == item_key && a.selected_range().is_some()
+        });
     let quote_pill = show_quote_pill.then(|| {
         let prefix = if target.is_some() {
             "quote-pill"
@@ -310,35 +309,28 @@ pub(crate) fn render_text_turn(
         )
         .into_any_element()
     });
-    let citations = citations::render_message_citations(thread_id, item_key, item_citations, cx)
-        .map(IntoElement::into_any_element);
+    let citations =
+        citations::render_message_citations(thread_id, item_key, item_citations, view, cx)
+            .map(IntoElement::into_any_element);
 
     let message_key = format!("{thread_id}:{}:{item_key}", seg.author_id);
-    let body = if is_assistant {
-        rich_text::render_selectable_assistant_body_for_target(
-            session,
-            target,
-            &message_key,
-            thread_id,
-            item_key,
-            &seg.text,
-            color,
-            bump,
-            window_id,
-            cx,
-        )
-    } else {
-        rich_text::render_rich_message_body_for_target(
-            session,
-            target,
-            &message_key,
-            &seg.text,
-            color,
-            bump,
-            window_id,
-            cx,
-        )
+    let row = rich_text::BodyRow {
+        view,
+        thread_id,
+        item_key,
+        is_selectable: is_assistant,
     };
+    let body = rich_text::render_body_in_row(
+        session,
+        target,
+        &message_key,
+        row,
+        &seg.text,
+        color,
+        bump,
+        window_id,
+        cx,
+    );
     let extras = TurnExtras {
         quote_pill,
         citations,

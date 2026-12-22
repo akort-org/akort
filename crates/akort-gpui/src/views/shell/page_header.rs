@@ -5,14 +5,16 @@ use crate::session::{DesktopSession, ManagementView};
 /// Every page inside the Settings frame; its section nav shows which one is open.
 const SETTINGS_TITLE: &str = "Settings";
 
-pub(super) struct PageExit {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageExit {
     pub(super) id: &'static str,
     pub(super) icon: &'static str,
     pub(super) label: &'static str,
 }
 
 /// Title and single exit of a full-width page; Home without a thread is the root and has no exit.
-pub(super) struct PageHeader {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageHeader {
     pub(super) title: &'static str,
     pub(super) exit: Option<PageExit>,
 }

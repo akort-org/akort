@@ -1,55 +1,40 @@
-//! The turn each thread is on, read once per transcript change and trusted only while an interest keeps it current.
+//! The turn each thread is on, trusted only while an interest keeps its transcript current, and the pins those threads hold.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use akort_client::StoreSnapshot;
 use akort_client::v1::AgentState;
+use akort_client::{AkortStore, StoreSnapshot, ThreadPin};
 
 use super::super::interest_live_at_least;
-use crate::v1;
 use crate::views::agent_chat::delivery::ActiveTurn;
-
-type Transcript = akort_client::Transcripts;
 
 #[cfg(test)]
 thread_local! {
-    /// Transcript items read while indexing turns.
+    /// Transcript rows read while looking for turns.
     pub(crate) static TURN_ITEMS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The latest turn named in each thread; the weak source tells a changed transcript from the indexed one.
-#[derive(Default)]
-struct TurnIndex {
-    source: Weak<Transcript>,
-    latest: HashMap<String, String>,
+/// The latest turn the loaded rows of `thread_id` name; a row without one does not end the running turn.
+fn latest_turn<'a>(snapshot: &'a StoreSnapshot, thread_id: &str) -> Option<&'a str> {
+    let read = || snapshot.transcript.thread(thread_id)?.latest_turn_id();
+    #[cfg(test)]
+    {
+        let (turn, cost) = akort_client::transcripts::measure(read);
+        TURN_ITEMS_READ.with(|count| count.set(count.get() + cost.rows_visited));
+        turn
+    }
+    #[cfg(not(test))]
+    {
+        read()
+    }
 }
 
-impl TurnIndex {
-    fn refresh(&mut self, transcript: &Arc<Transcript>) {
-        if std::ptr::eq(self.source.as_ptr(), Arc::as_ptr(transcript)) {
-            return;
-        }
-        let mut latest: HashMap<&str, &v1::TranscriptItem> = HashMap::new();
-        for item in transcript.values() {
-            #[cfg(test)]
-            TURN_ITEMS_READ.with(|count| count.set(count.get() + 1));
-            // An undelivered system notice names no turn and does not end the running one.
-            if item.turn_id.is_empty() {
-                continue;
-            }
-            let entry = latest.entry(&item.thread_id).or_insert(item);
-            if item.ordinal >= entry.ordinal {
-                *entry = item;
-            }
-        }
-        self.latest = latest
-            .into_iter()
-            .map(|(thread_id, item)| (thread_id.to_owned(), item.turn_id.clone()))
-            .collect();
-        self.source = Arc::downgrade(transcript);
-    }
+/// Rows kept from an earlier load can name a turn that is over by now.
+fn is_stale(snapshot: &StoreSnapshot, thread_id: &str) -> bool {
+    let window = snapshot.transcript.thread(thread_id);
+    window.is_some_and(|window| window.is_stale())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,13 +54,22 @@ impl Interests {
 
     /// Whether a live interest keeps the transcript of `thread_id` current in `snapshot`.
     fn follow(&self, snapshot: &StoreSnapshot, thread_id: &str) -> bool {
-        self.with(|interests| {
-            interests.iter().any(|(id, coverage)| {
-                coverage.thread_id == thread_id
-                    && interest_live_at_least(snapshot, id, coverage.generation)
+        !is_stale(snapshot, thread_id)
+            && self.with(|interests| {
+                interests.iter().any(|(id, coverage)| {
+                    coverage.thread_id == thread_id
+                        && interest_live_at_least(snapshot, id, coverage.generation)
+                })
             })
-        })
     }
+}
+
+/// One live interest that keeps a thread's transcript current.
+pub(super) struct LiveInterest {
+    pub(super) id: String,
+    pub(super) generation: u64,
+    pub(super) applied: u64,
+    pub(super) caught_up: bool,
 }
 
 /// The turn a message is meant for, checked against the store itself right before it is sent.
@@ -98,18 +92,17 @@ impl TurnFence {
             Some(AgentState::Waiting | AgentState::NeedsYou) => !self.was_running,
             _ => false,
         };
-        let mut index = TurnIndex::default();
-        same_state && self.interests.follow(latest, &self.thread_id) && {
-            index.refresh(&latest.transcript);
-            index.latest.get(&self.thread_id) == Some(&self.turn.turn_id)
-        }
+        same_state
+            && self.interests.follow(latest, &self.thread_id)
+            && latest_turn(latest, &self.thread_id) == Some(self.turn.turn_id.as_str())
     }
 }
 
 #[derive(Default)]
 pub(in crate::session) struct ThreadTurns {
-    index: RefCell<TurnIndex>,
     interests: Interests,
+    /// Pins by interest ID, kept apart from `interests`, which a fence can hold past the session.
+    pins: RefCell<HashMap<String, ThreadPin>>,
 }
 
 impl ThreadTurns {
@@ -118,34 +111,67 @@ impl ThreadTurns {
         snapshot: &StoreSnapshot,
         thread_id: &str,
     ) -> Option<String> {
-        let mut index = self.index.borrow_mut();
-        index.refresh(&snapshot.transcript);
-        index.latest.get(thread_id).cloned()
+        latest_turn(snapshot, thread_id).map(str::to_owned)
     }
 
-    /// Records that `interest_id`, just opened on the store behind `opened`, follows `thread_id`.
-    pub(in crate::session) fn cover(
+    /// Records that `interest_id`, just opened on `store`, follows `thread_id`, and pins that thread.
+    pub(in crate::session) fn cover(&self, store: &AkortStore, interest_id: &str, thread_id: &str) {
+        let opened = store.snapshot();
+        let generation = opened.interest(interest_id).map_or(0, |i| i.generation);
+        self.cover_from(store, interest_id, thread_id, generation);
+    }
+
+    /// `cover` for an interest whose `generation` is known.
+    pub(super) fn cover_from(
         &self,
-        opened: &StoreSnapshot,
+        store: &AkortStore,
         interest_id: &str,
         thread_id: &str,
+        generation: u64,
     ) {
-        let generation = opened.interest(interest_id).map_or(0, |i| i.generation);
+        let pin = store.pin_thread(thread_id);
+        let replaced = self.pins.borrow_mut().insert(interest_id.to_owned(), pin);
         let coverage = Coverage {
             thread_id: thread_id.to_owned(),
             generation,
         };
         self.interests
             .with(|interests| interests.insert(interest_id.to_owned(), coverage));
+        drop(replaced);
     }
 
     pub(in crate::session) fn uncover(&self, interest_id: &str) {
         self.interests
             .with(|interests| interests.remove(interest_id));
+        self.pins.borrow_mut().remove(interest_id);
     }
 
     pub(in crate::session) fn is_current(&self, snapshot: &StoreSnapshot, thread_id: &str) -> bool {
         self.interests.follow(snapshot, thread_id)
+    }
+
+    pub(super) fn live_interests(
+        &self,
+        snapshot: &StoreSnapshot,
+        thread_id: &str,
+    ) -> Vec<LiveInterest> {
+        self.interests.with(|interests| {
+            let covering = interests
+                .iter()
+                .filter(|(_, coverage)| coverage.thread_id == thread_id);
+            covering
+                .filter(|(id, c)| interest_live_at_least(snapshot, id, c.generation))
+                .filter_map(|(id, _)| {
+                    let status = snapshot.interest(id)?;
+                    Some(LiveInterest {
+                        id: id.clone(),
+                        generation: status.generation,
+                        applied: status.applied_cursor?,
+                        caught_up: status.caught_up,
+                    })
+                })
+                .collect()
+        })
     }
 
     pub(super) fn fence(&self, turn: &ActiveTurn, thread_id: &str, was_running: bool) -> TurnFence {
@@ -170,3 +196,7 @@ impl ThreadTurns {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "turns_tests.rs"]
+mod tests;

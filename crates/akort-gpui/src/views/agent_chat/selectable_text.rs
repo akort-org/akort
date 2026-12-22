@@ -1,20 +1,23 @@
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
 use akort_proto::{MAX_CITATION_CONTEXT_BYTES, MAX_CITATION_QUOTED_TEXT_BYTES};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Bounds, ClickEvent, CursorStyle, DispatchPhase, Element, ElementId, FontWeight, Global,
+    App, Bounds, ClickEvent, CursorStyle, DispatchPhase, Element, ElementId, Entity, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, StatefulInteractiveElement, Styled, StyledText, TextLayout, Window, fill, point, px,
-    size,
+    Point, StatefulInteractiveElement, Styled, StyledText, TextLayout, Window, canvas, fill, point,
+    px, size,
 };
 
 use crate::components;
 use crate::text_input::clamp_utf8_boundary;
 use crate::theme;
 use crate::v1;
+use crate::views::chat_view::registry;
+use crate::views::chat_view::{ChatView, RowId};
 
 const CONTEXT_CHAR_WINDOW: usize = 64;
 
@@ -48,34 +51,56 @@ impl ActiveAssistantSelection {
     }
 }
 
-#[derive(Default, Debug, Clone)]
-pub struct AssistantSelectionState {
-    pub active: Option<ActiveAssistantSelection>,
+/// The one selection there is, in whichever conversation holds it.
+pub fn active_selection(cx: &App) -> Option<ActiveAssistantSelection> {
+    registry::active_selection(cx).map(|(_, selection)| selection)
 }
 
-impl Global for AssistantSelectionState {}
-
-impl AssistantSelectionState {
-    pub fn selected_range(&self) -> Option<Range<usize>> {
-        self.active.as_ref()?.selected_range()
-    }
-
-    pub fn selected_text(&self) -> Option<String> {
-        self.active.as_ref()?.selected_text()
-    }
+/// Selects in the conversation of the selection's thread that was opened last; false when none is open.
+pub fn select_in_thread(selection: ActiveAssistantSelection, cx: &mut App) -> bool {
+    let views = registry::views_of(&selection.thread_id, cx);
+    let Some(view) = views.first() else {
+        return false;
+    };
+    select_in(view, Some(selection), cx);
+    true
 }
 
 pub fn clear_selection(cx: &mut App) {
-    if cx.has_global::<AssistantSelectionState>() {
-        cx.global_mut::<AssistantSelectionState>().active = None;
+    if let Some((view, _)) = registry::active_selection(cx) {
+        select_in(&view, None, cx);
     }
 }
 
+/// Replaces the selection of `view`; one that another conversation held is gone.
+fn select_in(view: &Entity<ChatView>, selection: Option<ActiveAssistantSelection>, cx: &mut App) {
+    let held = registry::active_selection(cx);
+    let changes_pill = |old: &ActiveAssistantSelection| {
+        selection.as_ref().is_none_or(|new| {
+            new.source_item_id != old.source_item_id
+                || new.selected_range().is_some() != old.selected_range().is_some()
+        })
+    };
+    let next_row = selection
+        .as_ref()
+        .filter(|_| held.as_ref().is_none_or(|(_, old)| changes_pill(old)))
+        .map(row_of);
+    if let Some((held, old)) = held.filter(|(_, old)| changes_pill(old)) {
+        held.read(cx).remeasure_row(&row_of(&old));
+    }
+    registry::select(view, selection, cx);
+    if let Some(row) = next_row {
+        view.read(cx).remeasure_row(&row);
+    }
+}
+
+/// The row that shows the quote pill, which is taller than the title it stands beside.
+fn row_of(selection: &ActiveAssistantSelection) -> RowId {
+    RowId::Item(selection.source_item_id.clone().into())
+}
+
 pub fn copy_active_selection(cx: &mut App) -> bool {
-    let Some(text) = cx
-        .try_global::<AssistantSelectionState>()
-        .and_then(AssistantSelectionState::selected_text)
-    else {
+    let Some(text) = active_selection(cx).and_then(|selection| selection.selected_text()) else {
         return false;
     };
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
@@ -170,16 +195,19 @@ pub fn link_at_offset(links: &[(Range<usize>, String)], offset: usize) -> Option
         .map(|(_, target)| target.as_str())
 }
 
-pub struct SelectableText {
+pub(crate) struct SelectableText {
     id: ElementId,
     template: Arc<ActiveAssistantSelection>,
     styled: StyledText,
     link_ranges: Arc<[(Range<usize>, String)]>,
     on_link_click: Option<LinkClickHandler>,
+    view: Entity<ChatView>,
 }
 
 impl SelectableText {
-    pub fn new(
+    /// `view` is the conversation the text belongs to; it keeps the selection.
+    pub(crate) fn new(
+        view: &Entity<ChatView>,
         id: impl Into<ElementId>,
         thread_id: impl Into<String>,
         source_item_id: impl Into<String>,
@@ -201,10 +229,11 @@ impl SelectableText {
             styled,
             link_ranges: Arc::from([]),
             on_link_click: None,
+            view: view.clone(),
         }
     }
 
-    pub fn with_links(
+    pub(crate) fn with_links(
         mut self,
         link_ranges: Vec<(Range<usize>, String)>,
         on_link_click: impl Fn(&str, &mut Window, &mut App) + 'static,
@@ -220,8 +249,13 @@ fn resolved_offset(layout: &TextLayout, text: &str, pos: Point<Pixels>) -> usize
     clamp_utf8_boundary(text, raw)
 }
 
-fn apply_mouse_down(tpl: &ActiveAssistantSelection, ev: &MouseDownEvent, idx: usize, cx: &mut App) {
-    let state = cx.default_global::<AssistantSelectionState>();
+fn apply_mouse_down(
+    view: &Entity<ChatView>,
+    tpl: &ActiveAssistantSelection,
+    ev: &MouseDownEvent,
+    idx: usize,
+    cx: &mut App,
+) {
     let (anchor, head, dragging) = if ev.click_count >= 2 {
         let r = if ev.click_count >= 3 {
             line_range_at(&tpl.full_text, idx)
@@ -230,7 +264,7 @@ fn apply_mouse_down(tpl: &ActiveAssistantSelection, ev: &MouseDownEvent, idx: us
         };
         (r.start, r.end, false)
     } else if ev.modifiers.shift
-        && let Some(cur) = state.active.as_ref().filter(|s| tpl.same_block(s))
+        && let Some(cur) = view.read(cx).selection().filter(|s| tpl.same_block(s))
     {
         (cur.anchor_offset, idx, true)
     } else {
@@ -238,7 +272,65 @@ fn apply_mouse_down(tpl: &ActiveAssistantSelection, ev: &MouseDownEvent, idx: us
     };
     let mut next = tpl.clone();
     (next.anchor_offset, next.head_offset, next.dragging) = (anchor, head, dragging);
-    state.active = Some(next);
+    select_in(view, Some(next), cx);
+}
+
+/// The selection of `view` while the mouse still extends it.
+fn dragged(view: &Entity<ChatView>, cx: &App) -> Option<ActiveAssistantSelection> {
+    view.read(cx).selection().filter(|s| s.dragging).cloned()
+}
+
+/// Ends a drag; returns the offset of one that selected nothing, which was a click.
+fn end_drag(
+    view: &Entity<ChatView>,
+    mut selection: ActiveAssistantSelection,
+    cx: &mut App,
+) -> Option<usize> {
+    let click = selection.anchor_offset == selection.head_offset;
+    let offset = click.then_some(selection.anchor_offset);
+    selection.dragging = false;
+    select_in(view, (!click).then_some(selection), cx);
+    offset
+}
+
+/// Carries on a drag whose text was scrolled away: its row is not drawn, so nothing else hears the mouse.
+pub(crate) fn track_drag(view: Entity<ChatView>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, (), window, _| {
+            let current = window.current_view();
+            let moved = view.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, ph, _, cx| {
+                if ph != DispatchPhase::Bubble {
+                    return;
+                }
+                let Some(mut selection) = dragged(&moved, cx) else {
+                    return;
+                };
+                let head = match moved.read(cx).side_of_row(&row_of(&selection)) {
+                    Some(Ordering::Less) => selection.full_text.len(),
+                    Some(Ordering::Greater) => 0,
+                    Some(Ordering::Equal) | None => return,
+                };
+                if selection.head_offset != head {
+                    selection.head_offset = head;
+                    select_in(&moved, Some(selection), cx);
+                    cx.notify(current);
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, ph, _, cx| {
+                if ph == DispatchPhase::Bubble
+                    && ev.button == MouseButton::Left
+                    && let Some(selection) = dragged(&view, cx)
+                {
+                    end_drag(&view, selection, cx);
+                    cx.notify(current);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 fn paint_selection_quads(text_layout: &TextLayout, range: Range<usize>, window: &mut Window) {
@@ -343,9 +435,10 @@ impl Element for SelectableText {
         };
         window.set_cursor_style(cursor, hitbox);
         let _ = layout.paint_background(window, cx);
-        if let Some(range) = cx
-            .try_global::<AssistantSelectionState>()
-            .and_then(|s| s.active.as_ref())
+        if let Some(range) = self
+            .view
+            .read(cx)
+            .selection()
             .filter(|s| self.template.same_block(s))
             .and_then(ActiveAssistantSelection::selected_range)
         {
@@ -353,57 +446,38 @@ impl Element for SelectableText {
         }
         let _ = layout.paint_foreground(window, cx);
 
-        let view = window.current_view();
+        let current = window.current_view();
         let (hb, d_lay, d_t) = (hitbox.clone(), layout.clone(), self.template.clone());
+        let d_view = self.view.clone();
         window.on_mouse_event(move |ev: &MouseDownEvent, ph, w, cx| {
             if ph == DispatchPhase::Bubble && ev.button == MouseButton::Left && hb.is_hovered(w) {
-                apply_mouse_down(
-                    &d_t,
-                    ev,
-                    resolved_offset(&d_lay, &d_t.full_text, ev.position),
-                    cx,
-                );
-                cx.notify(view);
+                let offset = resolved_offset(&d_lay, &d_t.full_text, ev.position);
+                apply_mouse_down(&d_view, &d_t, ev, offset, cx);
+                cx.notify(current);
             }
         });
-        let (m_lay, m_t) = (layout, self.template.clone());
+        let (m_lay, m_t, m_view) = (layout, self.template.clone(), self.view.clone());
         window.on_mouse_event(move |ev: &MouseMoveEvent, ph, _, cx| {
             if ph == DispatchPhase::Bubble
-                && cx.has_global::<AssistantSelectionState>()
-                && let Some(a) = cx
-                    .global_mut::<AssistantSelectionState>()
-                    .active
-                    .as_mut()
-                    .filter(|s| s.dragging && m_t.same_block(s))
+                && let Some(mut selection) = dragged(&m_view, cx).filter(|s| m_t.same_block(s))
             {
                 let idx = resolved_offset(&m_lay, &m_t.full_text, ev.position);
-                if a.head_offset != idx {
-                    a.head_offset = idx;
-                    cx.notify(view);
+                if selection.head_offset != idx {
+                    selection.head_offset = idx;
+                    select_in(&m_view, Some(selection), cx);
+                    cx.notify(current);
                 }
             }
         });
-        let (u_hb, u_t) = (hitbox.clone(), self.template.clone());
+        let (u_hb, u_t, u_view) = (hitbox.clone(), self.template.clone(), self.view.clone());
         let (u_links, u_cb) = (self.link_ranges.clone(), self.on_link_click.clone());
         window.on_mouse_event(move |ev: &MouseUpEvent, ph, w, cx| {
             if ph == DispatchPhase::Bubble
                 && ev.button == MouseButton::Left
-                && cx.has_global::<AssistantSelectionState>()
+                && let Some(selection) = dragged(&u_view, cx).filter(|s| u_t.same_block(s))
             {
-                let mut click_offset = None;
-                let st = cx.global_mut::<AssistantSelectionState>();
-                if let Some(a) = st
-                    .active
-                    .as_mut()
-                    .filter(|s| s.dragging && u_t.same_block(s))
-                {
-                    a.dragging = false;
-                    if a.anchor_offset == a.head_offset {
-                        click_offset = Some(a.anchor_offset);
-                        st.active = None;
-                    }
-                    cx.notify(view);
-                }
+                let click_offset = end_drag(&u_view, selection, cx);
+                cx.notify(current);
                 if let Some(offset) = click_offset
                     && u_hb.is_hovered(w)
                     && let Some(target) = link_at_offset(&u_links, offset)

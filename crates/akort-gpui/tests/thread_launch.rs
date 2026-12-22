@@ -147,7 +147,7 @@ fn a_failed_launch_never_lands_in_another_projects_popover(cx: &mut TestAppConte
     const OTHER: &str = "project-other";
     let (session, mut vcx) = open_home(cx, false, |s| {
         ghost(s);
-        s.projects.push(project(OTHER, "Other"));
+        Arc::make_mut(&mut s.projects).push(project(OTHER, "Other"));
     });
     let open = |vcx: &mut VisualTestContext, id: &str| {
         session.update(vcx, |s, cx| {

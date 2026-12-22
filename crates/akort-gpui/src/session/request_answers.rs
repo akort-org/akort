@@ -1,5 +1,7 @@
 //! Answers to owner requests: one in flight per request, settled only by a receipt or the host's own row.
 
+#[cfg(test)]
+mod count_tests;
 mod host;
 
 use std::collections::HashMap;
@@ -146,6 +148,17 @@ impl DesktopSession {
             })
             .filter(|request| request.resolution.is_none())
             .collect()
+    }
+
+    /// How many requests the store still has open, but the host is known to have settled.
+    pub(crate) fn requests_settled_at_host(&self) -> usize {
+        let is_open = |id| {
+            let cached = self.snapshot.requests.get(id);
+            cached.is_some_and(|request| request.resolution.is_none())
+        };
+        let read = self.request_answers.host_rows.iter();
+        read.filter(|(id, row)| row.resolution.is_some() && is_open(id.as_str()))
+            .count()
     }
 
     fn keep_host_row(&mut self, request_id: &str, row: v1::OwnerRequest) {
@@ -455,13 +468,17 @@ impl DesktopSession {
         }
     }
 
-    fn drop_caught_up_rows(&mut self) {
+    fn drop_caught_up_rows(&mut self, cx: &mut Context<Self>) {
         let cached = &self.snapshot.requests;
+        let kept = self.request_answers.host_rows.len();
         self.request_answers.host_rows.retain(|id, row| {
             cached.get(id).is_none_or(|cached| {
                 cached.resolution.is_none() && revision(cached) < revision(row)
             })
         });
+        if self.request_answers.host_rows.len() != kept {
+            cx.notify();
+        }
     }
 
     /// Asks again about every unconfirmed answer once the host is reachable again.
@@ -484,7 +501,7 @@ impl DesktopSession {
 
     /// Closes every tracked answer whose request now carries a resolution, and says what it was.
     pub(super) fn settle_resolved_answers(&mut self, cx: &mut Context<Self>) {
-        self.drop_caught_up_rows();
+        self.drop_caught_up_rows(cx);
         self.recheck_after_reconnect(cx);
         let resolved: Vec<_> = self
             .request_answers

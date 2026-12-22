@@ -111,9 +111,7 @@ fn render_item_groups(
                                 "Select all",
                             ))
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                if let Some(set) =
-                                    ui_state().lock().deselected_items.get_mut(&all_mid)
-                                {
+                                if let Some(set) = ui_state(cx).deselected_items.get_mut(&all_mid) {
                                     for id in &all_ids {
                                         set.remove(id);
                                     }
@@ -138,7 +136,7 @@ fn render_item_groups(
                                 "None",
                             ))
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                let mut st = ui_state().lock();
+                                let st = ui_state(cx);
                                 let set = st.deselected_items.entry(none_mid.clone()).or_default();
                                 set.extend(none_ids.iter().cloned());
                                 cx.notify();
@@ -216,7 +214,7 @@ fn render_item_groups(
                     .cursor_pointer()
                     .child(checkbox_box(checked))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        let mut st = ui_state().lock();
+                        let st = ui_state(cx);
                         let set = st.deselected_items.entry(mid.clone()).or_default();
                         if !set.remove(&iid) {
                             set.insert(iid.clone());
@@ -269,8 +267,7 @@ pub(super) fn render_manifest_detail(
     let (status_label, status_bg, status_fg) = import_status_presentation(manifest.status);
     let source_ref = manifest.source_ref.clone().unwrap_or_default();
     let counts = summarize_import_preview(manifest, &items);
-    let deselected = ui_state()
-        .lock()
+    let deselected = ui_state(cx)
         .deselected_items
         .get(&manifest_id)
         .cloned()
@@ -298,7 +295,7 @@ pub(super) fn render_manifest_detail(
                         .id(SharedString::from(format!("import-policy-{}", p as i32)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            ui_state().lock().duplicate_policy = p;
+                            ui_state(cx).duplicate_policy = p;
                             cx.notify();
                         }))
                 }),
@@ -322,7 +319,7 @@ pub(super) fn render_manifest_detail(
                 components::primary_button("import-wizard-stage", "Stage import").on_click(
                     cx.listener(move |session, _: &ClickEvent, _, cx| {
                         let (policy, desel) = {
-                            let st = ui_state().lock();
+                            let st = ui_state(cx);
                             (
                                 st.duplicate_policy,
                                 st.deselected_items.get(&stage_mid).cloned(),

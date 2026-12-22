@@ -2,41 +2,114 @@
 
 use std::collections::BTreeMap;
 
+use akort_client::{StoreSnapshot, ThreadSummary, ThreadWindow};
+
 use super::*;
 use crate::session::resolve_agent_route_view;
-use crate::views::grid::transcript_item_line;
 
 static FACTS: LazyLock<Mutex<Option<FactsCache>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Snapshot rows folded per agent.
+/// What a card says about its agent's thread. The Tree draws again when this changes.
+#[derive(Clone)]
+pub(crate) struct ThreadFacts {
+    window: Option<Arc<ThreadWindow>>,
+    /// Read only for what the loaded rows do not say.
+    summary: Option<ThreadSummary>,
+}
+
+impl ThreadFacts {
+    pub(crate) fn of(snapshot: &StoreSnapshot, thread_id: &str) -> Self {
+        let window = snapshot.transcript.thread(thread_id).cloned();
+        let says_all = window
+            .as_ref()
+            .is_some_and(|window| window.latest_at().is_some() && window.latest_line().is_some());
+        let summary = (!says_all)
+            .then(|| snapshot.thread_summaries.get(thread_id).cloned())
+            .flatten();
+        Self { window, summary }
+    }
+
+    fn latest_at(&self) -> Option<i64> {
+        let loaded = self.window.as_ref().and_then(|window| window.latest_at());
+        loaded
+            .or_else(|| self.summary.as_ref()?.latest_at())
+            .map(|at| at.seconds)
+    }
+
+    /// The first line with text of the latest row that has one.
+    fn latest_line(&self) -> Option<String> {
+        let loaded = self.window.as_ref().and_then(|window| window.latest_line());
+        let line = loaded.or_else(|| self.summary.as_ref()?.latest_line())?;
+        let first = line.lines().map(str::trim).find(|line| !line.is_empty());
+        first.map(str::to_owned)
+    }
+}
+
+impl PartialEq for ThreadFacts {
+    fn eq(&self, other: &Self) -> bool {
+        let same_window = match (&self.window, &other.window) {
+            (Some(one), Some(two)) => Arc::ptr_eq(one, two),
+            (None, None) => true,
+            _ => false,
+        };
+        same_window && self.summary == other.summary
+    }
+}
+
+/// The facts of every agent below `roots`, folded cards included, in agent order.
+pub(crate) fn thread_facts_below(snapshot: &StoreSnapshot, roots: &[&str]) -> Vec<ThreadFacts> {
+    let mut is_below: HashMap<&str, bool> = HashMap::new();
+    let mut facts = Vec::new();
+    for (id, agent) in snapshot.agents.iter() {
+        let mut path = Vec::new();
+        let mut on_path = HashSet::new();
+        let mut cursor = Some(id.as_str());
+        let below = loop {
+            let Some(at) = cursor.filter(|at| on_path.insert(*at)) else {
+                break false;
+            };
+            if let Some(known) = is_below.get(at) {
+                break *known;
+            }
+            path.push(at);
+            if roots.contains(&at) {
+                break true;
+            }
+            cursor = snapshot
+                .agents
+                .get(at)
+                .and_then(|agent| agent.parent_id.as_deref());
+        };
+        is_below.extend(path.into_iter().map(|at| (at, below)));
+        if below {
+            facts.push(ThreadFacts::of(snapshot, &agent.thread_id));
+        }
+    }
+    facts
+}
+
+/// Agent and usage rows folded per agent.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct AgentFacts {
     team_size: usize,
     team_done: usize,
     team_running: usize,
     tokens: u64,
-    last_active_at: Option<i64>,
-    latest_line: Option<(u64, String)>,
+    last_used_at: Option<i64>,
 }
 
 struct FactsCache {
     agents: Arc<BTreeMap<String, v1::Agent>>,
-    transcript: Arc<akort_client::Transcripts>,
     usage: Arc<BTreeMap<String, v1::UsageSample>>,
     facts: Arc<HashMap<String, AgentFacts>>,
 }
 
 fn build_facts(
     agents: &BTreeMap<String, v1::Agent>,
-    transcript: &akort_client::Transcripts,
     usage: &BTreeMap<String, v1::UsageSample>,
 ) -> HashMap<String, AgentFacts> {
     let mut facts: HashMap<String, AgentFacts> = HashMap::new();
-    let mut by_thread: HashMap<&str, &str> = HashMap::new();
     for (id, agent) in agents {
-        if !agent.thread_id.is_empty() {
-            by_thread.insert(&agent.thread_id, id);
-        }
         let state = AgentState::from_wire(agent.state);
         let mut seen: HashSet<&str> = HashSet::from([id.as_str()]);
         let mut parent = agent.parent_id.as_deref();
@@ -55,28 +128,9 @@ fn build_facts(
             .saturating_add(sample.input_tokens)
             .saturating_add(sample.cached_tokens)
             .saturating_add(sample.output_tokens);
-        entry.last_active_at = entry
-            .last_active_at
+        entry.last_used_at = entry
+            .last_used_at
             .max(sample.occurred_at.as_ref().map(|at| at.seconds));
-    }
-    for item in transcript.values() {
-        let Some(agent_id) = by_thread.get(item.thread_id.as_str()) else {
-            continue;
-        };
-        let entry = facts.entry((*agent_id).to_owned()).or_default();
-        entry.last_active_at = entry
-            .last_active_at
-            .max(item.occurred_at.as_ref().map(|at| at.seconds));
-        let newer = entry
-            .latest_line
-            .as_ref()
-            .is_none_or(|(ordinal, _)| item.ordinal >= *ordinal);
-        if newer && let Some(line) = transcript_item_line(item) {
-            let first = line.lines().map(str::trim).find(|l| !l.is_empty());
-            if let Some(first) = first {
-                entry.latest_line = Some((item.ordinal, first.to_owned()));
-            }
-        }
     }
     facts
 }
@@ -86,23 +140,39 @@ fn facts_for(session: &DesktopSession) -> Arc<HashMap<String, AgentFacts>> {
     let mut cache = FACTS.lock();
     if let Some(hit) = cache.as_ref()
         && Arc::ptr_eq(&hit.agents, &snapshot.agents)
-        && Arc::ptr_eq(&hit.transcript, &snapshot.transcript)
         && Arc::ptr_eq(&hit.usage, &snapshot.usage_samples)
     {
         return Arc::clone(&hit.facts);
     }
-    let facts = Arc::new(build_facts(
-        &snapshot.agents,
-        &snapshot.transcript,
-        &snapshot.usage_samples,
-    ));
+    let facts = Arc::new(build_facts(&snapshot.agents, &snapshot.usage_samples));
     *cache = Some(FactsCache {
         agents: Arc::clone(&snapshot.agents),
-        transcript: Arc::clone(&snapshot.transcript),
         usage: Arc::clone(&snapshot.usage_samples),
         facts: Arc::clone(&facts),
     });
     facts
+}
+
+/// When the thread last saw a message, and its latest line.
+fn thread_activity(session: &DesktopSession, thread_id: &str) -> (Option<i64>, Option<String>) {
+    if thread_id.is_empty() {
+        return (None, None);
+    }
+    let read = || {
+        let facts = ThreadFacts::of(&session.snapshot, thread_id);
+        (facts.latest_at(), facts.latest_line())
+    };
+    #[cfg(test)]
+    {
+        use crate::views::scale_counters::{Surface, visited};
+        let (activity, cost) = akort_client::transcripts::measure(read);
+        visited(Surface::Tree, cost.rows_visited);
+        activity
+    }
+    #[cfg(not(test))]
+    {
+        read()
+    }
 }
 
 pub(super) struct AgentDisplay {
@@ -136,19 +206,29 @@ pub(super) fn agent_display(
         .get(agent_id)
         .cloned()
         .unwrap_or_default();
+    let (last_active_at, latest_line) = thread_activity(session, &agent.thread_id);
     let role = role_label(&agent.role_key);
     let wave = latest_wave(session, agent_id);
     let route = resolve_agent_route_view(&session.snapshot, agent_id);
 
     AgentDisplay {
         title: agent.title.clone(),
-        summary: agent_task(agent_id, agent, session, &facts, wave.is_some(), compact)
-            .unwrap_or_else(|| role.clone()),
+        summary: agent_task(
+            agent_id,
+            agent,
+            session,
+            &facts,
+            latest_line,
+            wave.is_some(),
+            compact,
+        )
+        .unwrap_or_else(|| role.clone()),
         role,
         model: (!route.model_key.is_empty()).then_some(route.display_pill),
         tokens: (facts.tokens > 0).then(|| compact_tokens(facts.tokens)),
         age: facts
-            .last_active_at
+            .last_used_at
+            .max(last_active_at)
             .and_then(|at| age_label(at, chrono::Utc::now().timestamp())),
         progress: match wave {
             Some(w) if w.required_count > 0 => {
@@ -165,6 +245,7 @@ fn agent_task(
     agent: &v1::Agent,
     session: &DesktopSession,
     facts: &AgentFacts,
+    latest_line: Option<String>,
     has_wave: bool,
     compact: bool,
 ) -> Option<String> {
@@ -200,8 +281,8 @@ fn agent_task(
     if let Some(title) = planned {
         return Some(title.to_owned());
     }
-    if let Some((_, line)) = &facts.latest_line {
-        return Some(line.clone());
+    if latest_line.is_some() {
+        return latest_line;
     }
     (facts.team_size > 0).then(|| {
         let noun = if facts.team_size == 1 {
@@ -345,13 +426,44 @@ mod tests {
                 ..Default::default()
             },
         )]);
-        let facts = build_facts(&agents, &Default::default(), &usage);
+        let facts = build_facts(&agents, &usage);
         assert_eq!((facts["root"].team_size, facts["root"].team_done), (2, 1));
         assert_eq!(facts["root"].team_running, 1);
         assert_eq!(facts["lead"].tokens, 3_500);
-        assert_eq!(facts["lead"].last_active_at, Some(0));
+        assert_eq!(facts["lead"].last_used_at, Some(0));
         assert_eq!(facts["a"].team_size, 1);
         assert!(!facts.contains_key("worker"));
+    }
+
+    #[test]
+    fn a_thread_that_is_not_loaded_keeps_its_latest_line_and_time() {
+        let row = |ordinal, text: &str, seconds| v1::TranscriptItem {
+            thread_id: "thread".to_owned(),
+            ordinal,
+            occurred_at: chrono::DateTime::from_timestamp(seconds, 0)
+                .map(akort_proto::utc_to_timestamp),
+            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                text: text.to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut snapshot = StoreSnapshot {
+            transcript: Arc::new(akort_client::Transcripts::from_iter([
+                ("a".to_owned(), row(1, "\n  Ran the tests\nAll green", 9)),
+                ("b".to_owned(), row(2, "  ", 5)),
+            ])),
+            ..Default::default()
+        };
+        let read = |snapshot: &StoreSnapshot| {
+            let facts = ThreadFacts::of(snapshot, "thread");
+            (facts.latest_at(), facts.latest_line())
+        };
+        let expected = (Some(9), Some("Ran the tests".to_owned()));
+        assert_eq!(read(&snapshot), expected);
+        crate::views::scale_support::summarize_threads(&mut snapshot);
+        snapshot.transcript = Arc::default();
+        assert_eq!(read(&snapshot), expected);
     }
 
     #[test]

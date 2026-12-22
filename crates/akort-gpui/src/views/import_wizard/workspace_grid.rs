@@ -38,7 +38,7 @@ fn render_top_bar(
     let filter_input = workspace_filter_input(discovered, cx);
     let query = filter_input.read(cx).text().trim().to_ascii_lowercase();
     let open_input = filter_input.clone();
-    let unpreviewed = unpreviewed_local_sources(session);
+    let unpreviewed = unpreviewed_local_sources(session, cx);
 
     let mut bar = div()
         .flex()
@@ -148,18 +148,18 @@ pub fn render_workspace_picker(
     cx: &mut Context<DesktopSession>,
 ) -> (AnyElement, WorkspacePickerSummary) {
     let bump = layout.type_bump;
-    bind_session_scope(cx.entity_id());
+    bind_session_scope(cx.entity_id(), cx);
     ensure_initial_hydration(session, cx);
     ensure_discovery_scan(cx);
 
-    let workspaces = discover_workspaces_from_session(session);
-    ensure_session_selection(session, &workspaces);
-    let summary = summarize_workspaces(session, &workspaces);
+    let workspaces = discover_workspaces_from_session(session, cx);
+    ensure_session_selection(session, &workspaces, cx);
+    let summary = summarize_workspaces(session, &workspaces, cx);
     let now_ms = reference_now_ms(session);
 
     let (top_bar, query) = render_top_bar(session, summary.total_discovered, bump, cx);
     let (active_bucket, selected_paths, keep_older) = {
-        let st = ui_state().lock();
+        let st = ui_state(cx);
         (
             st.active_bucket,
             st.selected_paths.clone(),
@@ -231,7 +231,7 @@ pub fn render_workspace_picker(
                 .child(
                     bulk_btn("workspace-picker-select-all", "All", TEXT_BODY, bump).on_click(
                         cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            let mut st = ui_state().lock();
+                            let st = ui_state(cx);
                             st.selected_paths.extend(all_paths.iter().cloned());
                             st.selection_initialized = true;
                             cx.notify();
@@ -241,7 +241,7 @@ pub fn render_workspace_picker(
                 .child(
                     bulk_btn("workspace-picker-select-none", "None", TEXT_MUTED, bump).on_click(
                         cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            let mut st = ui_state().lock();
+                            let st = ui_state(cx);
                             for p in &none_paths {
                                 st.selected_paths.remove(p);
                             }
@@ -386,7 +386,7 @@ pub fn render_workspace_picker(
                     components::mono(
                         theme::size::MONO_COUNTER + bump,
                         TEXT_TERTIARY,
-                        if !session.is_shadow() && scan_pending() {
+                        if !session.is_shadow() && scan_pending(cx) {
                             format!("{} discovered · {SCANNING_COPY}", summary.total_discovered)
                         } else {
                             format!("{} total discovered", summary.total_discovered)

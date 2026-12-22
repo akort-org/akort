@@ -13,21 +13,28 @@ use crate::theme;
 use crate::views::shortcuts::chord;
 
 use super::ShellUiState;
-use super::page_header::{PageExit, PageHeader};
+use super::models::header::{HeaderContent, HeaderModel};
+use super::page_header::PageExit;
 use super::thread_header::{render_thread_controls, render_thread_title};
 
 /// The panel toggle acts only where a landscape thread shows a Control Panel.
 pub(super) fn panel_toggle_available(session: &DesktopSession, layout: &LayoutRects) -> bool {
-    layout.mode != LayoutMode::Portrait && !session.full_page_open()
+    panel_toggle_shown(session.full_page_open(), layout)
+}
+
+pub(super) fn panel_toggle_shown(full_page_open: bool, layout: &LayoutRects) -> bool {
+    layout.mode != LayoutMode::Portrait && !full_page_open
 }
 
 pub(super) fn render_chrome(
-    session: &DesktopSession,
+    model: &HeaderModel,
     layout: &LayoutRects,
     chrome_rect: Rect,
     shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Header);
     let bump = layout.type_bump;
     let mut left = div()
         .debug_selector(|| "chrome-left".to_owned())
@@ -42,16 +49,12 @@ pub(super) fn render_chrome(
     if layout.mode == LayoutMode::Portrait {
         left = left
             .child(
-                components::icon_button(
-                    "portrait-drawer-toggle",
-                    "panel-left",
-                    session.drawer_open,
-                )
-                .tooltip(components::tooltip_with_shortcut(
-                    "Toggle sidebar",
-                    chord("B"),
-                ))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_drawer(cx))),
+                components::icon_button("portrait-drawer-toggle", "panel-left", model.drawer_open)
+                    .tooltip(components::tooltip_with_shortcut(
+                        "Toggle sidebar",
+                        chord("B"),
+                    ))
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_drawer(cx))),
             )
             .child(
                 div()
@@ -73,25 +76,27 @@ pub(super) fn render_chrome(
         );
     }
 
-    let (left, right) = if let Some(page) = PageHeader::for_session(session) {
-        let title = components::text(theme::size::HEADING + bump, theme::INK, page.title)
-            .font_weight(FontWeight::SEMIBOLD)
-            .truncate();
-        (
-            left.child(title),
-            page.exit.map(|exit| render_page_exit(exit, cx)),
-        )
-    } else {
-        (
-            left.child(render_thread_title(session, layout, chrome_rect.w, cx)),
+    let (left, right) = match &model.content {
+        HeaderContent::Page(page) => {
+            let title = components::text(theme::size::HEADING + bump, theme::INK, page.title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate();
+            let exit = page.exit.as_ref();
+            (
+                left.child(title),
+                exit.map(|exit| render_page_exit(exit, cx)),
+            )
+        }
+        HeaderContent::Thread(thread) => (
+            left.child(render_thread_title(thread, layout, chrome_rect.w, cx)),
             Some(render_thread_controls(
-                session,
+                thread,
                 layout,
                 chrome_rect.w,
                 shell_ui,
                 cx,
             )),
-        )
+        ),
     };
     div()
         .flex()
@@ -109,7 +114,7 @@ pub(super) fn render_chrome(
         .into_any_element()
 }
 
-fn render_page_exit(exit: PageExit, cx: &mut Context<DesktopSession>) -> AnyElement {
+fn render_page_exit(exit: &PageExit, cx: &mut Context<DesktopSession>) -> AnyElement {
     components::ghost_button(exit.id, exit.label)
         .flex_row_reverse()
         .child(components::icon(exit.icon, 13.0, theme::MUTED))

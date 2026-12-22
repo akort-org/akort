@@ -1,6 +1,7 @@
 //! View seam: each surface renders inside `Entity<DesktopSession>::update`, so `cx.listener` mutates the shared session directly.
 
 pub mod agent_chat;
+pub(crate) mod chat_view;
 pub mod coordinator;
 pub mod design_inspector;
 pub mod details;
@@ -9,6 +10,7 @@ pub mod environments;
 pub mod grid;
 pub mod home;
 pub mod import_wizard;
+pub(crate) mod mission_lookup;
 pub mod needs_you;
 pub mod onboarding;
 pub mod overlays;
@@ -16,7 +18,14 @@ pub mod plan;
 pub mod popout;
 pub mod project_settings;
 pub mod prs;
+pub mod repaint;
 pub mod routing;
+#[cfg(test)]
+pub(crate) mod scale_counters;
+#[cfg(test)]
+pub(crate) mod scale_support;
+#[cfg(test)]
+mod scale_tests;
 pub(crate) mod scan_slot;
 pub mod schedules;
 pub mod settings;

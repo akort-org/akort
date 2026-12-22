@@ -1,0 +1,198 @@
+//! Deterministic boards the capture harness opens by view stem.
+
+use akort_client::shadow::atlas::{AGENT_MAP_VIEW, PR_248, THREAD_MAP_VIEW};
+
+use super::{
+    AgentTarget, ContextMenuState, DesktopSession, DetailsSubView, EnvTab, ManagementView,
+    OnboardingStep, PanelTab, PlanSubView, PrSubTab, RemoteConnectMode, RoutingTab, VIEW_STEMS,
+};
+
+impl DesktopSession {
+    // ---- deterministic boards -------------------------------------------
+
+    /// Configures the exact board state for a capture stem; unknown stems are rejected.
+    pub fn apply_initial_view(&mut self, view_stem: &str) -> Result<(), String> {
+        if !VIEW_STEMS.contains(&view_stem) {
+            return Err(format!("unknown view `{view_stem}`"));
+        }
+        use ManagementView::{Environments, Onboarding, Routing};
+        let mut tab = PanelTab::Tree;
+        let mut management = None;
+        self.release_inline_agent();
+        self.settings_open = false;
+        self.drawer_open = false;
+        self.set_new_thread_popover_open(false);
+        self.new_thread_submitting = false;
+        self.new_thread_submit_seq = self.new_thread_submit_seq.wrapping_add(1);
+        self.account_popover_open = false;
+        self.route_picker_target_agent = None;
+        self.recovery_drawer_open = false;
+        self.queue_editor_open = false;
+        self.tree_expanded_decks.clear();
+        self.pending_reveal_agent = None;
+        self.staged_handoffs.clear();
+        self.backend_queued_handoffs.clear();
+        self.capture_hover_agent = None;
+        self.capture_menu_agent = None;
+        self.reset_page_state();
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.reset_palette_search_state();
+        self.import_modal_open = false;
+        self.schedule_form_open = false;
+        self.route_picker_open = false;
+        self.selected_agent_id = None;
+        self.context_menu = None;
+        self.watcher_enabled_overrides.clear();
+        self.tree_pan = (0.0, 0.0);
+        self.tree_zoom = 1.0;
+        self.tree_camera_custom = false;
+        match view_stem {
+            "101-focused" | "201-portrait" => {}
+            "102-veteran" | "122-command-center-4k" => {
+                self.capture_hover_agent = Some(AGENT_MAP_VIEW.to_owned());
+            }
+            "103-grid" => tab = PanelTab::Grid,
+            "104-plan" => {
+                tab = PanelTab::Plan;
+                self.plan_sub_view = PlanSubView::Canvas;
+            }
+            "105-pools" => management = Some(Routing(RoutingTab::Pools)),
+            "106-matrix" => management = Some(Routing(RoutingTab::Matrix)),
+            "108-prs" => {
+                tab = PanelTab::Prs;
+                self.selected_pr_id = PR_248.to_owned();
+                self.pr_sub_tab = PrSubTab::Overview;
+            }
+            "109-needs-you" | "113-inbox" => tab = PanelTab::NeedsYou,
+            "110-resources" => {
+                tab = PanelTab::Details;
+                self.active_details = DetailsSubView::Resources;
+            }
+            "111-ownership" => {
+                tab = PanelTab::Details;
+                self.active_details = DetailsSubView::Ownership;
+            }
+            "112-contracts" => {
+                tab = PanelTab::Details;
+                self.active_details = DetailsSubView::Contracts;
+            }
+            "114-landing" => {
+                tab = PanelTab::Plan;
+                self.plan_sub_view = PlanSubView::LandLane;
+            }
+            "115-change" => {
+                tab = PanelTab::Prs;
+                self.selected_pr_id = PR_248.to_owned();
+                self.pr_sub_tab = PrSubTab::Changes;
+                self.pr_diff_open = true;
+            }
+            "116-mcp" => management = Some(Routing(RoutingTab::Mcp)),
+            "117-machines" => management = Some(Environments(EnvTab::Machines)),
+            "118-launch" => management = Some(Onboarding(OnboardingStep::Launch)),
+            "123-findings" => {
+                tab = PanelTab::Plan;
+                self.plan_sub_view = PlanSubView::Findings;
+            }
+            "124-registry" => management = Some(Routing(RoutingTab::Registry)),
+            "125-route-picker" => {
+                self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                self.route_picker_open = true;
+            }
+            "126-role-routing" => management = Some(Routing(RoutingTab::Roles)),
+            "127-connect" => management = Some(Environments(EnvTab::Connect)),
+            "128-usage" => management = Some(Routing(RoutingTab::Usage)),
+            "129-command-palette" => self.command_palette_open = true,
+            "130-agent-menu" => {
+                self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                self.capture_menu_agent = Some(AGENT_MAP_VIEW.to_owned());
+                self.context_menu = Some(ContextMenuState {
+                    agent_id: AGENT_MAP_VIEW.to_owned(),
+                    position: (832.0, 468.0),
+                    target: self.resolve_agent_target(AGENT_MAP_VIEW),
+                    selected_index: 0,
+                    window_id: None,
+                });
+            }
+            "131-inline-agent-chat" => {
+                let target = self
+                    .resolve_agent_target(AGENT_MAP_VIEW)
+                    .unwrap_or_else(|| AgentTarget {
+                        mission_id: self.active_mission_id.clone(),
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                        thread_id: THREAD_MAP_VIEW.to_owned(),
+                    });
+                self.open_agent_inline_headless(target);
+            }
+            "imports" => {
+                self.hydrate_seeded_shadow_imports();
+                self.import_modal_open = true;
+            }
+            "w2-tree" | "w2-4k" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+            }
+            "w2-new-thread-popover" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                self.set_new_thread_popover_open(true);
+            }
+            "w2-context-handoff" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                let target = self
+                    .resolve_agent_target(AGENT_MAP_VIEW)
+                    .unwrap_or_else(|| AgentTarget {
+                        mission_id: self.active_mission_id.clone(),
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                        thread_id: THREAD_MAP_VIEW.to_owned(),
+                    });
+                self.open_agent_inline_headless(target);
+                self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                self.route_picker_target_agent = Some(AGENT_MAP_VIEW.to_owned());
+                self.route_picker_open = true;
+            }
+            "w2-account-popover" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                self.account_popover_open = true;
+            }
+            "w2-environments-3mode" => {
+                self.dev_mode = false;
+                management = Some(Environments(EnvTab::Connect));
+                self.remote_connect_mode = RemoteConnectMode::TailscalePairing;
+            }
+            "w2-portrait" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                self.portrait_fraction = 0.45;
+            }
+            "w2-onboarding-connect" => {
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Connect));
+            }
+            "w2-onboarding-project" => {
+                self.hydrate_seeded_shadow_imports();
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Project));
+            }
+            "w2-onboarding-stages" => {
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Stages));
+            }
+            "w2-onboarding-launch" => {
+                self.dev_mode = false;
+                self.active_mission_id.clear();
+                management = Some(Onboarding(OnboardingStep::Launch));
+            }
+            _ => (tab, management) = self.apply_page_stem(view_stem),
+        }
+        self.previous_tab = PanelTab::Tree;
+        self.active_tab = tab;
+        self.active_management = management;
+        Ok(())
+    }
+}

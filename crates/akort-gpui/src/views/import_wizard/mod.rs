@@ -42,9 +42,7 @@ pub use model::{
     step_pill_active,
 };
 pub(crate) use scan::ensure_discovery_scan;
-pub use state::{
-    reset_import_wizard_ui_state, set_keep_older_history_background, set_selected_workspace_paths,
-};
+pub use state::{set_keep_older_history_background, set_selected_workspace_paths};
 pub use workspace_data::{
     WorkspacePickerOptions, WorkspacePickerSummary, add_manual_folder_path,
     discover_workspaces_from_session, workspace_picker_summary,
@@ -229,7 +227,7 @@ pub fn render_import_wizard(
                     "Refresh",
                 ))
                 .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-                    state::invalidate_discovery_caches(session_id);
+                    state::invalidate_discovery_caches(session_id, cx);
                     session.refresh_imports(cx);
                     let refs: Vec<v1::Ref> = session
                         .import_manifests()

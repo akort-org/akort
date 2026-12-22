@@ -4,8 +4,8 @@ use akort_client::{StoreSnapshot, v1};
 use akort_gpui::session::{ManagementView, PanelTab};
 use akort_gpui::views::home::{
     MAX_THREADS_PER_PROJECT, MAX_TRIAGE_CARDS, ThreadState, composer_error, composer_input,
-    composer_project_id, filter_groups, host_pulse, live_filter, order_groups, provider_quotas,
-    relative_age, requests_for_project, thread_state, thread_summary,
+    composer_project_id, host_pulse, provider_quotas, relative_age, requests_for_project,
+    thread_state, thread_summary,
 };
 use akort_gpui::views::needs_you::focused_request_id;
 use akort_gpui::views::sidebar::{ProjectGroup, grouped_projects};
@@ -14,48 +14,6 @@ use gpui::{TestAppContext, px, size};
 mod home_support;
 
 use home_support::*;
-
-fn group(id: &str, threads: usize) -> ProjectGroup {
-    ProjectGroup {
-        id: id.to_owned(),
-        name: id.to_owned(),
-        host: "Local".to_owned(),
-        env_id: String::new(),
-        settings: None,
-        archived: false,
-        revision: 1,
-        missions: (0..threads)
-            .map(|i| (format!("{id}-{i}"), format!("Thread {i}")))
-            .collect(),
-    }
-}
-
-fn ids(groups: &[ProjectGroup]) -> Vec<&str> {
-    groups.iter().map(|g| g.id.as_str()).collect()
-}
-
-#[test]
-fn groups_filter_and_put_the_busiest_project_first() {
-    let mut archived = group("old", 9);
-    archived.archived = true;
-    let groups = vec![
-        group("alpha", 1),
-        group("beta", 3),
-        group("empty", 0),
-        archived,
-        group("gamma", 2),
-    ];
-    let all = filter_groups(&groups, None);
-    assert_eq!(ids(&all), ["alpha", "beta", "gamma"]);
-    assert_eq!(ids(&order_groups(all)), ["beta", "alpha", "gamma"]);
-    assert_eq!(ids(&filter_groups(&groups, Some("gamma"))), ["gamma"]);
-    assert!(filter_groups(&groups, Some("empty")).is_empty());
-    assert!(order_groups(Vec::new()).is_empty());
-
-    assert_eq!(live_filter(&groups, Some("beta")), Some("beta"));
-    assert_eq!(live_filter(&groups, Some("gone")), None);
-    assert_eq!(live_filter(&groups, None), None);
-}
 
 #[test]
 fn thread_rows_read_like_sentences_and_agree_with_triage() {
@@ -221,7 +179,7 @@ fn launching_creates_the_thread_and_opens_it(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_rejected_launch_keeps_the_draft_and_says_why(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_home(cx, false, |s| {
-        s.projects.push(project("project-ghost", "Ghost"));
+        Arc::make_mut(&mut s.projects).push(project("project-ghost", "Ghost"));
     });
     vcx.simulate_input("Keep this draft");
     click(&mut vcx, "home-start-thread");

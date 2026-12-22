@@ -10,11 +10,11 @@ use tokio::task::JoinError;
 
 use super::super::{AgentTarget, DesktopSession, ReceiptOutcome, StagedHandoff, classify_receipt};
 use super::follow::Retry;
+use super::outgoing::OutgoingExtras;
 use super::request::{Delivery, MessageRequest, RouteSwitch};
 use super::settlement::{self, Delivered, Outcome};
 use crate::v1;
 use crate::views::agent_chat::delivery::{self, TurnState};
-use crate::views::{agent_chat, coordinator};
 
 struct InFlightRequest {
     message_id: String,
@@ -68,6 +68,16 @@ fn track(thread_id: &str, request: InFlightRequest, cx: &App) {
     }
 }
 
+/// Whether `message_id` is the request in flight of `thread_id` and its outcome is open.
+pub(super) fn is_awaiting_reply(thread_id: &str, message_id: &str, cx: &App) -> bool {
+    cx.try_global::<ThreadsInFlight>().is_some_and(|threads| {
+        matches!(
+            threads.0.borrow().get(thread_id),
+            Some(Some(request)) if request.awaiting_reply && request.message_id == message_id
+        )
+    })
+}
+
 fn mark_awaiting_reply(thread_id: &str, message_id: &str, cx: &App) {
     if let Some(threads) = cx.try_global::<ThreadsInFlight>()
         && let Some(Some(request)) = threads.0.borrow_mut().get_mut(thread_id)
@@ -93,16 +103,16 @@ impl SubmissionStatus {
     }
 }
 
-/// What one send took from the composer; only its accepted receipt clears it.
+/// One send of a thread, held until its outcome is certain.
 pub(crate) struct ComposerSubmission {
     guard: SubmissionGuard,
-    draft: String,
+    pub(crate) request_id: String,
+    /// Text the composer keeps until the request is accepted; `publish_outgoing` takes it out at once.
+    pub(super) draft: Option<String>,
     /// The turn a Restart or Steer of this message acts on.
     turn: TurnState,
     was_running: bool,
     selection: Option<delivery::DeliverySelection>,
-    pub(crate) citations: Vec<v1::MessageCitation>,
-    pub(crate) attachment_ids: Vec<String>,
 }
 
 impl ComposerSubmission {
@@ -247,12 +257,11 @@ impl DesktopSession {
         let selection = delivery::current_selection(thread_id, &self.turn_state(thread_id), cx);
         Some(ComposerSubmission {
             guard,
-            draft,
+            request_id: akort_proto::new_request_id(),
+            draft: Some(draft),
             turn: self.restart_turn(thread_id),
             was_running: self.is_thread_running(thread_id),
             selection,
-            citations: Vec::new(),
-            attachment_ids: Vec::new(),
         })
     }
 
@@ -340,9 +349,10 @@ impl DesktopSession {
             None
         };
         let draft = self.expected_draft_snapshot(thread_id, text);
-        let Some(submission) = self.begin_submission(thread_id, draft, cx) else {
+        let Some(mut submission) = self.begin_submission(thread_id, draft, cx) else {
             return;
         };
+        self.publish_outgoing(&mut submission, body.clone(), OutgoingExtras::default(), cx);
         let outgoing = match turn_id {
             Some(turn_id) => Outgoing {
                 label: "steer",
@@ -384,7 +394,7 @@ impl DesktopSession {
             accepted_notice,
         } = outgoing;
         let thread_id = submission.thread_id().to_owned();
-        let message_id = akort_proto::new_request_id();
+        let message_id = submission.request_id.clone();
         let switch = handoff.as_ref().map(|(agent_id, handoff)| RouteSwitch {
             id: akort_proto::new_request_id(),
             agent_id: agent_id.clone(),
@@ -446,6 +456,7 @@ impl DesktopSession {
             Ok(delivered) => delivered,
             Err(join) => {
                 // The request may have been sent, so nothing may release the thread to a second one.
+                mark_awaiting_reply(submission.thread_id(), &submission.request_id, cx);
                 std::mem::forget(submission);
                 tracing::error!(%join, action = label, "submission stopped without an outcome");
                 self.report_unsent(format!("{label}: {join}"), None, cx);
@@ -470,7 +481,7 @@ impl DesktopSession {
         match outcome {
             Ok(receipt) => {
                 self.last_error = None;
-                self.accept_submission(submission, cx);
+                self.accept_submission(submission, &receipt, cx);
                 if queued {
                     self.push_info_toast(turn_over_notice(&receipt, send_mode), None, cx);
                 }
@@ -482,6 +493,7 @@ impl DesktopSession {
             }
             Err(message) => {
                 tracing::warn!(reason = %message, action = step, "message not accepted");
+                self.fail_outgoing(&submission.request_id, &message, cx);
                 drop(submission);
                 let detail = match handoff {
                     Some((_, handoff)) if switched => Some(format!(
@@ -505,16 +517,29 @@ impl DesktopSession {
         self.push_error_toast(message, detail.map(Into::into), cx);
     }
 
-    fn accept_submission(&mut self, submission: ComposerSubmission, cx: &mut Context<Self>) {
+    fn accept_submission(
+        &mut self,
+        submission: ComposerSubmission,
+        receipt: &v1::Receipt,
+        cx: &mut Context<Self>,
+    ) {
         let thread_id = submission.thread_id();
         if let Some(selection) = &submission.selection {
             delivery::consume_selection(thread_id, selection, cx);
         }
-        if self.clear_thread_draft_if_unchanged(thread_id, &submission.draft, cx) {
-            agent_chat::clear_composer_inputs(thread_id, &submission.draft, cx);
-            coordinator::clear_coordinator_inputs(thread_id, &submission.draft, cx);
+        if let Some(draft) = &submission.draft {
+            self.clear_sent_draft(thread_id, draft, cx);
         }
-        agent_chat::citations::remove_matching_citations(thread_id, &submission.citations, cx);
-        agent_chat::discard_sent_attachments(thread_id, &submission.attachment_ids, cx);
+        self.accept_outgoing(&submission.request_id, receipt.clone(), cx);
+    }
+
+    /// Ends a send whose attachments could not be uploaded; the message was never sent.
+    pub(crate) fn abandon_submission(
+        &mut self,
+        submission: ComposerSubmission,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.fail_outgoing(&submission.request_id, reason, cx);
     }
 }

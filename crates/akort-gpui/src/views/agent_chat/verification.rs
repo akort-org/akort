@@ -96,6 +96,10 @@ fn summarize(snapshot: &StoreSnapshot, agent_id: &str) -> Option<Verification> {
     })
 }
 
+pub(super) fn has_card(snapshot: &StoreSnapshot, agent_id: &str) -> bool {
+    summarize(snapshot, agent_id).is_some()
+}
+
 fn checks_pill(checks: &PrChecksSummary) -> Option<(String, Tone)> {
     if checks.total == 0 {
         return None;
@@ -174,6 +178,7 @@ pub(super) fn render_verification_card(
     Some(inset(
         components::card()
             .id(SharedString::from(format!("verification-card-{pr_id}")))
+            .debug_selector(|| "verification-card".to_owned())
             .w_full()
             .gap(px(12.0))
             .p(px(14.0))

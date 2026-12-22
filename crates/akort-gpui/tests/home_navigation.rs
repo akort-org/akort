@@ -140,7 +140,9 @@ fn missing_thread_lands_on_home_and_a_real_one_leaves_it(cx: &mut TestAppContext
 
 #[gpui::test]
 fn boot_and_closed_pages_without_a_thread_show_home(cx: &mut TestAppContext) {
-    let (session, mut vcx) = open_root(cx, false, |s| s.projects.push(project("project-acme")));
+    let (session, mut vcx) = open_root(cx, false, |s| {
+        Arc::make_mut(&mut s.projects).push(project("project-acme"))
+    });
     session.read_with(&vcx, |s, _| {
         assert_eq!(s.active_management, None);
         assert_eq!(s.visible_management(), HOME, "boot");
@@ -165,7 +167,9 @@ fn boot_and_closed_pages_without_a_thread_show_home(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn cross_thread_tabs_stay_reachable_without_a_thread(cx: &mut TestAppContext) {
-    let (session, mut vcx) = open_root(cx, false, |s| s.projects.push(project("project-acme")));
+    let (session, mut vcx) = open_root(cx, false, |s| {
+        Arc::make_mut(&mut s.projects).push(project("project-acme"))
+    });
     session.update(&mut vcx, |s, cx| s.set_tab(PanelTab::NeedsYou, cx));
     vcx.run_until_parked();
     session.read_with(&vcx, |s, _| assert!(!s.full_page_open()));

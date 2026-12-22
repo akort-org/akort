@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::components;
-use crate::favicon_cache::{FaviconCache, favicon_cache_key};
+use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
 use crate::project_icon::{
     PROJECT_ICON_NAMES, icon_path_safe, project_monogram, render_project_icon,
 };
@@ -309,7 +309,13 @@ pub fn render_icon_picker_section(
     // Key the cache strictly by the saved project revision/path so unsaved edits never thrash the sidebar.
     let cached = if draft.mode == ProjectIconMode::AutoFavicon {
         let key = favicon_cache_key(saved_revision, saved_favicon_path);
-        FaviconCache::ensure_loaded_priority(project_id, &key, session, cx)
+        FaviconCache::ensure_loaded(
+            FaviconSurface::ProjectSettings,
+            project_id,
+            &key,
+            session,
+            cx,
+        )
     } else {
         None
     };

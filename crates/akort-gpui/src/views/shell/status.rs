@@ -13,6 +13,7 @@ use crate::session::{
 use crate::theme::{self, AgentState, radius};
 use crate::v1;
 
+use super::models::status::StatusModel;
 use super::open_update_settings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,40 +103,6 @@ pub fn footer_update_pill(status: Option<&v1::UpdateStatus>) -> Option<UpdatePil
     }
 }
 
-/// Totals behind the usage readout; `None` until a sample reports tokens or cost.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StatusUsage {
-    tokens: String,
-    cached_pct: u32,
-    cost: String,
-}
-
-fn status_usage(snapshot: &akort_client::StoreSnapshot) -> Option<StatusUsage> {
-    let (mut input, mut cached, mut output, mut cost_micros) = (0u64, 0u64, 0u64, 0u64);
-    for sample in snapshot.usage_samples.values() {
-        input = input.saturating_add(sample.input_tokens);
-        cached = cached.saturating_add(sample.cached_tokens);
-        output = output.saturating_add(sample.output_tokens);
-        cost_micros = cost_micros.saturating_add(sample.cost_micros.unwrap_or(0));
-    }
-    let total = input.saturating_add(cached).saturating_add(output);
-    if total == 0 && cost_micros == 0 {
-        return None;
-    }
-    let tokens = if total >= 1_000_000 {
-        format!("{:.2}M", total as f64 / 1_000_000.0)
-    } else if total >= 1_000 {
-        format!("{:.1}k", total as f64 / 1_000.0)
-    } else {
-        total.to_string()
-    };
-    Some(StatusUsage {
-        tokens,
-        cached_pct: (cached as f64 / total.max(1) as f64 * 100.0).round() as u32,
-        cost: format!("${:.2}", cost_micros as f64 / 1_000_000.0),
-    })
-}
-
 /// Words are sans and numbers are mono throughout the strip.
 fn word(text: impl Into<SharedString>, bump: f32) -> gpui::Div {
     components::text(theme::size::TRAY_LABEL + bump, theme::MUTED, text)
@@ -165,14 +132,14 @@ fn strip_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
 }
 
 pub(super) fn render_status(
-    session: &DesktopSession,
+    model: &StatusModel,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Status);
     let bump = layout.type_bump;
-    let snapshot = &session.snapshot;
-    let host = snapshot.environments.get(&snapshot.environment_id);
-    let (label, dot) = if host.is_some_and(|e| e.stale_since.is_some()) {
+    let (label, dot) = if model.unreachable {
         ("Unreachable", theme::RECONNECT)
     } else {
         ("Connected", AgentState::Running.color())
@@ -180,12 +147,12 @@ pub(super) fn render_status(
     let mut connection = strip_button("status-env")
         .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot))
         .child(word(label, bump));
-    if let Some(name) = host.map(|e| e.name.trim()).filter(|name| !name.is_empty()) {
+    if let Some(name) = &model.host_name {
         connection = connection
             .child(separator(bump))
-            .child(word(name.to_owned(), bump));
+            .child(word(name.clone(), bump));
     }
-    if let Some(ms) = host.and_then(|e| e.latency_ms).filter(|ms| *ms > 0) {
+    if let Some(ms) = model.latency_ms {
         connection = connection
             .child(separator(bump))
             .child(number(format!("{ms}ms"), bump));
@@ -215,7 +182,7 @@ pub(super) fn render_status(
                 })),
         );
 
-    if let Some(notice) = &session.status_notice {
+    if let Some(notice) = &model.notice {
         left = left.child(
             div()
                 .id("status-notice")
@@ -242,7 +209,7 @@ pub(super) fn render_status(
         .items_center()
         .gap(px(10.0));
 
-    if let Some(pill) = footer_update_pill(session.update_status()) {
+    if let Some(pill) = &model.update {
         right = right.child(
             div()
                 .id("status-update-pill")
@@ -257,13 +224,16 @@ pub(super) fn render_status(
                 .bg(pill.fill)
                 .border_1()
                 .border_color(pill.color.alpha(0.35))
-                .hover(|s| s.border_color(pill.color))
+                .hover({
+                    let color = pill.color;
+                    move |s| s.border_color(color)
+                })
                 .cursor_pointer()
                 .child(components::icon(pill.icon, 12.0, pill.color))
                 .child(components::text(
                     theme::size::TRAY_LABEL + bump,
                     pill.color,
-                    pill.label,
+                    pill.label.clone(),
                 ))
                 .tooltip(components::text_tooltip("Open Settings → Updates"))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
@@ -273,15 +243,15 @@ pub(super) fn render_status(
     }
 
     let mut usage = strip_button("status-usage");
-    usage = match status_usage(snapshot) {
+    usage = match &model.usage {
         Some(u) => usage
-            .child(number(u.tokens, bump))
+            .child(number(u.tokens.clone(), bump))
             .child(word("tokens", bump))
             .child(separator(bump))
             .child(number(format!("{}%", u.cached_pct), bump))
             .child(word("cached", bump))
             .child(separator(bump))
-            .child(number(u.cost, bump)),
+            .child(number(u.cost.clone(), bump)),
         None => usage.child(word("Usage", bump)),
     };
     right = right.child(
@@ -292,7 +262,7 @@ pub(super) fn render_status(
             })),
     );
 
-    if session.dev_mode {
+    if let Some(backend) = &model.backend {
         right = right.child(
             div()
                 .flex()
@@ -306,7 +276,7 @@ pub(super) fn render_status(
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     theme::TERTIARY,
-                    session.backend_label.clone(),
+                    backend.clone(),
                 )),
         );
     }

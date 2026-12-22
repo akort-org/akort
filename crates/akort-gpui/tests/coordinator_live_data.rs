@@ -441,6 +441,11 @@ fn loading_and_missing_coordinator_differ_from_an_empty_thread(cx: &mut TestAppC
         Arc::make_mut(&mut snapshot.interests)
             .retain(|i| i.interest_id != "coordinator-transcript");
     });
+    assert!(
+        h.shows("conversation-empty"),
+        "the thread is loaded and holds nothing"
+    );
+    h.edit_snapshot(|snapshot| snapshot.transcript = Arc::default());
     assert!(h.shows("conversation-loading") && !h.shows("conversation-empty"));
 
     h.edit_snapshot(|snapshot| {
@@ -470,8 +475,6 @@ fn demo_copy_lives_only_in_the_demo_module() {
         include_str!("../src/views/coordinator/composer.rs"),
         include_str!("../src/views/coordinator/jump_strip.rs"),
         include_str!("../src/views/coordinator/live.rs"),
-        include_str!("../src/views/coordinator/live_index.rs"),
-        include_str!("../src/views/coordinator/live_scroll.rs"),
         include_str!("../src/views/coordinator/phase.rs"),
         include_str!("../src/views/coordinator/queue.rs"),
         include_str!("../src/views/coordinator/timeline.rs"),

@@ -20,13 +20,16 @@ use akort_client::shadow::atlas::{
     AGENT_REPLAY_TESTS, AGENT_ROUTE_REPLAY,
 };
 
+mod cache;
 mod card;
 mod display;
 pub mod hover;
 mod outline;
 mod overview;
+mod settle;
 mod toolbar;
 mod tray;
+pub use cache::TreeCache;
 pub use hover::{
     CLOSE_GRACE_MS, ENTER_DELAY_MS, EnterDelayToken, HoverTracker, HoverTrayState, OPEN_ANIM_MS,
     TRAY_HEIGHT_PX, ease_out_cubic,
@@ -36,6 +39,7 @@ use card::{
     CardFlags, card_radius, card_surface, deck_chip, render_standalone_card,
     render_unified_hover_card, state_or_reconnecting,
 };
+pub(crate) use display::{ThreadFacts, thread_facts_below};
 use display::{agent_display, machine_badge_label, wave_status_label};
 use outline::render_outline;
 use overview::{render_minimap, render_zoom_controls};
@@ -57,7 +61,7 @@ use crate::theme::{self, AgentState, Token};
 use crate::v1;
 use crate::views::popout::PopoutLocalState;
 use crate::views::shortcuts::{self, ZoomIn, ZoomOut, ZoomReset};
-use crate::views::{local, placed};
+use crate::views::{local, placed, repaint};
 
 pub const DOT_PITCH: f32 = 20.0;
 pub const TRAY_H: f32 = hover::TRAY_HEIGHT_PX;
@@ -283,187 +287,6 @@ type SyncedTreeCache = (
     Arc<MinimapCache>,
 );
 
-#[derive(Debug, Clone, PartialEq)]
-struct TopologyKey {
-    mission_id: String,
-    focused_subtree: Option<String>,
-    expanded_decks: Vec<String>,
-    expand_all: bool,
-    metrics: TreeMetrics,
-    mode: LayoutMode,
-    snapshot_revision: u64,
-    topology_hash: u64,
-}
-
-#[derive(Debug)]
-pub struct TreeCache {
-    key: Option<TopologyKey>,
-    pub topology_revision: u64,
-    pub state_revision: u64,
-    state_hash: u64,
-    pub layout: Arc<TreeLayout>,
-    pub folded_deck_counts: Arc<HashMap<String, usize>>,
-    pub expanded_deck_ids: Arc<HashSet<String>>,
-    pub total_agents: usize,
-    pub minimap: Arc<MinimapCache>,
-}
-
-impl Default for TreeCache {
-    fn default() -> Self {
-        Self {
-            key: None,
-            topology_revision: 0,
-            state_revision: 0,
-            state_hash: 0,
-            layout: Arc::new(layout_tree(&[], TreeMetrics::DEFAULT)),
-            folded_deck_counts: Arc::new(HashMap::new()),
-            expanded_deck_ids: Arc::new(HashSet::new()),
-            total_agents: 0,
-            minimap: Arc::new(MinimapCache::default()),
-        }
-    }
-}
-
-impl TreeCache {
-    /// Syncs layout and minimap only when topology or agent states change; camera and hover are O(1) no-ops.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sync_from_snapshot(
-        &mut self,
-        mission_id: &str,
-        root_id: &str,
-        agents: &BTreeMap<String, v1::Agent>,
-        snapshot_revision: u64,
-        focused_subtree: Option<&str>,
-        expanded_folded: bool,
-        selected_id: Option<&str>,
-        mode: LayoutMode,
-        metrics: TreeMetrics,
-    ) {
-        self.sync_from_snapshot_with_decks(
-            mission_id,
-            root_id,
-            agents,
-            snapshot_revision,
-            focused_subtree,
-            &HashSet::new(),
-            expanded_folded,
-            selected_id,
-            mode,
-            metrics,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn sync_from_snapshot_with_decks(
-        &mut self,
-        mission_id: &str,
-        root_id: &str,
-        agents: &BTreeMap<String, v1::Agent>,
-        snapshot_revision: u64,
-        focused_subtree: Option<&str>,
-        expanded_decks: &HashSet<String>,
-        expand_all: bool,
-        selected_id: Option<&str>,
-        mode: LayoutMode,
-        metrics: TreeMetrics,
-    ) {
-        let mut sorted_decks: Vec<String> = expanded_decks.iter().cloned().collect();
-        sorted_decks.sort();
-        if let Some(key) = &self.key
-            && key.mission_id == mission_id
-            && key.snapshot_revision == snapshot_revision
-            && key.focused_subtree.as_deref() == focused_subtree
-            && key.expanded_decks == sorted_decks
-            && key.expand_all == expand_all
-            && key.metrics == metrics
-            && key.mode == mode
-            && selected_id.is_none_or(|id| self.layout.card(id).is_some() || expand_all)
-        {
-            return;
-        }
-
-        let topo = build_topology_with_decks(
-            agents,
-            root_id,
-            focused_subtree,
-            expanded_decks,
-            expand_all,
-            selected_id,
-            mode,
-        );
-        let topo_hash = hash_topology(&topo.nodes, &topo.folded_deck_counts, metrics);
-        let state_hash = hash_states(&topo.nodes);
-        let topology_changed = self.key.as_ref().is_none_or(|k| {
-            k.topology_hash != topo_hash
-                || k.metrics != metrics
-                || k.expanded_decks != sorted_decks
-                || k.expand_all != expand_all
-                || k.focused_subtree.as_deref() != focused_subtree
-                || k.mission_id != mission_id
-        });
-        let state_changed = self.state_hash != state_hash;
-
-        if topology_changed {
-            self.topology_revision += 1;
-            if state_changed || self.state_revision == 0 {
-                self.state_revision += 1;
-            }
-            self.layout = Arc::new(layout_tree(&topo.nodes, metrics));
-            self.folded_deck_counts = Arc::new(topo.folded_deck_counts);
-            self.expanded_deck_ids = Arc::new(topo.expanded_deck_ids);
-            self.total_agents = topo.total_agents;
-            self.state_hash = state_hash;
-            Arc::make_mut(&mut self.minimap).sync(
-                &self.layout,
-                self.topology_revision,
-                self.state_revision,
-            );
-        } else if state_changed {
-            self.state_revision += 1;
-            let layout_mut = Arc::make_mut(&mut self.layout);
-            if layout_mut.cards.len() == topo.nodes.len()
-                && layout_mut
-                    .cards
-                    .iter()
-                    .zip(&topo.nodes)
-                    .all(|(c, n)| c.id == n.id)
-            {
-                for (card, node) in layout_mut.cards.iter_mut().zip(&topo.nodes) {
-                    card.state = node.state;
-                }
-            } else {
-                let states: HashMap<&str, AgentState> = topo
-                    .nodes
-                    .iter()
-                    .map(|n| (n.id.as_str(), n.state))
-                    .collect();
-                for card in &mut layout_mut.cards {
-                    if let Some(&state) = states.get(card.id.as_str()) {
-                        card.state = state;
-                    }
-                }
-            }
-            self.state_hash = state_hash;
-            Arc::make_mut(&mut self.minimap).sync(
-                &self.layout,
-                self.topology_revision,
-                self.state_revision,
-            );
-        }
-
-        self.key = Some(TopologyKey {
-            mission_id: mission_id.to_owned(),
-            focused_subtree: focused_subtree.map(str::to_owned),
-            expanded_decks: sorted_decks,
-            expand_all,
-            metrics,
-            mode,
-            snapshot_revision,
-            topology_hash: topo_hash,
-        });
-    }
-}
-
 pub fn metrics_for_layout(layout: &LayoutRects) -> TreeMetrics {
     match layout.mode {
         LayoutMode::Portrait => TreeMetrics::PORTRAIT,
@@ -591,7 +414,7 @@ fn cancel_window_hover_for_context_menu(window_id: WindowId, window: &mut Window
     slot.hover.cancel_for_context_menu();
     slot.frame_scheduled_gen = None;
     slot.menu_was_open_for_active = false;
-    window.refresh();
+    repaint::panel(window, cx);
 }
 
 fn cancel_camera_tween(window_id: WindowId, cx: &mut App) -> Option<Camera> {
@@ -637,7 +460,7 @@ fn start_camera_tween(
     let slot = registry.slot_mut(window_id);
     slot.camera_tween = Some(CameraTween::new(from, to, Instant::now()));
     slot.pending_camera_commit = Some((to, custom_after));
-    window.refresh();
+    repaint::panel(window, cx);
 }
 
 /// Pans or zooms one target's camera from its current effective camera.
@@ -1265,7 +1088,6 @@ pub fn render_tree_for_target(
                 &mission_id,
                 &root_id,
                 &session.snapshot.agents,
-                session.snapshot.revision,
                 view.focused_subtree.as_deref(),
                 &view.expanded_decks,
                 false,
@@ -1488,7 +1310,7 @@ pub fn render_tree_for_target(
                     .slot_mut(win_id);
                 if !slot.space_held {
                     slot.space_held = true;
-                    window.refresh();
+                    repaint::panel(window, cx);
                 }
                 return;
             }
@@ -1528,7 +1350,7 @@ pub fn render_tree_for_target(
                     .slot_mut(win_id);
                 if slot.space_held {
                     slot.space_held = false;
-                    window.refresh();
+                    repaint::panel(window, cx);
                 }
             }
         }))
@@ -1721,9 +1543,9 @@ fn handle_surface_hover(
         (enter_token, grace_token, slot.hover.is_animating(), changed)
     };
 
-    // Hover state stays view-local; refresh only this window without notifying DesktopSession.
+    // Hover state stays view-local; repaint only the panel without notifying DesktopSession.
     if needs_refresh {
-        window.refresh();
+        repaint::panel(window, cx);
     }
 
     if should_animate {
@@ -1762,7 +1584,7 @@ fn handle_surface_hover(
                     (fired, slot.hover.is_animating())
                 };
                 if fired {
-                    window.refresh();
+                    repaint::panel(window, cx);
                     if animating {
                         hover::schedule_frame_if_animating(
                             session_entity,
@@ -1812,7 +1634,7 @@ fn handle_surface_hover(
                     (fired, slot.hover.is_animating())
                 };
                 if fired {
-                    window.refresh();
+                    repaint::panel(window, cx);
                     if animating {
                         hover::schedule_frame_if_animating(
                             session_entity,
@@ -1912,12 +1734,13 @@ fn render_canvas(
     let prepaint_target = ctx.target.clone();
     let prepaint_tree_layout = Arc::clone(tree_layout);
     let prepaint_layout_rects = *layout;
+    let prepaint_selected = view.selected_agent_id.clone();
     let prepaint_focus = canvas_focus.clone();
     let backdrop = canvas(
         move |bounds, window, cx| {
             let actual_win_id = window.window_handle().window_id();
             let surface = hover::TreeSurfaceId::from_target(&prepaint_target);
-            let (need_observers, pending_commit, hover_animating) = {
+            let (need_observers, hover_animating) = {
                 let registry = cx.default_global::<hover::TreeWindowRegistry>();
                 registry.bind_surface(surface, actual_win_id);
                 let slot = registry.slot_mut(actual_win_id);
@@ -1926,16 +1749,7 @@ fn render_canvas(
                 if slot.space_held && !prepaint_focus.is_focused(window) {
                     slot.clear_for_blur();
                 }
-                let commit = if slot.camera_tween.is_none() {
-                    slot.pending_camera_commit.take()
-                } else {
-                    None
-                };
-                (
-                    slot.window_observers.is_empty(),
-                    commit,
-                    slot.hover.is_animating(),
-                )
+                (slot.window_observers.is_empty(), slot.hover.is_animating())
             };
 
             if need_observers {
@@ -1949,7 +1763,7 @@ fn render_canvas(
                                 .slot_mut(win_id)
                                 .clear_for_blur()
                             {
-                                window.refresh();
+                                repaint::panel(window, cx);
                             }
                         }
                     });
@@ -1960,7 +1774,7 @@ fn render_canvas(
                             .slot_mut(win_id)
                             .clear_for_blur()
                         {
-                            window.refresh();
+                            repaint::panel(window, cx);
                         }
                     });
                     vec![act, blur]
@@ -1970,74 +1784,19 @@ fn render_canvas(
                     .window_observers = observers;
             }
 
-            if let Some((final_cam, custom_after)) = pending_commit {
-                prepaint_session.update(cx, |s, cx| {
-                    prepaint_target.update(s, cx, |v| {
-                        if custom_after {
-                            write_camera(v, &prepaint_layout_rects, final_cam);
-                        } else {
-                            v.reset_camera();
-                        }
-                    });
-                });
-            }
-
-            if !prepaint_target.is_popout() {
-                let reveal_id = prepaint_session.update(cx, |s, _| s.take_pending_reveal_agent());
-                if let Some(agent_id) = reveal_id {
-                    if let Some(card) = prepaint_tree_layout.card(&agent_id) {
-                        let vp_w = f32::from(bounds.size.width)
-                            .max(prepaint_layout_rects.panel_body.w)
-                            .max(1.0);
-                        let vp_h = f32::from(bounds.size.height)
-                            .max(prepaint_layout_rects.panel_body.h)
-                            .max(1.0);
-                        let target_zoom = dot_camera.zoom.clamp(0.85, ZOOM_MAX);
-                        let target_cam = camera_centering_rect(card.rect, target_zoom, vp_w, vp_h);
-                        let reduce = cx.reduce_motion();
-                        if reduce {
-                            {
-                                let slot = cx
-                                    .default_global::<hover::TreeWindowRegistry>()
-                                    .slot_mut(actual_win_id);
-                                slot.camera_tween = None;
-                                slot.pending_camera_commit = None;
-                            }
-                            prepaint_session.update(cx, |s, cx| {
-                                prepaint_target.update(s, cx, |v| {
-                                    v.selected_agent_id = Some(agent_id);
-                                    write_camera(v, &prepaint_layout_rects, target_cam);
-                                });
-                            });
-                        } else {
-                            {
-                                let slot = cx
-                                    .default_global::<hover::TreeWindowRegistry>()
-                                    .slot_mut(actual_win_id);
-                                slot.camera_tween =
-                                    Some(CameraTween::new(dot_camera, target_cam, Instant::now()));
-                                slot.pending_camera_commit = Some((target_cam, true));
-                            }
-                            prepaint_session.update(cx, |s, cx| {
-                                prepaint_target.update(s, cx, |v| {
-                                    v.selected_agent_id = Some(agent_id);
-                                });
-                            });
-                        }
-                    } else if prepaint_session
-                        .read(cx)
-                        .snapshot
-                        .agents
-                        .contains_key(&agent_id)
-                    {
-                        prepaint_session.update(cx, |s, cx| {
-                            s.selected_agent_id = Some(agent_id.clone());
-                            s.pending_reveal_agent = Some(agent_id);
-                            cx.notify();
-                        });
-                    }
-                }
-            }
+            settle::after_frame(
+                settle::BoardFrame {
+                    session: &prepaint_session,
+                    target: &prepaint_target,
+                    tree_layout: &prepaint_tree_layout,
+                    layout: &prepaint_layout_rects,
+                    camera: dot_camera,
+                    selected: prepaint_selected.as_deref(),
+                    viewport: (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                },
+                window,
+                cx,
+            );
 
             let tween_active = cx
                 .default_global::<hover::TreeWindowRegistry>()
@@ -2321,7 +2080,7 @@ fn render_canvas(
                 start_mouse: (f32::from(event.position.x), f32::from(event.position.y)),
                 start_camera,
             };
-            window.refresh();
+            repaint::panel(window, cx);
         }))
         .on_mouse_down(
             MouseButton::Left,
@@ -2340,7 +2099,7 @@ fn render_canvas(
                     start_mouse: (f32::from(event.position.x), f32::from(event.position.y)),
                     start_camera,
                 };
-                window.refresh();
+                repaint::panel(window, cx);
             }),
         )
         .on_mouse_move(cx.listener(move |s, event: &MouseMoveEvent, window, cx| {
@@ -2359,7 +2118,7 @@ fn render_canvas(
                     cx.default_global::<hover::TreeWindowRegistry>()
                         .slot_mut(win_id)
                         .drag = hover::DragState::None;
-                    window.refresh();
+                    repaint::panel(window, cx);
                     return;
                 }
                 clear_window_hover_for_interaction(win_id, cx);
@@ -2387,7 +2146,7 @@ fn render_canvas(
                     .slot_mut(win_id);
                 if matches!(slot.drag, hover::DragState::Canvas { .. }) {
                     slot.drag = hover::DragState::None;
-                    window.refresh();
+                    repaint::panel(window, cx);
                 }
             }),
         )
@@ -2400,7 +2159,7 @@ fn render_canvas(
                     .slot_mut(win_id);
                 if matches!(slot.drag, hover::DragState::Canvas { .. }) {
                     slot.drag = hover::DragState::None;
-                    window.refresh();
+                    repaint::panel(window, cx);
                 }
             }),
         )
@@ -2413,7 +2172,7 @@ fn render_canvas(
                     .slot_mut(win_id);
                 if matches!(slot.drag, hover::DragState::Canvas { .. }) {
                     slot.drag = hover::DragState::None;
-                    window.refresh();
+                    repaint::panel(window, cx);
                 }
             }),
         )
@@ -2426,7 +2185,7 @@ fn render_canvas(
                     .slot_mut(win_id);
                 if matches!(slot.drag, hover::DragState::Canvas { .. }) {
                     slot.drag = hover::DragState::None;
-                    window.refresh();
+                    repaint::panel(window, cx);
                 }
             }),
         )
@@ -3164,7 +2923,7 @@ mod tests {
             if let Some(tween) = &mut slot.camera_tween {
                 tween.started_at = Instant::now() - Duration::from_millis(250);
             }
-            window.refresh();
+            repaint::panel(window, cx);
         });
         main_vcx.run_until_parked();
         main_vcx.update(|_, cx| {

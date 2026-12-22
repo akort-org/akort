@@ -1,4 +1,8 @@
+//! Rows of a live conversation, in order, as `ChatView` shows what `chat_model` gives it.
+
 use super::*;
+use crate::views::chat_view::{ChatView, Row};
+use crate::views::scale_counters;
 
 const ROOT: &str = "agent-billing";
 const THREAD: &str = "thread-billing";
@@ -124,33 +128,60 @@ impl Fixture {
             .occurred_at = None;
     }
 
-    fn live_rows(&self, filter: JumpFilter) -> Vec<LiveRow> {
-        let keys: Vec<String> = self.snapshot.transcript.keys().cloned().collect();
-        live_rows(&self.snapshot, ROOT, &keys, filter)
+    fn model(&self, filter: JumpFilter) -> ChatModel {
+        let switch = UnrecordedSwitch::find(&self.snapshot, ROOT);
+        let switch = switch.as_ref();
+        chat_model(
+            &self.snapshot,
+            ROOT,
+            THREAD,
+            filter,
+            switch,
+            Vec::new(),
+            0.0,
+        )
     }
 
     /// One label per row; neighbouring workers share one.
     fn rows(&self, filter: JumpFilter) -> Vec<String> {
-        let rows = self.live_rows(filter);
-        rows.chunk_by(|a, b| a.is_worker() && b.is_worker())
-            .map(|group| match &group[0] {
-                LiveRow::Batch(id) => format!("batch:{id}"),
-                LiveRow::OlderNotLoaded => "older".to_owned(),
-                LiveRow::Entry(_) => group[0].id().1.to_owned(),
-                LiveRow::Worker { .. } | LiveRow::MoreWorkers { .. } => {
-                    let mut ids = Vec::new();
-                    let mut hidden_total = 0;
-                    for row in group {
-                        match row {
-                            LiveRow::MoreWorkers { hidden, .. } => hidden_total += hidden,
-                            _ => ids.push(row.id().1),
-                        }
-                    }
-                    format!("workers:{}+{hidden_total}", ids.join(","))
-                }
-            })
-            .collect()
+        let mut view = new_view();
+        view.sync(&self.model(filter));
+        labels(&view)
     }
+}
+
+fn new_view() -> ChatView {
+    ChatView::new(Surface::Coordinator, row_gap)
+}
+
+fn rows_of(view: &ChatView) -> Vec<Row> {
+    let rows = view.rows();
+    (0..rows.len()).filter_map(|at| rows.row(at)).collect()
+}
+
+fn is_worker(row: &Row) -> bool {
+    matches!(row.id, RowId::Worker(_) | RowId::MoreWorkers(_))
+}
+
+fn labels(view: &ChatView) -> Vec<String> {
+    let rows = rows_of(view);
+    rows.chunk_by(|a, b| is_worker(a) && is_worker(b))
+        .map(|group| match &group[0].id {
+            RowId::Batch(id) => format!("batch:{id}"),
+            RowId::Older => "older".to_owned(),
+            RowId::Item(id) | RowId::RouteSwitch(id) | RowId::Outgoing(id) => id.to_string(),
+            RowId::Verification(id) => panic!("no verification card here: {id}"),
+            RowId::Worker(_) | RowId::MoreWorkers(_) => {
+                let listed = group.iter().filter_map(|row| match &row.id {
+                    RowId::Worker(id) => Some(id.as_ref()),
+                    _ => None,
+                });
+                let ids: Vec<&str> = listed.collect();
+                let hidden: usize = group.iter().map(|row| row.hidden_workers).sum();
+                format!("workers:{}+{hidden}", ids.join(","))
+            }
+        })
+        .collect()
 }
 
 fn reference(id: &str) -> v1::Ref {
@@ -179,6 +210,17 @@ fn announced_workers_stay_in_place_once_and_lead_their_batch() {
     assert_eq!(
         f.rows(JumpFilter::Decisions),
         ["z-ask", "batch:w1", "a-report"]
+    );
+
+    let mut view = new_view();
+    view.sync(&f.model(JumpFilter::Latest));
+    let notice = |row: &Row| view.rows().window().id(row.item?).cloned();
+    let workers = rows_of(&view).into_iter().filter(is_worker);
+    let notices: Vec<_> = workers.map(|row| notice(&row)).collect();
+    assert_eq!(
+        notices,
+        ["y-spawn-a", "x-spawn-b"].map(|id| Some(id.to_owned())),
+        "each card keeps the first notice of its worker"
     );
 }
 
@@ -217,7 +259,7 @@ fn unannounced_workers_follow_their_batch_and_loose_ones_close_the_thread() {
 fn overflowing_workers_are_counted_not_dropped() {
     let mut f = Fixture::new();
     f.agent("a-finished", Some(ROOT), None, v1::AgentState::Done);
-    for ix in 0..UNANNOUNCED_WORKER_LIMIT {
+    for ix in 0..8 {
         f.worker(&format!("w{ix}"), None);
     }
     f.text("ask", 10, None);
@@ -266,74 +308,50 @@ fn ordinals_order_rows_even_when_imported_rows_lack_dates() {
 }
 
 #[test]
-fn route_event_row_claims_only_what_the_event_records() {
+fn a_route_switch_goes_after_earlier_messages_until_a_message_records_it() {
+    let (t_0953, t_1042, t_1050) = (1_796_464_380, 1_796_467_320, 1_796_467_800);
     let mut f = Fixture::new();
-    f.worker("a", None);
-    f.text("ask", 10, None);
-    f.route_switch("switch", "a", 20);
-    let notice = |f: &Fixture| {
-        f.live_rows(JumpFilter::Errors)
-            .into_iter()
-            .find_map(|row| match row {
-                LiveRow::Entry(CoordinatorTimelineEntry::FallbackHandoff {
-                    notice,
-                    occurred_at,
-                    ..
-                }) => Some((notice, occurred_at)),
-                _ => None,
-            })
-    };
-    let expected = v1::HandoffNotice {
-        from_account_key: "first".to_owned(),
-        to_account_key: "second".to_owned(),
-        ..Default::default()
-    };
+    f.worker("map-view", None);
+    f.text("ti-update-0953", t_0953, None);
+    f.route_switch("route-map-view-2", "map-view", t_1042);
+    let workers = "workers:map-view+0";
     assert_eq!(
-        notice(&f),
-        Some((Box::new(expected.clone()), Some((20, 0))))
+        f.rows(JumpFilter::Latest),
+        ["ti-update-0953", "route-map-view-2", workers]
     );
 
-    let edit = |f: &mut Fixture, change: &dyn Fn(&mut v1::RouteEvent)| {
-        let events = Arc::make_mut(&mut f.snapshot.route_events);
-        change(events.get_mut("switch").expect("switch"));
-    };
-    for (kind, cause, reason) in [
-        (
-            v1::RouteEventKind::Rollover,
-            Some(v1::ErrorClass::MacroQuotaExhausted),
-            v1::HandoffReason::Quota,
-        ),
-        (
-            v1::RouteEventKind::Rollover,
-            Some(v1::ErrorClass::ProviderOutage),
-            v1::HandoffReason::Outage,
-        ),
-        (
-            v1::RouteEventKind::ManualSwitch,
-            None,
-            v1::HandoffReason::Manual,
-        ),
-        (
-            v1::RouteEventKind::Failback,
-            None,
-            v1::HandoffReason::Failback,
-        ),
-    ] {
-        edit(&mut f, &|event| {
-            event.kind = Some(kind as i32);
-            event.cause = cause.map(|cause| cause as i32);
-        });
-        let (recorded, _) = notice(&f).expect("route event");
-        assert_eq!(recorded.reason, Some(reason as i32));
-        assert_eq!(
-            (recorded.context_policy, recorded.cache_impact),
-            (None, None)
-        );
-    }
+    let handoff = v1::transcript_item::Body::Handoff(v1::HandoffNotice::default());
+    f.item("ti-handoff-1042", t_1042, handoff);
+    f.text("ti-update-1050", t_1050, None);
+    assert_eq!(
+        f.rows(JumpFilter::Latest),
+        [
+            "ti-update-0953",
+            "ti-handoff-1042",
+            "ti-update-1050",
+            workers
+        ]
+    );
+}
 
-    edit(&mut f, &|event| {
-        event.kind = Some(v1::RouteEventKind::Released as i32);
-        event.to_account_key.clear();
-    });
-    assert_eq!(notice(&f), None, "a released route is not a switch");
+#[test]
+fn messages_are_read_once_and_then_only_when_they_change() {
+    let mut f = Fixture::new();
+    f.text("ti-1", 10, None);
+    let mut view = new_view();
+    let mut read_by_sync = |f: &Fixture| {
+        scale_counters::take();
+        view.sync(&f.model(JumpFilter::Latest));
+        let read = scale_counters::take().rows(scale_counters::Surface::Coordinator);
+        (labels(&view), read.visited)
+    };
+    assert_eq!(read_by_sync(&f), (vec!["ti-1".to_owned()], 1));
+    assert_eq!(read_by_sync(&f).1, 0);
+    f.snapshot.revision += 1;
+    assert_eq!(read_by_sync(&f).1, 0, "a new revision of the same rows");
+
+    f.text("ti-2", 20, None);
+    let (rows, read) = read_by_sync(&f);
+    assert_eq!(rows, ["ti-1", "ti-2"]);
+    assert_eq!(read, 1, "only the new message");
 }

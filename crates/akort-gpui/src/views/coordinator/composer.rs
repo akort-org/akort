@@ -3,6 +3,7 @@
 use super::*;
 use crate::session::AgentAction;
 use crate::views::agent_chat::composer as chrome;
+use crate::views::repaint;
 
 pub(super) fn coordinator_queue_is_primary_for(
     active_tab: PanelTab,
@@ -248,7 +249,7 @@ pub(super) fn render_composer(
                         s.clear_context_from_composer(&tid, current, cx);
                     });
                 }
-                window.refresh();
+                repaint::chat(window, cx);
             },
             cx,
         )

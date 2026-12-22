@@ -735,7 +735,7 @@ fn project_catalog_preserves_display_names_and_active_count_is_unified(cx: &mut 
             name: "Atlas Platform".into(),
             ..Default::default()
         };
-        s.projects = vec![atlas.clone()];
+        s.projects = Arc::new(vec![atlas.clone()]);
         s.projects_loaded = true;
         let snap = Arc::make_mut(&mut s.snapshot);
         Arc::make_mut(&mut snap.projects).insert("proj-atlas".into(), atlas);

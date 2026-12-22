@@ -1,6 +1,6 @@
 //! Background discovery of local repos and import sources; readers only ever see the cached result.
 
-use gpui::Context;
+use gpui::{App, Context};
 
 use crate::session::DesktopSession;
 
@@ -35,46 +35,46 @@ pub(super) fn ensure_scan_with(
     detect: impl FnOnce() -> LocalDiscovery + Send + 'static,
     cx: &mut Context<DesktopSession>,
 ) {
-    let Some(ticket) = ui_state().lock().scan.begin() else {
+    let Some(ticket) = ui_state(cx).scan.begin() else {
         return;
     };
     let scan = cx.background_executor().spawn(async move { detect() });
     cx.spawn(async move |this, cx| {
         let found = scan.await;
-        {
-            let mut st = ui_state().lock();
+        cx.update(|cx| {
+            let st = ui_state(cx);
             if st.scan.settle(ticket) {
                 st.discovered = Some(found);
             }
-        }
+        });
         let _ = this.update(cx, |_, cx| cx.notify());
     })
     .detach();
 }
 
-pub(super) fn cached_detected_sources() -> Vec<DetectedImportSource> {
-    let st = ui_state().lock();
+pub(super) fn cached_detected_sources(cx: &mut App) -> Vec<DetectedImportSource> {
+    let st = ui_state(cx);
     st.discovered
         .as_ref()
         .map(|found| found.sources.clone())
         .unwrap_or_default()
 }
 
-pub(super) fn cached_local_git_repos() -> Vec<DetectedLocalRepo> {
-    let st = ui_state().lock();
+pub(super) fn cached_local_git_repos(cx: &mut App) -> Vec<DetectedLocalRepo> {
+    let st = ui_state(cx);
     st.discovered
         .as_ref()
         .map(|found| found.repos.clone())
         .unwrap_or_default()
 }
 
-pub(super) fn scan_pending() -> bool {
-    ui_state().lock().scan.is_pending()
+pub(super) fn scan_pending(cx: &mut App) -> bool {
+    ui_state(cx).scan.is_pending()
 }
 
 /// Local repos are unknown so far; shadow sessions never list them.
-pub(super) fn first_scan_pending(session: &DesktopSession) -> bool {
-    !session.is_shadow() && ui_state().lock().discovered.is_none()
+pub(super) fn first_scan_pending(session: &DesktopSession, cx: &mut App) -> bool {
+    !session.is_shadow() && ui_state(cx).discovered.is_none()
 }
 
 #[cfg(test)]

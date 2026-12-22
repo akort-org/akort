@@ -17,7 +17,7 @@ use crate::views::overlays::{
     available_worktrees, next_project_id, resolve_selected_project, should_clear_new_thread_prompt,
     validate_submission_selection,
 };
-use crate::views::sidebar::{ProjectGroup, resolve_project_favicon};
+use crate::views::sidebar::{ProjectIndex, resolve_project_favicon};
 
 use super::{col, content_width, row, state};
 
@@ -180,7 +180,8 @@ fn ensure_subscription(input: &Entity<TextInput>, cx: &mut Context<DesktopSessio
 }
 
 /// Focuses the composer once Home is on screen and no overlay owns the keyboard.
-fn focus_on_arrival(handle: FocusHandle, blocked: bool) -> gpui::Canvas<()> {
+/// Belongs to the page: inside the composer's row it would take the focus again on every scroll back.
+pub(super) fn focus_on_arrival(handle: FocusHandle, blocked: bool) -> gpui::Canvas<()> {
     gpui::canvas(
         move |_, window, cx| {
             let arrived = window.use_keyed_state("home-composer-arrived", cx, |_, _| false);
@@ -197,18 +198,17 @@ fn focus_on_arrival(handle: FocusHandle, blocked: bool) -> gpui::Canvas<()> {
 
 pub(super) fn render_composer(
     session: &DesktopSession,
-    groups: &[ProjectGroup],
+    index: &ProjectIndex,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
     let input = composer_input(cx);
     ensure_subscription(&input, cx);
-    let focus = input.focus_handle(cx);
+    let click_focus = input.focus_handle(cx);
     let error = state(cx).error.clone();
     let stacked = content_width(layout) < STACKED_BELOW;
 
-    let click_focus = focus.clone();
     let field = div()
         .id("home-composer-field")
         .debug_selector(|| "home-composer-field".to_owned())
@@ -220,7 +220,7 @@ pub(super) fn render_composer(
             window.focus(&click_focus, cx);
         }))
         .child(input);
-    let chip = render_project_chip(session, groups, bump, cx);
+    let chip = render_project_chip(session, index, bump, cx);
     let toggle = render_worktree_toggle(session, bump, cx);
     let start = render_start(session, cx);
 
@@ -246,7 +246,6 @@ pub(super) fn render_composer(
         .relative()
         .p(px(12.0))
         .gap(px(8.0))
-        .child(focus_on_arrival(focus, !session.home_owns_input()))
         .child(body);
     if let Some(message) = error {
         card = card.child(
@@ -267,7 +266,7 @@ pub(super) fn render_composer(
 
 fn render_project_chip(
     session: &DesktopSession,
-    groups: &[ProjectGroup],
+    index: &ProjectIndex,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -276,10 +275,11 @@ fn render_project_chip(
     let next = next_project_id(&target.projects, target.id());
     let (label, tile) = match project {
         Some(project) => {
-            let favicon = groups
+            let favicon = index
+                .active
                 .iter()
-                .find(|g| g.id == project.id)
-                .and_then(|group| resolve_project_favicon(group, session, cx));
+                .find(|threads| threads.project.id == project.id)
+                .and_then(|threads| resolve_project_favicon(&threads.project, session, cx));
             (
                 project.label.clone(),
                 render_project_icon(&project.label, project.settings.as_ref(), favicon, 18.0)

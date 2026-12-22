@@ -1,0 +1,12 @@
+//! `DesktopSession` tests, split by concern.
+
+mod actions;
+mod handoff_receipts;
+mod handoff_undo;
+mod interests;
+mod keys;
+mod pins;
+mod receipts;
+mod seam;
+mod switch;
+mod threads;

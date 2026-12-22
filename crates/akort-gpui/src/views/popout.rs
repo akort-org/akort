@@ -15,14 +15,15 @@ use crate::brand;
 use crate::components;
 use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
 use crate::session::{
-    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, PrSubTab, WindowKey,
-    close_thread_interest_pair,
+    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, PrSubTab,
+    SessionEvent, WindowKey, close_thread_interest_pair,
 };
 use crate::theme;
 use crate::v1;
+use crate::views::chat_view::registry::{self, Surface};
 use crate::views::prs::PrInteractionTarget;
 use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
-use crate::views::{agent_chat, grid, overlays, placed, plan, prs, tree};
+use crate::views::{agent_chat, grid, overlays, placed, plan, prs, repaint, tree};
 
 static NEXT_POPOUT_INTEREST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +61,7 @@ pub struct PopoutView {
     agent_target: Option<AgentTarget>,
     thread_interests: Option<(String, String)>,
     _observe: Subscription,
+    _observe_store: Subscription,
     _observe_local: Subscription,
 }
 
@@ -72,6 +74,7 @@ impl PopoutView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
+        let observe_store = cx.subscribe(&session, |_, _, _: &SessionEvent, cx| cx.notify());
         let (selected_pr_id, pr_sub_tab, pr_diff_open) = {
             let s = session.read(cx);
             let pr_id = if matches!(key.surface, PopoutSurface::Prs) && !key.target_id.is_empty() {
@@ -130,7 +133,15 @@ impl PopoutView {
             }
         };
 
-        cx.on_release(|view, cx| {
+        let window_id = window.window_handle().window_id();
+        let surfaces = repaint::Surfaces {
+            panel: cx.entity_id(),
+            chat: cx.entity_id(),
+        };
+        repaint::register(window_id, surfaces, cx);
+        cx.on_release(move |view, cx| {
+            repaint::unregister(window_id, surfaces, cx);
+            registry::close(Surface::Popout, window_id, cx);
             view.store.close_interest(&view.tree_interest_id);
             if matches!(view.key.surface, PopoutSurface::Grid) {
                 view.session
@@ -155,6 +166,7 @@ impl PopoutView {
             agent_target,
             thread_interests,
             _observe: observe,
+            _observe_store: observe_store,
             _observe_local: observe_local,
         }
     }

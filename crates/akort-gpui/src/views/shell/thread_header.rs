@@ -7,13 +7,14 @@ use gpui::{
 
 use crate::components::{self, Tone};
 use crate::layout::LayoutRects;
+use crate::project_icon::render_project_icon;
 use crate::session::{DesktopSession, DetailsSubView, PanelTab};
 use crate::theme::{self, AgentState, radius};
 use crate::views::shortcuts::{chord, shift_chord};
-use crate::views::sidebar;
 
 use super::ShellUiState;
-use super::chrome::panel_toggle_available;
+use super::chrome::panel_toggle_shown;
+use super::models::header::{MenuModel, ThreadHeader, ThreadPill};
 
 const PAD: f32 = 12.0;
 const GAP: f32 = 6.0;
@@ -23,53 +24,33 @@ const ROOMY_W: f32 = 900.0;
 /// Header width kept for the title before the tabs start to scroll.
 const TITLE_MIN_W: f32 = 200.0;
 
-/// Inline agent chat owns its own Pop out button, and non-detachable surfaces omit it.
-fn popout_available(session: &DesktopSession) -> bool {
-    session.inline_agent.is_none() && session.active_popout_key().is_some()
-}
-
 /// Distance from the window's right edge to the Pause button's right edge.
-pub(super) fn pause_right_inset(session: &DesktopSession, layout: &LayoutRects) -> f32 {
-    let icons = usize::from(popout_available(session))
-        + usize::from(panel_toggle_available(session, layout));
+pub(super) fn pause_right_inset(menu: &MenuModel, layout: &LayoutRects) -> f32 {
+    let icons = usize::from(menu.popout_available)
+        + usize::from(panel_toggle_shown(menu.full_page_open, layout));
     PAD + icons as f32 * (ICON_BTN + GAP)
 }
 
-fn stage_progress(session: &DesktopSession) -> Option<(u64, u64)> {
-    let counts = session.active_mission()?.counts.as_ref()?;
-    let total = counts.running + counts.waiting + counts.needs_you + counts.done;
-    (total > 0).then_some((counts.done, total))
-}
-
-fn thread_state_pill(session: &DesktopSession) -> Option<gpui::Div> {
-    if session.is_paused() {
-        let tone = Tone::Accent;
-        return Some(components::state_pill("Paused", tone.fg(), tone.fill()));
-    }
-    let state = sidebar::thread_state(session, &session.active_mission_id)?;
-    let running = session
-        .active_mission()
-        .and_then(|m| m.counts.as_ref())
-        .map_or(0, |c| c.running);
-    let label = if state == AgentState::Running {
-        format!("{running} running")
-    } else {
-        state.label().to_owned()
+fn thread_state_pill(pill: ThreadPill) -> gpui::Div {
+    let (state, label) = match pill {
+        ThreadPill::Paused => {
+            let tone = Tone::Accent;
+            return components::state_pill("Paused", tone.fg(), tone.fill());
+        }
+        ThreadPill::Running(agents) => (AgentState::Running, format!("{agents} running")),
+        ThreadPill::Other(state) => (state, state.label().to_owned()),
     };
-    Some(components::state_pill(label, state.color(), state.fill()))
+    components::state_pill(label, state.color(), state.fill())
 }
 
 pub(super) fn render_thread_title(
-    session: &DesktopSession,
+    thread: &ThreadHeader,
     layout: &LayoutRects,
     width: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let title = session
-        .active_mission()
-        .map_or("No active thread", |m| m.title.as_str())
-        .to_owned();
+    let title = thread.title.clone();
     let mut row = div()
         .group("thread-title")
         .flex()
@@ -78,8 +59,14 @@ pub(super) fn render_thread_title(
         .min_w_0()
         .items_center()
         .gap(px(8.0));
-    if let Some((name, icon)) = sidebar::active_thread_project(session, 20.0, cx) {
-        row = row.child(icon);
+    if let Some(project) = &thread.project {
+        let (name, settings) = (project.name.clone(), project.settings.as_ref());
+        row = row.child(render_project_icon(
+            &name,
+            settings,
+            project.favicon.image(),
+            20.0,
+        ));
         if width >= ROOMY_W {
             row = row
                 .child(
@@ -106,15 +93,12 @@ pub(super) fn render_thread_title(
             )
             .tooltip(components::text_tooltip(title)),
     );
-    let Some(mission_id) = session
-        .active_mission()
-        .map(|_| session.active_mission_id.clone())
-    else {
+    let Some(mission_id) = thread.mission_id.clone() else {
         return row.into_any_element();
     };
-    row = row.children(thread_state_pill(session));
+    row = row.children(thread.pill.map(thread_state_pill));
     if width >= ROOMY_W {
-        row = row.child(render_stages_pill(session, bump, cx));
+        row = row.child(render_stages_pill(thread, bump, cx));
     }
     row.child(
         components::icon_button("chrome-regenerate-title", "rotate-cw", false)
@@ -129,11 +113,11 @@ pub(super) fn render_thread_title(
 }
 
 fn render_stages_pill(
-    session: &DesktopSession,
+    thread: &ThreadHeader,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let progress = stage_progress(session);
+    let progress = thread.stages;
     let tooltip = progress.map_or_else(
         || "Open stages".to_owned(),
         |(done, total)| format!("Open stages · {done} of {total} done"),
@@ -170,7 +154,7 @@ fn render_stages_pill(
 }
 
 pub(super) fn render_thread_controls(
-    session: &DesktopSession,
+    thread: &ThreadHeader,
     layout: &LayoutRects,
     width: f32,
     shell_ui: Option<&Entity<ShellUiState>>,
@@ -190,10 +174,10 @@ pub(super) fn render_thread_controls(
                 .min_w_0()
                 .flex_shrink(1.0)
                 .overflow_x_scroll()
-                .child(render_tabs(session, layout, cx)),
+                .child(render_tabs(thread, layout, cx)),
         )
-        .child(render_pause_split(session, layout.type_bump, shell_ui, cx));
-    if popout_available(session) {
+        .child(render_pause_split(thread, layout.type_bump, shell_ui, cx));
+    if thread.popout_available {
         right = right.child(
             components::icon_button("chrome-popout", "external-link", false)
                 .tooltip(components::tooltip_with_shortcut(
@@ -210,7 +194,7 @@ pub(super) fn render_thread_controls(
                 })),
         );
     }
-    if panel_toggle_available(session, layout) {
+    if panel_toggle_shown(false, layout) {
         let open = layout.panel_visible();
         right = right.child(
             components::icon_button("chrome-panel-toggle", "panel-right", false)
@@ -230,16 +214,16 @@ pub(super) fn render_thread_controls(
 }
 
 fn render_tabs(
-    session: &DesktopSession,
+    thread: &ThreadHeader,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Div {
-    let requests = session.owner_requests().len();
+    let requests = thread.requests;
     let tabs: Vec<_> = PanelTab::ALL
         .iter()
         .copied()
         .map(|tab| {
-            let active = session.active_tab == tab && layout.panel_visible();
+            let active = thread.active_tab == tab && layout.panel_visible();
             let id = format!("tab-{}", tab.label());
             let mut segment =
                 components::segment(SharedString::from(id.clone()), tab.label(), active)
@@ -256,12 +240,12 @@ fn render_tabs(
 }
 
 fn render_pause_split(
-    session: &DesktopSession,
+    thread: &ThreadHeader,
     bump: f32,
     shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let paused = session.is_paused();
+    let paused = thread.paused;
     let pause_ui = shell_ui.cloned();
     let (icon, label, tooltip) = if paused {
         ("play", "Resume", "Resume every agent in this thread")

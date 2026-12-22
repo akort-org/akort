@@ -13,37 +13,28 @@ use crate::views::placed;
 use crate::views::shortcuts::shift_chord;
 
 use super::ShellUiState;
+use super::models::header::MenuModel;
 use super::thread_header::pause_right_inset;
 
 const MENU_W: f32 = 240.0;
 
 pub(super) fn render_shell_dropdowns(
-    session: &DesktopSession,
+    model: &MenuModel,
     layout: &LayoutRects,
     shell_ui: &Entity<ShellUiState>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let ui = shell_ui.read(cx);
-    let pause_open = ui.pause_menu_open;
-    let stop_armed = ui.stop_all_armed;
-    if !pause_open {
-        return div().into_any_element();
-    }
+    let MenuModel {
+        stop_armed, paused, ..
+    } = *model;
     let bump = layout.type_bump;
-    let paused = session.is_paused();
     let dismiss_ui = shell_ui.clone();
 
-    let active_mission_id =
-        (!session.active_mission_id.is_empty()).then(|| session.active_mission_id.clone());
-    let active_thread_id = session
-        .inline_agent
-        .as_ref()
-        .map(|t| t.thread_id.clone())
-        .filter(|id| !id.is_empty())
-        .or_else(|| session.coordinator_thread_id());
+    let active_mission_id = model.mission_id.clone();
+    let active_thread_id = model.thread_id.clone();
     let extra_rows =
         usize::from(active_mission_id.is_some()) + usize::from(active_thread_id.is_some());
-    let menu_x = (layout.window.w - pause_right_inset(session, layout) - MENU_W).max(8.0);
+    let menu_x = (layout.window.w - pause_right_inset(model, layout) - MENU_W).max(8.0);
     let menu_h = (if stop_armed { 166.0 } else { 126.0 }) + (extra_rows as f32 * 34.0);
     let ui_pause = shell_ui.clone();
     let ui_resume = shell_ui.clone();

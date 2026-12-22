@@ -35,6 +35,8 @@ pub struct Faults {
     /// Request changes are not streamed, so the store keeps the rows it has.
     pub hide_requests: AtomicBool,
     pub refuse_request_lists: AtomicBool,
+    /// The task that uploads the next message body dies.
+    pub panic_on_next_stage: AtomicBool,
     /// This request is on the second page of every request list, or on none.
     pub paged_out: Mutex<Option<PagedOut>>,
     pub next: Mutex<VecDeque<Fault>>,
@@ -194,6 +196,11 @@ macro_rules! delegate_client {
                 let inner = self.inner.clone();
                 self.faults.apply(r.meta.clone().as_ref(), move || inner.send(r))
             }
+            fn send_with_attachments(&self, r: v1::SendWithAttachmentsRequest) -> Rpc<v1::Receipt> {
+                let inner = self.inner.clone();
+                let meta = r.meta.clone().or_else(|| r.send.as_ref()?.meta.clone());
+                self.faults.apply(meta.as_ref(), move || inner.send_with_attachments(r))
+            }
             fn steer(&self, r: v1::SteerRequest) -> Rpc<v1::Receipt> {
                 let inner = self.inner.clone();
                 self.faults.apply(r.meta.clone().as_ref(), move || inner.steer(r))
@@ -215,6 +222,13 @@ macro_rules! delegate_client {
                 let second_page = token.is_some_and(|token| !token.is_empty());
                 Box::pin(async move { Ok(paged_out.split(second_page, listed.await?)) })
             }
+            fn stage_batch(&self, r: v1::StageBatchRequest) -> Rpc<v1::Receipt> {
+                assert!(
+                    !self.faults.panic_on_next_stage.swap(false, Ordering::SeqCst),
+                    "planned fault"
+                );
+                self.inner.stage_batch(r)
+            }
             fn get_receipt(&self, r: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
                 if self.faults.is_hiding() {
                     return Box::pin(async { Err(ClientError::Transport("link down".into())) });
@@ -230,7 +244,7 @@ delegate_client! {
     list_waves(ListWavesRequest) -> ListWavesResponse; list_transcript(ListTranscriptRequest) -> ListTranscriptResponse; list_markers(ListMarkersRequest) -> ListMarkersResponse; list_queue(ListQueueRequest) -> ListQueueResponse;
     list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse;
     list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse; list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
-    stage_batch(StageBatchRequest) -> Receipt; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
+    upload_artifact(UploadArtifactRequest) -> UploadArtifactResponse; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt; commit_import(CommitImportRequest) -> Receipt; cancel_import(CancelImportRequest) -> Receipt; remove_import(RemoveImportRequest) -> Receipt;
     create_mission(CreateMissionRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; queue(QueueRequest) -> Receipt;
     update_stage(UpdateStageRequest) -> Receipt;

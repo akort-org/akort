@@ -3,14 +3,18 @@ use std::time::{Duration, Instant};
 
 use akort_proto::{MAX_CITATION_COMMENT_BYTES, MAX_CITATIONS_PER_MESSAGE};
 use gpui::{
-    App, AppContext as _, Div, Entity, FontWeight, Global, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext as _, Div, Entity, EntityId, FontWeight, Global, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use super::row_height::RowRef;
 use crate::components;
 use crate::text_input::{TextInput, TextInputConfig, clamp_utf8_boundary};
 use crate::theme::{self, Token, radius};
 use crate::v1;
+use crate::views::chat_view::registry;
+use crate::views::chat_view::{ChatView, cancel_searches};
+use crate::views::repaint;
 
 const HIGHLIGHT_DURATION: Duration = Duration::from_secs(2);
 const CHIP_SNIPPET_CHARS: usize = 72;
@@ -185,20 +189,41 @@ pub fn take_proto_citations_for_thread(thread_id: &str, cx: &mut App) -> Vec<v1:
     protos
 }
 
+/// The highlight has a border and padding, so the row changes height with it.
+fn highlight_changed(cx: &mut App) {
+    let ui = cx.try_global::<TranscriptCitationUiState>();
+    let highlighted = ui.and_then(|ui| ui.highlighted_item.as_ref());
+    if let Some(row) = highlighted.map(|(thread, item, _)| RowRef::new(thread, item)) {
+        row.height_changed(cx);
+    }
+}
+
 pub fn schedule_highlight_expiry_refresh(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(HIGHLIGHT_DURATION + Duration::from_millis(25))
             .await;
-        cx.update(|cx| cx.refresh_windows());
+        cx.update(highlight_changed);
     })
     .detach();
+}
+
+/// Redraws the surfaces that show `thread_id`, or the Coordinator of `window` when it shows no messages.
+fn redraw_thread(thread_id: &str, window: &mut Window, cx: &mut App) {
+    if !registry::is_shown(thread_id, cx) {
+        return repaint::chat(window, cx);
+    }
+    for view in registry::views_of(thread_id, cx) {
+        view.update(cx, |_, cx| cx.notify());
+    }
 }
 
 #[derive(Default)]
 pub struct TranscriptCitationUiState {
     pub expanded_cards: HashSet<(String, String)>,
     pub pending_jump: Option<(String, String)>,
+    /// The conversation that was clicked; without one, the first of the thread to draw jumps.
+    jumps_in: Option<EntityId>,
     pub highlighted_item: Option<(String, String, Instant)>,
 }
 
@@ -221,6 +246,13 @@ impl TranscriptCitationUiState {
         let (t, s) = (thread_id.to_owned(), source_item_id.to_owned());
         self.highlighted_item = Some((t.clone(), s.clone(), Instant::now() + HIGHLIGHT_DURATION));
         self.pending_jump = Some((t, s));
+        self.jumps_in = None;
+    }
+
+    /// The jump that waits for the conversation `view` of `thread_id`.
+    pub(crate) fn take_jump_of(&mut self, thread_id: &str, view: EntityId) -> Option<String> {
+        let is_here = self.jumps_in.is_none_or(|clicked| clicked == view);
+        is_here.then(|| self.take_pending_jump(thread_id)).flatten()
     }
 
     pub fn take_pending_jump(&mut self, thread_id: &str) -> Option<String> {
@@ -351,12 +383,12 @@ pub fn render_composer_citation_strip_for_app(thread_id: &str, cx: &mut App) -> 
             .rounded(px(radius::CHIP))
             .cursor_pointer()
             .hover(|s| s.bg(theme::SURFACE_ACTIVE))
-            .on_click(move |_, w, cx| {
+            .on_click(move |_, window, cx| {
                 if cx.has_global::<ComposerCitationsState>() {
                     cx.global_mut::<ComposerCitationsState>()
                         .remove_citation(&tid, &rm_id);
                 }
-                w.refresh();
+                redraw_thread(&tid, window, cx);
             })
             .child(components::icon("x", 11.0, theme::MUTED));
         let input_box = div()
@@ -373,10 +405,11 @@ pub fn render_composer_citation_strip_for_app(thread_id: &str, cx: &mut App) -> 
     Some(strip)
 }
 
-pub fn render_message_citations(
+pub(crate) fn render_message_citations(
     thread_id: &str,
     item_id: &str,
     citations: &[v1::MessageCitation],
+    view: &Entity<ChatView>,
     cx: &App,
 ) -> Option<Div> {
     if citations.is_empty() {
@@ -393,6 +426,8 @@ pub fn render_message_citations(
             thread_id.to_owned(),
             c.source_item_id.clone(),
         );
+        let toggle_thread = thread_id.to_owned();
+        let view = view.clone();
         let body = if exp {
             c.quoted_text.clone()
         } else {
@@ -402,27 +437,30 @@ pub fn render_message_citations(
         let toggle = hrow(5.0)
             .id(eid("citation-toggle", item_id, &c.id))
             .cursor_pointer()
-            .on_click(move |_, w, cx| {
+            .on_click(move |_, _, cx| {
                 cx.default_global::<TranscriptCitationUiState>()
                     .toggle_expanded(&ti, &tc);
-                w.refresh();
+                RowRef::new(&toggle_thread, &ti).height_changed(cx);
             })
             .child(components::icon(chevron, 11.0, theme::TERTIARY))
             .child(components::icon("quote", 12.0, theme::WAITING_DOT))
             .child(txt(theme::MUTED, "Quote"));
         let jump = components::pill_chip("Jump to source", false)
             .id(eid("citation-jump", item_id, &c.id))
+            .debug_selector(|| format!("citation-jump-{item_id}"))
             .h(px(20.0))
             .px(px(7.0))
             .gap(px(4.0))
             .cursor_pointer()
             .text_size(px(theme::size::TRAY_LABEL))
             .font_weight(FontWeight::MEDIUM)
-            .on_click(move |_, w, cx| {
-                cx.default_global::<TranscriptCitationUiState>()
-                    .request_jump(&jt, &js);
-                schedule_highlight_expiry_refresh(cx);
-                w.refresh();
+            .on_click(move |_, _, cx| {
+                highlight_changed(cx);
+                cancel_searches(cx);
+                let ui = cx.default_global::<TranscriptCitationUiState>();
+                ui.request_jump(&jt, &js);
+                ui.jumps_in = Some(view.entity_id());
+                view.update(cx, |_, cx| cx.notify());
             })
             .child(components::icon("arrow-up-right", 11.0, theme::MUTED));
         let quote = div()
@@ -440,55 +478,5 @@ pub fn render_message_citations(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn monotonic_numbering_cap_and_proto_conversion() {
-        let sample = |source: &str, quote: &str| v1::MessageCitation {
-            id: String::new(),
-            source_item_id: source.into(),
-            quoted_text: quote.into(),
-            comment: String::new(),
-            start_offset: 10,
-            end_offset: 10 + quote.len() as u32,
-            prefix: "before ".into(),
-            suffix: " after".into(),
-        };
-        let mut s = ComposerCitationsState::default();
-        let a = s.attach_citation("t-1", sample("m-1", "first")).unwrap();
-        let b = s.attach_citation("t-1", sample("m-1", "second")).unwrap();
-        assert_eq!(
-            (a.as_str(), b.as_str()),
-            ("assistant-quote-1", "assistant-quote-2")
-        );
-        assert!(s.remove_citation("t-1", &a) && !s.remove_citation("t-1", &a));
-        assert_eq!(
-            s.attach_citation("t-1", sample("m-2", "third")).as_deref(),
-            Some("assistant-quote-3")
-        );
-        s.clear_thread("t-1");
-        assert!(s.citations_for_thread("t-1").is_empty());
-        for i in 0..MAX_CITATIONS_PER_MESSAGE {
-            assert_eq!(
-                s.attach_citation("t-cap", sample("src", &format!("q {i}"))),
-                Some(format!("assistant-quote-{}", i + 1))
-            );
-        }
-        assert!(
-            s.attach_citation("t-cap", sample("src", "overflow"))
-                .is_none()
-        );
-        assert!(s.set_comment("t-cap", "assistant-quote-1", "Clarify".into()));
-        let protos = s.take_proto_citations("t-cap");
-        assert_eq!(protos.len(), MAX_CITATIONS_PER_MESSAGE);
-        assert_eq!(
-            (protos[0].id.as_str(), protos[0].comment.as_str()),
-            ("assistant-quote-1", "Clarify")
-        );
-        assert!(
-            akort_proto::validate_citations(&protos).is_ok()
-                && s.citations_for_thread("t-cap").is_empty()
-        );
-    }
-}
+#[path = "citations_tests.rs"]
+mod tests;

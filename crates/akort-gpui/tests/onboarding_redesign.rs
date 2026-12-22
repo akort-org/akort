@@ -27,7 +27,6 @@ type Fix = (
 
 fn build_shadow_root(cx: &mut TestAppContext) -> Fix {
     reset_onboarding_ui_state();
-    reset_import_wizard_ui_state();
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -285,7 +284,7 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
             .all(|mid| s.import_items.values().any(|i| i.manifest_id == *mid))
     });
     vcx.run_until_parked();
-    let u = sess.read_with(&vcx, |s, _| workspace_picker_summary(s));
+    let u = sess.update(&mut vcx, |s, cx| workspace_picker_summary(s, cx));
     assert_eq!(
         (
             u.total_discovered,
@@ -307,8 +306,8 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
         store.import_items(t3_ref.clone()).await.unwrap();
     });
     vcx.run_until_parked();
-    let (t3_paths, t3_only) = sess.read_with(&vcx, |s, _| {
-        let ws = discover_workspaces_from_session(s);
+    let (t3_paths, t3_only) = sess.update(&mut vcx, |s, cx| {
+        let ws = discover_workspaces_from_session(s, cx);
         let mut all = Vec::new();
         let mut solo = String::new();
         for w in &ws {
@@ -324,26 +323,29 @@ fn step_02_restage_guard_dir_import_and_batch_advance(cx: &mut TestAppContext) {
         }
         (all, solo)
     });
-    let ops = |vcx: &VisualTestContext| sess.read_with(vcx, |s, _| build_workspace_import_ops(s).0);
-    set_selected_workspace_paths(t3_paths);
+    let ops =
+        |vcx: &mut VisualTestContext| sess.update(vcx, |s, cx| build_workspace_import_ops(s, cx).0);
+    vcx.update(|_, cx| set_selected_workspace_paths(t3_paths, cx));
     assert!(
-        ops(&vcx).iter().any(
+        ops(&mut vcx).iter().any(
             |o| matches!(o, Op::CommitStaged { manifest_ref: r, .. } if r.id == "imp-shadow-t3")
         )
     );
-    set_keep_older_history_background(false);
-    set_selected_workspace_paths([t3_only]);
+    vcx.update(|_, cx| {
+        set_keep_older_history_background(false, cx);
+        set_selected_workspace_paths([t3_only], cx);
+    });
     sess.update(&mut vcx, |s, cx| {
         assert!(add_manual_folder_path(s, "/tmp/akort-manual-repo", cx))
     });
-    let sub = ops(&vcx);
+    let sub = ops(&mut vcx);
     assert!(sub.iter().any(|o| matches!(o, Op::RestageAndCommit { manifest_ref: r, selected_source_paths: p, .. } if r.id == "imp-shadow-t3" && !p.is_empty())));
     assert!(
         sub.iter()
             .any(|o| matches!(o, Op::CancelUnselectedManifest { .. }))
     );
-    set_selected_workspace_paths(["/tmp/akort-manual-repo".to_owned()]);
-    assert!(!ops(&vcx).iter().any(|o| matches!(o, Op::CancelUnselectedManifest { manifest_ref: r, .. } if r.id == "imp-shadow-t3")));
+    vcx.update(|_, cx| set_selected_workspace_paths(["/tmp/akort-manual-repo".to_owned()], cx));
+    assert!(!ops(&mut vcx).iter().any(|o| matches!(o, Op::CancelUnselectedManifest { manifest_ref: r, .. } if r.id == "imp-shadow-t3")));
 
     let run_ws = |vcx: &mut VisualTestContext, op: Op, want: Phase| {
         sess.update(vcx, |s, cx| {
@@ -451,7 +453,7 @@ fn step_03_workflow_reaches_create_thread_and_step_04_redirects_without_project(
         s.active_mission_id.clear();
         let mut snap = (*s.snapshot).clone();
         Arc::make_mut(&mut snap.projects).clear();
-        (s.snapshot, s.projects) = (Arc::new(snap), Vec::new());
+        (s.snapshot, s.projects) = (Arc::new(snap), Arc::default());
         s.open_management(Some(Onb(Step::Launch)), cx);
         assert!(!launch_first_thread_from_onboarding(s, cx));
         assert_eq!(s.active_management, Some(Onb(Step::Project)));

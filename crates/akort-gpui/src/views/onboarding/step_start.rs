@@ -237,7 +237,7 @@ pub(super) fn render_step_start(
         (st.workflow_mode, st.enabled_stages)
     };
     ensure_discovery_scan(cx);
-    let ws_summary = workspace_picker_summary(session);
+    let ws_summary = workspace_picker_summary(session, cx);
     let providers_value = providers_summary_value(session, providers);
     let workspaces_value = workspaces_summary_value(session, &ws_summary);
 

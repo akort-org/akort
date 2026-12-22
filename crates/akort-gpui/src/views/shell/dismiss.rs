@@ -17,7 +17,7 @@ impl RootView {
         let window_id = window.window_handle().window_id();
         if overlays::is_lightbox_open_for_window(Some(window_id), true, cx) {
             overlays::close_lightbox_in_window(Some(window_id), true, window, cx);
-            cx.notify();
+            self.session.update(cx, |_, cx| cx.notify());
             return;
         }
         let dropdown_open = self.shell_ui.read(cx).has_open_menu();

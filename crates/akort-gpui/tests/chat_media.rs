@@ -142,6 +142,7 @@ fn shadow_session(cx: &mut TestAppContext) -> gpui::Entity<DesktopSession> {
         };
         let store = AkortStore::new(connected.client.clone(), scope);
         let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+        store.close();
         (store, connected.shadow, mission_id)
     });
     cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx))
@@ -2377,7 +2378,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
         "Steer must not silently clear staged chips"
     );
 
-    // 3. Blank Enter when SendWithAttachments fails must preserve chips and surface error.
+    // 3. Blank Enter whose SendWithAttachments got no reply keeps the attachment on the message shown as sent.
     intercept.queue_send(SendOutcome::Error(ClientError::Transport(
         "daemon offline".to_owned(),
     )));
@@ -2385,11 +2386,13 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
         StagedComposerAttachment::submit_for_target(s, &target, "  ", cx);
     });
     drain_async(&rt, cx);
-    assert_eq!(
-        cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
-        1,
-        "failed blank-Enter submit must preserve staged chips"
-    );
+    assert!(cx.read(|cx| staged_attachments(&target.thread_id, cx).is_empty()));
+    let kept = session.read_with(cx, |s, _| {
+        let sent = s.outgoing_in(&target.thread_id);
+        sent.map(|message| message.attachments.len())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(kept, [1], "an unanswered send must not lose its attachment");
 
     // 4. Blank Enter when daemon accepts attachment-only SendWithAttachments dispatches real RPC and clears on receipt.
     intercept.queue_send(SendOutcome::Accepted);
@@ -2409,7 +2412,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
     assert_eq!(intercept.staged_body_for(batch_id).as_deref(), Some(""));
     assert!(
         cx.read(|cx| staged_attachments(&target.thread_id, cx).is_empty()),
-        "chips clear only after attachment-only SendWithAttachments succeeds"
+        "the retry of an attachment-only message leaves no chip behind"
     );
     store.close();
 }

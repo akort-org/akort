@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, div, px,
+    ListState, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::brand;
@@ -11,33 +11,40 @@ use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, ManagementView, PanelTab};
 use crate::theme::{self, AgentState, radius};
 use crate::views::shortcuts::{chord, shift_chord};
-use crate::views::{schedules, sidebar};
+use crate::views::sidebar;
 
 use super::folded_rail::render_folded_rail;
+use super::models::rail::RailModel;
 use super::{ProjectGroup, ShellUiState};
 
 pub(super) fn render_rail(
-    session: &DesktopSession,
+    model: &RailModel,
+    list: ListState,
     layout: &LayoutRects,
     shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    if layout.folded {
-        return render_folded_rail(session, cx);
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Rail);
+    if model.folded {
+        return render_folded_rail(model, list, cx);
     }
-    render_expanded_rail_content(session, layout, shell_ui, false, cx)
+    render_expanded_rail_content(model, list, layout, shell_ui, cx)
 }
 
 pub(super) fn render_expanded_rail_content(
-    session: &DesktopSession,
+    model: &RailModel,
+    list: ListState,
     layout: &LayoutRects,
     shell_ui: Option<&Entity<ShellUiState>>,
-    in_drawer: bool,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let requests = session.owner_requests().len();
-    let active_mgmt = session.active_management;
+    let RailModel {
+        in_drawer,
+        open_requests: requests,
+        ..
+    } = *model;
 
     let collapse_btn = components::icon_button(
         if in_drawer {
@@ -128,8 +135,7 @@ pub(super) fn render_expanded_rail_content(
             s.open_new_thread_popover(cx);
         }));
 
-    let home_active = session.visible_management() == Some(ManagementView::Home);
-    let home_row = rail_nav_row("rail-home", "house", "Home", home_active, bump)
+    let home_row = rail_nav_row("rail-home", "house", "Home", model.home_active, bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx)));
 
     let search_row = rail_nav_row("rail-search", "search", "Search", false, bump)
@@ -139,34 +145,33 @@ pub(super) fn render_expanded_rail_content(
             s.toggle_command_palette(cx);
         }));
 
-    let needs_active = session.active_tab == PanelTab::NeedsYou
-        && !session.panel_collapsed
-        && !session.full_page_open();
+    let needs_active = model.needs_you_active;
     let mut needs_row = rail_nav_row("rail-needs-you", "inbox", "Needs you", needs_active, bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)));
     if requests > 0 {
         needs_row = needs_row.child(components::count_pill(requests, Tone::Warn));
     }
 
-    let projects_list = sidebar::render_projects_section(session, layout, shell_ui, in_drawer, cx);
+    let projects_list =
+        sidebar::render_projects_section(&model.projects, list, shell_ui, in_drawer, bump, cx);
 
-    let import_active = session.import_modal_open;
-    let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
-    let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
-    let active_schedules = schedules::count_active_schedules(&session.snapshot.scheduled_tasks);
-    let usage_active = session.account_popover_open;
-    let settings_active = session.settings_open && active_mgmt.is_none();
-    let usage_tooltip = if session.coordination_account.sync_error.is_some() {
+    let RailModel {
+        import_active,
+        docs_active,
+        schedules_active,
+        account_open: usage_active,
+        settings_active,
+        ..
+    } = *model;
+    let usage_tooltip = if model.has_sync_error {
         "Usage & Accounts · Sync issue"
     } else {
         "Usage & Accounts"
     };
-    let schedule_dot = (active_schedules > 0).then_some(AgentState::Running.color());
-    let usage_dot = session
-        .coordination_account
-        .sync_error
-        .is_some()
-        .then_some(theme::RECONNECT);
+    let schedule_dot = model
+        .has_running_schedule
+        .then_some(AgentState::Running.color());
+    let usage_dot = model.has_sync_error.then_some(theme::RECONNECT);
 
     let bottom_bar = div()
         .flex()
@@ -404,12 +409,11 @@ pub(super) fn rail_icon_button(
 
 pub(super) fn render_account_avatar_button(
     id: &'static str,
-    session: &DesktopSession,
+    model: &RailModel,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let account = &session.coordination_account;
-    let active = session.account_popover_open;
-    let tooltip_label = if account.sync_error.is_some() {
+    let active = model.account_open;
+    let tooltip_label = if model.has_sync_error {
         "Account · Sync issue"
     } else {
         "Account"
@@ -434,13 +438,7 @@ pub(super) fn render_account_avatar_button(
         .tooltip(components::text_tooltip(tooltip_label))
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_account_popover(cx)));
 
-    if account.signed_in {
-        let initials = account
-            .user_initials
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("AK")
-            .to_owned();
+    if let Some(initials) = model.initials.clone() {
         avatar = avatar.child(
             components::text(theme::size::MONO_COUNTER, theme::INK, initials)
                 .font_weight(FontWeight::SEMIBOLD),
@@ -449,7 +447,7 @@ pub(super) fn render_account_avatar_button(
         avatar = avatar.child(components::icon("user-round", 14.0, theme::MUTED));
     }
 
-    if account.sync_error.is_some() {
+    if model.has_sync_error {
         avatar = avatar.child(
             div()
                 .absolute()

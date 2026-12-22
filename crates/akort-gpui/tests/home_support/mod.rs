@@ -111,5 +111,5 @@ pub fn composer_focused(vcx: &mut VisualTestContext) -> bool {
 
 /// A project the backend does not know, so every launch into it is rejected.
 pub fn ghost(session: &mut DesktopSession) {
-    session.projects.push(project("project-ghost", "Ghost"));
+    Arc::make_mut(&mut session.projects).push(project("project-ghost", "Ghost"));
 }

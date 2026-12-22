@@ -21,10 +21,12 @@ fn interest_loaded(session: &DesktopSession, interest_id: &str) -> bool {
     loaded(&session.snapshot) && loaded(&session.store.snapshot())
 }
 
+/// Loaded rows show while they are refreshed. A thread that was never stored has no window, and is empty once
+/// its interest has loaded.
 pub(super) fn conversation_phase(
     session: &DesktopSession,
     thread_id: &str,
-    has_items: bool,
+    has_rows: bool,
 ) -> ConversationPhase {
     if session.active_mission().is_none() {
         return ConversationPhase::NoThread;
@@ -36,9 +38,11 @@ pub(super) fn conversation_phase(
             ConversationPhase::Loading
         };
     }
-    if has_items {
+    let window = session.snapshot.transcript.thread(thread_id);
+    let is_known_empty = window.is_some_and(|window| !window.is_stale());
+    if has_rows {
         ConversationPhase::Ready
-    } else if interest_loaded(session, "coordinator-transcript") {
+    } else if is_known_empty || interest_loaded(session, "coordinator-transcript") {
         ConversationPhase::Empty
     } else {
         ConversationPhase::Loading
@@ -98,4 +102,25 @@ pub(super) fn render_phase_placeholder(phase: ConversationPhase) -> Option<AnyEl
             .debug_selector(|| selector.to_owned())
             .into_any_element(),
     )
+}
+
+/// Lies over the conversation, so that nothing moves when it comes and goes.
+pub(super) fn render_updating_marker(bump: f32) -> AnyElement {
+    div()
+        .debug_selector(|| "conversation-updating".to_owned())
+        .absolute()
+        .top(px(8.0))
+        .right(px(16.0))
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::HAIRLINE)
+        .child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::TERTIARY,
+            "Updating…",
+        ))
+        .into_any_element()
 }

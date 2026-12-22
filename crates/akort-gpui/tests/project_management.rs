@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{AkortStore, BackendMode, DeviceScope, StoreSnapshot, connect, v1};
 use akort_gpui::RootView;
-use akort_gpui::favicon_cache::{FaviconCache, FaviconState, favicon_cache_key};
+use akort_gpui::favicon_cache::{FaviconCache, FaviconState, FaviconSurface, favicon_cache_key};
 use akort_gpui::project_icon::render_project_icon;
 use akort_gpui::project_palette::ProjectColor;
 use akort_gpui::session::{DesktopSession, bootstrap_store};
@@ -141,7 +141,7 @@ impl Harness {
     fn load_and_wait_favicon(&mut self, pid: &str, path: &str) {
         let key = favicon_cache_key(self.rev(pid), path);
         self.session.update(&mut self.vcx, |s, cx| {
-            let _ = FaviconCache::ensure_loaded(pid, &key, s, cx);
+            let _ = FaviconCache::ensure_loaded(FaviconSurface::Rail, pid, &key, s, cx);
         });
         let pid_owned = pid.to_owned();
         let key_owned = key.clone();
@@ -723,7 +723,7 @@ fn sidebar_archived_disclosure_click_and_hydrated_deletion_without_resurrection(
             created_at: None,
             settings: None,
         };
-        s.projects.push(stale);
+        Arc::make_mut(&mut s.projects).push(stale);
         let mut next = (*s.snapshot).clone();
         let mut projects_map = (*next.projects).clone();
         projects_map.remove(PROJECT_BEACON);
@@ -774,7 +774,12 @@ fn favicon_empty_completions_release_slots_and_wake_queued_favicons(cx: &mut Tes
             .is_ok_and(|resp| resp.found)
     });
 
-    // Clear cache and pump renders so all 9 visible sidebar projects compete for the 8 slots.
+    // The sidebar loads icons of the rows in view only; folded, every project is in view.
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.sidebar_collapsed = true;
+        cx.notify();
+    });
+    // Clear cache and pump renders so all 9 projects compete for the 8 slots.
     h.vcx
         .update(|_w, cx| cx.default_global::<FaviconCache>().clear());
     let queued_key = favicon_cache_key(h.rev(queued_pid), "");

@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::components;
-use crate::favicon_cache::{FaviconCache, favicon_cache_key};
+use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
 use crate::layout::LayoutRects;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
 use crate::session::{DesktopSession, PanelTab};
@@ -140,6 +140,8 @@ pub(super) fn render_command_palette(
         .py(px(4.0))
         .overflow_y_scroll();
 
+    cx.default_global::<FaviconCache>()
+        .begin_render_pass(FaviconSurface::Palette);
     let mut flat_idx = 0usize;
     for (section_idx, (label, entries, show_all_agents)) in sections.into_iter().enumerate() {
         let mut header = components::section_label(label).px(px(8.0)).pb(px(4.0));
@@ -160,7 +162,13 @@ pub(super) fn render_command_palette(
                         .as_ref()
                         .map_or("", |s| s.favicon_path.as_str());
                     let key = favicon_cache_key(picon.revision, path);
-                    FaviconCache::ensure_loaded(&picon.id, &key, session, cx)
+                    FaviconCache::ensure_loaded(
+                        FaviconSurface::Palette,
+                        &picon.id,
+                        &key,
+                        session,
+                        cx,
+                    )
                 } else {
                     None
                 };
