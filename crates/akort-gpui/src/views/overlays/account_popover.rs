@@ -4,7 +4,8 @@ use akort_client::StoreSnapshot;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, ClickEvent, Context, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, anchored, deferred, div, point, px,
+    StatefulInteractiveElement, Styled, anchored, deferred, div, point,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::components;
@@ -108,6 +109,8 @@ pub(super) fn render_account_popover(
         (layout.status.y - 12.0).max(layout.chrome.bottom() + 48.0)
     };
 
+    // No client reaches a coordination service yet, so live users get no sync controls or claims.
+    let sync_available = session.is_shadow();
     let account = &session.coordination_account;
     let initials = account
         .user_initials
@@ -156,8 +159,13 @@ pub(super) fn render_account_popover(
                 .unwrap_or_else(|| "Signed in".to_owned()),
             "Syncing across your devices",
         )
-    } else {
+    } else if sync_available {
         ("Signed out".to_owned(), "Local and direct connections only")
+    } else {
+        (
+            "This device".to_owned(),
+            "Local and direct connections only",
+        )
     };
 
     let header = div()
@@ -225,6 +233,7 @@ pub(super) fn render_account_popover(
                         account.enabled,
                     )
                     .id("account-popover-coord-toggle")
+                    .debug_selector(|| "account-popover-coord-toggle".into())
                     .cursor_pointer()
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -601,6 +610,7 @@ pub(super) fn render_account_popover(
                 }))
         } else {
             components::primary_button("account-sign-in", "Sign in")
+                .debug_selector(|| "account-sign-in".into())
                 .h(px(26.0))
                 .px(px(12.0))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
@@ -612,6 +622,7 @@ pub(super) fn render_account_popover(
     let card_inner = components::l5_surface()
         .rounded(px(radius::CARD))
         .id("account-popover-card")
+        .debug_selector(|| "account-popover-card".into())
         .w(px(width))
         .occlude()
         .flex()
@@ -621,15 +632,17 @@ pub(super) fn render_account_popover(
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(header)
         .child(components::hairline_h())
-        .child(coord_section)
-        .child(components::hairline_h())
+        .when(sync_available, |card| {
+            card.child(coord_section).child(components::hairline_h())
+        })
         .child(unified_section)
         .child(components::hairline_h())
         .child(devices_section)
         .child(components::hairline_h())
         .child(quick_links)
-        .child(components::hairline_h())
-        .child(auth_footer);
+        .when(sync_available, |card| {
+            card.child(components::hairline_h()).child(auth_footer)
+        });
 
     // Keep zero margin on direct anchored() child so GPUI measures bounds cleanly.
     let card_element = if cx.reduce_motion() {

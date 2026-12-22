@@ -195,3 +195,15 @@ fn open_settings_from_connect(desk: &mut Desk) {
     desk.update(|s, cx| s.open_management(None, cx));
     open_settings(desk, SettingsTab::Remote);
 }
+
+#[gpui::test]
+fn account_popover_offers_sync_controls_on_shadow_only(cx: &mut TestAppContext) {
+    for shadow in [false, true] {
+        let mut desk = Desk::open(cx, shadow);
+        desk.update(|s, cx| s.toggle_account_popover(cx));
+        assert!(desk.shows("account-popover-card"));
+        for id in ["account-popover-coord-toggle", "account-sign-in"] {
+            assert_eq!(desk.shows(id), shadow, "{id}");
+        }
+    }
+}
