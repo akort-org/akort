@@ -1,4 +1,4 @@
-//! Machine load, running commands and shared build slots.
+//! Shared resources: live leases, or sample machine load, commands and build slots on the shadow backend.
 
 use super::*;
 
@@ -8,12 +8,7 @@ pub(super) fn render_resources(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if !session.is_shadow() {
-        return components::empty_state(
-            "cpu",
-            "No resource data yet",
-            "This machine isn't reporting its load, running commands or build slots.",
-        )
-        .into_any_element();
+        return render_leases(session, bump, cx);
     }
     let (gpu_acquired, compile_released) = cx
         .try_global::<DetailsUiState>()
