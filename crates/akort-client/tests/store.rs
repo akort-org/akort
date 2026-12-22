@@ -125,8 +125,15 @@ async fn store_projects_the_atlas_snapshot_and_live_deltas() {
     assert!(s.revision > before);
     assert_eq!(s.waves[WAVE_03].finished_count, 5);
 
+    within(store.flush_cursors()).await.unwrap();
+    within(async {
+        while controls.acks().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let acks = controls.acks();
-    assert!(!acks.is_empty());
+    let s = store.snapshot();
     assert_ack_order(&acks);
     let applied = |id: &str| s.interest(id).unwrap().applied_cursor.unwrap();
     for ack in &acks {

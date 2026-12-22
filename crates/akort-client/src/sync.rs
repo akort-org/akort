@@ -448,7 +448,7 @@ pub enum SyncAction {
         generation: u64,
         cut: u64,
     },
-    /// Apply `events` in order, persist, then call `InterestTable::committed` with `cursor`.
+    /// Apply `events` in order and call `InterestTable::applied`; once `cursor` is durable, call `InterestTable::committed`.
     Apply {
         interest_id: String,
         generation: u64,
@@ -480,7 +480,10 @@ struct Interest {
     spec: InterestSpec,
     generation: u64,
     phase: Phase,
+    /// The epoch this generation's cursors count in; unknown until the host names one.
+    epoch: Option<String>,
     applied: Option<u64>,
+    acknowledged: Option<u64>,
     caught_up: bool,
 }
 
@@ -579,7 +582,9 @@ impl InterestTable {
             spec,
             generation,
             phase: Phase::Subscribing { after: None },
+            epoch: None,
             applied: None,
+            acknowledged: None,
             caught_up: false,
         };
         let frame = self.subscribe_frame(&interest, None);
@@ -617,6 +622,8 @@ impl InterestTable {
             interest.applied = None;
         }
         interest.phase = Phase::Subscribing { after };
+        interest.epoch = after.and(self.epoch.clone());
+        interest.acknowledged = None;
         let frame = self.subscribe_frame(&interest, after);
         self.interests.insert(interest_id.to_owned(), interest);
         Some(frame)
@@ -780,6 +787,7 @@ impl InterestTable {
 
     /// Completes a snapshot load: returns `None` for a retired generation, else drains the buffer in cursor order.
     pub fn snapshot_installed(&mut self, interest_id: &str, generation: u64) -> Option<SyncAction> {
+        let epoch = self.epoch.clone();
         let interest = self.current_mut(interest_id, generation)?;
         let Phase::Loading {
             cut,
@@ -794,6 +802,7 @@ impl InterestTable {
         let cursor = last_delta.max(cut).max(caught_up.unwrap_or(0));
         interest.caught_up = caught_up.is_some();
         interest.phase = Phase::Live { staged: cursor };
+        interest.epoch = epoch;
         Some(SyncAction::Apply {
             interest_id: interest_id.to_owned(),
             generation,
@@ -802,7 +811,21 @@ impl InterestTable {
         })
     }
 
-    /// Marks `cursor` durably applied and returns the acknowledgment, unless the generation was retired meanwhile.
+    /// Records that every event up to `cursor` is in the view and returns the epoch it counts in; `None` unless that is new and current.
+    pub fn applied(&mut self, interest_id: &str, generation: u64, cursor: u64) -> Option<String> {
+        let current_epoch = self.epoch.clone();
+        let interest = self.current_mut(interest_id, generation)?;
+        if !matches!(interest.phase, Phase::Live { .. })
+            || interest.applied.is_some_and(|applied| applied >= cursor)
+        {
+            return None;
+        }
+        interest.applied = Some(cursor);
+        let epoch = interest.epoch.clone().or(current_epoch);
+        Some(epoch.unwrap_or_default())
+    }
+
+    /// The acknowledgment for a durable `cursor`, once per cursor and only while its generation is current.
     pub fn committed(
         &mut self,
         interest_id: &str,
@@ -810,13 +833,12 @@ impl InterestTable {
         cursor: u64,
     ) -> Option<v1::ClientFrame> {
         let interest = self.current_mut(interest_id, generation)?;
-        if !matches!(interest.phase, Phase::Live { .. }) {
+        let is_applied = interest.applied.is_some_and(|applied| applied >= cursor);
+        let is_known = interest.acknowledged.is_some_and(|acked| acked >= cursor);
+        if !matches!(interest.phase, Phase::Live { .. }) || !is_applied || is_known {
             return None;
         }
-        if interest.applied.is_some_and(|applied| applied >= cursor) {
-            return None;
-        }
-        interest.applied = Some(cursor);
+        interest.acknowledged = Some(cursor);
         Some(v1::ClientFrame {
             frame: Some(ClientFrameKind::Ack(v1::AckFrame {
                 cursor,

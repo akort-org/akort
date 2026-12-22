@@ -18,19 +18,21 @@ use crate::client::{
     list_transcript_bounded_request, mint_bridge_token_request, upload_artifact_request,
 };
 use crate::command::Command;
-use crate::outbox::{
-    AppliedCursor, DeviceScope, DeviceStorage, LocalBatch, MemoryDeviceStorage, PendingIntent,
-};
+use crate::outbox::{DeviceScope, DeviceStorage, LocalBatch, MemoryDeviceStorage, PendingIntent};
 use crate::sync::{Collection, InterestSpec, InterestStatus, InterestTable, SyncAction};
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
 
+mod cursor_flush;
 mod listing;
+mod submit;
 
+use cursor_flush::CursorLedger;
 use listing::{
     ListLoad, ListReport, ListSource, MAX_LIST_PAGES, ShortLists, SplitPage, collect_pages,
     list_all_pages, with_page,
 };
+use submit::ShownCommand;
 
 const OUTBOUND_CAPACITY: usize = 1024;
 const ROUTE_EVENT_RESIDENCY: usize = 1000;
@@ -3607,7 +3609,11 @@ impl ScheduledTasksWatermark {
 struct State {
     view: StoreSnapshot,
     table: InterestTable,
+    /// Commands whose intent is in device storage; only these may be sent or sent again.
     commands: BTreeMap<String, Command>,
+    /// Attempts per request that are shown as pending while device storage records their intent.
+    unrecorded: BTreeMap<String, usize>,
+    cursors: CursorLedger,
     seen: BTreeSet<String>,
     seen_order: VecDeque<String>,
     refresh_requests: u64,
@@ -4137,6 +4143,9 @@ struct Inner {
     revision: watch::Sender<u64>,
     link: Mutex<Link>,
     wake: Notify,
+    /// Held for the whole of a cursor commit, so there is at most one in flight.
+    cursor_write: tokio::sync::Mutex<()>,
+    flush_cursors_now: Arc<Notify>,
 }
 
 /// Reactive snapshot + event-delta reducer over any `AkortClient`; one per paired environment, shared by every window.
@@ -4168,6 +4177,8 @@ impl AkortStore {
                     table: InterestTable::new(scope.environment_id.clone()),
                     view: view.clone(),
                     commands: BTreeMap::new(),
+                    unrecorded: BTreeMap::new(),
+                    cursors: CursorLedger::default(),
                     seen: BTreeSet::new(),
                     seen_order: VecDeque::new(),
                     refresh_requests: 0,
@@ -4189,6 +4200,8 @@ impl AkortStore {
                     supervising: false,
                 }),
                 wake: Notify::new(),
+                cursor_write: tokio::sync::Mutex::new(()),
+                flush_cursors_now: Arc::new(Notify::new()),
             }),
         }
     }
@@ -4255,6 +4268,13 @@ impl AkortStore {
         drop(link);
         self.inner.set_connection(ConnectionState::Closed);
         self.inner.wake.notify_one();
+        self.inner.hurry_cursors();
+    }
+
+    /// Saves applied cursors now instead of within half a second; `close` starts this, a host that exits can await it.
+    pub fn flush_cursors(&self) -> Rpc<()> {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.flush_cursors().await })
     }
 
     /// Explicit Retry, network-up or foreground: drop the current stream and reconnect immediately.
@@ -4267,6 +4287,7 @@ impl AkortStore {
     pub fn open_interest(&self, spec: InterestSpec) {
         let frame = {
             let mut state = self.inner.state.lock();
+            state.cursors.forget(&spec.interest_id);
             let frame = state.table.subscribe(spec);
             self.inner.publish(&mut state);
             frame
@@ -4279,6 +4300,7 @@ impl AkortStore {
             let mut state = self.inner.state.lock();
             let frame = state.table.close(interest_id);
             state.forget_lists_of(interest_id);
+            state.cursors.forget(interest_id);
             self.inner.publish(&mut state);
             frame
         };
@@ -4333,7 +4355,7 @@ impl AkortStore {
         self.inner.client.get_receipt(query)
     }
 
-    /// Submits any receipt-returning write through the outbox.
+    /// Submits any receipt-returning write through the outbox; its pending row is published before this returns.
     pub fn submit(&self, command: Command) -> Rpc<v1::Receipt> {
         Inner::submit(self.inner.clone(), command, PendingPreview::None)
     }
@@ -4470,13 +4492,43 @@ impl AkortStore {
         }
     }
 
+    /// Publishes the pending row of a command whose content must be staged before it can be recorded.
+    fn show(
+        &self,
+        meta: &mut Option<v1::CommandMeta>,
+        method: &'static str,
+        preview: PendingPreview,
+    ) -> ShownCommand {
+        let meta = meta.get_or_insert_default();
+        if meta.client_request_id.is_empty() {
+            meta.client_request_id = akort_proto::new_request_id();
+        }
+        let row = PendingCommand {
+            client_request_id: meta.client_request_id.clone(),
+            method,
+            target: meta.target.clone(),
+            phase: PendingPhase::Sending,
+            preview,
+        };
+        ShownCommand::publish(self.inner.clone(), row)
+    }
+
     pub fn queue_message(&self, thread_id: &str, text: &str) -> Rpc<v1::Receipt> {
         let store = self.clone();
         let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
+        let target = self.thread_target(&thread_id);
+        let mut request = v1::QueueRequest {
+            meta: self.meta(target.clone(), 0),
+            message_ref: None,
+        };
+        let preview = PendingPreview::Queue {
+            thread_id,
+            text: text.clone(),
+        };
+        let shown = self.show(&mut request.meta, "queue", preview);
         Box::pin(async move {
-            let target = store.thread_target(&thread_id);
             let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
-                target.clone()
+                target
             } else {
                 store.target()
             };
@@ -4484,19 +4536,11 @@ impl AkortStore {
                 .stage_for(
                     v1::StagePurpose::MessageBody,
                     stage_target,
-                    text.clone().into_bytes(),
+                    text.into_bytes(),
                 )
                 .await?;
-            let request = v1::QueueRequest {
-                meta: store.meta(target, 0),
-                message_ref: Some(message_ref),
-            };
-            Inner::submit(
-                store.inner.clone(),
-                Command::Queue(request),
-                PendingPreview::Queue { thread_id, text },
-            )
-            .await
+            request.message_ref = Some(message_ref);
+            Inner::submit_shown(shown, Command::Queue(request)).await
         })
     }
 
@@ -4636,85 +4680,61 @@ impl AkortStore {
     ) -> Rpc<v1::Receipt> {
         use v1::edit_queue_request::Edit;
         let store = self.clone();
-        let item_id = item_id.to_owned();
+        let snapshot = self.snapshot();
+        let Some(item) = snapshot.queue.get(item_id) else {
+            let missing = ClientError::NotFound(format!("queue item {item_id}"));
+            return Box::pin(async move { Err(missing) });
+        };
+        let mission_id = snapshot
+            .agent_by_thread(&item.thread_id)
+            .and_then(|a| snapshot.agent_mission(rid(&a.r#ref)));
+        let target = v1::Target {
+            mission_id,
+            thread_id: Some(item.thread_id.clone()),
+            entity_id: Some(item_id.to_owned()),
+            ..self.target()
+        };
+        let (mut held, mut removed, mut text, mut before_id) = (None, false, None, None);
+        let mut request = v1::EditQueueRequest {
+            meta: self.meta(
+                target.clone(),
+                revision.unwrap_or_else(|| rrev(&item.r#ref)),
+            ),
+            item_id: item_id.to_owned(),
+            edit: None,
+            before_id: None,
+        };
+        match edit {
+            QueueEdit::Replace(replacement) => text = Some(replacement),
+            QueueEdit::SetHeld(value) => {
+                held = Some(value);
+                request.edit = Some(Edit::SetHeld(value));
+            }
+            QueueEdit::Remove => {
+                removed = true;
+                request.edit = Some(Edit::Remove(v1::QueueRemove {}));
+            }
+            QueueEdit::MoveBefore(before) => {
+                request.edit = Some(Edit::Move(v1::QueueMove {}));
+                request.before_id = before.clone();
+                before_id = Some(before);
+            }
+        }
+        let preview = PendingPreview::QueueEdit {
+            item_id: item_id.to_owned(),
+            held,
+            removed,
+            text: text.clone(),
+            before_id,
+        };
+        let shown = self.show(&mut request.meta, "edit_queue", preview);
         Box::pin(async move {
-            let snapshot = store.snapshot();
-            let item = snapshot
-                .queue
-                .get(&item_id)
-                .cloned()
-                .ok_or_else(|| ClientError::NotFound(format!("queue item {item_id}")))?;
-            let mission_id = snapshot
-                .agent_by_thread(&item.thread_id)
-                .and_then(|a| snapshot.agent_mission(rid(&a.r#ref)));
-            let target = v1::Target {
-                mission_id,
-                thread_id: Some(item.thread_id.clone()),
-                entity_id: Some(item_id.clone()),
-                ..store.target()
-            };
-            let (edit, before, preview) = match edit {
-                QueueEdit::Replace(text) => {
-                    let r = store
-                        .stage_for(
-                            v1::StagePurpose::MessageBody,
-                            target.clone(),
-                            text.clone().into_bytes(),
-                        )
-                        .await?;
-                    (
-                        Edit::ReplaceMessageRef(r),
-                        None,
-                        PendingPreview::QueueEdit {
-                            item_id: item_id.clone(),
-                            held: None,
-                            removed: false,
-                            text: Some(text),
-                            before_id: None,
-                        },
-                    )
-                }
-                QueueEdit::SetHeld(held) => (
-                    Edit::SetHeld(held),
-                    None,
-                    PendingPreview::QueueEdit {
-                        item_id: item_id.clone(),
-                        held: Some(held),
-                        removed: false,
-                        text: None,
-                        before_id: None,
-                    },
-                ),
-                QueueEdit::Remove => (
-                    Edit::Remove(v1::QueueRemove {}),
-                    None,
-                    PendingPreview::QueueEdit {
-                        item_id: item_id.clone(),
-                        held: None,
-                        removed: true,
-                        text: None,
-                        before_id: None,
-                    },
-                ),
-                QueueEdit::MoveBefore(before) => (
-                    Edit::Move(v1::QueueMove {}),
-                    before.clone(),
-                    PendingPreview::QueueEdit {
-                        item_id: item_id.clone(),
-                        held: None,
-                        removed: false,
-                        text: None,
-                        before_id: Some(before),
-                    },
-                ),
-            };
-            let request = v1::EditQueueRequest {
-                meta: store.meta(target, revision.unwrap_or_else(|| rrev(&item.r#ref))),
-                item_id,
-                edit: Some(edit),
-                before_id: before,
-            };
-            Inner::submit(store.inner.clone(), Command::EditQueue(request), preview).await
+            if let Some(text) = text {
+                let purpose = v1::StagePurpose::MessageBody;
+                let staged = store.stage_for(purpose, target, text.into_bytes()).await?;
+                request.edit = Some(Edit::ReplaceMessageRef(staged));
+            }
+            Inner::submit_shown(shown, Command::EditQueue(request)).await
         })
     }
 
@@ -7304,47 +7324,6 @@ impl Inner {
         }
     }
 
-    fn submit(inner: Arc<Self>, command: Command, preview: PendingPreview) -> Rpc<v1::Receipt> {
-        Box::pin(async move {
-            let mut command = command;
-            let id = command.bind(&inner.scope.environment_id, &inner.scope.device_id);
-            let mut batch = LocalBatch::new(inner.scope.clone());
-            batch.put_intents.push(PendingIntent {
-                client_request_id: id.clone(),
-                method: command.method().to_owned(),
-                payload: command.encode(),
-            });
-            inner.storage.commit(batch).await?;
-            {
-                let mut state = inner.state.lock();
-                let pending = PendingCommand {
-                    client_request_id: id.clone(),
-                    method: command.method(),
-                    target: command.meta().and_then(|m| m.target.clone()),
-                    phase: PendingPhase::Sending,
-                    preview,
-                };
-                Arc::make_mut(&mut state.view.pending).insert(id.clone(), pending);
-                state.commands.insert(id.clone(), command.clone());
-                inner.publish(&mut state);
-            }
-            match command.dispatch(inner.client.as_ref()).await {
-                Ok(receipt) => {
-                    inner.settle(receipt.clone()).await?;
-                    Ok(receipt)
-                }
-                Err(error) if error.is_transport() => {
-                    inner.mark_unknown(&id);
-                    Inner::reconcile(inner.clone(), id).await
-                }
-                Err(error) => {
-                    inner.forget(&id).await?;
-                    Err(error)
-                }
-            }
-        })
-    }
-
     fn mark_unknown(&self, id: &str) {
         let mut state = self.state.lock();
         if let Some(p) = Arc::make_mut(&mut state.view.pending).get_mut(id) {
@@ -7451,7 +7430,7 @@ impl Inner {
         Ok((session, inbound))
     }
 
-    async fn handle_frame(self: &Arc<Self>, frame: v1::ServerFrame) {
+    fn handle_frame(self: &Arc<Self>, frame: v1::ServerFrame) {
         let actions = {
             let mut state = self.state.lock();
             let actions = state.table.on_frame(frame);
@@ -7464,11 +7443,11 @@ impl Inner {
             actions
         };
         for action in actions {
-            self.run_action(action).await;
+            self.run_action(action);
         }
     }
 
-    async fn run_action(self: &Arc<Self>, action: SyncAction) {
+    fn run_action(self: &Arc<Self>, action: SyncAction) {
         match action {
             SyncAction::LoadSnapshot {
                 interest_id,
@@ -7486,58 +7465,27 @@ impl Inner {
                 cursor,
                 events,
             } => {
-                {
-                    let mut state = self.state.lock();
-                    if !state.table.is_current(&interest_id, generation) {
-                        return;
-                    }
-                    let sched_scope = state
-                        .table
-                        .spec(&interest_id)
-                        .and_then(covers_scheduled_tasks)
-                        .map(|s| s.map(str::to_owned));
-                    for event in events {
-                        state.apply_event_at(event, cursor);
-                    }
-                    if let Some(scope) = sched_scope {
-                        state
-                            .scheduled_tasks_watermark
-                            .advance_cursor(scope.as_deref(), cursor);
-                    }
-                    self.publish(&mut state);
+                let mut state = self.state.lock();
+                if !state.table.is_current(&interest_id, generation) {
+                    return;
                 }
-                self.commit_cursor(&interest_id, generation, cursor).await;
+                let sched_scope = state
+                    .table
+                    .spec(&interest_id)
+                    .and_then(covers_scheduled_tasks)
+                    .map(|s| s.map(str::to_owned));
+                for event in events {
+                    state.apply_event_at(event, cursor);
+                }
+                if let Some(scope) = sched_scope {
+                    state
+                        .scheduled_tasks_watermark
+                        .advance_cursor(scope.as_deref(), cursor);
+                }
+                self.note_applied(&mut state, &interest_id, generation, cursor);
+                self.publish(&mut state);
             }
             SyncAction::Send(frame) => self.send(*frame),
-        }
-    }
-
-    /// Persists the applied cursor, then acknowledges if the generation is still current.
-    async fn commit_cursor(&self, interest_id: &str, generation: u64, cursor: u64) {
-        let epoch = self
-            .state
-            .lock()
-            .table
-            .epoch()
-            .unwrap_or_default()
-            .to_owned();
-        let mut batch = LocalBatch::new(self.scope.clone());
-        batch.put_cursors.push(AppliedCursor {
-            interest_id: interest_id.to_owned(),
-            stream_epoch: epoch,
-            cursor,
-        });
-        if self.storage.commit(batch).await.is_err() {
-            return;
-        }
-        let ack = {
-            let mut state = self.state.lock();
-            let ack = state.table.committed(interest_id, generation, cursor);
-            self.publish(&mut state);
-            ack
-        };
-        if let Some(ack) = ack {
-            self.send(ack);
         }
     }
 
@@ -7585,7 +7533,7 @@ impl Inner {
                 return;
             }
         };
-        let cursor = {
+        {
             let mut state = self.state.lock();
             if let Some(guard) = read_guard.as_mut() {
                 guard.finish(&mut state);
@@ -7853,10 +7801,9 @@ impl Inner {
                     .scheduled_tasks_watermark
                     .advance_cursor(scope, cursor);
             }
+            self.note_applied(&mut state, &interest_id, generation, cursor);
             self.publish(&mut state);
-            cursor
-        };
-        self.commit_cursor(&interest_id, generation, cursor).await;
+        }
     }
 
     async fn fetch(
@@ -8520,13 +8467,15 @@ async fn read_stream(weak: Weak<Inner>, session: u64, mut inbound: Inbound) {
         if inner.link.lock().session != session {
             break;
         }
-        inner.handle_frame(frame).await;
+        inner.handle_frame(frame);
     }
     if let Some(inner) = weak.upgrade() {
         let mut link = inner.link.lock();
         if link.session == session {
             link.outbound = None;
         }
+        drop(link);
+        inner.hurry_cursors();
     }
 }
 
@@ -8540,6 +8489,8 @@ mod tests {
             view: StoreSnapshot::default(),
             table: InterestTable::new(String::from("env-local")),
             commands: BTreeMap::new(),
+            unrecorded: BTreeMap::new(),
+            cursors: CursorLedger::default(),
             seen: BTreeSet::new(),
             seen_order: VecDeque::new(),
             refresh_requests: 0,
@@ -9723,6 +9674,8 @@ mod tests {
             view: StoreSnapshot::default(),
             table: InterestTable::new(String::from("env-local")),
             commands: BTreeMap::new(),
+            unrecorded: BTreeMap::new(),
+            cursors: CursorLedger::default(),
             seen: BTreeSet::new(),
             seen_order: VecDeque::new(),
             refresh_requests: 0,
@@ -9867,6 +9820,8 @@ mod tests {
             view: StoreSnapshot::default(),
             table: InterestTable::new(String::from("env-local")),
             commands: BTreeMap::new(),
+            unrecorded: BTreeMap::new(),
+            cursors: CursorLedger::default(),
             seen: BTreeSet::new(),
             seen_order: VecDeque::new(),
             refresh_requests: 0,

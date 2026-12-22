@@ -95,7 +95,10 @@ fn apply(table: &mut InterestTable, actions: Vec<SyncAction>) -> Vec<v1::AckFram
                 generation,
                 cursor,
                 ..
-            } => table.committed(&interest_id, generation, cursor),
+            } => {
+                table.applied(&interest_id, generation, cursor);
+                table.committed(&interest_id, generation, cursor)
+            }
             _ => None,
         })
         .map(|f| ack(Some(f)))
