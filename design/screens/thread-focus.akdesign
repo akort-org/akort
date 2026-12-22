@@ -3,83 +3,82 @@ use "components/conversation.akdesign" as conv
 use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
 artboard "Thread Focus" id="focus.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
-  instance "chrome::Rail" id="focus.rail" w=232 h=960 {
+  instance "chrome::Rail" id="focus.rail" {
     slot "live-row" {
-      instance "chrome::ThreadSelected" id="focus.rail.live" w=215 h=32 {
+      instance "chrome::ThreadSelected" id="focus.rail.live" {
         override "chrome.thread-row.selected.count" text="26"
         override "chrome.thread-row.selected.dot" fill=$tok.state.needs-you
       }
     }
   }
   frame "Main" id="focus.main" w=1280 h=960 layout=column {
-    instance "chrome::ThreadHeader" id="focus.header" w=1280 h=40 {
+    instance "chrome::ThreadHeader" id="focus.header" {
       slot "tabs" {
-        instance "chrome::TabsNone" id="focus.tabs" w=hug h=30
+        instance "chrome::TabsNone" id="focus.tabs"
       }
     }
     frame "Work" id="focus.work" w=1280 h=886 layout=row {
       frame "Pane" id="focus.pane" w=1280 h=886 layout=column {
         frame "Strip" id="focus.strip" w=1280 h=32 layout=none strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
           stroke $tok.border.hairline
-          bind stroke = $tok.border.hairline
-          instance "conv::JumpStrip" id="focus.jump" x=288 w=704 h=31 position=absolute
+          instance "conv::JumpStrip" id="focus.jump" x=288 w=704 position=absolute
         }
         frame "Log" id="focus.log" clip=true w=1280 h=854 layout=none {
-          frame "Log Batch" id="focus.log.batch" x=288 y=9 w=704 h=19 position=absolute layout=row items=center gap=12 {
-            text "Batch 3 · Live updates" id="focus.log.batch.label" w=126 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta
+          frame "Log Batch" id="focus.log.batch" x=288 y=9 w=704 h=19 position=absolute layout=row items=center gap=$tok.space.md {
+            text "Batch 3 · Live updates" id="focus.log.batch.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
             rect "Log Batch Rule" id="focus.log.batch.rule" w=fill h=1 fill=$tok.border.hairline
-            text "Waiting on 4/6 leads" id="focus.log.batch.meta" w=117 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta
+            text "Waiting on 4/6 leads" id="focus.log.batch.meta" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
           }
-          instance "conv::TurnOwner" id="focus.log.owner" x=288 y=50 w=704 h=hug position=absolute {
+          instance "conv::TurnOwner" id="focus.log.owner" x=288 y=50 w=704 position=absolute {
             override "conv.turn.owner.time" text="10:23"
             override "conv.turn.owner.body" text="Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike."
           }
-          instance "conv::TurnCoordinator" id="focus.log.plan" x=288 y=141 w=704 h=hug position=absolute {
+          instance "conv::TurnCoordinator" id="focus.log.plan" x=288 y=141 w=704 position=absolute {
             override "conv.turn.coordinator.time" text="10:24"
             override "conv.turn.coordinator.body" text="Splitting into Batch 3: Location stream, Map view, Client, Events, and Replay tests. I'll wait for all leads to report back and flag any API contract questions."
           }
-          frame "Log Workers" id="focus.log.workers" x=328 y=222 w=664 h=hug position=absolute layout=column gap=8 {
-            instance "conv::WorkerIdle" id="focus.log.workers.location" w=664 h=64 {
+          frame "Log Workers" id="focus.log.workers" x=328 y=222 w=664 h=hug position=absolute layout=column gap=$tok.space.sm {
+            instance "conv::WorkerIdle" id="focus.log.workers.location" w=664 {
               override "conv.worker.idle.title" text="Location stream"
               override "conv.worker.idle.meta" text="Lead · Claude Opus · Team"
               slot "badge" {
-                instance "prim::BadgeNeedsYou" id="focus.log.workers.location.badge" w=hug h=20
+                instance "prim::BadgeNeedsYou" id="focus.log.workers.location.badge"
               }
             }
-            instance "conv::WorkerIdle" id="focus.log.workers.events" w=664 h=64 {
+            instance "conv::WorkerIdle" id="focus.log.workers.events" w=664 {
               override "conv.worker.idle.title" text="Events"
               override "conv.worker.idle.meta" text="Lead · GPT-5 · North"
               slot "badge" {
-                instance "prim::BadgeRunning" id="focus.log.workers.events.badge" w=hug h=20
+                instance "prim::BadgeRunning" id="focus.log.workers.events.badge"
               }
             }
-            instance "conv::WorkerIdle" id="focus.log.workers.map" w=664 h=64 {
+            instance "conv::WorkerIdle" id="focus.log.workers.map" w=664 {
               override "conv.worker.idle.title" text="Map view"
               override "conv.worker.idle.meta" text="Lead · GPT-5 · North"
               slot "badge" {
-                instance "prim::BadgeRunning" id="focus.log.workers.map.badge" w=hug h=20
+                instance "prim::BadgeRunning" id="focus.log.workers.map.badge"
               }
             }
-            instance "conv::WorkerIdle" id="focus.log.workers.replay" w=664 h=64 {
+            instance "conv::WorkerIdle" id="focus.log.workers.replay" w=664 {
               override "conv.worker.idle.title" text="Route replay"
               override "conv.worker.idle.meta" text="Reviewer · Unpinned"
               override "conv.worker.idle.role/prim.tile.role.icon" icon="scan-eye"
               slot "badge" {
-                instance "prim::BadgeDone" id="focus.log.workers.replay.badge" w=hug h=20
+                instance "prim::BadgeDone" id="focus.log.workers.replay.badge"
               }
             }
           }
-          instance "conv::HandoffRow" id="focus.log.handoff" x=328 y=524 w=664 h=24 position=absolute
-          instance "conv::TurnCoordinator" id="focus.log.wait" x=288 y=570 w=704 h=hug position=absolute {
+          instance "conv::HandoffRow" id="focus.log.handoff" x=328 y=524 w=664 position=absolute
+          instance "conv::TurnCoordinator" id="focus.log.wait" x=288 y=570 w=704 position=absolute {
             override "conv.turn.coordinator.time" text="10:43"
             override "conv.turn.coordinator.body" text="Batch 3 · Waiting on 4/6 leads. Map view handed off cleanly to North; Location stream is waiting on the refresh cadence."
           }
-          instance "conv::EvidenceChip" id="focus.log.evidence" x=328 y=649 w=hug h=24 position=absolute
-          instance "conv::QueueStrip" id="focus.log.queue" x=286 y=701 w=708 h=33 position=absolute
-          instance "conv::ComposerCoordinator" id="focus.log.composer" x=272 y=734 w=736 h=104 position=absolute
+          instance "conv::EvidenceChip" id="focus.log.evidence" x=328 y=649 position=absolute
+          instance "conv::QueueStrip" id="focus.log.queue" x=286 y=701 w=708 position=absolute
+          instance "conv::ComposerCoordinator" id="focus.log.composer" x=272 y=734 w=736 position=absolute
         }
       }
     }
-    instance "chrome::StatusBar" id="focus.status" w=1280 h=34
+    instance "chrome::StatusBar" id="focus.status"
   }
 }

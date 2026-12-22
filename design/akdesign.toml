@@ -6,3 +6,4 @@ color_profile = "Srgb"
 strict_ids = true
 forbid_placeholder_names = true
 require_tokens = true
+spacing_grid = 4.0
