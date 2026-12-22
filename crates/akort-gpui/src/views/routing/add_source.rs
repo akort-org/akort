@@ -2,7 +2,235 @@
 
 use super::*;
 use crate::components::Tone;
+use crate::views::settings::needs_subscription;
 use crate::views::settings::widgets::field;
+use account_setup::ProviderBinding;
+
+/// One window's account draft; its provider changes only through [`AddSourceForm::bind`].
+#[derive(Debug, Clone)]
+pub(super) struct AddSourceForm {
+    open: bool,
+    binding: Option<ProviderBinding>,
+    pub(super) kind: v1::AccountSourceKind,
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) upstream: String,
+    pub(super) endpoint: String,
+    pub(super) secret_ref: String,
+    secret_scheme: Option<String>,
+}
+
+impl Default for AddSourceForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            binding: None,
+            kind: v1::AccountSourceKind::Local,
+            id: String::new(),
+            label: String::new(),
+            upstream: String::new(),
+            endpoint: String::new(),
+            secret_ref: String::new(),
+            secret_scheme: None,
+        }
+    }
+}
+
+impl AddSourceForm {
+    pub(super) fn open_binding(&self) -> Option<ProviderBinding> {
+        self.binding.filter(|_| self.open)
+    }
+
+    pub(super) fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Endpoint, identity and secret belong to one provider and never follow the draft to another.
+    fn bind(&mut self, binding: ProviderBinding) {
+        if self
+            .binding
+            .is_some_and(|old| old.provider != binding.provider)
+        {
+            self.upstream.clear();
+            self.endpoint.clear();
+            self.secret_ref.clear();
+            self.secret_scheme = None;
+        }
+        self.binding = Some(binding);
+        self.open = true;
+    }
+
+    fn clear_text(&mut self) {
+        self.id.clear();
+        self.label.clear();
+        self.upstream.clear();
+        self.endpoint.clear();
+        self.secret_ref.clear();
+    }
+
+    fn draft(&self, provider: &str) -> AddSourceDraft {
+        let endpoint = self.endpoint.trim().to_owned();
+        let (base_url, home_path) = if self.kind == v1::AccountSourceKind::Local {
+            (String::new(), endpoint)
+        } else {
+            (endpoint, String::new())
+        };
+        AddSourceDraft {
+            source_id: self.id.clone(),
+            harness_key: provider.to_owned(),
+            kind: self.kind,
+            label: self.label.clone(),
+            upstream_identity: self.upstream.clone(),
+            base_url,
+            secret_scheme: self.secret_scheme.clone(),
+            secret_ref_override: self.secret_ref.clone(),
+            home_path,
+        }
+    }
+}
+
+type FormText = fn(&mut AddSourceForm) -> &mut String;
+
+const TEXT_FIELDS: [(&str, &str, FormText); 5] = [
+    ("routing-add-source-id", "team", |f| &mut f.id),
+    ("routing-add-source-label", "Team", |f| &mut f.label),
+    ("routing-add-source-upstream", "team@example.com", |f| {
+        &mut f.upstream
+    }),
+    (
+        "routing-add-source-endpoint",
+        "https://proxy.example",
+        |f| &mut f.endpoint,
+    ),
+    (
+        "routing-add-source-secret",
+        "keychain: or vault: reference (never a raw token)",
+        |f| &mut f.secret_ref,
+    ),
+];
+
+const ENDPOINT: usize = 3;
+
+pub(super) fn with_form<R>(session_id: EntityId, edit: impl FnOnce(&mut AddSourceForm) -> R) -> R {
+    edit(
+        ui_state()
+            .lock()
+            .add_source_forms
+            .entry(session_id)
+            .or_default(),
+    )
+}
+
+pub(super) fn text_input(index: usize, cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
+    let (key, mut placeholder, text) = TEXT_FIELDS[index];
+    let session_id = cx.entity_id();
+    if index == ENDPOINT && with_form(session_id, |form| form.kind) == v1::AccountSourceKind::Local
+    {
+        placeholder = "<state_dir>/accounts/<provider>/<short id>";
+    }
+    let mut cfg = TextInputConfig::single_line(placeholder);
+    cfg.monospace = true;
+    cfg.font_size = theme::size::MONO_LOG;
+    cfg.line_height = theme::size::MONO_LOG_LINE;
+    let input = text_input::input_for(&format!("{key}-{session_id}"), cfg, cx);
+    if needs_subscription(&input, cx) {
+        let initial = with_form(session_id, |form| text(form).clone());
+        input.update(cx, |input, cx| input.sync_external(&initial, cx));
+        cx.subscribe(&input, move |_, _entity, event, cx| {
+            if let TextInputEvent::Change(next) = event {
+                with_form(session_id, |form| *text(form) = next.clone());
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+    input
+}
+
+/// Puts the draft's text back into the fields after it was changed by something other than typing.
+fn sync_inputs(cx: &mut Context<DesktopSession>) {
+    for (index, (_, _, text)) in TEXT_FIELDS.into_iter().enumerate() {
+        let value = with_form(cx.entity_id(), |form| text(form).clone());
+        text_input(index, cx).update(cx, |input, cx| input.sync_external(&value, cx));
+    }
+}
+
+pub(super) fn is_open(session_id: EntityId) -> bool {
+    ui_state()
+        .lock()
+        .add_source_forms
+        .get(&session_id)
+        .is_some_and(|form| form.open)
+}
+
+/// Opens the form for `binding`, or moves an open form there; only ever a user's choice.
+pub(super) fn open_form(
+    session: &DesktopSession,
+    binding: ProviderBinding,
+    cx: &mut Context<DesktopSession>,
+) {
+    let session_id = cx.entity_id();
+    with_form(session_id, |form| form.bind(binding));
+    let harness = binding.target(&session.snapshot).harness;
+    account_setup::select_provider(&harness, cx);
+    let submitting = matches!(
+        add_source_submission_state(session_id),
+        AddSourceSubmissionState::Pending { .. }
+    );
+    if !submitting {
+        reset_add_source_submission_state(session_id);
+    }
+    sync_inputs(cx);
+    cx.notify();
+}
+
+/// Opens the account form for a provider the host takes accounts for.
+pub fn open_add_source_form(
+    session: &DesktopSession,
+    provider_key: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    match ProviderBinding::new(&session.snapshot, provider_key) {
+        Some(binding) => open_form(session, binding, cx),
+        None => tracing::warn!(provider_key, "no account form for this provider"),
+    }
+}
+
+pub(super) fn close_form(cx: &mut Context<DesktopSession>) {
+    let session_id = cx.entity_id();
+    with_form(session_id, AddSourceForm::close);
+    reset_add_source_submission_state(session_id);
+    cx.notify();
+}
+
+/// Empties the form after its draft was stored, unless the user already started another one.
+pub(super) fn clear_sent_draft(provider: &str, source_id: &str, cx: &mut Context<DesktopSession>) {
+    let sent = with_form(cx.entity_id(), |form| {
+        let sent = form.id.trim() == source_id
+            && form.binding.is_some_and(|bound| bound.provider == provider);
+        if sent {
+            form.clear_text();
+        }
+        sent
+    });
+    if sent {
+        sync_inputs(cx);
+    }
+}
+
+/// Sends the draft for the provider it is bound to, if that provider still takes accounts.
+fn submit_form(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    let form = with_form(cx.entity_id(), |form| form.clone());
+    let Some(binding) = form.open_binding() else {
+        return;
+    };
+    if let Some(reason) = binding.refusal(&session.snapshot) {
+        fail_add_source(reason, cx);
+        return;
+    }
+    let next_priority = account_setup::next_source_priority(&session.snapshot, binding.provider);
+    submit_add_account_source(session, form.draft(binding.provider), next_priority, cx);
+}
 
 fn form_row(label: &'static str, control: Div, bump: f32) -> Div {
     row()
@@ -18,16 +246,15 @@ fn form_row(label: &'static str, control: Div, bump: f32) -> Div {
 
 pub(super) fn render_add_source_panel(
     session: &DesktopSession,
-    provider: &'static str,
+    binding: ProviderBinding,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
+    let provider = binding.provider;
+    let refusal = binding.refusal(&session.snapshot);
     let session_id = cx.entity_id();
     let submission = add_source_submission_state(session_id);
-    let (kind, scheme) = {
-        let st = ui_state().lock();
-        (st.add_source_kind, st.add_source_secret_scheme.clone())
-    };
+    let (kind, scheme) = with_form(session_id, |form| (form.kind, form.secret_scheme.clone()));
     let local = kind == v1::AccountSourceKind::Local;
 
     let kinds = components::segmented(
@@ -44,60 +271,42 @@ pub(super) fn render_add_source_panel(
                 kind == target,
             )
             .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                ui_state().lock().add_source_kind = target;
+                with_form(cx.entity_id(), |form| form.kind = target);
                 cx.notify();
             }))
         }),
     );
-    let choices = account_setup::setup_choices(&session.snapshot);
+    let mut choices = account_setup::setup_choices(&session.snapshot);
+    if !choices.iter().any(|choice| choice.provider == provider) {
+        choices.push(binding);
+    }
     let harnesses = components::segmented(choices.into_iter().map(|choice| {
         let selector = format!("add-source-harness-{}", choice.provider);
-        components::segment(
+        let active = choice.provider == provider;
+        let segment = components::segment(
             SharedString::from(selector.clone()),
-            choice.label,
-            choice.provider == provider,
+            account_setup::provider_title(choice.provider).unwrap_or(choice.provider),
+            active,
         )
-        .debug_selector(move || selector)
-        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-            account_setup::select_provider(&choice.harness, cx);
-        }))
+        .debug_selector(move || selector);
+        if active {
+            return segment;
+        }
+        segment.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| open_form(s, choice, cx)))
     }));
 
-    let id_input = add_source_input(
-        ADD_SOURCE_ID_KEY,
-        "claude-team",
-        |st| &mut st.add_source_id,
-        cx,
-    );
-    let label_input = add_source_input(
-        ADD_SOURCE_LABEL_KEY,
-        "Claude Team",
-        |st| &mut st.add_source_label,
-        cx,
-    );
-    let upstream_input = add_source_input(
-        ADD_SOURCE_UPSTREAM_KEY,
-        "team@example.com",
-        |st| &mut st.add_source_upstream,
-        cx,
-    );
-    let endpoint_input = add_source_input(
-        ADD_SOURCE_ENDPOINT_KEY,
-        if local {
-            "<state_dir>/accounts/<provider>/<source_id>"
-        } else {
-            "https://proxy.example"
-        },
-        |st| &mut st.add_source_endpoint,
-        cx,
-    );
+    let [id_input, label_input, upstream_input, endpoint_input] =
+        std::array::from_fn(|index| text_input(index, cx));
     let next_priority = account_setup::next_source_priority(&session.snapshot, provider);
 
     let mut panel = components::card()
         .gap(px(14.0))
         .p(px(16.0))
         .child(title_block(
-            "Add an account",
+            format!(
+                "Add an account for {}",
+                providers::provider_label(&session.snapshot, provider)
+            ),
             Some(format!("It joins the list as number {}.", next_priority + 1).into()),
             bump,
         ))
@@ -120,12 +329,7 @@ pub(super) fn render_add_source_panel(
                 )),
         );
     if !local {
-        let secret_input = add_source_input(
-            ADD_SOURCE_SECRET_KEY,
-            "keychain: or vault: reference (never a raw token)",
-            |st| &mut st.add_source_secret_ref,
-            cx,
-        );
+        let secret_input = text_input(4, cx);
         let schemes = components::segmented([("keychain", "Keychain"), ("vault", "Vault")].map(
             |(key, label)| {
                 let active = scheme.as_deref() == Some(key);
@@ -135,7 +339,9 @@ pub(super) fn render_add_source_panel(
                     active,
                 )
                 .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                    ui_state().lock().add_source_secret_scheme = (!active).then(|| key.to_owned());
+                    with_form(cx.entity_id(), |form| {
+                        form.secret_scheme = (!active).then(|| key.to_owned());
+                    });
                     cx.notify();
                 }))
             },
@@ -145,9 +351,15 @@ pub(super) fn render_add_source_panel(
             .child(field("Secret reference", secret_input, bump));
     }
     panel
+        .children(
+            refusal
+                .clone()
+                .map(|reason| notice(Tone::Warn, format!("{reason} Your draft is kept."), bump)),
+        )
         .children(render_submission(&submission, provider, bump, cx))
         .child(render_actions(
-            provider,
+            binding,
+            refusal,
             local,
             matches!(submission, AddSourceSubmissionState::Pending { .. }),
             cx,
@@ -188,81 +400,55 @@ fn render_submission(
 }
 
 fn render_actions(
-    provider: &'static str,
+    binding: ProviderBinding,
+    refusal: Option<String>,
     local: bool,
     submitting: bool,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let submit = if submitting {
-        components::disabled_cta("add-source-submit", "Adding…", "Waiting for confirmation")
-            .into_any_element()
-    } else {
-        components::primary_button("add-source-submit", "Add account")
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let next_priority = account_setup::next_source_priority(&s.snapshot, provider);
-                submit_add_account_source(s, draft_from_form(provider), next_priority, cx);
-            }))
-            .debug_selector(|| "add-source-submit".to_owned())
-            .into_any_element()
-    };
+    let submit = match &refusal {
+        _ if submitting => {
+            components::disabled_cta("add-source-submit", "Adding…", "Waiting for confirmation")
+        }
+        Some(reason) => {
+            components::disabled_cta("add-source-submit", "Add account", reason.clone())
+        }
+        None => components::primary_button("add-source-submit", "Add account")
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| submit_form(s, cx))),
+    }
+    .debug_selector(|| "add-source-submit".to_owned());
     let mut actions = row().flex_wrap().gap(px(8.0)).child(submit);
     if local {
-        actions = actions.child(
-            components::secondary_button("add-source-cli-login", "Sign in via CLI")
-                .debug_selector(|| "add-source-cli-login".to_owned())
+        let sign_in = match refusal {
+            Some(reason) => {
+                components::disabled_cta("add-source-cli-login", "Sign in via CLI", reason)
+            }
+            None => components::secondary_button("add-source-cli-login", "Sign in via CLI")
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    let entered = ui_state().lock().add_source_id.trim().to_owned();
+                    let entered = with_form(cx.entity_id(), |form| form.id.trim().to_owned());
                     if !entered.is_empty() && s.snapshot.account_sources.contains_key(&entered) {
-                        trigger_local_account_login(s, &entered, provider, None, None, cx);
+                        account_setup::sign_in(s, binding, &entered, None, cx);
                     } else {
                         let profile = (!entered.is_empty()).then_some(entered);
-                        trigger_local_account_login(s, "", provider, profile, None, cx);
+                        account_setup::sign_in(s, binding, "", profile, cx);
                     }
                 })),
-        );
+        };
+        actions = actions.child(sign_in.debug_selector(|| "add-source-cli-login".to_owned()));
     }
     actions
         .child(
             components::ghost_button("add-source-clear", "Clear").on_click(cx.listener(
                 |_s, _: &ClickEvent, _, cx| {
                     reset_add_source_submission_state(cx.entity_id());
-                    clear_add_source_inputs(cx);
+                    with_form(cx.entity_id(), AddSourceForm::clear_text);
+                    sync_inputs(cx);
                     cx.notify();
                 },
             )),
         )
         .child(
-            components::ghost_button("add-source-cancel", "Cancel").on_click(cx.listener(
-                |_s, _: &ClickEvent, _, cx| {
-                    let session_id = cx.entity_id();
-                    let mut st = ui_state().lock();
-                    st.add_source_panel_open = false;
-                    let entry = st.add_source_submissions.entry(session_id).or_default();
-                    entry.req_seq = entry.req_seq.wrapping_add(1);
-                    entry.state = AddSourceSubmissionState::Idle;
-                    cx.notify();
-                },
-            )),
+            components::ghost_button("add-source-cancel", "Cancel")
+                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| close_form(cx))),
         )
-}
-
-fn draft_from_form(provider: &str) -> AddSourceDraft {
-    let st = ui_state().lock();
-    let endpoint = st.add_source_endpoint.trim().to_owned();
-    let (base_url, home_path) = if st.add_source_kind == v1::AccountSourceKind::Local {
-        (String::new(), endpoint)
-    } else {
-        (endpoint, String::new())
-    };
-    AddSourceDraft {
-        source_id: st.add_source_id.clone(),
-        harness_key: provider.to_owned(),
-        kind: st.add_source_kind,
-        label: st.add_source_label.clone(),
-        upstream_identity: st.add_source_upstream.clone(),
-        base_url,
-        secret_scheme: st.add_source_secret_scheme.clone(),
-        secret_ref_override: st.add_source_secret_ref.clone(),
-        home_path,
-    }
 }

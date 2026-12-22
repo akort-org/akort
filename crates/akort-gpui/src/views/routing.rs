@@ -18,6 +18,7 @@ mod sources;
 mod usage;
 mod usage_detail;
 
+pub use add_source::open_add_source_form;
 pub use frame::render_routing;
 pub(in crate::views) use frame::render_sub_tabs;
 
@@ -39,6 +40,8 @@ use gpui::{
 };
 use parking_lot::Mutex;
 
+use add_source::AddSourceForm;
+
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{
@@ -53,7 +56,7 @@ use crate::views::settings::widgets::{
     rows_card, setting_row, title_block,
 };
 
-// Matches `akort_proto::MIN_OUTAGE_FAILOVER_SECS` (akort-gpui does not depend on akort-proto directly).
+// Matches `akort_proto::MIN_OUTAGE_FAILOVER_SECS`.
 const MIN_OUTAGE_FAILOVER_SECS: u64 = 45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +187,8 @@ struct ChainDraft {
 
 #[derive(Debug, Clone)]
 struct PolicyDraft {
-    loaded_revision: u64,
+    /// The role's own rules the values came from; `None` while it has none and shows defaults.
+    base: Option<(String, u64)>,
     entries_loaded_revision: Option<u64>,
     dirty: bool,
     chain_dirty: bool,
@@ -200,7 +204,7 @@ struct PolicyDraft {
 impl Default for PolicyDraft {
     fn default() -> Self {
         Self {
-            loaded_revision: 0,
+            base: None,
             entries_loaded_revision: None,
             dirty: false,
             chain_dirty: false,
@@ -245,7 +249,7 @@ struct RoutingUiState {
     selected_cell: (String, usize),
     selected_role: String,
     guidelines_scope: GuidelinesScope,
-    role_drafts: HashMap<String, PolicyDraft>,
+    role_drafts: HashMap<(EntityId, String), PolicyDraft>,
     fallback_entries_cache: HashMap<String, CachedFallbackEntries>,
     fallback_entries_fetching: HashSet<(String, u64)>,
     pool_sticky_cache: bool,
@@ -256,16 +260,8 @@ struct RoutingUiState {
     roi_fetch: Option<RoiFetch>,
     roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
     usage_breakdown_cache: Option<(String, RoiFingerprint, UsageBreakdown)>,
-    add_source_panel_open: bool,
-    add_source_kind: v1::AccountSourceKind,
+    add_source_forms: HashMap<EntityId, AddSourceForm>,
     add_source_submissions: HashMap<EntityId, AddSourceSubmissionEntry>,
-    add_source_id: String,
-    add_source_label: String,
-    add_source_upstream: String,
-    add_source_endpoint: String,
-    add_source_secret_ref: String,
-    add_source_secret_scheme: Option<String>,
-    add_source_subscribed: HashSet<EntityId>,
     local_login_states: HashMap<EntityId, LocalLoginEntry>,
     cooldown_tickers: HashMap<EntityId, CooldownTickerState>,
 }
@@ -300,16 +296,8 @@ impl Default for RoutingUiState {
             roi_fetch: None,
             roi_fingerprint_cache: None,
             usage_breakdown_cache: None,
-            add_source_panel_open: false,
-            add_source_kind: v1::AccountSourceKind::Local,
+            add_source_forms: HashMap::new(),
             add_source_submissions: HashMap::new(),
-            add_source_id: String::new(),
-            add_source_label: String::new(),
-            add_source_upstream: String::new(),
-            add_source_endpoint: String::new(),
-            add_source_secret_ref: String::new(),
-            add_source_secret_scheme: None,
-            add_source_subscribed: HashSet::new(),
             local_login_states: HashMap::new(),
             cooldown_tickers: HashMap::new(),
         }
@@ -559,6 +547,17 @@ pub fn local_login_state(session_id: EntityId) -> LocalLoginUiState {
         .unwrap_or_default()
 }
 
+fn fail_local_login(target_label: String, message: String, cx: &mut Context<DesktopSession>) {
+    let mut st = ui_state().lock();
+    let entry = st.local_login_states.entry(cx.entity_id()).or_default();
+    entry.req_seq = entry.req_seq.wrapping_add(1);
+    entry.state = LocalLoginUiState::Failed {
+        target_label,
+        message,
+    };
+    cx.notify();
+}
+
 pub fn trigger_local_account_login(
     session: &mut DesktopSession,
     source_id: &str,
@@ -584,14 +583,7 @@ pub fn trigger_local_account_login(
     if let Err(message) =
         account_setup::check_login(&session.snapshot, &trimmed_source, &normalized_provider)
     {
-        let mut st = ui_state().lock();
-        let entry = st.local_login_states.entry(session_id).or_default();
-        entry.req_seq = entry.req_seq.wrapping_add(1);
-        entry.state = LocalLoginUiState::Failed {
-            target_label,
-            message,
-        };
-        cx.notify();
+        fail_local_login(target_label, message, cx);
         return;
     }
     let seq = {
@@ -945,10 +937,6 @@ pub fn set_selected_harness(harness_key: &str) {
     ui_state().lock().selected_harness = harness_key.to_owned();
 }
 
-pub fn set_add_source_panel_open(open: bool) {
-    ui_state().lock().add_source_panel_open = open;
-}
-
 fn normalize_account_harness(harness_key: &str) -> String {
     let trimmed = harness_key.trim();
     if trimmed == HARNESS_LOCAL_V1 {
@@ -1141,7 +1129,7 @@ pub fn build_new_account_source(
     if account_setup::supported_provider(&harness_key).is_none() {
         return Err(format!(
             "Harness key must be one of {}.",
-            account_setup::SUPPORTED.map(|(key, _)| key).join(", ")
+            akort_proto::ACCOUNT_PROVIDERS.join(", ")
         ));
     }
 
@@ -1518,77 +1506,12 @@ struct SourceDragItem {
     harness_key: String,
 }
 
-const ADD_SOURCE_ID_KEY: &str = "routing-add-source-id";
-const ADD_SOURCE_LABEL_KEY: &str = "routing-add-source-label";
-const ADD_SOURCE_UPSTREAM_KEY: &str = "routing-add-source-upstream";
-const ADD_SOURCE_ENDPOINT_KEY: &str = "routing-add-source-endpoint";
-const ADD_SOURCE_SECRET_KEY: &str = "routing-add-source-secret";
-
-fn add_source_input(
-    key: &'static str,
-    placeholder: &'static str,
-    field: fn(&mut RoutingUiState) -> &mut String,
-    cx: &mut Context<DesktopSession>,
-) -> Entity<TextInput> {
-    let mut cfg = TextInputConfig::single_line(placeholder);
-    cfg.monospace = true;
-    cfg.font_size = theme::size::MONO_LOG;
-    cfg.line_height = theme::size::MONO_LOG_LINE;
-    let input = text_input::input_for(key, cfg, cx);
-    let id = input.entity_id();
-    let is_new = ui_state().lock().add_source_subscribed.insert(id);
-    if is_new {
-        input.update(cx, |field_input, cx| {
-            let initial = {
-                let mut st = ui_state().lock();
-                field(&mut st).clone()
-            };
-            field_input.sync_external(&initial, cx);
-        });
-        cx.subscribe(&input, move |_session, _entity, event, cx| {
-            if let TextInputEvent::Change(next) = event {
-                let mut st = ui_state().lock();
-                *field(&mut st) = next.clone();
-                cx.notify();
-            }
-        })
-        .detach();
-    }
-    input
-}
-
-fn clear_add_source_inputs(cx: &mut Context<DesktopSession>) {
-    {
-        let mut st = ui_state().lock();
-        st.add_source_id.clear();
-        st.add_source_label.clear();
-        st.add_source_upstream.clear();
-        st.add_source_endpoint.clear();
-        st.add_source_secret_ref.clear();
-    }
-    for (key, placeholder) in [
-        (ADD_SOURCE_ID_KEY, "Source ID (e.g. claude-local)"),
-        (ADD_SOURCE_LABEL_KEY, "Label (e.g. Claude Team)"),
-        (
-            ADD_SOURCE_UPSTREAM_KEY,
-            "Upstream identity (e.g. team@example)",
-        ),
-        (
-            ADD_SOURCE_ENDPOINT_KEY,
-            "<state_dir>/accounts/claude/claude-local or https://proxy.example",
-        ),
-        (
-            ADD_SOURCE_SECRET_KEY,
-            "keychain: or vault: reference (never a raw token)",
-        ),
-    ] {
-        let mut cfg = TextInputConfig::single_line(placeholder);
-        cfg.monospace = true;
-        cfg.font_size = theme::size::MONO_LOG;
-        cfg.line_height = theme::size::MONO_LOG_LINE;
-        let input = text_input::input_for(key, cfg, cx);
-        input.update(cx, |field, cx| field.sync_external("", cx));
-    }
+fn fail_add_source(message: String, cx: &mut Context<DesktopSession>) {
+    let mut st = ui_state().lock();
+    let entry = st.add_source_submissions.entry(cx.entity_id()).or_default();
+    entry.req_seq = entry.req_seq.wrapping_add(1);
+    entry.state = AddSourceSubmissionState::Failed { message };
+    cx.notify();
 }
 
 pub fn submit_add_account_source(
@@ -1598,9 +1521,7 @@ pub fn submit_add_account_source(
     cx: &mut Context<DesktopSession>,
 ) {
     let session_id = cx.entity_id();
-    let built = account_setup::check_provider(&session.snapshot, &draft.harness_key)
-        .and_then(|_| build_new_account_source(&draft, next_priority));
-    match built {
+    match build_new_account_source(&draft, next_priority) {
         Ok(source) => {
             let source_id = source
                 .r#ref
@@ -1642,12 +1563,12 @@ pub fn submit_add_account_source(
                                         st.add_source_submissions.entry(session_id).or_default();
                                     entry.state = AddSourceSubmissionState::Succeeded {
                                         source_id: source_id.clone(),
-                                        harness_key,
+                                        harness_key: harness_key.clone(),
                                         kind,
                                         message: format!("Added source {source_id}."),
                                     };
                                 }
-                                clear_add_source_inputs(cx);
+                                add_source::clear_sent_draft(&harness_key, &source_id, cx);
                                 session.refresh_account_sources(cx);
                             }
                             ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
@@ -1687,13 +1608,7 @@ pub fn submit_add_account_source(
             .detach();
             cx.notify();
         }
-        Err(message) => {
-            let mut st = ui_state().lock();
-            let entry = st.add_source_submissions.entry(session_id).or_default();
-            entry.req_seq = entry.req_seq.wrapping_add(1);
-            entry.state = AddSourceSubmissionState::Failed { message };
-            cx.notify();
-        }
+        Err(message) => fail_add_source(message, cx),
     }
 }
 
@@ -2073,7 +1988,10 @@ fn hydrate_policy_draft_with_entries(
     role_key: &str,
     cached_entries: Option<&CachedFallbackEntries>,
 ) -> PolicyDraft {
-    let mut draft = PolicyDraft::default();
+    let mut draft = PolicyDraft {
+        base: role_policy_base(snapshot, role_key),
+        ..PolicyDraft::default()
+    };
     let role_policy = find_policy_for_role(snapshot, role_key);
     let policy = role_policy.or_else(|| {
         snapshot.policies.values().find(|p| {
@@ -2084,7 +2002,6 @@ fn hydrate_policy_draft_with_entries(
         })
     });
     if let Some(pol) = policy {
-        draft.loaded_revision = pol.r#ref.as_ref().map_or(0, |r| r.revision);
         if let Some(trig) = pol.trigger.as_ref() {
             draft.on_macro_quota = trig.on_macro_quota;
             draft.outage_after_secs = trig
@@ -2163,13 +2080,22 @@ fn next_snapshot_fallback_candidate(
     None
 }
 
-fn role_policy_revision(snapshot: &StoreSnapshot, role_key: &str) -> Option<u64> {
-    find_policy_for_role(snapshot, role_key).map(|pol| pol.r#ref.as_ref().map_or(0, |r| r.revision))
+/// Id and revision of the rules saved for this role.
+fn role_policy_base(snapshot: &StoreSnapshot, role_key: &str) -> Option<(String, u64)> {
+    find_policy_for_role(snapshot, role_key).map(|pol| {
+        pol.r#ref
+            .as_ref()
+            .map_or_else(Default::default, |r| (r.id.clone(), r.revision))
+    })
 }
 
 fn chain_edits_ready(snapshot: &StoreSnapshot, role_key: &str, draft: &PolicyDraft) -> bool {
-    match role_policy_revision(snapshot, role_key) {
-        Some(rev) => draft.entries_loaded_revision == Some(rev),
+    let base = role_policy_base(snapshot, role_key);
+    if draft.base != base {
+        return false;
+    }
+    match base {
+        Some((_, rev)) => draft.entries_loaded_revision == Some(rev),
         None => true,
     }
 }
@@ -3431,7 +3357,7 @@ mod tests {
         let mut draft =
             hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&cached_complete));
         assert!(chain_edits_ready(&snap, "reviewer", &draft));
-        assert_eq!(draft.loaded_revision, 4);
+        assert_eq!(draft.base, Some(("policy-role-reviewer".to_owned(), 4)));
         assert_eq!(draft.entries_loaded_revision, Some(4));
         assert_eq!(draft.outage_after_secs, Some(90));
         assert_eq!(draft.failback_policy, v1::FailbackPolicy::FailbackNextTurn);

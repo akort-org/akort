@@ -2,19 +2,50 @@
 
 use super::*;
 
-/// The one "Add account" control: opens or closes the form and drops a stale outcome.
-fn toggle_add_source_panel(cx: &mut Context<DesktopSession>) {
-    let session_id = cx.entity_id();
-    let mut st = ui_state().lock();
-    let next_open = !st.add_source_panel_open;
-    st.add_source_panel_open = next_open;
-    let entry = st.add_source_submissions.entry(session_id).or_default();
-    entry.req_seq = entry.req_seq.wrapping_add(1);
-    if next_open || matches!(entry.state, AddSourceSubmissionState::Failed { .. }) {
-        entry.state = AddSourceSubmissionState::Idle;
+/// First-time setup: the user picks a provider, so nothing is preselected for them.
+fn render_first_account(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let snapshot = &session.snapshot;
+    let choices = account_setup::setup_choices(snapshot)
+        .into_iter()
+        .map(|choice| {
+            let selector = format!("first-account-{}", choice.provider);
+            components::secondary_button(
+                SharedString::from(selector.clone()),
+                providers::provider_label(snapshot, choice.provider),
+            )
+            .debug_selector(move || selector)
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                add_source::open_form(s, choice, cx);
+            }))
+        });
+    let choices = row()
+        .flex_wrap()
+        .justify_center()
+        .gap(px(8.0))
+        .mt(px(8.0))
+        .children(choices);
+    let mut empty = components::empty_state(
+        "user-round",
+        "Add your first account",
+        "Pick a provider to connect an account for. You can add others later.",
+    )
+    .child(choices);
+    if !snapshot.harnesses.is_empty() {
+        empty = empty.child(
+            components::ghost_button("pools-open-registry", "See all providers")
+                .debug_selector(|| "pools-open-registry".to_owned())
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| providers::open_registry(s, cx))),
+        );
     }
-    drop(st);
-    cx.notify();
+    col()
+        .flex_1()
+        .children(sources::render_login_state(bump, cx))
+        .child(empty)
+        .into_any_element()
 }
 
 pub(super) fn render_pools(
@@ -22,34 +53,18 @@ pub(super) fn render_pools(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let (selected, force_target, panel_open) = {
-        let st = ui_state().lock();
-        (
-            st.selected_harness.clone(),
-            st.force_migrate_target.clone(),
-            st.add_source_panel_open,
-        )
-    };
+    let session_id = cx.entity_id();
+    let force_target = ui_state().lock().force_migrate_target.clone();
     let snapshot = &session.snapshot;
-    let Some(target) = account_setup::resolve_account_target(snapshot, &selected) else {
-        return components::empty_state(
-            "user-round",
-            "No providers connected",
-            "Connect a provider to see its accounts, quota and the agents using them.",
-        )
-        .child(
-            components::secondary_button("pools-open-registry", "See all providers")
-                .debug_selector(|| "pools-open-registry".to_owned())
-                .mt(px(8.0))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| providers::open_registry(s, cx))),
-        )
-        .into_any_element();
+    let Some(target) = account_setup::page_target(snapshot, session_id) else {
+        return render_first_account(session, bump, cx);
     };
+    let panel_open = add_source::is_open(session_id);
     let harness = target.harness.clone();
     let mut accounts: Vec<&v1::Account> = snapshot
         .accounts
         .values()
-        .filter(|a| a.harness_key == harness)
+        .filter(|a| providers::same_provider(&a.harness_key, &harness))
         .collect();
     accounts.sort_by(|a, b| {
         account_rank(&a.label)
@@ -72,9 +87,9 @@ pub(super) fn render_pools(
     if let Some(strip) = sources::render_login_state(bump, cx) {
         content = content.child(strip);
     }
-    if let Some(provider) = target.provider.filter(|_| panel_open) {
+    if let Some(binding) = target.binding.filter(|_| panel_open) {
         content = content.child(add_source::render_add_source_panel(
-            session, provider, bump, cx,
+            session, binding, bump, cx,
         ));
     }
     if let Some(target) = force_target {
@@ -110,16 +125,24 @@ fn render_header(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let label = providers::provider_label(&session.snapshot, &target.harness);
-    let (sign_in, add) = match target.provider {
-        Some(provider) => {
-            let sign_in =
-                components::secondary_button("unified-sources-add-local-cli", "Sign in via CLI")
-                    .tooltip(components::text_tooltip(
-                        "Opens the provider's own sign-in on this machine",
-                    ))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        trigger_local_account_login(s, "", provider, None, None, cx);
-                    }));
+    let (sign_in, add) = match target.binding {
+        Some(binding) => {
+            let sign_in = match binding.refusal(&session.snapshot) {
+                Some(reason) => components::disabled_cta(
+                    "unified-sources-add-local-cli",
+                    "Sign in via CLI",
+                    reason,
+                ),
+                None => {
+                    components::secondary_button("unified-sources-add-local-cli", "Sign in via CLI")
+                        .tooltip(components::text_tooltip(
+                            "Opens the provider's own sign-in on this machine",
+                        ))
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            account_setup::sign_in(s, binding, "", None, cx);
+                        }))
+                }
+            };
             let add = if panel_open {
                 components::secondary_button("pools-add-source", "Close form")
             } else if confirm_open {
@@ -127,7 +150,13 @@ fn render_header(
             } else {
                 components::primary_button("pools-add-source", "Add account")
             }
-            .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| toggle_add_source_panel(cx)));
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                if panel_open {
+                    add_source::close_form(cx);
+                } else {
+                    add_source::open_form(s, binding, cx);
+                }
+            }));
             (sign_in, add)
         }
         None => {
@@ -177,7 +206,7 @@ fn render_accounts_card(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     if accounts.is_empty() {
-        let body = if target.provider.is_some() {
+        let body = if target.binding.is_some() {
             "Add an account so agents can run on this provider.".to_owned()
         } else {
             let label = providers::provider_label(&session.snapshot, &target.harness);

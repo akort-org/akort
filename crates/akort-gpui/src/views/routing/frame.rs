@@ -36,7 +36,19 @@ pub fn render_routing(
     };
     let mut body = div().flex().flex_row().flex_1().min_h_0().w_full();
     if shows_providers {
-        body = body.child(providers::render_provider_list(session, bump, cx));
+        let snapshot = &session.snapshot;
+        let shown = if tab == RoutingTab::Pools {
+            account_setup::page_target(snapshot, cx.entity_id()).map(|target| target.harness)
+        } else {
+            let selected = ui_state().lock().selected_harness.clone();
+            providers::resolve_provider(snapshot, &selected)
+        };
+        body = body.child(providers::render_provider_list(
+            session,
+            shown.as_deref(),
+            bump,
+            cx,
+        ));
     }
     let page = col()
         .size_full()

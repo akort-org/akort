@@ -52,16 +52,40 @@ fn register_only(h: &mut Harness, rows: &[(&str, v1::HarnessConnection)]) {
     });
 }
 
-fn fill_form(h: &mut Harness, id: &str) {
-    let mut st = ui_state().lock();
-    st.add_source_kind = v1::AccountSourceKind::Custom;
-    st.add_source_id = id.to_owned();
-    st.add_source_label = "Team".to_owned();
-    st.add_source_upstream = "team@example.com".to_owned();
-    st.add_source_endpoint = "https://proxy.example".to_owned();
-    drop(st);
+fn use_kind(h: &mut Harness, kind: v1::AccountSourceKind) {
+    let id = h.session.entity_id();
+    add_source::with_form(id, |form| form.kind = kind);
     h.session.update(&mut h.vcx, |_, cx| cx.notify());
     h.vcx.run_until_parked();
+}
+
+/// Types a custom-endpoint draft into the open form.
+fn fill_form(h: &mut Harness, id: &str) {
+    use_kind(h, v1::AccountSourceKind::Custom);
+    let values = [id, "Team", "team@example.com", "https://proxy.example"];
+    for (index, value) in values.into_iter().enumerate() {
+        let input = h
+            .session
+            .update(&mut h.vcx, |_, cx| add_source::text_input(index, cx));
+        input.update(&mut h.vcx, |input, cx| input.set_text(value, cx));
+    }
+    h.vcx.run_until_parked();
+}
+
+fn typed(h: &mut Harness) -> [String; 4] {
+    std::array::from_fn(|index| {
+        let input = h
+            .session
+            .update(&mut h.vcx, |_, cx| add_source::text_input(index, cx));
+        input.read_with(&h.vcx, |input, _| input.text().to_owned())
+    })
+}
+
+fn shown_provider(h: &mut Harness) -> Option<String> {
+    let id = h.session.entity_id();
+    h.session.read_with(&h.vcx, |s, _| {
+        account_setup::page_target(&s.snapshot, id).map(|target| target.harness)
+    })
 }
 
 fn stored_provider(h: &Harness, id: &str) -> Option<String> {
@@ -91,7 +115,7 @@ fn an_account_is_added_to_the_provider_on_screen(cx: &mut TestAppContext) {
         LocalLoginUiState::Launching { target_label, .. } if target_label == "claude"
     ));
     h.click("pools-add-source");
-    ui_state().lock().add_source_kind = v1::AccountSourceKind::Local;
+    use_kind(&mut h, v1::AccountSourceKind::Local);
     h.click("add-source-cli-login");
     assert!(matches!(
         local_login_state(h.session.entity_id()),
@@ -112,6 +136,11 @@ fn an_account_is_added_to_the_provider_on_screen(cx: &mut TestAppContext) {
     h.click("add-source-harness-opencode");
     let selected = ui_state().lock().selected_harness.clone();
     assert_eq!(selected, "opencode", "the page follows the form");
+    assert_eq!(
+        typed(&mut h),
+        ["", "", "", ""],
+        "a stored draft leaves an empty form"
+    );
     fill_form(&mut h, "second");
     h.click("add-source-submit");
     h.drive();
@@ -119,41 +148,203 @@ fn an_account_is_added_to_the_provider_on_screen(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_provider_that_vanished_before_sending_is_refused(cx: &mut TestAppContext) {
+fn an_open_draft_keeps_its_provider_when_the_registry_changes(cx: &mut TestAppContext) {
+    use v1::HarnessConnection::Connected;
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, RoutingTab::Pools);
+    register_only(&mut h, &[("claude", Connected)]);
+    h.click("pools-add-source");
+    fill_form(&mut h, "drafted");
+    let draft = typed(&mut h);
+
+    ui_state().lock().selected_harness = "codex".to_owned();
+    register_only(&mut h, &[("claude", Connected), ("codex", Connected)]);
+    assert_eq!(shown_provider(&mut h).as_deref(), Some("claude"));
+    assert_eq!(typed(&mut h), draft);
+    h.click("add-source-submit");
+    h.drive();
+    assert_eq!(stored_provider(&h, "drafted").as_deref(), Some("claude"));
+}
+
+#[gpui::test]
+fn choosing_another_provider_drops_what_belonged_to_the_first(cx: &mut TestAppContext) {
+    use v1::HarnessConnection::Connected;
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    let id = h.session.entity_id();
+    show(&mut h, RoutingTab::Pools);
+    register_only(&mut h, &[("claude", Connected), ("codex", Connected)]);
+    ui_state().lock().selected_harness = "claude".to_owned();
+    register_only(&mut h, &[("claude", Connected), ("codex", Connected)]);
+    h.click("pools-add-source");
+    fill_form(&mut h, "drafted");
+    let draft = typed(&mut h);
+
+    h.session.update(&mut h.vcx, |_, cx| {
+        account_setup::select_provider("codex", cx);
+    });
+    h.vcx.run_until_parked();
+    assert!(!add_source::is_open(id), "browsing closes the form");
+    h.session.update(&mut h.vcx, |_, cx| {
+        account_setup::select_provider("claude", cx);
+    });
+    h.vcx.run_until_parked();
+    h.click("pools-add-source");
+    assert_eq!(
+        typed(&mut h),
+        draft,
+        "the same provider gets its draft back"
+    );
+
+    h.click("add-source-harness-codex");
+    assert_eq!(shown_provider(&mut h).as_deref(), Some("codex"));
+    assert_eq!(typed(&mut h), ["drafted", "Team", "", ""]);
+}
+
+#[gpui::test]
+fn a_draft_whose_provider_vanished_is_kept_but_not_sent(cx: &mut TestAppContext) {
+    use v1::HarnessConnection::{Connected, Disabled};
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
     let session_id = h.session.entity_id();
-    register_only(&mut h, &[("claude", v1::HarnessConnection::Connected)]);
-    let draft = AddSourceDraft {
-        source_id: "late".to_owned(),
-        harness_key: "codex".to_owned(),
-        kind: v1::AccountSourceKind::Custom,
-        label: "Team".to_owned(),
-        upstream_identity: "team@example.com".to_owned(),
-        base_url: "https://proxy.example".to_owned(),
-        secret_scheme: None,
-        secret_ref_override: String::new(),
-        home_path: String::new(),
-    };
-    h.session.update(&mut h.vcx, |s, cx| {
-        submit_add_account_source(s, draft, 0, cx);
-        trigger_local_account_login(s, "", "codex", None, None, cx);
+    show(&mut h, RoutingTab::Pools);
+    register_only(&mut h, &[("codex", Connected)]);
+    h.click("pools-add-source");
+    fill_form(&mut h, "late");
+    let draft = typed(&mut h);
+
+    for registry in [
+        &[("claude", Connected)][..],
+        &[][..],
+        &[("claude", Connected), ("codex", Disabled)][..],
+    ] {
+        register_only(&mut h, registry);
+        assert_eq!(shown_provider(&mut h).as_deref(), Some("codex"));
+        assert_eq!(typed(&mut h), draft);
+        h.click("add-source-submit");
+        h.click("unified-sources-add-local-cli");
+        use_kind(&mut h, v1::AccountSourceKind::Local);
+        h.click("add-source-cli-login");
+        use_kind(&mut h, v1::AccountSourceKind::Custom);
+    }
+    let refusal = h.session.read_with(&h.vcx, |s, _| {
+        let codex =
+            account_setup::ProviderBinding::new(&registry(&[("codex", Connected)]), "codex")
+                .expect("codex takes accounts");
+        assert!(
+            codex
+                .refusal(&s.snapshot)
+                .is_some_and(|why| why.contains("turned off"))
+        );
+        codex.refusal(&registry(&[("claude", Connected)]))
     });
-    h.drive();
-    let refused =
-        "Codex is no longer available on this machine. Pick another provider and try again.";
     assert_eq!(
-        add_source_submission_state(session_id),
-        AddSourceSubmissionState::Failed {
-            message: refused.to_owned()
-        }
+        refusal.as_deref(),
+        Some(
+            "Codex is no longer available on this machine. Pick another provider, or try again when it is back."
+        )
     );
-    assert!(matches!(
-        local_login_state(session_id),
-        LocalLoginUiState::Failed { message, .. } if message == refused
-    ));
+
+    h.drive();
     assert_eq!(h.sent("add_account_source"), 0);
     assert_eq!(h.sent("launch_local_account_login"), 0);
+
+    register_only(&mut h, &[("codex", Connected)]);
+    h.click("add-source-submit");
+    h.drive();
+    assert_eq!(stored_provider(&h, "late").as_deref(), Some("codex"));
+    assert!(matches!(
+        add_source_submission_state(session_id),
+        AddSourceSubmissionState::Succeeded { .. }
+    ));
+}
+
+#[gpui::test]
+fn the_first_account_can_be_added_with_an_empty_registry(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, RoutingTab::Pools);
+    register_only(&mut h, &[]);
+    assert!(h.shows("first-account-claude"));
+    assert!(h.shows("first-account-local_v1"));
+    h.click("first-account-codex");
+    fill_form(&mut h, "very-first");
+    h.click("add-source-submit");
+    h.drive();
+    assert_eq!(h.sent("add_account_source"), 1);
+    assert_eq!(stored_provider(&h, "very-first").as_deref(), Some("codex"));
+
+    register_only(&mut h, &[]);
+    h.click("pools-add-source");
+    assert!(h.shows("first-account-codex"), "closing returns to setup");
+    h.edit_snapshot(|snapshot| {
+        Arc::make_mut(&mut snapshot.accounts).insert(
+            "very-first".to_owned(),
+            v1::Account {
+                harness_key: "opencode".to_owned(),
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(
+        shown_provider(&mut h).as_deref(),
+        Some("opencode"),
+        "an account without a registry row is still shown"
+    );
+}
+
+#[gpui::test]
+fn role_rules_that_appear_while_editing_are_not_overwritten(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    let session_id = h.session.entity_id();
+    let role = "implementer".to_owned();
+    show(&mut h, RoutingTab::Roles);
+    let saves = h.sent("set_fallback_policy");
+    let was_on = {
+        let mut st = ui_state().lock();
+        let draft = st
+            .role_drafts
+            .get_mut(&(session_id, role.clone()))
+            .expect("the page loaded a draft");
+        assert_eq!(draft.base, None, "seeded without rules of its own");
+        draft.on_macro_quota = !draft.on_macro_quota;
+        draft.dirty = true;
+        !draft.on_macro_quota
+    };
+    h.edit_snapshot(|snapshot| {
+        Arc::make_mut(&mut snapshot.policies).insert(
+            "policy-role-implementer".to_owned(),
+            v1::FallbackPolicy {
+                r#ref: Some(v1::Ref {
+                    id: "policy-role-implementer".to_owned(),
+                    revision: 7,
+                    ..Default::default()
+                }),
+                scope: Some(v1::fallback_policy::Scope::RoleKey(role.clone())),
+                trigger: Some(v1::FallbackTrigger {
+                    on_macro_quota: was_on,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+    });
+    h.click("chain-save");
+    h.click("chain-reload");
+    let st = ui_state().lock();
+    let draft = &st.role_drafts[&(session_id, role)];
+    assert_eq!(
+        draft.base,
+        Some(("policy-role-implementer".to_owned(), 7)),
+        "the form now shows the saved rules"
+    );
+    assert_eq!(draft.on_macro_quota, was_on);
+    assert!(!draft.dirty);
+    drop(st);
+    h.drive();
+    assert_eq!(h.sent("set_fallback_policy"), saves);
 }
 
 #[gpui::test]
@@ -208,10 +399,15 @@ fn the_first_account_can_be_added_with_only_available_providers(cx: &mut TestApp
     h.click("add-source-submit");
     h.drive();
     assert_eq!(stored_provider(&h, "starter").as_deref(), Some("opencode"));
+    h.click("pools-add-source");
 
     ui_state().lock().selected_harness = "codex".to_owned();
     register_only(&mut h, &[("cursor", v1::HarnessConnection::Available)]);
     assert!(!h.shows("pools-add-source"));
+    assert!(
+        h.shows("first-account-claude"),
+        "the host needs no registry row"
+    );
     h.click("pools-open-registry");
     assert_eq!(
         h.session.read_with(&h.vcx, |s, _| s.active_management),
@@ -224,7 +420,7 @@ fn one_resolver_picks_the_selection_then_connected_then_supported() {
     use v1::HarnessConnection::{Available, Connected, Disabled};
     let resolve = |rows: &[(&str, v1::HarnessConnection)], selected: &str| {
         account_setup::resolve_account_target(&registry(rows), selected)
-            .map(|target| (target.harness, target.provider))
+            .map(|target| (target.harness, target.binding.map(|b| b.provider)))
     };
     let mixed = [
         ("cursor", Available),
@@ -245,7 +441,15 @@ fn one_resolver_picks_the_selection_then_connected_then_supported() {
         resolve(&[("local-v1", Available)], "gone"),
         Some(("local-v1".to_owned(), Some("local_v1")))
     );
-    assert!(account_setup::check_provider(&registry(&[("claude", Disabled)]), "claude").is_err());
+    let providers = |rows: &[(&str, v1::HarnessConnection)]| {
+        account_setup::setup_choices(&registry(rows))
+            .into_iter()
+            .map(|choice| choice.provider)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(providers(&[]), akort_proto::ACCOUNT_PROVIDERS);
+    assert_eq!(providers(&mixed), ["claude"]);
+    assert!(!providers(&[("claude", Disabled)]).contains(&"claude"));
 }
 
 #[gpui::test]

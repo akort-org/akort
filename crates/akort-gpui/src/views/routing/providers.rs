@@ -19,11 +19,16 @@ pub(super) struct ProviderGroups {
     pub(super) off: Vec<ProviderEntry>,
 }
 
+/// The registry and the account tables spell the local provider differently.
+pub(super) fn same_provider(a: &str, b: &str) -> bool {
+    normalize_account_harness(a) == normalize_account_harness(b)
+}
+
 fn account_stat(snapshot: &StoreSnapshot, harness_key: &str) -> Option<String> {
     let accounts: Vec<&v1::Account> = snapshot
         .accounts
         .values()
-        .filter(|a| a.harness_key == harness_key)
+        .filter(|a| same_provider(&a.harness_key, harness_key))
         .collect();
     if accounts.is_empty() {
         return None;
@@ -62,6 +67,22 @@ pub(super) fn provider_groups(snapshot: &StoreSnapshot) -> ProviderGroups {
             _ => groups.available.push(entry),
         }
     }
+    let mut unlisted: Vec<&str> = snapshot
+        .accounts
+        .values()
+        .map(|a| a.harness_key.as_str())
+        .filter(|key| !key.is_empty())
+        .filter(|key| !snapshot.harnesses.keys().any(|row| same_provider(row, key)))
+        .collect();
+    unlisted.sort_unstable();
+    unlisted.dedup();
+    groups
+        .connected
+        .extend(unlisted.into_iter().map(|key| ProviderEntry {
+            key: key.to_owned(),
+            label: provider_label(snapshot, key),
+            stat: account_stat(snapshot, key),
+        }));
     groups
 }
 
@@ -70,7 +91,6 @@ pub(super) fn resolve_provider(snapshot: &StoreSnapshot, selected: &str) -> Opti
 }
 
 pub(super) fn provider_label(snapshot: &StoreSnapshot, key: &str) -> String {
-    let normalized = normalize_account_harness(key);
     snapshot
         .harnesses
         .get(key)
@@ -78,11 +98,11 @@ pub(super) fn provider_label(snapshot: &StoreSnapshot, key: &str) -> String {
             snapshot
                 .harnesses
                 .values()
-                .find(|h| normalize_account_harness(&h.harness_key) == normalized)
+                .find(|h| same_provider(&h.harness_key, key))
         })
         .map(|h| h.label.clone())
         .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| key.to_owned())
+        .unwrap_or_else(|| account_setup::provider_title(key).unwrap_or(key).to_owned())
 }
 
 pub(super) fn open_registry(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
@@ -91,14 +111,12 @@ pub(super) fn open_registry(s: &mut DesktopSession, cx: &mut Context<DesktopSess
 
 pub(super) fn render_provider_list(
     session: &DesktopSession,
+    shown: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let (selected, show_all) = {
-        let st = ui_state().lock();
-        (st.selected_harness.clone(), st.show_all_available)
-    };
-    let selected = resolve_provider(&session.snapshot, &selected).unwrap_or_default();
+    let show_all = ui_state().lock().show_all_available;
+    let selected = shown.unwrap_or_default();
     let groups = provider_groups(&session.snapshot);
 
     let mut list = list_column("provider-list")
