@@ -17,7 +17,7 @@ use akort_proto::v1::tree_service_server::TreeService;
 use akort_proto::v1::update_service_server::UpdateService;
 use tonic::{Request, Response, Status};
 
-use crate::authz::{self, ActorKind, ReadScope};
+use crate::authz::{self, ActorKind, ReadScope, UnknownBridge};
 use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
 use crate::mesh::policy::{self, Rpc, Verdict};
 use crate::mesh::transport::MeshConnectInfo;
@@ -675,17 +675,19 @@ service! {
                 None => ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: r.blockers.as_ref().map(|b| b.id.clone()) },
             };
             let reference = r.blockers.clone();
-            let visible = self
+            let blockers = self
                 .daemon
-                .read_visible(&actor, auth_scope, move |s, viewer| reference.filter(|reference| mission_fenced.is_some() || authz::agent_can_see_node(s, viewer, &reference.id)))
+                .read_pinned(
+                    &actor,
+                    auth_scope,
+                    UnknownBridge::Unauthenticated,
+                    move |state, viewer, sql| match reference.filter(|reference| mission_fenced.is_some() || authz::agent_can_see_node(state, viewer, &reference.id)) {
+                        Some(reference) => plan_engine::blockers_for(state, sql, &env, &reference).map_err(Status::from),
+                        None => Ok(Vec::new()),
+                    },
+                    |blockers, _| Ok(blockers),
+                )
                 .await?;
-            let blockers = match visible {
-                Some(reference) => {
-                    let state = self.daemon.store.state.clone();
-                    self.daemon.query_ledger(move |sql| plan_engine::blockers_for(&state.read(), sql, &env, &reference)).await?
-                }
-                None => Vec::new(),
-            };
             let mut owned: Vec<(String, v1::Blocker)> = blockers.into_iter().map(|blocker| (ref_id(&blocker.r#ref), blocker)).collect();
             owned.sort_by(|a, b| a.0.cmp(&b.0));
             let scope = format!("blockers:{:?}", r.blockers.as_ref().map(|b| (&b.kind, &b.id)));
@@ -923,27 +925,30 @@ service! {
                 node_id: None,
             };
             let milestone_id = request.milestone_id.clone();
-            let allowed = self
-                .daemon
-                .read_visible(&actor, scope, move |s, viewer| {
-                    match viewer.actor.kind {
-                        ActorKind::Bridge { .. } => return false,
-                        ActorKind::Owner | ActorKind::Device => return true,
-                        ActorKind::Agent { .. } => {}
-                    }
-                    s.get::<v1::MilestoneSummary>(&milestone_id)
-                        .is_some_and(|ms| authz::agent_can_see_node(s, viewer, &ms.boundary_node_id))
-                })
-                .await?;
-            if !allowed {
-                return Err(Status::permission_denied("milestone outside agent mission scope"));
-            }
-            let cut = self.daemon.cut();
-            let milestone = request.milestone_id.clone();
             let (from, to) = (request.from_ordinal, request.to_ordinal);
+            let cut = self.daemon.cut();
             let archived = self
                 .daemon
-                .query_ledger(move |conn| plan_engine::read_milestone_range(conn, &milestone, from, to))
+                .read_pinned(
+                    &actor,
+                    scope,
+                    UnknownBridge::Unauthenticated,
+                    move |state, viewer, _| {
+                        let allowed = match viewer.actor.kind {
+                            ActorKind::Bridge { .. } => false,
+                            ActorKind::Owner | ActorKind::Device => true,
+                            ActorKind::Agent { .. } => state
+                                .get::<v1::MilestoneSummary>(&milestone_id)
+                                .is_some_and(|ms| authz::agent_can_see_node(state, viewer, &ms.boundary_node_id)),
+                        };
+                        if allowed {
+                            Ok(milestone_id)
+                        } else {
+                            Err(Status::permission_denied("milestone outside agent mission scope"))
+                        }
+                    },
+                    move |milestone_id, sql| plan_engine::read_milestone_range(sql, &milestone_id, from, to).map_err(Status::from),
+                )
                 .await?;
             let rows: Vec<(String, &v1::ArchivedNode)> = archived
                 .iter()
@@ -966,9 +971,14 @@ service! {
                 node_id: target.node_id.clone(),
             };
             let env = self.daemon.environment_id().to_owned();
-            let state = self.daemon.store.state.clone();
             self.daemon
-                .read_sql_authorized(&actor, scope, move |sql| plan_engine::lane_gate(&state.read(), sql, &env, &target))
+                .read_pinned(
+                    &actor,
+                    scope,
+                    UnknownBridge::Unauthenticated,
+                    move |state, _, sql| plan_engine::lane_gate(state, sql, &env, &target).map_err(Status::from),
+                    |gate, _| Ok(gate),
+                )
                 .await?
                 .map(Response::new)
                 .ok_or_else(|| Status::not_found("lane"))
@@ -983,11 +993,14 @@ service! {
             }
             let scope = ReadScope::Plan { mission_id: target.mission_id.clone(), node_id: target.node_id.clone() };
             let env = self.daemon.environment_id().to_owned();
-            let state = self.daemon.store.state.clone();
             self.daemon
-                .read_sql_authorized(&actor, scope, move |sql| {
-                    plan_engine::scope::lane_inspect(&state.read(), sql, &env, &target)
-                })
+                .read_pinned(
+                    &actor,
+                    scope,
+                    UnknownBridge::Unauthenticated,
+                    move |state, _, sql| plan_engine::scope::lane_inspect(state, sql, &env, &target).map_err(Status::from),
+                    |inspection, _| Ok(inspection),
+                )
                 .await?
                 .map(Response::new)
                 .ok_or_else(|| Status::not_found("lane"))
@@ -1715,12 +1728,10 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::ListRecoveryOutcomesRequest,
     ) -> Result<v1::ResumeAllResponse, Status> {
-        self.read_authorized(actor, ReadScope::HostAdmin, |_| ())
-            .await?;
         let recovery_id = request.recovery_id.clone();
         let key = request.idempotency_key.clone();
         let (outcomes, remaining) = self
-            .query_ledger(move |conn| {
+            .read_sql_authorized(actor, ReadScope::HostAdmin, move |conn| {
                 let remaining = scheduler::load_attempt_remaining(conn, &recovery_id, &key)?;
                 let outcomes = scheduler::load_outcomes(conn, &recovery_id, &key)?;
                 Ok((outcomes, remaining))

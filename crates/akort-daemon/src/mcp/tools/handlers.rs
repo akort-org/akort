@@ -692,36 +692,39 @@ pub(super) async fn dispatch_plan_read(
                 None,
                 None,
             );
-            let state_lock = daemon.store.state.clone();
             let gate_json = daemon
-                .read_sql_authorized(actor, scope, move |sql| {
-                    let state = &*state_lock.read();
-                    let Some(gate) = plan_engine::lane_gate(state, sql, &env_id, &target)? else {
-                        return Ok(None);
-                    };
-                    let blockers: Vec<Value> = match gate.blockers_ref.as_ref() {
-                        Some(bref) => plan_engine::blockers_for(state, sql, &env_id, bref)?,
-                        None => Vec::new(),
-                    }
-                    .into_iter()
-                    .map(|b| {
-                        json!({
-                            "blocker_id": ref_id(&b.r#ref),
-                            "reason_code": b.reason_code,
-                            "blocking": b.blocking.as_ref().map(JsonRef::from),
-                        })
-                    })
-                    .collect();
-                    Ok(Some(json!({
-                        "view": "lane_gate",
-                        "node_id": nid,
-                        "eligible": gate.eligible,
-                        "target_revision": gate.target_revision,
-                        "head_sha": gate.head_sha,
-                        "blocker_count": gate.blocker_count,
-                        "blockers": blockers,
-                    })))
-                })
+                .read_pinned(
+                    actor,
+                    scope,
+                    authz::UnknownBridge::Unauthenticated,
+                    move |state, _, sql| {
+                        let Some((gate, blockers)) =
+                            plan_engine::lane_gate_with_blockers(state, sql, &env_id, &target)?
+                        else {
+                            return Ok(None);
+                        };
+                        let blockers: Vec<Value> = blockers
+                            .into_iter()
+                            .map(|b| {
+                                json!({
+                                    "blocker_id": ref_id(&b.r#ref),
+                                    "reason_code": b.reason_code,
+                                    "blocking": b.blocking.as_ref().map(JsonRef::from),
+                                })
+                            })
+                            .collect();
+                        Ok(Some(json!({
+                            "view": "lane_gate",
+                            "node_id": nid,
+                            "eligible": gate.eligible,
+                            "target_revision": gate.target_revision,
+                            "head_sha": gate.head_sha,
+                            "blocker_count": gate.blocker_count,
+                            "blockers": blockers,
+                        })))
+                    },
+                    |gate, _| Ok(gate),
+                )
                 .await?;
             gate_json.ok_or_else(|| McpError::NotFound("lane not found".into()))?
         }

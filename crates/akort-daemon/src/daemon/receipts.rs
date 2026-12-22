@@ -2,8 +2,9 @@ use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon};
-use crate::authz::{self, ActorKind};
+use crate::authz::{self, ActorKind, UnknownBridge};
 use crate::error::DaemonError;
+use crate::state::DaemonState;
 use crate::storage;
 
 impl AkortDaemon {
@@ -22,88 +23,54 @@ impl AkortDaemon {
                 "authenticated device_id is required",
             ));
         }
-        self.verify_actor_active(actor).await?;
-        if query.device_id.is_empty() {
-            return Err(Status::invalid_argument("device_id is required"));
-        }
-        if query.device_id != actor.device {
-            return Err(Status::permission_denied(
-                "cross-device receipt access denied",
-            ));
-        }
-        if self.is_device_revoked(&query.device_id) {
-            return Err(Status::permission_denied("device revoked"));
-        }
-        if query.environment_id != self.store.env {
-            return Err(Status::not_found("environment is not served by this host"));
-        }
-        let env = self.store.env.clone();
-        let principal = actor.principal.clone();
-        let device = actor.device.clone();
+        let (reader, env, now_ms) = (
+            actor.clone(),
+            self.store.env.clone(),
+            self.now().timestamp_millis(),
+        );
         let request_id = query.client_request_id.clone();
-        let actor_for_sql = actor.clone();
-        let (found, role) = self
-            .store
-            .read_sql(move |conn| {
-                let mut role = None;
-                if let ActorKind::Agent {
-                    token_id,
-                    agent_id,
-                    role_key,
-                    mission_id,
-                    owner_epoch,
-                    pin_generation,
-                } = &actor_for_sql.kind
-                {
-                    let active = authz::check_agent_token_unrevoked_sql(
-                        conn,
-                        token_id,
-                        agent_id,
-                        role_key,
-                        mission_id,
-                        *owner_epoch,
-                        *pin_generation,
-                    )?;
-                    if !active {
-                        return Ok(Err(Status::permission_denied(
-                            "agent token revoked or inactive",
-                        )));
-                    }
-                    role = authz::effective_role_class(conn, role_key);
-                }
-                Ok(Ok((
-                    storage::lookup_receipt(conn, &principal, &device, &env, &request_id)?,
-                    role,
-                )))
+        let authorized = move |state: &DaemonState, sql: &rusqlite::Connection| {
+            authz::verify_actor_active_at(
+                sql,
+                state,
+                &reader,
+                now_ms,
+                UnknownBridge::Unauthenticated,
+            )?;
+            if query.device_id.is_empty() {
+                return Err(Status::invalid_argument("device_id is required"));
+            }
+            if query.device_id != reader.device {
+                return Err(Status::permission_denied(
+                    "cross-device receipt access denied",
+                ));
+            }
+            if query.environment_id != env {
+                return Err(Status::not_found("environment is not served by this host"));
+            }
+            Ok((reader, query))
+        };
+        let found = self
+            .read_snapshot(authorized, |authorized, sql| {
+                let (reader, query) = match authorized {
+                    Ok(authorized) => authorized,
+                    Err(status) => return Ok(Err(status)),
+                };
+                storage::lookup_receipt(
+                    sql,
+                    &reader.principal,
+                    &reader.device,
+                    &query.environment_id,
+                    &query.client_request_id,
+                )
+                .map(Ok)
             })
             .await??;
-        self.read(|state| {
-            if let ActorKind::Agent {
-                agent_id,
-                role_key,
-                mission_id,
-                owner_epoch,
-                pin_generation,
-                ..
-            } = &actor.kind
-            {
-                authz::verify_agent_state_fences(
-                    state,
-                    agent_id,
-                    role_key,
-                    role,
-                    mission_id,
-                    *owner_epoch,
-                    *pin_generation,
-                )?;
-            }
-            Ok::<_, Status>(())
-        })?;
         Ok(v1::ReceiptLookup {
             lookup: Some(match found {
                 Some(receipt) => v1::receipt_lookup::Lookup::Receipt(receipt),
                 None => v1::receipt_lookup::Lookup::Absent(v1::ReceiptAbsent {
-                    client_request_id: query.client_request_id,
+                    client_request_id: request_id,
                 }),
             }),
         })

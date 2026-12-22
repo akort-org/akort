@@ -35,15 +35,21 @@ impl AkortDaemon {
         read(&self.store.state.read())
     }
 
-    /// Authorizes `scope` against the projection, then runs `read` on the ledger reader.
+    /// Authorizes `scope`, releases the projection, then runs `read` on the snapshot that authorized it.
     pub async fn read_sql_authorized<R: Send + 'static>(
         &self,
         actor: &Actor,
         scope: ReadScope,
         read: impl FnOnce(&rusqlite::Connection) -> Result<R, DaemonError> + Send + 'static,
     ) -> Result<R, Status> {
-        self.read_authorized(actor, scope, |_| ()).await?;
-        self.query_ledger(read).await
+        self.read_pinned(
+            actor,
+            scope,
+            authz::UnknownBridge::Unauthenticated,
+            |_, _, _| Ok(()),
+            move |(), sql| read(sql).map_err(Status::from),
+        )
+        .await
     }
 
     pub async fn get_project_favicon(
@@ -160,11 +166,7 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::GetUpdateStatusRequest,
     ) -> Result<v1::UpdateStatus, Status> {
-        self.read_sql_authorized(actor, authz::ReadScope::OwnerOnly, |_| Ok(()))
-            .await?;
-        crate::updater::control::get_update_status(self, actor, &request)
-            .await
-            .map_err(Status::from)
+        crate::updater::control::get_update_status(self, actor, &request).await
     }
 
     pub async fn read_account_sources(
@@ -211,6 +213,7 @@ impl AkortDaemon {
         crate::browser::invoke_browser_tool(self, actor, request).await
     }
 
+    /// Host-internal, unauthorized: rows for a caller go through [`Self::read_sql_authorized`] or [`Self::read_pinned`].
     pub async fn query_ledger<R: Send + 'static>(
         &self,
         read: impl FnOnce(&rusqlite::Connection) -> Result<R, DaemonError> + Send + 'static,

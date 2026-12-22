@@ -397,28 +397,26 @@ pub(in crate::mcp::tools) async fn plan_lane_inspect(
         mission_id,
         node_id: Some(node_id.clone()),
     };
-    let visible_id = node_id.clone();
-    let visible = daemon
-        .read_visible(actor, scope, move |state, viewer| {
-            authz::agent_can_see_node(state, viewer, &visible_id)
-        })
-        .await?;
-    if !visible {
-        return Err(McpError::NotFound("lane not found".into()));
-    }
-    let state = daemon.store.state.clone();
     let payload = daemon
-        .query_ledger(move |sql| {
-            let state = state.read();
-            let Some((inspection, blockers)) =
-                plan_engine::scope::lane_inspect_with_blockers(&state, sql, &env_id, &target)?
-            else {
-                return Ok(None);
-            };
-            Ok(state
-                .get::<v1::PlanNode>(&node_id)
-                .map(|node| lane_inspection_json(&state, node, &inspection, blockers)))
-        })
+        .read_pinned(
+            actor,
+            scope,
+            authz::UnknownBridge::Unauthenticated,
+            move |state, viewer, sql| {
+                if !authz::agent_can_see_node(state, viewer, &node_id) {
+                    return Ok(None);
+                }
+                let Some((inspection, blockers)) =
+                    plan_engine::scope::lane_inspect_with_blockers(state, sql, &env_id, &target)?
+                else {
+                    return Ok(None);
+                };
+                Ok(state
+                    .get::<v1::PlanNode>(&node_id)
+                    .map(|node| lane_inspection_json(state, node, &inspection, blockers)))
+            },
+            |payload, _| Ok(payload),
+        )
         .await?
         .ok_or_else(|| McpError::NotFound("lane not found".into()))?;
     Ok((payload, false))
