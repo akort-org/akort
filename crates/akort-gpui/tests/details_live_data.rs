@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use akort_client::shadow::atlas::{AGENT_PR_WATCH, ENV_LOCAL};
+use akort_client::shadow::atlas::{AGENT_PR_WATCH, ENV_LOCAL, MISSION_SEARCH};
 use akort_client::{
     AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, StoreSnapshot, connect, v1,
 };
@@ -344,4 +344,54 @@ fn live_backend_keeps_real_state_and_rpc_buttons() {
     assert!(h.shown("No watcher yet"));
     assert!(!h.has("watcher-toggle-pause"));
     h.close();
+}
+
+#[test]
+fn watcher_tab_never_shows_or_controls_another_threads_watcher() {
+    const TOGGLE: &str = "watcher-toggle-pause";
+    for shadow_backend in [false, true] {
+        let mut h = Harness::open(shadow_backend);
+        h.open_tab("details-tab-Watcher");
+        assert!(h.has(TOGGLE));
+
+        h.change(|s| {
+            s.active_mission_id = MISSION_SEARCH.to_owned();
+            s.selected_agent_id = None;
+            let mut agents = (*s.snapshot.agents).clone();
+            let orphan = v1::Agent {
+                parent_id: Some("agent-not-loaded".to_owned()),
+                ..agents[AGENT_PR_WATCH].clone()
+            };
+            agents.insert("agent-a-orphan-watcher".to_owned(), orphan);
+            s.snapshot = Arc::new(StoreSnapshot {
+                agents: Arc::new(agents),
+                ..(*s.snapshot).clone()
+            });
+        });
+        assert!(h.shown("No watcher yet"));
+        assert!(!h.has(TOGGLE), "discovered another thread's watcher");
+
+        h.change(|s| s.selected_agent_id = Some(AGENT_PR_WATCH.to_owned()));
+        assert!(!h.has(TOGGLE), "followed a selection into another thread");
+
+        h.change(|s| {
+            let root = s.coordinator_agent_id().expect("search root");
+            let mut agents = (*s.snapshot.agents).clone();
+            agents.insert(root.clone(), v1::Agent::default());
+            let own = v1::Agent {
+                parent_id: Some(root),
+                ..agents[AGENT_PR_WATCH].clone()
+            };
+            agents.insert("agent-search-watcher".to_owned(), own);
+            s.snapshot = Arc::new(StoreSnapshot {
+                agents: Arc::new(agents),
+                ..(*s.snapshot).clone()
+            });
+        });
+        assert!(
+            h.has(TOGGLE),
+            "this thread's own watcher stays controllable"
+        );
+        h.close();
+    }
 }

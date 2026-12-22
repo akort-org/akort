@@ -1,5 +1,6 @@
 //! One transcript item of the Coordinator conversation, with its media and citation highlight.
 
+use super::live_index::LiveRow;
 use super::*;
 
 /// What every row of the conversation needs to know about its thread.
@@ -32,6 +33,25 @@ impl CitationJump {
         }
     }
 
+    /// Position of the row the jump names; `finish` then highlights it.
+    pub(super) fn resolve_in(
+        &mut self,
+        rows: &[LiveRow],
+        snapshot: &StoreSnapshot,
+    ) -> Option<usize> {
+        let pending = self.pending.as_deref()?;
+        rows.iter().enumerate().find_map(|(position, row)| {
+            let LiveRow::Entry(CoordinatorTimelineEntry::Transcript { key }) = row else {
+                return None;
+            };
+            let id = item_id(snapshot.transcript.get(key)?, key);
+            (pending == id || pending == key).then(|| {
+                self.resolved = Some(id.to_owned());
+                position
+            })
+        })
+    }
+
     pub(super) fn finish(self, thread_id: &str, cx: &mut Context<DesktopSession>) {
         if let Some(item_id) = self.resolved {
             cx.default_global::<agent_chat::citations::TranscriptCitationUiState>()
@@ -39,6 +59,14 @@ impl CitationJump {
             agent_chat::citations::schedule_highlight_expiry_refresh(cx);
         }
     }
+}
+
+fn item_id<'a>(item: &'a v1::TranscriptItem, key: &'a str) -> &'a str {
+    item.r#ref
+        .as_ref()
+        .map(|r| r.id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(key)
 }
 
 pub(super) fn item_time(item: &v1::TranscriptItem) -> String {
@@ -103,12 +131,7 @@ pub(super) fn render_transcript_row(
         bump,
     } = scope;
     let item = session.snapshot.transcript.get(key)?;
-    let item_key = item
-        .r#ref
-        .as_ref()
-        .map(|r| r.id.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(key);
+    let item_key = item_id(item, key);
     let body = body_override.or_else(|| render_item_body(scope, item, item_key, idx, cx));
     let attachments = if item.attachments.is_empty() {
         None

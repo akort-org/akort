@@ -13,7 +13,10 @@ use akort_client::{
 use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, bootstrap_store};
 use akort_gpui::views::coordinator::resolve_composer_target;
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    AppContext as _, Bounds, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, px, size,
+};
 
 const SEARCH_ROOT: &str = "agent-sr-root";
 const DEMO: &str = "conversation-demo";
@@ -96,11 +99,37 @@ impl Harness {
         self.vcx.run_until_parked();
     }
 
-    fn y(&mut self, selector: &str) -> Option<f32> {
+    fn bounds(&mut self, selector: &str) -> Option<Bounds<Pixels>> {
         let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-        self.vcx
-            .debug_bounds(selector)
-            .map(|b| f32::from(b.origin.y))
+        self.vcx.debug_bounds(selector)
+    }
+
+    fn y(&mut self, selector: &str) -> Option<f32> {
+        self.bounds(selector).map(|b| f32::from(b.origin.y))
+    }
+
+    fn bottom(&mut self, selector: &str) -> f32 {
+        let bounds = self.bounds(selector).expect(selector);
+        f32::from(bounds.bottom())
+    }
+
+    /// Turns the wheel over `selector`; positive `dy` moves towards the start.
+    fn wheel(&mut self, selector: &str, dy: f32) {
+        let position = self.bounds(selector).expect(selector).origin + point(px(40.0), px(4.0));
+        self.vcx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            ..Default::default()
+        });
+        self.vcx.run_until_parked();
+    }
+
+    fn put_text(&mut self, thread: &str, ordinal: u64, body: &str) {
+        self.edit_snapshot(|snapshot| {
+            let id = format!("long-{ordinal:03}");
+            Arc::make_mut(&mut snapshot.transcript)
+                .insert(id.clone(), item(thread, &id, ordinal, text(body)));
+        });
     }
 
     fn shows(&mut self, selector: &str) -> bool {
@@ -223,25 +252,121 @@ fn seeded_shadow_thread_keeps_the_demo_conversation(cx: &mut TestAppContext) {
 fn live_session_on_the_same_thread_renders_only_snapshot_rows(cx: &mut TestAppContext) {
     let mut h = open(cx, false);
     assert!(!h.shows(DEMO), "demo copy leaked into a live session");
+    let count = h.session.read_with(&h.vcx, |s, _| {
+        s.snapshot.thread_transcript(THREAD_COORDINATOR).len()
+    });
+    assert_eq!(count, 107);
     h.assert_order(&[
-        &format!("conversation-batch-{WAVE_01}"),
-        "conversation-row-ti-00001",
-        "conversation-row-ti-00038",
-        &format!("conversation-batch-{WAVE_02}"),
-        "conversation-row-ti-00039",
         "conversation-row-ti-00100",
         &format!("conversation-batch-{WAVE_03}"),
         &format!("spawn-card-{AGENT_EVENTS}"),
         &format!("spawn-card-{AGENT_MAP_VIEW}"),
         "conversation-row-ti-00107",
     ]);
-    let count = h.session.read_with(&h.vcx, |s, _| {
-        s.snapshot.thread_transcript(THREAD_COORDINATOR).len()
-    });
-    assert_eq!(count, 107);
-    for ordinal in 1..=100 {
-        assert!(h.shows(&format!("conversation-row-ti-{ordinal:05}")));
+    assert!(
+        !h.shows("conversation-row-ti-00001"),
+        "rows far above the viewport are not built"
+    );
+
+    let first_batch = format!("conversation-batch-{WAVE_01}");
+    let mut unseen: Vec<String> = (1..=100)
+        .map(|ordinal| format!("conversation-row-ti-{ordinal:05}"))
+        .collect();
+    let second_batch = [
+        "conversation-row-ti-00038",
+        &format!("conversation-batch-{WAVE_02}"),
+        "conversation-row-ti-00039",
+    ];
+    let mut second_batch_in_order = false;
+    for _ in 0..100 {
+        unseen.retain(|row| !h.shows(row));
+        if second_batch.iter().all(|row| h.shows(row)) {
+            h.assert_order(&second_batch);
+            second_batch_in_order = true;
+        }
+        if h.shows(&first_batch) {
+            break;
+        }
+        h.wheel("coordinator-thread", 400.0);
     }
+    assert!(second_batch_in_order);
+    assert!(unseen.is_empty(), "never scrolled into view: {unseen:?}");
+    h.assert_order(&[&first_batch, "conversation-row-ti-00001"]);
+}
+
+/// Checks the tail rules of one conversation surface whose rows are `{prefix}{item id}`.
+fn assert_tail_rules(h: &mut Harness, thread: &str, prefix: &str) {
+    const PILL: &str = "jump-to-latest-message";
+    let last = format!("{prefix}long-060");
+    for ordinal in 1..=60 {
+        h.put_text(thread, ordinal, "One line");
+    }
+    let tail = h.bottom(&last);
+    let long = "Streaming paragraph\n\n".repeat(6);
+    h.put_text(thread, 60, &long);
+    assert_eq!(h.bottom(&last), tail, "pinned to the tail while it grows");
+    assert!(!h.shows(PILL));
+
+    h.wheel(&last, 10.0);
+    assert_eq!(h.bottom(&last), tail + 10.0);
+    h.put_text(thread, 60, &long.repeat(2));
+    h.put_text(thread, 61, "Another turn");
+    let reading = format!("{prefix}long-059");
+    let y = h
+        .y(&reading)
+        .expect("the row being read is still on screen");
+    h.put_text(thread, 60, &long.repeat(3));
+    h.put_text(thread, 62, "And another");
+    assert_eq!(h.y(&reading), Some(y), "a small scroll up already unpins");
+
+    h.wheel(&reading, 400.0);
+    let reading = format!("{prefix}long-055");
+    let y = h.y(&reading).expect("scrolled up");
+    h.put_text(thread, 60, &long);
+    h.put_text(thread, 63, "One more");
+    assert_eq!(h.y(&reading), Some(y), "scrolled up, so nothing moves");
+
+    h.click(PILL);
+    let last = format!("{prefix}long-063");
+    assert_eq!(h.bottom(&last), tail);
+    h.put_text(thread, 63, &long);
+    assert_eq!(h.bottom(&last), tail, "the pill pins to the tail again");
+    assert!(!h.shows(PILL));
+}
+
+#[gpui::test]
+fn coordinator_keeps_the_tail_only_while_pinned(cx: &mut TestAppContext) {
+    let mut h = open(cx, false);
+    h.open_search_thread();
+    let thread = h
+        .session
+        .read_with(&h.vcx, |s, _| s.coordinator_thread_id())
+        .expect("search thread");
+    assert_tail_rules(&mut h, &thread, "conversation-row-");
+
+    h.wheel("conversation-row-long-063", 400.0);
+    let reading = "conversation-row-long-058";
+    let y = h.y(reading).expect("scrolled up");
+    h.edit_snapshot(|snapshot| {
+        let transcript = Arc::make_mut(&mut snapshot.transcript);
+        for (id, ordinal) in [("late-import", 0), ("long-064", 64)] {
+            transcript.insert(id.to_owned(), item(&thread, id, ordinal, text("Late")));
+        }
+    });
+    assert_eq!(h.y(reading), Some(y), "rows added on both sides at once");
+}
+
+#[gpui::test]
+fn agent_chat_keeps_the_tail_only_while_pinned(cx: &mut TestAppContext) {
+    let mut h = open(cx, false);
+    let thread = h.session.update(&mut h.vcx, |s, cx| {
+        assert!(s.open_agent_inline_by_id(AGENT_EVENTS, cx));
+        s.agent(AGENT_EVENTS).expect("agent").thread_id.clone()
+    });
+    h.edit_snapshot(|snapshot| {
+        Arc::make_mut(&mut snapshot.transcript).retain(|_, item| item.thread_id != thread);
+    });
+    assert_tail_rules(&mut h, &thread, "agent-chat-row-");
 }
 
 #[gpui::test]
@@ -345,6 +470,8 @@ fn demo_copy_lives_only_in_the_demo_module() {
         include_str!("../src/views/coordinator/composer.rs"),
         include_str!("../src/views/coordinator/jump_strip.rs"),
         include_str!("../src/views/coordinator/live.rs"),
+        include_str!("../src/views/coordinator/live_index.rs"),
+        include_str!("../src/views/coordinator/live_scroll.rs"),
         include_str!("../src/views/coordinator/phase.rs"),
         include_str!("../src/views/coordinator/queue.rs"),
         include_str!("../src/views/coordinator/timeline.rs"),

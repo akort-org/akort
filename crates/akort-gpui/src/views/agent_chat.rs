@@ -67,22 +67,13 @@ struct TranscriptWindowState {
 
 impl Global for TranscriptWindowState {}
 
+#[derive(Default)]
 pub(crate) struct ThreadScrollEntry {
     pub(crate) handle: ScrollHandle,
-    pub(crate) stick_to_bottom: bool,
+    /// Set by the jump pill until the next sync, because the offset only moves at layout.
+    pub(crate) jump_to_end: bool,
     pub(crate) last_item_count: usize,
     pub(crate) unread_count: usize,
-}
-
-impl Default for ThreadScrollEntry {
-    fn default() -> Self {
-        Self {
-            handle: ScrollHandle::new(),
-            stick_to_bottom: true,
-            last_item_count: 0,
-            unread_count: 0,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -92,38 +83,50 @@ pub(crate) struct TranscriptScrollState {
 
 impl Global for TranscriptScrollState {}
 
+/// Distance from the end that still counts as the end; any more is a scroll away from it.
+const TAIL_TOLERANCE: f32 = 1.0;
+
+impl ThreadScrollEntry {
+    fn is_at_end(&self) -> bool {
+        let from_end = f32::from(self.handle.max_offset().y + self.handle.offset().y);
+        self.jump_to_end || from_end <= TAIL_TOLERANCE
+    }
+}
+
+/// Items added since the last sync while the reader is away from the end; the window must keep them all.
+fn items_added_while_reading(key: &str, item_count: usize, cx: &App) -> usize {
+    cx.try_global::<TranscriptScrollState>()
+        .and_then(|state| state.entries.get(key))
+        .filter(|entry| !entry.is_at_end())
+        .map_or(0, |entry| item_count.saturating_sub(entry.last_item_count))
+}
+
+/// Pins the next layout to the end unless the reader scrolled away or `jump_to` names a child to show.
 pub(crate) fn sync_transcript_scroll(
     key: &str,
     item_count: usize,
+    jump_to: Option<usize>,
     cx: &mut App,
 ) -> (ScrollHandle, bool, usize) {
     let state = cx.default_global::<TranscriptScrollState>();
     let entry = state.entries.entry(key.to_owned()).or_default();
     let max_h = f32::from(entry.handle.max_offset().y);
-    if max_h > 0.0 {
-        let offset_y = f32::from(entry.handle.offset().y);
-        let dist_from_bottom = (max_h + offset_y).max(0.0);
-        if dist_from_bottom <= 24.0 {
-            entry.stick_to_bottom = true;
-            entry.unread_count = 0;
-        } else if entry.last_item_count == item_count {
-            entry.stick_to_bottom = false;
-        }
+    let at_end = entry.is_at_end();
+    entry.jump_to_end = false;
+    if let Some(child_ix) = jump_to {
+        entry.handle.scroll_to_item(child_ix);
     }
-    if item_count > entry.last_item_count {
-        if entry.stick_to_bottom {
-            entry.handle.scroll_to_bottom();
-            entry.unread_count = 0;
-        } else {
-            entry.unread_count = entry
-                .unread_count
-                .saturating_add(item_count - entry.last_item_count);
-        }
+    let pinned = at_end && jump_to.is_none();
+    if pinned {
+        entry.handle.scroll_to_bottom();
+        entry.unread_count = 0;
+    } else {
+        entry.unread_count += item_count.saturating_sub(entry.last_item_count);
     }
     entry.last_item_count = item_count;
     (
         entry.handle.clone(),
-        !entry.stick_to_bottom && max_h > 0.0,
+        !pinned && max_h > 0.0,
         entry.unread_count,
     )
 }
@@ -131,15 +134,14 @@ pub(crate) fn sync_transcript_scroll(
 pub(crate) fn jump_transcript_to_bottom(key: &str, cx: &mut App) {
     let state = cx.default_global::<TranscriptScrollState>();
     let entry = state.entries.entry(key.to_owned()).or_default();
-    entry.stick_to_bottom = true;
-    entry.unread_count = 0;
-    entry.handle.scroll_to_bottom();
+    entry.jump_to_end = true;
 }
 
 pub(crate) fn render_new_messages_pill(
     scroll_key: &str,
     unread_count: usize,
     bump: f32,
+    on_jump: impl Fn(&mut App) + 'static,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let label = if unread_count > 0 {
@@ -147,9 +149,9 @@ pub(crate) fn render_new_messages_pill(
     } else {
         "New messages".to_owned()
     };
-    let key = scroll_key.to_owned();
     div()
         .id(SharedString::from(format!("jump-bottom-{scroll_key}")))
+        .debug_selector(|| "jump-to-latest-message".to_owned())
         .absolute()
         .bottom(px(12.0))
         .right(px(16.0))
@@ -173,7 +175,7 @@ pub(crate) fn render_new_messages_pill(
         .child(components::icon("arrow-down", 12.0, theme::MUTED))
         .child(label)
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-            jump_transcript_to_bottom(&key, cx);
+            on_jump(cx);
             cx.notify();
         }))
         .into_any_element()
@@ -552,6 +554,13 @@ fn render_transcript(
     let pad_y = if compact { 8.0 } else { 20.0 };
     let turn_gap = if compact { 14.0 } else { TURN_GAP };
 
+    let scroll_key = format!("agent-chat:{}", target.thread_id);
+    let added = items_added_while_reading(&scroll_key, item_keys.len(), cx);
+    if added > 0 {
+        let visible = visible_limit_for(&target.thread_id, cx) + added;
+        ensure_visible_limit_at_least(&target.thread_id, visible, cx);
+    }
+
     let pending_jump = if cx.has_global::<citations::TranscriptCitationUiState>() {
         cx.global_mut::<citations::TranscriptCitationUiState>()
             .take_pending_jump(&target.thread_id)
@@ -705,6 +714,7 @@ fn render_transcript(
                     .justify_center()
                     .px(px(pad_x))
                     .pt(px(extra_gap))
+                    .debug_selector(|| format!("agent-chat-row-{item_id}"))
                     .child(inner.child(el))
                     .into_any_element(),
             );
@@ -733,22 +743,12 @@ fn render_transcript(
         }
     }
 
-    let scroll_key = format!("agent-chat:{}", target.thread_id);
-    let (scroll_handle, mut show_jump_pill, unread_count) =
-        sync_transcript_scroll(&scroll_key, item_keys.len(), cx);
-    if let Some(child_ix) = target_child_ix {
-        {
-            let state = cx.default_global::<TranscriptScrollState>();
-            let entry = state.entries.entry(scroll_key.clone()).or_default();
-            entry.stick_to_bottom = false;
-            entry.handle.scroll_to_item(child_ix);
-            show_jump_pill = f32::from(entry.handle.max_offset().y) > 0.0;
-        }
-        if let Some(item_id) = resolved_highlight_id {
-            cx.default_global::<citations::TranscriptCitationUiState>()
-                .mark_highlighted(&target.thread_id, &item_id);
-            citations::schedule_highlight_expiry_refresh(cx);
-        }
+    let (scroll_handle, show_jump_pill, unread_count) =
+        sync_transcript_scroll(&scroll_key, item_keys.len(), target_child_ix, cx);
+    if let Some(item_id) = resolved_highlight_id {
+        cx.default_global::<citations::TranscriptCitationUiState>()
+            .mark_highlighted(&target.thread_id, &item_id);
+        citations::schedule_highlight_expiry_refresh(cx);
     }
 
     let scroll_view = div()
@@ -776,10 +776,12 @@ fn render_transcript(
         .child(scroll_view);
 
     if show_jump_pill {
+        let jump_key = scroll_key.clone();
         wrapper = wrapper.child(render_new_messages_pill(
             &scroll_key,
             unread_count,
             bump,
+            move |cx| jump_transcript_to_bottom(&jump_key, cx),
             cx,
         ));
     }
