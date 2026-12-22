@@ -2,18 +2,16 @@
 
 use super::*;
 
+mod actions;
+mod owned;
+
 pub(super) fn render_ownership(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if !session.is_shadow() {
-        return components::empty_state(
-            "shield-check",
-            "No ownership data yet",
-            "This thread isn't reporting file owners or worktrees.",
-        )
-        .into_any_element();
+        return owned::render_owned(session, bump, cx);
     }
     let granted = cx
         .try_global::<DetailsUiState>()

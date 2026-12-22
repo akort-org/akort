@@ -89,7 +89,7 @@ fn holder_name(session: &DesktopSession, holder_id: &str) -> String {
         .to_owned()
 }
 
-fn held_for(acquired_secs: Option<i64>, now_secs: i64) -> String {
+pub(super) fn held_for(acquired_secs: Option<i64>, now_secs: i64) -> String {
     let Some(at) = acquired_secs.filter(|secs| *secs > 0) else {
         return "held since unknown".to_owned();
     };

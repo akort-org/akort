@@ -40,7 +40,7 @@ const TABS: [TabCase; 8] = [
         tab: "details-tab-Ownership",
         demo_text: &[
             "Who owns which files",
-            "src/location/stream.rs",
+            "src/events/position.rs",
             "src/map/courier_layer.tsx",
             "tests/replay/offline.rs",
             "Contested",
@@ -51,12 +51,12 @@ const TABS: [TabCase; 8] = [
             "Grant files",
         ],
         local_buttons: &["details-grant-files"],
-        live_text: "No ownership data yet",
+        live_text: "File owners",
     },
     TabCase {
         tab: "details-tab-Contracts",
         demo_text: &[
-            "C1 Position",
+            "PositionEvent { courier_id, lat, lng, ts }",
             "C3 FallbackMarker",
             "C6 bind_feed",
             "replay.json · 8 cases",
@@ -65,7 +65,7 @@ const TABS: [TabCase; 8] = [
             "Verification",
         ],
         local_buttons: &[],
-        live_text: "No contracts yet",
+        live_text: "Published contracts",
     },
     TabCase {
         tab: "details-tab-Stages",

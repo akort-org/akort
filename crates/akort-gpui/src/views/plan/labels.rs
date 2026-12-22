@@ -3,7 +3,7 @@
 use crate::session::DesktopSession;
 use crate::v1;
 
-pub(super) fn plan_node_title(node: &v1::PlanNode) -> String {
+pub(in crate::views) fn plan_node_title(node: &v1::PlanNode) -> String {
     node.title
         .as_deref()
         .map(str::trim)

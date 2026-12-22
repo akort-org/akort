@@ -112,6 +112,9 @@ impl Feed for Leases {
     }
 }
 
+mod ownership;
+pub(in crate::views::details) use ownership::Ownership;
+
 /// The mission's published contracts.
 pub(in crate::views::details) struct Contracts(pub(in crate::views::details) Listing<v1::Contract>);
 

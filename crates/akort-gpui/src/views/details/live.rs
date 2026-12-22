@@ -12,7 +12,7 @@ use gpui::{
 mod feeds;
 mod slot;
 
-pub(super) use feeds::{Contracts, Leases, Source, Stages, Watchers};
+pub(super) use feeds::{Contracts, Leases, Ownership, Source, Stages, Watchers};
 pub(super) use slot::Load;
 use slot::{Due, Slot};
 
@@ -35,6 +35,7 @@ pub(super) trait Feed: Sized + Send + Sync + 'static {
 pub(super) struct Feeds {
     leases: Slot<Leases>,
     contracts: Slot<Contracts>,
+    ownership: Slot<Ownership>,
     stages: Slot<Stages>,
     watchers: Slot<Watchers>,
 }

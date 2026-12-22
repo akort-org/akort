@@ -1,6 +1,10 @@
 //! Contracts and artifacts.
 
+use std::collections::BTreeMap;
+
+use super::live::{self, Contracts};
 use super::*;
+use crate::views::plan::labels::plan_node_title;
 
 pub(super) fn render_contracts(
     session: &DesktopSession,
@@ -134,20 +138,96 @@ fn render_live_contracts(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let empty = components::empty_state(
-        "file-text",
-        "No contracts yet",
-        "This thread isn't reporting contracts or artifacts.",
-    );
-    if !session.is_paused() {
-        return empty.into_any_element();
+    let view = live::watch::<Contracts>(session, cx);
+    let mut body = page_body();
+    if session.is_paused() {
+        body = body.child(paused_card("Paused", bump, cx));
     }
+    let body = match live::ready(&view, cx) {
+        Err(instead) => body.child(instead),
+        Ok(contracts) => {
+            let body = body.children(live::notices(&view, bump, cx));
+            if contracts.0.rows.is_empty() {
+                body.child(components::empty_state(
+                    "file-text",
+                    "No contracts yet",
+                    "No agent in this thread has published a contract.",
+                ))
+            } else {
+                body.child(contract_list(session, &contracts.0.rows, bump))
+            }
+        }
+    };
     page("details-contracts-scroll")
-        .flex()
-        .flex_col()
-        .child(page_body().child(paused_card("Paused", bump, cx)))
-        .child(empty)
+        .child(body)
         .into_any_element()
+}
+
+/// By name, newest version first.
+fn contract_list(session: &DesktopSession, rows: &[v1::Contract], bump: f32) -> gpui::Div {
+    let mut by_name: BTreeMap<&str, Vec<&v1::Contract>> = BTreeMap::new();
+    for contract in rows {
+        by_name.entry(&contract.name).or_default().push(contract);
+    }
+    let mut list = card().child(section_header("Published contracts", bump));
+    for versions in by_name.values_mut() {
+        versions.sort_by_key(|contract| std::cmp::Reverse(contract.version));
+        let latest = versions[0].version;
+        for contract in versions.iter() {
+            let version = format!("v{}", contract.version);
+            let status = match (versions.len(), contract.version == latest) {
+                (1, _) => badge(version, components::Tone::Neutral, bump),
+                (_, true) => badge(
+                    format!("Latest · {version}"),
+                    components::Tone::Positive,
+                    bump,
+                ),
+                (_, false) => badge(
+                    format!("Older · {version}"),
+                    components::Tone::Neutral,
+                    bump,
+                ),
+            };
+            list = list.child(components::hairline_h()).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(status_row(
+                        components::title(theme::size::CHROME + bump, contract.name.clone()),
+                        &publisher(session, contract),
+                        "",
+                        status,
+                        bump,
+                    ))
+                    .child(
+                        components::mono(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::TERTIARY,
+                            signature(contract),
+                        )
+                        .truncate(),
+                    ),
+            );
+        }
+    }
+    list
+}
+
+fn publisher(session: &DesktopSession, contract: &v1::Contract) -> String {
+    let id = contract.publisher_node_id.as_str();
+    match session.snapshot.plan_nodes.get(id) {
+        Some(node) => format!("Published by {}", plan_node_title(node)),
+        None if id.is_empty() => "Publisher not recorded".to_owned(),
+        None => format!("Published by {id}, which isn't in the loaded plan"),
+    }
+}
+
+fn signature(contract: &v1::Contract) -> String {
+    match contract.signature_ref.as_ref().filter(|r| !r.id.is_empty()) {
+        Some(r) => format!("{} {} · revision {}", r.kind, r.id, r.revision),
+        None => "No signature recorded".to_owned(),
+    }
 }
 
 fn paused_card(label: &'static str, bump: f32, cx: &mut Context<DesktopSession>) -> gpui::Div {

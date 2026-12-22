@@ -9,10 +9,10 @@ use super::readiness::associated_pr_for_lane;
 use crate::v1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FileLockConflict {
-    pub(super) repo_id: String,
-    pub(super) path: String,
-    pub(super) holders: Vec<String>,
+pub(in crate::views) struct FileLockConflict {
+    pub(in crate::views) repo_id: String,
+    pub(in crate::views) path: String,
+    pub(in crate::views) holders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,14 +25,14 @@ pub(super) struct OwnershipLockRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WorktreeRow {
-    pub(super) repo: String,
-    pub(super) branch: String,
-    pub(super) owner: String,
-    pub(super) status: String,
+pub(in crate::views) struct WorktreeRow {
+    pub(in crate::views) repo: String,
+    pub(in crate::views) branch: String,
+    pub(in crate::views) owner: String,
+    pub(in crate::views) status: String,
 }
 
-pub(super) fn file_lock_conflicts<'a>(
+pub(in crate::views) fn file_lock_conflicts<'a>(
     locks: impl IntoIterator<Item = &'a v1::FileLock>,
 ) -> Vec<FileLockConflict> {
     let mut holders_by_path: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
@@ -118,7 +118,7 @@ pub(super) fn collect_ownership_locks(snapshot: &StoreSnapshot) -> Vec<Ownership
         .collect()
 }
 
-pub(super) fn collect_worktree_rows(snapshot: &StoreSnapshot) -> Vec<WorktreeRow> {
+pub(in crate::views) fn collect_worktree_rows(snapshot: &StoreSnapshot) -> Vec<WorktreeRow> {
     let conflicts = file_lock_conflicts(snapshot.file_locks.values());
     let mut rows = Vec::new();
     for node in snapshot.plan_nodes.values() {
