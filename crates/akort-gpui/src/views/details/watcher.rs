@@ -2,6 +2,37 @@
 
 use super::*;
 
+use crate::views::settings::widgets::notice;
+
+mod records;
+
+pub(super) use records::at_utc;
+use records::{Records, records};
+
+/// The watcher agent whose pause or resume was last sent from this tab.
+#[derive(Default)]
+struct Toggled(Option<String>);
+
+impl Global for Toggled {}
+
+/// The host's refusal of that pause or resume, while it is the session's latest error.
+fn toggle_error(
+    session: &DesktopSession,
+    agent_id: &str,
+    cx: &Context<DesktopSession>,
+) -> Option<String> {
+    let ours = cx
+        .try_global::<Toggled>()
+        .is_some_and(|toggled| toggled.0.as_deref() == Some(agent_id));
+    session
+        .last_error
+        .clone()
+        .filter(|error| ours && TOGGLE_LABELS.iter().any(|label| error.starts_with(label)))
+}
+
+/// The labels `set_watcher_enabled` puts before its errors.
+const TOGGLE_LABELS: [&str; 2] = ["pause watcher:", "resume watcher:"];
+
 /// The active thread's watcher: the selected one, else the first it has. Never another thread's.
 fn resolve_watcher(session: &DesktopSession) -> Option<(AgentTarget, &v1::Agent)> {
     let snapshot = &session.snapshot;
@@ -33,15 +64,30 @@ pub(super) fn render_watcher(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let live = !session.is_shadow();
     let Some((watcher_target, watcher_agent)) = resolve_watcher(session) else {
-        return components::empty_state(
+        let none = components::empty_state(
             "radar",
             "No watcher yet",
             "This thread has no watcher agent reporting.",
         )
         .into_any_element();
+        if !live {
+            return none;
+        }
+        let parts = match records(session, None, bump, cx) {
+            Records::Instead(instead) => return instead,
+            Records::Loaded { parts, any: true } => parts,
+            Records::Loaded { mut parts, .. } => {
+                parts.push(none);
+                parts
+            }
+        };
+        return page("details-watcher-scroll")
+            .child(page_body().children(parts))
+            .into_any_element();
     };
-    let live = !session.is_shadow();
+    let shown_agent = watcher_target.agent_id.clone();
     let watcher_paused = session.is_watcher_agent_paused(&watcher_target.agent_id)
         || is_watcher_paused(watcher_agent);
     let wire_state = AgentState::from_wire(watcher_agent.state);
@@ -90,17 +136,20 @@ pub(super) fn render_watcher(
                     .child(components::icon(toggle_icon, 12.0, theme::MUTED))
                     .child(toggle_label)
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        cx.default_global::<Toggled>().0 = Some(watcher_target.agent_id.clone());
                         s.set_watcher_enabled(&watcher_target, next_enabled, cx);
                     })),
             ),
     );
 
     let body = if live {
-        page_body().child(cadence).child(components::empty_state(
-            "radar",
-            "No watcher runs yet",
-            "This watcher isn't reporting its triggers or past runs.",
-        ))
+        let refused = toggle_error(session, &shown_agent, cx)
+            .map(|error| notice(components::Tone::Danger, error, bump));
+        let parts = match records(session, Some(&shown_agent), bump, cx) {
+            Records::Instead(instead) => vec![instead],
+            Records::Loaded { parts, .. } => parts,
+        };
+        page_body().children(refused).child(cadence).children(parts)
     } else {
         page_body()
             .child(cadence.child(demo_cadence_steps(bump)))

@@ -70,8 +70,7 @@ const TABS: [TabCase; 8] = [
     TabCase {
         tab: "details-tab-Stages",
         demo_text: &[
-            "Research",
-            "Verify",
+            "Map view courier interpolation",
             "Build checklist",
             "4 of 6 done",
             "PositionEvent schema frozen",
@@ -90,11 +89,11 @@ const TABS: [TabCase; 8] = [
             "Merge conflict introduced on main",
             "Last runs",
             "4 of 26",
-            "10:30",
+            "Wake the lead on failure only",
             "Notified",
         ],
         local_buttons: &[],
-        live_text: "No watcher runs yet",
+        live_text: "Recent runs",
     },
     TabCase {
         tab: "details-tab-Log",
@@ -176,7 +175,7 @@ fn live_backend_keeps_real_state_and_rpc_buttons() {
 
     h.open_tab("details-tab-Stages");
     h.change(|s| s.selected_agent_id = Some(AGENT_PR_WATCH.to_owned()));
-    assert!(h.shown("No stage data yet"));
+    assert!(h.shown("Nothing queued."));
 
     h.open_tab("details-tab-Watcher");
     h.change(|s| {

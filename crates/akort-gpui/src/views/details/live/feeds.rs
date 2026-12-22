@@ -174,7 +174,6 @@ pub(in crate::views::details) struct Stages {
     /// By stage id. A missing entry means that stage's checks were not read, not that it has none.
     pub(in crate::views::details) checks: BTreeMap<String, Listing<v1::StageCheck>>,
     /// Stages on the host whose owner isn't in the snapshot, so their mission is unknown.
-    #[allow(dead_code, reason = "the Stages tab reads it when it goes live")]
     pub(in crate::views::details) unplaced: usize,
 }
 
