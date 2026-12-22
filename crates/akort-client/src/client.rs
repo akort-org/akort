@@ -354,6 +354,10 @@ macro_rules! for_each_extended_unary_rpc {
                 register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
                 launch_local_account_login => launch_local_account_login(LaunchLocalAccountLoginRequest) -> Receipt;
             }
+            plan_service_client::PlanServiceClient {
+                list_node_pipelining => list_node_pipelining(ListNodePipeliningRequest) -> ListNodePipeliningResponse;
+                reconcile_upstream => reconcile_upstream(ReconcileUpstreamRequest) -> Receipt;
+            }
             schedule_service_client::ScheduleServiceClient {
                 upsert_scheduled_task => upsert_scheduled_task(UpsertScheduledTaskRequest) -> Receipt;
                 list_scheduled_tasks => list_scheduled_tasks(ListScheduledTasksRequest) -> ListScheduledTasksResponse;
@@ -1091,6 +1095,14 @@ mod tests {
             (
                 "launch_local_account_login",
                 "/akort.v1.EnvironmentService/LaunchLocalAccountLogin",
+            ),
+            (
+                "list_node_pipelining",
+                "/akort.v1.PlanService/ListNodePipelining",
+            ),
+            (
+                "reconcile_upstream",
+                "/akort.v1.PlanService/ReconcileUpstream",
             ),
             ("get_project", "/akort.v1.ProjectService/GetProject"),
             (

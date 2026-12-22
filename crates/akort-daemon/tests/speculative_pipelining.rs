@@ -31,5 +31,7 @@ mod refusals;
 mod repo;
 #[path = "speculative_pipelining/roles.rs"]
 mod roles;
+#[path = "speculative_pipelining/rpc.rs"]
+mod rpc;
 #[path = "speculative_pipelining/support.rs"]
 mod support;

@@ -256,7 +256,7 @@ fn list_rpcs_follow_the_collection_rule() {
         assert_field(&response, "at", 3, Type::Message, Some(".akort.v1.Cursor"));
         checked += 1;
     }
-    assert_eq!(checked, 68, "windowed collection RPC inventory");
+    assert_eq!(checked, 69, "windowed collection RPC inventory");
 
     let page_request = message("PageRequest");
     assert_field(&page_request, "page_size", 1, Type::Uint32, None);
@@ -2982,4 +2982,73 @@ fn project_service_and_multirepo_contract() {
         field(&create_mission, "target_folders").label(),
         Label::Repeated
     );
+}
+
+#[test]
+fn speculative_pipelining_contract() {
+    assert_rpc(
+        "PlanService",
+        "ListNodePipelining",
+        "ListNodePipeliningRequest",
+        "ListNodePipeliningResponse",
+    );
+    assert_rpc(
+        "PlanService",
+        "ReconcileUpstream",
+        "ReconcileUpstreamRequest",
+        "Receipt",
+    );
+    // Ledgers written before this RPC existed hold these requests as `meta = 1` alone.
+    assert_eq!(message("ReconcileUpstreamRequest").field.len(), 1);
+    assert_enum(
+        "ReconcileStateKind",
+        &[
+            "RECONCILE_STATE_KIND_UNSPECIFIED",
+            "RECONCILE_STATE_KIND_NONE",
+            "RECONCILE_STATE_KIND_CLEAN",
+            "RECONCILE_STATE_KIND_NEEDS_RECONCILE",
+            "RECONCILE_STATE_KIND_RECONCILED",
+        ],
+    );
+    let state = Some(".akort.v1.ReconcileStateKind");
+
+    let node = message("NodePipelining");
+    assert_field(&node, "node_id", 1, Type::String, None);
+    assert_field(&node, "code_ready", 2, Type::Bool, None);
+    assert_field(&node, "code_ready_sha", 3, Type::String, None);
+    assert_field(&node, "code_ready_branch", 4, Type::String, None);
+    assert_field(&node, "final_sha", 5, Type::String, None);
+    assert_field(&node, "state", 6, Type::Enum, state);
+    assert_field(&node, "reconcile_running", 7, Type::Bool, None);
+    let upstreams = Some(".akort.v1.NodeUpstream");
+    assert_field(&node, "upstreams", 8, Type::Message, upstreams);
+    assert_eq!(field(&node, "upstreams").label(), Label::Repeated);
+
+    let upstream = message("NodeUpstream");
+    assert_field(&upstream, "prerequisite_id", 1, Type::String, None);
+    assert_field(&upstream, "speculative", 2, Type::Bool, None);
+    assert_field(&upstream, "base_sha", 3, Type::String, None);
+    assert_field(&upstream, "final_sha", 4, Type::String, None);
+    assert_field(&upstream, "state", 5, Type::Enum, state);
+    assert_field(&upstream, "reconciled_sha", 6, Type::String, None);
+    assert_field(&upstream, "reason", 7, Type::String, None);
+    assert_field(&upstream, "detail", 8, Type::String, None);
+    assert_field(&upstream, "paths", 9, Type::String, None);
+    assert_field(&upstream, "paths_total", 10, Type::Uint64, None);
+    let bumps = Some(".akort.v1.ContractBump");
+    assert_field(&upstream, "bumped_contracts", 11, Type::Message, bumps);
+
+    for (message, name) in [
+        (&node, "code_ready_branch"),
+        (&node, "final_sha"),
+        (&upstream, "final_sha"),
+        (&upstream, "reconciled_sha"),
+    ] {
+        assert!(field(message, name).proto3_optional(), "{name}");
+    }
+
+    let bump = message("ContractBump");
+    assert_field(&bump, "name", 1, Type::String, None);
+    assert_field(&bump, "consumed", 2, Type::Uint64, None);
+    assert_field(&bump, "published", 3, Type::Uint64, None);
 }

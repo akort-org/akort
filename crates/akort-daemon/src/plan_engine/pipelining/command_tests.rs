@@ -102,8 +102,8 @@ impl Fixture {
         }
     }
 
-    fn reconcile(&self) -> ReconcileUpstreamRequest {
-        ReconcileUpstreamRequest {
+    fn reconcile(&self) -> v1::ReconcileUpstreamRequest {
+        v1::ReconcileUpstreamRequest {
             meta: self.meta(&Actor::owner(), N),
         }
     }
@@ -450,4 +450,30 @@ async fn the_explicit_intent_carries_the_tip_this_call_read() {
         bumps: BTreeMap::new(),
     };
     assert_eq!(intent.explicit, Some(expected));
+}
+
+/// Earlier releases digested a hand-written type; a retry across the upgrade must still find its receipt.
+#[test]
+fn the_reconcile_request_keeps_its_ledger_identity() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Earlier {
+        #[prost(message, optional, tag = "1")]
+        meta: Option<v1::CommandMeta>,
+    }
+    let meta = Some(v1::CommandMeta {
+        client_request_id: akort_proto::new_request_id(),
+        device_id: "desktop-local".into(),
+        target: Some(v1::Target {
+            node_id: Some(N.into()),
+            ..Default::default()
+        }),
+        expected_revision: 3,
+    });
+    let earlier = prost::Message::encode_to_vec(&Earlier { meta: meta.clone() });
+    let request = v1::ReconcileUpstreamRequest { meta };
+    assert_eq!(request.idempotency_bytes(), earlier);
+    assert_eq!(
+        <v1::ReconcileUpstreamRequest as Command>::METHOD,
+        "ReconcileUpstreamRequest"
+    );
 }

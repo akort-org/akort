@@ -2335,6 +2335,23 @@ impl AkortDaemon {
         + Send
         + 'static,
     ) -> Result<R, Status> {
+        self.read_state_and_sql_visible(actor, scope, move |state, sql, _| read(state, sql))
+            .await
+    }
+
+    /// `read_state_and_sql_authorized` that also hands the read the caller's effective caps for row visibility.
+    pub async fn read_state_and_sql_visible<R: Send + 'static>(
+        &self,
+        actor: &Actor,
+        scope: ReadScope,
+        read: impl FnOnce(
+            &DaemonState,
+            &rusqlite::Connection,
+            &authz::Viewer<'_>,
+        ) -> Result<R, DaemonError>
+        + Send
+        + 'static,
+    ) -> Result<R, Status> {
         let state_arc = self.store.state.clone();
         let actor = actor.clone();
         let clock = self.clock.clone();
@@ -2347,7 +2364,7 @@ impl AkortDaemon {
                     .and_then(|()| {
                         let viewer = read_viewer(&tx, &actor);
                         authz::authorize_read(&state, &viewer, &scope)?;
-                        read(&state, &tx).map_err(Status::from)
+                        read(&state, &tx, &viewer).map_err(Status::from)
                     });
                 tx.rollback()?;
                 Ok(result)

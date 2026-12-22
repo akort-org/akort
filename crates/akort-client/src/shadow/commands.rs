@@ -570,7 +570,7 @@ impl World {
         r
     }
 
-    fn node_target(&self, ctx: &Ctx) -> Result<String, Rejection> {
+    pub(super) fn node_target(&self, ctx: &Ctx) -> Result<String, Rejection> {
         ctx.target
             .node_id
             .clone()

@@ -1,4 +1,6 @@
 mod common;
+#[path = "shadow/pipelining.rs"]
+mod pipelining;
 
 use std::collections::BTreeSet;
 
