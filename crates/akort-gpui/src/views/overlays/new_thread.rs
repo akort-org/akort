@@ -42,26 +42,26 @@ pub(super) struct NewThreadState {
     pub(super) sub: Option<(EntityId, Subscription)>,
 }
 
-pub(super) fn should_clear_new_thread_prompt(current_prompt: &str, submitted_prompt: &str) -> bool {
+pub(crate) fn should_clear_new_thread_prompt(current_prompt: &str, submitted_prompt: &str) -> bool {
     current_prompt == submitted_prompt
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WorktreeChoice {
-    pub(super) label: String,
-    pub(super) policy: v1::WorktreePolicy,
+pub(crate) struct WorktreeChoice {
+    pub(crate) label: String,
+    pub(crate) policy: v1::WorktreePolicy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct EnvChoice {
-    pub(super) id: String,
-    pub(super) label: String,
+pub(crate) struct EnvChoice {
+    pub(crate) id: String,
+    pub(crate) label: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct StartingRouteChoice {
-    pub(super) label: String,
-    pub(super) route: Option<v1::RouteTarget>,
+pub(crate) struct StartingRouteChoice {
+    pub(crate) label: String,
+    pub(crate) route: Option<v1::RouteTarget>,
 }
 
 pub fn selected_new_thread_project_id(
@@ -116,7 +116,7 @@ pub fn toggle_new_thread_folder(folder_path: &str, cx: &mut Context<DesktopSessi
     cx.notify();
 }
 
-pub(super) fn available_worktrees(_session: &DesktopSession) -> Vec<WorktreeChoice> {
+pub(crate) fn available_worktrees(_session: &DesktopSession) -> Vec<WorktreeChoice> {
     vec![
         WorktreeChoice {
             label: "New worktree".to_owned(),
@@ -129,7 +129,7 @@ pub(super) fn available_worktrees(_session: &DesktopSession) -> Vec<WorktreeChoi
     ]
 }
 
-pub(super) fn available_environments(session: &DesktopSession) -> Vec<EnvChoice> {
+pub(crate) fn available_environments(session: &DesktopSession) -> Vec<EnvChoice> {
     vec![EnvChoice {
         id: session.snapshot.environment_id.clone(),
         label: "Local".to_owned(),
@@ -154,7 +154,7 @@ fn pool_for_harness<'a>(session: &'a DesktopSession, harness_key: &str) -> Optio
         .filter(|k| !k.is_empty())
 }
 
-pub(super) fn available_starting_routes(
+pub(crate) fn available_starting_routes(
     session: &DesktopSession,
     selected_env_id: &str,
 ) -> Vec<StartingRouteChoice> {

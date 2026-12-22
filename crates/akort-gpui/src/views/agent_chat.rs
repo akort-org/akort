@@ -2704,7 +2704,7 @@ fn model_display(key: &str) -> String {
     }
 }
 
-fn harness_display(key: &str) -> String {
+pub(crate) fn harness_display(key: &str) -> String {
     match key {
         "claude" => "Claude".to_owned(),
         "codex" => "Codex".to_owned(),

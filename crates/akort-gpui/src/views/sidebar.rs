@@ -314,7 +314,7 @@ pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> GroupedP
     GroupedProjects { active, archived }
 }
 
-fn resolve_project_favicon(
+pub(crate) fn resolve_project_favicon(
     group: &ProjectGroup,
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,

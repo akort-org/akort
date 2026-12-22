@@ -20,7 +20,7 @@ use crate::v1;
 use crate::views::shortcuts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum InboxFilter {
+pub(crate) enum InboxFilter {
     #[default]
     All,
     Blocking,
@@ -53,9 +53,9 @@ pub fn visible_slice_len(total: usize, expanded: bool, cap: usize) -> usize {
 }
 
 #[derive(Default)]
-struct NeedsYouUiState {
-    filter: InboxFilter,
-    focused_card_index: usize,
+pub(crate) struct NeedsYouUiState {
+    pub(crate) filter: InboxFilter,
+    pub(crate) focused_card_index: usize,
     chosen_options: HashMap<String, String>,
     expanded_commands: HashSet<String>,
     show_all_recent_decisions: bool,
@@ -77,7 +77,7 @@ struct SourceInfo {
     can_switch_back: bool,
 }
 
-fn request_id(req: &v1::OwnerRequest) -> String {
+pub(crate) fn request_id(req: &v1::OwnerRequest) -> String {
     req.r#ref
         .as_ref()
         .map_or_else(String::new, |r| r.id.clone())
@@ -379,7 +379,7 @@ fn digit_key_to_option_index(key: &str) -> Option<usize> {
     }
 }
 
-fn build_decision_answer(
+pub(crate) fn build_decision_answer(
     chosen_option: &str,
     custom_text: &str,
     environment_id: &str,

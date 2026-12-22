@@ -29,9 +29,16 @@ mod new_thread;
 mod route_picker;
 mod toasts;
 
+pub(crate) use folder_picker::{
+    next_project_id, resolve_selected_project, validate_submission_selection,
+};
 pub use new_thread::{
     ProjectChoice, available_projects, new_thread_error, selected_new_thread_folders,
     selected_new_thread_project_id, submit_new_thread, toggle_new_thread_folder,
+};
+pub(crate) use new_thread::{
+    available_environments, available_starting_routes, available_worktrees,
+    should_clear_new_thread_prompt,
 };
 
 pub const PALETTE_W: f32 = 640.0;
