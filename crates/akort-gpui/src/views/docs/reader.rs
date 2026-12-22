@@ -66,56 +66,11 @@ fn stale_notice(
             row(12.0)
                 .items_start()
                 .child(body)
-                .child(verify_action(session, entry, project_id, bump, cx).items_end()),
+                .child(verify::render_action(session, entry, project_id, bump, cx).items_end()),
         )
-}
-
-/// "Mark as checked" beside the commit it will record, or disabled with the reason none is known.
-fn verify_action(
-    session: &DesktopSession,
-    entry: &DocSubsystemEntry,
-    project_id: &str,
-    bump: f32,
-    cx: &mut Cx,
-) -> Div {
-    const LABEL: &str = "Mark as checked";
-    let id = SharedString::from(format!("docs-verify-{}", entry.id));
-    let projects = session.all_projects();
-    let project = projects
-        .iter()
-        .find(|p| p.r#ref.as_ref().is_some_and(|r| r.id == project_id));
-    let commit = match verification_commit(&session.snapshot, project, &session.selected_pr_id) {
-        Ok(commit) => commit,
-        Err(reason) => {
-            return col(4.0)
-                .flex_none()
-                .child(components::disabled_cta(id, LABEL, reason).flex_none());
-        }
-    };
-    let caption = row(4.0)
-        .child(components::mono(
-            size::MONO_COUNTER + bump,
-            theme::BODY,
-            commit.sha.chars().take(10).collect::<String>(),
-        ))
-        .child(
-            components::text(
-                size::CHROME_SMALL + bump,
-                theme::MUTED,
-                format!("from {}", commit.source),
-            )
-            .max_w(px(180.0))
-            .truncate(),
-        );
-    let (pid, doc_id) = (project_id.to_owned(), entry.id.clone());
-    let button = components::secondary_button(id, LABEL)
-        .flex_none()
-        .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-            session.docs_mark_verified(&pid, &doc_id, &commit.sha, cx);
-            bump_project_refresh_epoch(session, &pid);
-            fetch_docs_index(session, &pid, true, cx);
-        }));
-    col(4.0).flex_none().child(button).child(caption)
+        .children(
+            verify::render_form(session, entry, project_id, bump, cx).map(|form| form.pt(px(12.0))),
+        )
 }
 
 fn render_outline(
@@ -236,7 +191,7 @@ pub(super) fn render_reader(
                 "Never checked against the code",
             ))
             .child(
-                verify_action(session, entry, project_id, bump, cx)
+                verify::render_action(session, entry, project_id, bump, cx)
                     .flex_row()
                     .items_center(),
             )
@@ -264,6 +219,9 @@ pub(super) fn render_reader(
         content = content.child(head.child(meta));
         if entry.stale {
             content = content.child(stale_notice(session, entry, project_id, bump, cx));
+        } else if commit.is_empty() {
+            let form = verify::render_form(session, entry, project_id, bump, cx);
+            content = content.children(form.map(|f| components::card().p(px(14.0)).child(f)));
         }
     } else {
         content = content.child(head);

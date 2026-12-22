@@ -256,11 +256,12 @@ pub(super) fn render_composer(
 
     let send_target = target.clone();
     let send_input = input_entity.clone();
+    let retry = chrome::unanswered(session, target, cx);
     let send = chrome::send_button(
         "composer-queue",
-        !draft_is_blank && !is_submitting && blocked.is_none(),
+        retry.is_some() || !draft_is_blank && !is_submitting && blocked.is_none(),
         coordinator_queue_is_primary(session, standalone_popout),
-        match blocked {
+        match blocked.or(retry) {
             Some(reason) => reason,
             None if is_submitting => "Sending message…",
             None if draft_is_blank => "Type a message to send",

@@ -1,18 +1,14 @@
 //! Answers to owner requests: one in flight per request, settled only by a receipt or the request itself.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use akort_client::{AkortStore, ClientError, Collection, InterestSpec, Rpc};
-use gpui::Context;
+use gpui::{Context, Task};
 
 use super::{DesktopSession, ReceiptOutcome, ToastKind, classify_receipt, interest_live_at_least};
 use crate::v1;
 use crate::v1::request_answer::Answer;
 use crate::views::needs_you::{outcome_label, request_question};
-
-/// A missing reply is reported after this long; the command itself is never given up.
-const REPLY_EXPECTED: Duration = Duration::from_secs(60);
 
 type OnAccepted = Box<dyn FnOnce(&mut DesktopSession, &mut Context<DesktopSession>)>;
 type Reply = Result<Result<v1::Receipt, ClientError>, tokio::task::JoinError>;
@@ -95,6 +91,7 @@ struct TrackedAnswer {
     phase: Phase,
     in_doubt: bool,
     on_accepted: Option<OnAccepted>,
+    _late_notice: Task<()>,
 }
 
 #[derive(Default)]
@@ -188,6 +185,18 @@ impl DesktopSession {
         self.request_answers.attempts += 1;
         let attempt = self.request_answers.attempts;
         let reply = self.rt.spawn(sent.rpc(&self.store, request_id));
+        let late_id = id.clone();
+        let late_notice = self.notice_when_late(
+            move |session, _| {
+                if let Some(tracked) = session.request_answers.current(&late_id, attempt)
+                    && tracked.phase == Phase::Sending
+                {
+                    tracked.phase = Phase::Overdue;
+                    tracked.in_doubt = true;
+                }
+            },
+            cx,
+        );
         let tracked = TrackedAnswer {
             attempt,
             revision: self.request_revision(request_id),
@@ -195,25 +204,10 @@ impl DesktopSession {
             phase: Phase::Sending,
             in_doubt: false,
             on_accepted,
+            _late_notice: late_notice,
         };
         self.request_answers.by_request.insert(id.clone(), tracked);
         cx.notify();
-
-        let overdue_id = id.clone();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(REPLY_EXPECTED).await;
-            this.update(cx, |session, cx| {
-                if let Some(tracked) = session.request_answers.current(&overdue_id, attempt)
-                    && tracked.phase == Phase::Sending
-                {
-                    tracked.phase = Phase::Overdue;
-                    tracked.in_doubt = true;
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
         cx.spawn(async move |this, cx| {
             let reply = reply.await;
             this.update(cx, |session, cx| {

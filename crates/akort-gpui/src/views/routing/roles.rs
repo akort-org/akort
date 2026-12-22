@@ -29,7 +29,7 @@ pub(super) fn render_roles(
     if let Some(policy) = find_policy_for_role(&session.snapshot, &role_key) {
         ensure_fallback_entries_fetched(session, policy, cx);
     }
-    let (draft, fetching) = hydrated_draft(session, &role_key);
+    let (draft, fetching) = hydrated_draft(session, &role_key, cx.entity_id());
 
     let content = col()
         .gap(px(16.0))
@@ -68,7 +68,11 @@ pub(super) fn render_roles(
 }
 
 /// The role's draft, refreshed from the snapshot unless it has unsaved edits.
-fn hydrated_draft(session: &DesktopSession, role_key: &str) -> (PolicyDraft, bool) {
+fn hydrated_draft(
+    session: &DesktopSession,
+    role_key: &str,
+    session_id: EntityId,
+) -> (PolicyDraft, bool) {
     let snapshot = &session.snapshot;
     let mut st = ui_state().lock();
     let policy = find_policy_for_role(snapshot, role_key);
@@ -84,23 +88,26 @@ fn hydrated_draft(session: &DesktopSession, role_key: &str) -> (PolicyDraft, boo
         .and_then(|id| st.fallback_entries_cache.get(id))
         .filter(|c| c.revision == revision)
         .cloned();
-    let needs_hydrate = match st.role_drafts.get(role_key) {
+    let base = role_policy_base(snapshot, role_key);
+    let draft_key = (session_id, role_key.to_owned());
+    let needs_hydrate = match st.role_drafts.get(&draft_key) {
         None => true,
-        Some(d) => !d.dirty && d.loaded_revision != revision,
+        Some(d) => !d.dirty && (base.is_none() || d.base != base),
     };
     if needs_hydrate {
         st.role_drafts.insert(
-            role_key.to_owned(),
+            draft_key.clone(),
             hydrate_policy_draft_with_entries(snapshot, role_key, cached.as_ref()),
         );
     } else if let (Some(policy), Some(cached)) = (policy, cached.as_ref())
-        && let Some(d) = st.role_drafts.get_mut(role_key)
+        && let Some(d) = st.role_drafts.get_mut(&draft_key)
+        && d.base == base
         && !d.chain_dirty
         && d.entries_loaded_revision != Some(cached.revision)
     {
         apply_cached_fallback_entries(snapshot, policy, cached, d);
     }
-    let draft = st.role_drafts.get(role_key).cloned().unwrap_or_default();
+    let draft = st.role_drafts.get(&draft_key).cloned().unwrap_or_default();
     (draft, fetching)
 }
 
@@ -142,7 +149,10 @@ fn on_click_edit(
     let role_key = role_key.to_owned();
     control.on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
         let mut st = ui_state().lock();
-        let draft = st.role_drafts.entry(role_key.clone()).or_default();
+        let draft = st
+            .role_drafts
+            .entry((cx.entity_id(), role_key.clone()))
+            .or_default();
         edit(draft);
         draft.dirty = true;
         cx.notify();

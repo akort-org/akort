@@ -4,10 +4,11 @@
 #[allow(dead_code)]
 mod harness;
 #[path = "composer_receipts/refusing_client.rs"]
+#[allow(dead_code)]
 mod refusing_client;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use akort_client::shadow::atlas::{
     AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_PR_WATCH, THREAD_COORDINATOR,
@@ -83,7 +84,9 @@ fn restart_elsewhere(h: &mut Harness, tid: &str, text: &str) {
         s.store.send_message_with_options(tid, text, options)
     });
     h.rt.block_on(rpc).expect("restart accepted");
-    pump_until(h, |s| s.current_turn(tid) != before);
+    pump_until(h, |s| {
+        s.known_turn(tid).is_some() && s.current_turn(tid) != before
+    });
 }
 
 fn click(h: &mut Harness, id: &'static str) {
@@ -97,7 +100,7 @@ fn a_selected_mode_is_used_once_and_only_on_its_turn(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
     let target = open_inline(&mut h, AGENT_MAP_VIEW);
     let tid = target.thread_id.as_str();
-    pump_until(&mut h, |s| s.current_turn(tid).is_some());
+    pump_until(&mut h, |s| s.known_turn(tid).is_some());
     focus_inline(&mut h, tid);
 
     select(&mut h, tid, Mode::Restart);
@@ -142,7 +145,7 @@ fn a_selected_mode_does_not_follow_the_composer_to_another_agent(cx: &mut TestAp
     let mut h = open_harness(cx);
     let first = open_inline(&mut h, AGENT_MAP_VIEW);
     let tid = first.thread_id.as_str();
-    pump_until(&mut h, |s| s.current_turn(tid).is_some());
+    pump_until(&mut h, |s| s.known_turn(tid).is_some());
     select(&mut h, tid, Mode::Restart);
     let second = open_inline(&mut h, AGENT_EVENTS);
     assert_ne!(mode(&h, &second.thread_id), Mode::Restart);
@@ -155,7 +158,7 @@ fn a_failed_send_keeps_mode_and_draft_and_can_be_retried(cx: &mut TestAppContext
     let mut h = open_harness(cx);
     let target = open_inline(&mut h, AGENT_MAP_VIEW);
     let tid = target.thread_id.as_str();
-    pump_until(&mut h, |s| s.current_turn(tid).is_some());
+    pump_until(&mut h, |s| s.known_turn(tid).is_some());
     focus_inline(&mut h, tid);
     select(&mut h, tid, Mode::Steer);
     h.vcx.simulate_input("Steer me");
@@ -206,8 +209,11 @@ fn steer_now_from_the_agent_menu_is_bound_to_the_turn(cx: &mut TestAppContext) {
     let target = resolve(&h, AGENT_MAP_VIEW);
     let tid = target.thread_id.as_str();
     steer_now(&mut h, &target);
-    pump_until(&mut h, |s| s.current_turn(tid).is_some());
-    assert_eq!(mode(&h, tid), Mode::Steer, "survives the transcript load");
+    assert_eq!(toasts(&h, "Loading this turn"), 1);
+    pump_until(&mut h, |s| s.known_turn(tid).is_some());
+    assert_eq!(mode(&h, tid), Mode::Queue, "nothing was picked for a turn");
+    steer_now(&mut h, &target);
+    assert_eq!(mode(&h, tid), Mode::Steer);
 
     let before = turn(&h, tid);
     focus_inline(&mut h, tid);
@@ -288,9 +294,12 @@ fn two_quick_submits_send_once_per_thread(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
     let target = open_inline(&mut h, AGENT_MAP_VIEW);
     let tid = target.thread_id.as_str();
-    pump_until(&mut h, |s| s.current_turn(tid).is_some());
+    pump_until(&mut h, |s| s.known_turn(tid).is_some());
     focus_inline(&mut h, tid);
-    let sends = |h: &Harness| shadow(h).dispatch_count("send");
+    let sends = |h: &Harness| {
+        let shadow = shadow(h);
+        shadow.dispatch_count("send") + shadow.dispatch_count("steer")
+    };
 
     for keys in [
         ["enter", "enter"],
@@ -325,7 +334,7 @@ fn two_quick_submits_from_a_grid_pane_send_once(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
     let target = open_inline(&mut h, AGENT_MAP_VIEW);
     let tid = target.thread_id.as_str();
-    pump_until(&mut h, |s| s.current_turn(tid).is_some());
+    pump_until(&mut h, |s| s.known_turn(tid).is_some());
     h.session.update(&mut h.vcx, |s, cx| {
         if !s.pinned_grid_ids.iter().any(|id| id == AGENT_MAP_VIEW) {
             s.pin_to_grid(AGENT_MAP_VIEW, cx);
@@ -337,7 +346,7 @@ fn two_quick_submits_from_a_grid_pane_send_once(cx: &mut TestAppContext) {
         let shadow = shadow(h);
         ["send", "queue", "steer"].map(|method| shadow.dispatch_count(method))
     };
-    for (key, method) in [("enter", 1), (STEER_KEY, 2)] {
+    for (key, method) in [("enter", 0), (STEER_KEY, 2)] {
         h.vcx.update(|w, cx| {
             let key = format!("grid-draft:main:{AGENT_MAP_VIEW}");
             text_input::input_for(&key, TextInputConfig::composer("Message agent…"), cx)
@@ -377,12 +386,11 @@ fn a_quote_inserted_before_the_prose_is_sent_after_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_failed_queue_edit_keeps_the_editor_and_its_text(cx: &mut TestAppContext) {
-    let refuse_next_edit = Arc::new(AtomicBool::new(false));
+    let faults = Arc::new(refusing_client::Faults::default());
     let mut h = open_harness_with(cx, |inner| {
         Arc::new(refusing_client::RefusingClient {
             inner,
-            refuse_next_edit: refuse_next_edit.clone(),
-            next_answer: Default::default(),
+            faults: faults.clone(),
         })
     });
     h.session.update(&mut h.vcx, |s, cx| {
@@ -396,7 +404,7 @@ fn a_failed_queue_edit_keeps_the_editor_and_its_text(cx: &mut TestAppContext) {
     h.vcx.simulate_keystrokes("end");
     h.vcx.simulate_input(" now");
 
-    refuse_next_edit.store(true, Ordering::SeqCst);
+    faults.refuse_next_edit.store(true, Ordering::SeqCst);
     h.vcx.simulate_keystrokes("enter");
     pump_until(&mut h, |s| s.last_error.is_some());
     assert_eq!(toasts(&h, "edit queue"), 1);

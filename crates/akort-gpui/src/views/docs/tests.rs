@@ -1,5 +1,6 @@
 mod actions;
 mod client;
+mod verify;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -12,6 +13,9 @@ use parking_lot::Mutex;
 use super::model::build_docs_view_model_from_snapshot;
 use super::*;
 use client::{LiveDocsTestClient, LiveDocsTestState};
+
+/// Docs UI state is process-wide, so tests that drive it must not overlap.
+static DOCS_UI: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[test]
 fn docs_view_model_reports_unsupported_without_override() {
@@ -144,6 +148,7 @@ fn docs_production_source_contains_no_fixture_names_or_plumbing_banner() {
 fn docs_wires_all_live_docs_service_rpcs_and_has_zero_atlas_fixtures_on_empty_store(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _serial = DOCS_UI.lock();
     use gpui::AppContext as _;
 
     let rt = Arc::new(
@@ -352,6 +357,7 @@ fn docs_wires_all_live_docs_service_rpcs_and_has_zero_atlas_fixtures_on_empty_st
 fn docs_index_single_flight_applies_first_reply_even_while_snapshot_revision_advances(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _serial = DOCS_UI.lock();
     use gpui::AppContext as _;
 
     let rt = Arc::new(

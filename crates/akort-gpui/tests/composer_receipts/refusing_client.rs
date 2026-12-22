@@ -1,41 +1,62 @@
-//! Shadow client whose next queue edit or request answer can be refused.
+//! Shadow client whose commands can be refused, delayed or lost on the way in or out.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use akort_client::{AkortClient, ClientError, Inbound, Rpc};
 use akort_gpui::v1;
+use tokio::sync::oneshot;
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
-pub struct RefusingClient {
-    pub inner: Arc<dyn AkortClient>,
-    pub refuse_next_edit: Arc<AtomicBool>,
-    pub next_answer: Arc<Mutex<NextAnswer>>,
-}
-
-/// What happens to the next request answer; later ones are delivered.
-#[derive(Default)]
-#[allow(dead_code)]
-pub enum NextAnswer {
-    #[default]
-    Deliver,
-    /// A rejection receipt.
+/// What happens to one send, steer, route switch or request answer.
+pub enum Fault {
+    None,
+    /// Reaches the host only once released.
+    HoldRequest(oneshot::Receiver<()>),
+    /// Takes effect at once; the reply waits.
+    HoldReply(oneshot::Receiver<()>),
+    /// Never reaches the host.
+    LoseRequest,
+    /// The host refuses it outright.
     Refuse,
-    /// Never delivered, and the connection drops.
-    Lose,
-    /// Delivered once notified.
-    Hold(Arc<tokio::sync::Notify>),
-    /// Delivered, but its receipt never comes back.
-    Mute,
+    /// The host answers with a rejection receipt.
+    Reject,
 }
 
-fn rejection(request: &v1::AnswerRequestRequest) -> v1::Receipt {
+#[derive(Default)]
+pub struct Faults {
+    pub refuse_next_edit: AtomicBool,
+    /// Receipts are neither streamed nor found by lookup.
+    pub hide_receipts: AtomicBool,
+    pub next: Mutex<VecDeque<Fault>>,
+    /// Like `next`, for request answers only.
+    pub next_answer: Mutex<VecDeque<Fault>>,
+    /// Client request ID of every send, steer and route switch, in order.
+    pub sent: Mutex<Vec<String>>,
+}
+
+impl Faults {
+    fn is_hiding(&self) -> bool {
+        self.hide_receipts.load(Ordering::SeqCst)
+    }
+
+    fn apply(
+        &self,
+        meta: Option<&v1::CommandMeta>,
+        call: impl FnOnce() -> Rpc<v1::Receipt> + Send + 'static,
+    ) -> Rpc<v1::Receipt> {
+        let id = meta.map(|meta| meta.client_request_id.clone());
+        let id = id.unwrap_or_default();
+        self.sent.lock().unwrap().push(id.clone());
+        run(&self.next, id, call)
+    }
+}
+
+fn rejection(client_request_id: String) -> v1::Receipt {
     v1::Receipt {
-        client_request_id: request
-            .meta
-            .as_ref()
-            .map(|m| m.client_request_id.clone())
-            .unwrap_or_default(),
+        client_request_id,
         phase: Some(v1::ReceiptPhase::Rejected as i32),
         issue: Some(v1::Issue {
             code: Some(v1::IssueCode::InvalidArgument as i32),
@@ -43,6 +64,37 @@ fn rejection(request: &v1::AnswerRequestRequest) -> v1::Receipt {
         }),
         ..Default::default()
     }
+}
+
+/// Runs `call` under the next fault planned in `faults`.
+fn run(
+    faults: &Mutex<VecDeque<Fault>>,
+    id: String,
+    call: impl FnOnce() -> Rpc<v1::Receipt> + Send + 'static,
+) -> Rpc<v1::Receipt> {
+    let fault = faults.lock().unwrap().pop_front().unwrap_or(Fault::None);
+    Box::pin(async move {
+        match fault {
+            Fault::None => call().await,
+            Fault::HoldRequest(release) => {
+                release.await.ok();
+                call().await
+            }
+            Fault::HoldReply(release) => {
+                let reply = call().await;
+                release.await.ok();
+                reply
+            }
+            Fault::LoseRequest => Err(ClientError::Transport("link down".into())),
+            Fault::Refuse => Err(ClientError::InvalidArgument("refused".into())),
+            Fault::Reject => Ok(rejection(id)),
+        }
+    })
+}
+
+pub struct RefusingClient {
+    pub inner: Arc<dyn AkortClient>,
+    pub faults: Arc<Faults>,
 }
 
 /// The daemon accepts any custom text; the shadow only knows option keys, so send it one.
@@ -56,35 +108,59 @@ fn as_shadow_answer(mut request: v1::AnswerRequestRequest) -> v1::AnswerRequestR
     request
 }
 
+fn without_receipt(mut frame: v1::ServerFrame) -> v1::ServerFrame {
+    if let Some(v1::server_frame::Frame::Delta(delta)) = &mut frame.frame
+        && let Some(event) = &mut delta.event
+        && matches!(event.change, Some(v1::event::Change::Receipt(_)))
+    {
+        event.change = None;
+    }
+    frame
+}
+
 macro_rules! delegate_client {
     ($( $method:ident ( $req:ident ) -> $resp:ident ; )*) => {
         impl AkortClient for RefusingClient {
             $( fn $method(&self, r: v1::$req) -> Rpc<v1::$resp> { self.inner.$method(r) } )*
-            fn sync_events(&self, out: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> { self.inner.sync_events(out) }
+            fn sync_events(&self, out: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+                let (events, faults) = (self.inner.sync_events(out), self.faults.clone());
+                Box::pin(async move {
+                    let frames = events.await?.map(move |frame| {
+                        if faults.is_hiding() { frame.map(without_receipt) } else { frame }
+                    });
+                    Ok(Box::pin(frames) as Inbound)
+                })
+            }
             fn edit_queue(&self, request: v1::EditQueueRequest) -> Rpc<v1::Receipt> {
-                if self.refuse_next_edit.swap(false, Ordering::SeqCst) {
+                if self.faults.refuse_next_edit.swap(false, Ordering::SeqCst) {
                     return Box::pin(async { Err(ClientError::InvalidArgument("claimed".into())) });
                 }
                 self.inner.edit_queue(request)
             }
             fn answer_request(&self, request: v1::AnswerRequestRequest) -> Rpc<v1::Receipt> {
-                let refused = rejection(&request);
-                let delivered = self.inner.answer_request(as_shadow_answer(request));
-                match std::mem::take(&mut *self.next_answer.lock().unwrap()) {
-                    NextAnswer::Deliver => delivered,
-                    NextAnswer::Refuse => Box::pin(async { Ok(refused) }),
-                    NextAnswer::Lose => {
-                        Box::pin(async { Err(ClientError::Transport("lost".into())) })
-                    }
-                    NextAnswer::Hold(release) => Box::pin(async move {
-                        release.notified().await;
-                        delivered.await
-                    }),
-                    NextAnswer::Mute => Box::pin(async {
-                        delivered.await?;
-                        std::future::pending().await
-                    }),
+                let id = request.meta.as_ref().map(|meta| meta.client_request_id.clone());
+                let inner = self.inner.clone();
+                run(&self.faults.next_answer, id.unwrap_or_default(), move || {
+                    inner.answer_request(as_shadow_answer(request))
+                })
+            }
+            fn send(&self, r: v1::SendRequest) -> Rpc<v1::Receipt> {
+                let inner = self.inner.clone();
+                self.faults.apply(r.meta.clone().as_ref(), move || inner.send(r))
+            }
+            fn steer(&self, r: v1::SteerRequest) -> Rpc<v1::Receipt> {
+                let inner = self.inner.clone();
+                self.faults.apply(r.meta.clone().as_ref(), move || inner.steer(r))
+            }
+            fn set_agent_route(&self, r: v1::SetAgentRouteRequest) -> Rpc<v1::Receipt> {
+                let inner = self.inner.clone();
+                self.faults.apply(r.meta.clone().as_ref(), move || inner.set_agent_route(r))
+            }
+            fn get_receipt(&self, r: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
+                if self.faults.is_hiding() {
+                    return Box::pin(async { Err(ClientError::Transport("link down".into())) });
                 }
+                self.inner.get_receipt(r)
             }
         }
     };
@@ -95,10 +171,10 @@ delegate_client! {
     list_waves(ListWavesRequest) -> ListWavesResponse; list_transcript(ListTranscriptRequest) -> ListTranscriptResponse; list_markers(ListMarkersRequest) -> ListMarkersResponse; list_queue(ListQueueRequest) -> ListQueueResponse;
     list_stages(ListStagesRequest) -> ListStagesResponse; list_checks(ListChecksRequest) -> ListChecksResponse; list_todos(ListTodosRequest) -> ListTodosResponse; list_requests(ListRequestsRequest) -> ListRequestsResponse;
     list_blockers(ListBlockersRequest) -> ListBlockersResponse; list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse; list_chunks(ListChunksRequest) -> ListChunksResponse; list_thread_read_grants(ListThreadReadGrantsRequest) -> ListThreadReadGrantsResponse;
-    stage_batch(StageBatchRequest) -> Receipt; get_receipt(ReceiptQuery) -> ReceiptLookup; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
+    stage_batch(StageBatchRequest) -> Receipt; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt; commit_import(CommitImportRequest) -> Receipt; cancel_import(CancelImportRequest) -> Receipt; remove_import(RemoveImportRequest) -> Receipt;
-    create_mission(CreateMissionRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; send(SendRequest) -> Receipt; queue(QueueRequest) -> Receipt;
-    steer(SteerRequest) -> Receipt; update_stage(UpdateStageRequest) -> Receipt;
+    create_mission(CreateMissionRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; queue(QueueRequest) -> Receipt;
+    update_stage(UpdateStageRequest) -> Receipt;
     update_todo(UpdateTodoRequest) -> Receipt; ask_parent(AskParentRequest) -> Receipt; escalate(EscalateRequest) -> Receipt; set_permissions(SetPermissionsRequest) -> Receipt;
     create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt; revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt; list_subtree(ListSubtreeRequest) -> ListSubtreeResponse; list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
     list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse; list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse; list_watchers(ListWatchersRequest) -> ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;
@@ -124,7 +200,7 @@ delegate_client! {
     list_policies(ListPoliciesRequest) -> ListPoliciesResponse; list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse; list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse; list_roles(ListRolesRequest) -> ListRolesResponse;
     list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse; register_harness(RegisterHarnessRequest) -> Receipt; discover_models(DiscoverModelsRequest) -> Receipt; connect_account(ConnectAccountRequest) -> Receipt;
     set_fallback_policy(SetFallbackPolicyRequest) -> Receipt; failback(FailbackRequest) -> Receipt; update_role(UpdateRoleRequest) -> Receipt; set_mcp_server(SetMcpServerRequest) -> Receipt;
-    set_account_status(SetAccountStatusRequest) -> Receipt; set_agent_route(SetAgentRouteRequest) -> Receipt; get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy; set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt;
+    set_account_status(SetAccountStatusRequest) -> Receipt; get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy; set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt;
     approve_model(ApproveModelRequest) -> Receipt; deny_model(DenyModelRequest) -> Receipt; list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse; add_account_source(AddAccountSourceRequest) -> Receipt;
     update_account_source(UpdateAccountSourceRequest) -> Receipt; remove_account_source(RemoveAccountSourceRequest) -> Receipt; reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt; list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse;
     list_routes(ListRoutesRequest) -> ListRoutesResponse; list_devices(ListDevicesRequest) -> ListDevicesResponse; list_leases(ListLeasesRequest) -> ListLeasesResponse; list_waiters(ListWaitersRequest) -> ListWaitersResponse;

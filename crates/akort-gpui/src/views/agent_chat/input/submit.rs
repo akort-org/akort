@@ -46,6 +46,9 @@ impl StagedComposerAttachment {
         cx: &mut Context<DesktopSession>,
     ) {
         let thread_id = target.thread_id.as_str();
+        if session.retry_unanswered(thread_id, cx) {
+            return;
+        }
         let stored = session.thread_draft(thread_id);
         let expected = if stored.trim() == draft.trim() {
             stored
@@ -81,6 +84,9 @@ impl StagedComposerAttachment {
             return;
         }
         if staged.is_empty() && body.is_empty() {
+            return;
+        }
+        if session.refuse_blocked_mode(thread_id, mode, cx) {
             return;
         }
         let Some(mut submission) = session.begin_submission(thread_id, expected, cx) else {
@@ -127,8 +133,6 @@ impl StagedComposerAttachment {
                 match uploaded {
                     Some(refs) if current => {
                         options.attachment_refs = refs;
-                        options.delivery_mode =
-                            Some(session.mode_at_dispatch(&submission, mode, cx));
                         session.dispatch_submission(submission, body, options, cx);
                     }
                     _ => {

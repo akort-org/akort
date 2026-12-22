@@ -1,56 +1,89 @@
-//! The provider shown on Accounts, which is also the one every account action is sent for.
+//! Which provider Accounts shows, and the provider an open account form is bound to.
+
+use akort_proto::ACCOUNT_PROVIDERS;
 
 use super::*;
 
-/// Providers the host accepts accounts for, with the names used in the form.
-pub(super) const SUPPORTED: [(&str, &str); 5] = [
-    ("claude", "Claude"),
-    ("codex", "Codex"),
-    ("antigravity", "Antigravity"),
-    ("opencode", "OpenCode"),
-    ("local_v1", "Local endpoint"),
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AccountTarget {
-    /// Key of the provider's registry row.
-    pub(super) harness: String,
-    /// Key the host takes for its accounts; `None` when accounts cannot be added for it.
-    pub(super) provider: Option<&'static str>,
+/// The provider an account action is for, fixed when the user chose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ProviderBinding {
+    /// Key the host takes for its accounts.
+    pub(super) provider: &'static str,
+    /// Whether the registry listed it at that moment; the host also takes accounts without a row.
+    registered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SetupChoice {
+pub(super) struct AccountTarget {
     pub(super) harness: String,
-    pub(super) provider: &'static str,
-    pub(super) label: &'static str,
+    /// `None` when accounts cannot be added for it.
+    pub(super) binding: Option<ProviderBinding>,
+}
+
+fn registry_row<'a>(snapshot: &'a StoreSnapshot, provider: &str) -> Option<&'a v1::Harness> {
+    snapshot
+        .harnesses
+        .values()
+        .find(|h| normalize_account_harness(&h.harness_key) == provider)
+}
+
+fn turned_off(harness: &v1::Harness) -> bool {
+    harness.connection == Some(v1::HarnessConnection::Disabled as i32)
 }
 
 pub(super) fn supported_provider(harness_key: &str) -> Option<&'static str> {
     let key = normalize_account_harness(harness_key);
-    SUPPORTED
-        .iter()
-        .map(|(provider, _)| *provider)
+    ACCOUNT_PROVIDERS
+        .into_iter()
         .find(|provider| *provider == key)
 }
 
-fn provider_name(snapshot: &StoreSnapshot, provider: &str) -> String {
-    let registered = snapshot
-        .harnesses
-        .values()
-        .find(|h| normalize_account_harness(&h.harness_key) == provider && !h.label.is_empty());
-    registered
-        .map(|h| h.label.clone())
-        .or_else(|| {
-            SUPPORTED
-                .iter()
-                .find(|(key, _)| *key == provider)
-                .map(|(_, label)| (*label).to_owned())
-        })
-        .unwrap_or_else(|| "This provider".to_owned())
+/// Name of a supported provider the registry has no label for.
+pub(super) fn provider_title(harness_key: &str) -> Option<&'static str> {
+    Some(match supported_provider(harness_key)? {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "opencode" => "OpenCode",
+        "local_v1" => "Local endpoint",
+        other => other,
+    })
 }
 
-/// The selected provider, else the first connected one, else the first one an account can be added to.
+impl ProviderBinding {
+    pub(super) fn new(snapshot: &StoreSnapshot, harness_key: &str) -> Option<Self> {
+        let provider = supported_provider(harness_key)?;
+        Some(Self {
+            provider,
+            registered: registry_row(snapshot, provider).is_some(),
+        })
+    }
+
+    pub(super) fn target(self, snapshot: &StoreSnapshot) -> AccountTarget {
+        AccountTarget {
+            harness: registry_row(snapshot, self.provider)
+                .map_or_else(|| self.provider.to_owned(), |h| h.harness_key.clone()),
+            binding: Some(self),
+        }
+    }
+
+    /// Why nothing can be sent for this provider right now.
+    pub(super) fn refusal(self, snapshot: &StoreSnapshot) -> Option<String> {
+        let label = || providers::provider_label(snapshot, self.provider);
+        match registry_row(snapshot, self.provider) {
+            Some(row) if turned_off(row) => {
+                Some(format!("{} is turned off on this machine.", label()))
+            }
+            None if self.registered => Some(format!(
+                "{} is no longer available on this machine. Pick another provider, or try again when it is back.",
+                label()
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// The selected provider, else the first one in use, else the first registered one that takes accounts.
 pub(super) fn resolve_account_target(
     snapshot: &StoreSnapshot,
     selected: &str,
@@ -77,75 +110,83 @@ pub(super) fn resolve_account_target(
             .key
     };
     Some(AccountTarget {
-        provider: supported_provider(&harness),
+        binding: ProviderBinding::new(snapshot, &harness),
         harness,
     })
 }
 
-/// Registered providers an account can be added to, connected or not.
-pub(super) fn setup_choices(snapshot: &StoreSnapshot) -> Vec<SetupChoice> {
-    SUPPORTED
-        .iter()
-        .filter_map(|(provider, label)| {
-            let harness = snapshot.harnesses.values().find(|h| {
-                normalize_account_harness(&h.harness_key) == *provider
-                    && h.connection != Some(v1::HarnessConnection::Disabled as i32)
-            })?;
-            Some(SetupChoice {
-                harness: harness.harness_key.clone(),
-                provider,
-                label,
-            })
-        })
+/// What Accounts shows: the open form's own provider, whatever the snapshot says since.
+pub(super) fn page_target(snapshot: &StoreSnapshot, session_id: EntityId) -> Option<AccountTarget> {
+    let st = ui_state().lock();
+    match st
+        .add_source_forms
+        .get(&session_id)
+        .and_then(AddSourceForm::open_binding)
+    {
+        Some(binding) => Some(binding.target(snapshot)),
+        None => resolve_account_target(snapshot, &st.selected_harness),
+    }
+}
+
+/// Registered providers that take accounts; with none, every one the host supports without a row.
+pub(super) fn setup_choices(snapshot: &StoreSnapshot) -> Vec<ProviderBinding> {
+    let registered: Vec<ProviderBinding> = ACCOUNT_PROVIDERS
+        .into_iter()
+        .filter(|provider| registry_row(snapshot, provider).is_some_and(|row| !turned_off(row)))
+        .filter_map(|provider| ProviderBinding::new(snapshot, provider))
+        .collect();
+    if !registered.is_empty() {
+        return registered;
+    }
+    ACCOUNT_PROVIDERS
+        .into_iter()
+        .filter(|provider| registry_row(snapshot, provider).is_none())
+        .filter_map(|provider| ProviderBinding::new(snapshot, provider))
         .collect()
 }
 
-/// Checks, at the moment of sending, that the provider the user was shown still takes accounts.
-pub(super) fn check_provider(
-    snapshot: &StoreSnapshot,
-    shown_provider: &str,
-) -> Result<&'static str, String> {
-    let Some(provider) = supported_provider(shown_provider) else {
-        return Err("Accounts for this provider cannot be added from Akort.".to_owned());
-    };
-    let offered = setup_choices(snapshot)
-        .iter()
-        .any(|choice| choice.provider == provider)
-        || snapshot
-            .accounts
-            .values()
-            .any(|a| normalize_account_harness(&a.harness_key) == provider)
-        || snapshot
-            .account_sources
-            .values()
-            .any(|s| s.harness_key == provider);
-    if offered {
-        Ok(provider)
-    } else {
-        Err(format!(
-            "{} is no longer available on this machine. Pick another provider and try again.",
-            provider_name(snapshot, provider)
-        ))
-    }
-}
-
-/// As [`check_provider`], and refuses a sign-in source that belongs to another provider.
+/// Refuses a provider the host takes no accounts for, or a source that belongs to another one.
 pub(super) fn check_login(
     snapshot: &StoreSnapshot,
     source_id: &str,
-    shown_provider: &str,
+    provider_key: &str,
 ) -> Result<(), String> {
-    if shown_provider.is_empty() && !source_id.is_empty() {
+    if provider_key.is_empty() && !source_id.is_empty() {
         return Ok(());
     }
-    let provider = check_provider(snapshot, shown_provider)?;
+    let Some(provider) = supported_provider(provider_key) else {
+        return Err("Accounts for this provider cannot be added from Akort.".to_owned());
+    };
     match snapshot.account_sources.get(source_id) {
         Some(source) if source.harness_key != provider => Err(format!(
             "That short id already belongs to a {} account. Choose another one.",
-            provider_name(snapshot, &source.harness_key)
+            providers::provider_label(snapshot, &source.harness_key)
         )),
         _ => Ok(()),
     }
+}
+
+/// CLI sign-in for the provider the user was shown.
+pub(super) fn sign_in(
+    session: &mut DesktopSession,
+    binding: ProviderBinding,
+    source_id: &str,
+    login_profile: Option<String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    if let Some(message) = binding.refusal(&session.snapshot) {
+        let label = providers::provider_label(&session.snapshot, binding.provider);
+        fail_local_login(label, message, cx);
+        return;
+    }
+    trigger_local_account_login(
+        session,
+        source_id,
+        binding.provider,
+        login_profile,
+        None,
+        cx,
+    );
 }
 
 pub(super) fn next_source_priority(snapshot: &StoreSnapshot, provider: &str) -> u32 {
@@ -157,16 +198,18 @@ pub(super) fn next_source_priority(snapshot: &StoreSnapshot, provider: &str) -> 
         .map_or(0, |p| p.saturating_add(1))
 }
 
-/// Shows `harness` on Accounts and drops outcomes that belonged to the previous provider.
+/// Shows `harness` on Accounts; a form bound to another provider closes and keeps its draft.
 pub(super) fn select_provider(harness: &str, cx: &mut Context<DesktopSession>) {
     let session_id = cx.entity_id();
     let mut st = ui_state().lock();
     st.selected_harness = harness.to_owned();
     st.pools_show_all_pins = false;
     st.force_migrate_target = None;
-    let entry = st.add_source_submissions.entry(session_id).or_default();
-    if !matches!(entry.state, AddSourceSubmissionState::Pending { .. }) {
-        entry.state = AddSourceSubmissionState::Idle;
+    if let Some(form) = st.add_source_forms.get_mut(&session_id)
+        && form.open_binding().map(|bound| bound.provider) != supported_provider(harness)
+    {
+        form.close();
     }
+    drop(st);
     cx.notify();
 }

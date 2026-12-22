@@ -409,7 +409,7 @@ fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
 }
 
 /// True the first time `input` is seen, so its change handler is attached once.
-fn needs_subscription(input: &Entity<TextInput>, cx: &mut App) -> bool {
+pub(in crate::views) fn needs_subscription(input: &Entity<TextInput>, cx: &mut App) -> bool {
     cx.default_global::<SettingsUiState>()
         .subscribed_inputs
         .insert(input.entity_id())

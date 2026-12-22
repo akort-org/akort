@@ -11,21 +11,52 @@ use crate::theme;
 use crate::v1;
 use crate::views::shortcuts;
 
-/// The turn an agent is running; `turn_id` is `None` until the thread's transcript has caught up.
+/// Shown while Steer and Restart have no turn to name.
+pub const TURN_LOADING: &str = "Loading this turn…";
+pub const NO_TURN: &str = "No turn is running";
+pub const AWAITING_REPLY: &str = "Still waiting for a reply…";
+/// A retry repeats the request in flight, so the message cannot arrive twice.
+pub(crate) const RETRY_HINT: &str = "Try again — the message is sent only once";
+
+/// One identified turn; two are the same only when agent and turn are both equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTurn {
     pub agent_id: String,
-    pub turn_id: Option<String>,
+    pub turn_id: String,
 }
 
-impl ActiveTurn {
-    pub fn is_same(&self, other: &Self) -> bool {
-        self.agent_id == other.agent_id
-            && match (&self.turn_id, &other.turn_id) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            }
+/// What an agent is doing as far as the transcript proves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnState {
+    Idle,
+    /// Running, but which turn is not known until the transcript has caught up.
+    Loading,
+    Running(ActiveTurn),
+}
+
+impl TurnState {
+    pub fn known(&self) -> Option<&ActiveTurn> {
+        match self {
+            Self::Running(turn) => Some(turn),
+            Self::Idle | Self::Loading => None,
+        }
     }
+
+    /// Why `mode` cannot be used now; only Steer and Restart ever need a turn.
+    pub fn block(&self, mode: v1::SendDeliveryMode) -> Option<&'static str> {
+        match self {
+            Self::Loading if acts_on_turn(mode) => Some(TURN_LOADING),
+            Self::Idle if mode == v1::SendDeliveryMode::Steer => Some(NO_TURN),
+            _ => None,
+        }
+    }
+}
+
+pub fn acts_on_turn(mode: v1::SendDeliveryMode) -> bool {
+    matches!(
+        mode,
+        v1::SendDeliveryMode::Steer | v1::SendDeliveryMode::Restart
+    )
 }
 
 /// A mode picked for one turn; it applies to that turn only.
@@ -73,23 +104,17 @@ pub fn resolve_delivery_mode(
 
 pub(crate) fn current_selection(
     thread_id: &str,
-    active: Option<&ActiveTurn>,
+    now: &TurnState,
     cx: &App,
 ) -> Option<DeliverySelection> {
     let state = cx.try_global::<ComposerDeliveryState>()?;
     let selection = state.by_thread.get(thread_id)?.selection.as_ref()?;
-    active
-        .is_some_and(|turn| selection.turn.is_same(turn))
-        .then(|| selection.clone())
+    (now.known() == Some(&selection.turn)).then(|| selection.clone())
 }
 
-pub fn effective_delivery_mode(
-    thread_id: &str,
-    active: Option<&ActiveTurn>,
-    cx: &App,
-) -> v1::SendDeliveryMode {
-    let selected = current_selection(thread_id, active, cx).map(|selection| selection.mode);
-    resolve_delivery_mode(selected, active.is_some())
+pub fn effective_delivery_mode(thread_id: &str, now: &TurnState, cx: &App) -> v1::SendDeliveryMode {
+    let selected = current_selection(thread_id, now, cx).map(|selection| selection.mode);
+    resolve_delivery_mode(selected, *now != TurnState::Idle)
 }
 
 pub(crate) fn select_delivery_mode(
@@ -105,34 +130,38 @@ pub(crate) fn select_delivery_mode(
         .selection = Some(DeliverySelection { turn, mode });
 }
 
+pub(crate) fn clear_selection(thread_id: &str, cx: &mut App) {
+    if let Some(entry) = cx
+        .default_global::<ComposerDeliveryState>()
+        .by_thread
+        .get_mut(thread_id)
+    {
+        entry.selection = None;
+    }
+}
+
 /// Drops the selection an accepted send used, keeping a different one made while it was in flight.
 pub(crate) fn consume_selection(thread_id: &str, used: &DeliverySelection, cx: &mut App) {
     let state = cx.default_global::<ComposerDeliveryState>();
     if let Some(entry) = state.by_thread.get_mut(thread_id) {
-        entry
-            .selection
-            .take_if(|now| now.mode == used.mode && now.turn.is_same(&used.turn));
+        entry.selection.take_if(|now| now == used);
     }
 }
 
-/// Drops selections whose turn ended and pins ones made before the turn was known.
-pub(crate) fn reconcile_selections(cx: &mut App, active_turn: impl Fn(&str) -> Option<ActiveTurn>) {
+/// Drops selections whose turn is over; one that cannot be compared yet stays, without effect.
+pub(crate) fn reconcile_selections(cx: &mut App, turn_state: impl Fn(&str) -> TurnState) {
     if !cx.has_global::<ComposerDeliveryState>() {
         return;
     }
     let state = cx.global_mut::<ComposerDeliveryState>();
     for (thread_id, entry) in &mut state.by_thread {
-        let Some(selection) = &mut entry.selection else {
-            continue;
-        };
-        match active_turn(thread_id) {
-            Some(now) if selection.turn.is_same(&now) => {
-                if now.turn_id.is_some() {
-                    selection.turn = now;
-                }
-            }
-            _ => entry.selection = None,
-        }
+        entry
+            .selection
+            .take_if(|selection| match turn_state(thread_id) {
+                TurnState::Idle => true,
+                TurnState::Loading => false,
+                TurnState::Running(now) => selection.turn != now,
+            });
     }
 }
 
@@ -166,12 +195,12 @@ pub fn set_slash_popup_dismissed(thread_id: &str, dismissed: bool, cx: &mut App)
 /// One `Queue | Steer | Restart` control; `None` when no turn is active. Send performs `active`.
 pub fn render_delivery_mode_pills(
     thread_id: &str,
-    is_running: bool,
+    turn: &TurnState,
     active: v1::SendDeliveryMode,
     steer_native: bool,
     on_select: impl Fn(v1::SendDeliveryMode, &mut Window, &mut App) + 'static,
 ) -> Option<Div> {
-    if !is_running {
+    if *turn == TurnState::Idle {
         return None;
     }
     let on_select = Rc::new(on_select);
@@ -194,17 +223,20 @@ pub fn render_delivery_mode_pills(
     ];
     Some(components::segmented(specs.map(
         |(mode, label, description)| {
+            let id = SharedString::from(format!("delivery-mode-{thread_id}-{label}"));
+            if let Some(reason) = turn.block(mode) {
+                return components::disabled_segment(id, label, reason)
+                    .text_size(px(theme::size::CHROME_SMALL))
+                    .debug_selector(|| format!("delivery-mode-{label}"));
+            }
             let on_select = Rc::clone(&on_select);
-            let segment = components::segment(
-                SharedString::from(format!("delivery-mode-{thread_id}-{label}")),
-                label,
-                active == mode,
-            )
-            .text_size(px(theme::size::CHROME_SMALL))
-            .on_click(move |_, window, cx| {
-                on_select(mode, window, cx);
-                window.refresh();
-            });
+            let segment = components::segment(id, label, active == mode)
+                .text_size(px(theme::size::CHROME_SMALL))
+                .debug_selector(|| format!("delivery-mode-{label}"))
+                .on_click(move |_, window, cx| {
+                    on_select(mode, window, cx);
+                    window.refresh();
+                });
             let steers = mode == v1::SendDeliveryMode::Steer;
             if steers == steer_native && mode != v1::SendDeliveryMode::Queue {
                 segment.tooltip(components::tooltip_with_shortcut(
@@ -216,6 +248,17 @@ pub fn render_delivery_mode_pills(
             }
         },
     )))
+}
+
+/// Says that the last message has no reply yet; Send repeats that same request.
+pub(crate) fn render_awaiting_reply() -> Div {
+    div()
+        .debug_selector(|| "composer-awaiting-reply".to_owned())
+        .child(components::text(
+            theme::size::CHROME_SMALL,
+            theme::MUTED,
+            AWAITING_REPLY,
+        ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

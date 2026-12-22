@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::data::{DocsLoadState, active_docs_project_id, cache_key, docs_ui_state};
+use super::forge_repo::ForgeRepo;
 use crate::session::DesktopSession;
 use crate::v1;
 
@@ -216,18 +217,17 @@ pub(super) fn verification_commit(
 ) -> Result<VerificationCommit, &'static str> {
     let bound = project.and_then(|project| {
         let workspace = project.workspace_ref.as_ref()?;
-        let root = std::path::Path::new(workspace.id.trim());
-        let name = root.file_name()?.to_str()?;
-        (workspace.kind == REPO_BINDING_KIND).then_some((project.r#ref.as_ref()?.id.as_str(), name))
+        let repo = ForgeRepo::from_remote(&workspace.id)?;
+        (workspace.kind == REPO_BINDING_KIND).then_some((project.r#ref.as_ref()?.id.as_str(), repo))
     });
-    let Some((project_id, repo_name)) = bound else {
+    let Some((project_id, repo)) = bound else {
         return Err("Akort cannot tell which commit this doc's repository is at");
     };
     let in_docs_repo = |pr: &v1::PullRequest| {
         let owner = snapshot.plan_nodes.get(&pr.lane_id).map(|n| &n.owner);
         let mission = owner.and_then(|agent| snapshot.agent_mission(agent));
         !pr.head_sha.trim().is_empty()
-            && pr.repo_id.rsplit('/').next() == Some(repo_name)
+            && ForgeRepo::from_pr(pr).as_ref() == Some(&repo)
             && mission
                 .and_then(|id| snapshot.missions.get(&id))
                 .is_some_and(|m| m.project_id == project_id)

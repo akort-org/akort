@@ -16,10 +16,12 @@ use gpui::{
 
 mod agent;
 mod chat_ux;
+mod docs;
 mod home;
 mod layers;
 mod pr_guides;
 mod projects;
+mod reply_notice;
 mod request_answers;
 mod schedules;
 mod thread_launch;
@@ -36,6 +38,9 @@ pub use agent::{
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
 pub(crate) use chat_ux::QueueItemBase;
+pub(crate) use chat_ux::SubmissionStatus;
+#[cfg(test)]
+pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
 #[cfg(test)]
 pub(crate) use home::OWNER_REQUEST_READS;
 pub use pr_guides::GuideLoad;
@@ -511,6 +516,8 @@ pub struct DesktopSession {
     pub route_picker_target_agent: Option<String>,
     pub staged_handoffs: HashMap<String, StagedHandoff>,
     backend_queued_handoffs: HashMap<String, String>,
+    turns: chat_ux::turns::ThreadTurns,
+    grid_turns: chat_ux::grid_turns::GridTurns,
     pub coordination_account: CoordinationAccountState,
     pub remote_connect_mode: RemoteConnectMode,
     pub tree_expanded_decks: HashSet<String>,
@@ -692,6 +699,8 @@ impl DesktopSession {
             route_picker_target_agent: None,
             staged_handoffs: HashMap::new(),
             backend_queued_handoffs: HashMap::new(),
+            turns: chat_ux::turns::ThreadTurns::default(),
+            grid_turns: chat_ux::grid_turns::GridTurns::default(),
             coordination_account: CoordinationAccountState::default(),
             remote_connect_mode: RemoteConnectMode::default(),
             tree_expanded_decks: HashSet::new(),
@@ -748,6 +757,11 @@ impl DesktopSession {
             _store_listener: store_listener,
             _window_closed: window_closed,
         };
+        if let Some(thread) = session.coordinator_thread_id() {
+            session
+                .turns
+                .cover(&session.snapshot, COORDINATOR_TRANSCRIPT, &thread);
+        }
         session.composer_draft = session
             .coordinator_thread_id()
             .and_then(|thread| session.snapshot.drafts.get(&thread).cloned())
@@ -896,16 +910,6 @@ impl DesktopSession {
             .or_else(|| self.coordinator_agent_id())
     }
 
-    /// Latest turn observed on `thread_id`, used to fence Steer and Stop against stale turns.
-    pub fn current_turn(&self, thread_id: &str) -> Option<String> {
-        self.snapshot
-            .transcript
-            .values()
-            .filter(|item| item.thread_id == thread_id)
-            .max_by_key(|item| item.ordinal)
-            .map(|item| item.turn_id.clone())
-    }
-
     pub fn is_paused(&self) -> bool {
         self.active_mission()
             .and_then(|m| m.pause_phase)
@@ -989,10 +993,15 @@ impl DesktopSession {
         mission_id: &str,
         thread_id: &str,
     ) -> (String, String) {
-        open_thread_interest_pair(&self.store, prefix, mission_id, thread_id)
+        let (transcript_id, queue_id) =
+            open_thread_interest_pair(&self.store, prefix, mission_id, thread_id);
+        self.turns
+            .cover(&self.store.snapshot(), &transcript_id, thread_id);
+        (transcript_id, queue_id)
     }
 
     pub fn close_thread_interests(&self, transcript_id: &str, queue_id: &str) {
+        self.turns.uncover(transcript_id);
         close_thread_interest_pair(&self.store, transcript_id, queue_id);
     }
 
@@ -1545,7 +1554,7 @@ impl DesktopSession {
             .get(&root_id)
             .map(|a| a.thread_id.clone())
         {
-            open_coordinator_thread_interests(&store, &thread_id);
+            self.follow_coordinator_thread(&thread_id);
             self.composer_draft = self
                 .snapshot
                 .drafts
@@ -1589,6 +1598,12 @@ impl DesktopSession {
         cx.notify();
     }
 
+    fn follow_coordinator_thread(&self, thread_id: &str) {
+        open_coordinator_thread_interests(&self.store, thread_id);
+        self.turns
+            .cover(&self.store.snapshot(), COORDINATOR_TRANSCRIPT, thread_id);
+    }
+
     /// Opens the Coordinator's queue and transcript only if no later mission switch superseded `seq`.
     fn finish_mission_switch(
         &mut self,
@@ -1600,7 +1615,7 @@ impl DesktopSession {
         if seq != self.mission_switch_seq {
             return;
         }
-        open_coordinator_thread_interests(&self.store, thread_id);
+        self.follow_coordinator_thread(thread_id);
         self.composer_draft = draft;
         cx.notify();
     }
@@ -4603,17 +4618,6 @@ impl DesktopSession {
         self.run_receipt("upsert doc", rpc, cx, |_, _, _| {});
     }
 
-    pub fn docs_mark_verified(
-        &mut self,
-        project_id: &str,
-        doc_id: &str,
-        commit: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self.store.docs_mark_verified(project_id, doc_id, commit);
-        self.run_receipt("verify doc", rpc, cx, |_, _, _| {});
-    }
-
     pub fn docs_rebuild_index(&mut self, project_id: &str, cx: &mut Context<Self>) {
         let rpc = self.store.docs_rebuild_index(project_id);
         self.run_receipt("rebuild docs index", rpc, cx, |_, _, _| {});
@@ -4737,11 +4741,14 @@ fn open_mission_tree_interest(store: &AkortStore, mission_id: &str, root_id: &st
     });
 }
 
+/// Follows the Coordinator thread of whichever mission is open.
+const COORDINATOR_TRANSCRIPT: &str = "coordinator-transcript";
+
 fn open_coordinator_thread_interests(store: &AkortStore, thread_id: &str) {
     use akort_client::{Collection, InterestSpec};
     for (interest_id, collection) in [
         ("coordinator-queue", Collection::Queue),
-        ("coordinator-transcript", Collection::Transcript),
+        (COORDINATOR_TRANSCRIPT, Collection::Transcript),
     ] {
         store.open_interest(InterestSpec {
             interest_id: interest_id.to_owned(),

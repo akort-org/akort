@@ -26,6 +26,8 @@ pub(super) struct LiveDocsTestState {
     pub(super) guide_calls: usize,
     pub(super) guide_gate: Option<Arc<tokio::sync::Notify>>,
     pub(super) guide_failure: Option<String>,
+    pub(super) verify_gate: Option<Arc<tokio::sync::Notify>>,
+    pub(super) verify_failure: Option<String>,
 }
 
 pub(super) struct LiveDocsTestClient {
@@ -195,11 +197,18 @@ macro_rules! forward_docs_test_client {
                 &self,
                 request: v1::DocsMarkVerifiedRequest,
             ) -> Rpc<v1::Receipt> {
-                self.state
-                    .lock()
-                    .verified
-                    .push((request.doc_id, request.commit));
+                let (gate, failure) = {
+                    let mut state = self.state.lock();
+                    state.verified.push((request.doc_id, request.commit));
+                    (state.verify_gate.clone(), state.verify_failure.clone())
+                };
                 Box::pin(async move {
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    if let Some(reason) = failure {
+                        return Err(akort_client::ClientError::Transport(reason));
+                    }
                     Ok(v1::Receipt {
                         phase: Some(v1::ReceiptPhase::Completed as i32),
                         ..Default::default()

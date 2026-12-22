@@ -4,9 +4,10 @@
 #[allow(dead_code)]
 mod harness;
 #[path = "composer_receipts/refusing_client.rs"]
+#[allow(dead_code)]
 mod refusing_client;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use akort_client::shadow::atlas::{REQUEST_REFRESH, REQUEST_SNAPSHOTS};
@@ -14,14 +15,14 @@ use akort_gpui::session::{DesktopSession, ManagementView, PanelTab};
 use akort_gpui::text_input::{self, TextInputConfig};
 use akort_gpui::v1::{self, ApprovalDecision};
 use gpui::{Modifiers, TestAppContext};
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 use harness::*;
-use refusing_client::NextAnswer;
+use refusing_client::{Fault, Faults, RefusingClient};
 
 struct Form {
     h: Harness,
-    next: Arc<Mutex<NextAnswer>>,
+    faults: Arc<Faults>,
     request: &'static str,
 }
 
@@ -35,22 +36,22 @@ impl Form {
     }
 
     fn open_for(cx: &mut TestAppContext, request: &'static str) -> Self {
-        let next = Arc::new(Mutex::new(NextAnswer::Deliver));
+        let faults = Arc::new(Faults::default());
+        let shared = faults.clone();
         let mut h = open_harness_with(cx, |inner| {
-            Arc::new(refusing_client::RefusingClient {
+            Arc::new(RefusingClient {
                 inner,
-                refuse_next_edit: Default::default(),
-                next_answer: next.clone(),
+                faults: shared,
             })
         });
         h.session
             .update(&mut h.vcx, |s, cx| s.set_tab(PanelTab::NeedsYou, cx));
         h.vcx.run_until_parked();
-        Self { h, next, request }
+        Self { h, faults, request }
     }
 
-    fn next(&self, next: NextAnswer) {
-        *self.next.lock().unwrap() = next;
+    fn plan(&self, fault: Fault) {
+        self.faults.next_answer.lock().unwrap().push_back(fault);
     }
 
     fn selector(&self, kind: &str) -> &'static str {
@@ -149,7 +150,7 @@ impl Form {
 fn a_refused_custom_answer_keeps_its_text_and_says_why(cx: &mut TestAppContext) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
-    form.next(NextAnswer::Refuse);
+    form.plan(Fault::Reject);
     form.h.vcx.simulate_keystrokes("enter");
     assert!(form.answering());
     assert_eq!(form.text(), "Every minute", "kept while waiting");
@@ -192,7 +193,7 @@ fn edit_while_waiting(cx: &mut TestAppContext, refused: bool) {
     let mut form = Form::open(cx);
     form.type_answer("Every minute");
     if refused {
-        form.next(NextAnswer::Refuse);
+        form.plan(Fault::Reject);
     }
     form.h.vcx.simulate_keystrokes("enter");
     form.h.vcx.simulate_input(" or so");
@@ -211,7 +212,7 @@ fn the_recommended_answer_on_home_is_sent_once_and_shows_a_refusal(cx: &mut Test
         s.open_management(Some(ManagementView::Home), cx);
     });
     form.h.vcx.run_until_parked();
-    form.next(NextAnswer::Refuse);
+    form.plan(Fault::Reject);
     form.click("home-answer");
     assert!(form.shows("home-sending") && !form.shows("home-answer"));
     form.settle();
@@ -228,8 +229,8 @@ fn the_recommended_answer_on_home_is_sent_once_and_shows_a_refusal(cx: &mut Test
 #[gpui::test]
 fn a_late_allow_stands_and_no_deny_can_follow_it(cx: &mut TestAppContext) {
     let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
-    let release = Arc::new(Notify::new());
-    form.next(NextAnswer::Hold(release.clone()));
+    let (release, held) = oneshot::channel();
+    form.plan(Fault::HoldRequest(held));
     form.click("inbox-card");
     form.h.vcx.simulate_keystrokes("ctrl-enter");
     assert!(form.answering() && !form.shows("request-no-reply"));
@@ -240,7 +241,7 @@ fn a_late_allow_stands_and_no_deny_can_follow_it(cx: &mut TestAppContext) {
 
     form.answer(ApprovalDecision::Deny);
     form.h.vcx.simulate_keystrokes("ctrl-enter");
-    release.notify_one();
+    release.send(()).expect("the answer is still in flight");
     form.settle();
     assert_eq!(form.sent(), 1);
     assert!(form.shows("request-outcome") && !form.shows("inbox-card"));
@@ -250,7 +251,8 @@ fn a_late_allow_stands_and_no_deny_can_follow_it(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_resolved_request_settles_an_answer_without_a_receipt(cx: &mut TestAppContext) {
     let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
-    form.next(NextAnswer::Mute);
+    let (_never, held) = oneshot::channel();
+    form.plan(Fault::HoldReply(held));
     form.answer(ApprovalDecision::Deny);
     form.settle();
     assert!(!form.shows("inbox-card"));
@@ -260,7 +262,7 @@ fn a_resolved_request_settles_an_answer_without_a_receipt(cx: &mut TestAppContex
 #[gpui::test]
 fn a_lost_answer_can_be_sent_again_once_the_request_is_seen_open(cx: &mut TestAppContext) {
     let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
-    form.next(NextAnswer::Lose);
+    form.plan(Fault::LoseRequest);
     form.answer(ApprovalDecision::Deny);
     form.settle();
     assert_eq!(form.sent(), 0);
@@ -282,7 +284,8 @@ fn a_lost_answer_can_be_sent_again_once_the_request_is_seen_open(cx: &mut TestAp
 #[gpui::test]
 fn another_answer_recorded_first_is_reported_as_it_is(cx: &mut TestAppContext) {
     let mut form = Form::open_for(cx, REQUEST_SNAPSHOTS);
-    form.next(NextAnswer::Hold(Arc::new(Notify::new())));
+    let (_never, held) = oneshot::channel();
+    form.plan(Fault::HoldRequest(held));
     form.answer(ApprovalDecision::AllowOnce);
     form.pump();
     let elsewhere = form.h.session.read_with(&form.h.vcx, |s, _| {

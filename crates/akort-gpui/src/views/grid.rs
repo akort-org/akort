@@ -545,6 +545,10 @@ fn render_grid_inner(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let panes = build_pane_models(session, mission_id);
+    session.follow_grid_turns(
+        detached.then(|| mission_id.to_owned()),
+        panes.iter().map(|p| (p.id.as_str(), p.thread_id.as_str())),
+    );
     let pin_count = panes.len();
     let surface_key = (detached, mission_id.to_owned());
     let maximized_id = cx
