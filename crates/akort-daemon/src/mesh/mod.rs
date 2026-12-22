@@ -348,6 +348,8 @@ pub struct ProcIdentity {
 pub trait BootClock: Send + Sync {
     fn now_ms(&self) -> i64;
     fn boot_id(&self) -> String;
+    /// Time since boot on `CLOCK_BOOTTIME`: it counts suspend, and setting the wall clock does not move it.
+    fn boottime(&self) -> Duration;
     /// Resolves once `after` has elapsed on `CLOCK_BOOTTIME`, counting time spent suspended.
     fn boottime_deadline(&self, after: Duration) -> Io<'_, Result<(), DaemonError>>;
     /// Resolves once wall-clock time reaches `at_ms`, including across clock steps.
