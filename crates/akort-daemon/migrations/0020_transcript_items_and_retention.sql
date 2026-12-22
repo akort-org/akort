@@ -1,12 +1,11 @@
 -- Transcript rows leave `entities` for their own table; `src/transcript/backfill.rs` moves them in this same transaction.
--- `import_scope` is the raw imported author a row verifies, else ''; `marker_id` is '' on every row that is no marker.
 CREATE TABLE transcript_items (
   id             TEXT PRIMARY KEY NOT NULL,
   thread_id      TEXT NOT NULL,
   ordinal        INTEGER NOT NULL,
   turn_id        TEXT NOT NULL DEFAULT '',
   marker_id      TEXT NOT NULL DEFAULT '',
-  import_scope   TEXT NOT NULL DEFAULT '',
+  import_scope   TEXT NOT NULL DEFAULT '', -- the raw imported author a row verifies
   body           BLOB NOT NULL,
   updated_cursor INTEGER NOT NULL
 );
