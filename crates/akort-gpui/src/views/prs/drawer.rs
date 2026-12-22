@@ -1,5 +1,7 @@
 //! The diff of one hunk, with line selection for quoting into the chat.
 
+use gpui::Div;
+
 use super::ui::{PrContext, open_file, row};
 use super::*;
 use crate::components::Tone;
@@ -240,6 +242,52 @@ fn quote_footer(
         .into_any_element()
 }
 
+/// What the drawer shows and its Close button, whether or not a file has loaded.
+fn drawer_header(
+    ctx: &PrContext<'_>,
+    title: Div,
+    range: Option<Div>,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let target = ctx.target.clone();
+    let close = components::icon_button("pr-drawer-close", "x", false)
+        .debug_selector(|| "pr-drawer-close".to_owned())
+        .tooltip(components::text_tooltip("Close diff"))
+        .on_click(cx.listener(move |session, _, _, cx| {
+            target.update(session, cx, |v| {
+                v.pr_diff_open = false;
+                if v.pr_sub_tab == PrSubTab::Changes {
+                    v.pr_sub_tab = PrSubTab::Overview;
+                }
+            });
+        }));
+    row()
+        .flex_none()
+        .gap(px(12.0))
+        .pl(px(16.0))
+        .pr(px(8.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .child(title)
+        .children(range)
+        .child(div().flex_1())
+        .child(close)
+}
+
+/// The open drawer while its files load, or when the PR has none.
+pub(super) fn render_empty_drawer(
+    ctx: &PrContext<'_>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    components::card()
+        .flex_1()
+        .min_h_0()
+        .child(drawer_header(ctx, ctx.meta("Changed files"), None, cx))
+        .child(changes::render_no_changes(ctx, cx))
+        .into_any_element()
+}
+
 pub(super) fn render_change_drawer(
     ctx: &PrContext<'_>,
     file: &v1::ChangedFile,
@@ -287,31 +335,12 @@ pub(super) fn render_change_drawer(
         diff = diff.child(render_diff_line(ctx, &source, idx, line, selected, cx));
     }
 
-    let close_target = ctx.target.clone();
-    let close = components::icon_button("pr-drawer-close", "x", false)
-        .tooltip(components::text_tooltip("Close diff"))
-        .on_click(cx.listener(move |session, _, _, cx| {
-            close_target.update(session, cx, |v| {
-                v.pr_diff_open = false;
-                if v.pr_sub_tab == PrSubTab::Changes {
-                    v.pr_sub_tab = PrSubTab::Overview;
-                }
-            });
-        }));
-    let mut card = components::card().flex_1().min_h_0().child(
-        row()
-            .flex_none()
-            .gap(px(12.0))
-            .pl(px(16.0))
-            .pr(px(8.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(theme::HAIRLINE)
-            .child(ctx.code(file.path.clone()).min_w_0().truncate())
-            .children(hunk.map(|h| ctx.code_meta(format_hunk_range_header(h)).flex_none()))
-            .child(div().flex_1())
-            .child(close),
-    );
+    let mut card = components::card().flex_1().min_h_0().child(drawer_header(
+        ctx,
+        ctx.code(file.path.clone()).min_w_0().truncate(),
+        hunk.map(|h| ctx.code_meta(format_hunk_range_header(h)).flex_none()),
+        cx,
+    ));
     if show_file_pills && changes.len() > 1 {
         card = card.child(file_pills(ctx, changes, &source.file_id, cx));
     }

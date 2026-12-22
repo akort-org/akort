@@ -1997,18 +1997,28 @@ pub fn render_prs_for_target(
     };
 
     let body = match view.pr_sub_tab {
-        PrSubTab::Overview => overview::render_review_guide(&ctx, &checks, &threads, &changes, cx),
-        PrSubTab::Checks => checks::render_checks(&ctx, &checks, cx),
-        PrSubTab::Threads => threads::render_threads(&ctx, &threads, cx),
-        PrSubTab::Changes => changes::render_changes_list(&ctx, &changes, cx)
-            .unwrap_or_else(|| changes::render_no_changes(&ctx, cx)),
-        PrSubTab::Guide => follow_ups::render_pr_follow_ups(&ctx, cx),
+        PrSubTab::Overview => Some(overview::render_review_guide(
+            &ctx, &checks, &threads, &changes, cx,
+        )),
+        PrSubTab::Checks => Some(checks::render_checks(&ctx, &checks, cx)),
+        PrSubTab::Threads => Some(threads::render_threads(&ctx, &threads, cx)),
+        PrSubTab::Changes if selected.is_none() => Some(changes::render_no_changes(&ctx, cx)),
+        PrSubTab::Changes => changes::render_changes_list(&ctx, &changes, cx),
+        PrSubTab::Guide => Some(follow_ups::render_pr_follow_ups(&ctx, cx)),
     };
     let diff_file = drawer_open
         .then(|| resolve_active_changed_file(cx, ctx.env_id(), ctx.pr_id, &changes))
         .flatten();
-    let diff =
-        diff_file.map(|file| drawer::render_change_drawer(&ctx, file, &changes, !on_changes, cx));
+    let diff = match diff_file {
+        Some(file) => Some(drawer::render_change_drawer(
+            &ctx,
+            file,
+            &changes,
+            !on_changes,
+            cx,
+        )),
+        None => (drawer_open && selected.is_some()).then(|| drawer::render_empty_drawer(&ctx, cx)),
+    };
 
     let mut content = ui::col().flex_1().min_h_0().overflow_hidden();
     content = match diff {
@@ -2018,11 +2028,11 @@ pub fn render_prs_for_target(
                 .min_h_0()
                 .p(px(ui::GUTTER))
                 .gap(px(12.0))
-                .child(body)
+                .children(body)
                 .child(diff),
         ),
         Some(diff) => content
-            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+            .child(div().flex_1().min_h_0().overflow_hidden().children(body))
             .child(
                 ui::col()
                     .flex_1()
@@ -2031,7 +2041,7 @@ pub fn render_prs_for_target(
                     .pb(px(ui::GUTTER))
                     .child(diff),
             ),
-        None => content.child(div().flex_1().min_h_0().overflow_hidden().child(body)),
+        None => content.child(div().flex_1().min_h_0().overflow_hidden().children(body)),
     };
 
     div()

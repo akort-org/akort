@@ -585,7 +585,8 @@ fn footer_update_pill_reflects_live_phases_and_navigates_to_updates_settings(
 
 struct ProjectsInterceptClient {
     inner: Arc<dyn AkortClient>,
-    rows: Arc<Mutex<Vec<v1::Project>>>,
+    /// `None` makes the project list fail.
+    rows: Arc<Mutex<Option<Vec<v1::Project>>>>,
 }
 
 macro_rules! forward_projects_client {
@@ -611,6 +612,9 @@ macro_rules! forward_projects_client {
             ) -> Rpc<v1::ListProjectsResponse> {
                 let rows = self.rows.lock().clone();
                 Box::pin(async move {
+                    let rows = rows.ok_or_else(|| {
+                        akort_client::ClientError::Transport("host is asleep".to_owned())
+                    })?;
                     Ok(v1::ListProjectsResponse {
                         rows,
                         page: Some(v1::PageInfo::default()),
@@ -814,6 +818,18 @@ fn open_unloaded_root_with_projects(
     gpui::Entity<RootView>,
     gpui::VisualTestContext,
 ) {
+    open_unloaded_root(cx, Arc::new(Mutex::new(Some(rows))))
+}
+
+fn open_unloaded_root(
+    cx: &mut TestAppContext,
+    rows: Arc<Mutex<Option<Vec<v1::Project>>>>,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    gpui::Entity<DesktopSession>,
+    gpui::Entity<RootView>,
+    gpui::VisualTestContext,
+) {
     reset_onboarding_ui_state();
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -826,7 +842,7 @@ fn open_unloaded_root_with_projects(
         .expect("shadow connects");
     let client: Arc<dyn AkortClient> = Arc::new(ProjectsInterceptClient {
         inner: connected.client.clone(),
-        rows: Arc::new(Mutex::new(rows)),
+        rows,
     });
     let scope = DeviceScope {
         environment_id: "env-fresh-test".to_owned(),
@@ -886,6 +902,53 @@ fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onbo
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].name, "Acme");
     });
+}
+
+#[gpui::test]
+fn home_says_why_projects_did_not_load_and_retries(cx: &mut TestAppContext) {
+    let rows = Arc::new(Mutex::new(None));
+    let (rt, session, _root, mut vcx) = open_unloaded_root(cx, rows.clone());
+    let settle = |vcx: &mut gpui::VisualTestContext| {
+        for _ in 0..16 {
+            rt.block_on(tokio::task::yield_now());
+            vcx.run_until_parked();
+        }
+    };
+    assert!(vcx.debug_bounds("home-projects-retry").is_none());
+    settle(&mut vcx);
+    session.read_with(&vcx, |s, _| {
+        assert!(!s.projects_loaded);
+        assert!(
+            s.projects_error
+                .as_ref()
+                .is_some_and(|e| e.contains("asleep"))
+        );
+    });
+    let retry = vcx
+        .debug_bounds("home-projects-retry")
+        .expect("Home offers a retry");
+
+    *rows.lock() = Some(vec![v1::Project {
+        r#ref: Some(v1::Ref {
+            kind: "projects".to_owned(),
+            id: "proj-acme".to_owned(),
+            revision: 1,
+            environment_id: "env-fresh-test".to_owned(),
+        }),
+        name: "Acme".to_owned(),
+        ..Default::default()
+    }]);
+    vcx.simulate_click(retry.center(), gpui::Modifiers::default());
+    assert_eq!(
+        session.read_with(&vcx, |s, _| s.projects_error.clone()),
+        None
+    );
+    settle(&mut vcx);
+    session.read_with(&vcx, |s, _| {
+        assert!(s.projects_loaded && s.projects.len() == 1);
+    });
+    assert!(vcx.debug_bounds("home-start-thread").is_some());
+    assert!(vcx.debug_bounds("home-projects-error").is_none());
 }
 
 #[gpui::test]

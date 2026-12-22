@@ -17,7 +17,9 @@ use gpui::{
 mod agent;
 mod chat_ux;
 mod home;
+mod layers;
 mod projects;
+mod thread_launch;
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
     HandoffContextMode, HandoffTiming, MAX_GRID_PINS, MenuAnchor, OperationalStopKind,
@@ -30,6 +32,9 @@ pub use agent::{
     sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
+#[cfg(test)]
+pub(crate) use home::OWNER_REQUEST_READS;
+pub use thread_launch::ThreadLaunch;
 
 use crate::theme::AgentState;
 use crate::v1;
@@ -230,6 +235,9 @@ pub enum ToastUndoAction {
         harness_key: String,
         account_id: String,
         pool_key: Option<String>,
+    },
+    OpenThread {
+        mission_id: String,
     },
 }
 
@@ -533,6 +541,8 @@ pub struct DesktopSession {
     pub projects_loaded: bool,
     pub projects_hydrated: bool,
     projects_fetch_in_flight: bool,
+    /// Why no project list has arrived yet; cleared while a new read runs.
+    pub projects_error: Option<String>,
     pub fresh_onboarding_dismissed: bool,
     pub import_modal_open: bool,
     pub route_picker_open: bool,
@@ -548,6 +558,8 @@ pub struct DesktopSession {
     pub watcher_enabled_overrides: HashMap<String, bool>,
     /// Bumped on every mission switch; a delayed switch task applies only while it still matches.
     pub mission_switch_seq: u64,
+    /// Bumped whenever the main window moves to another page, tab, thread or inline chat.
+    navigation_gen: u64,
     /// Last failed mutation or window open, shown until the next success.
     pub last_error: Option<String>,
     pub status_notice: Option<String>,
@@ -708,6 +720,7 @@ impl DesktopSession {
             projects_loaded: false,
             projects_hydrated,
             projects_fetch_in_flight: false,
+            projects_error: None,
             fresh_onboarding_dismissed: false,
             import_modal_open: false,
             route_picker_open: false,
@@ -722,6 +735,7 @@ impl DesktopSession {
             main_window_id: None,
             watcher_enabled_overrides: HashMap::new(),
             mission_switch_seq: 0,
+            navigation_gen: 0,
             last_error: None,
             status_notice: None,
             _store_listener: store_listener,
@@ -1005,6 +1019,7 @@ impl DesktopSession {
     }
 
     fn open_agent_inline_headless(&mut self, target: AgentTarget) {
+        self.note_navigation();
         if self.active_tab != PanelTab::Tree {
             self.previous_tab = self.active_tab;
             self.active_tab = PanelTab::Tree;
@@ -1052,6 +1067,7 @@ impl DesktopSession {
     }
 
     pub fn back_to_tree(&mut self, cx: &mut Context<Self>) {
+        self.note_navigation();
         self.release_inline_agent();
         self.active_tab = PanelTab::Tree;
         self.threadless_tab_open = false;
@@ -1085,6 +1101,7 @@ impl DesktopSession {
 
     pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.settings_open != open {
+            self.note_navigation();
             self.settings_open = open;
             if open {
                 self.threadless_tab_open = false;
@@ -1453,6 +1470,7 @@ impl DesktopSession {
                 } => {
                     self.reconnect_account(&harness_key, &account_id, pool_key, cx);
                 }
+                ToastUndoAction::OpenThread { mission_id } => self.select_mission(mission_id, cx),
             }
         }
         cx.notify();
@@ -1465,6 +1483,7 @@ impl DesktopSession {
     }
 
     pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        self.note_navigation();
         self.release_inline_agent();
         if self.active_tab != tab {
             self.previous_tab = self.active_tab;
@@ -1485,6 +1504,7 @@ impl DesktopSession {
 
     /// Switches active mission and opens fresh tree, queue and transcript interests on the store.
     pub fn select_mission(&mut self, mission_id: String, cx: &mut Context<Self>) {
+        self.note_navigation();
         self.mission_switch_seq += 1;
         let seq = self.mission_switch_seq;
         self.release_inline_agent();
@@ -1588,6 +1608,7 @@ impl DesktopSession {
     }
 
     pub fn open_management(&mut self, view: Option<ManagementView>, cx: &mut Context<Self>) {
+        self.note_navigation();
         if view.is_none() && matches!(self.active_management, Some(ManagementView::Onboarding(_))) {
             self.fresh_onboarding_dismissed = true;
         }
@@ -1640,15 +1661,21 @@ impl DesktopSession {
             return;
         }
         self.projects_fetch_in_flight = true;
+        if self.projects_error.take().is_some() {
+            cx.notify();
+        }
         let records_rpc = self.store.refresh_projects();
         let client = self.store.client();
         let handle = self.rt.spawn(async move {
             match records_rpc.await {
                 Ok(paged) => Ok((true, paged.rows)),
-                Err(_) => client
-                    .list_projects(v1::ListProjectsRequest { window: None })
-                    .await
-                    .map(|resp| (false, resp.rows)),
+                Err(error) => {
+                    tracing::warn!(%error, "project records unavailable; reading the plain project list");
+                    client
+                        .list_projects(v1::ListProjectsRequest { window: None })
+                        .await
+                        .map(|resp| (false, resp.rows))
+                }
             }
         });
         cx.spawn(async move |this, cx| {
@@ -1657,26 +1684,36 @@ impl DesktopSession {
                 session.projects_fetch_in_flight = false;
                 let was_hydrated = session.projects_hydrated;
                 let snapshot_changed = session.apply_store_snapshot(session.store.snapshot(), cx);
-                if let Ok(Ok((hydrated_from_store, rows))) = outcome {
-                    if !hydrated_from_store {
-                        session.projects_hydrated = session.snapshot.projects_hydrated;
+                let outcome = match outcome {
+                    Ok(Ok(listed)) => Ok(listed),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(join) => Err(join.to_string()),
+                };
+                match outcome {
+                    Ok((hydrated_from_store, rows)) => {
+                        if !hydrated_from_store {
+                            session.projects_hydrated = session.snapshot.projects_hydrated;
+                        }
+                        let next_projects = if session.projects_hydrated {
+                            session.snapshot.projects.values().cloned().collect()
+                        } else {
+                            rows
+                        };
+                        let changed = session.projects != next_projects
+                            || !session.projects_loaded
+                            || session.projects_hydrated != was_hydrated
+                            || snapshot_changed;
+                        session.projects = next_projects;
+                        session.projects_loaded = true;
+                        if changed {
+                            cx.notify();
+                        }
                     }
-                    let next_projects = if session.projects_hydrated {
-                        session.snapshot.projects.values().cloned().collect()
-                    } else {
-                        rows
-                    };
-                    let changed = session.projects != next_projects
-                        || !session.projects_loaded
-                        || session.projects_hydrated != was_hydrated
-                        || snapshot_changed;
-                    session.projects = next_projects;
-                    session.projects_loaded = true;
-                    if changed {
+                    Err(message) => {
+                        tracing::warn!(reason = %message, "project list unavailable");
+                        session.projects_error = Some(message);
                         cx.notify();
                     }
-                } else if snapshot_changed {
-                    cx.notify();
                 }
             })
             .ok();
@@ -2026,81 +2063,6 @@ impl DesktopSession {
         cx.notify();
     }
 
-    /// True when an overlay owned by the main window should suppress main-window primary CTAs.
-    pub fn main_window_overlay_open(&self) -> bool {
-        self.import_modal_open
-            || self.command_palette_open
-            || self.route_picker_open
-            || self.new_thread_popover_open
-            || self.project_settings_project_id.is_some()
-            || self.account_popover_open
-            || self.context_menu_owned_by_main_window()
-    }
-
-    /// Escape: unwinds the top overlay layer only.
-    pub fn dismiss_top_layer(&mut self, cx: &mut Context<Self>) {
-        use crate::views::shortcuts::{DismissState, DismissTarget, resolve_dismiss_state};
-
-        if self.import_modal_open {
-            self.import_modal_open = false;
-            cx.notify();
-            return;
-        }
-        let target = resolve_dismiss_state(&DismissState {
-            context_menu_open: self.context_menu_owned_by_main_window(),
-            account_popover_open: self.account_popover_open,
-            new_thread_popover_open: self.new_thread_popover_open,
-            project_settings_open: self.project_settings_project_id.is_some(),
-            route_picker_open: self.route_picker_open,
-            command_palette_open: self.command_palette_open,
-            shell_dropdown_open: false,
-            recovery_drawer_open: self.recovery_drawer_open,
-            queue_editor_open: self.queue_editor_open,
-            drawer_open: self.drawer_open,
-            inline_agent_open: self.inline_agent.is_some(),
-            focused_subtree_active: self.tree_focused_subtree.is_some(),
-            selected_agent_active: self.selected_agent_id.is_some(),
-            settings_open: self.settings_open,
-            management_open: self.active_management.is_some(),
-        });
-        match target {
-            Some(DismissTarget::ContextMenu) => self.clear_main_window_context_menu(),
-            Some(DismissTarget::AccountPopover) => self.account_popover_open = false,
-            Some(DismissTarget::NewThreadPopover) => {
-                self.set_new_thread_popover_open(false);
-                self.new_thread_initial_project_id = None;
-            }
-            Some(DismissTarget::ProjectSettings) => {
-                self.clear_project_settings_state(cx);
-            }
-            Some(DismissTarget::RoutePicker) => {
-                self.route_picker_open = false;
-                self.route_picker_target_agent = None;
-            }
-            Some(DismissTarget::CommandPalette) => {
-                self.command_palette_open = false;
-                self.command_palette_query.clear();
-                self.reset_palette_search_state();
-            }
-            Some(DismissTarget::ShellDropdown) => {}
-            Some(DismissTarget::RecoveryDrawer) => self.recovery_drawer_open = false,
-            Some(DismissTarget::QueueEditor) => self.queue_editor_open = false,
-            Some(DismissTarget::SidebarDrawer) => self.drawer_open = false,
-            Some(DismissTarget::InlineAgent) => self.release_inline_agent(),
-            Some(DismissTarget::FocusedSubtree) => self.tree_focused_subtree = None,
-            Some(DismissTarget::SelectedAgent) => self.selected_agent_id = None,
-            Some(DismissTarget::Settings) => self.settings_open = false,
-            Some(DismissTarget::ManagementView) => {
-                if matches!(self.active_management, Some(ManagementView::Onboarding(_))) {
-                    self.fresh_onboarding_dismissed = true;
-                }
-                self.active_management = None;
-            }
-            None => {}
-        }
-        cx.notify();
-    }
-
     pub fn dismiss_recovery_banner(&mut self, cx: &mut Context<Self>) {
         self.recovery_banner_dismissed = true;
         if let Some(banner) = self.snapshot.recovery_banner() {
@@ -2279,7 +2241,7 @@ impl DesktopSession {
             prompt,
             starting_route,
             cx,
-            |accepted, _| accepted,
+            |launch, _| launch == ThreadLaunch::Accepted,
         );
     }
 
@@ -2292,7 +2254,7 @@ impl DesktopSession {
         prompt: String,
         starting_route: Option<v1::RouteTarget>,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(bool, &mut Context<Self>) -> bool + 'static,
+        on_done: impl FnOnce(ThreadLaunch, &mut Context<Self>) -> bool + 'static,
     ) {
         self.create_thread_with_folders_and_callback(
             project_id,
@@ -2316,10 +2278,10 @@ impl DesktopSession {
         mut starting_route: Option<v1::RouteTarget>,
         target_folders: Vec<String>,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(bool, &mut Context<Self>) -> bool + 'static,
+        on_done: impl FnOnce(ThreadLaunch, &mut Context<Self>) -> bool + 'static,
     ) {
         if self.new_thread_submitting {
-            let _ = on_done(false, cx);
+            let _ = on_done(ThreadLaunch::Detached, cx);
             return;
         }
         if let Some(route) = starting_route.as_mut() {
@@ -2373,6 +2335,7 @@ impl DesktopSession {
         let submit_open_seq = self.new_thread_open_seq;
         let submitted_while_open = self.new_thread_popover_open;
         self.new_thread_submitting = true;
+        let origin = self.launch_origin();
         cx.notify();
         let handle = self.rt.spawn(rpc);
         cx.spawn(async move |this, cx| {
@@ -2382,40 +2345,31 @@ impl DesktopSession {
                 if is_current_submit {
                     session.new_thread_submitting = false;
                 }
+                let form_open = is_current_submit
+                    && (!submitted_while_open
+                        || session.new_thread_popover_open
+                            && session.new_thread_open_seq == submit_open_seq);
                 match outcome {
                     Ok(Ok(receipt)) => match classify_receipt("create thread", &receipt) {
                         ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
                             session.last_error = None;
-                            let popover_belongs = is_current_submit
-                                && submitted_while_open
-                                && session.new_thread_popover_open
-                                && session.new_thread_open_seq == submit_open_seq;
-                            let should_close = on_done(
-                                if submitted_while_open {
-                                    popover_belongs
-                                } else {
-                                    is_current_submit
-                                },
-                                cx,
-                            );
-                            if popover_belongs && should_close {
+                            let stayed = session.launch_origin() == origin;
+                            let launch = if form_open {
+                                ThreadLaunch::Accepted
+                            } else {
+                                ThreadLaunch::Detached
+                            };
+                            let should_close = on_done(launch, cx);
+                            if submitted_while_open && form_open && should_close {
                                 session.set_new_thread_popover_open(false);
                             }
                             session.apply_store_snapshot(session.store.snapshot(), cx);
-                            if !session.new_thread_popover_open
-                                && let Some(new_id) = receipt
-                                    .result
-                                    .as_ref()
-                                    .map(|r| r.id.clone())
-                                    .filter(|id| !id.is_empty())
-                            {
-                                session.select_mission(new_id, cx);
-                            }
-                            session.push_info_toast("Thread created", None, cx);
+                            let created = receipt.result.map(|r| r.id).filter(|id| !id.is_empty());
+                            session.finish_thread_launch(stayed, created, cx);
                         }
                         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                             tracing::warn!(reason = %message, action = "create thread", "receipt rejected");
-                            let _ = on_done(false, cx);
+                            let _ = on_done(ThreadLaunch::failed(&message, form_open), cx);
                             session.status_notice = None;
                             session.last_error = Some(message.clone());
                             session.push_error_toast(message, None, cx);
@@ -2424,14 +2378,14 @@ impl DesktopSession {
                     Ok(Err(error)) => {
                         let message = format!("create thread: {error}");
                         tracing::warn!(%error, action = "create thread", "mutation failed");
-                        let _ = on_done(false, cx);
+                        let _ = on_done(ThreadLaunch::failed(&message, form_open), cx);
                         session.status_notice = None;
                         session.last_error = Some(message.clone());
                         session.push_error_toast(message, None, cx);
                     }
                     Err(join) => {
                         let message = format!("create thread: {join}");
-                        let _ = on_done(false, cx);
+                        let _ = on_done(ThreadLaunch::failed(&message, form_open), cx);
                         session.status_notice = None;
                         session.last_error = Some(message.clone());
                         session.push_error_toast(message, None, cx);
@@ -6677,7 +6631,8 @@ mod tests {
                 submitted_prompt.clone(),
                 None,
                 cx,
-                move |accepted, _| {
+                move |launch, _| {
+                    let accepted = launch == ThreadLaunch::Accepted;
                     first_flag.store(accepted, Ordering::SeqCst);
                     if !accepted {
                         return false;
@@ -6702,7 +6657,8 @@ mod tests {
                 "Blocked concurrent draft".to_owned(),
                 None,
                 cx,
-                move |accepted, _| {
+                move |launch, _| {
+                    let accepted = launch == ThreadLaunch::Accepted;
                     second_flag.store(accepted, Ordering::SeqCst);
                     accepted
                 },

@@ -1644,8 +1644,8 @@ mod tests {
     use crate::layout::compute_layout;
     use crate::perf::layout_tree;
     use crate::session::{
-        AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ToastUndoAction,
-        bootstrap_store, is_watcher_paused, operational_stop_kind,
+        AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ThreadLaunch,
+        ToastUndoAction, bootstrap_store, is_watcher_paused, operational_stop_kind,
     };
     use crate::views::shortcuts::register_keybindings;
     use crate::views::tree::{TreeViewState, build_topology, effective_camera, metrics_for_layout};
@@ -2433,7 +2433,8 @@ mod tests {
                 "Keep this prompt on failure".to_owned(),
                 None,
                 cx,
-                move |accepted, cx| {
+                move |launch, cx| {
+                    let accepted = launch == ThreadLaunch::Accepted;
                     if accepted {
                         input_for_cb.update(cx, |i, cx| i.sync_external("", cx));
                     }

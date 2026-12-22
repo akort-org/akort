@@ -7,6 +7,7 @@ mod history;
 mod model;
 mod model_approval;
 mod requests;
+mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,10 @@ pub use model::{
     format_browser_origin_card, format_model_approval_labels, request_matches_approvals_filter,
     resolved_model_approvals,
 };
+
+pub use selection::focused_request_id;
+pub(crate) use selection::reveal_request;
+use selection::{InboxCard, InboxSelection, focus_when_revealed, selectable};
 
 const PAGE_W: f32 = 960.0;
 const CUSTOM_ANSWER_PLACEHOLDER: &str = "Type a custom answer…";
@@ -76,7 +81,7 @@ pub fn visible_slice_len(total: usize, expanded: bool, cap: usize) -> usize {
 #[derive(Default)]
 pub(crate) struct NeedsYouUiState {
     pub(crate) filter: InboxFilter,
-    pub(crate) focused_card_index: usize,
+    selection: InboxSelection,
     chosen_options: HashMap<String, String>,
     expanded_commands: HashSet<String>,
     show_all_recent_decisions: bool,
@@ -105,14 +110,6 @@ fn matches_filter(req: &v1::OwnerRequest, filter: InboxFilter) -> bool {
         InboxFilter::Approvals => request_matches_approvals_filter(req),
         InboxFilter::Ci => matches!(req.body, Some(v1::owner_request::Body::FailedCi(_))),
     }
-}
-
-fn step_card_index(current: usize, delta: isize, len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let clamped = current.min(len - 1) as isize;
-    (clamped + delta).clamp(0, (len - 1) as isize) as usize
 }
 
 fn digit_key_to_option_index(key: &str) -> Option<usize> {
@@ -276,11 +273,15 @@ pub fn confirm_focused_request(
     }
 }
 
-/// Cards on screen, in focus order: matching requests, then agents that can leave a fallback route.
-fn visible_cards(
-    session: &DesktopSession,
-    filter: InboxFilter,
-) -> (Vec<&v1::OwnerRequest>, Vec<String>) {
+struct VisibleCards<'a> {
+    requests: Vec<&'a v1::OwnerRequest>,
+    failbacks: Vec<String>,
+    /// Both of the above, in the order they are shown and stepped through.
+    order: Vec<InboxCard>,
+}
+
+/// Cards on screen: matching requests, then agents that can leave a fallback route.
+fn visible_cards(session: &DesktopSession, filter: InboxFilter) -> VisibleCards<'_> {
     let open = session.owner_requests();
     let failbacks = if filter == InboxFilter::All {
         let sources: HashSet<&str> = open.iter().map(|r| r.source_id.as_str()).collect();
@@ -297,11 +298,20 @@ fn visible_cards(
     } else {
         Vec::new()
     };
-    let requests = open
+    let requests: Vec<_> = open
         .into_iter()
         .filter(|r| matches_filter(r, filter))
         .collect();
-    (requests, failbacks)
+    let order = requests
+        .iter()
+        .map(|req| InboxCard::Request(request_id(req)))
+        .chain(failbacks.iter().cloned().map(InboxCard::Failback))
+        .collect();
+    VisibleCards {
+        requests,
+        failbacks,
+        order,
+    }
 }
 
 fn handle_key(
@@ -313,23 +323,20 @@ fn handle_key(
     let ks = &event.keystroke;
     let primary = shortcuts::is_primary_mod(&ks.modifiers);
     let input_focused = text_input::is_any_text_input_focused(window, cx);
-    let (filter, focused) = cx
-        .try_global::<NeedsYouUiState>()
-        .map(|ui| (ui.filter, ui.focused_card_index))
-        .unwrap_or_default();
-    let (requests, failbacks) = visible_cards(session, filter);
-    let card_count = requests.len() + failbacks.len();
-    if card_count == 0 {
+    let ui = cx.default_global::<NeedsYouUiState>();
+    let cards = visible_cards(session, ui.filter);
+    if cards.order.is_empty() {
         return;
     }
-    let idx = focused.min(card_count - 1);
-    let request_count = requests.len();
-    let request = requests.get(idx).map(|req| (*req).clone());
+    let selected = ui.selection.position(&cards.order);
+    let request = selected
+        .and_then(|index| cards.requests.get(index))
+        .map(|req| (*req).clone());
 
     if primary && ks.key == "enter" && !ks.modifiers.shift && !ks.modifiers.alt {
         if let Some(req) = request {
             confirm_focused_request(session, &req, cx);
-        } else if let Some(agent_id) = failbacks.get(idx - request_count) {
+        } else if let Some(InboxCard::Failback(agent_id)) = selected.map(|i| &cards.order[i]) {
             session.failback_agent(agent_id, cx);
         }
         cx.stop_propagation();
@@ -345,8 +352,9 @@ fn handle_key(
         _ => None,
     };
     if let Some(step) = step {
-        let ui = cx.default_global::<NeedsYouUiState>();
-        ui.focused_card_index = step_card_index(ui.focused_card_index, step, card_count);
+        cx.default_global::<NeedsYouUiState>()
+            .selection
+            .step(step, &cards.order);
     } else if let Some(opt_idx) = digit_key_to_option_index(&ks.key)
         && let Some(req) = request
         && let Some(v1::owner_request::Body::Decision(decision)) = &req.body
@@ -372,7 +380,7 @@ fn handle_key(
 fn set_filter(filter: InboxFilter, cx: &mut Context<DesktopSession>) {
     let ui = cx.default_global::<NeedsYouUiState>();
     ui.filter = filter;
-    ui.focused_card_index = 0;
+    ui.selection.restart();
     cx.notify();
 }
 
@@ -487,32 +495,34 @@ pub fn render_needs_you(
         cx.default_global::<NeedsYouUiState>().focus_handle = Some(handle.clone());
         handle
     });
-    let (filter, raw_focus) = cx
-        .try_global::<NeedsYouUiState>()
-        .map(|ui| (ui.filter, ui.focused_card_index))
-        .unwrap_or_default();
-    let (requests, failbacks) = visible_cards(session, filter);
-    let focused_idx = step_card_index(raw_focus, 0, requests.len() + failbacks.len());
+    let ui = cx.default_global::<NeedsYouUiState>();
+    let filter = ui.filter;
+    let scroll = ui.selection.scroll_handle();
+    let VisibleCards {
+        requests,
+        failbacks,
+        order,
+    } = visible_cards(session, filter);
+    let selected = ui.selection.position_on_screen(&order);
 
     let mut column = components::page_column(PAGE_W).flex_none().gap(px(12.0));
     let empty = requests.is_empty() && failbacks.is_empty();
-    for (idx, req) in requests.iter().enumerate() {
-        column = column.children(requests::render_request(
-            session,
-            req,
-            idx == focused_idx,
-            bump,
-            cx,
-        ));
-    }
-    for (offset, agent_id) in failbacks.iter().enumerate() {
-        column = column.child(requests::render_failback_card(
-            session,
-            agent_id,
-            requests.len() + offset == focused_idx,
-            bump,
-            cx,
-        ));
+    for (idx, card) in order.into_iter().enumerate() {
+        let is_selected = selected == Some(idx);
+        let content = match (&card, requests.get(idx)) {
+            (InboxCard::Request(_), Some(req)) => {
+                requests::render_request(session, req, is_selected, bump, cx)
+            }
+            (InboxCard::Failback(agent_id), _) => Some(requests::render_failback_card(
+                session,
+                agent_id,
+                is_selected,
+                bump,
+                cx,
+            )),
+            (InboxCard::Request(_), None) => None,
+        };
+        column = column.children(content.map(|content| selectable(card, is_selected, content, cx)));
     }
     let mut has_history = false;
     if filter.shows_history() {
@@ -530,6 +540,7 @@ pub fn render_needs_you(
         .flex()
         .flex_col()
         .min_h_0()
+        .track_scroll(&scroll)
         .overflow_y_scroll();
     if empty {
         body = body.child(render_empty_state(
@@ -551,6 +562,7 @@ pub fn render_needs_you(
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
         .on_key_down(cx.listener(handle_key))
+        .child(focus_when_revealed(focus_handle))
         .child(render_toolbar(session, filter, bump, cx))
         .child(body)
         .into_any_element()

@@ -86,6 +86,7 @@ fn summary_row(
         )
 }
 
+/// Setup stays on screen until the thread exists, so a failed launch can simply be retried.
 pub fn launch_first_thread_from_onboarding(
     session: &mut DesktopSession,
     cx: &mut Context<DesktopSession>,
@@ -119,7 +120,6 @@ pub fn launch_first_thread_from_onboarding(
             None,
             cx,
         );
-        session.open_management(None, cx);
         true
     } else {
         session.status_notice = Some(PICK_WORKSPACE_NOTICE.to_owned());
@@ -342,6 +342,12 @@ pub(super) fn render_step_start(
         }))
         .into_any_element();
 
+    let launching = session.new_thread_submitting;
+    let launch_label = if launching {
+        "Creating thread…"
+    } else {
+        "Start first thread →"
+    };
     let footer_right = div()
         .flex()
         .flex_row()
@@ -357,11 +363,13 @@ pub(super) fn render_step_start(
             )),
         )
         .child(
-            primary_cta_btn("onboard-launch-thread", "Start first thread →", true, bump).on_click(
-                cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    launch_first_thread_from_onboarding(s, cx);
+            primary_cta_btn("onboard-launch-thread", launch_label, !launching, bump)
+                .debug_selector(|| "onboard-launch-thread".to_owned())
+                .when(!launching, |button| {
+                    button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        launch_first_thread_from_onboarding(s, cx);
+                    }))
                 }),
-            ),
         )
         .into_any_element();
 

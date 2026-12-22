@@ -1,5 +1,7 @@
 //! Needs you: the few requests that block work, answerable in place.
 
+use std::collections::HashSet;
+
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
@@ -12,7 +14,8 @@ use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::v1::owner_request::Body;
 use crate::views::needs_you::{
-    InboxFilter, NeedsYouUiState, build_decision_answer, format_model_approval_labels, request_id,
+    self, InboxFilter, NeedsYouUiState, build_decision_answer, format_model_approval_labels,
+    request_id,
 };
 use crate::views::sidebar::{ProjectGroup, resolve_project_favicon};
 
@@ -29,18 +32,34 @@ pub(super) fn request_mission<'a>(
     Some((id, session.snapshot.missions.get(id)?))
 }
 
+/// Everything Home shows about open requests, read once per render.
+pub(super) struct HomeRequests<'a> {
+    /// Requests to answer, narrowed to the filtered project.
+    pub(super) requests: Vec<&'a v1::OwnerRequest>,
+    /// Threads with an open request, in every project.
+    pub(super) asking: HashSet<&'a str>,
+}
+
+impl<'a> HomeRequests<'a> {
+    pub(super) fn project(session: &'a DesktopSession, project_id: Option<&str>) -> Self {
+        let mut requests = session.owner_requests();
+        let mut asking = HashSet::new();
+        requests.retain(|req| {
+            let mission = request_mission(session, req);
+            asking.extend(mission.map(|(id, _)| id));
+            project_id
+                .is_none_or(|project| mission.is_some_and(|(_, m)| m.project_id.trim() == project))
+        });
+        Self { requests, asking }
+    }
+}
+
 /// Open requests, optionally only those raised by one project's threads.
 pub fn requests_for_project<'a>(
     session: &'a DesktopSession,
     project_id: Option<&str>,
 ) -> Vec<&'a v1::OwnerRequest> {
-    let mut requests = session.owner_requests();
-    if let Some(project_id) = project_id {
-        requests.retain(|req| {
-            request_mission(session, req).is_some_and(|(_, m)| m.project_id.trim() == project_id)
-        });
-    }
-    requests
+    HomeRequests::project(session, project_id).requests
 }
 
 /// `None` when the time is missing or in the future, so the card omits it.
@@ -97,20 +116,19 @@ fn recommended_option(req: &v1::OwnerRequest) -> Option<&v1::DecisionOption> {
     }
 }
 
-/// Opens the Needs you tab of the request's thread with that request focused.
+/// Opens the Needs you tab of the request's thread with that request selected and focused.
 fn review_request(session: &mut DesktopSession, req_id: &str, cx: &mut Context<DesktopSession>) {
-    let open = session.snapshot.open_requests();
-    let index = open.iter().position(|r| request_id(r) == req_id);
-    let mission = index
-        .and_then(|i| request_mission(session, open[i]))
+    let mission = session
+        .snapshot
+        .requests
+        .get(req_id)
+        .and_then(|req| request_mission(session, req))
         .map(|(id, _)| id.to_owned());
     if let Some(mission) = mission.filter(|id| *id != session.active_mission_id) {
         session.select_mission(mission, cx);
     }
     session.set_tab(PanelTab::NeedsYou, cx);
-    let ui = cx.default_global::<NeedsYouUiState>();
-    ui.filter = InboxFilter::All;
-    ui.focused_card_index = index.unwrap_or(0);
+    needs_you::reveal_request(req_id, cx);
 }
 
 pub(super) fn render_caught_up(bump: f32) -> AnyElement {

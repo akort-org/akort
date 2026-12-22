@@ -117,11 +117,27 @@ fn decision_answer_never_submits_empty_phantom_text() {
 }
 
 #[test]
-fn keyboard_navigation_and_digit_mapping_are_clamped() {
-    assert_eq!(step_card_index(0, -1, 3), 0);
-    assert_eq!(step_card_index(0, 1, 3), 1);
-    assert_eq!(step_card_index(2, 1, 3), 2);
-    assert_eq!(step_card_index(5, 0, 0), 0);
+fn keyboard_steps_follow_the_selected_card_and_stop_at_the_ends() {
+    let cards: Vec<InboxCard> = ["a", "b", "c"]
+        .map(|id| InboxCard::Request(id.to_owned()))
+        .to_vec();
+    let mut selection = InboxSelection::default();
+    assert_eq!(selection.position_on_screen(&cards), Some(0));
+    selection.step(-1, &cards);
+    assert_eq!(selection.position(&cards), Some(0));
+    selection.step(1, &cards);
+    selection.step(1, &cards);
+    selection.step(1, &cards);
+    assert_eq!(selection.position(&cards), Some(2));
+    assert_eq!(selection.position(&cards[1..]), Some(1));
+
+    assert_eq!(selection.position(&cards[..2]), None);
+    assert_eq!(selection.position_on_screen(&cards), None);
+    selection.step(1, &cards);
+    assert_eq!(selection.position(&cards), Some(0));
+    selection.step(1, &[]);
+    assert_eq!(selection.position(&[]), None);
+
     assert_eq!(digit_key_to_option_index("1"), Some(0));
     assert_eq!(digit_key_to_option_index("9"), Some(8));
     assert_eq!(digit_key_to_option_index("0"), None);
