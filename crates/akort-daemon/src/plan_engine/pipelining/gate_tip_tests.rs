@@ -1,6 +1,8 @@
 //! A node judged at its local tip while a linked PR sits at another commit, and tips that could not be read.
 
 use super::*;
+use crate::plan_engine::pipelining::ReconcileBaseline;
+use crate::plan_engine::pipelining::store::put_baseline;
 use crate::plan_engine::review_gates::lane_gate;
 use crate::plan_engine::verify::settle_attempt;
 
@@ -158,4 +160,44 @@ fn a_failed_read_blocks_only_where_the_lane_still_lives() {
     assert_eq!(still, Err(Unbound::Blocked(LOCAL_TIP_UNRESOLVED)));
     let since = bind_tip(&unlocated, now, Some(&locator), Some(&evidence));
     assert_eq!(since, Err(Unbound::Stale), "located since the read");
+}
+
+#[tokio::test]
+async fn evidence_measured_against_its_own_head_never_lands_an_obliged_lane() {
+    let measured_from = |tx: &mut Tx, baseline: String| {
+        edit_meta(tx, LANE, |meta| {
+            let attestation = meta.attestation.as_mut().expect("attested");
+            attestation.baseline_id = baseline;
+        });
+    };
+    in_tx(move |tx| {
+        for requires_pr in [false, true] {
+            landable(tx, requires_pr);
+            measured_from(tx, f1());
+            assert_eq!(reasons(tx, LANE), [""; 0]);
+            measured_from(tx, head());
+            assert_eq!(reasons(tx, LANE), [VERIFICATION_MISSING]);
+        }
+    })
+    .await;
+    in_tx(move |tx| {
+        landable(tx, false);
+        measured_from(tx, head());
+        let computed = ReconcileBaseline {
+            sha: head(),
+            conflicts: Vec::new(),
+        };
+        put_baseline(tx, LANE, computed).expect("baseline");
+        assert_eq!(reasons(tx, LANE), [""; 0], "a lane without own commits");
+    })
+    .await;
+    in_tx(move |tx| {
+        landable(tx, false);
+        measured_from(tx, head());
+        put_edge(tx, UPSTREAM, UnlockOn::Verified);
+        let folded = std::collections::BTreeSet::from([UPSTREAM.to_owned()]);
+        crate::plan_engine::pipelining::store::remove_nodes(tx, &folded).expect("remove");
+        assert_eq!(reasons(tx, LANE), [""; 0], "an ordinary lane, as today");
+    })
+    .await;
 }

@@ -11,6 +11,7 @@ use crate::plan_engine::review_gates::{
     REVIEW_MISSING_OR_STALE, VERIFICATION_MISSING, blocker, current_attestation, lane_pr, node_ref,
     requires_pr,
 };
+use crate::plan_engine::verify::default_baseline;
 use crate::state::DaemonState;
 use crate::storage::Tx;
 
@@ -125,6 +126,15 @@ fn unsettled(dep: &SpeculativeDep, head: Option<&str>, awaited: bool) -> Option<
     }
 }
 
+/// A passing attestation measured against its own head saw no change of the lane, whatever order it was taken and
+/// the obligation recorded in; only a lane whose baseline in force is that commit may be empty.
+fn measured_against_itself(state: &DaemonState, node_id: &str) -> bool {
+    current_attestation(state, node_id).is_some_and(|attestation| {
+        attestation.baseline_id == attestation.head_sha
+            && default_baseline(state, node_id).as_ref() != Some(&attestation.head_sha)
+    })
+}
+
 /// Everything speculation adds to the gate core; empty for a node without obligations or a mark.
 pub fn blockers(state: &DaemonState, env: &str, node_id: &str) -> Vec<v1::Blocker> {
     let pipelining = &state.internal.pipelining;
@@ -157,6 +167,9 @@ pub fn blockers(state: &DaemonState, env: &str, node_id: &str) -> Vec<v1::Blocke
         if !live_bumps(state, node_id, dep).is_empty() {
             out.push(block(prerequisite_id, CONTRACT_BUMPED));
         }
+    }
+    if has_obligations(state, node_id) && measured_against_itself(state, node_id) {
+        out.push(block(node_id, VERIFICATION_MISSING));
     }
     let speculative = has_deps(state, node_id);
     if requires_pr(node) || !(speculative || pipelining.mark(node_id).is_some()) {
