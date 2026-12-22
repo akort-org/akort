@@ -7,8 +7,10 @@ use crate::client::{AkortClient, Rpc};
 use crate::command::Command;
 use crate::outbox::{DeviceScope, DeviceStorage, MemoryDeviceStorage};
 use crate::store::cursor_flush::CursorLedger;
+use crate::store::hot_tail::{Feeds, HotTails, PinnedThreads};
 use crate::store::listing::ShortLists;
 use crate::store::page_reads::PageReads;
+use crate::store::prefetch::{self, Prefetch};
 use crate::store::scheduled::ScheduledTasksWatermark;
 use crate::store::state_cell::{Operation, StateCell};
 use crate::store::stream::{Uplink, supervise};
@@ -47,18 +49,22 @@ impl AkortStore {
             in_flight_project_reads: 0,
             short_lists: ShortLists::default(),
             page_reads: PageReads::default(),
+            tails: HotTails::default(),
+            feeds: Feeds::default(),
+            prefetch: Prefetch::default(),
         };
+        let pinned_threads = Arc::<PinnedThreads>::default();
         let uplink = Arc::new(Uplink::default());
         Self {
             inner: Arc::new(Inner {
                 client,
                 storage,
-                state: StateCell::new(state, uplink.clone()),
+                state: StateCell::new(state, uplink.clone(), pinned_threads.clone()),
                 scope,
                 uplink,
                 cursor_write: tokio::sync::Mutex::new(()),
                 flush_cursors_now: Arc::new(Notify::new()),
-                pinned_threads: Arc::default(),
+                pinned_threads,
             }),
         }
     }
@@ -112,7 +118,11 @@ impl AkortStore {
         }
         let weak = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            supervise(weak.clone()).await;
+            // Prefetching has its own turn beside the stream, and ends with it.
+            tokio::select! {
+                () = supervise(weak.clone()) => {}
+                () = prefetch::run(weak.clone()) => {}
+            }
             if let Some(inner) = weak.upgrade() {
                 inner.uplink.lock().supervising = false;
             }

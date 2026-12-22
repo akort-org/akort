@@ -39,4 +39,12 @@ pub const MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES: usize = 4 * 1024;
 /// Total owner requests above which resolved ones are evicted; unanswered requests are never evicted and may exceed it.
 pub const MAX_REQUESTS_RESIDENCY: usize = 1024;
+/// Rows an unpinned thread keeps loaded; pinned ones have no limit.
+pub(super) const MAX_TAIL_ROWS: usize = 200;
+/// Protobuf bytes an unpinned thread keeps loaded; its newest row stays even when it alone is larger.
+pub(super) const MAX_TAIL_BYTES: usize = 512 * 1024;
+/// Unpinned threads with loaded rows.
+pub(super) const MAX_TAILS: usize = 64;
+/// Protobuf bytes of all unpinned threads together.
+pub(super) const MAX_TAILS_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_USAGE_SAMPLES: usize = 12_800;

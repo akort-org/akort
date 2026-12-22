@@ -11,6 +11,8 @@ use crate::v1;
 use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::v1::server_frame::Frame as ServerFrameKind;
 
+mod coverage;
+
 /// Lifetime of a subscribe proof; the destination challenge outlives it by design.
 pub const READ_PROOF_TTL_MS: u64 = 60_000;
 const READ_NONCE_LEN: std::ops::RangeInclusive<usize> = 16..=64;

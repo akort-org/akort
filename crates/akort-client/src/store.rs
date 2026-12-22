@@ -21,6 +21,7 @@ mod limits;
 mod listing;
 mod load;
 mod page_reads;
+mod prefetch;
 mod publish;
 mod reduce;
 mod request_rows;
@@ -44,9 +45,10 @@ pub use row_bytes::*;
 pub use types::*;
 
 use cursor_flush::CursorLedger;
-use hot_tail::PinnedThreads;
+use hot_tail::{Feeds, HotTails, PinnedThreads};
 use listing::ShortLists;
 use page_reads::PageReads;
+use prefetch::Prefetch;
 use scheduled::ScheduledTasksWatermark;
 use state_cell::StateCell;
 use stream::Uplink;
@@ -166,6 +168,9 @@ struct State {
     in_flight_project_reads: usize,
     short_lists: ShortLists,
     page_reads: PageReads,
+    tails: HotTails,
+    feeds: Feeds,
+    prefetch: Prefetch,
 }
 
 struct Inner {

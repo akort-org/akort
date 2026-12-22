@@ -6,7 +6,7 @@
 //! If the holder looks after the push, it finds the operation. If it looked before, its unlock happened
 //! before the caller's `try_lock`, so that `try_lock` can only fail against a later holder, which still has to look.
 //!
-//! Lock order: `state`, then `intake`, then `published`; `state`, then the uplink.
+//! Lock order: `state`, then the pins, then `intake`, then `published`; `state`, then the uplink.
 
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
@@ -16,6 +16,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use tokio::sync::watch;
 
 use super::history::OlderCall;
+use super::hot_tail::PinnedThreads;
 use super::stream::Uplink;
 use super::transcript_tail::whole_thread;
 use super::{State, StoreSnapshot};
@@ -31,9 +32,18 @@ pub(super) mod tests;
 pub(super) enum Operation {
     OpenInterest(InterestSpec),
     CloseInterest(String),
-    SetDraft { thread_id: String, text: String },
+    SetDraft {
+        thread_id: String,
+        text: String,
+    },
     BeginOlder(OlderCall),
-    EndOlder { thread_id: String, load: ReadId },
+    EndOlder {
+        thread_id: String,
+        load: ReadId,
+    },
+    /// The last pin of this thread is gone.
+    Unpin(String),
+    Prefetch(String),
 }
 
 /// What applying an operation did.
@@ -53,6 +63,8 @@ impl Operation {
                 state.cursors.forget(&spec.interest_id);
                 frame = Some(state.table.subscribe(spec.clone()));
                 left.into_iter().for_each(|id| state.leave_thread(&id));
+                state.enter_thread(spec);
+                state.follow_feeds();
             }
             Self::CloseInterest(id) => {
                 let left = shown_thread(state, id);
@@ -60,10 +72,19 @@ impl Operation {
                 state.forget_lists_of(id);
                 state.cursors.forget(id);
                 left.into_iter().for_each(|id| state.leave_thread(&id));
+                state.follow_feeds();
             }
             Self::SetDraft { thread_id, text } => set_draft(&mut state.view, thread_id, text),
             Self::BeginOlder(call) => is_visible = call.begin(state),
             Self::EndOlder { thread_id, load } => is_visible = state.end_older(thread_id, *load),
+            Self::Unpin(thread_id) => {
+                state.tails.visit(thread_id);
+                is_visible = state.view.transcript.thread(thread_id).is_some();
+            }
+            Self::Prefetch(thread_id) => {
+                state.prefetch.hover(thread_id);
+                is_visible = false;
+            }
         }
         Applied { frame, is_visible }
     }
@@ -107,6 +128,7 @@ impl Operation {
             Self::EndOlder { thread_id, load } => {
                 view.end_older(thread_id, *load);
             }
+            Self::Unpin(_) | Self::Prefetch(_) => {}
         }
     }
 }
@@ -139,16 +161,18 @@ pub(super) struct StateCell {
     published: RwLock<Arc<StoreSnapshot>>,
     revision: watch::Sender<u64>,
     uplink: Arc<Uplink>,
+    pins: Arc<PinnedThreads>,
 }
 
 impl StateCell {
-    pub(super) fn new(state: State, uplink: Arc<Uplink>) -> Self {
+    pub(super) fn new(state: State, uplink: Arc<Uplink>, pins: Arc<PinnedThreads>) -> Self {
         Self {
             published: RwLock::new(Arc::new(state.view.clone())),
             revision: watch::Sender::new(state.view.revision),
             state: Mutex::new(state),
             intake: Mutex::default(),
             uplink,
+            pins,
         }
     }
 
@@ -228,6 +252,9 @@ impl StateCell {
     /// Publishes the view, which holds the `applied` oldest waiting operations; under the state lock revisions only grow.
     fn publish(&self, held: &mut Held<'_>, applied: usize) {
         let state = &mut *held.state;
+        // Held until the snapshot is out: a thread pinned later has lost its rows visibly, one pinned before keeps them.
+        let pins = self.pins.lock();
+        state.settle_tails(&pins);
         state.view.revision += 1;
         state.view.interests = Arc::new(state.table.statuses());
         let snapshot = Arc::new(state.view.clone());
@@ -238,6 +265,7 @@ impl StateCell {
             let applied: Vec<_> = intake.waiting.drain(..applied).collect();
             (replaced, applied)
         };
+        drop(pins);
         held.retired.push(replaced);
         self.revision.send_replace(revision);
     }

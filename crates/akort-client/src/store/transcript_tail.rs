@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use super::bounded::rid;
-use super::hot_tail::PinnedThreads;
 use super::load::scope_of;
 use super::page_reads::{Missed, ThreadChanges};
 use super::state_cell::StateGuard;
 use super::{State, StoreSnapshot};
 use crate::sync::{Collection, InterestPhase, InterestSpec};
-use crate::transcripts::{Coverage, Merged, Page};
+use crate::transcripts::{Coverage, Merged, Page, ReadId};
 use crate::v1;
 
 /// The newest page of one whole thread.
@@ -28,6 +27,19 @@ pub(super) fn whole_thread(spec: &InterestSpec) -> Option<&str> {
 }
 
 impl TranscriptTail {
+    /// The newest page of a thread, asked for with no other scope.
+    pub(super) fn whole(
+        thread_id: &str,
+        rows: Vec<v1::TranscriptItem>,
+        page: Option<v1::PageInfo>,
+    ) -> Self {
+        Self {
+            thread_id: thread_id.to_owned(),
+            rows,
+            page,
+        }
+    }
+
     /// Gives the rows back unless the interest shows one whole thread.
     pub(super) fn of(
         spec: &InterestSpec,
@@ -52,8 +64,17 @@ impl TranscriptTail {
 }
 
 impl State {
-    /// Installs the page unless a later-issued load of the thread already did.
     pub(super) fn note_transcript_tail(&mut self, tail: TranscriptTail, generation: u64) {
+        self.install_tail(tail, generation, false);
+    }
+
+    /// Installs the page unless a later-issued load of the thread already did; returns whether it did.
+    pub(super) fn install_tail(
+        &mut self,
+        tail: TranscriptTail,
+        generation: u64,
+        is_broken: bool,
+    ) -> bool {
         let TranscriptTail {
             thread_id,
             rows,
@@ -62,57 +83,48 @@ impl State {
         self.sync_transcript_epoch();
         if !self.accept_generation(&format!("transcript_tail:{thread_id}"), generation) {
             tracing::debug!(%thread_id, rows = rows.len(), "newest page of an earlier load dropped");
-            return;
+            return false;
         }
-        self.install_newest_page(&thread_id, rows, page);
+        self.install_newest_page(&thread_id, rows, page, is_broken);
+        true
+    }
+
+    /// Whether the read lost changes that nothing else delivers: an interest in the thread buffers its own.
+    pub(super) fn is_broken_read(&self, thread_id: &str, read: ReadId) -> bool {
+        self.page_reads.is_broken(thread_id, read) && !self.feeds.follows_thread(thread_id)
+    }
+
+    /// Whether the host read the page in another stream epoch than the one the store follows.
+    pub(super) fn is_foreign_page(&self, at: Option<&v1::Cursor>) -> bool {
+        let epoch = at.map_or("", |at| &at.stream_epoch);
+        !epoch.is_empty() && self.table.epoch().is_some_and(|known| known != epoch)
     }
 
     /// Returns how many rows came in before those loaded; all of them when the page replaced the window.
+    ///
+    /// The window of a broken read stays stale, because messages after the page may be missing.
     pub(super) fn install_newest_page(
         &mut self,
         thread_id: &str,
         rows: Vec<v1::TranscriptItem>,
         info: Option<v1::PageInfo>,
+        is_broken: bool,
     ) -> usize {
         let generation = self.begin_refresh();
         let changes = self.page_reads.changes(thread_id);
         let page = self.view.admit_page(thread_id, rows, info, changes);
         self.view
-            .install_newest_page(thread_id, page, changes, generation)
+            .install_newest_page(thread_id, page, changes, generation, is_broken)
     }
 
-    /// Ends the older page in flight once no interest shows the thread any more; its rows stay.
+    /// Ends the older page in flight once no interest shows the thread any more; its newest rows stay.
     pub(super) fn leave_thread(&mut self, thread_id: &str) {
-        let is_shown = |spec| whole_thread(spec) == Some(thread_id);
-        if self.table.specs().any(is_shown) || self.view.transcript.thread(thread_id).is_none() {
+        self.tails.visit(thread_id);
+        if self.is_shown(thread_id) || self.view.transcript.thread(thread_id).is_none() {
             return;
         }
         let generation = self.begin_refresh();
         self.view.supersede_window(thread_id, generation);
-    }
-
-    /// Keeps the newest `rows` messages of a thread, and every message of a pinned one; returns how many it dropped.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the hot tail trims with it"))]
-    pub(super) fn trim_thread(
-        &mut self,
-        pins: &PinnedThreads,
-        thread_id: &str,
-        rows: usize,
-    ) -> usize {
-        let window = self.view.transcript.thread(thread_id);
-        if window.is_none_or(|window| window.len() <= rows) || pins.contains(thread_id) {
-            return 0;
-        }
-        let generation = self.begin_refresh();
-        let dropped = Arc::make_mut(&mut self.view.transcript).change_thread(thread_id, |window| {
-            let dropped = window.trim_front_to(rows);
-            window.supersede(generation);
-            dropped
-        });
-        self.view.sync_threads_with_older(thread_id);
-        let dropped = dropped.unwrap_or(0);
-        tracing::debug!(%thread_id, dropped, kept = rows, "oldest loaded messages dropped");
-        dropped
     }
 
     /// Reopens every live interest in a thread, for a newest page of the epoch that has just begun.
@@ -134,7 +146,9 @@ impl StateGuard<'_> {
     pub(super) fn follow_epoch(&mut self) -> bool {
         let is_new = self.sync_transcript_epoch();
         if is_new {
-            for frame in self.reload_threads() {
+            let frames = self.reload_threads();
+            self.follow_feeds();
+            for frame in frames {
                 self.send(frame);
             }
         }
@@ -152,6 +166,7 @@ impl StoreSnapshot {
         page: Page,
         changes: Option<&ThreadChanges>,
         generation: u64,
+        is_broken: bool,
     ) -> usize {
         let is_outdated = self.is_outdated(thread_id);
         let epoch = self.request_rows.epoch().cloned();
@@ -165,6 +180,11 @@ impl StoreSnapshot {
         let added = transcript.change_thread(thread_id, |window| {
             let held = window.coverage().generation;
             let merges = !is_outdated && (!page.has_more || window.meets(&page));
+            // A page without a usable row does not say where the messages after it start, unless nothing is before them.
+            let next = match page.last() {
+                Some((ordinal, _)) => Some(ordinal.saturating_add(1)),
+                None => (!page.has_more).then_some(0),
+            };
             let is_other_run;
             let added;
             if merges {
@@ -173,25 +193,26 @@ impl StoreSnapshot {
                 if removed > 0 {
                     tracing::info!(%thread_id, removed, "loaded messages are gone from the host's newest page");
                 }
-                added = added_before;
-                is_other_run = held == 0 || added > 0 || could_load != window.older().has_more;
+                is_other_run = held == 0 || added_before > 0 || could_load != window.older().has_more;
+                added = Some(added_before);
             } else {
                 let rows_dropped = window.len();
-                let next = page.last().map_or(0, |(ordinal, _)| ordinal.saturating_add(1));
                 window.replace_with(page);
-                for row in changes.map(|changes| rows_from(changes, next)).unwrap_or_default() {
-                    window.upsert(Arc::new(rid(&row.r#ref).to_owned()), row);
-                }
-                added = window.len();
+                added = None;
                 is_other_run = true;
-                tracing::info!(%thread_id, rows_dropped, rows = added, is_outdated, "newest page does not continue the loaded messages; window replaced");
+                tracing::info!(%thread_id, rows_dropped, rows = window.len(), is_outdated, "newest page does not continue the loaded messages; window replaced");
             }
-            window.set_stale(false);
+            // The window may have been evicted since the page was asked for, and these rows with it.
+            let later = changes.zip(next).map(|(changes, next)| rows_from(changes, next, is_broken));
+            for row in later.unwrap_or_default() {
+                window.upsert(Arc::new(rid(&row.r#ref).to_owned()), row);
+            }
+            window.set_stale(is_broken);
             window.set_coverage(Coverage {
                 epoch,
                 generation: if is_other_run { generation } else { held },
             });
-            added
+            added.unwrap_or(window.len())
         });
         self.sync_threads_with_older(thread_id);
         self.follow_window(thread_id);
@@ -199,8 +220,10 @@ impl StoreSnapshot {
     }
 }
 
-/// The run of live rows that starts at ordinal `next`: they arrived after the host read the page before them.
-fn rows_from(changes: &ThreadChanges, next: u64) -> Vec<Arc<v1::TranscriptItem>> {
+/// The live rows from ordinal `next` on: they arrived after the host read the page before them.
+///
+/// When changes were lost meanwhile, only the unbroken run that starts at `next` continues the page.
+fn rows_from(changes: &ThreadChanges, next: u64, is_broken: bool) -> Vec<Arc<v1::TranscriptItem>> {
     let mut rows: Vec<_> = changes
         .values()
         .filter_map(|change| match change {
@@ -209,11 +232,10 @@ fn rows_from(changes: &ThreadChanges, next: u64) -> Vec<Arc<v1::TranscriptItem>>
         })
         .collect();
     rows.sort_by_key(|row| row.ordinal);
-    let run = rows
-        .iter()
-        .zip(next..)
-        .take_while(|(row, ordinal)| row.ordinal == *ordinal)
-        .count();
-    rows.truncate(run);
+    if is_broken {
+        let run = rows.iter().zip(next..);
+        let run = run.take_while(|(row, ordinal)| row.ordinal == *ordinal);
+        rows.truncate(run.count());
+    }
     rows
 }

@@ -61,9 +61,13 @@ impl StoreSnapshot {
         let thread_id = item.thread_id.clone();
         let item = Arc::new(item);
         let applied = Some(Arc::clone(&item));
+        let mut waits_for_page = false;
         let fit = match self.transcript.thread(&thread_id) {
             Some(_) if is_loaded => Fit::Joins,
-            Some(window) => window.fit(item.ordinal, &id),
+            Some(window) => {
+                waits_for_page = !window.is_provisional();
+                window.fit(item.ordinal, &id)
+            }
             None => {
                 let newest = self
                     .thread_summaries
@@ -83,6 +87,11 @@ impl StoreSnapshot {
             }
             Fit::Before => {
                 tracing::debug!(%thread_id, item_id = %id, ordinal = item.ordinal, "transcript row before the loaded window ignored");
+                self.observe_unloaded(&thread_id, &id, &item);
+                return applied;
+            }
+            Fit::Beyond if waits_for_page => {
+                tracing::debug!(%thread_id, item_id = %id, ordinal = item.ordinal, "transcript row after missed messages left to the newest page");
                 self.observe_unloaded(&thread_id, &id, &item);
                 return applied;
             }
@@ -225,6 +234,17 @@ impl StoreSnapshot {
         self.sync_threads_with_older(thread_id);
         self.follow_window(thread_id);
         merged.unwrap_or_default()
+    }
+
+    /// Shows that the thread's rows wait for a refresh; returns whether they did not before.
+    pub(in crate::store) fn mark_thread_stale(&mut self, thread_id: &str) -> bool {
+        let window = self.transcript.thread(thread_id);
+        if window.is_none_or(|window| window.is_stale()) {
+            return false;
+        }
+        Arc::make_mut(&mut self.transcript)
+            .change_thread(thread_id, |window| window.set_stale(true));
+        true
     }
 
     pub(super) fn delete_transcript_item(&mut self, id: &str) {

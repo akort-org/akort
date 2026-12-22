@@ -145,6 +145,9 @@ pub(super) fn test_state() -> State {
         in_flight_project_reads: 0,
         short_lists: ShortLists::default(),
         page_reads: PageReads::default(),
+        tails: Default::default(),
+        feeds: Default::default(),
+        prefetch: Default::default(),
     }
 }
 

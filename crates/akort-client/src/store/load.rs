@@ -92,18 +92,7 @@ impl Inner {
                 whole_thread(&spec).map(|id| PageRead::begin(&self, &mut state, id)),
             )
         };
-        let t = &spec.target;
-        let unscoped = spec.filter.is_empty()
-            && [
-                &t.project_id,
-                &t.mission_id,
-                &t.node_id,
-                &t.thread_id,
-                &t.turn_id,
-                &t.entity_id,
-            ]
-            .iter()
-            .all(|scope| scope.is_none());
+        let unscoped = spec.is_unscoped();
         let mut read_guard = matches!(spec.collection, Collection::All | Collection::Projects)
             .then(|| ProjectReadGuard::new(self.clone()));
         let loaded = match self.fetch(&spec, generation, cut, epoch.clone()).await {
@@ -116,6 +105,7 @@ impl Inner {
                     && let Some(frame) = state.table.rebase(&interest_id)
                 {
                     tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
+                    state.follow_feeds();
                     state.send(frame);
                 }
                 return;
@@ -137,6 +127,7 @@ impl Inner {
             {
                 tracing::warn!(interest = %interest_id, %ended, "newest page is from an ended stream epoch; loading again");
                 if let Some(frame) = state.table.rebase(&interest_id) {
+                    state.follow_feeds();
                     state.send(frame);
                 }
                 return;
@@ -152,6 +143,7 @@ impl Inner {
             else {
                 return;
             };
+            state.follow_feeds();
             for row in rows {
                 match row {
                     Loaded::Change(change) => {

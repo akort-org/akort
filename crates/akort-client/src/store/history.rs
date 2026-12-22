@@ -79,7 +79,11 @@ impl OlderLoad {
             Err(_) => return Err(ClientError::Closed),
         };
         for _ in 0..max_pages {
-            let response = self.inner.client.list_transcript(self.request(&ask)).await;
+            let response = self
+                .inner
+                .client
+                .list_transcript(ask.request(&self.inner.scope, &self.thread_id))
+                .await;
             let step = match response {
                 Ok(response) => self.install(response, &ask),
                 Err(error) => return self.fail(error),
@@ -94,25 +98,6 @@ impl OlderLoad {
         self.fail(ClientError::IncompatibleProtocol(format!(
             "{max_pages} older pages held only loaded messages"
         )))
-    }
-
-    fn request(&self, ask: &Ask) -> v1::ListTranscriptRequest {
-        v1::ListTranscriptRequest {
-            window: Some(v1::Window {
-                target: Some(v1::Target {
-                    environment_id: self.inner.scope.environment_id.clone(),
-                    thread_id: Some(self.thread_id.clone()),
-                    ..Default::default()
-                }),
-                page: Some(v1::PageRequest {
-                    page_size: u32::try_from(ask.rows).unwrap_or(u32::MAX),
-                    page_token: ask.token.as_ref().map_or_else(String::new, |t| t.0.clone()),
-                }),
-                direction: Some(v1::Direction::Backward as i32),
-                ..Default::default()
-            }),
-            bounds: None,
-        }
     }
 
     fn install(

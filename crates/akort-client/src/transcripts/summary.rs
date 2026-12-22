@@ -70,21 +70,34 @@ impl ThreadSummary {
         self.line.as_ref().map(|(_, row)| row)
     }
 
-    /// Reads the facts off the thread's window; a fact it lacks stays if it comes from before the window.
+    /// Reads the facts off the thread's window; a fact from a row that is not loaded stays if it is later than those.
+    ///
+    /// Rows after a window count only while it waits for a page, because only then it can miss them.
     pub(crate) fn follow(&mut self, window: &ThreadWindow) {
         let loaded = Self::from(window);
-        let oldest = window.oldest_key();
-        let is_older = |(ordinal, id): &Key| oldest.is_some_and(|at| (*ordinal, id.as_str()) < at);
-        self.latest_at = loaded
-            .latest_at
-            .or(self.latest_at.filter(|_| oldest.is_some()));
-        self.line = loaded
-            .line
-            .or_else(|| self.line.take().filter(|(at, _)| is_older(at)));
-        self.turn = loaded
-            .turn
-            .or_else(|| self.turn.take().filter(|(at, _)| is_older(at)));
-        self.newest = loaded.newest;
+        let (oldest, newest) = (window.oldest_key(), window.newest_key());
+        let waits = window.is_stale() && !window.is_provisional();
+        let is_unloaded = |(ordinal, id): &Key| {
+            let at = (*ordinal, id.as_str());
+            oldest.is_some_and(|oldest| at < oldest)
+                || waits && newest.is_some_and(|newest| at > newest)
+        };
+        let held_at = self.latest_at.filter(|_| oldest.is_some());
+        self.latest_at = if waits {
+            loaded
+                .latest_at
+                .into_iter()
+                .chain(held_at)
+                .max_by_key(stamp)
+        } else {
+            loaded.latest_at.or(held_at)
+        };
+        let held_line = self.line.take().filter(|(at, _)| is_unloaded(at));
+        self.line = later(loaded.line, held_line);
+        let held_turn = self.turn.take().filter(|(at, _)| is_unloaded(at));
+        self.turn = later(loaded.turn, held_turn);
+        let held_newest = self.newest.take().filter(is_unloaded);
+        self.newest = loaded.newest.max(held_newest.filter(|_| waits));
     }
 
     /// Takes in a new or edited row of the thread, loaded or not.
@@ -92,7 +105,6 @@ impl ThreadSummary {
     /// An edit that empties the latest line or turn clears it: only a window knows the one before.
     pub(crate) fn observe(&mut self, id: &Arc<String>, item: &Arc<TranscriptItem>) {
         let key = (item.ordinal, Arc::clone(id));
-        let stamp = |at: &Timestamp| (at.seconds, at.nanos);
         self.latest_at = self
             .latest_at
             .into_iter()
@@ -104,6 +116,18 @@ impl ThreadSummary {
         note(&mut self.turn, &key, turn);
         self.newest = self.newest.take().max(Some(key));
     }
+}
+
+fn stamp(at: &Timestamp) -> (i64, i32) {
+    (at.seconds, at.nanos)
+}
+
+fn later<T>(a: Option<(Key, T)>, b: Option<(Key, T)>) -> Option<(Key, T)> {
+    let is_b = match (&a, &b) {
+        (Some((a, _)), Some((b, _))) => b > a,
+        (a, _) => a.is_none(),
+    };
+    if is_b { b } else { a }
 }
 
 /// Keeps the value of the later row; the same row replaces its own value, even with nothing.

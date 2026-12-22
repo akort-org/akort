@@ -1,8 +1,10 @@
 mod commands;
 mod design;
 mod efficiency;
+mod feeds;
 mod generations;
 mod helpers;
+mod hot_tail;
 mod older_pages;
 mod pins;
 mod replace;

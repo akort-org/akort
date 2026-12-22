@@ -136,7 +136,7 @@ fn a_load_of_older_messages_shows_and_ends_while_the_state_is_held() {
             next_page_token: "before".into(),
             ..Default::default()
         };
-        state.install_newest_page("thread", Vec::new(), Some(older));
+        state.install_newest_page("thread", Vec::new(), Some(older), false);
         store.inner.publish(&mut state);
     }
     let before = *store.changes().borrow();

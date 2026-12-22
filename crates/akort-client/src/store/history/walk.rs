@@ -1,5 +1,6 @@
 //! The state's side of a load of older messages: where it starts, and what each page does to the window.
 
+use crate::outbox::DeviceScope;
 use crate::store::State;
 use crate::transcripts::{LoadOlder, PageToken, ReadId};
 use crate::{ClientError, v1};
@@ -18,6 +19,36 @@ pub(in crate::store) struct Ask {
 }
 
 impl Ask {
+    pub(in crate::store) fn newest(rows: usize) -> Self {
+        Self { token: None, rows }
+    }
+
+    pub(in crate::store) fn request(
+        &self,
+        scope: &DeviceScope,
+        thread_id: &str,
+    ) -> v1::ListTranscriptRequest {
+        v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: scope.environment_id.clone(),
+                    thread_id: Some(thread_id.to_owned()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: u32::try_from(self.rows).unwrap_or(u32::MAX),
+                    page_token: self
+                        .token
+                        .as_ref()
+                        .map_or_else(String::new, |t| t.0.clone()),
+                }),
+                direction: Some(v1::Direction::Backward as i32),
+                ..Default::default()
+            }),
+            bounds: None,
+        }
+    }
+
     /// Asks for `loaded` rows that the window has and one page more.
     fn past(loaded: usize, token: Option<PageToken>) -> Self {
         Self {
@@ -72,9 +103,7 @@ impl State {
         response: v1::ListTranscriptResponse,
         ask: &Ask,
     ) -> Result<Step, ClientError> {
-        let epoch = response.at.map(|at| at.stream_epoch).unwrap_or_default();
-        let is_foreign =
-            !epoch.is_empty() && self.table.epoch().is_some_and(|known| known != epoch);
+        let is_foreign = self.is_foreign_page(response.at.as_ref());
         if is_foreign || !self.view.is_loading_older(thread_id, load) {
             tracing::debug!(%thread_id, is_foreign, "older page dropped: the window or the stream epoch is another one");
             self.end_older(thread_id, load);
@@ -85,7 +114,8 @@ impl State {
         let next = Some(info.next_page_token.clone()).filter(|token| !token.is_empty());
         let first = response.rows.iter().map(|row| row.ordinal).min();
         let added = if ask.token.is_none() {
-            self.install_newest_page(thread_id, response.rows, Some(info))
+            let is_broken = self.is_broken_read(thread_id, load);
+            self.install_newest_page(thread_id, response.rows, Some(info), is_broken)
         } else {
             self.install_older_page(thread_id, response.rows, info)
         };

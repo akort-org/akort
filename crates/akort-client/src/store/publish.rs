@@ -45,6 +45,7 @@ impl Inner {
         let mut state = self.state.lock();
         if state.view.connection != connection {
             state.view.connection = connection;
+            state.prefetch.stop();
             self.publish(&mut state);
         }
     }

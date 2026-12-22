@@ -132,6 +132,7 @@ impl State {
         self.page_reads.forget_changes();
         let generation = self.begin_refresh();
         let windows = self.view.outdate_windows(&ended, generation);
+        self.prefetch.begin_round();
         tracing::info!(%epoch, request_rows = dropped, windows, "stream epoch changed; transcript windows wait for a new page");
         true
     }

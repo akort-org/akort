@@ -107,11 +107,12 @@ fn a_trim_keeps_every_row_of_a_pinned_thread() {
     install(&mut state, messages(1..=300), false);
     let store = shadow_store();
     let pins = &store.inner.pinned_threads;
+    let mut trim = || state.trim_thread(&pins.lock(), THREAD, 200);
     let (first, second) = (store.pin_thread(THREAD), store.pin_thread(THREAD));
     drop(first);
-    assert_eq!(state.trim_thread(pins, THREAD, 200), 0, "still shown once");
+    assert_eq!(trim(), 0, "still shown once");
     drop(second);
-    assert_eq!(state.trim_thread(pins, THREAD, 200), 100);
+    assert_eq!(trim(), 100);
 }
 
 #[test]

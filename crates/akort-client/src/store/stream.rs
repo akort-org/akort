@@ -13,6 +13,7 @@ use super::scheduled::covers_scheduled_tasks;
 use super::{ConnectionState, Inner, MAX_BACKOFF_MS, OUTBOUND_CAPACITY, State};
 use crate::client::Inbound;
 use crate::sync::SyncAction;
+use crate::v1::server_frame::Frame as ServerFrame;
 use crate::{ClientError, v1};
 
 /// Most frames reduced under one state lock and published as one snapshot.
@@ -93,7 +94,9 @@ impl Inner {
             link.session
         };
         let mut state = self.state.lock();
-        for frame in state.table.reconnect() {
+        let frames = state.table.reconnect();
+        state.follow_feeds();
+        for frame in frames {
             state.send(frame);
         }
         state.view.connection = ConnectionState::Live;
@@ -115,7 +118,15 @@ impl Inner {
                 has_events |= state.follow_epoch();
             }
             for frame in frames {
-                for action in state.table.on_frame(frame) {
+                let is_turn = matches!(
+                    frame.frame,
+                    Some(ServerFrame::Ready(_) | ServerFrame::Gap(_))
+                );
+                let actions = state.table.on_frame(frame);
+                if is_turn {
+                    state.follow_feeds();
+                }
+                for action in actions {
                     match action {
                         SyncAction::LoadSnapshot {
                             interest_id,

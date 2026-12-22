@@ -27,6 +27,8 @@ pub(super) type ThreadChanges = BTreeMap<String, Missed>;
 #[derive(Debug, Default)]
 struct ThreadReads {
     in_flight: BTreeSet<ReadId>,
+    /// Those of `in_flight` during which changes were lost.
+    broken: BTreeSet<ReadId>,
     changes: ThreadChanges,
 }
 
@@ -44,6 +46,7 @@ impl PageReads {
     pub(super) fn end(&mut self, thread_id: &str, read: ReadId) {
         if let Some(thread) = self.0.get_mut(thread_id) {
             thread.in_flight.remove(&read);
+            thread.broken.remove(&read);
             if thread.in_flight.is_empty() {
                 self.0.remove(thread_id);
             }
@@ -52,6 +55,18 @@ impl PageReads {
 
     pub(super) fn changes(&self, thread_id: &str) -> Option<&ThreadChanges> {
         self.0.get(thread_id).map(|thread| &thread.changes)
+    }
+
+    /// From here on `changes` may lack some of what happened to a thread during the reads in flight.
+    pub(super) fn break_all(&mut self) {
+        for thread in self.0.values_mut() {
+            thread.broken.clone_from(&thread.in_flight);
+        }
+    }
+
+    pub(super) fn is_broken(&self, thread_id: &str, read: ReadId) -> bool {
+        let thread = self.0.get(thread_id);
+        thread.is_some_and(|thread| thread.broken.contains(&read))
     }
 
     /// Revisions of another stream epoch say nothing about its pages.
@@ -139,17 +154,29 @@ impl PageRead {
         }
     }
 
+    pub(super) fn id(&self) -> ReadId {
+        self.read
+    }
+
+    pub(super) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
     pub(super) fn finish(mut self, state: &mut State) {
         self.is_finished = true;
+        self.end(state);
+    }
+
+    fn end(&self, state: &mut State) {
         state.page_reads.end(&self.thread_id, self.read);
+        state.prefetch.end(self.read);
     }
 }
 
 impl Drop for PageRead {
     fn drop(&mut self) {
         if !self.is_finished {
-            let mut state = self.inner.state.lock();
-            state.page_reads.end(&self.thread_id, self.read);
+            self.end(&mut self.inner.state.lock());
         }
     }
 }

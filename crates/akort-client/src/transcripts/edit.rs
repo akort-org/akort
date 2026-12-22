@@ -251,7 +251,6 @@ impl ThreadWindow {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the hot tail trims with these"))]
 impl ThreadWindow {
     /// Keeps the newest `rows` rows and returns how many it dropped.
     ///
@@ -264,10 +263,38 @@ impl ThreadWindow {
     }
 
     /// Drops the oldest chunk, like `trim_front_to` but without copying a row pointer.
+    #[cfg(test)]
     pub(crate) fn drop_front_chunk(&mut self) -> usize {
         let count = self.chunks.first().map_or(0, |chunk| chunk.len());
         self.drop_front(count);
         count
+    }
+
+    /// How many of the oldest rows exceed the limits: whole chunks, and single rows of the last one.
+    ///
+    /// The newest row never counts. Only the sizes of the chunks are read, and the last chunk's keys.
+    pub(crate) fn excess(&self, max_rows: usize, max_bytes: usize) -> usize {
+        let (mut rows, mut bytes) = (self.len(), self.encoded_bytes());
+        let mut chunks = self.chunks.iter().peekable();
+        while let Some(chunk) = chunks.next() {
+            let is_last = chunks.peek().is_none();
+            if rows <= max_rows && bytes <= max_bytes {
+                break;
+            }
+            if !is_last {
+                rows -= chunk.len();
+                bytes -= chunk.encoded_bytes();
+                continue;
+            }
+            for key in chunk.keys() {
+                if rows <= 1 || rows <= max_rows && bytes <= max_bytes {
+                    break;
+                }
+                rows -= 1;
+                bytes -= key.bytes;
+            }
+        }
+        self.len() - rows
     }
 }
 
