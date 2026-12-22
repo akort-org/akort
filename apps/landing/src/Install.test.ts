@@ -137,7 +137,7 @@ describe("install tab keyboard navigation", () => {
 
   it("updates package-manager method selection through applyMethodTabKey", () => {
     const linux = getInstallTab("linux");
-    let selected: InstallMethodId = "release";
+    let selected: InstallMethodId = "curl";
     let focused: InstallMethodId | null = null;
     const preventDefault = vi.fn();
 
@@ -201,30 +201,25 @@ describe("selectFallbackTarget", () => {
 });
 
 describe("formatInstallCommands", () => {
-  it("produces clean, runnable per-OS and per-method payloads without mixed comments", () => {
+  it("produces clean, dynamic per-OS and per-method payloads without hardcoded versions", () => {
     const linux = getInstallTab("linux");
     const macos = getInstallTab("macos");
     const windows = getInstallTab("windows");
 
-    const linuxRelease = formatInstallCommands(linux, "release");
-    expect(linuxRelease).toContain("akort-0.1.0-linux-x86_64.tar.gz");
-    expect(linuxRelease).toContain("./akort-0.1.0-linux-x86_64/akort-desktop");
-    expect(linuxRelease).not.toContain("#");
-    expect(linuxRelease).not.toContain("nix run");
-    expect(linuxRelease).not.toContain("git clone");
+    const linuxCurl = formatInstallCommands(linux, "curl");
+    expect(linuxCurl).toBe("curl -fsSL https://akort.dev/install.sh | sh");
+    expect(linuxCurl).not.toContain("#");
+    expect(linuxCurl).not.toContain("0.1.0");
 
     expect(formatInstallCommands(linux, "nix")).toBe("nix run github:akort-org/akort");
     expect(formatInstallCommands(linux, "cargo")).toContain("cargo build --release");
     expect(formatInstallCommands(linux, "cargo")).not.toContain("#");
 
-    const macRelease = formatInstallCommands(macos, "release");
-    expect(macRelease).toContain("akort-0.1.0-macos-arm64.tar.gz");
-    expect(macRelease).toContain("./akort-0.1.0-macos-arm64/akort-desktop");
-    expect(macRelease).not.toContain("nix run");
+    expect(formatInstallCommands(macos, "curl")).toBe("curl -fsSL https://akort.dev/install.sh | sh");
 
-    expect(formatInstallCommands(windows, "installer")).toContain("0.1.0");
     expect(formatInstallCommands(windows, "installer")).toContain("SignPath Foundation");
-    expect(formatInstallCommands(windows, "wsl2")).toContain("cargo build --release");
+    expect(formatInstallCommands(windows, "cargo")).toContain("akort-desktop.exe");
+    expect(formatInstallCommands(windows, "cargo")).not.toContain("WSL");
     expect(getInstallMethod(windows).id).toBe("installer");
   });
 });
@@ -249,14 +244,19 @@ describe("Install section markup", () => {
     const linuxMethodTabs = [
       ...html.matchAll(/<button[^>]*id="install-method-linux-[^"]+"[^>]*>.*?<\/button>/g),
     ].map((m) => stripTags(m[0]));
-    expect(linuxMethodTabs).toEqual(["Release", "Nix", "Cargo"]);
+    expect(linuxMethodTabs).toEqual(["curl", "Nix", "Cargo"]);
+
+    const macosMethodTabs = [
+      ...html.matchAll(/<button[^>]*id="install-method-macos-[^"]+"[^>]*>.*?<\/button>/g),
+    ].map((m) => stripTags(m[0]));
+    expect(macosMethodTabs).toEqual(["curl", "Cargo"]);
 
     const windowsMethodTabs = [
       ...html.matchAll(/<button[^>]*id="install-method-windows-[^"]+"[^>]*>.*?<\/button>/g),
     ].map((m) => stripTags(m[0]));
-    expect(windowsMethodTabs).toEqual(["Installer (soon)", "WSL2"]);
+    expect(windowsMethodTabs).toEqual(["Installer (soon)", "Cargo"]);
 
-    expect(html).toContain('aria-label="Copy Linux release install commands"');
+    expect(html).toContain('aria-label="Copy Linux curl install command"');
   });
 
   it("keeps all 3 OS panels mounted and renders always-visible SignPath notice", () => {

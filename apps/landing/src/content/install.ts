@@ -1,10 +1,11 @@
+import pkg from "../../package.json";
+
 const GITHUB = "https://github.com/akort-org/akort";
 const GITHUB_RELEASES = `${GITHUB}/releases`;
-const VERSION = "0.1.0";
-const RELEASE_DOWNLOAD = `${GITHUB_RELEASES}/download/v${VERSION}`;
+const VERSION = pkg.version;
 
 export type InstallOs = "windows" | "linux" | "macos";
-export type InstallMethodId = "release" | "nix" | "cargo" | "installer" | "wsl2";
+export type InstallMethodId = "curl" | "nix" | "cargo" | "installer";
 
 export interface InstallLineCommand {
   readonly id: string;
@@ -39,7 +40,11 @@ export interface InstallNavigatorLike {
   readonly userAgent?: string | undefined;
 }
 
-const SOURCE_BUILD_LINES: readonly InstallLineCommand[] = [
+const CURL_INSTALL_LINES: readonly InstallLineCommand[] = [
+  { id: "curl", command: "curl -fsSL https://akort.dev/install.sh | sh" },
+];
+
+const UNIX_CARGO_LINES: readonly InstallLineCommand[] = [
   { id: "clone", command: "git clone https://github.com/akort-org/akort && cd akort" },
   {
     id: "build",
@@ -47,6 +52,16 @@ const SOURCE_BUILD_LINES: readonly InstallLineCommand[] = [
       "cargo build --release -p akort-daemon -p akort-shim -p akort-mcp-bridge -p akort-desktop -p akort-browser-host",
   },
   { id: "run", command: "./target/release/akort-desktop" },
+];
+
+const WINDOWS_CARGO_LINES: readonly InstallLineCommand[] = [
+  { id: "clone", command: "git clone https://github.com/akort-org/akort; cd akort" },
+  {
+    id: "build",
+    command:
+      "cargo build --release -p akort-daemon -p akort-mcp-bridge -p akort-desktop -p akort-browser-host",
+  },
+  { id: "run", command: ".\\target\\release\\akort-desktop.exe" },
 ];
 
 const NIX_LINES: readonly InstallLineCommand[] = [
@@ -64,51 +79,42 @@ export const INSTALL_TABS: readonly InstallTabSpec[] = [
         id: "installer",
         label: "Installer",
         badge: "soon",
-        commandsLabel: "Windows installer availability for Akort 0.1.0",
+        commandsLabel: `Windows installer availability for Akort ${VERSION}`,
         copyAriaLabel: "Copy Windows release URL",
         lines: [],
         notice: {
-          title: `Native Windows x86_64 builds for ${VERSION} are coming soon.`,
-          body: "Signed via SignPath Foundation on GitHub Releases. Switch to WSL2 to build and run Akort today.",
+          title: "Native Windows x86_64 installers are coming soon.",
+          body: "Signed via SignPath Foundation on GitHub Releases. Switch to Cargo to build natively on Windows today.",
         },
         footnote: "Chrome MV3 (.zip) and Firefox (.xpi) extensions ship on GitHub Releases.",
       },
       {
-        id: "wsl2",
-        label: "WSL2",
-        commandsLabel: "Install commands for Akort 0.1.0 in WSL2",
-        copyAriaLabel: "Copy WSL2 install commands",
-        lines: SOURCE_BUILD_LINES,
-        footnote: "Run inside Ubuntu or Debian WSL2 (requires Rust 1.100+ and WSLg).",
+        id: "cargo",
+        label: "Cargo",
+        commandsLabel: `Native Windows Cargo build commands for Akort ${VERSION}`,
+        copyAriaLabel: "Copy Windows Cargo build commands",
+        lines: WINDOWS_CARGO_LINES,
+        footnote: "Requires Rust 1.100+ (MSVC toolchain). akort-desktop.exe starts akortd automatically.",
       },
     ],
   },
   {
     id: "linux",
     label: "Linux",
-    defaultMethod: "release",
+    defaultMethod: "curl",
     methods: [
       {
-        id: "release",
-        label: "Release",
-        commandsLabel: "Release archive install commands for Akort 0.1.0 on Linux",
-        copyAriaLabel: "Copy Linux release install commands",
-        lines: [
-          {
-            id: "fetch",
-            command: `curl -fLO ${RELEASE_DOWNLOAD}/akort-${VERSION}-linux-x86_64.tar.gz`,
-          },
-          {
-            id: "extract",
-            command: `tar -xzf akort-${VERSION}-linux-x86_64.tar.gz && ./akort-${VERSION}-linux-x86_64/akort-desktop`,
-          },
-        ],
-        footnote: `Also available for linux-aarch64, plus Chrome (.zip) and Firefox (.xpi) on GitHub Releases.`,
+        id: "curl",
+        label: "curl",
+        commandsLabel: "Install command for Akort on Linux",
+        copyAriaLabel: "Copy Linux curl install command",
+        lines: CURL_INSTALL_LINES,
+        footnote: "Fetches the latest release for x86_64 or aarch64, verifies SHA-256, and installs into ~/.local/bin.",
       },
       {
         id: "nix",
         label: "Nix",
-        commandsLabel: "Nix install command for Akort 0.1.0 on Linux",
+        commandsLabel: "Nix install command for Akort on Linux",
         copyAriaLabel: "Copy Linux Nix command",
         lines: NIX_LINES,
         footnote: "Flake ships package, NixOS module, and devShell for x86_64 and aarch64.",
@@ -116,9 +122,9 @@ export const INSTALL_TABS: readonly InstallTabSpec[] = [
       {
         id: "cargo",
         label: "Cargo",
-        commandsLabel: "Source build commands for Akort 0.1.0 on Linux",
+        commandsLabel: "Source build commands for Akort on Linux",
         copyAriaLabel: "Copy Linux Cargo build commands",
-        lines: SOURCE_BUILD_LINES,
+        lines: UNIX_CARGO_LINES,
         footnote: "Requires Rust 1.100+ (edition 2024). akort-desktop starts akortd automatically.",
       },
     ],
@@ -126,39 +132,22 @@ export const INSTALL_TABS: readonly InstallTabSpec[] = [
   {
     id: "macos",
     label: "macOS",
-    defaultMethod: "release",
+    defaultMethod: "curl",
     methods: [
       {
-        id: "release",
-        label: "Release",
-        commandsLabel: "Release archive install commands for Akort 0.1.0 on macOS",
-        copyAriaLabel: "Copy macOS release install commands",
-        lines: [
-          {
-            id: "fetch",
-            command: `curl -fLO ${RELEASE_DOWNLOAD}/akort-${VERSION}-macos-arm64.tar.gz`,
-          },
-          {
-            id: "extract",
-            command: `tar -xzf akort-${VERSION}-macos-arm64.tar.gz && ./akort-${VERSION}-macos-arm64/akort-desktop`,
-          },
-        ],
-        footnote: `Also available for macos-x86_64, plus Chrome (.zip) and Firefox (.xpi) on GitHub Releases.`,
-      },
-      {
-        id: "nix",
-        label: "Nix",
-        commandsLabel: "Nix install command for Akort 0.1.0 on macOS",
-        copyAriaLabel: "Copy macOS Nix command",
-        lines: NIX_LINES,
-        footnote: "Flake ships package, nix-darwin module, and devShell for Apple Silicon and Intel.",
+        id: "curl",
+        label: "curl",
+        commandsLabel: "Install command for Akort on macOS",
+        copyAriaLabel: "Copy macOS curl install command",
+        lines: CURL_INSTALL_LINES,
+        footnote: "Fetches the latest release for Apple Silicon or Intel, verifies SHA-256, and installs into ~/.local/bin.",
       },
       {
         id: "cargo",
         label: "Cargo",
-        commandsLabel: "Source build commands for Akort 0.1.0 on macOS",
+        commandsLabel: "Source build commands for Akort on macOS",
         copyAriaLabel: "Copy macOS Cargo build commands",
-        lines: SOURCE_BUILD_LINES,
+        lines: UNIX_CARGO_LINES,
         footnote: "Requires Rust 1.100+ (edition 2024). akort-desktop starts akortd automatically.",
       },
     ],
@@ -185,10 +174,10 @@ export const INSTALL_COPY = {
   releasesButton: {
     label: "Releases",
     href: GITHUB_RELEASES,
-    ariaLabel: "Open Akort 0.1.0 releases on GitHub",
+    ariaLabel: "Open Akort releases on GitHub",
   },
   note: {
-    prefix: `Akort ${VERSION} is available now on `,
+    prefix: `Akort ${VERSION} binaries and browser extensions are on `,
     linkLabel: "GitHub Releases",
     href: GITHUB_RELEASES,
   },
