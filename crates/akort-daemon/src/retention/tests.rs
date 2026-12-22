@@ -174,6 +174,8 @@ impl Rig {
     /// The running total, asserted equal to a recount of every stored event.
     fn logged_bytes(&self) -> i64 {
         self.sql(|sql| {
+            // One snapshot for both, or a prune can commit in between.
+            let sql = sql.unchecked_transaction()?;
             let total: i64 =
                 sql.query_row("SELECT logged_bytes FROM event_log_usage", [], |row| {
                     row.get(0)
