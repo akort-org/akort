@@ -236,10 +236,7 @@ pub fn render_delivery_mode_pills(
             let segment = components::segment(id, label, active == mode)
                 .text_size(px(theme::size::CHROME_SMALL))
                 .debug_selector(|| format!("delivery-mode-{label}"))
-                .on_click(move |_, window, cx| {
-                    on_select(mode, window, cx);
-                    window.refresh();
-                });
+                .on_click(move |_, window, cx| on_select(mode, window, cx));
             let steers = mode == v1::SendDeliveryMode::Steer;
             if steers == steer_native && mode != v1::SendDeliveryMode::Queue {
                 segment.tooltip(components::tooltip_with_shortcut(

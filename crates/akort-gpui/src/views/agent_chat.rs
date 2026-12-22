@@ -57,7 +57,7 @@ use crate::session::{
 };
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::shortcuts;
+use crate::views::{repaint, shortcuts};
 
 use header::{agent_route_pill_in_snapshot, render_header};
 use message::{GROUP_GAP, TURN_GAP, TurnScope};
@@ -233,7 +233,9 @@ pub fn quote_active_assistant_selection(window: &mut Window, cx: &mut App) -> bo
     if !input::focus_composer_for_thread(&thread_id, window, cx) {
         crate::views::coordinator::coordinator_composer_focus_handle(cx).focus(window, cx);
     }
-    window.refresh();
+    // The composer that takes the quote can be on the other surface.
+    repaint::panel(window, cx);
+    repaint::chat(window, cx);
     true
 }
 

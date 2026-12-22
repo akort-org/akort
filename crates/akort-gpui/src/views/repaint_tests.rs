@@ -2,8 +2,13 @@ use gpui::{TestAppContext, VisualTestContext, px, size};
 
 use super::*;
 use crate::session::WindowKey;
+use crate::views::agent_chat::quote_active_assistant_selection;
+use crate::views::agent_chat::selectable_text::{
+    ActiveAssistantSelection, AssistantSelectionState,
+};
+use crate::views::coordinator::coordinator_composer_focus_handle;
 use crate::views::popout::PopoutView;
-use crate::views::scale_support::{Scale, ScaleApp, mission_id};
+use crate::views::scale_support::{Scale, ScaleApp, mission_id, thread_id};
 
 fn open(cx: &mut TestAppContext) -> ScaleApp {
     let scale = Scale {
@@ -65,4 +70,25 @@ fn a_pop_out_repaints_itself_and_is_forgotten_when_closed(cx: &mut TestAppContex
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
     assert_eq!(registered(cx), 1);
+}
+
+#[gpui::test]
+fn a_quote_repaints_both_conversations_and_nothing_else(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.vcx.update(|window, cx| {
+        coordinator_composer_focus_handle(cx).focus(window, cx);
+        cx.default_global::<AssistantSelectionState>().active = Some(ActiveAssistantSelection {
+            thread_id: thread_id(0),
+            source_item_id: "m-1".to_owned(),
+            block_id: "0".to_owned(),
+            full_text: "quoted".to_owned(),
+            anchor_offset: 0,
+            head_offset: 6,
+            dragging: false,
+        });
+    });
+    app.take_counts();
+    let quoted = app.vcx.update(quote_active_assistant_selection);
+    assert!(quoted);
+    assert_eq!(app.take_counts().renders, [0, 0, 1, 1, 0, 0]);
 }
