@@ -59,6 +59,13 @@ impl Step {
         assert!((1..=VISIBLE_AND_OVERDRAW).contains(&built), "{built} built");
     }
 
+    /// The agent chat builds what is near the screen and reads no other row, at any size.
+    fn assert_agent_chat_is_bounded(&self) {
+        let Rows { built, visited } = self.counts.rows(Surface::AgentChat);
+        assert!((1..=VISIBLE_AND_OVERDRAW).contains(&built), "{built} built");
+        assert_eq!(visited, 0);
+    }
+
     fn visited(&self, surface: Surface) -> usize {
         self.counts.rows(surface).visited
     }
@@ -255,18 +262,16 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
     });
     let chat = report.step("agent chat opened");
     chat.assert_one_frame(EVERY_REGION_ONCE);
-    // TARGET rows built <= visible + overdraw, and the same rows visited at 1k and 100k.
-    let newest_sixty = Rows {
-        built: 60,
-        visited: total,
-    };
-    assert_eq!(chat.counts.rows(Surface::AgentChat), newest_sixty);
+    chat.assert_agent_chat_is_bounded();
 
     let delta = report.put_row("agent chat, delta", 0, rows - 1, "A longer streamed answer");
     delta.assert_one_frame(ROW_READERS);
     delta.assert_sidebar_untouched();
-    // TARGET one delta: <= 64 rows visited, 0 rows of other threads touched.
-    assert_eq!(delta.counts.rows(Surface::AgentChat), newest_sixty);
+    delta.assert_agent_chat_is_bounded();
+
+    let appended = report.put_row("agent chat, append", 0, rows, "One more row");
+    appended.assert_one_frame(ROW_READERS);
+    appended.assert_agent_chat_is_bounded();
 
     report
         .app

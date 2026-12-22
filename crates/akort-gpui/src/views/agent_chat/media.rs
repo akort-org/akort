@@ -20,6 +20,7 @@ use super::decode::{
     SupportedImageFormat, max_bytes_for_format,
 };
 use super::overlays::{self, MediaPreviewItem};
+use super::row_height::RowRef;
 use super::sanitize::{self, InertHtmlResult, MAX_HTML_BYTES};
 
 pub const MAX_CACHED_MEDIA_ENTRIES: usize = 64;
@@ -1243,6 +1244,7 @@ pub fn render_item_attachments_for_window(
                 item,
                 attachment,
                 format!("att-{item_key}-{}", attachment.id),
+                Some(RowRef::new(&target.thread_id, item_key)),
                 bump,
                 cx,
             ));

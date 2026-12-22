@@ -14,17 +14,18 @@ pub mod links;
 pub mod media;
 pub(crate) mod message;
 pub(crate) mod older_notice;
+pub(crate) mod on_screen;
 pub(crate) mod outgoing_row;
 pub mod overlays;
 pub(crate) mod queue;
 pub mod rich_text;
+mod row_height;
 pub(crate) mod rows;
 pub mod sanitize;
 mod scroll;
 pub mod selectable_text;
 mod transcript;
 mod verification;
-mod window;
 
 pub(crate) use handoff::{render_handoff_divider, render_handoff_divider_concise};
 pub(crate) use header::{StopButtonSpec, stop_spec_for_session};
@@ -44,8 +45,8 @@ pub(crate) use scroll::{
 };
 pub(crate) use transcript::format_timestamp;
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
 
 use akort_client::{QueueEdit, QueueEntry, StoreSnapshot};
@@ -70,7 +71,6 @@ use header::{agent_route_pill_in_snapshot, render_header};
 use message::{GROUP_GAP, TURN_GAP, TurnScope};
 use queue::{render_queue_strip, render_status_banner};
 use transcript::render_transcript;
-use window::cached_thread_transcript_keys;
 
 const CONTENT_MAX_W: f32 = 760.0;
 
@@ -182,10 +182,7 @@ pub fn render_agent_chat_for_window(
         cx,
     );
 
-    let item_keys = cached_thread_transcript_keys(&session.snapshot, &target.thread_id, cx);
-    let transcript = render_transcript(
-        session, target, agent, &item_keys, compact, bump, window_id, cx,
-    );
+    let transcript = render_transcript(session, target, presentation, compact, bump, window_id, cx);
 
     let queue_entries = session.snapshot.queue_view(&target.thread_id);
     let pad_x = if compact { 12.0 } else { 18.0 };
@@ -267,5 +264,11 @@ pub fn render_agent_chat_for_window(
         .into_any_element()
 }
 
+#[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
+mod reader_tests;
+#[cfg(test)]
+mod test_chat;
 #[cfg(test)]
 mod tests;

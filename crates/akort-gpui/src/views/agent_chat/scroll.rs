@@ -28,14 +28,6 @@ impl ThreadScrollEntry {
     }
 }
 
-/// Items added since the last sync while the reader is away from the end; the window must keep them all.
-pub(super) fn items_added_while_reading(key: &str, item_count: usize, cx: &App) -> usize {
-    cx.try_global::<TranscriptScrollState>()
-        .and_then(|state| state.entries.get(key))
-        .filter(|entry| !entry.is_at_end())
-        .map_or(0, |entry| item_count.saturating_sub(entry.last_item_count))
-}
-
 /// Pins the next layout to the end unless the reader scrolled away or `jump_to` names a child to show.
 pub(crate) fn sync_transcript_scroll(
     key: &str,

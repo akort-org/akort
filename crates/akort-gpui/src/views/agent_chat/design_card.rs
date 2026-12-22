@@ -18,9 +18,8 @@ use crate::views::design_inspector::state::canonical_expected_sha256;
 use crate::views::design_inspector::steer::collect_artifact_bytes;
 
 mod render;
-pub use render::{
-    render_attachment_design_card, render_inert_design_card, render_inline_design_card,
-};
+pub use render::render_inert_design_card;
+pub(crate) use render::{render_attachment_design_card, render_inline_design_card};
 
 pub const MAX_CACHED_DESIGN_CARDS: usize = 48;
 pub const MAX_CONCURRENT_DESIGN_CARD_LOADS: usize = 4;

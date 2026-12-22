@@ -2,35 +2,10 @@ use gpui::AssetSource;
 use std::collections::BTreeMap;
 
 use super::header::*;
-use super::window::*;
 use super::*;
 use crate::views::agent_chat::input::{focus_handle_for_test, tracked_composer_count_for_test};
 
 mod handoff_divider;
-
-fn make_item(
-    id: &str,
-    thread_id: &str,
-    ordinal: u64,
-    body: v1::transcript_item::Body,
-) -> v1::TranscriptItem {
-    v1::TranscriptItem {
-        r#ref: Some(v1::Ref {
-            kind: "transcript_item".to_owned(),
-            id: id.to_owned(),
-            revision: 1,
-            environment_id: "env-local".to_owned(),
-        }),
-        thread_id: thread_id.to_owned(),
-        turn_id: format!("turn-{ordinal:02}"),
-        wave_id: "wave-03".to_owned(),
-        ordinal,
-        occurred_at: None,
-        body: Some(body),
-        attachments: Vec::new(),
-        citations: Vec::new(),
-    }
-}
 
 fn make_agent(id: &str, role_key: &str, child_count: u64) -> v1::Agent {
     v1::Agent {
@@ -52,91 +27,6 @@ fn make_agent(id: &str, role_key: &str, child_count: u64) -> v1::Agent {
         wave_id: None,
         execution_environment_id: "env-local".to_owned(),
     }
-}
-
-#[test]
-fn transcript_items_order_ascending_by_ordinal_for_target_thread_and_handle_empty() {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "ti-z-late".to_owned(),
-        make_item(
-            "ti-z-late",
-            "thread-map-view",
-            3,
-            v1::transcript_item::Body::Text(v1::TextSegment {
-                author_id: "agent-map-view".to_owned(),
-                text: "Third message".to_owned(),
-                continuation_ref: None,
-                ..Default::default()
-            }),
-        ),
-    );
-    map.insert(
-        "ti-a-first".to_owned(),
-        make_item(
-            "ti-a-first",
-            "thread-map-view",
-            1,
-            v1::transcript_item::Body::Text(v1::TextSegment {
-                author_id: "agent-coordinator".to_owned(),
-                text: "First prompt".to_owned(),
-                continuation_ref: None,
-                ..Default::default()
-            }),
-        ),
-    );
-    map.insert(
-        "ti-m-tool".to_owned(),
-        make_item(
-            "ti-m-tool",
-            "thread-map-view",
-            2,
-            v1::transcript_item::Body::Tool(v1::ToolSummary {
-                tool_key: "edit_file".to_owned(),
-                summary: "Patched src/map/renderer.rs".to_owned(),
-                outcome: Some(v1::ToolOutcome::Succeeded as i32),
-                detail_ref: None,
-            }),
-        ),
-    );
-    map.insert(
-        "ti-other-thread".to_owned(),
-        make_item(
-            "ti-other-thread",
-            "thread-events",
-            1,
-            v1::transcript_item::Body::Text(v1::TextSegment {
-                author_id: "agent-events".to_owned(),
-                text: "Unrelated thread".to_owned(),
-                continuation_ref: None,
-                ..Default::default()
-            }),
-        ),
-    );
-
-    let snapshot = StoreSnapshot {
-        transcript: Arc::new(map.into()),
-        ..StoreSnapshot::default()
-    };
-
-    let ordered = ordered_thread_transcript(&snapshot, "thread-map-view");
-    let ordinals: Vec<u64> = ordered.iter().map(|i| i.ordinal).collect();
-    assert_eq!(ordinals, vec![1, 2, 3]);
-    assert!(matches!(
-        ordered[0].body,
-        Some(v1::transcript_item::Body::Text(_))
-    ));
-    assert!(matches!(
-        ordered[1].body,
-        Some(v1::transcript_item::Body::Tool(_))
-    ));
-    assert!(matches!(
-        ordered[2].body,
-        Some(v1::transcript_item::Body::Text(_))
-    ));
-
-    let empty = ordered_thread_transcript(&snapshot, "thread-empty");
-    assert!(empty.is_empty());
 }
 
 #[test]
@@ -264,79 +154,6 @@ fn stop_spec_for_session_reflects_watcher_override_for_header_and_composer(
     });
 }
 
-#[gpui::test]
-fn transcript_cache_hits_on_unchanged_transcript_and_invalidates_on_addition(
-    cx: &mut gpui::TestAppContext,
-) {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "ti-2".to_owned(),
-        make_item(
-            "ti-2",
-            "thread-a",
-            2,
-            v1::transcript_item::Body::Text(v1::TextSegment {
-                author_id: "agent-a".to_owned(),
-                text: "Second".to_owned(),
-                continuation_ref: None,
-                ..Default::default()
-            }),
-        ),
-    );
-    map.insert(
-        "ti-1".to_owned(),
-        make_item(
-            "ti-1",
-            "thread-a",
-            1,
-            v1::transcript_item::Body::Text(v1::TextSegment {
-                author_id: "owner".to_owned(),
-                text: "First".to_owned(),
-                continuation_ref: None,
-                ..Default::default()
-            }),
-        ),
-    );
-    let mut snapshot = StoreSnapshot {
-        revision: 1,
-        transcript: Arc::new(map.into()),
-        ..StoreSnapshot::default()
-    };
-
-    cx.update(|cx| {
-        let first = cached_thread_transcript_keys(&snapshot, "thread-a", cx);
-        assert_eq!(first.as_slice(), ["ti-1", "ti-2"]);
-        assert_eq!(cx.global::<TranscriptCacheState>().rebuild_count, 1);
-
-        let mut after_keystroke = snapshot.clone();
-        after_keystroke.revision += 1;
-        Arc::make_mut(&mut after_keystroke.drafts)
-            .insert("thread-a".to_owned(), "typing".to_owned());
-        let second = cached_thread_transcript_keys(&after_keystroke, "thread-a", cx);
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(cx.global::<TranscriptCacheState>().rebuild_count, 1);
-
-        Arc::make_mut(&mut snapshot.transcript).insert(
-            "ti-3".to_owned(),
-            make_item(
-                "ti-3",
-                "thread-a",
-                3,
-                v1::transcript_item::Body::Text(v1::TextSegment {
-                    author_id: "agent-a".to_owned(),
-                    text: "Third".to_owned(),
-                    continuation_ref: None,
-                    ..Default::default()
-                }),
-            ),
-        );
-        let third = cached_thread_transcript_keys(&snapshot, "thread-a", cx);
-        assert_eq!(third.as_slice(), ["ti-1", "ti-2", "ti-3"]);
-        assert!(!Arc::ptr_eq(&first, &third));
-        assert_eq!(cx.global::<TranscriptCacheState>().rebuild_count, 2);
-    });
-}
-
 #[test]
 fn detached_header_omits_duplicate_return_and_inline_nav_buttons() {
     let inline = header_nav_visibility(AgentPresentation::Inline);
@@ -348,54 +165,6 @@ fn detached_header_omits_duplicate_return_and_inline_nav_buttons() {
     assert!(!detached.show_back_to_tree);
     assert!(!detached.show_pop_out);
     assert!(!detached.show_return_to_main);
-}
-
-#[test]
-fn bounded_transcript_window_slices_tail_and_reports_hidden_count() {
-    let short: Vec<usize> = (1..=12).collect();
-    let w_short = slice_transcript_tail(&short, DEFAULT_VISIBLE_ITEMS);
-    assert_eq!(w_short.visible, &short[..]);
-    assert_eq!(w_short.hidden_count, 0);
-    assert_eq!(w_short.start_index, 0);
-
-    let long: Vec<usize> = (1..=150).collect();
-    let w_default = slice_transcript_tail(&long, DEFAULT_VISIBLE_ITEMS);
-    assert_eq!(w_default.visible.len(), 60);
-    assert_eq!(w_default.visible.first().copied(), Some(91));
-    assert_eq!(w_default.visible.last().copied(), Some(150));
-    assert_eq!(w_default.hidden_count, 90);
-    assert_eq!(w_default.start_index, 90);
-    assert_eq!(
-        earlier_items_label(w_default.hidden_count),
-        "Show 90 earlier items"
-    );
-
-    let w_expanded = slice_transcript_tail(&long, DEFAULT_VISIBLE_ITEMS + VISIBLE_ITEMS_STEP);
-    assert_eq!(w_expanded.visible.len(), 120);
-    assert_eq!(w_expanded.visible.first().copied(), Some(31));
-    assert_eq!(w_expanded.hidden_count, 30);
-    assert_eq!(w_expanded.start_index, 30);
-
-    let w_full = slice_transcript_tail(&long, DEFAULT_VISIBLE_ITEMS + 2 * VISIBLE_ITEMS_STEP);
-    assert_eq!(w_full.visible.len(), 150);
-    assert_eq!(w_full.hidden_count, 0);
-    assert_eq!(w_full.start_index, 0);
-    assert_eq!(earlier_items_label(1), "Show 1 earlier item");
-}
-
-#[gpui::test]
-fn transcript_window_state_expands_independently_per_thread(cx: &mut gpui::TestAppContext) {
-    cx.update(|cx| {
-        assert_eq!(visible_limit_for("thread-a", cx), DEFAULT_VISIBLE_ITEMS);
-        assert_eq!(visible_limit_for("thread-b", cx), DEFAULT_VISIBLE_ITEMS);
-
-        assert_eq!(expand_visible_limit("thread-a", cx), 120);
-        assert_eq!(visible_limit_for("thread-a", cx), 120);
-        assert_eq!(visible_limit_for("thread-b", cx), DEFAULT_VISIBLE_ITEMS);
-
-        assert_eq!(expand_visible_limit("thread-a", cx), 180);
-        assert_eq!(visible_limit_for("thread-a", cx), 180);
-    });
 }
 
 #[gpui::test]

@@ -20,6 +20,7 @@ use crate::session::{
 };
 use crate::theme;
 use crate::v1;
+use crate::views::chat_view::registry::{self, Surface};
 use crate::views::prs::PrInteractionTarget;
 use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
 use crate::views::{agent_chat, grid, overlays, placed, plan, prs, repaint, tree};
@@ -140,6 +141,7 @@ impl PopoutView {
         repaint::register(window_id, surfaces, cx);
         cx.on_release(move |view, cx| {
             repaint::unregister(window_id, surfaces, cx);
+            registry::close(Surface::Popout, window_id, cx);
             view.store.close_interest(&view.tree_interest_id);
             if matches!(view.key.surface, PopoutSurface::Grid) {
                 view.session

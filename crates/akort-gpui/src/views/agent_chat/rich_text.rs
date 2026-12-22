@@ -23,6 +23,7 @@ use super::link_open;
 use super::links;
 use super::media;
 use super::overlays;
+use super::row_height::RowRef;
 use super::sanitize::{self, InertHtmlResult, SanitizeViolation};
 use super::selectable_text;
 
@@ -43,6 +44,12 @@ struct LiveScope<'a> {
     root: Option<PathBuf>,
     window_id: Option<WindowId>,
     row: Option<BodyRow<'a>>,
+}
+
+impl LiveScope<'_> {
+    fn row_ref(&self) -> Option<RowRef> {
+        self.row.map(|row| RowRef::new(row.thread_id, row.item_key))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1228,6 +1235,7 @@ fn render_paragraph(
             &live.entity,
             live.target,
             card_key,
+            live.row_ref(),
             &source,
             bump,
             cx,
@@ -2069,6 +2077,7 @@ fn render_prepared_block(
                 &live.entity,
                 live.target,
                 format!("fence-{message_key}-{block_idx}"),
+                live.row_ref(),
                 src,
                 bump,
                 cx,

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use gpui::{
     Global, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, StyledText, TextLayout,
-    Window, fill, point, px, size,
+    Window, canvas, fill, point, px, size,
 };
 
 use crate::components;
@@ -133,10 +134,6 @@ fn select_in(
         .map(row_of);
     if let Some((held, old)) = held.filter(|(_, old)| changes_pill(old)) {
         held.read(cx).remeasure_row(&row_of(&old));
-        if held != *view {
-            // It can be in another window, which nothing else redraws.
-            cx.refresh_windows();
-        }
     }
     registry::select(view, selection, cx);
     if let Some(row) = next_row {
@@ -345,6 +342,46 @@ fn end_drag(
     selection.dragging = false;
     select_in(view, (!click).then_some(selection), cx);
     offset
+}
+
+/// Carries on a drag whose text was scrolled away: its row is not drawn, so nothing else hears the mouse.
+pub(crate) fn track_drag(view: Entity<ChatView>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, (), window, _| {
+            let current = window.current_view();
+            let moved = view.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, ph, _, cx| {
+                if ph != DispatchPhase::Bubble {
+                    return;
+                }
+                let Some(mut selection) = dragged(Some(&moved), cx) else {
+                    return;
+                };
+                let head = match moved.read(cx).side_of_row(&row_of(&selection)) {
+                    Some(Ordering::Less) => selection.full_text.len(),
+                    Some(Ordering::Greater) => 0,
+                    Some(Ordering::Equal) | None => return,
+                };
+                if selection.head_offset != head {
+                    selection.head_offset = head;
+                    select_in(Some(&moved), Some(selection), cx);
+                    cx.notify(current);
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, ph, _, cx| {
+                if ph == DispatchPhase::Bubble
+                    && ev.button == MouseButton::Left
+                    && let Some(selection) = dragged(Some(&view), cx)
+                {
+                    end_drag(Some(&view), selection, cx);
+                    cx.notify(current);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 fn paint_selection_quads(text_layout: &TextLayout, range: Range<usize>, window: &mut Window) {

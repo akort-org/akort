@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
 use akort_client::OlderState;
-use gpui::{Context, Entity, Render, TestAppContext, VisualTestContext, Window, px, size};
+use gpui::{
+    Context, Entity, PlatformInput, Render, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, Window, point, px, size,
+};
 
 use super::*;
 use crate::layout::compute_layout;
 use crate::session::{AgentPresentation, AgentTarget, DesktopSession};
 use crate::v1;
 use crate::views::agent_chat::render_agent_chat_for_window;
-use crate::views::agent_chat::window::{DEFAULT_VISIBLE_ITEMS, expand_visible_limit};
 use crate::views::coordinator::render_coordinator;
 use crate::views::test_support::test_session;
 
@@ -103,20 +105,38 @@ fn open(coordinator: bool, cx: &mut TestAppContext) -> (Entity<Host>, VisualTest
 }
 
 #[gpui::test]
-fn the_chat_says_so_only_when_older_messages_exist_and_all_loaded_ones_show(
+fn the_chat_says_so_above_the_oldest_loaded_message_and_only_when_older_ones_exist(
     cx: &mut TestAppContext,
 ) {
     let (host, mut vcx) = open(false, cx);
     assert!(!show(&host, 3, false, &mut vcx));
     assert!(show(&host, 3, true, &mut vcx));
 
-    let more = DEFAULT_VISIBLE_ITEMS + 1;
     assert!(
-        !show(&host, more, true, &mut vcx),
-        "loaded items are hidden"
+        !show(&host, 61, true, &mut vcx),
+        "the end of the thread is on screen"
     );
-    vcx.update(|_, cx| expand_visible_limit(THREAD, cx));
-    assert!(show(&host, more, true, &mut vcx));
+    let bounds = vcx
+        .debug_bounds("agent-chat-transcript")
+        .expect("the chat is drawn");
+    for _ in 0..40 {
+        vcx.update(|window, cx| {
+            let wheel = ScrollEvent {
+                position: bounds.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(500.0))),
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::Scroll(wheel), cx);
+        });
+        vcx.run_until_parked();
+    }
+    let notice = vcx
+        .debug_bounds("older-messages-not-loaded")
+        .expect("above the oldest loaded message");
+    let oldest = vcx
+        .debug_bounds("agent-chat-row-item-0")
+        .expect("the oldest loaded message");
+    assert!(notice.bottom() <= oldest.top());
 }
 
 #[gpui::test]

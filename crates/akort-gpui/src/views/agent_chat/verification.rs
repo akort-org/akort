@@ -96,6 +96,10 @@ fn summarize(snapshot: &StoreSnapshot, agent_id: &str) -> Option<Verification> {
     })
 }
 
+pub(super) fn has_card(snapshot: &StoreSnapshot, agent_id: &str) -> bool {
+    summarize(snapshot, agent_id).is_some()
+}
+
 fn checks_pill(checks: &PrChecksSummary) -> Option<(String, Tone)> {
     if checks.total == 0 {
         return None;
