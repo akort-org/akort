@@ -11,11 +11,17 @@ use crate::favicon_cache::{FaviconCache, favicon_cache_key};
 use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
-use crate::session::{DesktopSession, ThreadLaunch, resolve_agent_route_view};
+use crate::session::{DesktopSession, ThreadLaunch};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, radius};
-use crate::v1;
 use crate::views::shortcuts::shift_chord;
+
+mod choices;
+mod drafts;
+
+use drafts::{ThreadDraft, keep_failed_draft};
+
+pub(crate) use choices::{available_environments, available_starting_routes, available_worktrees};
 
 use super::folder_picker;
 pub use super::folder_picker::{ProjectChoice, available_projects};
@@ -37,68 +43,12 @@ pub(super) struct NewThreadState {
     pub(super) error: Option<String>,
     pub(super) open_gen: u64,
     pub(super) sub: Option<(EntityId, Subscription)>,
-    /// A launch that failed after its popover closed; the next popover starts from it.
-    failed_draft: Option<ThreadDraft>,
-}
-
-#[derive(Clone)]
-struct ThreadDraft {
-    prompt: String,
-    project_id: Option<String>,
-    worktree_index: usize,
-    env_index: usize,
-    route_index: usize,
-    folders: Vec<String>,
-}
-
-impl NewThreadState {
-    fn select(&mut self, draft: ThreadDraft) {
-        self.selected_project_id = draft.project_id;
-        self.worktree_index = draft.worktree_index;
-        self.env_index = draft.env_index;
-        self.route_index = draft.route_index;
-        self.selected_folders = draft.folders;
-        self.error = None;
-    }
-}
-
-/// Puts a failed draft back: into a blank open popover, else into the next one opened.
-fn keep_failed_draft(draft: ThreadDraft, cx: &mut Context<DesktopSession>) {
-    let session_id = cx.entity_id();
-    let input = new_thread_input(cx);
-    let blank = input.read(cx).text().trim().is_empty();
-    let prompt = draft.prompt.clone();
-    let store = cx.default_global::<OverlayUiStore>();
-    let state = &mut store.sessions.entry(session_id).or_default().new_thread;
-    if state.was_open && blank {
-        state.select(draft);
-        input.update(cx, |i, cx| i.sync_external(&prompt, cx));
-    } else {
-        state.failed_draft = Some(draft);
-    }
-    cx.notify();
+    /// Launches that failed after their popover closed; each waits for a form of its own project.
+    failed_drafts: Vec<ThreadDraft>,
 }
 
 pub(crate) fn should_clear_new_thread_prompt(current_prompt: &str, submitted_prompt: &str) -> bool {
     current_prompt == submitted_prompt
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorktreeChoice {
-    pub(crate) label: String,
-    pub(crate) policy: v1::WorktreePolicy,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EnvChoice {
-    pub(crate) id: String,
-    pub(crate) label: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StartingRouteChoice {
-    pub(crate) label: String,
-    pub(crate) route: Option<v1::RouteTarget>,
 }
 
 pub fn selected_new_thread_project_id(
@@ -151,163 +101,6 @@ pub fn toggle_new_thread_folder(folder_path: &str, cx: &mut Context<DesktopSessi
     folder_picker::toggle_folder_selection(&mut st.selected_folders, folder_path);
     st.error = None;
     cx.notify();
-}
-
-pub(crate) fn available_worktrees(_session: &DesktopSession) -> Vec<WorktreeChoice> {
-    vec![
-        WorktreeChoice {
-            label: "New worktree".to_owned(),
-            policy: v1::WorktreePolicy::IsolatedPerLane,
-        },
-        WorktreeChoice {
-            label: "Current branch".to_owned(),
-            policy: v1::WorktreePolicy::SharedCheckout,
-        },
-    ]
-}
-
-pub(crate) fn available_environments(session: &DesktopSession) -> Vec<EnvChoice> {
-    vec![EnvChoice {
-        id: session.snapshot.environment_id.clone(),
-        label: "Local".to_owned(),
-    }]
-}
-
-fn has_active_healthy_account(session: &DesktopSession, harness_key: &str) -> bool {
-    session.snapshot.accounts.values().any(|acc| {
-        acc.harness_key == harness_key
-            && acc.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
-            && acc.health == Some(v1::AccountHealth::Healthy as i32)
-    })
-}
-
-fn pool_for_harness<'a>(session: &'a DesktopSession, harness_key: &str) -> Option<&'a str> {
-    session
-        .snapshot
-        .pools
-        .values()
-        .find(|p| p.harness_key == harness_key)
-        .map(|p| p.pool_key.as_str())
-        .filter(|k| !k.is_empty())
-}
-
-pub(crate) fn available_starting_routes(
-    session: &DesktopSession,
-    selected_env_id: &str,
-) -> Vec<StartingRouteChoice> {
-    let coord_route = session
-        .coordinator_agent_id()
-        .map(|id| resolve_agent_route_view(&session.snapshot, &id))
-        .filter(|view| !view.harness_key.is_empty() && !view.model_key.is_empty());
-
-    let mut connected_models: Vec<&v1::Model> = session
-        .snapshot
-        .models
-        .values()
-        .filter(|model| {
-            session
-                .snapshot
-                .harnesses
-                .get(&model.harness_key)
-                .is_some_and(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
-                && pool_for_harness(session, &model.harness_key).is_some()
-                && has_active_healthy_account(session, &model.harness_key)
-        })
-        .collect();
-    connected_models.sort_by(|a, b| {
-        a.harness_key
-            .cmp(&b.harness_key)
-            .then_with(|| a.label.cmp(&b.label))
-            .then_with(|| a.model_key.cmp(&b.model_key))
-    });
-
-    let build_target = |model: &v1::Model| -> Option<v1::RouteTarget> {
-        let pool_key = pool_for_harness(session, &model.harness_key)?;
-        let local_env = session.snapshot.environment_id.as_str();
-        let remote_gpu_model = !model.host_environment_id.is_empty()
-            && model.host_environment_id != local_env
-            && model.host_environment_id != selected_env_id;
-        let (environment_id, exec_mode) = if remote_gpu_model {
-            (
-                model.host_environment_id.clone(),
-                v1::RouteExecutionMode::RemoteInferenceLocalExecution,
-            )
-        } else {
-            let env = if !selected_env_id.is_empty() {
-                selected_env_id.to_owned()
-            } else if !model.host_environment_id.is_empty() {
-                model.host_environment_id.clone()
-            } else {
-                local_env.to_owned()
-            };
-            (env, v1::RouteExecutionMode::LocalExecution)
-        };
-        Some(v1::RouteTarget {
-            environment_id,
-            harness_key: model.harness_key.clone(),
-            model_key: model.model_key.clone(),
-            pool_key: pool_key.to_owned(),
-            effort_key: None,
-            execution_mode: Some(exec_mode as i32),
-        })
-    };
-
-    let default_model = coord_route
-        .as_ref()
-        .and_then(|view| {
-            connected_models
-                .iter()
-                .copied()
-                .find(|m| m.harness_key == view.harness_key && m.model_key == view.model_key)
-        })
-        .or_else(|| connected_models.first().copied());
-
-    let mut choices = Vec::new();
-    if let Some(primary) = default_model {
-        let model_label = if primary.label.is_empty() {
-            primary.model_key.as_str()
-        } else {
-            primary.label.as_str()
-        };
-        choices.push(StartingRouteChoice {
-            label: format!("Default · {model_label}"),
-            route: build_target(primary),
-        });
-    } else {
-        let fallback_label = coord_route
-            .as_ref()
-            .map(|r| format!("Default · {}", r.display_pill))
-            .unwrap_or_else(|| "Default route".to_owned());
-        choices.push(StartingRouteChoice {
-            label: fallback_label,
-            route: None,
-        });
-    }
-
-    for model in connected_models {
-        if default_model
-            .is_some_and(|d| d.harness_key == model.harness_key && d.model_key == model.model_key)
-        {
-            continue;
-        }
-        let model_label = if model.label.is_empty() {
-            model.model_key.as_str()
-        } else {
-            model.label.as_str()
-        };
-        let harness_label = session
-            .snapshot
-            .harnesses
-            .get(&model.harness_key)
-            .map(|h| h.label.as_str())
-            .filter(|l| !l.is_empty())
-            .unwrap_or(model.harness_key.as_str());
-        choices.push(StartingRouteChoice {
-            label: format!("{model_label} · {harness_label}"),
-            route: build_target(model),
-        });
-    }
-    choices
 }
 
 fn new_thread_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
@@ -396,8 +189,7 @@ pub(super) fn sync_new_thread_lifecycle(
                     .entry(session_id)
                     .or_default()
                     .new_thread
-                    .failed_draft
-                    .take_if(|draft| requested_id.is_none() || draft.project_id == requested_id)
+                    .take_failed_draft(requested_id.as_deref())
             })
             .flatten();
         if opening {

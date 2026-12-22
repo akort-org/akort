@@ -5,6 +5,10 @@ use gpui::{Div, Stateful};
 use super::*;
 use crate::theme::radius;
 
+mod removal;
+
+pub(crate) use removal::{is_confirming_removal, removal_confirmation, remove_button};
+
 /// Docks onto the composer's top edge, slightly narrower than the card below it.
 pub(crate) fn queue_strip() -> Div {
     div()
@@ -116,17 +120,23 @@ pub(super) fn render_queue_strip(
         } else if entry.held {
             format!("{base_label} · held")
         } else {
-            base_label.clone()
+            base_label
         };
         let mut row = queue_row(idx, label, entry.held || entry.tentative, bump);
 
-        if !entry.tentative {
+        if !entry.tentative && is_confirming_removal(&entry.item_id, cx) {
+            row = row.child(removal_confirmation(
+                "agent-chat-q",
+                idx,
+                &entry.item_id,
+                bump,
+                cx,
+            ));
+        } else if !entry.tentative {
             let hold_id = entry.item_id.clone();
             let next_held = !entry.held;
             let steer_target = target.clone();
             let steer_item_id = entry.item_id.clone();
-            let rm_id = entry.item_id.clone();
-            let rm_thread_id = target.thread_id.clone();
             row = row.child(
                 div()
                     .flex_none()
@@ -152,17 +162,7 @@ pub(super) fn render_queue_strip(
                                 s.steer_queue_item(&steer_target, &steer_item_id, cx);
                             })),
                     )
-                    .child(
-                        queue_icon_action(format!("agent-chat-q-rm-{idx}"), "x", "Remove")
-                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                                s.remove_queue_item(
-                                    rm_thread_id.clone(),
-                                    &rm_id,
-                                    base_label.clone(),
-                                    cx,
-                                );
-                            })),
-                    ),
+                    .child(remove_button("agent-chat-q", idx, &entry.item_id, cx)),
             );
         }
         rows = rows.child(row);

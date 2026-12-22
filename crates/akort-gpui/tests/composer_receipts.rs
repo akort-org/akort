@@ -13,7 +13,7 @@ use akort_client::shadow::atlas::{
     AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_PR_WATCH, THREAD_COORDINATOR,
 };
 use akort_client::{SendOptions, ShadowControls};
-use akort_gpui::session::{AgentAction, AgentTarget, DesktopSession, PanelTab, ToastUndoAction};
+use akort_gpui::session::{AgentAction, AgentTarget, PanelTab};
 use akort_gpui::text_input::{self, TextInputConfig};
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
 use akort_gpui::views::agent_chat::{citations, stage_pasted_image, staged_attachments};
@@ -418,42 +418,80 @@ fn a_failed_queue_edit_keeps_the_editor_and_its_text(cx: &mut TestAppContext) {
     );
 }
 
-fn undo_offers(s: &DesktopSession) -> usize {
-    s.toasts
-        .iter()
-        .filter(|t| matches!(t.undo, Some(ToastUndoAction::RestoreQueueItem { .. })))
-        .count()
-}
-
 #[gpui::test]
-fn undo_is_offered_only_for_an_accepted_removal(cx: &mut TestAppContext) {
+fn a_removal_is_confirmed_first_and_never_sends_the_preview_back(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
     let events = open_inline(&mut h, AGENT_MAP_VIEW);
-    send_inline(&mut h, &events, "Queued for events", false);
+    let long = "long prompt ".repeat(600);
     let tid = events.thread_id.as_str();
+    for thread in [THREAD_COORDINATOR, tid] {
+        let rpc = h
+            .session
+            .read_with(&h.vcx, |s, _| s.store.queue_message(thread, &long));
+        h.rt.block_on(rpc).expect("queued");
+    }
     pump_until(&mut h, |s| !s.snapshot.queue_view(tid).is_empty());
     h.session.update(&mut h.vcx, |s, cx| {
         s.queue_editor_open = true;
         cx.notify();
     });
     h.vcx.run_until_parked();
+    let sends = |h: &Harness| {
+        let shadow = shadow(h);
+        ["send", "queue"].map(|method| shadow.dispatch_count(method))
+    };
+    let sent = sends(&h);
 
-    for (button, thread) in [("q-rm-0", THREAD_COORDINATOR), ("agent-chat-q-rm-0", tid)] {
-        h.session.update(&mut h.vcx, |s, _| {
-            s.toasts.clear();
-            s.last_error = None;
-        });
-        let before = queued(&h, thread).len();
-        click(&mut h, button);
-        click(&mut h, button);
-        assert_eq!(h.session.read_with(&h.vcx, |s, _| undo_offers(s)), 0);
+    for (prefix, thread) in [("q", THREAD_COORDINATOR), ("agent-chat-q", tid)] {
+        let last = queued(&h, thread).len() - 1;
+        assert!(queued(&h, thread)[last].len() < long.len(), "a preview");
+        let button = |name: &str| -> &'static str {
+            Box::leak(format!("{prefix}-rm{name}-{last}").into_boxed_str())
+        };
+        let edits = shadow(&h).dispatch_count("edit_queue");
+        click(&mut h, button(""));
+        assert!(h.vcx.debug_bounds(button("-confirm")).is_some());
+        click(&mut h, button("-keep"));
+        assert!(h.vcx.debug_bounds(button("-confirm")).is_none());
+        assert_eq!(shadow(&h).dispatch_count("edit_queue"), edits);
+
+        click(&mut h, button(""));
+        click(&mut h, button("-confirm"));
+        pump_until(&mut h, |s| s.snapshot.queue_view(thread).len() == last);
         pump_until(&mut h, |s| {
-            s.last_error.is_some() && s.snapshot.queue_view(thread).len() < before
+            s.toasts.iter().any(|t| t.title == "Removed queued prompt")
         });
-        assert_eq!(
-            h.session.read_with(&h.vcx, |s, _| undo_offers(s)),
-            1,
-            "{button}: the second removal was refused"
-        );
+        h.session.update(&mut h.vcx, |s, cx| {
+            assert!(s.toasts.iter().all(|t| t.undo.is_none()));
+            while let Some(id) = s.toasts.last().map(|t| t.id) {
+                s.trigger_toast_action(id, cx);
+            }
+        });
+        pump_once(&h);
+        h.vcx.run_until_parked();
+        assert_eq!(sends(&h), sent, "{prefix}: nothing is sent again");
     }
+}
+
+#[gpui::test]
+fn a_prompt_known_only_in_part_cannot_be_edited(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let before = queued(&h, THREAD_COORDINATOR).len();
+    let long = "long prompt ".repeat(600);
+    let rpc = h.session.read_with(&h.vcx, |s, _| {
+        s.store.queue_message(THREAD_COORDINATOR, &long)
+    });
+    h.rt.block_on(rpc).expect("queued");
+    pump_until(&mut h, |s| {
+        s.snapshot.queue_view(THREAD_COORDINATOR).len() > before
+    });
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.queue_editor_open = true;
+        cx.notify();
+    });
+    h.vcx.run_until_parked();
+    let button =
+        |name: &str| -> &'static str { Box::leak(format!("q-{name}-{before}").into_boxed_str()) };
+    click(&mut h, button("edit"));
+    assert!(h.vcx.debug_bounds(button("save")).is_none());
 }

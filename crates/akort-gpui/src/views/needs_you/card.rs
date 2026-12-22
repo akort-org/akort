@@ -5,6 +5,7 @@ use gpui::{
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
+use super::selection::CardMark;
 use crate::components::{self, Tone};
 use crate::session::{DesktopSession, resolve_agent_route_view};
 use crate::theme;
@@ -60,7 +61,7 @@ pub(super) struct RequestCard {
     pub(super) kind: &'static str,
     pub(super) tone: Tone,
     pub(super) blocking: bool,
-    pub(super) focused: bool,
+    pub(super) mark: CardMark,
     pub(super) title: String,
     pub(super) body: Vec<AnyElement>,
     /// Quietest first; the confirming action comes last.
@@ -74,12 +75,11 @@ impl RequestCard {
         } else {
             (self.kind.to_owned(), self.tone)
         };
-        let edge = if self.focused {
-            theme::FOCUS
-        } else if self.blocking {
-            theme::BORDER_AMBER
-        } else {
-            theme::CARD_EDGE
+        let edge = match self.mark {
+            CardMark::Chosen => theme::FOCUS,
+            _ if self.blocking => theme::BORDER_AMBER,
+            CardMark::Highlighted => theme::HOVER_EDGE,
+            CardMark::Idle => theme::CARD_EDGE,
         };
         components::card()
             .p(px(16.0))
@@ -164,14 +164,14 @@ fn render_source_line(
         .into_any_element()
 }
 
-/// The confirming action: filled on the focused card, which is the one the shortcut confirms.
+/// The confirming action: filled only on the chosen card, the one the shortcut confirms.
 pub(super) fn confirm_button(
     id: String,
     label: impl Into<SharedString>,
-    focused: bool,
+    mark: CardMark,
 ) -> Stateful<Div> {
     let id = SharedString::from(id);
-    if focused {
+    if mark == CardMark::Chosen {
         components::primary_button(id, label)
     } else {
         components::secondary_button(id, label)
@@ -181,11 +181,11 @@ pub(super) fn confirm_button(
 pub(super) fn switch_back_button(
     agent_id: &str,
     element_id: String,
-    focused: bool,
+    mark: CardMark,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let agent_id = agent_id.to_owned();
-    confirm_button(element_id, "Switch back", focused)
+    confirm_button(element_id, "Switch back", mark)
         .tooltip(components::text_tooltip(
             "Switch agent back to its primary route",
         ))

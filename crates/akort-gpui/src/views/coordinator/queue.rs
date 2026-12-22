@@ -5,6 +5,14 @@ use akort_client::QueueEdit;
 use super::*;
 use crate::views::agent_chat::queue as strip;
 
+/// The daemon cuts queue previews at this many bytes, on a character boundary.
+const PREVIEW_LIMIT: usize = 4096;
+
+/// False when `preview` may be cut short; saving an edit of it would lose the rest of the prompt.
+fn is_whole_prompt(preview: &str) -> bool {
+    preview.len() + char::MAX.len_utf8() <= PREVIEW_LIMIT
+}
+
 fn current_editing_queue_item(ui: Option<&Entity<CoordinatorUiState>>, cx: &App) -> Option<String> {
     if let Some(ui_entity) = ui {
         ui_entity.read(cx).editing_queue_item.clone()
@@ -203,15 +211,23 @@ pub(super) fn render_queue_section(
             continue;
         }
 
+        let text = if entry.held {
+            format!("{label} · held")
+        } else {
+            label.clone()
+        };
+        if strip::is_confirming_removal(&entry.item_id, cx) {
+            let confirm = strip::removal_confirmation("q", idx, &entry.item_id, bump, cx);
+            list = list.child(strip::queue_row(idx, text, entry.held, bump).child(confirm));
+            continue;
+        }
+
         let item_id_hold = entry.item_id.clone();
         let next_held = !entry.held;
-        let item_id_rm = entry.item_id.clone();
-        let rm_thread_id = target.thread_id.clone();
-        let rm_text = label.clone();
         let steer_target = target.clone();
         let steer_item_id = entry.item_id.clone();
         let edit_item_id = entry.item_id.clone();
-        let edit_seed_text = label.clone();
+        let edit_seed_text = label;
         let ui_edit = ui.cloned();
 
         let mut actions = div().flex_none().flex().flex_row().items_center();
@@ -241,22 +257,28 @@ pub(super) fn render_queue_section(
             }
         }
 
+        let edit = strip::queue_action(format!("q-edit-{idx}"), "Edit", bump);
+        let edit = if entry.text.as_deref().is_some_and(is_whole_prompt) {
+            edit.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                let edit_key = format!("queue-edit:{edit_item_id}");
+                let input = text_input::input_for(
+                    &edit_key,
+                    TextInputConfig::single_line("Edit queued prompt…"),
+                    cx,
+                );
+                input.update(cx, |ti, cx| ti.sync_external(&edit_seed_text, cx));
+                set_editing_queue_item(ui_edit.as_ref(), Some(edit_item_id.clone()), cx);
+                cx.notify();
+            }))
+        } else {
+            edit.text_color(theme::DISABLED)
+                .cursor_not_allowed()
+                .tooltip(components::text_tooltip(
+                    "Only part of this prompt is available here, so it can't be edited",
+                ))
+        };
         actions = actions
-            .child(
-                strip::queue_action(format!("q-edit-{idx}"), "Edit", bump).on_click(cx.listener(
-                    move |_, _: &ClickEvent, _, cx| {
-                        let edit_key = format!("queue-edit:{edit_item_id}");
-                        let input = text_input::input_for(
-                            &edit_key,
-                            TextInputConfig::single_line("Edit queued prompt…"),
-                            cx,
-                        );
-                        input.update(cx, |ti, cx| ti.sync_external(&edit_seed_text, cx));
-                        set_editing_queue_item(ui_edit.as_ref(), Some(edit_item_id.clone()), cx);
-                        cx.notify();
-                    },
-                )),
-            )
+            .child(edit)
             .child(
                 strip::queue_action(
                     format!("q-hold-{idx}"),
@@ -275,19 +297,8 @@ pub(super) fn render_queue_section(
                     }),
                 ),
             )
-            .child(
-                strip::queue_icon_action(format!("q-rm-{idx}"), "x", "Remove").on_click(
-                    cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.remove_queue_item(rm_thread_id.clone(), &item_id_rm, rm_text.clone(), cx);
-                    }),
-                ),
-            );
+            .child(strip::remove_button("q", idx, &entry.item_id, cx));
 
-        let text = if entry.held {
-            format!("{label} · held")
-        } else {
-            label
-        };
         list = list.child(strip::queue_row(idx, text, entry.held, bump).child(actions));
     }
 

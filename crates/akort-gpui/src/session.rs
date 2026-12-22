@@ -221,10 +221,6 @@ pub enum ToastKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastUndoAction {
-    RestoreQueueItem {
-        thread_id: String,
-        text: String,
-    },
     CancelStagedHandoff {
         agent_id: String,
     },
@@ -1085,6 +1081,7 @@ impl DesktopSession {
         if self.drawer_open != open {
             self.drawer_open = open;
             if open {
+                self.note_navigation();
                 self.clear_main_window_context_menu();
             }
             cx.notify();
@@ -1444,16 +1441,6 @@ impl DesktopSession {
         self.toast_timer_gen.remove(&id);
         if let Some(undo) = toast.undo {
             match undo {
-                ToastUndoAction::RestoreQueueItem { thread_id, text } => {
-                    let rpc = self.store.enter_message(&thread_id, &text);
-                    self.run_receipt_with_toast(
-                        "restore queued item",
-                        rpc,
-                        Some("Restored queued item"),
-                        cx,
-                        |_, _, _| {},
-                    );
-                }
                 ToastUndoAction::CancelStagedHandoff { agent_id } => {
                     self.cancel_staged_handoff(&agent_id, cx);
                 }

@@ -106,7 +106,6 @@ fn nothing_is_confirmed_after_the_selected_request_disappears(cx: &mut TestAppCo
     click_card(&mut vcx, "b");
     set_requests(&session, &mut vcx, &["a", "c"]);
     assert_eq!(selected(&mut vcx), None);
-    assert_eq!(confirm(&session, &mut vcx), 0);
 
     set_requests(&session, &mut vcx, &["a", "b", "c"]);
     assert_eq!(
@@ -115,9 +114,14 @@ fn nothing_is_confirmed_after_the_selected_request_disappears(cx: &mut TestAppCo
         "a returning request is not picked"
     );
     assert_eq!(confirm(&session, &mut vcx), 0);
+    assert_eq!(
+        selected(&mut vcx).as_deref(),
+        Some("c"),
+        "the chord chose the highlighted neighbour"
+    );
 
-    vcx.simulate_keystrokes("j");
-    assert_eq!(selected(&mut vcx).as_deref(), Some("a"));
+    vcx.simulate_keystrokes("k");
+    assert_eq!(selected(&mut vcx).as_deref(), Some("b"));
     assert_ne!(confirm(&session, &mut vcx), 0);
 }
 
