@@ -107,6 +107,7 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
         };
         let store = AkortStore::new(connected.client.clone(), scope);
         bootstrap_store(&store).await.expect("store bootstraps");
+        store.close();
         store
     });
     let session = cx.new(|cx| {

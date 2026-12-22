@@ -142,6 +142,7 @@ fn shadow_session(cx: &mut TestAppContext) -> gpui::Entity<DesktopSession> {
         };
         let store = AkortStore::new(connected.client.clone(), scope);
         let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+        store.close();
         (store, connected.shadow, mission_id)
     });
     cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx))

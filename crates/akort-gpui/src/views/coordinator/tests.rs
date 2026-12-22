@@ -92,6 +92,7 @@ fn coordinator_speaker_attribution_respects_author_role_and_label(cx: &mut gpui:
         };
         let store = AkortStore::new(connected.client.clone(), scope);
         let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+        store.close();
         (store, connected.shadow, mission_id)
     });
     let session =
