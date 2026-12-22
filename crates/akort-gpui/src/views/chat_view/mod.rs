@@ -26,6 +26,8 @@ mod view;
 pub(crate) use jump::{CitationJump, jump_to_citation};
 pub(crate) use model::{ChatModel, ChatStyle, CoordinatorModel, RouteSwitch};
 pub(crate) use route_switch::switch_index;
-pub(crate) use rows::{ChatRows, Row, RowId};
+#[cfg(test)]
+pub(crate) use rows::Row;
+pub(crate) use rows::{ChatRows, RowId};
 pub(crate) use state::CodeBlock;
-pub(crate) use view::{ChatView, RowGap, RowScope, Tail};
+pub(crate) use view::{ChatView, RowScope};

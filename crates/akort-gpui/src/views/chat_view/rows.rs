@@ -228,10 +228,6 @@ impl RowMap {
         &self.sparse
     }
 
-    pub(super) fn has_older(&self) -> bool {
-        self.has_older
-    }
-
     pub(super) fn len(&self) -> usize {
         self.tail_start() + self.tail.len()
     }

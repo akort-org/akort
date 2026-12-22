@@ -33,7 +33,6 @@ pub(crate) type RowGap = fn(&ChatRows, usize, ChatStyle) -> f32;
 /// What a row renderer gets.
 pub(crate) struct RowScope {
     pub(crate) rows: ChatRows,
-    pub(crate) position: usize,
     pub(crate) row: Row,
 }
 
@@ -151,7 +150,6 @@ impl ChatView {
             let id = row.id.clone();
             let scope = RowScope {
                 rows: rows.clone(),
-                position,
                 row,
             };
             let element = late.build(&id, cx, |cx| render_row(scope, window, cx));
