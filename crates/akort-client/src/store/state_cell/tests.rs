@@ -1,7 +1,7 @@
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Barrier, Weak};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -148,44 +148,54 @@ fn a_reopened_interest_reads_as_reopened_before_it_is_applied() {
     assert_eq!(store.snapshot().interests, seen.interests);
 }
 
-#[test]
-fn no_call_is_left_behind_when_locks_and_calls_race() {
-    const THREADS: usize = 8;
-    const CALLS: usize = 500;
-    let store = shadow_store();
-    let is_done = AtomicBool::new(false);
+/// Runs both sides once per round, together, and counts the rounds that left a call unpublished.
+fn missed_rounds(
+    store: &AkortStore,
+    left: impl Fn(&Barrier, &str) + Sync,
+    right: impl Fn(&Barrier, &str),
+) -> usize {
+    const ROUNDS: usize = 5_000;
+    let cell = &store.inner.state;
+    let (start, end) = (Barrier::new(2), Barrier::new(2));
     std::thread::scope(|scope| {
-        let holder = scope.spawn(|| {
-            while !is_done.load(Ordering::Relaxed) {
-                drop(store.inner.state.lock());
+        scope.spawn(|| {
+            for round in 0..ROUNDS {
+                left(&start, &round.to_string());
+                end.wait();
+                end.wait();
             }
         });
-        let callers: Vec<_> = (0..THREADS)
-            .map(|thread| {
-                let store = &store;
-                scope.spawn(move || {
-                    let id = format!("thread-{thread}");
-                    for call in 0..CALLS {
-                        store.set_draft(&id, &call.to_string());
-                        assert_eq!(store.snapshot().drafts[&id], call.to_string());
-                    }
-                })
-            })
-            .collect();
-        for caller in callers {
-            caller.join().unwrap();
+        let missed = (0..ROUNDS).filter(|round| {
+            let text = round.to_string();
+            right(&start, &text);
+            end.wait();
+            // Nobody calls between the two waits, so nothing can pick up a call that was left behind.
+            let published = cell.published.read().clone();
+            end.wait();
+            published.drafts.is_empty() || published.drafts.values().any(|seen| *seen != text)
+        });
+        missed.count()
+    })
+}
+
+#[test]
+fn no_call_is_left_behind_when_it_races_an_unlock_or_another_call() {
+    let store = shadow_store();
+    let call = |thread: &'static str| {
+        let store = store.clone();
+        move |start: &Barrier, text: &str| {
+            start.wait();
+            store.set_draft(thread, text);
         }
-        is_done.store(true, Ordering::Relaxed);
-        holder.join().unwrap();
-    });
-    let cell = &store.inner.state;
-    assert!(cell.intake.lock().waiting.is_empty(), "nobody calls again");
-    let published = cell.published.read().clone();
-    assert_eq!(published.drafts.len(), THREADS);
-    for text in published.drafts.values() {
-        assert_eq!(*text, (CALLS - 1).to_string());
-    }
-    assert_eq!(*store.changes().borrow(), published.revision);
+    };
+    let unlock = |start: &Barrier, _: &str| {
+        let held = store.inner.state.lock();
+        start.wait();
+        drop(held);
+    };
+    assert_eq!(missed_rounds(&store, unlock, call("a")), 0);
+    assert_eq!(missed_rounds(&store, call("a"), call("b")), 0);
+    assert_eq!(store.snapshot().drafts.len(), 2);
 }
 
 #[test]
