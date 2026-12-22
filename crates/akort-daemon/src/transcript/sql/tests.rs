@@ -3,17 +3,20 @@ use rusqlite::Connection;
 use super::{MARKERS, POSITIONS, ROWS, STATEMENTS, Walk};
 use crate::transcript::test_support::ledger;
 
-/// Asserts `statement` reaches every row through an index and never sorts.
-pub(in crate::transcript) fn assert_seeks(sql: &Connection, name: &str, statement: &str) {
+fn plan(sql: &Connection, statement: &str) -> Vec<String> {
     let mut stmt = sql
         .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
-        .expect(name);
+        .expect(statement);
     let unbound = vec![rusqlite::types::Null; stmt.parameter_count()];
-    let steps: Vec<String> = stmt
-        .query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
-        .expect(name)
+    stmt.query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
+        .expect(statement)
         .collect::<Result<_, _>>()
-        .expect(name);
+        .expect(statement)
+}
+
+/// Asserts `statement` reaches every row through an index and never sorts.
+pub(in crate::transcript) fn assert_seeks(sql: &Connection, name: &str, statement: &str) {
+    let steps = plan(sql, statement);
     let plan = steps.join("\n");
     let scans = steps
         .iter()
@@ -35,14 +38,18 @@ fn every_statement_seeks_an_index_without_scan_or_sort() {
         ("markers", &MARKERS),
     ];
     for (name, walk) in walks {
-        for steps in [&walk.ascending, &walk.descending] {
-            for statement in [
-                steps.first,
-                steps.past,
-                steps.first_thread,
-                steps.next_thread,
-            ] {
-                assert_seeks(&sql, name, statement);
+        let steps = [&walk.ascending, &walk.descending];
+        let statements = [walk.count, walk.first_thread, walk.next_thread]
+            .into_iter()
+            .chain(steps.iter().flat_map(|steps| [steps.first, steps.past]));
+        for statement in statements {
+            assert_seeks(&sql, name, statement);
+            if name == "markers" {
+                let index = plan(&sql, statement).join("\n");
+                assert!(
+                    index.contains("transcript_marker"),
+                    "reads other rows: {index}"
+                );
             }
         }
     }

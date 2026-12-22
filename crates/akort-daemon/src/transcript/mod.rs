@@ -23,28 +23,17 @@ use sql::{Steps, Walk};
 /// `(ordinal, id)`: a row's position within its thread.
 pub type ThreadKey = (u64, String);
 
-/// A row's position in the order of all threads: `(thread_id, ordinal, id)`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RowPosition {
-    pub thread_id: String,
-    pub ordinal: u64,
-    pub id: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
     Ascending,
     Descending,
 }
 
-/// One bounded step through `(thread_id, ordinal, id)` order, over one thread or all of them.
-#[derive(Debug, Clone, Copy)]
-pub struct Seek<'q> {
-    pub thread_id: Option<&'q str>,
-    /// Exclusive: the last position already returned.
-    pub after: Option<&'q RowPosition>,
-    pub order: Order,
-    pub limit: usize,
+/// Which of a thread's rows a listing covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    Rows,
+    Markers,
 }
 
 /// What a thread's rows together say about the import that made them.
@@ -83,12 +72,30 @@ impl<'a> Transcripts<'a> {
         Ok(newest.first().copied().unwrap_or(0))
     }
 
-    /// Counts the thread's index entries, so its cost grows with the thread.
-    pub fn thread_len(&self, thread_id: &str) -> Result<u64, DaemonError> {
-        let mut stmt = self.sql.prepare_cached(sql::THREAD_LEN)?;
+    /// Counts the thread's `listed` index entries, so its cost grows with them.
+    pub fn len(&self, listed: Listed, thread_id: &str) -> Result<u64, DaemonError> {
+        let mut stmt = self.sql.prepare_cached(listed.walk().count)?;
         let len: i64 = stmt.query_row([thread_id], |row| row.get(0))?;
         crate::transcript_work::counted(len as u64);
         Ok(len as u64)
+    }
+
+    /// Every thread that holds a `listed` row and that `visible` admits, by id: one index seek per thread.
+    pub fn threads(
+        &self,
+        listed: Listed,
+        visible: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Vec<String>, DaemonError> {
+        let walk = listed.walk();
+        let mut found = Vec::new();
+        let mut thread = self.thread(walk.first_thread, [])?;
+        while let Some(current) = thread {
+            thread = self.thread(walk.next_thread, [&current])?;
+            if visible(&current) {
+                found.push(current);
+            }
+        }
+        Ok(found)
     }
 
     /// The thread's rows whose ordinal is in `ordinals`; `0..=u64::MAX` is the whole thread.
@@ -105,16 +112,33 @@ impl<'a> Transcripts<'a> {
         self.items(sql::THREAD_RANGE, params![thread_id, first, last])
     }
 
-    /// Up to `limit` of the thread's rows past `after`, in `order`.
+    /// Up to `limit` of the thread's `listed` rows past `after`, in `order`; it visits no other row.
     pub fn page(
         &self,
+        listed: Listed,
         thread_id: &str,
         after: Option<&ThreadKey>,
         order: Order,
         limit: usize,
     ) -> Result<Vec<v1::TranscriptItem>, DaemonError> {
-        let after = after.map(|(ordinal, id)| (*ordinal, id.as_str()));
-        self.step(sql::ROWS.steps(order), thread_id, after, limit, item)
+        self.step(listed.walk().steps(order), thread_id, after, limit, item)
+    }
+
+    /// The keys [`Self::page`] would list for [`Listed::Rows`], from the index alone.
+    pub fn positions(
+        &self,
+        thread_id: &str,
+        after: Option<&ThreadKey>,
+        order: Order,
+        limit: usize,
+    ) -> Result<Vec<ThreadKey>, DaemonError> {
+        self.step(
+            sql::POSITIONS.steps(order),
+            thread_id,
+            after,
+            limit,
+            |row| Ok((ordinal(row.get(1)?)?, row.get(0)?)),
+        )
     }
 
     pub fn turn_rows(
@@ -144,30 +168,6 @@ impl<'a> Transcripts<'a> {
 
     pub fn thread_item_ids(&self, thread_id: &str) -> Result<Vec<String>, DaemonError> {
         self.rows(sql::THREAD_IDS, [thread_id], |row| Ok(row.get(0)?))
-    }
-
-    /// Positions of the next rows in threads `visible` admits; it is asked once per thread reached.
-    pub fn positions(
-        &self,
-        seek: &Seek<'_>,
-        visible: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<Vec<RowPosition>, DaemonError> {
-        self.walk(&sql::POSITIONS, seek, visible, |thread_id, row| {
-            Ok(RowPosition {
-                thread_id: thread_id.to_owned(),
-                ordinal: ordinal(row.get(1)?)?,
-                id: row.get(0)?,
-            })
-        })
-    }
-
-    /// The next marker rows in threads `visible` admits; it is asked once per thread reached.
-    pub fn markers(
-        &self,
-        seek: &Seek<'_>,
-        visible: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<Vec<v1::TranscriptItem>, DaemonError> {
-        self.walk(&sql::MARKERS, seek, visible, |_, row| item(row))
     }
 
     pub fn has_marker(&self, thread_id: &str, marker: &str) -> Result<bool, DaemonError> {
@@ -272,7 +272,7 @@ impl<'a> Transcripts<'a> {
         &self,
         steps: &Steps,
         thread_id: &str,
-        after: Option<(u64, &str)>,
+        after: Option<&ThreadKey>,
         limit: usize,
         read: impl FnMut(&Row<'_>) -> Result<T, DaemonError>,
     ) -> Result<Vec<T>, DaemonError> {
@@ -280,47 +280,24 @@ impl<'a> Transcripts<'a> {
         match after {
             None => self.rows(steps.first, params![thread_id, limit], read),
             Some((ordinal, id)) => {
-                let ordinal = stored_ordinal(ordinal).map_err(DaemonError::Invalid)?;
+                let ordinal = stored_ordinal(*ordinal).map_err(DaemonError::Invalid)?;
                 self.rows(steps.past, params![thread_id, limit, ordinal, id], read)
             }
         }
     }
 
-    /// Reads `seek.limit` rows thread by thread, asking `visible` before touching a thread's rows.
-    fn walk<T>(
-        &self,
-        walk: &Walk,
-        seek: &Seek<'_>,
-        visible: &mut dyn FnMut(&str) -> bool,
-        mut read: impl FnMut(&str, &Row<'_>) -> Result<T, DaemonError>,
-    ) -> Result<Vec<T>, DaemonError> {
-        let steps = walk.steps(seek.order);
-        let edge = seek.after.map(|after| after.thread_id.as_str());
-        let mut thread = match (seek.thread_id, edge) {
-            (Some(only), Some(edge)) if passed(only, edge, seek.order) => None,
-            (Some(only), _) => Some(only.to_owned()),
-            (None, Some(edge)) => Some(edge.to_owned()),
-            (None, None) => self.thread(steps.first_thread, [])?,
-        };
-        let mut found = Vec::new();
-        while let Some(current) = thread {
-            if visible(&current) {
-                let after = seek.after.filter(|after| after.thread_id == current);
-                let after = after.map(|after| (after.ordinal, after.id.as_str()));
-                let limit = seek.limit - found.len();
-                found.extend(self.step(steps, &current, after, limit, |row| read(&current, row))?);
-            }
-            if seek.thread_id.is_some() || found.len() >= seek.limit {
-                break;
-            }
-            thread = self.thread(steps.next_thread, [&current])?;
-        }
-        Ok(found)
-    }
-
     fn thread(&self, statement: &str, params: impl Params) -> Result<Option<String>, DaemonError> {
         let mut stmt = self.sql.prepare_cached(statement)?;
         Ok(stmt.query_row(params, |row| row.get(0))?)
+    }
+}
+
+impl Listed {
+    fn walk(self) -> &'static Walk {
+        match self {
+            Self::Rows => &sql::ROWS,
+            Self::Markers => &sql::MARKERS,
+        }
     }
 }
 
@@ -330,14 +307,6 @@ impl Walk {
             Order::Ascending => &self.ascending,
             Order::Descending => &self.descending,
         }
-    }
-}
-
-/// Whether a walk that reached `edge` is already past `thread_id`.
-fn passed(thread_id: &str, edge: &str, order: Order) -> bool {
-    match order {
-        Order::Ascending => thread_id < edge,
-        Order::Descending => thread_id > edge,
     }
 }
 

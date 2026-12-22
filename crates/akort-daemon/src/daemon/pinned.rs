@@ -43,7 +43,7 @@ impl AkortDaemon {
     }
 
     /// [`Self::read_snapshot`] for `actor`: verified active, then authorized for `scope`, before `under_state` sees anything.
-    pub(super) async fn read_pinned<A, R: Send + 'static>(
+    pub(crate) async fn read_pinned<A, R: Send + 'static>(
         &self,
         actor: &Actor,
         scope: ReadScope,

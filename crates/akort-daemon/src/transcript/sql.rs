@@ -12,19 +12,20 @@ macro_rules! statements {
 pub(super) struct Steps {
     pub first: &'static str,
     pub past: &'static str,
-    pub first_thread: &'static str,
-    /// `?1` is the thread just left.
-    pub next_thread: &'static str,
 }
 
-/// The same rows in either direction of `(thread_id, ordinal, id)` order.
+/// The same rows in either direction of `(ordinal, id)` order, their number and the threads that hold them.
 pub(super) struct Walk {
+    pub count: &'static str,
+    pub first_thread: &'static str,
+    /// `?1` is the thread just passed.
+    pub next_thread: &'static str,
     pub ascending: Steps,
     pub descending: Steps,
 }
 
 macro_rules! steps {
-    ($columns:literal, $only:literal, $past:literal, $order:literal, $edge:literal) => {
+    ($columns:literal, $only:literal, $past:literal, $order:literal) => {
         Steps {
             first: concat!(
                 "SELECT ",
@@ -46,20 +47,6 @@ macro_rules! steps {
                 $order,
                 " LIMIT ?2"
             ),
-            first_thread: concat!(
-                "SELECT ",
-                $edge,
-                "(thread_id) FROM transcript_items WHERE TRUE",
-                $only
-            ),
-            next_thread: concat!(
-                "SELECT ",
-                $edge,
-                "(thread_id) FROM transcript_items WHERE thread_id ",
-                $past,
-                " ?1",
-                $only
-            ),
         }
     };
 }
@@ -67,8 +54,20 @@ macro_rules! steps {
 macro_rules! walk {
     ($columns:literal, $only:literal) => {
         Walk {
-            ascending: steps!($columns, $only, ">", "ordinal, id", "MIN"),
-            descending: steps!($columns, $only, "<", "ordinal DESC, id DESC", "MAX"),
+            count: concat!(
+                "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1",
+                $only
+            ),
+            first_thread: concat!(
+                "SELECT MIN(thread_id) FROM transcript_items WHERE TRUE",
+                $only
+            ),
+            next_thread: concat!(
+                "SELECT MIN(thread_id) FROM transcript_items WHERE thread_id > ?1",
+                $only
+            ),
+            ascending: steps!($columns, $only, ">", "ordinal, id"),
+            descending: steps!($columns, $only, "<", "ordinal DESC, id DESC"),
         }
     };
 }
@@ -81,7 +80,6 @@ statements! {
     GET = "SELECT id, body FROM transcript_items WHERE id = ?1";
     CONTAINS = "SELECT 1 FROM transcript_items WHERE id = ?1";
     MAX_ORDINAL = "SELECT ordinal FROM transcript_items WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT 1";
-    THREAD_LEN = "SELECT COUNT(*) FROM transcript_items WHERE thread_id = ?1";
     THREAD_RANGE = "SELECT id, body FROM transcript_items
          WHERE thread_id = ?1 AND ordinal BETWEEN ?2 AND ?3 ORDER BY ordinal, id";
     THREAD_IDS = "SELECT id FROM transcript_items WHERE thread_id = ?1 ORDER BY ordinal, id";

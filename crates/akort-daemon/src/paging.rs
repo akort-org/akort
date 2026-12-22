@@ -91,19 +91,8 @@ pub fn page<T: Message + Clone>(
     scope: &str,
     rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
-    page_with(cut, window, scope, rows, |row| Ok(Cow::Borrowed(row)))
-}
-
-/// [`page`] over rows named by a handle; `load` is called only for the rows the page considers.
-pub(crate) fn page_with<'a, T: Message + Clone + 'a, R>(
-    cut: &ReadCut,
-    window: Option<&v1::Window>,
-    scope: &str,
-    rows: Vec<(String, R)>,
-    load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
-) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let request = resolve_window(cut, window, scope)?;
-    page_rows(cut, &request, window, rows, load)
+    page_rows(cut, &request, window, rows)
 }
 
 /// Pages rows addressed by an explicit `PageRequest` (recovery envelopes have no Window).
@@ -114,7 +103,7 @@ pub fn page_plain<T: Message + Clone>(
     rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let request = resolve(cut, page, scope, false, None)?;
-    page_rows(cut, &request, None, rows, |row| Ok(Cow::Borrowed(row)))
+    page_rows(cut, &request, None, rows)
 }
 
 /// A validated page request: its token scope, size, direction and the key it resumes after.
@@ -152,7 +141,7 @@ pub(crate) fn resolve_window(
     resolve(cut, page, scope, backward, window)
 }
 
-fn filter_and_anchor(window: Option<&v1::Window>) -> (&str, &str) {
+pub(crate) fn filter_and_anchor(window: Option<&v1::Window>) -> (&str, &str) {
     let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
     let anchor = window
         .and_then(|w| w.anchor_id.as_deref())
@@ -213,12 +202,11 @@ fn resolve(
     })
 }
 
-fn page_rows<'a, T: Message + Clone + 'a, R>(
+fn page_rows<T: Message + Clone>(
     cut: &ReadCut,
     request: &ResolvedPage,
     window: Option<&v1::Window>,
-    mut rows: Vec<(String, R)>,
-    load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
+    mut rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let (filter, anchor) = filter_and_anchor(window);
     let backward = request.backward;
@@ -247,14 +235,16 @@ fn page_rows<'a, T: Message + Clone + 'a, R>(
             .unwrap_or(rows.len()),
     };
     let rows = rows.into_iter().skip(start);
-    fill(cut, request, total, rows, load)
+    fill(cut, request, Some(total), rows, |row| {
+        Ok(Cow::Borrowed(row))
+    })
 }
 
 /// Takes one page from `rows`, already in page order and starting after the token's key; loads at most one row past it.
 pub(crate) fn fill<'a, T: Message + Clone + 'a, R>(
     cut: &ReadCut,
     request: &ResolvedPage,
-    total: u64,
+    total: Option<u64>,
     rows: impl Iterator<Item = (String, R)>,
     mut load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
@@ -300,7 +290,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, R>(
         v1::PageInfo {
             next_page_token,
             has_more,
-            total_count_hint: Some(total),
+            total_count_hint: total,
         },
     ))
 }

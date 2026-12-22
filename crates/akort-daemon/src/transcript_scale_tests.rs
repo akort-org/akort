@@ -19,9 +19,9 @@
 //! | operation | visited | counted | decoded |
 //! |---|---|---|---|
 //! | boot | 0 / 0 | 0 | 0 |
-//! | list newest page | 52 / 52 | 500 / 50,000 | 51 / 51 |
-//! | list older page | 52 / 52 | 500 / 50,000 | 51 / 51 |
-//! | markers of one thread | 5 / 5 | 0 | 5 / 5 |
+//! | list newest page | 51 / 51 | 0 | 51 / 51 |
+//! | list older page | 51 / 51 | 0 | 51 / 51 |
+//! | markers of one thread | 5 / 5 | 5 / 5 | 5 / 5 |
 //! | cross-read tail (its thread only) | 500 / 50,000 | 0 | 164 / 164 |
 //! | import scope of one thread | 2 / 2 | 0 | 0 |
 //! | artifact link | 1 / 1 | 0 | 1 / 1 |
@@ -382,15 +382,15 @@ const fn work(rows_visited: u64, rows_counted: u64, rows_decoded: u64) -> Work {
     }
 }
 
-/// Today's exact work with `rows` stored; only a page's total and the cross-read tail still grow with the thread.
+/// Today's exact work with `rows` stored; only the cross-read tail still grows with the thread.
 fn expected(rows: u64) -> Vec<Row> {
     let page = u64::from(PAGE);
     let lookbehind = MAX_AGENT_BEARER_LEN as u64;
     vec![
         ("boot", work(0, 0, 0)),
-        ("list newest page", work(page + 2, rows / 2, page + 1)),
-        ("list older page", work(page + 2, rows / 2, page + 1)),
-        ("markers of one thread", work(MARKERS, 0, MARKERS)),
+        ("list newest page", work(page + 1, 0, page + 1)),
+        ("list older page", work(page + 1, 0, page + 1)),
+        ("markers of one thread", work(MARKERS, MARKERS, MARKERS)),
         ("cross-read tail", work(rows / 2, 0, page + lookbehind)),
         ("import scope of one thread", work(2, 0, 0)),
         ("artifact link", work(1, 0, 1)),

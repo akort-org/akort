@@ -587,12 +587,16 @@ service! {
                 .collect())
         };
     }
-    owned {
-        list_markers(ListMarkersRequest) -> ListMarkersResponse |s, r, env, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [with_project_scope(format!("markers:{}", opt(&window_target(&r.window).thread_id)), &window_project_id(&r.window))] {
-            transcript_page::markers(s, actor, r.window.as_ref(), &env)?
-        };
-    }
+    owned {}
     custom {
+        async fn list_markers(&self, request: Request<v1::ListMarkersRequest>) -> Result<Response<v1::ListMarkersResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let cut = self.daemon.cut();
+            let (rows, page) = transcript_page::markers(&self.daemon, &actor, cut.clone(), request.into_inner().window).await?;
+            Ok(Response::new(v1::ListMarkersResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
+        }
+
         async fn list_transcript(&self, request: Request<v1::ListTranscriptRequest>) -> Result<Response<v1::ListTranscriptResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
@@ -610,11 +614,7 @@ service! {
                 return Ok(Response::new(v1::ListTranscriptResponse { rows: page.rows, page: None, at: Some(page.at), next_after_ordinal: page.next_after_ordinal }));
             }
             let cut = self.daemon.cut();
-            let auth_scope = ReadScope::Thread { thread_id: window_target(&r.window).thread_id };
-            let cut_for_read = cut.clone();
-            let (rows, page) = self.daemon.read_visible(&actor, auth_scope, move |s, actor| {
-                transcript_page::list(s, actor, &cut_for_read, r.window.as_ref())
-            }).await??;
+            let (rows, page) = transcript_page::transcript(&self.daemon, &actor, cut.clone(), r.window).await?;
             Ok(Response::new(v1::ListTranscriptResponse { rows, page: Some(page), at: Some(cut.cursor()), next_after_ordinal: None }))
         }
 

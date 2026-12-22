@@ -5,7 +5,7 @@ use akort_proto::v1::transcript_item::Body;
 use rusqlite::Connection;
 
 use super::test_support::{Rng, broken_ledger, ledger, row, seed};
-use super::{ImportScope, Order, RowPosition, Seek, Transcripts};
+use super::{ImportScope, Listed, Order, ThreadKey, Transcripts};
 use crate::error::DaemonError;
 use crate::import::{ImportedThreadScope, encode_imported_author};
 use crate::staging::STAGED_BATCH_KIND;
@@ -30,12 +30,8 @@ fn marker(id: &str) -> Option<Body> {
     }))
 }
 
-fn position(item: &v1::TranscriptItem) -> RowPosition {
-    RowPosition {
-        thread_id: item.thread_id.clone(),
-        ordinal: item.ordinal,
-        id: ref_id(&item.r#ref),
-    }
+fn key(item: &v1::TranscriptItem) -> ThreadKey {
+    (item.ordinal, ref_id(&item.r#ref))
 }
 
 fn ids(rows: &[v1::TranscriptItem]) -> Vec<String> {
@@ -58,80 +54,67 @@ fn crowd() -> (BTreeMap<String, v1::TranscriptItem>, Connection) {
     (model, sql)
 }
 
-#[test]
-fn seeks_visit_every_visible_row_once_in_either_order_at_any_step() {
-    let (model, sql) = crowd();
-    let transcripts = Transcripts::new(&sql);
-    let visible = |thread: &str| thread != "t-1";
-    let shown = |only: Option<&str>, row: &&v1::TranscriptItem| {
-        visible(&row.thread_id) && only.is_none_or(|only| row.thread_id == only)
-    };
-    for only in [None, Some("t-1-a"), Some("t-1"), Some("missing")] {
-        for order in [Order::Ascending, Order::Descending] {
-            for limit in [1, 7, 500] {
-                for markers in [false, true] {
-                    let mut expected: Vec<_> = (model.values())
-                        .filter(|row| shown(only, row))
-                        .filter(|row| !markers || matches!(row.body, Some(Body::Marker(_))))
-                        .map(position)
-                        .collect();
-                    expected.sort();
-                    if order == Order::Descending {
-                        expected.reverse();
-                    }
-                    let mut found: Vec<RowPosition> = Vec::new();
-                    loop {
-                        let seek = Seek {
-                            thread_id: only,
-                            after: found.last(),
-                            order,
-                            limit,
-                        };
-                        let step = if markers {
-                            let rows = transcripts.markers(&seek, &mut |id| visible(id));
-                            rows.expect("markers").iter().map(position).collect()
-                        } else {
-                            transcripts
-                                .positions(&seek, &mut |id| visible(id))
-                                .expect("positions")
-                        };
-                        assert!(step.len() <= limit);
-                        if step.is_empty() {
-                            break;
-                        }
-                        found.extend(step);
-                    }
-                    assert_eq!(found, expected, "{only:?} {order:?} {limit} {markers}");
-                }
-            }
+/// Follows `step` from the thread's edge until it returns nothing.
+fn drain(
+    limit: usize,
+    step: impl Fn(Option<&ThreadKey>) -> Result<Vec<ThreadKey>, DaemonError>,
+) -> Vec<ThreadKey> {
+    let mut found = Vec::new();
+    loop {
+        let next = step(found.last()).expect("step");
+        assert!(next.len() <= limit);
+        if next.is_empty() {
+            return found;
         }
+        found.extend(next);
     }
 }
 
 #[test]
-fn a_position_in_another_thread_bounds_a_single_thread_seek() {
-    let (_, sql) = crowd();
+fn pages_visit_every_listed_row_of_a_thread_once_in_either_order_at_any_size() {
+    let (model, sql) = crowd();
     let transcripts = Transcripts::new(&sql);
-    let after = RowPosition {
-        thread_id: "t-1".into(),
-        ordinal: 4,
-        id: String::new(),
-    };
-    let count = |thread_id, order| {
-        let seek = Seek {
-            thread_id: Some(thread_id),
-            after: Some(&after),
-            order,
-            limit: 500,
+    for listed in [Listed::Rows, Listed::Markers] {
+        let shown: Vec<_> = (model.values())
+            .filter(|row| listed == Listed::Rows || matches!(row.body, Some(Body::Marker(_))))
+            .collect();
+        let mut holders: BTreeSet<_> = shown.iter().map(|row| row.thread_id.clone()).collect();
+        holders.remove("t-1");
+        let mut asked = Vec::new();
+        let mut visible = |thread: &str| {
+            asked.push(thread.to_owned());
+            thread != "t-1"
         };
-        let found = transcripts.positions(&seek, &mut |_| true);
-        found.expect("positions").len() as u64
-    };
-    let len = |thread| transcripts.thread_len(thread).expect("len");
-    assert_eq!(count("u", Order::Ascending), len("u"));
-    assert_eq!(count("u", Order::Descending), 0);
-    assert_eq!(count("t", Order::Ascending), 0);
-    assert_eq!(count("t", Order::Descending), len("t"));
+        let threads = transcripts.threads(listed, &mut visible).expect("threads");
+        assert_eq!(threads, Vec::from_iter(holders));
+        assert_eq!(asked, ["t", "t-1", "t-1-a", "u"], "each thread once");
+
+        for thread in ["t", "t-1", "t-1-a", "u", "missing"] {
+            let mut expected: Vec<_> = (shown.iter())
+                .filter(|row| row.thread_id == thread)
+                .map(|row| key(row))
+                .collect();
+            expected.sort();
+            let len = transcripts.len(listed, thread).expect("len");
+            assert_eq!(len, expected.len() as u64);
+            for order in [Order::Ascending, Order::Descending] {
+                for limit in [1, 7, 500] {
+                    let page = |after: Option<&ThreadKey>| {
+                        let rows = transcripts.page(listed, thread, after, order, limit)?;
+                        Ok(rows.iter().map(key).collect())
+                    };
+                    assert_eq!(drain(limit, page), expected, "{thread} {order:?} {limit}");
+                    if listed == Listed::Rows {
+                        let positions = |after: Option<&ThreadKey>| {
+                            transcripts.positions(thread, after, order, limit)
+                        };
+                        assert_eq!(drain(limit, positions), expected);
+                    }
+                }
+                expected.reverse();
+            }
+        }
+    }
 }
 
 #[test]
@@ -166,7 +149,7 @@ fn thread_reads_follow_ordinal_then_id() {
     let page = |after: Option<(u64, &str)>, order, limit| {
         let after = after.map(|(ordinal, id)| (ordinal, id.to_owned()));
         ids(&transcripts
-            .page("t", after.as_ref(), order, limit)
+            .page(Listed::Rows, "t", after.as_ref(), order, limit)
             .expect("page"))
     };
     assert_eq!(page(None, Order::Ascending, 2), ["d", "a"]);
@@ -342,25 +325,22 @@ fn a_damaged_row_is_an_error_naming_it_never_a_skip() {
 fn every_read_of_a_broken_ledger_fails() {
     let sql = broken_ledger();
     let transcripts = Transcripts::new(&sql);
-    let seek = Seek {
-        thread_id: None,
-        after: None,
-        order: Order::Ascending,
-        limit: 1,
-    };
-    let page = transcripts.page("t", None, Order::Ascending, 1);
+    let page = |listed| transcripts.page(listed, "t", None, Order::Ascending, 1);
     for failed in [
         transcripts.get("a").is_err(),
         transcripts.contains("a").is_err(),
         transcripts.max_ordinal("t").is_err(),
-        transcripts.thread_len("t").is_err(),
+        transcripts.len(Listed::Rows, "t").is_err(),
         transcripts.thread_range("t", 0..=1).is_err(),
-        page.is_err(),
+        page(Listed::Rows).is_err(),
+        page(Listed::Markers).is_err(),
         transcripts.turn_rows("t", "u").is_err(),
         transcripts.turn_ordinals("t", "u").is_err(),
         transcripts.thread_item_ids("t").is_err(),
-        transcripts.positions(&seek, &mut |_| true).is_err(),
-        transcripts.markers(&seek, &mut |_| true).is_err(),
+        transcripts
+            .positions("t", None, Order::Ascending, 1)
+            .is_err(),
+        transcripts.threads(Listed::Rows, &mut |_| true).is_err(),
         transcripts.has_marker("t", "m").is_err(),
         transcripts.max_persisted_row("k").is_err(),
         transcripts.import_scope("import-i").is_err(),
