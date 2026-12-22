@@ -207,6 +207,7 @@ fn snapshot(prs: &[(&str, &str, &str)]) -> StoreSnapshot {
                     let pr = v1::PullRequest {
                         number: 7,
                         branch: named("feat/x"),
+                        forge_key: named("github"),
                         repo_id: named(repo),
                         lane_id: named(lane),
                         head_sha: format!("sha-{id}"),
@@ -222,7 +223,7 @@ fn snapshot(prs: &[(&str, &str, &str)]) -> StoreSnapshot {
 
 #[test]
 fn mark_as_checked_only_offers_commits_from_the_docs_repository() {
-    let bound = project("repo_binding", "/src/app");
+    let bound = project("repo_binding", "git@github.com:org/app.git");
     let pick = |snapshot: &StoreSnapshot, project: &v1::Project, selected: &str| {
         verification_commit(snapshot, Some(project), selected)
     };
@@ -239,10 +240,31 @@ fn mark_as_checked_only_offers_commits_from_the_docs_repository() {
 
     let one = snapshot(&[("1", "lane-b", "org/app"), ("3", "lane-a", "org/app")]);
     assert_eq!(pick(&one, &bound, "1"), from("3"));
-    assert!(pick(&one, &project("workspace", "app"), "3").is_err());
+    assert!(
+        pick(
+            &one,
+            &project("workspace", "git@github.com:org/app.git"),
+            "3"
+        )
+        .is_err()
+    );
     assert!(verification_commit(&one, None, "3").is_err());
 
-    let two = snapshot(&[("3", "lane-a", "app"), ("4", "lane-a", "org/app")]);
+    let two = snapshot(&[("3", "lane-a", "org/app"), ("4", "lane-a", "org/app")]);
     assert!(pick(&two, &bound, "").is_err(), "ambiguous");
     assert_eq!(pick(&two, &bound, "4"), from("4"));
+
+    let namesake = snapshot(&[("5", "lane-a", "fork/app"), ("6", "lane-a", "app")]);
+    assert!(
+        pick(&namesake, &bound, "5").is_err(),
+        "same name, other owner"
+    );
+    assert!(pick(&namesake, &bound, "6").is_err(), "no owner on the PR");
+    let folder = project("repo_binding", "/src/app");
+    assert!(
+        pick(&one, &folder, "3").is_err(),
+        "a folder has no forge identity"
+    );
+    let both = snapshot(&[("3", "lane-a", "org/app"), ("5", "lane-a", "fork/app")]);
+    assert_eq!(pick(&both, &bound, "5"), from("3"));
 }
