@@ -4,19 +4,14 @@ use std::collections::HashMap;
 
 use akort_client::StoreSnapshot;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, EntityId, FocusHandle, Focusable as _,
-    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
+    AnyElement, ClickEvent, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Global,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
 };
 
 use crate::components;
-use crate::favicon_cache::{FaviconCache, favicon_cache_key};
 use crate::layout::{LayoutRects, Rect};
-use crate::project_icon::{project_wants_favicon, render_project_icon};
-use crate::session::{
-    AgentAction, DesktopSession, DetailsSubView, ManagementView, OperationalStopKind, PanelTab,
-    RoutingTab, operational_stop_kind,
-};
+use crate::session::{DesktopSession, DetailsSubView, ManagementView, PanelTab, RoutingTab};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, AgentState};
 use crate::v1;
@@ -24,20 +19,27 @@ use crate::views::placed;
 use crate::views::shortcuts::{chord, shift_chord};
 
 mod account_popover;
+mod context_menu;
 mod folder_picker;
+mod import_modal;
 mod new_thread;
+mod palette_view;
+mod recovery_banner;
 mod route_picker;
 mod toasts;
 
+pub use context_menu::{handle_context_menu_key, handle_context_menu_key_for_window};
 pub use new_thread::{
     ProjectChoice, available_projects, new_thread_error, selected_new_thread_folders,
     selected_new_thread_project_id, submit_new_thread, toggle_new_thread_folder,
 };
 
+use palette_view::footer_hint;
+
 pub const PALETTE_W: f32 = 640.0;
 pub const PALETTE_MAX_H: f32 = 480.0;
 pub const IMPORT_MODAL_W: f32 = 880.0;
-pub const IMPORT_MODAL_MAX_H: f32 = 740.0;
+pub const IMPORT_MODAL_MAX_H: f32 = 776.0;
 pub const ROUTE_PICKER_W: f32 = 532.0;
 pub const ROUTE_PICKER_H: f32 = 590.0;
 pub const MENU_W: f32 = 256.0;
@@ -234,7 +236,7 @@ pub(super) fn overlay_keycap(label: impl Into<SharedString>) -> Div {
         .h(px(20.0))
         .min_w(px(20.0))
         .px(px(5.0))
-        .rounded(px(5.0))
+        .rounded(px(theme::radius::CHIP))
         .bg(theme::LIP)
         .text_color(theme::BODY)
         .child(label.into())
@@ -296,7 +298,9 @@ pub fn render_overlays_for_window(
             .filter(|b| b.unresolved_count > 0 && !session.recovery_banner_dismissed)
         {
             any = true;
-            layers = layers.child(render_recovery_banner(session, layout, &banner, cx));
+            layers = layers.child(recovery_banner::render_recovery_banner(
+                session, layout, &banner, cx,
+            ));
         }
 
         if session.import_modal_open {
@@ -311,7 +315,7 @@ pub fn render_overlays_for_window(
                             s.close_import_modal(cx);
                         })),
                 )
-                .child(render_import_modal(session, layout, cx));
+                .child(import_modal::render_import_modal(session, layout, cx));
         }
 
         if session.command_palette_open {
@@ -328,7 +332,12 @@ pub fn render_overlays_for_window(
                             s.toggle_command_palette(cx);
                         })),
                 )
-                .child(render_command_palette(session, layout, palette_focus, cx));
+                .child(palette_view::render_command_palette(
+                    session,
+                    layout,
+                    palette_focus,
+                    cx,
+                ));
         }
 
         if session.route_picker_open {
@@ -409,7 +418,7 @@ pub fn render_overlays_for_window(
                         }
                     })),
             )
-            .child(render_context_menu(
+            .child(context_menu::render_context_menu(
                 session,
                 layout,
                 menu,
@@ -440,338 +449,6 @@ fn sync_account_popover_lifecycle(
         state.account_was_open = false;
     }
     state.account_open_gen
-}
-
-fn outcome_badge(status: Option<i32>) -> (&'static str, theme::Token, theme::Token) {
-    match status.and_then(|s| v1::RecoveryOutcomeStatus::try_from(s).ok()) {
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeResumed) => (
-            "Resumed",
-            theme::STATUS_POSITIVE,
-            AgentState::Running.color(),
-        ),
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeStillPaused) => {
-            ("Paused", theme::STATUS_WARN, AgentState::NeedsYou.color())
-        }
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeFailedRetryable) => {
-            ("Needs retry", theme::STATUS_RED, AgentState::Failed.color())
-        }
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeSkipped) => {
-            ("Skipped", theme::RAISED, theme::MUTED)
-        }
-        None => ("Paused", theme::STATUS_WARN, theme::RECONNECT),
-    }
-}
-
-fn render_recovery_banner(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    banner: &akort_client::RecoveryBanner,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let outcomes: Vec<&v1::RecoveryLeadOutcome> = session
-        .snapshot
-        .recovery_outcomes
-        .iter()
-        .filter(|((rid, _), _)| rid == &banner.recovery_id)
-        .map(|(_, o)| o)
-        .collect();
-    let drawer_open = session.recovery_drawer_open;
-    let banner_w = 560.0_f32.min((layout.window.w - 24.0).max(320.0));
-    let x = (layout.window.w - banner_w - 16.0).max(8.0).round();
-    let y = (layout.chrome.bottom() + 8.0).round();
-    let headline = format!(
-        "Connection restored · {} leads paused",
-        banner.unresolved_count
-    );
-
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .w(px(banner_w))
-        .rounded(px(8.0))
-        .bg(theme::WARN)
-        .border_1()
-        .border_color(theme::RECONNECT.alpha(0.5))
-        .shadow_lg()
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .h(px(40.0))
-                .px(px(12.0))
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w_0()
-                        .child(components::icon(
-                            theme::RECONNECTING.glyph,
-                            14.0,
-                            theme::RECONNECT,
-                        ))
-                        .child(
-                            components::text(theme::size::CHROME + bump, theme::INK, headline)
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .flex_none()
-                        .gap(px(6.0))
-                        .child(
-                            components::secondary_button(
-                                "recovery-toggle-drawer",
-                                if drawer_open { "Hide" } else { "Details" },
-                            )
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(
-                                |s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = !s.recovery_drawer_open;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            components::secondary_button("recovery-resume-all", "Resume all")
-                                .h(px(24.0))
-                                .border_color(theme::RECONNECT)
-                                .text_color(theme::RECONNECT)
-                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = true;
-                                    s.resume_all_recovery(cx);
-                                })),
-                        )
-                        .child(
-                            components::secondary_button("recovery-dismiss", "Dismiss")
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = false;
-                                    s.dismiss_recovery_banner(cx);
-                                })),
-                        ),
-                ),
-        );
-
-    if drawer_open {
-        let mut rows: Vec<(String, Option<i32>, String)> = outcomes
-            .iter()
-            .map(|o| (o.lead_id.clone(), o.status, o.detail.clone()))
-            .collect();
-        for ((rid, lead_id), entry) in session.snapshot.recovery_leads.iter() {
-            if rid == &banner.recovery_id
-                && entry.unresolved
-                && !rows.iter().any(|(id, _, _)| id == lead_id)
-            {
-                let status = entry.last_outcome.as_ref().and_then(|o| o.status);
-                let detail = entry
-                    .last_outcome
-                    .as_ref()
-                    .map(|o| o.detail.clone())
-                    .unwrap_or_else(|| "Paused during disconnect".to_owned());
-                rows.push((lead_id.clone(), status, detail));
-            }
-        }
-        let mut drawer = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .border_t_1()
-            .border_color(theme::RECONNECT.alpha(0.25))
-            .bg(theme::PANEL);
-        if rows.is_empty() {
-            drawer = drawer.child(components::text(
-                theme::size::CHROME_SMALL + bump,
-                theme::MUTED,
-                format!(
-                    "{} of {} paused leads awaiting resume.",
-                    banner.unresolved_count, banner.total_leads
-                ),
-            ));
-        } else {
-            for (lead_id, status, detail) in rows.into_iter().take(6) {
-                let (label, fill, color) = outcome_badge(status);
-                let name = session
-                    .agent(&lead_id)
-                    .map_or_else(|| lead_id.clone(), |a| a.title.clone());
-                drawer = drawer.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .h(px(24.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(
-                                    components::mono(
-                                        theme::size::MONO_COUNTER + bump,
-                                        color,
-                                        label,
-                                    )
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(fill),
-                                )
-                                .child(
-                                    components::text(
-                                        theme::size::CHROME_SMALL + bump,
-                                        theme::INK,
-                                        name,
-                                    )
-                                    .truncate(),
-                                ),
-                        )
-                        .child(
-                            components::text(theme::size::TRAY_LABEL + bump, theme::MUTED, detail)
-                                .truncate(),
-                        ),
-                );
-            }
-        }
-        drawer = drawer.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .pt(px(4.0))
-                .border_t_1()
-                .border_color(theme::HAIRLINE)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    format!(
-                        "batch {} · {} unresolved",
-                        banner.recovery_id, banner.unresolved_count
-                    ),
-                ))
-                .child(
-                    components::secondary_button("recovery-retry-unresolved", "Retry unresolved")
-                        .h(px(24.0))
-                        .border_color(theme::RECONNECT)
-                        .text_color(theme::RECONNECT)
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.resume_all_recovery(cx);
-                        })),
-                ),
-        );
-        card = card.child(drawer);
-    }
-
-    div()
-        .absolute()
-        .left(px(x))
-        .top(px(y))
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(card)
-        .into_any_element()
-}
-
-fn render_import_modal(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let rect = import_modal_rect(layout);
-    let modal_bg = theme::PANEL;
-    let modal_border = theme::CARD_EDGE;
-    let modal_hairline = theme::HAIRLINE;
-    let header = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .h(px(42.0))
-        .px(px(16.0))
-        .bg(modal_bg)
-        .border_b_1()
-        .border_color(modal_hairline)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon("archive", 14.0, theme::BORDER_PRIMARY))
-                .child(
-                    components::text(theme::size::CHROME + bump, theme::INK, "Import Workspaces")
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(overlay_keycap("Esc"))
-                .child(
-                    div()
-                        .id("import-modal-close")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(26.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(theme::MENU))
-                        .cursor_pointer()
-                        .child(components::icon("x", 14.0, theme::MUTED))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            s.close_import_modal(cx);
-                        })),
-                ),
-        );
-
-    let surface = div()
-        .key_context("ImportModal")
-        .flex()
-        .flex_col()
-        .size_full()
-        .rounded(px(14.0))
-        .bg(modal_bg)
-        .border_1()
-        .border_color(modal_border)
-        .shadow_lg()
-        .overflow_hidden()
-        .child(header)
-        .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-            crate::views::import_wizard::render_import_wizard(session, layout, cx),
-        ));
-
-    placed(rect)
-        .id("import-modal-card")
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(surface)
-        .into_any_element()
 }
 
 const SCOPE_CHIPS: [(&str, &str); 6] = [
@@ -1935,768 +1612,12 @@ pub fn activate_palette_action(
     }
 }
 
-fn render_command_palette(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    palette_focus: Option<&FocusHandle>,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let rect = palette_rect(layout);
-    let session_id = cx.entity_id();
-    let input = palette_input(cx);
-    let input_focus = input.focus_handle(cx);
-    let (scope, _) = active_scope(&session.command_palette_query);
-
-    let (sections, running_count) = build_palette_sections(session);
-    let key_actions: Vec<PaletteAction> = sections
-        .iter()
-        .flat_map(|(_, items, _)| items.iter().map(|entry| entry.action.clone()))
-        .collect();
-    let visible_count = key_actions.len();
-    let selected_idx = if visible_count == 0 {
-        0
-    } else {
-        palette_selected_index(session_id, cx).min(visible_count - 1)
-    };
-    set_palette_selected_index(session_id, selected_idx, cx);
-
-    let focus_for_click = input_focus.clone();
-    let search_bar = div()
-        .id("palette-search-input")
-        .w_full()
-        .flex_none()
-        .h(px(40.0))
-        .px(px(10.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_2()
-        .border_color(theme::FOCUS)
-        .cursor_text()
-        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-            window.focus(&focus_for_click, cx);
-            cx.notify();
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .flex_1()
-                .min_w_0()
-                .child(components::icon("search", 14.0, theme::MUTED))
-                .child(div().flex_1().min_w_0().child(input.clone())),
-        )
-        .child(
-            overlay_keycap("Esc")
-                .id("palette-esc")
-                .cursor_pointer()
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    set_palette_selected_index(session_id, 0, cx);
-                    s.toggle_command_palette(cx);
-                })),
-        );
-
-    let chips_row = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .pt(px(8.0))
-        .pb(px(6.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .children(SCOPE_CHIPS.into_iter().map(|(prefix, label)| {
-                    let selected = scope == Some(prefix);
-                    let chip_input = input.clone();
-                    components::pill_chip(label, selected)
-                        .id(SharedString::from(format!("palette-scope-{prefix}")))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            if active_scope(&s.command_palette_query).0 == Some(prefix) {
-                                s.command_palette_query.clear();
-                            } else {
-                                s.command_palette_query = format!("{prefix} ");
-                            }
-                            let next = s.command_palette_query.clone();
-                            chip_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                            set_palette_selected_index(session_id, 0, cx);
-                            s.schedule_palette_search(cx);
-                            cx.notify();
-                        }))
-                })),
-        )
-        .child(components::text(
-            theme::size::TRAY_LABEL + bump,
-            theme::TERTIARY,
-            "Tab cycles scope",
-        ));
-
-    let mut list = div()
-        .id("palette-results-scroll")
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .py(px(4.0))
-        .overflow_y_scroll();
-
-    let mut flat_idx = 0usize;
-    for (section_idx, (label, entries, show_all_agents)) in sections.into_iter().enumerate() {
-        let mut header = components::section_label(label).px(px(8.0)).pb(px(4.0));
-        header = if section_idx == 0 {
-            header.pt(px(4.0))
-        } else {
-            header.pt(px(6.0))
-        };
-        list = list.child(header);
-        for entry in entries {
-            let is_active = flat_idx == selected_idx;
-            flat_idx += 1;
-            let action = entry.action;
-            let leading_icon = if let Some(picon) = entry.project_icon {
-                let cached = if project_wants_favicon(picon.settings.as_ref()) {
-                    let path = picon
-                        .settings
-                        .as_ref()
-                        .map_or("", |s| s.favicon_path.as_str());
-                    let key = favicon_cache_key(picon.revision, path);
-                    FaviconCache::ensure_loaded(&picon.id, &key, session, cx)
-                } else {
-                    None
-                };
-                render_project_icon(&picon.name, picon.settings.as_ref(), cached, 24.0)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.0))
-                    .rounded(px(6.0))
-                    .bg(theme::TILE)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .child(components::icon(entry.icon, 14.0, entry.icon_color))
-                    .into_any_element()
-            };
-            list = list.child(
-                palette_row(
-                    entry.id,
-                    leading_icon,
-                    entry.title,
-                    entry.status,
-                    entry.shortcut,
-                    entry.metric,
-                    entry.breadcrumb,
-                    is_active,
-                    bump,
-                )
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    activate_palette_action(s, action.clone(), cx);
-                })),
-            );
-        }
-        if show_all_agents {
-            list = list.child(
-                div()
-                    .id("palette-show-all-agents")
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::HIGHLIGHT))
-                    .child(components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        theme::ACCENT,
-                        format!("Show all {running_count} agents"),
-                    ))
-                    .child(components::icon("arrow-right", 12.0, theme::ACCENT))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.set_tab(PanelTab::Tree, cx);
-                        s.command_palette_open = false;
-                        s.command_palette_query.clear();
-                        set_palette_selected_index(session_id, 0, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-    }
-
-    let footer = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .h(px(34.0))
-        .px(px(12.0))
-        .bg(theme::PALETTE)
-        .border_t_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(footer_hint("↑↓", "Navigate", bump))
-                .child(footer_hint("↵", "Open", bump))
-                .child(footer_hint("Tab", "Scope", bump))
-                .child(footer_hint("Esc", "Close", bump)),
-        )
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            if session.palette_search_loading {
-                format!("Searching… · {visible_count} shown")
-            } else {
-                format!("{visible_count} shown")
-            },
-        ));
-
-    let mut surface = components::l6_surface()
-        .key_context("PaletteSearch")
-        .flex()
-        .flex_col()
-        .size_full()
-        .overflow_hidden();
-    if let Some(focus) = palette_focus {
-        surface = surface.track_focus(focus);
-    }
-    let key_input = input.clone();
-    // Handle keys on the outer palette focus handle too so RootView's palette_focus works seamlessly before clicking TextInput.
-    surface = surface
-        .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-            if key_input.read(cx).is_focused(window) {
-                return;
-            }
-            let ks = &event.keystroke;
-            if ks.key == "escape" || ks.modifiers.control || ks.modifiers.platform {
-                return;
-            }
-            match ks.key.as_str() {
-                "up" => {
-                    move_palette_selection(session_id, -1, key_actions.len(), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "down" => {
-                    move_palette_selection(session_id, 1, key_actions.len(), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "enter" => {
-                    if !key_actions.is_empty() {
-                        let idx = palette_selected_index(session_id, cx).min(key_actions.len() - 1);
-                        let action = key_actions[idx].clone();
-                        activate_palette_action(s, action, cx);
-                    }
-                    cx.stop_propagation();
-                }
-                "backspace" => {
-                    s.command_palette_query.pop();
-                    let next = s.command_palette_query.clone();
-                    key_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                    set_palette_selected_index(session_id, 0, cx);
-                    s.schedule_palette_search(cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "tab" => {
-                    cycle_palette_scope(&mut s.command_palette_query, ks.modifiers.shift);
-                    let next = s.command_palette_query.clone();
-                    key_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                    set_palette_selected_index(session_id, 0, cx);
-                    s.schedule_palette_search(cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                _ => {
-                    if !ks.modifiers.alt
-                        && let Some(ch) = ks.key_char.as_deref()
-                        && !ch.is_empty()
-                        && !ch.chars().any(char::is_control)
-                    {
-                        s.command_palette_query.push_str(ch);
-                        let next = s.command_palette_query.clone();
-                        key_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                        set_palette_selected_index(session_id, 0, cx);
-                        s.schedule_palette_search(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }
-            }
-        }))
-        .child(top_highlight_seam())
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .px(px(10.0))
-                .pt(px(10.0))
-                .overflow_hidden()
-                .child(search_bar)
-                .child(chips_row)
-                .child(components::hairline_h())
-                .child(list),
-        )
-        .child(footer);
-
-    // Keep occlusion on the outer positioned wrapper so `surface`'s `track_focus` mouse-down still runs first.
-    placed(rect)
-        .id("command-palette-card")
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(surface)
-        .into_any_element()
-}
-
 fn capitalize_role(role: &str) -> String {
     let mut chars = role.chars();
     match chars.next() {
         Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
         None => "Agent".to_owned(),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn palette_row(
-    id: impl Into<gpui::ElementId>,
-    leading_icon: AnyElement,
-    title: impl Into<SharedString>,
-    status: Option<AgentState>,
-    shortcut: Option<SharedString>,
-    metric: impl Into<SharedString>,
-    breadcrumb: impl Into<SharedString>,
-    active: bool,
-    bump: f32,
-) -> gpui::Stateful<Div> {
-    let metric_str: SharedString = metric.into();
-    let right = if let Some(key) = shortcut {
-        overlay_keycap(key).into_any_element()
-    } else if let Some(state) = status {
-        components::status_badge(state).into_any_element()
-    } else if metric_str.as_ref() == "Archived" {
-        div()
-            .flex_none()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(5.0))
-            .bg(theme::RAISED)
-            .border_1()
-            .border_color(theme::CARD_EDGE)
-            .child(components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::MUTED,
-                metric_str,
-            ))
-            .into_any_element()
-    } else {
-        components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, metric_str)
-            .flex_none()
-            .into_any_element()
-    };
-    let mut row = div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .h(px(42.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::HIGHLIGHT))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .flex_1()
-                .min_w_0()
-                .child(leading_icon)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .flex_1()
-                        .child(components::title(theme::size::NODE_TITLE + bump, title).truncate())
-                        .child(
-                            components::metadata(theme::size::TRAY_LABEL + bump, breadcrumb)
-                                .truncate(),
-                        ),
-                ),
-        )
-        .child(right);
-    if active {
-        row = row.bg(theme::HIGHLIGHT);
-    }
-    row
-}
-
-pub(super) fn footer_hint(key: &'static str, label: &'static str, bump: f32) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(overlay_keycap(key))
-        .child(components::text(
-            theme::size::TRAY_LABEL + bump,
-            theme::MUTED,
-            label,
-        ))
-}
-
-fn step_context_menu_index(current: usize, delta: isize, len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let clamped = current.min(len - 1);
-    if delta < 0 {
-        if clamped == 0 { len - 1 } else { clamped - 1 }
-    } else {
-        (clamped + 1) % len
-    }
-}
-
-/// Handles Up/Down/Enter for an open main-window context menu; returns `false` for all other keys.
-pub fn handle_context_menu_key(
-    session: &mut DesktopSession,
-    event: &KeyDownEvent,
-    window: &mut Window,
-    cx: &mut Context<DesktopSession>,
-) -> bool {
-    handle_context_menu_key_for_window(session, event, true, window, cx)
-}
-
-/// Handles Up/Down/Enter only when the open context menu belongs to `window`.
-pub fn handle_context_menu_key_for_window(
-    session: &mut DesktopSession,
-    event: &KeyDownEvent,
-    is_main_window: bool,
-    window: &mut Window,
-    cx: &mut Context<DesktopSession>,
-) -> bool {
-    if !session
-        .context_menu
-        .as_ref()
-        .is_some_and(|m| m.matches_window(window.window_handle().window_id(), is_main_window))
-    {
-        return false;
-    }
-    let ks = &event.keystroke;
-    if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
-        return false;
-    }
-    let count = AgentAction::ALL.len();
-    match ks.key.as_str() {
-        "up" => {
-            if let Some(menu) = &mut session.context_menu {
-                menu.selected_index = step_context_menu_index(menu.selected_index, -1, count);
-            }
-            cx.notify();
-            true
-        }
-        "down" => {
-            if let Some(menu) = &mut session.context_menu {
-                menu.selected_index = step_context_menu_index(menu.selected_index, 1, count);
-            }
-            cx.notify();
-            true
-        }
-        "enter" => {
-            let Some(menu) = session.context_menu.take() else {
-                return false;
-            };
-            let selected = menu.selected_index.min(count - 1);
-            let action = AgentAction::ALL[selected];
-            let target = menu
-                .target
-                .or_else(|| session.resolve_agent_target(&menu.agent_id));
-            if let Some(target) = target {
-                session.dispatch_agent_action(target, action, window, cx);
-            } else {
-                cx.notify();
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ContextMenuItemSpec {
-    action: AgentAction,
-    id: &'static str,
-    icon: &'static str,
-    label: &'static str,
-    shortcut: Option<&'static str>,
-    destructive: bool,
-}
-
-fn context_menu_specs(
-    is_pinned: bool,
-    can_pin: bool,
-    stop_kind: OperationalStopKind,
-    watcher_paused: bool,
-    selected_index: usize,
-) -> Vec<ContextMenuItemSpec> {
-    let selected = selected_index.min(AgentAction::ALL.len() - 1);
-    AgentAction::ALL
-        .into_iter()
-        .enumerate()
-        .map(|(idx, action)| {
-            let (id, icon, label, destructive) = match action {
-                AgentAction::OpenInline => {
-                    ("ctx-open-inline", "message-square", action.label(), false)
-                }
-                AgentAction::PopOutWindow => {
-                    ("ctx-pop-out", "external-link", action.label(), false)
-                }
-                AgentAction::PinToGrid => (
-                    "ctx-pin-grid",
-                    "pin",
-                    if is_pinned {
-                        "Unpin from Grid"
-                    } else {
-                        action.label()
-                    },
-                    false,
-                ),
-                AgentAction::SteerNow => ("ctx-steer-now", "zap", action.label(), false),
-                AgentAction::SwitchModel => (
-                    "ctx-switch-model",
-                    "arrow-left-right",
-                    action.label(),
-                    false,
-                ),
-                AgentAction::FocusSubtree => ("ctx-focus-subtree", "focus", action.label(), false),
-                AgentAction::ViewDetailsAndLogs => ("ctx-view-logs", "logs", action.label(), false),
-                AgentAction::CopyThreadLink => ("ctx-copy-link", "link", action.label(), false),
-                AgentAction::RestartFresh => ("ctx-restart", "rotate-ccw", action.label(), true),
-                AgentAction::StopAgentOrSubtree => {
-                    let (icon, label, destructive) = match stop_kind {
-                        OperationalStopKind::Watcher if watcher_paused => {
-                            ("play", "Resume watcher", false)
-                        }
-                        OperationalStopKind::Watcher => ("pause", "Pause watcher", true),
-                        OperationalStopKind::Subtree => ("square", "Stop subtree", true),
-                        OperationalStopKind::SingleAgent => ("square", "Stop agent", true),
-                    };
-                    ("ctx-stop-agent", icon, label, destructive)
-                }
-            };
-            let shortcut = if action == AgentAction::PinToGrid && !is_pinned && !can_pin {
-                Some("4/4")
-            } else if idx == selected {
-                Some("↵")
-            } else {
-                None
-            };
-            ContextMenuItemSpec {
-                action,
-                id,
-                icon,
-                label,
-                shortcut,
-                destructive,
-            }
-        })
-        .collect()
-}
-
-fn menu_item(spec: &ContextMenuItemSpec, focused: bool, bump: f32) -> gpui::Stateful<Div> {
-    let text_color = if spec.destructive {
-        theme::DANGER
-    } else if focused {
-        theme::INK
-    } else {
-        theme::BODY
-    };
-    let icon_color = if spec.destructive {
-        theme::DANGER
-    } else if focused {
-        theme::INK
-    } else {
-        theme::MUTED
-    };
-    let hover_bg = if spec.destructive {
-        theme::STATUS_RED.alpha(0.65)
-    } else {
-        theme::HIGHLIGHT.hsla()
-    };
-    let mut row = div()
-        .id(spec.id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(28.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon(spec.icon, 14.0, icon_color))
-                .child(
-                    components::text(theme::size::NODE_TITLE + bump, text_color, spec.label)
-                        .font_weight(FontWeight::MEDIUM),
-                ),
-        );
-    if focused {
-        row = row.bg(if spec.destructive {
-            theme::STATUS_RED.alpha(0.65)
-        } else {
-            theme::RAISED.hsla()
-        });
-    }
-    if let Some(key) = spec.shortcut {
-        row = row.child(
-            components::mono(
-                theme::size::MONO_COUNTER + bump,
-                if spec.destructive {
-                    theme::DANGER
-                } else {
-                    theme::MUTED
-                },
-                key,
-            )
-            .font_weight(FontWeight::MEDIUM),
-        );
-    }
-    row
-}
-
-fn menu_divider() -> Div {
-    div().py(px(4.0)).child(
-        div()
-            .w_full()
-            .h(px(1.0))
-            .flex_none()
-            .bg(theme::hairline_rgba()),
-    )
-}
-
-fn render_context_menu(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    menu: &crate::session::ContextMenuState,
-    window_id: Option<WindowId>,
-    is_main_window: bool,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let rect = menu_rect(layout, menu.position, MENU_H);
-    let target_agent_id = menu
-        .target
-        .as_ref()
-        .map_or(menu.agent_id.as_str(), |t| t.agent_id.as_str());
-    let is_pinned = session.is_pinned_to_grid(target_agent_id);
-    let can_pin = session.can_pin_to_grid();
-    let stop_kind = operational_stop_kind(session.agent(target_agent_id));
-    let watcher_paused = session.is_watcher_agent_paused(target_agent_id);
-    let selected_index = menu.selected_index.min(AgentAction::ALL.len() - 1);
-    let specs = context_menu_specs(
-        is_pinned,
-        can_pin,
-        stop_kind,
-        watcher_paused,
-        selected_index,
-    );
-
-    let mut content = div().flex().flex_col().p(px(6.0));
-    let mut emitted_destructive_divider = false;
-
-    for (idx, spec) in specs.iter().enumerate() {
-        if spec.action.is_destructive() && !emitted_destructive_divider {
-            emitted_destructive_divider = true;
-            content = content.child(menu_divider());
-        }
-        let action = spec.action;
-        let menu_target = menu.target.clone();
-        let agent_id = menu.agent_id.clone();
-        content = content.child(
-            menu_item(spec, idx == selected_index, bump)
-                .on_hover(cx.listener(move |s, is_hovered: &bool, _, cx| {
-                    if *is_hovered
-                        && let Some(menu) = &mut s.context_menu
-                        && context_menu_visible_in_window(menu, window_id, is_main_window)
-                        && menu.selected_index != idx
-                    {
-                        menu.selected_index = idx;
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    let target = menu_target
-                        .clone()
-                        .or_else(|| s.resolve_agent_target(&agent_id));
-                    if s.context_menu.as_ref().is_some_and(|m| {
-                        context_menu_visible_in_window(m, window_id, is_main_window)
-                    }) {
-                        s.context_menu = None;
-                    }
-                    if let Some(target) = target {
-                        s.dispatch_agent_action(target, action, window, cx);
-                    } else {
-                        cx.notify();
-                    }
-                })),
-        );
-    }
-
-    placed(rect)
-        .id("context-menu-card")
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(
-            components::l5_surface()
-                .rounded(px(8.0))
-                .flex()
-                .flex_col()
-                .size_full()
-                .overflow_hidden()
-                .child(top_highlight_seam())
-                .child(content),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -2709,16 +1630,19 @@ mod tests {
     };
     use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
     use gpui::{
-        AppContext as _, AssetSource, Keystroke, Modifiers, TestAppContext, VisualContext as _,
-        point, size,
+        AppContext as _, AssetSource, KeyDownEvent, Keystroke, Modifiers, TestAppContext,
+        VisualContext as _, point, size,
     };
 
+    use super::context_menu::{context_menu_specs, step_context_menu_index};
+    use super::recovery_banner::outcome_badge;
     use super::*;
     use crate::RootView;
     use crate::layout::compute_layout;
     use crate::perf::layout_tree;
     use crate::session::{
-        HandoffContextMode, HandoffTiming, ToastUndoAction, bootstrap_store, is_watcher_paused,
+        AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ToastUndoAction,
+        bootstrap_store, is_watcher_paused, operational_stop_kind,
     };
     use crate::views::shortcuts::register_keybindings;
     use crate::views::tree::{TreeViewState, build_topology, effective_camera, metrics_for_layout};
@@ -3597,8 +2521,8 @@ mod tests {
 
         let laptop = compute_layout(1440.0, 900.0, false, false);
         let clamped = route_picker::clamped_route_picker_rect(&laptop);
-        assert_eq!(clamped.x, 224.0);
-        assert_eq!(clamped.w, 484.0);
+        assert_eq!(clamped.x, 244.0);
+        assert_eq!(clamped.w, 464.0);
         assert!(
             clamped.right() <= laptop.panel.x,
             "clamped route picker ({}) must not overlap right panel ({})",

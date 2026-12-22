@@ -9,6 +9,7 @@ actions!(
     [
         TogglePalette,
         ToggleSidebar,
+        TogglePanel,
         DismissTopLayer,
         SwitchTab1,
         SwitchTab2,
@@ -145,6 +146,8 @@ pub fn root_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-k", TogglePalette, ctx),
         KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
         KeyBinding::new("cmd-b", ToggleSidebar, ctx),
+        KeyBinding::new("ctrl-j", TogglePanel, ctx),
+        KeyBinding::new("cmd-j", TogglePanel, ctx),
         KeyBinding::new("escape", DismissTopLayer, ctx),
         KeyBinding::new("ctrl-1", SwitchTab1, ctx),
         KeyBinding::new("cmd-1", SwitchTab1, ctx),
@@ -190,7 +193,7 @@ mod tests {
     #[test]
     fn root_bindings_cover_ctrl_and_cmd_without_duplicate_dispatch() {
         let bindings = root_keybindings();
-        assert_eq!(bindings.len(), 33);
+        assert_eq!(bindings.len(), 35);
 
         let root_ctx = [KeyContext::parse(ROOT_KEY_CONTEXT).expect("valid root context")];
         let other_ctx = [KeyContext::parse("OtherView").expect("valid other context")];
@@ -207,6 +210,8 @@ mod tests {
             ("cmd-k", TogglePalette.name()),
             ("ctrl-b", ToggleSidebar.name()),
             ("cmd-b", ToggleSidebar.name()),
+            ("ctrl-j", TogglePanel.name()),
+            ("cmd-j", TogglePanel.name()),
             ("escape", DismissTopLayer.name()),
             ("ctrl-1", SwitchTab1.name()),
             ("cmd-1", SwitchTab1.name()),

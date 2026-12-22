@@ -6,10 +6,10 @@ use gpui::{
 };
 
 use crate::brand;
-use crate::components;
+use crate::components::{self, Tone};
 use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, ManagementView, PanelTab};
-use crate::theme::{self, AgentState};
+use crate::theme::{self, AgentState, radius};
 use crate::views::shortcuts::{chord, shift_chord};
 use crate::views::{schedules, sidebar};
 
@@ -23,7 +23,7 @@ pub(super) fn render_rail(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if layout.folded {
-        return render_folded_rail(session, layout, cx);
+        return render_folded_rail(session, cx);
     }
     render_expanded_rail_content(session, layout, shell_ui, false, cx)
 }
@@ -39,35 +39,30 @@ pub(super) fn render_expanded_rail_content(
     let requests = session.owner_requests().len();
     let active_mgmt = session.active_management;
 
-    let collapse_btn = div()
-        .id(if in_drawer {
+    let collapse_btn = components::icon_button(
+        if in_drawer {
             "drawer-close"
         } else {
             "rail-collapse"
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(26.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(theme::RAISED))
-        .cursor_pointer()
-        .child(components::icon("panel-left", 15.0, theme::MUTED))
-        .tooltip(components::tooltip_with_shortcut(
-            if in_drawer {
-                "Close sidebar"
-            } else {
-                "Collapse sidebar"
-            },
-            chord("B"),
-        ))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            if in_drawer {
-                s.set_drawer_open(false, cx);
-            } else {
-                s.toggle_sidebar(cx);
-            }
-        }));
+        },
+        "panel-left",
+        false,
+    )
+    .tooltip(components::tooltip_with_shortcut(
+        if in_drawer {
+            "Close sidebar"
+        } else {
+            "Collapse sidebar"
+        },
+        chord("B"),
+    ))
+    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        if in_drawer {
+            s.set_drawer_open(false, cx);
+        } else {
+            s.toggle_sidebar(cx);
+        }
+    }));
 
     let brand_row = div()
         .flex()
@@ -77,20 +72,29 @@ pub(super) fn render_expanded_rail_content(
         .flex_none()
         .h(px(crate::layout::CHROME_H))
         .px(px(12.0))
-        .mb(px(10.0))
+        .mb(px(12.0))
         .border_b_1()
         .border_color(theme::HAIRLINE)
         .child(
             div()
+                .id("rail-brand")
+                .debug_selector(|| "rail-brand".to_owned())
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(brand::pin_block_mark(22.0))
+                .h(px(28.0))
+                .px(px(6.0))
+                .rounded(px(radius::BTN))
+                .hover(|s| s.bg(theme::RAISED))
+                .cursor_pointer()
+                .child(brand::pin_block_mark(20.0))
                 .child(
                     components::text(theme::size::HEADING + bump, theme::INK, "Akort")
                         .font_weight(FontWeight::SEMIBOLD),
-                ),
+                )
+                .tooltip(components::text_tooltip("Home"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
         )
         .child(collapse_btn);
 
@@ -98,18 +102,19 @@ pub(super) fn render_expanded_rail_content(
         .id("rail-new-mission")
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .h(px(32.0))
-        .mx(px(10.0))
+        .gap(px(10.0))
+        .h(px(36.0))
+        .mx(px(8.0))
         .mb(px(8.0))
-        .rounded(px(8.0))
-        .bg(theme::TILE)
+        .px(px(9.0))
+        .rounded(px(radius::BTN))
+        .bg(theme::RAISED)
         .border_1()
-        .border_color(theme::LINE)
+        .border_color(theme::CARD_EDGE)
         .hover(|s| s.border_color(theme::HOVER_EDGE))
-        .text_size(theme::type_px(theme::size::CHROME, bump))
+        .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::INK)
         .cursor_pointer()
@@ -123,94 +128,24 @@ pub(super) fn render_expanded_rail_content(
             s.open_new_thread_popover(cx);
         }));
 
-    let search_row = div()
-        .id("rail-search")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(30.0))
-        .mx(px(8.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
-        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .text_color(theme::MUTED)
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon("search", 14.0, theme::MUTED))
-                .child("Search"),
-        )
+    let home_active = session.visible_management() == Some(ManagementView::Home);
+    let home_row = rail_nav_row("rail-home", "house", "Home", home_active, bump)
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx)));
+
+    let search_row = rail_nav_row("rail-search", "search", "Search", false, bump)
         .child(components::keycap(chord("K")))
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
             s.set_drawer_open(false, cx);
             s.toggle_command_palette(cx);
         }));
 
-    let needs_active = session.active_tab == PanelTab::NeedsYou && !session.full_page_open();
-    let mut needs_row = div()
-        .id("rail-needs-you")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(30.0))
-        .mx(px(8.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
-        .bg(if needs_active {
-            theme::PANEL
-        } else {
-            theme::NAV
-        })
-        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .text_color(if needs_active {
-            theme::INK
-        } else {
-            theme::MUTED
-        })
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon(
-                    "inbox",
-                    14.0,
-                    if needs_active {
-                        theme::INK
-                    } else {
-                        theme::MUTED
-                    },
-                ))
-                .child("Needs you"),
-        )
+    let needs_active = session.active_tab == PanelTab::NeedsYou
+        && !session.panel_collapsed
+        && !session.full_page_open();
+    let mut needs_row = rail_nav_row("rail-needs-you", "inbox", "Needs you", needs_active, bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)));
-
     if requests > 0 {
-        needs_row = needs_row.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(18.0))
-                .min_w(px(20.0))
-                .px(px(6.0))
-                .rounded_full()
-                .bg(theme::STATUS_WARN)
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .text_color(AgentState::NeedsYou.color())
-                .child(format!("{requests}")),
-        );
+        needs_row = needs_row.child(components::count_pill(requests, Tone::Warn));
     }
 
     let projects_list = sidebar::render_projects_section(session, layout, shell_ui, in_drawer, cx);
@@ -319,11 +254,57 @@ pub(super) fn render_expanded_rail_content(
         .border_color(theme::HAIRLINE)
         .child(brand_row)
         .child(new_thread_btn)
+        .child(home_row)
         .child(search_row)
         .child(needs_row)
         .child(projects_list)
         .child(bottom_bar)
         .into_any_element()
+}
+
+/// A sidebar destination; append a keycap or count as its trailing child.
+fn rail_nav_row(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    active: bool,
+    bump: f32,
+) -> gpui::Stateful<gpui::Div> {
+    let row = div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .h(px(34.0))
+        .mx(px(8.0))
+        .px(px(10.0))
+        .rounded(px(radius::BTN))
+        .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(components::icon(
+                    icon_name,
+                    14.0,
+                    if active { theme::INK } else { theme::MUTED },
+                ))
+                .child(label),
+        );
+    if active {
+        row.bg(theme::SURFACE_ACTIVE)
+            .text_color(theme::INK)
+            .font_weight(FontWeight::MEDIUM)
+    } else {
+        row.text_color(theme::BODY)
+            .hover(|s| s.bg(theme::RAISED).text_color(theme::INK))
+    }
 }
 
 fn rail_badged_icon(
@@ -378,7 +359,7 @@ fn rail_footer_icon_button(
         .items_center()
         .justify_center()
         .h(px(32.0))
-        .rounded(px(8.0))
+        .rounded(px(radius::BTN))
         .bg(bg)
         .hover(|s| {
             s.bg(if active {
@@ -408,7 +389,7 @@ pub(super) fn rail_icon_button(
         .items_center()
         .justify_center()
         .size(px(28.0))
-        .rounded(px(6.0))
+        .rounded(px(radius::BTN))
         .bg(bg)
         .hover(|s| {
             s.bg(if active {

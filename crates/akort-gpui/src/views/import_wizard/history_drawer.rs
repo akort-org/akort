@@ -365,6 +365,7 @@ pub(super) fn render_history_drawer(
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .min_w_0()
         .rounded(px(10.0))
         .bg(BG_SIDEBAR)

@@ -220,8 +220,8 @@ impl DesktopSession {
     pub fn rename_mission(&mut self, mission_id: String, title: String, cx: &mut Context<Self>) {
         let trimmed = title.trim().to_owned();
         if trimmed.is_empty() {
-            self.fail("rename mission: title cannot be empty", cx);
-            self.push_error_toast("Mission title cannot be empty", None, cx);
+            self.fail("rename thread: title cannot be empty", cx);
+            self.push_error_toast("Thread title cannot be empty", None, cx);
             return;
         }
         let expected_rev = self
@@ -234,7 +234,7 @@ impl DesktopSession {
             .store
             .rename_mission(&mission_id, &trimmed, expected_rev);
         self.run_receipt_with_toast(
-            "rename mission",
+            "rename thread",
             rpc,
             Some("Title updated"),
             cx,

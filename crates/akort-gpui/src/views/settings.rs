@@ -935,6 +935,7 @@ fn navigation_shortcut_rows() -> Vec<(&'static str, Vec<SharedString>)> {
             "Toggle sidebar or portrait drawer",
             vec![shortcuts::chord("B")],
         ),
+        ("Toggle side panel", vec![shortcuts::chord("J")]),
         ("Dismiss topmost overlay layer", vec!["Esc".into()]),
         ("Switch Control Panel tabs", vec![shortcuts::chord("1–6")]),
         ("Pop out active surface", vec![shortcuts::shift_chord("O")]),

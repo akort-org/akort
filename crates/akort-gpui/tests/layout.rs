@@ -80,13 +80,13 @@ fn narrow_and_tall_are_portrait_while_900_to_1279_stay_laptop() {
 
     let at_900 = at(900.0, 700.0);
     assert_eq!(at_900.mode, LayoutMode::Laptop);
-    assert_eq!(widths(&at_900), (212.0, 516.0, 172.0));
+    assert_eq!(widths(&at_900), (232.0, 496.0, 172.0));
     assert_no_extra_columns(&at_900);
     assert_landscape_bands(&at_900);
 
     let at_1279 = at(1279.0, 900.0);
     assert_eq!(at_1279.mode, LayoutMode::Laptop);
-    assert_eq!(widths(&at_1279), (212.0, 516.0, 551.0));
+    assert_eq!(widths(&at_1279), (232.0, 496.0, 551.0));
     assert_no_extra_columns(&at_1279);
     assert_landscape_bands(&at_1279);
 }
@@ -95,10 +95,10 @@ fn narrow_and_tall_are_portrait_while_900_to_1279_stay_laptop() {
 fn w1280_canonical_laptop() {
     let l = at(1280.0, 900.0);
     assert_eq!(l.mode, LayoutMode::Laptop);
-    assert_eq!(l.rail, Some(Rect::new(0.0, 40.0, 212.0, 860.0)));
-    assert_eq!(l.coordinator, Rect::new(212.0, 40.0, 516.0, 826.0));
+    assert_eq!(l.rail, Some(Rect::new(0.0, 40.0, 232.0, 860.0)));
+    assert_eq!(l.coordinator, Rect::new(232.0, 40.0, 496.0, 826.0));
     assert_eq!(l.panel, Rect::new(728.0, 40.0, 552.0, 826.0));
-    assert_eq!(l.status, Rect::new(212.0, 866.0, 1068.0, 34.0));
+    assert_eq!(l.status, Rect::new(232.0, 866.0, 1048.0, 34.0));
     assert_no_extra_columns(&l);
     assert_landscape_bands(&l);
 }
@@ -107,11 +107,11 @@ fn w1280_canonical_laptop() {
 fn w1440_canonical_workspace_layout() {
     let l = at(1440.0, 900.0);
     assert_eq!(l.mode, LayoutMode::Laptop);
-    assert_eq!(widths(&l), (212.0, 516.0, 712.0));
-    assert_eq!(l.coordinator, Rect::new(212.0, 40.0, 516.0, 826.0));
+    assert_eq!(widths(&l), (232.0, 496.0, 712.0));
+    assert_eq!(l.coordinator, Rect::new(232.0, 40.0, 496.0, 826.0));
     assert_eq!(l.panel, Rect::new(728.0, 40.0, 712.0, 826.0));
     assert_eq!(l.panel_body, Rect::new(728.0, 76.0, 712.0, 790.0));
-    assert_eq!(l.composer, Rect::new(230.0, 778.0, 480.0, 72.0));
+    assert_eq!(l.composer, Rect::new(250.0, 778.0, 460.0, 72.0));
     assert_eq!(l.type_bump, 0.0);
     assert!(!l.folded);
     assert_no_extra_columns(&l);
@@ -122,7 +122,7 @@ fn w1440_canonical_workspace_layout() {
 fn w1440_sidebar_only_folds_when_explicitly_collapsed() {
     let expanded = compute_layout(1440.0, 900.0, false, false);
     assert!(!expanded.folded);
-    assert_eq!(widths(&expanded), (212.0, 516.0, 712.0));
+    assert_eq!(widths(&expanded), (232.0, 496.0, 712.0));
     assert_no_extra_columns(&expanded);
 
     let collapsed = compute_layout(1440.0, 900.0, true, false);
@@ -134,15 +134,42 @@ fn w1440_sidebar_only_folds_when_explicitly_collapsed() {
 #[test]
 fn w1440_management() {
     let l = compute_layout(1440.0, 900.0, false, true);
-    assert_eq!(l.rail.map(|r| r.w), Some(236.0));
+    assert_eq!(l.rail.map(|r| r.w), Some(232.0));
     assert_eq!(
         l.management_list,
-        Some(Rect::new(236.0, 40.0, 280.0, 826.0))
+        Some(Rect::new(232.0, 40.0, 280.0, 826.0))
     );
     assert_eq!(
         l.management_detail,
-        Some(Rect::new(516.0, 40.0, 924.0, 826.0))
+        Some(Rect::new(512.0, 40.0, 928.0, 826.0))
     );
+}
+
+#[test]
+fn rail_width_is_the_same_on_threads_and_full_pages() {
+    for (w, h) in [
+        (900.0, 700.0),
+        (1280.0, 800.0),
+        (1512.0, 960.0),
+        (1680.0, 1050.0),
+        (2040.0, 1200.0),
+        (2560.0, 1440.0),
+    ] {
+        for collapsed in [false, true] {
+            let thread = compute_layout(w, h, collapsed, false);
+            let page = compute_layout(w, h, collapsed, true);
+            assert_eq!(page.rail, thread.rail, "{w}x{h} collapsed={collapsed}");
+            assert_eq!(page.status, thread.status);
+            assert_eq!((page.folded, thread.folded), (collapsed, collapsed));
+            let (rail, list, detail) = (
+                page.rail.unwrap(),
+                page.management_list.unwrap(),
+                page.management_detail.unwrap(),
+            );
+            assert_eq!(rail.w + list.w + detail.w, w);
+            assert_eq!((list.x, detail.x), (rail.right(), list.right()));
+        }
+    }
 }
 
 #[test]

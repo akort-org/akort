@@ -8,7 +8,7 @@ pub(super) struct PageExit {
     pub(super) label: &'static str,
 }
 
-/// Title and single exit of a full-width page; Home is the root page, so it has no exit.
+/// Title and single exit of a full-width page; Home without a thread is the root and has no exit.
 pub(super) struct PageHeader {
     pub(super) title: &'static str,
     pub(super) exit: Option<PageExit>,
@@ -17,35 +17,27 @@ pub(super) struct PageHeader {
 impl PageHeader {
     pub(super) fn for_session(session: &DesktopSession) -> Option<Self> {
         let has_thread = session.active_mission().is_some();
-        match session.visible_management() {
-            Some(ManagementView::Home) => Some(Self {
-                title: "Home",
-                exit: None,
-            }),
-            Some(view) => {
-                let (icon, label) = management_exit_button_copy(view, has_thread);
-                Some(Self {
-                    title: management_header_title(view),
-                    exit: Some(PageExit {
-                        id: "chrome-back-mission",
-                        icon,
-                        label,
-                    }),
-                })
-            }
-            None if session.settings_open => {
-                let (icon, label) = page_exit_copy(has_thread);
-                Some(Self {
-                    title: "Settings",
-                    exit: Some(PageExit {
-                        id: "settings-close",
-                        icon,
-                        label,
-                    }),
-                })
-            }
-            None => None,
+        if let Some(view) = session.visible_management() {
+            return Some(Self {
+                title: management_header_title(view),
+                exit: management_exit_copy(view, has_thread).map(|(icon, label)| PageExit {
+                    id: "chrome-back-mission",
+                    icon,
+                    label,
+                }),
+            });
         }
+        session.settings_open.then(|| {
+            let (icon, label) = page_exit_copy(has_thread);
+            Self {
+                title: "Settings",
+                exit: Some(PageExit {
+                    id: "settings-close",
+                    icon,
+                    label,
+                }),
+            }
+        })
     }
 }
 
@@ -68,14 +60,14 @@ fn page_exit_copy(has_active_thread: bool) -> (&'static str, &'static str) {
     }
 }
 
-fn management_exit_button_copy(
-    mgmt: ManagementView,
+fn management_exit_copy(
+    view: ManagementView,
     has_active_thread: bool,
-) -> (&'static str, &'static str) {
-    if !has_active_thread && matches!(mgmt, ManagementView::Onboarding(_)) {
-        ("x", "Skip setup")
-    } else {
-        page_exit_copy(has_active_thread)
+) -> Option<(&'static str, &'static str)> {
+    match view {
+        ManagementView::Home if !has_active_thread => None,
+        ManagementView::Onboarding(_) if !has_active_thread => Some(("x", "Skip setup")),
+        _ => Some(page_exit_copy(has_active_thread)),
     }
 }
 
@@ -85,18 +77,19 @@ mod tests {
     use crate::session::{OnboardingStep, RoutingTab};
 
     #[test]
-    fn management_exit_button_copy_matches_context() {
+    fn management_exit_copy_matches_context() {
+        let onboarding = ManagementView::Onboarding(OnboardingStep::Connect);
+        let back = Some(("arrow-left", "Back to thread"));
+        assert_eq!(management_exit_copy(onboarding, true), back);
         assert_eq!(
-            management_exit_button_copy(ManagementView::Onboarding(OnboardingStep::Connect), true),
-            ("arrow-left", "Back to thread")
+            management_exit_copy(onboarding, false),
+            Some(("x", "Skip setup"))
         );
         assert_eq!(
-            management_exit_button_copy(ManagementView::Onboarding(OnboardingStep::Connect), false),
-            ("x", "Skip setup")
+            management_exit_copy(ManagementView::Routing(RoutingTab::Registry), false),
+            Some(("x", "Close"))
         );
-        assert_eq!(
-            management_exit_button_copy(ManagementView::Routing(RoutingTab::Registry), false),
-            ("x", "Close")
-        );
+        assert_eq!(management_exit_copy(ManagementView::Home, true), back);
+        assert_eq!(management_exit_copy(ManagementView::Home, false), None);
     }
 }
