@@ -3,10 +3,14 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, EntityId, FontWeight, Global, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    div, px,
+    AnyElement, ClickEvent, Context, Entity, EntityId, Global, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
+
+mod composer;
+mod pane;
+
+use pane::render_pane;
 
 use crate::components;
 use crate::layout::{LayoutRects, PANEL_TOOLBAR_H};
@@ -37,9 +41,9 @@ struct PaneModel {
     state: AgentState,
     reconnecting_attempt: Option<u32>,
     stage: String,
-    snippet: String,
+    snippet: Option<String>,
     thoughts: Option<String>,
-    command_chip: String,
+    command_chip: Option<String>,
 }
 
 fn pane_input_key(detached: bool, mission_id: &str, agent_id: &str) -> String {
@@ -140,39 +144,43 @@ fn stage_label(stage_ref: Option<&v1::Ref>) -> String {
     }
 }
 
-fn latest_transcript_snippet(session: &DesktopSession, thread_id: &str) -> String {
+/// One transcript row as a user-facing line; empty rows say nothing.
+pub(super) fn transcript_item_line(item: &v1::TranscriptItem) -> Option<String> {
+    match &item.body {
+        Some(v1::transcript_item::Body::Text(seg)) if !seg.text.trim().is_empty() => {
+            Some(seg.text.clone())
+        }
+        Some(v1::transcript_item::Body::Tool(tool)) if !tool.summary.trim().is_empty() => {
+            Some(format!("{}: {}", tool.tool_key, tool.summary))
+        }
+        Some(v1::transcript_item::Body::Marker(marker)) if !marker.label.trim().is_empty() => {
+            Some(marker.label.clone())
+        }
+        Some(v1::transcript_item::Body::Spawn(spawn)) if !spawn.title.trim().is_empty() => {
+            Some(format!("Spawned {}", spawn.title))
+        }
+        Some(v1::transcript_item::Body::Approval(approval))
+            if !approval.summary.trim().is_empty() =>
+        {
+            Some(approval.summary.clone())
+        }
+        Some(v1::transcript_item::Body::Handoff(handoff))
+            if !handoff.to_account_key.trim().is_empty() =>
+        {
+            Some(format!("Handed off to {}", handoff.to_account_key))
+        }
+        _ => None,
+    }
+}
+
+fn latest_transcript_snippet(session: &DesktopSession, thread_id: &str) -> Option<String> {
     session
         .snapshot
         .transcript
         .values()
         .rev()
         .filter(|item| item.thread_id == thread_id)
-        .find_map(|item| match &item.body {
-            Some(v1::transcript_item::Body::Text(seg)) if !seg.text.trim().is_empty() => {
-                Some(seg.text.clone())
-            }
-            Some(v1::transcript_item::Body::Tool(tool)) if !tool.summary.trim().is_empty() => {
-                Some(format!("{}: {}", tool.tool_key, tool.summary))
-            }
-            Some(v1::transcript_item::Body::Marker(marker)) if !marker.label.trim().is_empty() => {
-                Some(marker.label.clone())
-            }
-            Some(v1::transcript_item::Body::Spawn(spawn)) if !spawn.title.trim().is_empty() => {
-                Some(format!("Spawned {}", spawn.title))
-            }
-            Some(v1::transcript_item::Body::Approval(approval))
-                if !approval.summary.trim().is_empty() =>
-            {
-                Some(approval.summary.clone())
-            }
-            Some(v1::transcript_item::Body::Handoff(handoff))
-                if !handoff.to_account_key.trim().is_empty() =>
-            {
-                Some(format!("Handed off to {}", handoff.to_account_key))
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| "No transcript output yet.".to_owned())
+        .find_map(transcript_item_line)
 }
 
 fn latest_thought_notes(session: &DesktopSession, thread_id: &str) -> Option<String> {
@@ -193,7 +201,7 @@ fn latest_thought_notes(session: &DesktopSession, thread_id: &str) -> Option<Str
         })
 }
 
-fn pane_activity_chip(session: &DesktopSession, thread_id: &str) -> String {
+fn pane_activity_chip(session: &DesktopSession, thread_id: &str) -> Option<String> {
     let tool_count = session
         .snapshot
         .transcript
@@ -211,10 +219,10 @@ fn pane_activity_chip(session: &DesktopSession, thread_id: &str) -> String {
         .count();
     let tool_word = if tool_count == 1 { "tool" } else { "tools" };
     match (tool_count, queued_count) {
-        (0, 0) => "No tool calls yet".to_owned(),
-        (t, 0) => format!("{t} {tool_word}"),
-        (0, q) => format!("{q} queued"),
-        (t, q) => format!("{t} {tool_word} · {q} queued"),
+        (0, 0) => None,
+        (t, 0) => Some(format!("{t} {tool_word}")),
+        (0, q) => Some(format!("{q} queued")),
+        (t, q) => Some(format!("{t} {tool_word} · {q} queued")),
     }
 }
 
@@ -573,14 +581,11 @@ fn render_grid_inner(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    components::text(
-                        theme::size::CHROME + bump,
-                        theme::INK,
-                        format!("Grid · {pin_count} pinned"),
-                    )
-                    .font_weight(FontWeight::MEDIUM),
-                )
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::MUTED,
+                    format!("{pin_count} of {MAX_GRID_PINS} pinned"),
+                ))
                 .when_some(maximized_id.clone(), |el, _| {
                     el.child(components::pill_chip("Maximized", true))
                 }),
@@ -654,28 +659,12 @@ fn render_grid_inner(
                 }))
                 .into_any_element()
         };
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(10.0))
-            .p(px(24.0))
-            .child(
-                components::text(
-                    theme::size::HEADING + bump,
-                    theme::INK,
-                    "No agents pinned to Grid",
-                )
-                .font_weight(FontWeight::MEDIUM),
-            )
-            .child(components::text(
-                theme::size::CHROME + bump,
-                theme::MUTED,
-                "Pin two to four active agents in this thread to monitor and steer them side by side.",
-            ))
-            .child(empty_cta)
+        components::empty_state(
+            "grid-2x2",
+            "No agents pinned",
+            "Pin two to four agents to watch and steer them side by side.",
+        )
+        .child(div().pt(px(8.0)).child(empty_cta))
     } else if let Some(max_id) = maximized_id {
         let pane = panes.into_iter().find(|p| p.id == max_id);
         div()
@@ -697,7 +686,7 @@ fn render_grid_inner(
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .p(px(12.0))
             .overflow_hidden();
         grid_box = grid_box.child(
@@ -706,7 +695,7 @@ fn render_grid_inner(
                 .min_h(px(0.0))
                 .flex()
                 .flex_row()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .children(top_row.into_iter().map(|pane| {
                     let focused = focused_id.as_deref() == Some(pane.id.as_str());
                     render_pane(
@@ -721,7 +710,7 @@ fn render_grid_inner(
                     .min_h(px(0.0))
                     .flex()
                     .flex_row()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
                     .children(bottom_row.into_iter().map(|pane| {
                         let focused = focused_id.as_deref() == Some(pane.id.as_str());
                         render_pane(
@@ -742,605 +731,6 @@ fn render_grid_inner(
         .child(toolbar)
         .child(body)
         .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_pane(
-    session: &DesktopSession,
-    mission_id: &str,
-    detached: bool,
-    pane: &PaneModel,
-    focused: bool,
-    maximized: bool,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let agent_id = pane.id.clone();
-    let surface_key = (detached, mission_id.to_owned());
-
-    let thoughts_open = cx
-        .try_global::<GridUiState>()
-        .is_some_and(|s| s.expanded_thoughts.contains(&pane.id));
-    let pane_input =
-        ensure_pane_input(session, detached, mission_id, &pane.id, &pane.thread_id, cx);
-    let draft_empty = !can_submit_pane_draft(pane_input.read(cx).text());
-
-    let role_tile = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(32.0))
-        .rounded(px(6.0))
-        .bg(theme::TILE)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(components::icon(
-            theme::role_icon_name(&pane.role_key),
-            16.0,
-            theme::BODY,
-        ));
-
-    let title_block = div()
-        .flex()
-        .flex_col()
-        .min_w(px(0.0))
-        .flex_1()
-        .child(
-            components::text(
-                theme::size::NODE_TITLE + bump,
-                theme::INK,
-                pane.title.clone(),
-            )
-            .font_weight(FontWeight::MEDIUM)
-            .truncate(),
-        )
-        .child(
-            components::text(
-                theme::size::TRAY_LABEL + bump,
-                theme::MUTED,
-                pane.harness_account.clone(),
-            )
-            .truncate(),
-        );
-
-    let header = if focused {
-        let mode_chip = div()
-            .flex()
-            .items_center()
-            .h(px(20.0))
-            .px(px(6.0))
-            .rounded(px(5.0))
-            .bg(theme::RAISED)
-            .border_1()
-            .border_color(theme::LINE)
-            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-            .text_color(theme::MUTED)
-            .child(pane.steer_label);
-
-        let stage_pill = div()
-            .flex()
-            .items_center()
-            .h(px(20.0))
-            .px(px(7.0))
-            .rounded_full()
-            .bg(theme::TILE)
-            .border_1()
-            .border_color(theme::CARD_EDGE)
-            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-            .text_color(theme::BODY)
-            .child(pane.stage.clone());
-
-        let popout_mission = mission_id.to_owned();
-        let popout_agent = agent_id.clone();
-        let popout_btn = div()
-            .id(SharedString::from(format!("grid-popout-{agent_id}")))
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(24.0))
-            .rounded(px(5.0))
-            .bg(theme::PANEL)
-            .border_1()
-            .border_color(theme::CARD_EDGE)
-            .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
-            .cursor_pointer()
-            .tooltip(components::text_tooltip("Pop out pane"))
-            .child(components::icon("external-link", 12.0, theme::MUTED))
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                s.open_or_focus_popout(
-                    grid_pane_popout_key(&popout_mission, &popout_agent),
-                    window,
-                    cx,
-                );
-            }));
-
-        let unpin_id = agent_id.clone();
-        let unpin_surface = surface_key.clone();
-        let unpin_btn = components::secondary_button(
-            SharedString::from(format!("grid-unpin-{agent_id}")),
-            "Unpin",
-        )
-        .h(px(24.0))
-        .px(px(8.0))
-        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-            let ui = cx.default_global::<GridUiState>();
-            if ui.maximized_agents.get(&unpin_surface).map(String::as_str)
-                == Some(unpin_id.as_str())
-            {
-                ui.maximized_agents.remove(&unpin_surface);
-            }
-            pin_to_grid_preserving_main_surface(s, detached, &unpin_id, cx);
-        }));
-
-        let mut actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .flex_none();
-
-        if maximized {
-            let max_id = agent_id.clone();
-            let max_surface = surface_key.clone();
-            actions = actions.child(
-                components::secondary_button(
-                    SharedString::from(format!("grid-max-{agent_id}")),
-                    "Restore",
-                )
-                .h(px(24.0))
-                .px(px(8.0))
-                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                .tooltip(components::text_tooltip("Restore 2×2 grid"))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    let ui = cx.default_global::<GridUiState>();
-                    if ui.maximized_agents.get(&max_surface).map(String::as_str)
-                        == Some(max_id.as_str())
-                    {
-                        ui.maximized_agents.remove(&max_surface);
-                    }
-                    cx.notify();
-                })),
-            );
-        } else {
-            let max_id = agent_id.clone();
-            let max_surface = surface_key.clone();
-            actions = actions.child(
-                div()
-                    .id(SharedString::from(format!("grid-max-{agent_id}")))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.0))
-                    .rounded(px(5.0))
-                    .bg(theme::PANEL)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
-                    .cursor_pointer()
-                    .tooltip(components::text_tooltip("Maximize pane"))
-                    .child(components::icon("maximize-2", 12.0, theme::MUTED))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        cx.default_global::<GridUiState>()
-                            .maximized_agents
-                            .insert(max_surface.clone(), max_id.clone());
-                        cx.notify();
-                    })),
-            );
-        }
-        actions = actions.child(popout_btn).child(unpin_btn);
-
-        let header_top = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(role_tile)
-            .child(title_block)
-            .child(actions);
-
-        let mut header_badges = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.0))
-            .child(components::status_badge(pane.state));
-        if let Some(attempt) = pane.reconnecting_attempt {
-            header_badges = header_badges.child(components::reconnecting_badge(Some(attempt)));
-        }
-        header_badges = header_badges.child(mode_chip).child(stage_pill);
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .p(px(10.0))
-            .border_b_1()
-            .border_color(theme::HAIRLINE)
-            .child(header_top)
-            .child(header_badges)
-    } else {
-        let more_focus_id = agent_id.clone();
-        let mut right_meta = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .flex_none()
-            .child(components::status_badge(pane.state));
-        if let Some(attempt) = pane.reconnecting_attempt {
-            right_meta = right_meta.child(components::reconnecting_badge(Some(attempt)));
-        }
-        right_meta = right_meta.child(
-            div()
-                .id(SharedString::from(format!("grid-more-{agent_id}")))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(22.0))
-                .rounded(px(5.0))
-                .text_color(theme::TERTIARY)
-                .hover(|s| s.bg(theme::RAISED).text_color(theme::INK))
-                .cursor_pointer()
-                .tooltip(components::text_tooltip("Agent actions"))
-                .child(components::icon("ellipsis", 14.0, theme::TERTIARY))
-                .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    let pos = event.position();
-                    s.open_context_menu_in_window(
-                        more_focus_id.clone(),
-                        (f32::from(pos.x), f32::from(pos.y)),
-                        Some(window.window_handle().window_id()),
-                        cx,
-                    );
-                })),
-        );
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .p(px(10.0))
-            .border_b_1()
-            .border_color(theme::HAIRLINE)
-            .child(role_tile)
-            .child(title_block)
-            .child(right_meta)
-    };
-
-    let command_chip_el = div()
-        .flex()
-        .items_center()
-        .h(px(22.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .bg(theme::RAISED)
-        .border_1()
-        .border_color(theme::LINE)
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::MUTED,
-            pane.command_chip.clone(),
-        ));
-
-    let command_row = if focused && pane.thoughts.is_some() {
-        let thoughts_id = agent_id.clone();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(command_chip_el)
-            .child(
-                div()
-                    .id(SharedString::from(format!("grid-thoughts-{agent_id}")))
-                    .flex()
-                    .items_center()
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(if thoughts_open {
-                        theme::TINT
-                    } else {
-                        theme::TILE
-                    })
-                    .border_1()
-                    .border_color(if thoughts_open {
-                        theme::PRIMARY
-                    } else {
-                        theme::CARD_EDGE
-                    })
-                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                    .text_color(if thoughts_open {
-                        theme::INK
-                    } else {
-                        theme::MUTED
-                    })
-                    .cursor_pointer()
-                    .child(if thoughts_open {
-                        "Activity · Hide"
-                    } else {
-                        "Activity"
-                    })
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        let ui = cx.default_global::<GridUiState>();
-                        if !ui.expanded_thoughts.remove(&thoughts_id) {
-                            ui.expanded_thoughts.insert(thoughts_id.clone());
-                        }
-                        cx.notify();
-                    })),
-            )
-    } else {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .child(command_chip_el)
-    };
-
-    let mut body = div()
-        .flex_1()
-        .min_h(px(0.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(10.0))
-        .overflow_hidden()
-        .child(
-            div()
-                .text_size(theme::type_px(theme::size::CONVERSATION - 0.5, bump))
-                .line_height(px(theme::size::CONVERSATION_LINE - 1.0 + bump))
-                .text_color(theme::BODY)
-                .child(pane.snippet.clone()),
-        )
-        .child(command_row);
-
-    if focused
-        && thoughts_open
-        && let Some(notes) = pane.thoughts.as_ref()
-    {
-        body = body.child(
-            div()
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme::BG)
-                .border_1()
-                .border_color(theme::LINE)
-                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                .text_color(theme::TERTIARY)
-                .child(notes.clone()),
-        );
-    }
-
-    let composer = if focused {
-        let stop_id = agent_id.clone();
-        let steer_id = agent_id.clone();
-        let steer_mission = mission_id.to_owned();
-        let steer_input = pane_input.clone();
-        let send_agent = agent_id.clone();
-        let send_mission = mission_id.to_owned();
-        let send_input = pane_input.clone();
-
-        let send_btn = if draft_empty {
-            components::disabled_cta(
-                SharedString::from(format!("grid-queue-{agent_id}")),
-                "Queue",
-                "Type a message to send or queue",
-            )
-            .h(px(26.0))
-            .px(px(12.0))
-            .into_any_element()
-        } else {
-            components::primary_button(
-                SharedString::from(format!("grid-queue-{agent_id}")),
-                "Queue",
-            )
-            .h(px(26.0))
-            .px(px(12.0))
-            .tooltip(components::tooltip_with_shortcut(
-                "Send or queue to this agent",
-                "↵",
-            ))
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                send_pane_draft(s, detached, &send_mission, &send_agent, &send_input, cx);
-            }))
-            .into_any_element()
-        };
-
-        let steer_btn = if draft_empty {
-            components::disabled_cta(
-                SharedString::from(format!("grid-steer-{agent_id}")),
-                "Steer",
-                "Type a message to steer this agent",
-            )
-            .h(px(26.0))
-            .px(px(10.0))
-            .into_any_element()
-        } else {
-            components::secondary_button(
-                SharedString::from(format!("grid-steer-{agent_id}")),
-                "Steer",
-            )
-            .h(px(26.0))
-            .px(px(10.0))
-            .tooltip(components::tooltip_with_shortcut(
-                "Steer this agent now",
-                shortcuts::chord("↵"),
-            ))
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                steer_pane_draft(s, detached, &steer_mission, &steer_id, &steer_input, cx);
-            }))
-            .into_any_element()
-        };
-
-        div()
-            .id(SharedString::from(format!("grid-composer-{agent_id}")))
-            .flex_none()
-            .min_h(px(80.0))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .gap(px(6.0))
-            .p(px(8.0))
-            .border_t_1()
-            .border_color(theme::LINE)
-            .bg(theme::PANEL)
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(30.0))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(theme::BG)
-                    .border_1()
-                    .border_color(theme::INPUT_EDGE)
-                    .child(div().flex_1().min_w_0().child(pane_input.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                components::danger_button(
-                                    SharedString::from(format!("grid-stop-{agent_id}")),
-                                    "Stop",
-                                )
-                                .h(px(26.0))
-                                .px(px(10.0))
-                                .on_click(cx.listener(
-                                    move |s, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        s.stop_agent(&stop_id, cx);
-                                    },
-                                )),
-                            )
-                            .child(steer_btn),
-                    )
-                    .child(send_btn),
-            )
-    } else {
-        let queue_focus_id = agent_id.clone();
-        let queue_focus_mission = mission_id.to_owned();
-        let focus_input = pane_input.clone();
-        let compact_draft = pane_input.read(cx).text().to_owned();
-        let compact_focus_id = agent_id.clone();
-        let compact_focus_mission = mission_id.to_owned();
-        let compact_focus_input = pane_input.clone();
-        div()
-            .id(SharedString::from(format!("grid-composer-{agent_id}")))
-            .flex_none()
-            .h(px(44.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(8.0))
-            .border_t_1()
-            .border_color(theme::HAIRLINE)
-            .bg(theme::PANEL)
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                focus_grid_pane(s, detached, &compact_focus_mission, &compact_focus_id, cx);
-                compact_focus_input.update(cx, |i, cx| i.focus(window, cx));
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.0))
-                    .bg(theme::BG)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .child(
-                        components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            if compact_draft.is_empty() {
-                                theme::TERTIARY
-                            } else {
-                                theme::INK
-                            },
-                            if compact_draft.is_empty() {
-                                "Message agent…".to_owned()
-                            } else {
-                                compact_draft
-                            },
-                        )
-                        .truncate(),
-                    ),
-            )
-            .child(
-                components::secondary_button(
-                    SharedString::from(format!("grid-queue-compact-{agent_id}")),
-                    "Focus",
-                )
-                .h(px(26.0))
-                .px(px(10.0))
-                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    focus_grid_pane(s, detached, &queue_focus_mission, &queue_focus_id, cx);
-                    focus_input.update(cx, |i, cx| i.focus(window, cx));
-                })),
-            )
-    };
-
-    let focus_id = agent_id.clone();
-    let card_mission = mission_id.to_owned();
-    let card = div()
-        .id(SharedString::from(format!("grid-pane-{agent_id}")))
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .flex()
-        .flex_col()
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .overflow_hidden()
-        .cursor_pointer()
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            if detached {
-                focus_grid_pane(s, true, &card_mission, &focus_id, cx);
-            } else if !s.open_agent_inline_by_id(&focus_id, cx) {
-                s.select_agent(Some(focus_id.clone()), cx);
-            }
-        }))
-        .child(header)
-        .child(body)
-        .child(composer);
-
-    let card = if focused {
-        card.border_2().border_color(theme::FOCUS)
-    } else {
-        card.border_1().border_color(theme::CARD_EDGE)
-    };
-    card.into_any_element()
 }
 
 trait FluentWhenSome: Sized {
@@ -1400,7 +790,12 @@ mod tests {
     #[test]
     fn grid_production_source_contains_no_atlas_or_codex_north_fixtures() {
         let src = include_str!("grid.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let prod = [
+            src.split("#[cfg(test)]").next().unwrap_or(src),
+            include_str!("grid/pane.rs"),
+            include_str!("grid/composer.rs"),
+        ]
+        .concat();
         for forbidden in [
             "shadow::atlas",
             "Atlas",
@@ -1653,9 +1048,9 @@ mod tests {
             assert_eq!(panes.len(), 1);
             let pane = &panes[0];
             assert_eq!(pane.harness_account, "Unassigned route");
-            assert_eq!(pane.snippet, "No transcript output yet.");
+            assert_eq!(pane.snippet, None);
             assert_eq!(pane.thoughts, None);
-            assert_eq!(pane.command_chip, "No tool calls yet");
+            assert_eq!(pane.command_chip, None);
             for forbidden in [
                 "Codex · North",
                 "Codex-North",
@@ -1667,8 +1062,20 @@ mod tests {
                 "1 command ·",
             ] {
                 assert!(!pane.harness_account.contains(forbidden));
-                assert!(!pane.snippet.contains(forbidden));
-                assert!(!pane.command_chip.contains(forbidden));
+                assert!(
+                    !pane
+                        .snippet
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(forbidden)
+                );
+                assert!(
+                    !pane
+                        .command_chip
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(forbidden)
+                );
             }
         });
 
@@ -1734,12 +1141,15 @@ mod tests {
             assert_eq!(panes.len(), 1);
             let pane = &panes[0];
             assert_eq!(pane.harness_account, "Claude · Work Primary");
-            assert_eq!(pane.snippet, "Verified scheduler queue invariants.");
+            assert_eq!(
+                pane.snippet.as_deref(),
+                Some("Verified scheduler queue invariants.")
+            );
             assert_eq!(
                 pane.thoughts.as_deref(),
                 Some("cargo_test · 4 tests passed")
             );
-            assert_eq!(pane.command_chip, "1 tool · 1 queued");
+            assert_eq!(pane.command_chip.as_deref(), Some("1 tool · 1 queued"));
         });
     }
 }

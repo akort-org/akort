@@ -10,8 +10,7 @@ use gpui::{
     FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder,
     PinchEvent, Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    Window, WindowId, canvas, div, fill, outline, point, prelude::FluentBuilder as _, px, relative,
-    size,
+    Window, WindowId, canvas, div, fill, outline, point, prelude::FluentBuilder as _, px, size,
 };
 use parking_lot::Mutex;
 
@@ -21,11 +20,27 @@ use akort_client::shadow::atlas::{
     AGENT_REPLAY_TESTS, AGENT_ROUTE_REPLAY,
 };
 
+mod card;
+mod display;
 pub mod hover;
+mod outline;
+mod overview;
+mod toolbar;
+mod tray;
 pub use hover::{
     CLOSE_GRACE_MS, ENTER_DELAY_MS, EnterDelayToken, HoverTracker, HoverTrayState, OPEN_ANIM_MS,
     TRAY_HEIGHT_PX, ease_out_cubic,
 };
+
+use card::{
+    CardFlags, card_radius, card_surface, deck_chip, render_standalone_card,
+    render_unified_hover_card, state_or_reconnecting,
+};
+use display::{agent_display, machine_badge_label, wave_status_label};
+use outline::render_outline;
+use overview::{render_minimap, render_zoom_controls};
+use toolbar::render_toolbar;
+use tray::render_attached_tray;
 
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
@@ -50,7 +65,7 @@ pub const MORE_BUTTON_W: f32 = 22.0;
 pub const TRAY_MIN_ZOOM: f32 = 0.6;
 pub const TRAY_FULL_ZOOM: f32 = 1.0;
 pub const DECK_OFFSETS: [f32; 2] = [4.0, 8.0];
-pub const COMPACT_OUTLINE_WIDTH: f32 = 540.0;
+pub const COMPACT_OUTLINE_WIDTH: f32 = 560.0;
 const MINIMAP_MARGIN: f32 = 12.0;
 const MINIMAP_PAD: f32 = 8.0;
 const ZOOM_STEP: f32 = 1.25;
@@ -475,8 +490,9 @@ pub fn minimap_rect(viewport: Rect, layout: &LayoutRects) -> Rect {
     )
 }
 
-pub fn use_outline_mode(outline_toggle: bool, layout: &LayoutRects) -> bool {
-    outline_toggle || layout.panel_body.w < COMPACT_OUTLINE_WIDTH
+/// Narrow panels default to the outline until the user picks Canvas.
+pub fn use_outline_mode(outline_toggle: bool, canvas_chosen: bool, layout: &LayoutRects) -> bool {
+    outline_toggle || (!canvas_chosen && layout.panel_body.w < COMPACT_OUTLINE_WIDTH)
 }
 
 pub fn board_inset(layout: &LayoutRects) -> (f32, f32) {
@@ -495,13 +511,35 @@ pub fn camera_for_view(view: &TreeViewState, layout: &LayoutRects) -> Camera {
     }
 }
 
+/// Fits and centres the whole graph, deck stacks included, inside the panel.
 pub fn auto_fit_camera(world: Rect, layout: &LayoutRects) -> Camera {
+    let with_decks = Rect::new(
+        world.x,
+        world.y,
+        world.w + DECK_OFFSETS[1],
+        world.h + DECK_OFFSETS[1],
+    );
+    // Padding yields before zoom drops under 1:1, which would squeeze the hover tray's gap.
     let padding = match layout.mode {
         LayoutMode::Wide => 48.0,
-        LayoutMode::Portrait => 20.0,
-        LayoutMode::Laptop | LayoutMode::Expanded => 10.0,
+        LayoutMode::Portrait => 24.0,
+        LayoutMode::Laptop | LayoutMode::Expanded => {
+            ((layout.panel_body.w - with_decks.w) * 0.5 - 0.5).clamp(6.0, 16.0)
+        }
     };
-    fit_camera(world, layout.panel_body.w, layout.panel_body.h, padding)
+    fit_camera(
+        with_decks,
+        layout.panel_body.w,
+        layout.panel_body.h,
+        padding,
+    )
+}
+
+/// Whether any part of the graph lies outside the viewport.
+pub fn graph_exceeds_viewport(world: Rect, camera: &Camera, vp_w: f32, vp_h: f32) -> bool {
+    let (x0, y0) = camera.world_to_screen((world.x, world.y));
+    let (x1, y1) = camera.world_to_screen((world.right(), world.bottom()));
+    x0 < -0.5 || y0 < -0.5 || x1 > vp_w + 0.5 || y1 > vp_h + 0.5
 }
 
 pub fn effective_camera(view: &TreeViewState, layout: &LayoutRects, world: Rect) -> Camera {
@@ -726,27 +764,17 @@ pub fn tray_actions(role_key: &str, state: AgentState, _compact: bool) -> Vec<Tr
     tray_actions_for_stop_kind_and_watcher(stop_kind, watcher_paused)
 }
 
+/// Edges stay neutral; only a running child colours its edge, and the active path thickens.
 pub fn edge_style(child_state: AgentState, on_active_path: bool) -> EdgeStyle {
-    if on_active_path || child_state == AgentState::NeedsYou {
-        EdgeStyle {
-            color: theme::ACCENT,
-            width: 2.0,
-        }
-    } else if child_state == AgentState::Running {
-        EdgeStyle {
-            color: AgentState::Running.color(),
-            width: 1.5,
-        }
-    } else if child_state == AgentState::Done {
-        EdgeStyle {
-            color: AgentState::Done.color(),
-            width: 1.5,
-        }
-    } else {
-        EdgeStyle {
-            color: theme::EDGE_IDLE,
-            width: 2.0,
-        }
+    EdgeStyle {
+        color: if child_state == AgentState::Running {
+            AgentState::Running.color()
+        } else if on_active_path {
+            theme::MUTED
+        } else {
+            theme::PATH
+        },
+        width: if on_active_path { 2.0 } else { 1.5 },
     }
 }
 
@@ -1205,220 +1233,6 @@ fn active_ancestry(layout: &TreeLayout, target_id: Option<&str>) -> HashSet<usiz
     set
 }
 
-struct AgentDisplay {
-    title: String,
-    summary: String,
-    stage_chip: String,
-    metric: String,
-    progress: f32,
-}
-
-fn agent_display(
-    agent_id: &str,
-    agent: &v1::Agent,
-    state: AgentState,
-    session: &DesktopSession,
-    compact: bool,
-) -> AgentDisplay {
-    let open_request = session
-        .snapshot
-        .requests
-        .values()
-        .find(|req| req.source_id == agent_id && req.resolution.is_none());
-
-    let title = agent.title.clone();
-
-    let summary = if let Some(req) = open_request {
-        match &req.body {
-            Some(v1::owner_request::Body::Decision(_)) if agent_id == "agent-location-stream" => {
-                if compact {
-                    "Refresh interval".to_owned()
-                } else {
-                    "Pick refresh interval".to_owned()
-                }
-            }
-            Some(v1::owner_request::Body::Decision(d)) => d.question.clone(),
-            Some(v1::owner_request::Body::Approval(a)) => a.summary.clone(),
-            _ => {
-                if compact {
-                    "Owner input".to_owned()
-                } else {
-                    "Awaiting owner input".to_owned()
-                }
-            }
-        }
-    } else if compact {
-        match agent_id {
-            "agent-coordinator" => compact_wave_status_label(session, agent_id),
-            "agent-location-stream" => "Refresh interval".to_owned(),
-            "agent-client" => "Map view".to_owned(),
-            "agent-map-view" => "Hold last point".to_owned(),
-            "agent-events" => "Backfill reconnect".to_owned(),
-            "agent-pr-watch" => "3 PRs · 30m".to_owned(),
-            "agent-replay-tests" => "Studio pool".to_owned(),
-            "agent-route-replay" => "To Root".to_owned(),
-            "agent-quality" => "Test matrix".to_owned(),
-            "agent-offline-suite" => "30s outage replay".to_owned(),
-            "agent-android-tests" => "48/48 checks".to_owned(),
-            "agent-ios-tests" => "Replay suite".to_owned(),
-            _ => match state {
-                AgentState::Running => "Active task".to_owned(),
-                AgentState::Waiting => "Children".to_owned(),
-                AgentState::NeedsYou => "Decision".to_owned(),
-                AgentState::Queued => "Slot".to_owned(),
-                AgentState::Done => "Checks passed".to_owned(),
-                AgentState::Failed => "Failed".to_owned(),
-                AgentState::Stopped => "Stopped".to_owned(),
-            },
-        }
-    } else {
-        match agent_id {
-            "agent-coordinator" => wave_status_label(session, agent_id, false),
-            "agent-location-stream" => "Pick refresh interval".to_owned(),
-            "agent-client" => "Waiting on Map view".to_owned(),
-            "agent-map-view" => "Hold last known point".to_owned(),
-            "agent-events" => "Backfill on reconnect".to_owned(),
-            "agent-pr-watch" => "Watch 3 PRs · every 30m".to_owned(),
-            "agent-replay-tests" => "Queued on Studio pool".to_owned(),
-            "agent-route-replay" => "Handed off to Root".to_owned(),
-            "agent-quality" => "Cross-platform test matrix".to_owned(),
-            "agent-offline-suite" => "30s outage replay".to_owned(),
-            "agent-android-tests" => "Passed 48/48 checks".to_owned(),
-            "agent-ios-tests" => "Running replay suite".to_owned(),
-            _ => match state {
-                AgentState::Running => "Executing active task".to_owned(),
-                AgentState::Waiting => "Waiting on children".to_owned(),
-                AgentState::NeedsYou => "Decision required".to_owned(),
-                AgentState::Queued => "Queued for slot".to_owned(),
-                AgentState::Done => "Completed checks".to_owned(),
-                AgentState::Failed => "Execution failed".to_owned(),
-                AgentState::Stopped => "Stopped by operator".to_owned(),
-            },
-        }
-    };
-
-    let stage_chip = match agent_id {
-        "agent-location-stream" => "Spec 2/3".to_owned(),
-        "agent-pr-watch" => "Watch".to_owned(),
-        "agent-route-replay" => "Verify 4/4".to_owned(),
-        "agent-quality" | "agent-offline-suite" | "agent-ios-tests" => "Verify 2/3".to_owned(),
-        "agent-android-tests" => "Verify 4/4".to_owned(),
-        _ => match agent.role_key.as_str() {
-            "watcher" => "Watch".to_owned(),
-            "reviewer" => "Review 2/2".to_owned(),
-            _ => match state {
-                AgentState::Done => "Build 4/4".to_owned(),
-                AgentState::Queued => "Build 0/4".to_owned(),
-                _ => "Build 3/4".to_owned(),
-            },
-        },
-    };
-
-    let metric = match agent_id {
-        "agent-coordinator" => "128k · 42m".to_owned(),
-        "agent-location-stream" => "27m".to_owned(),
-        "agent-client" => "18k · 3 cmds".to_owned(),
-        "agent-map-view" => "8k · 2 cmds".to_owned(),
-        "agent-events" => "14k · $0.24".to_owned(),
-        "agent-pr-watch" => "next 18m".to_owned(),
-        "agent-replay-tests" => "iOS".to_owned(),
-        "agent-route-replay" => session
-            .snapshot
-            .prs
-            .get(&session.selected_pr_id)
-            .map_or_else(|| "b21a4dc".to_owned(), |pr| pr.head_sha.clone()),
-        "agent-quality" => "Studio".to_owned(),
-        "agent-offline-suite" => "12k · 1 cmd".to_owned(),
-        "agent-android-tests" => "2m 18s".to_owned(),
-        "agent-ios-tests" => "1 cmd".to_owned(),
-        _ => format!("{}k · {}", 4 + (agent_id.len() % 19), agent.role_key),
-    };
-
-    let progress = match state {
-        AgentState::Done => 1.0,
-        AgentState::Running => 0.72,
-        AgentState::Waiting => 0.66,
-        AgentState::NeedsYou => 0.58,
-        AgentState::Queued => 0.12,
-        AgentState::Failed => 0.45,
-        AgentState::Stopped => 0.35,
-    };
-
-    AgentDisplay {
-        title,
-        summary,
-        stage_chip,
-        metric,
-        progress,
-    }
-}
-
-fn wave_status_label(session: &DesktopSession, root_id: &str, _wide: bool) -> String {
-    let latest = session
-        .snapshot
-        .waves
-        .values()
-        .filter(|w| root_id.is_empty() || w.parent_id == root_id)
-        .max_by_key(|w| w.generation);
-    match latest {
-        Some(w) if w.wake_receipt.is_some() => {
-            format!(
-                "Batch {} · All {} leads done",
-                w.generation, w.required_count
-            )
-        }
-        Some(w) => format!(
-            "Batch {} · Waiting on {}/{} leads",
-            w.generation, w.finished_count, w.required_count
-        ),
-        None => "Batch 1 · Ready".to_owned(),
-    }
-}
-
-fn compact_wave_status_label(session: &DesktopSession, root_id: &str) -> String {
-    let latest = session
-        .snapshot
-        .waves
-        .values()
-        .filter(|w| root_id.is_empty() || w.parent_id == root_id)
-        .max_by_key(|w| w.generation);
-    match latest {
-        Some(w) if w.wake_receipt.is_some() => {
-            format!("{}/{} done", w.required_count, w.required_count)
-        }
-        Some(w) => format!("{}/{} leads", w.finished_count, w.required_count),
-        None => "Ready".to_owned(),
-    }
-}
-
-fn machine_badge_label(session: &DesktopSession) -> String {
-    let mut labels: Vec<String> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for agent in session.snapshot.agents.values() {
-        let env_id = agent.execution_environment_id.as_str();
-        if env_id.is_empty() || !seen.insert(env_id) {
-            continue;
-        }
-        let short = match env_id {
-            "env-local" => "Local".to_owned(),
-            other => session
-                .snapshot
-                .environments
-                .get(other)
-                .map_or_else(|| other.to_owned(), |e| e.name.clone()),
-        };
-        if !labels.contains(&short) {
-            labels.push(short);
-        }
-    }
-    if labels.is_empty() {
-        "Local".to_owned()
-    } else {
-        labels.sort_by_key(|l| if l == "Local" { 0 } else { 1 });
-        labels.join(" + ")
-    }
-}
-
 /// Fills `layout.panel` for the main window (36px L1 toolbar + L0 canvas or keyboard-navigable outline).
 pub fn render_tree(
     session: &DesktopSession,
@@ -1467,7 +1281,6 @@ pub fn render_tree_for_target(
         mission_id,
         root_id,
     };
-    let outline_active = use_outline_mode(ctx.view.outline_mode, layout);
     let toolbar_rect = local(layout.panel_toolbar, layout.panel);
     let body_rect = local(layout.panel_body, layout.panel);
 
@@ -1480,6 +1293,11 @@ pub fn render_tree_for_target(
         (window_id, has_handle)
     };
     let created_focus = (!has_focus_handle).then(|| cx.focus_handle());
+    let canvas_chosen = cx
+        .default_global::<hover::TreeWindowRegistry>()
+        .slot_mut(window_id)
+        .canvas_chosen;
+    let outline_active = use_outline_mode(ctx.view.outline_mode, canvas_chosen, layout);
 
     let (canvas_focus, hover_active_agent, hover_progress, space_held, canvas_dragging) = {
         let registry = cx.default_global::<hover::TreeWindowRegistry>();
@@ -1553,7 +1371,7 @@ pub fn render_tree_for_target(
         )
     };
 
-    let scope_label = wave_status_label(session, &ctx.root_id, layout.panel.w >= 900.0);
+    let scope_label = wave_status_label(session, &ctx.root_id);
     let toolbar = render_toolbar(
         session,
         &ctx,
@@ -2019,266 +1837,6 @@ fn state_icon(id: impl Into<ElementId>, state: AgentState, size_px: f32) -> AnyE
     }
 }
 
-fn role_badge(role_key: &str, tile_px: f32, icon_px: f32) -> gpui::Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(tile_px))
-        .rounded(px(5.0))
-        .bg(theme::TILE)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(components::icon(
-            theme::role_icon_name(role_key),
-            icon_px,
-            theme::BODY,
-        ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_toolbar(
-    session: &DesktopSession,
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    outline_active: bool,
-    scope_label: String,
-    world: Rect,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let focused_active = ctx.view.focused_subtree.is_some();
-    let has_expanded_decks = !ctx.view.expanded_decks.is_empty();
-
-    let segmented_btn =
-        |id: &'static str, icon_name: &'static str, label: &'static str, active: bool| {
-            let fg = if active { theme::INK } else { theme::MUTED };
-            div()
-                .id(id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .h_full()
-                .px(px(6.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                .bg(if active { theme::RAISED } else { theme::PANEL })
-                .text_color(fg)
-                .child(components::icon(icon_name, 12.0, fg))
-                .child(label)
-        };
-    let canvas_target = ctx.target.clone();
-    let outline_target = ctx.target.clone();
-    let segmented = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .h(px(24.0))
-        .p(px(2.0))
-        .rounded(px(6.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(
-            segmented_btn("tree-mode-canvas", "network", "Canvas", !outline_active).on_click(
-                cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    clear_window_hover_for_interaction(window.window_handle().window_id(), cx);
-                    canvas_target.update(s, cx, |v| {
-                        v.outline_mode = false;
-                    });
-                }),
-            ),
-        )
-        .child(
-            segmented_btn(
-                "tree-mode-outline",
-                "list-ordered",
-                "Outline",
-                outline_active,
-            )
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                clear_window_hover_for_interaction(window.window_handle().window_id(), cx);
-                outline_target.update(s, cx, |v| {
-                    v.outline_mode = true;
-                });
-            })),
-        );
-
-    let focus_target = ctx.target.clone();
-    let focus_root = ctx.root_id.clone();
-    let focus_btn = toolbar_btn(
-        "tree-focus-subtree",
-        "focus",
-        "Focus subtree",
-        focused_active,
-        bump,
-    )
-    .tooltip(components::text_tooltip("Focus selected subtree"))
-    .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-        let win_id = window.window_handle().window_id();
-        clear_window_hover_for_interaction(win_id, cx);
-        let _ = cancel_camera_tween(win_id, cx);
-        let fallback = s
-            .snapshot
-            .agents
-            .values()
-            .find(|a| a.parent_id.as_deref() == Some(focus_root.as_str()))
-            .and_then(|a| a.r#ref.as_ref())
-            .map(|r| r.id.clone());
-        focus_target.update(s, cx, |v| {
-            v.focused_subtree = match v.focused_subtree {
-                Some(_) => None,
-                None => v.selected_agent_id.clone().or(fallback),
-            };
-            v.reset_camera();
-        });
-    }));
-
-    let fit_target = ctx.target.clone();
-    let fit_layout = *layout;
-    let fit_btn = toolbar_btn("tree-fit", "scan", "Fit", false, bump)
-        .tooltip(components::tooltip_with_shortcut(
-            "Fit tree to view",
-            shortcuts::chord("0"),
-        ))
-        .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-            let from = current_tree_camera(
-                &fit_target,
-                s,
-                &fit_layout,
-                world,
-                window.window_handle().window_id(),
-                cx,
-            );
-            let to = auto_fit_camera(world, &fit_layout);
-            start_camera_tween(&fit_target, s, &fit_layout, from, to, false, window, cx);
-        }));
-
-    let refold_all_btn = has_expanded_decks.then(|| {
-        let refold_target = ctx.target.clone();
-        toolbar_btn("tree-refold-all", "layers", "Re-fold", true, bump)
-            .tooltip(components::text_tooltip("Re-fold all expanded decks"))
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                collapse_all_decks_for_target(
-                    s,
-                    &refold_target,
-                    window.window_handle().window_id(),
-                    cx,
-                );
-            }))
-    });
-
-    let scope_chip = div()
-        .flex()
-        .items_center()
-        .min_w_0()
-        .overflow_hidden()
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::LINE)
-        .child(
-            components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, scope_label)
-                .truncate(),
-        );
-
-    let machine_badge = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
-        .bg(theme::RAISED)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .whitespace_nowrap()
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::BODY,
-            machine_badge_label(session),
-        ));
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .size_full()
-        .px(px(8.0))
-        .gap(px(6.0))
-        .bg(theme::NAV)
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .gap(px(4.0))
-                .child(segmented)
-                .child(focus_btn)
-                .child(fit_btn)
-                .when_some(refold_all_btn, |row, btn| row.child(btn)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .min_w_0()
-                .gap(px(6.0))
-                .overflow_hidden()
-                .child(scope_chip)
-                .child(machine_badge),
-        )
-        .into_any_element()
-}
-
-fn toolbar_btn(
-    id: &'static str,
-    icon_name: &'static str,
-    label: &'static str,
-    active: bool,
-    bump: f32,
-) -> gpui::Stateful<gpui::Div> {
-    let fg = if active { theme::INK } else { theme::BODY };
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .gap(px(4.0))
-        .h(px(24.0))
-        .px(px(6.0))
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .border_1()
-        .bg(if active { theme::TINT } else { theme::PANEL })
-        .border_color(if active {
-            theme::PRIMARY
-        } else {
-            theme::CARD_EDGE
-        })
-        .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-        .text_color(fg)
-        .hover(|s| s.border_color(theme::HOVER_EDGE))
-        .child(components::icon(icon_name, 12.0, fg))
-        .child(label)
-}
-
 struct ForegroundCard {
     agent_id: String,
     state: AgentState,
@@ -2518,10 +2076,10 @@ fn render_canvas(
             for backing in deck_backing_rects(screen_rect, camera.zoom) {
                 card_layer = card_layer.child(
                     placed(backing)
-                        .rounded(px(8.0 * camera.zoom.clamp(0.5, 1.0)))
-                        .bg(theme::PANEL)
+                        .rounded(px(card_radius(camera.zoom)))
+                        .bg(theme::NAV)
                         .border_1()
-                        .border_color(theme::LINE),
+                        .border_color(theme::CARD_EDGE),
                 );
             }
         }
@@ -2610,6 +2168,7 @@ fn render_canvas(
             screen_rect,
             CardFlags {
                 lod,
+                zoom: camera.zoom,
                 selected,
                 hovered: false,
                 folded_count: folded,
@@ -2622,6 +2181,7 @@ fn render_canvas(
     let foreground_el = foreground_card.map(|fg| {
         let flags = CardFlags {
             lod,
+            zoom: camera.zoom,
             selected: fg.selected,
             hovered: true,
             folded_count: fg.folded,
@@ -2656,7 +2216,9 @@ fn render_canvas(
         }
     });
 
-    let show_minimap = body_rect.h >= 120.0 && body_rect.w >= 260.0;
+    let show_minimap = body_rect.h >= 120.0
+        && body_rect.w >= 260.0
+        && graph_exceeds_viewport(tree_layout.world, &camera, body_rect.w, body_rect.h);
     let mm_rect = minimap_rect(body_rect, layout);
     let minimap_el =
         show_minimap.then(|| render_minimap(ctx, layout, body_rect, mm_rect, minimap, camera, cx));
@@ -2945,1424 +2507,6 @@ fn paint_edges(
             window.paint_path(path, color);
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CardFlags {
-    lod: Lod,
-    selected: bool,
-    hovered: bool,
-    folded_count: usize,
-    expanded_deck: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_standalone_card(
-    session: &DesktopSession,
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    agent_id: &str,
-    state: AgentState,
-    rect: Rect,
-    flags: CardFlags,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let Some(agent) = session.agent(agent_id) else {
-        return div().into_any_element();
-    };
-    render_card_body(
-        session, ctx, layout, agent_id, agent, state, rect, flags, false, false, cx,
-    )
-    .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_unified_hover_card(
-    session: &DesktopSession,
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    agent_id: &str,
-    state: AgentState,
-    screen_rect: Rect,
-    geom: TrayGeometry,
-    progress: f32,
-    flags: CardFlags,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let Some(agent) = session.agent(agent_id) else {
-        return div().into_any_element();
-    };
-    let reveal_h = (TRAY_H * progress).clamp(0.0, TRAY_H);
-    let wrapper_rect = if geom.flipped_above {
-        let top = (screen_rect.y - reveal_h).max(0.0);
-        Rect::new(
-            screen_rect.x,
-            top,
-            screen_rect.w,
-            screen_rect.bottom() - top,
-        )
-    } else {
-        Rect::new(
-            screen_rect.x,
-            screen_rect.y,
-            screen_rect.w,
-            screen_rect.h + reveal_h,
-        )
-    };
-    let inner_r = if flags.selected { 6.0 } else { 7.0 };
-
-    let card_body = render_card_body(
-        session,
-        ctx,
-        layout,
-        agent_id,
-        agent,
-        state,
-        screen_rect,
-        flags,
-        true,
-        geom.flipped_above,
-        cx,
-    );
-    let watcher_paused = session.is_watcher_agent_paused(agent_id);
-    let tray = render_attached_tray(
-        ctx,
-        layout,
-        agent_id,
-        agent,
-        watcher_paused,
-        geom,
-        reveal_h,
-        progress,
-        inner_r,
-        cx,
-    );
-
-    let mut wrapper = placed(wrapper_rect)
-        .flex()
-        .flex_col()
-        .rounded(px(8.0))
-        .overflow_hidden()
-        .bg(theme::RAISED)
-        .shadow_md();
-    wrapper = if flags.selected {
-        wrapper.border_2().border_color(theme::FOCUS)
-    } else {
-        wrapper.border_1().border_color(theme::FOCUS)
-    };
-    if geom.flipped_above {
-        wrapper = wrapper.child(tray).child(card_body);
-    } else {
-        wrapper = wrapper.child(card_body).child(tray);
-    }
-    wrapper.into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_card_body(
-    session: &DesktopSession,
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    agent_id: &str,
-    agent: &v1::Agent,
-    state: AgentState,
-    rect: Rect,
-    flags: CardFlags,
-    inside_unified_wrapper: bool,
-    flipped_above: bool,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Stateful<gpui::Div> {
-    let CardFlags {
-        lod,
-        selected,
-        hovered,
-        folded_count,
-        expanded_deck,
-    } = flags;
-    let bump = layout.type_bump;
-    let compact_summary = layout.mode == LayoutMode::Portrait || rect.w < 240.0;
-    let display = agent_display(agent_id, agent, state, session, compact_summary);
-    let reconnecting = theme::reconnecting_overlay(state, agent.overlay.as_ref());
-    let attempt = agent.overlay.as_ref().map(|o| o.attempt);
-    let id_click = agent_id.to_owned();
-    let id_hover = agent_id.to_owned();
-    let card_bg = if hovered { theme::RAISED } else { theme::PANEL };
-    let click_target = ctx.target.clone();
-    let click_mission = ctx.mission_id.clone();
-    let hover_target = ctx.target.clone();
-
-    let inner_r = if selected { 6.0 } else { 7.0 };
-    let mut card = if inside_unified_wrapper {
-        let base = div()
-            .id(SharedString::from(format!("tree-card-{agent_id}")))
-            .flex_1()
-            .w_full()
-            .min_h(px(0.0))
-            .overflow_hidden();
-        if flipped_above {
-            base.rounded_t(px(0.0)).rounded_b(px(inner_r))
-        } else {
-            base.rounded_t(px(inner_r)).rounded_b(px(0.0))
-        }
-    } else {
-        let base = placed(rect)
-            .id(SharedString::from(format!("tree-card-{agent_id}")))
-            .rounded(px(8.0));
-        if selected {
-            base.border_2().border_color(theme::FOCUS)
-        } else if hovered {
-            base.border_1().border_color(theme::FOCUS)
-        } else {
-            base.border_1().border_color(theme::CARD_EDGE)
-        }
-    };
-
-    card = card
-        .flex()
-        .flex_col()
-        .justify_between()
-        .bg(card_bg)
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, _: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                open_tree_agent_inline(
-                    s,
-                    &click_target,
-                    &click_mission,
-                    &id_click,
-                    window.window_handle().window_id(),
-                    cx,
-                );
-            }),
-        )
-        .on_hover(cx.listener(move |s, is_hovered: &bool, window, cx| {
-            handle_surface_hover(s, &hover_target, &id_hover, true, *is_hovered, window, cx);
-        }));
-
-    let id_right = agent_id.to_owned();
-    let right_mission = ctx.mission_id.clone();
-    card = card.on_mouse_down(
-        MouseButton::Right,
-        cx.listener(move |s, event: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            let win_id = window.window_handle().window_id();
-            cancel_window_hover_for_context_menu(win_id, window, cx);
-            open_tree_context_menu(
-                s,
-                &right_mission,
-                &id_right,
-                MenuAnchor::new(f32::from(event.position.x), f32::from(event.position.y)),
-                Some(win_id),
-                cx,
-            );
-        }),
-    );
-
-    let top_bar_r = if inside_unified_wrapper && flipped_above {
-        0.0
-    } else {
-        inner_r
-    };
-    let top_bar = div()
-        .w_full()
-        .h(px(2.0))
-        .flex_none()
-        .rounded_t(px(top_bar_r))
-        .bg(state.color());
-
-    match lod {
-        Lod::Micro => {
-            let mut body = div()
-                .flex_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(6.0))
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(components::icon(
-                            theme::role_icon_name(&agent.role_key),
-                            12.0,
-                            theme::MUTED,
-                        ))
-                        .child(state_icon(
-                            SharedString::from(format!("tree-micro-run-{agent_id}")),
-                            state,
-                            12.0,
-                        )),
-                );
-            if matches!(state, AgentState::NeedsYou | AgentState::Failed) {
-                body = body.child(div().size(px(6.0)).rounded_full().bg(state.color()));
-            }
-            if folded_count > 0 {
-                body = body.child(components::mono(
-                    theme::size::MONO_COUNTER,
-                    theme::MUTED,
-                    format!("+{folded_count}"),
-                ));
-            }
-            card.child(top_bar).child(body)
-        }
-        Lod::Compact => {
-            let mut body = div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .justify_between()
-                .p(px(8.0))
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(components::icon(
-                                    theme::role_icon_name(&agent.role_key),
-                                    13.0,
-                                    theme::MUTED,
-                                ))
-                                .child(
-                                    components::text(
-                                        theme::size::CHROME + bump,
-                                        theme::INK,
-                                        display.title,
-                                    )
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate(),
-                                ),
-                        )
-                        .child(state_icon(
-                            SharedString::from(format!("tree-compact-run-{agent_id}")),
-                            state,
-                            13.0,
-                        )),
-                );
-            if matches!(state, AgentState::NeedsYou | AgentState::Failed) {
-                body = body.child(
-                    components::text(theme::size::TRAY_LABEL, state.color(), state.label())
-                        .truncate(),
-                );
-            } else if reconnecting.is_some() {
-                body = body.child(components::reconnecting_badge(attempt));
-            } else if folded_count > 0 {
-                body = body.child(render_folded_chip(
-                    &ctx.target,
-                    agent_id,
-                    folded_count,
-                    false,
-                    cx,
-                ));
-            } else if expanded_deck {
-                body = body.child(render_refold_chip(&ctx.target, agent_id, false, cx));
-            }
-            card.child(top_bar).child(body)
-        }
-        Lod::Full => {
-            let dense_card = rect.w < 200.0;
-            let progress_track = div()
-                .w_full()
-                .h(px(3.0))
-                .rounded(px(2.0))
-                .bg(theme::TRACK)
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(display.progress.clamp(0.0, 1.0)))
-                        .rounded(px(2.0))
-                        .bg(state.color()),
-                );
-
-            if dense_card {
-                let header = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(role_badge(&agent.role_key, 18.0, 11.0))
-                    .child(
-                        components::text(12.0 + bump, theme::INK, display.title)
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate(),
-                    );
-
-                let mut status_row = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(3.0))
-                            .whitespace_nowrap()
-                            .child(state_icon(
-                                SharedString::from(format!("tree-dense-run-{agent_id}")),
-                                state,
-                                11.0 + bump,
-                            ))
-                            .child(
-                                components::text(10.5 + bump, state.color(), state.label())
-                                    .font_weight(FontWeight::MEDIUM),
-                            ),
-                    );
-                if folded_count > 0 {
-                    status_row = status_row.child(render_folded_chip(
-                        &ctx.target,
-                        agent_id,
-                        folded_count,
-                        true,
-                        cx,
-                    ));
-                } else if expanded_deck {
-                    status_row =
-                        status_row.child(render_refold_chip(&ctx.target, agent_id, true, cx));
-                } else {
-                    status_row = status_row.child(
-                        components::mono(10.0 + bump, theme::TERTIARY, display.metric)
-                            .min_w_0()
-                            .truncate(),
-                    );
-                }
-
-                let detail_row = if reconnecting.is_some() {
-                    components::reconnecting_badge(attempt).into_any_element()
-                } else {
-                    components::text(11.0 + bump, theme::MUTED, display.summary)
-                        .truncate()
-                        .into_any_element()
-                };
-
-                let body = div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .px(px(7.0))
-                    .py(px(6.0))
-                    .gap(px(3.0))
-                    .child(header)
-                    .child(status_row)
-                    .child(detail_row)
-                    .child(progress_track);
-
-                return card.child(top_bar).child(body);
-            }
-
-            let compact_h = rect.h < 105.0;
-            // Portrait fits four columns at ~0.8 zoom, so the state label moves off the title row.
-            let narrow = rect.w < 240.0;
-            let px_pad = if compact_h { 8.0 } else { 10.0 };
-            let py_pad = if compact_h { 6.0 } else { 8.0 };
-            let title_size = if compact_h {
-                12.5
-            } else {
-                theme::size::NODE_TITLE
-            };
-            let chip_bg = if hovered { theme::TILE } else { theme::RAISED };
-
-            let header = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(if compact_h {
-                            role_badge(&agent.role_key, 20.0, 12.0)
-                        } else {
-                            components::role_tile(&agent.role_key).flex_none()
-                        })
-                        .child(
-                            components::text(title_size + bump, theme::INK, display.title)
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .whitespace_nowrap()
-                        .child(state_icon(
-                            SharedString::from(format!("tree-full-run-{agent_id}")),
-                            state,
-                            12.0 + bump,
-                        ))
-                        .when(!narrow, |row| {
-                            row.child(
-                                components::text(
-                                    theme::size::TRAY_LABEL + bump,
-                                    state.color(),
-                                    state.label(),
-                                )
-                                .font_weight(FontWeight::MEDIUM),
-                            )
-                        }),
-                );
-
-            let summary_row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .min_w_0()
-                .overflow_hidden()
-                .when(narrow, |row| {
-                    row.child(
-                        components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            state.color(),
-                            format!("{} ·", state.label()),
-                        )
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM),
-                    )
-                })
-                .child(
-                    components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        theme::MUTED,
-                        display.summary,
-                    )
-                    .min_w_0()
-                    .truncate(),
-                );
-            let mut middle = div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .overflow_hidden()
-                .child(summary_row);
-            if reconnecting.is_some() {
-                middle = middle.child(components::reconnecting_badge(attempt));
-            }
-
-            let meta_row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .min_w_0()
-                .overflow_hidden()
-                .child(if folded_count > 0 {
-                    render_folded_chip(&ctx.target, agent_id, folded_count, false, cx)
-                        .into_any_element()
-                } else if expanded_deck {
-                    render_refold_chip(&ctx.target, agent_id, false, cx).into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .h(px(18.0))
-                        .px(px(6.0))
-                        .rounded(px(4.0))
-                        .bg(chip_bg)
-                        .whitespace_nowrap()
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::MUTED,
-                            display.stage_chip,
-                        ))
-                        .into_any_element()
-                })
-                .child(
-                    components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::TERTIARY,
-                        display.metric,
-                    )
-                    .flex_none()
-                    .whitespace_nowrap(),
-                );
-
-            let body = div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .justify_between()
-                .px(px(px_pad))
-                .py(px(py_pad))
-                .gap(px(4.0))
-                .child(header)
-                .child(middle)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(meta_row)
-                        .child(progress_track),
-                );
-
-            card.child(top_bar).child(body)
-        }
-    }
-}
-
-fn render_folded_chip(
-    target: &TreeInteractionTarget,
-    agent_id: &str,
-    folded_count: usize,
-    compact: bool,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Stateful<gpui::Div> {
-    let label = if compact {
-        format!("+{folded_count}")
-    } else {
-        format!("+{folded_count} folded")
-    };
-    let deck_id = agent_id.to_owned();
-    div()
-        .id(SharedString::from(format!("tree-fold-{agent_id}")))
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(px(if compact { 16.0 } else { 18.0 }))
-        .px(px(if compact { 4.5 } else { 6.0 }))
-        .rounded(px(4.0))
-        .bg(theme::RAISED)
-        .border_1()
-        .border_color(theme::LINE)
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .hover(|s| s.border_color(theme::HOVER_EDGE))
-        .tooltip(components::text_tooltip(format!(
-            "Expand {folded_count} folded agents"
-        )))
-        .child(components::mono(
-            if compact {
-                9.5
-            } else {
-                theme::size::MONO_COUNTER
-            },
-            theme::BODY,
-            label,
-        ))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener({
-                let target = target.clone();
-                move |s, _: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    toggle_tree_deck_for_target(
-                        s,
-                        &target,
-                        &deck_id,
-                        window.window_handle().window_id(),
-                        cx,
-                    );
-                }
-            }),
-        )
-        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-        }))
-}
-
-fn render_refold_chip(
-    target: &TreeInteractionTarget,
-    agent_id: &str,
-    compact: bool,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Stateful<gpui::Div> {
-    let deck_id = agent_id.to_owned();
-    div()
-        .id(SharedString::from(format!("tree-refold-{agent_id}")))
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(px(if compact { 16.0 } else { 18.0 }))
-        .px(px(if compact { 4.5 } else { 6.0 }))
-        .rounded(px(4.0))
-        .bg(theme::TINT)
-        .border_1()
-        .border_color(theme::PRIMARY)
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .hover(|s| s.border_color(theme::FOCUS))
-        .tooltip(components::text_tooltip("Re-fold deck"))
-        .child(components::mono(
-            if compact {
-                9.5
-            } else {
-                theme::size::MONO_COUNTER
-            },
-            theme::INK,
-            "Re-fold",
-        ))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener({
-                let target = target.clone();
-                move |s, _: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    toggle_tree_deck_for_target(
-                        s,
-                        &target,
-                        &deck_id,
-                        window.window_handle().window_id(),
-                        cx,
-                    );
-                }
-            }),
-        )
-        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-        }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_attached_tray(
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    agent_id: &str,
-    agent: &v1::Agent,
-    watcher_paused: bool,
-    geom: TrayGeometry,
-    reveal_h: f32,
-    progress: f32,
-    inner_r: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let actions =
-        tray_actions_for_stop_kind_and_watcher(operational_stop_kind(Some(agent)), watcher_paused);
-    let hover_id = agent_id.to_owned();
-    let hover_target = ctx.target.clone();
-    let menu_anchor = more_button_menu_anchor(layout, geom);
-
-    let right_id = agent_id.to_owned();
-    let right_mission = ctx.mission_id.clone();
-    let mut tray = div()
-        .id(SharedString::from(format!("tree-tray-{agent_id}")))
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .h(px(reveal_h))
-        .overflow_hidden()
-        .opacity(progress)
-        .bg(theme::TRAY)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |s, event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let win_id = window.window_handle().window_id();
-                cx.default_global::<hover::TreeWindowRegistry>()
-                    .slot_mut(win_id)
-                    .hover
-                    .cancel_pending_enter();
-                open_tree_context_menu(
-                    s,
-                    &right_mission,
-                    &right_id,
-                    MenuAnchor::new(f32::from(event.position.x), f32::from(event.position.y)),
-                    Some(win_id),
-                    cx,
-                );
-            }),
-        )
-        .on_hover(cx.listener(move |s, is_hovered: &bool, window, cx| {
-            handle_surface_hover(s, &hover_target, &hover_id, false, *is_hovered, window, cx);
-        }));
-
-    tray = if geom.flipped_above {
-        tray.justify_end().rounded_t(px(inner_r)).rounded_b(px(0.0))
-    } else {
-        tray.justify_start()
-            .rounded_t(px(0.0))
-            .rounded_b(px(inner_r))
-    };
-
-    let divider = div()
-        .w_full()
-        .h(px(1.0))
-        .flex_none()
-        .bg(theme::hairline_rgba());
-
-    let pad_x = if geom.compact { 4.0 } else { 6.0 };
-    let gap_x = if geom.compact { 2.0 } else { 4.0 };
-    let label_size = if geom.compact {
-        11.0 + bump
-    } else {
-        theme::size::TRAY_LABEL + bump
-    };
-
-    let mut left_group = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(gap_x));
-    let mut right_group = div().flex().flex_row().flex_none().items_center();
-
-    for (idx, action) in actions.into_iter().enumerate() {
-        let target_id = agent_id.to_owned();
-        let target = ctx.target.clone();
-        let mission_id = ctx.mission_id.clone();
-        let kind = action.kind;
-        let is_more = kind == TrayActionKind::More;
-
-        let mut btn = div()
-            .id(SharedString::from(format!("tray-{agent_id}-{idx}")))
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(20.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .font_family(theme::FONT_SANS)
-            .text_size(px(label_size))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::BODY)
-            .hover(move |s| {
-                if action.danger {
-                    s.bg(theme::STATUS_RED).text_color(theme::DANGER)
-                } else {
-                    s.bg(theme::RAISED).text_color(theme::INK)
-                }
-            });
-
-        if is_more {
-            btn = btn
-                .flex_none()
-                .w(px(MORE_BUTTON_W))
-                .tooltip(components::text_tooltip("More actions"))
-                .child(components::icon("ellipsis", 13.0, theme::BODY));
-        } else {
-            btn = btn
-                .flex_row()
-                .gap(px(if geom.compact { 3.0 } else { 4.0 }))
-                .min_w_0()
-                .px(px(if geom.compact { 4.0 } else { 6.0 }))
-                .whitespace_nowrap();
-            btn = match kind {
-                TrayActionKind::Open => {
-                    btn.tooltip(components::tooltip_with_shortcut("Open agent", "↵"))
-                }
-                TrayActionKind::Stop => btn.tooltip(components::text_tooltip("Stop agent")),
-                TrayActionKind::StopSubtree => {
-                    btn.tooltip(components::text_tooltip("Stop agent and subtree"))
-                }
-                TrayActionKind::Pause => btn.tooltip(components::text_tooltip("Pause watcher")),
-                TrayActionKind::Resume => btn.tooltip(components::text_tooltip("Resume watcher")),
-                _ => btn.tooltip(components::text_tooltip(action.label)),
-            };
-            if let Some(icon_name) = action.icon {
-                btn = btn.child(components::icon(icon_name, 11.0, theme::BODY));
-            }
-            btn = btn.child(div().min_w_0().truncate().child(action.label));
-        }
-
-        btn = btn.on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-            cx.stop_propagation();
-            match kind {
-                TrayActionKind::Open => {
-                    open_tree_agent_inline(
-                        s,
-                        &target,
-                        &mission_id,
-                        &target_id,
-                        window.window_handle().window_id(),
-                        cx,
-                    );
-                }
-                TrayActionKind::Stop
-                | TrayActionKind::StopSubtree
-                | TrayActionKind::Pause
-                | TrayActionKind::Resume
-                | TrayActionKind::Kill => {
-                    if let Some(agent_target) =
-                        resolve_tree_agent_target(s, &mission_id, &target_id)
-                    {
-                        s.dispatch_agent_action(
-                            agent_target,
-                            AgentAction::StopAgentOrSubtree,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        s.stop_agent(&target_id, cx);
-                    }
-                }
-                TrayActionKind::More => {
-                    let win_id = window.window_handle().window_id();
-                    cx.default_global::<hover::TreeWindowRegistry>()
-                        .slot_mut(win_id)
-                        .hover
-                        .cancel_pending_enter();
-                    open_tree_context_menu(
-                        s,
-                        &mission_id,
-                        &target_id,
-                        menu_anchor,
-                        Some(win_id),
-                        cx,
-                    );
-                }
-                TrayActionKind::Split
-                | TrayActionKind::Todos
-                | TrayActionKind::Focus
-                | TrayActionKind::Logs => {}
-            }
-        }));
-
-        if action.separator_before {
-            right_group = right_group.child(btn);
-        } else {
-            left_group = left_group.child(btn);
-        }
-    }
-
-    let action_row = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .h(px(TRAY_H - 1.0))
-        .px(px(pad_x))
-        .gap(px(gap_x))
-        .child(left_group)
-        .child(right_group);
-
-    if geom.flipped_above {
-        tray.child(action_row).child(divider).into_any_element()
-    } else {
-        tray.child(divider).child(action_row).into_any_element()
-    }
-}
-
-fn clamp_minimap_viewport(vp_rect: Rect, inner: Rect) -> Rect {
-    let x0 = vp_rect.x.clamp(inner.x, (inner.right() - 6.0).max(inner.x));
-    let y0 = vp_rect
-        .y
-        .clamp(inner.y, (inner.bottom() - 6.0).max(inner.y));
-    let x1 = vp_rect
-        .right()
-        .clamp((x0 + 6.0).min(inner.right()), inner.right());
-    let y1 = vp_rect
-        .bottom()
-        .clamp((y0 + 6.0).min(inner.bottom()), inner.bottom());
-    Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
-}
-
-fn render_minimap(
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    body_rect: Rect,
-    mm_rect: Rect,
-    minimap: Arc<MinimapCache>,
-    camera: Camera,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let inner = Rect::new(
-        MINIMAP_PAD,
-        MINIMAP_PAD,
-        (mm_rect.w - MINIMAP_PAD * 2.0).max(1.0),
-        (mm_rect.h - MINIMAP_PAD * 2.0).max(1.0),
-    );
-    let world = minimap.world;
-    let vp_rect = minimap.viewport_rect(&camera, body_rect.w, body_rect.h, inner);
-    debug_assert!(minimap.buckets.len() <= MINIMAP_BUCKETS_MAX);
-
-    let paint_map = canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let cols = minimap.cols;
-            let rows = minimap.rows;
-            if cols > 0 && rows > 0 && !minimap.buckets.is_empty() {
-                let cw = inner.w / cols as f32;
-                let ch = inner.h / rows as f32;
-                let pill_w = (cw - 2.0).clamp(3.0, 18.0);
-                let pill_h = (ch - 2.0).clamp(3.0, 8.0);
-                let cell_center = |idx: usize| -> (f32, f32) {
-                    let col = idx % cols;
-                    let row = idx / cols;
-                    (
-                        inner.x + (col as f32 + 0.5) * cw,
-                        inner.y + (row as f32 + 0.5) * ch,
-                    )
-                };
-
-                if !minimap.links.is_empty() {
-                    let mut links_path = PathBuilder::stroke(px(1.0));
-                    for &(pb, cb) in &minimap.links {
-                        let (ax, ay) = cell_center(usize::from(pb));
-                        let (bx, by) = cell_center(usize::from(cb));
-                        let mid_x = (ax + bx) * 0.5;
-                        links_path
-                            .move_to(point(bounds.origin.x + px(ax), bounds.origin.y + px(ay)));
-                        links_path
-                            .line_to(point(bounds.origin.x + px(mid_x), bounds.origin.y + px(ay)));
-                        links_path
-                            .line_to(point(bounds.origin.x + px(mid_x), bounds.origin.y + px(by)));
-                        links_path
-                            .line_to(point(bounds.origin.x + px(bx), bounds.origin.y + px(by)));
-                    }
-                    if let Ok(path) = links_path.build() {
-                        window.paint_path(path, theme::EDGE.alpha(0.55));
-                    }
-                }
-
-                for (i, bucket) in minimap.buckets.iter().enumerate() {
-                    let Some(dom) = bucket.dominant() else {
-                        continue;
-                    };
-                    let (cx, cy) = cell_center(i);
-                    let alpha = (0.45 + (bucket.total().min(8) as f32) * 0.065).min(0.95);
-                    let cell = Bounds::new(
-                        point(
-                            bounds.origin.x + px(cx - pill_w * 0.5),
-                            bounds.origin.y + px(cy - pill_h * 0.5),
-                        ),
-                        size(px(pill_w), px(pill_h)),
-                    );
-                    window.paint_quad(fill(cell, dom.color().alpha(alpha)));
-                }
-            }
-            // Camera update paints strictly this single stroked viewport rectangle (four lines).
-            let clamped = clamp_minimap_viewport(vp_rect, inner);
-            let _ = rect_outline(clamped);
-            window.paint_quad(outline(
-                Bounds::new(
-                    point(
-                        bounds.origin.x + px(clamped.x),
-                        bounds.origin.y + px(clamped.y),
-                    ),
-                    size(px(clamped.w), px(clamped.h)),
-                ),
-                theme::PATH,
-                BorderStyle::Solid,
-            ));
-        },
-    )
-    .size_full();
-
-    let mm_origin = (
-        layout.panel_body.x + mm_rect.x + MINIMAP_PAD,
-        layout.panel_body.y + mm_rect.y + MINIMAP_PAD,
-    );
-    let layout_mm = *layout;
-    let mm_target = ctx.target.clone();
-    let pan_to_point = move |s: &mut DesktopSession,
-                             pos: Point<Pixels>,
-                             window_id: WindowId,
-                             cx: &mut Context<DesktopSession>| {
-        if world.w <= 0.0 || world.h <= 0.0 {
-            return;
-        }
-        let fx = ((f32::from(pos.x) - mm_origin.0) / inner.w).clamp(0.0, 1.0);
-        let fy = ((f32::from(pos.y) - mm_origin.1) / inner.h).clamp(0.0, 1.0);
-        let wx = world.x + fx * world.w;
-        let wy = world.y + fy * world.h;
-        move_camera(&mm_target, s, &layout_mm, world, window_id, cx, |cam| {
-            cam.pan = (
-                wx - body_rect.w / (2.0 * cam.zoom),
-                wy - body_rect.h / (2.0 * cam.zoom),
-            );
-        });
-    };
-    let pan_move = pan_to_point.clone();
-
-    placed(mm_rect)
-        .id("tree-minimap")
-        .rounded(px(8.0))
-        .bg(theme::NAV)
-        .border_1()
-        .border_color(theme::LINE)
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let win_id = window.window_handle().window_id();
-                cx.default_global::<hover::TreeWindowRegistry>()
-                    .slot_mut(win_id)
-                    .drag = hover::DragState::Minimap;
-                pan_to_point(s, event.position, win_id, cx);
-            }),
-        )
-        .on_mouse_move(cx.listener(move |s, event: &MouseMoveEvent, window, cx| {
-            let win_id = window.window_handle().window_id();
-            let dragging_minimap = matches!(
-                cx.default_global::<hover::TreeWindowRegistry>()
-                    .slot_mut(win_id)
-                    .drag,
-                hover::DragState::Minimap
-            );
-            if event.dragging() && dragging_minimap {
-                pan_move(s, event.position, win_id, cx);
-            }
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|_, _: &MouseUpEvent, window, cx| {
-                cx.stop_propagation();
-                let win_id = window.window_handle().window_id();
-                cx.default_global::<hover::TreeWindowRegistry>()
-                    .slot_mut(win_id)
-                    .drag = hover::DragState::None;
-            }),
-        )
-        .child(paint_map)
-        .into_any_element()
-}
-
-fn render_zoom_controls(
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    body_rect: Rect,
-    world: Rect,
-    camera: Camera,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let center = (body_rect.w / 2.0, body_rect.h / 2.0);
-    let layout_out = *layout;
-    let layout_reset = *layout;
-    let layout_in = *layout;
-    let out_target = ctx.target.clone();
-    let reset_target = ctx.target.clone();
-    let in_target = ctx.target.clone();
-    let pct = format!("{}%", (camera.zoom * 100.0).round() as i32);
-
-    div()
-        .absolute()
-        .left(px(MINIMAP_MARGIN))
-        .bottom(px(MINIMAP_MARGIN))
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(28.0))
-        .rounded(px(8.0))
-        .bg(theme::NAV)
-        .border_1()
-        .border_color(theme::LINE)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-        )
-        .child(
-            div()
-                .id("tree-zoom-out")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(28.0))
-                .cursor_pointer()
-                .text_color(theme::BODY)
-                .hover(|s| s.text_color(theme::INK))
-                .tooltip(components::tooltip_with_shortcut(
-                    "Zoom out",
-                    shortcuts::chord("-"),
-                ))
-                .child(components::icon("minus", 12.0, theme::BODY))
-                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    move_camera(
-                        &out_target,
-                        s,
-                        &layout_out,
-                        world,
-                        window.window_handle().window_id(),
-                        cx,
-                        |cam| {
-                            zoom_camera_at(cam, center, cam.zoom / ZOOM_STEP);
-                        },
-                    );
-                })),
-        )
-        .child(
-            div()
-                .id("tree-zoom-reset")
-                .flex()
-                .items_center()
-                .justify_center()
-                .h_full()
-                .min_w(px(44.0))
-                .px(px(4.0))
-                .border_x_1()
-                .border_color(theme::HAIRLINE)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::RAISED))
-                .tooltip(components::text_tooltip("Reset zoom to 100%"))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    pct,
-                ))
-                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    let from = current_tree_camera(
-                        &reset_target,
-                        s,
-                        &layout_reset,
-                        world,
-                        window.window_handle().window_id(),
-                        cx,
-                    );
-                    let mut to = from;
-                    zoom_camera_at(&mut to, center, 1.0);
-                    start_camera_tween(&reset_target, s, &layout_reset, from, to, true, window, cx);
-                })),
-        )
-        .child(
-            div()
-                .id("tree-zoom-in")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(28.0))
-                .cursor_pointer()
-                .text_color(theme::BODY)
-                .hover(|s| s.text_color(theme::INK))
-                .tooltip(components::tooltip_with_shortcut(
-                    "Zoom in",
-                    shortcuts::chord("+"),
-                ))
-                .child(components::icon("plus", 12.0, theme::BODY))
-                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    move_camera(
-                        &in_target,
-                        s,
-                        &layout_in,
-                        world,
-                        window.window_handle().window_id(),
-                        cx,
-                        |cam| {
-                            zoom_camera_at(cam, center, cam.zoom * ZOOM_STEP);
-                        },
-                    );
-                })),
-        )
-        .into_any_element()
-}
-
-fn render_outline(
-    session: &DesktopSession,
-    ctx: &TreeCtx,
-    layout: &LayoutRects,
-    tree_layout: &TreeLayout,
-    folded_counts: &HashMap<String, usize>,
-    expanded_deck_ids: &HashSet<String>,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let order = preorder_indices(tree_layout);
-    let mut list = div()
-        .id("tree-outline-list")
-        .flex()
-        .flex_col()
-        .size_full()
-        .overflow_y_scroll()
-        .bg(theme::BG)
-        .p(px(10.0))
-        .gap(px(2.0));
-
-    for idx in order {
-        let card = &tree_layout.cards[idx];
-        let Some(agent) = session.agent(&card.id) else {
-            continue;
-        };
-        let display = agent_display(&card.id, agent, card.state, session, false);
-        let selected = ctx.view.selected_agent_id.as_deref() == Some(card.id.as_str());
-        let reconnecting = theme::reconnecting_overlay(card.state, agent.overlay.as_ref());
-        let attempt = agent.overlay.as_ref().map(|o| o.attempt);
-        let folded = folded_counts.get(&card.id).copied().unwrap_or(0);
-        let expanded_deck = expanded_deck_ids.contains(&card.id);
-        let row_id = card.id.clone();
-        let open_id = card.id.clone();
-        let row_target = ctx.target.clone();
-        let open_target = ctx.target.clone();
-        let row_mission = ctx.mission_id.clone();
-        let open_mission = ctx.mission_id.clone();
-
-        let mut row = div()
-            .id(SharedString::from(format!("outline-row-{}", card.id)))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(34.0))
-            .pl(px(10.0 + card.depth as f32 * 20.0))
-            .pr(px(10.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .bg(if selected { theme::RAISED } else { theme::BG })
-            .border_1()
-            .border_color(if selected { theme::FOCUS } else { theme::BG })
-            .hover(|s| s.bg(theme::PANEL))
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                open_tree_agent_inline(
-                    s,
-                    &row_target,
-                    &row_mission,
-                    &row_id,
-                    window.window_handle().window_id(),
-                    cx,
-                );
-            }));
-
-        let right_id = card.id.clone();
-        let right_mission = ctx.mission_id.clone();
-        row = row.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |s, event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let win_id = window.window_handle().window_id();
-                cancel_window_hover_for_context_menu(win_id, window, cx);
-                open_tree_context_menu(
-                    s,
-                    &right_mission,
-                    &right_id,
-                    MenuAnchor::new(f32::from(event.position.x), f32::from(event.position.y)),
-                    Some(win_id),
-                    cx,
-                );
-            }),
-        );
-
-        let mut left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .overflow_hidden()
-            .child(role_badge(&agent.role_key, 20.0, 12.0))
-            .child(
-                components::text(
-                    theme::size::CHROME + bump,
-                    if selected { theme::INK } else { theme::BODY },
-                    display.title,
-                )
-                .font_weight(FontWeight::MEDIUM)
-                .truncate(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .whitespace_nowrap()
-                    .child(state_icon(
-                        SharedString::from(format!("outline-run-{}", card.id)),
-                        card.state,
-                        12.0 + bump,
-                    ))
-                    .child(
-                        components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            card.state.color(),
-                            card.state.label(),
-                        )
-                        .font_weight(FontWeight::MEDIUM),
-                    ),
-            );
-        if reconnecting.is_some() {
-            left = left.child(components::reconnecting_badge(attempt));
-        }
-        if folded > 0 {
-            left = left.child(render_folded_chip(&ctx.target, &card.id, folded, false, cx));
-        } else if expanded_deck {
-            left = left.child(render_refold_chip(&ctx.target, &card.id, false, cx));
-        }
-
-        let right = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .child(components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::TERTIARY,
-                display.metric,
-            ))
-            .child(
-                div()
-                    .id(SharedString::from(format!("outline-open-{}", card.id)))
-                    .flex()
-                    .items_center()
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .bg(theme::PANEL)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                    .text_color(theme::BODY)
-                    .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
-                    .child("Open")
-                    .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        open_tree_agent_inline(
-                            s,
-                            &open_target,
-                            &open_mission,
-                            &open_id,
-                            window.window_handle().window_id(),
-                            cx,
-                        );
-                    })),
-            );
-
-        row = row.child(left).child(right);
-        list = list.child(row);
-    }
-
-    list.into_any_element()
 }
 
 #[cfg(test)]
@@ -4822,7 +2966,7 @@ mod tests {
 
         // Wave status copy uses Batch / Waiting on copy with zero Barrier jargon.
         session.read_with(&main_vcx, |s, _| {
-            let label = wave_status_label(s, AGENT_COORDINATOR, true);
+            let label = wave_status_label(s, AGENT_COORDINATOR);
             assert!(
                 label.contains("Batch 3") && label.contains("Waiting on 4/6 leads"),
                 "unexpected wave status copy: {label}"
@@ -4830,23 +2974,15 @@ mod tests {
             assert!(!label.contains("Barrier") && !label.contains("Wave"));
 
             let coord_agent = s.agent(AGENT_COORDINATOR).expect("coordinator agent");
-            let coord_compact =
-                agent_display(AGENT_COORDINATOR, coord_agent, AgentState::Waiting, s, true);
+            let coord_compact = agent_display(AGENT_COORDINATOR, coord_agent, s, true);
             assert_eq!(coord_compact.summary, "4/6 leads");
+            assert!((coord_compact.progress.expect("wave progress") - 4.0 / 6.0).abs() < 1e-6);
 
+            // The watcher has no usage, team or transcript rows, so nothing may be claimed for it.
             let pr_watch_agent = s.agent(AGENT_PR_WATCH).expect("pr watch agent");
-            let pr_watch_compact =
-                agent_display(AGENT_PR_WATCH, pr_watch_agent, AgentState::Running, s, true);
-            assert_eq!(pr_watch_compact.summary, "3 PRs · 30m");
-
-            let pr_watch_full = agent_display(
-                AGENT_PR_WATCH,
-                pr_watch_agent,
-                AgentState::Running,
-                s,
-                false,
-            );
-            assert_eq!(pr_watch_full.summary, "Watch 3 PRs · every 30m");
+            let pr_watch = agent_display(AGENT_PR_WATCH, pr_watch_agent, s, false);
+            assert_eq!(pr_watch.summary, "Watcher");
+            assert_eq!((pr_watch.tokens, pr_watch.progress), (None, None));
         });
 
         let stage_pt = point(px(900.0), px(300.0));

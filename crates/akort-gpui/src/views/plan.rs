@@ -6,13 +6,30 @@ use std::time::Instant;
 
 use akort_client::StoreSnapshot;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle,
-    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowId,
-    canvas, div, fill, point, prelude::FluentBuilder as _, px, relative, size,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, FocusHandle, Global,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowId, canvas, div,
+    fill, point, prelude::FluentBuilder as _, px, size,
 };
 use parking_lot::Mutex;
+
+mod card;
+mod controls;
+mod findings;
+mod land;
+mod list;
+mod ownership;
+mod toolbar;
+
+pub use card::dag_card_border_color;
+use card::{node_notes, node_status, render_dag_card};
+use controls::render_plan_camera_controls;
+use findings::{render_findings_view, render_follow_ups_section};
+use land::{render_land_lane_bar, render_land_lane_view};
+use list::render_list;
+use ownership::render_ownership_view;
+use toolbar::{render_plan_summary_strip, render_toolbar};
 
 use crate::components;
 use crate::layout::{self, LayoutRects, Rect};
@@ -34,6 +51,9 @@ const PLAN_COL_GAP: f32 = 72.0;
 const PLAN_ROW_GAP: f32 = 36.0;
 const PLAN_FOOTER_H: f32 = 44.0;
 const PLAN_FIT_PADDING: f32 = 24.0;
+/// Height kept clear below the fitted graph for the legend and zoom controls.
+const PLAN_FIT_BOTTOM: f32 = 44.0;
+const PLAN_MAX_ROW_SPREAD: f32 = 1.6;
 const PLAN_DOT_PITCH: f32 = 20.0;
 const PLAN_ZOOM_STEP: f32 = 1.25;
 
@@ -47,9 +67,9 @@ enum EdgeStatus {
 impl EdgeStatus {
     const fn color(self) -> Token {
         match self {
-            Self::Satisfied => AgentState::Done.color(),
+            Self::Satisfied => theme::PATH,
             Self::Live => AgentState::Running.color(),
-            Self::Waiting => AgentState::Waiting.color(),
+            Self::Waiting => theme::EDGE,
         }
     }
 
@@ -113,7 +133,7 @@ fn plan_node_done(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> bool {
             == Some(AgentState::Done)
 }
 
-pub const PLAN_SUMMARY_STRIP_H: f32 = 30.0;
+pub const PLAN_SUMMARY_STRIP_H: f32 = 28.0;
 
 pub fn compute_plan_summary(snapshot: &StoreSnapshot) -> PlanSummaryStrip {
     let dag = layout_plan_dag_from_snapshot(&snapshot.plan_nodes, &snapshot.plan_edges);
@@ -345,35 +365,13 @@ pub fn node_wave4_badges(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> Vec<P
     {
         badges.push(PlanNodeBadge {
             kind: PlanBadgeKind::ExclusiveResource,
-            label: format!("Mutex · {res}"),
+            label: format!("Exclusive · {res}"),
             bg: theme::STATUS_PURPLE,
             fg: AgentState::Queued.color(),
         });
     }
 
     badges
-}
-
-pub fn dag_card_border_color(
-    state: AgentState,
-    is_conflict: bool,
-    has_design_block: bool,
-) -> Token {
-    if is_conflict || state == AgentState::Failed {
-        AgentState::Failed.color()
-    } else if has_design_block || state == AgentState::NeedsYou {
-        AgentState::NeedsYou.color()
-    } else {
-        match state {
-            AgentState::Running => AgentState::Running.color(),
-            AgentState::Queued => AgentState::Queued.color(),
-            AgentState::Done => AgentState::Done.color(),
-            AgentState::Waiting => AgentState::Waiting.color(),
-            AgentState::Stopped => theme::CARD_EDGE,
-            AgentState::Failed => AgentState::Failed.color(),
-            AgentState::NeedsYou => AgentState::NeedsYou.color(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -902,7 +900,7 @@ fn plan_fit_camera(world: Rect, viewport_w: f32, viewport_h: f32) -> Camera {
         world.right(),
         world.bottom(),
         viewport_w,
-        viewport_h,
+        (viewport_h - PLAN_FIT_BOTTOM).max(1.0),
         PLAN_FIT_PADDING,
     )
 }
@@ -974,14 +972,6 @@ fn plan_zoom_at(cam: &mut Camera, anchor: (f32, f32), target_zoom: f32) {
     cam.zoom_at(anchor, target_zoom.clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX));
 }
 
-fn plan_state_icon(id: impl Into<ElementId>, state: AgentState, size_px: f32) -> AnyElement {
-    if state == AgentState::Running {
-        components::any(components::running_icon(id, size_px, state.color()))
-    } else {
-        components::any(components::icon(state.icon_name(), size_px, state.color()))
-    }
-}
-
 pub fn plan_canvas_viewport(layout: &LayoutRects) -> (f32, f32, (f32, f32)) {
     let vp_w = layout.panel_body.w.max(1.0);
     let vp_h = (layout.panel_body.h - PLAN_SUMMARY_STRIP_H - PLAN_FOOTER_H).max(1.0);
@@ -998,8 +988,10 @@ pub fn render_plan(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let dag =
+    let mut dag =
         layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
+    let (vp_w, vp_h, _) = plan_canvas_viewport(layout);
+    dag.spread_rows(vp_w, vp_h - PLAN_FIT_BOTTOM);
     let summary = compute_plan_summary_with_dag(&session.snapshot, &dag);
     let body = match session.plan_sub_view {
         PlanSubView::Canvas => render_canvas(session, layout, &dag, &summary, bump, cx),
@@ -1015,249 +1007,9 @@ pub fn render_plan(
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
         .child(render_toolbar(session, &summary, bump, cx))
-        .child(render_plan_summary_strip(&summary, bump))
+        .child(render_plan_summary_strip(&summary, bump, cx))
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
         .into_any_element()
-}
-
-fn render_plan_summary_strip(summary: &PlanSummaryStrip, bump: f32) -> AnyElement {
-    let progress_frac = f32::from(summary.progress_percent) / 100.0;
-    let progress_bar = div()
-        .w(px(72.0))
-        .h(px(4.0))
-        .rounded(px(2.0))
-        .bg(theme::TRACK)
-        .child(
-            div()
-                .h_full()
-                .w(relative(progress_frac.clamp(0.0, 1.0)))
-                .rounded(px(2.0))
-                .bg(AgentState::Running.color()),
-        );
-    let mut badges = div().flex().flex_row().items_center().gap(px(6.0));
-    if summary.live_adoptions > 0 {
-        badges = badges.child(toolbar_badge(
-            format!("Adopted {}", summary.live_adoptions),
-            theme::STATUS_BLUE,
-            theme::ACCENT,
-            bump,
-        ));
-    }
-    if summary.active_cross_read_grants > 0 {
-        badges = badges.child(toolbar_badge(
-            format!("Cross-read {}", summary.active_cross_read_grants),
-            theme::STATUS_PURPLE,
-            theme::ACCENT,
-            bump,
-        ));
-    }
-    if summary.design_gates_pending > 0 {
-        badges = badges.child(toolbar_badge(
-            format!("Design gates {}", summary.design_gates_pending),
-            theme::STATUS_WARN,
-            AgentState::NeedsYou.color(),
-            bump,
-        ));
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_none()
-        .h(px(PLAN_SUMMARY_STRIP_H))
-        .px(px(10.0))
-        .gap(px(8.0))
-        .bg(theme::PANEL)
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::INK,
-                    format!(
-                        "Progress {}/{} ({}%)",
-                        summary.completed_nodes, summary.total_nodes, summary.progress_percent
-                    ),
-                ))
-                .child(progress_bar)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    format!(
-                        "Width {}W · {} phases",
-                        summary.max_parallel_width, summary.phase_count
-                    ),
-                ))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    if summary.untriaged_followups > 0 {
-                        AgentState::NeedsYou.color()
-                    } else {
-                        theme::TERTIARY
-                    },
-                    format!(
-                        "Findings {} · Follow-ups {}",
-                        summary.open_findings, summary.untriaged_followups
-                    ),
-                )),
-        )
-        .child(badges)
-        .into_any_element()
-}
-
-fn render_toolbar(
-    session: &DesktopSession,
-    summary: &PlanSummaryStrip,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let node_count = session.snapshot.plan_nodes.len();
-    let rev = plan_revision(&session.snapshot);
-    let untriaged = total_untriaged(session);
-    let milestones = cached_milestones_for_session(session);
-    let milestone_badge_label = if let Some(latest) = milestones.last() {
-        format!("{} · {} archived", latest.title, latest.archived_count)
-    } else {
-        format!("{} verified", summary.completed_nodes)
-    };
-
-    let tabs = [
-        (PlanSubView::Canvas, "Canvas"),
-        (PlanSubView::List, "List"),
-        (PlanSubView::Findings, "Findings"),
-        (PlanSubView::LandLane, "Land"),
-    ];
-
-    let mut switcher = div().flex().flex_row().items_center().gap(px(4.0));
-    for (view, label) in tabs {
-        let active = session.plan_sub_view == view;
-        switcher = switcher.child(
-            components::pill_chip(label, active)
-                .id(("plan-subview", view as usize))
-                .h(px(22.0))
-                .px(px(8.0))
-                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                .cursor_pointer()
-                .on_click(cx.listener(move |session, _, _, cx| {
-                    session.plan_sub_view = view;
-                    cx.notify();
-                })),
-        );
-    }
-
-    let follow_up_pill = div()
-        .id("plan-toolbar-followups")
-        .flex()
-        .items_center()
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded_full()
-        .border_1()
-        .cursor_pointer()
-        .font_family(theme::FONT_MONO)
-        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-        .font_weight(FontWeight::SEMIBOLD)
-        .bg(if untriaged > 0 {
-            theme::STATUS_WARN
-        } else {
-            theme::STATUS_POSITIVE
-        })
-        .border_color(if untriaged > 0 {
-            AgentState::NeedsYou.color()
-        } else {
-            AgentState::Running.color()
-        })
-        .text_color(if untriaged > 0 {
-            AgentState::NeedsYou.color()
-        } else {
-            AgentState::Running.color()
-        })
-        .child(format!("Follow-ups {untriaged}"))
-        .on_click(cx.listener(|session, _, _, cx| {
-            session.plan_sub_view = PlanSubView::Findings;
-            cx.notify();
-        }));
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_none()
-        .h(px(layout::PANEL_TOOLBAR_H))
-        .px(px(10.0))
-        .gap(px(6.0))
-        .bg(theme::NAV)
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::INK,
-                        format!("Rev {rev} · {node_count}"),
-                    )
-                    .font_weight(FontWeight::MEDIUM),
-                )
-                .child(switcher),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(follow_up_pill)
-                .child(
-                    toolbar_badge("Review delta", theme::PANEL, theme::BODY, bump)
-                        .id("plan-toolbar-delta")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|session, _, _, cx| {
-                            session.plan_sub_view = PlanSubView::List;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    toolbar_badge(milestone_badge_label, theme::PANEL, theme::TERTIARY, bump)
-                        .id("plan-toolbar-ownership")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|session, _, _, cx| {
-                            session.plan_sub_view = PlanSubView::Ownership;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .into_any_element()
-}
-
-fn toolbar_badge(label: impl Into<gpui::SharedString>, fill: Token, text: Token, bump: f32) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded_full()
-        .bg(fill)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .font_family(theme::FONT_SANS)
-        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .text_color(text)
-        .child(label.into())
 }
 
 fn render_canvas(
@@ -1658,17 +1410,11 @@ fn render_canvas(
             div()
                 .absolute()
                 .left(px(sx))
-                .top(px((sy - 24.0).max(4.0)))
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(theme::NAV)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .text_color(theme::MUTED)
-                .child(group.label.clone()),
+                .top(px((sy - 22.0).max(4.0)))
+                .child(
+                    components::section_label(group.label.clone())
+                        .text_size(theme::type_px(theme::size::SECTION, bump)),
+                ),
         );
     }
 
@@ -1698,12 +1444,7 @@ fn render_canvas(
         .flex_row()
         .items_center()
         .gap(px(12.0))
-        .px(px(10.0))
-        .h(px(26.0))
-        .rounded(px(6.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
+        .h(px(28.0))
         .children(
             [EdgeStatus::Satisfied, EdgeStatus::Live, EdgeStatus::Waiting]
                 .into_iter()
@@ -1716,7 +1457,7 @@ fn render_canvas(
                         .child(div().w(px(12.0)).h(px(2.0)).bg(status.color()))
                         .child(components::text(
                             theme::size::TRAY_LABEL + bump,
-                            theme::MUTED,
+                            theme::TERTIARY,
                             status.label(),
                         ))
                 }),
@@ -1740,17 +1481,11 @@ fn render_canvas(
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(theme::STATUS_RED)
-                    .font_family(theme::FONT_MONO)
-                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                    .text_color(AgentState::Failed.color())
-                    .child("Conflict"),
-            )
+            .child(components::state_pill(
+                "Conflict",
+                AgentState::Failed.color(),
+                AgentState::Failed.fill(),
+            ))
             .child(components::text(
                 theme::size::CHROME + bump,
                 theme::BODY,
@@ -1871,1658 +1606,6 @@ fn paint_plan_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Wind
     }
 }
 
-fn render_plan_camera_controls(
-    world: Rect,
-    vp_w: f32,
-    vp_h: f32,
-    camera: Camera,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let center = (vp_w * 0.5, vp_h * 0.5);
-    let pct = format!("{}%", (camera.zoom * 100.0).round() as i32);
-
-    div()
-        .absolute()
-        .right(px(16.0))
-        .bottom(px(14.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-        )
-        .child(
-            div()
-                .id("plan-fit")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(8.0))
-                .bg(theme::NAV)
-                .border_1()
-                .border_color(theme::LINE)
-                .cursor_pointer()
-                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                .text_color(theme::BODY)
-                .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
-                .tooltip(components::tooltip_with_shortcut(
-                    "Fit plan to view",
-                    shortcuts::chord("0"),
-                ))
-                .child(components::icon("scan", 12.0, theme::BODY))
-                .child("Fit")
-                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                    let to = plan_fit_camera(world, vp_w, vp_h);
-                    start_plan_camera_tween(window, world, vp_w, vp_h, to, false, cx);
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .h(px(28.0))
-                .rounded(px(8.0))
-                .bg(theme::NAV)
-                .border_1()
-                .border_color(theme::LINE)
-                .child(
-                    div()
-                        .id("plan-zoom-out")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::RAISED))
-                        .tooltip(components::tooltip_with_shortcut(
-                            "Zoom out",
-                            shortcuts::chord("-"),
-                        ))
-                        .child(components::icon("minus", 12.0, theme::BODY))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
-                                plan_zoom_at(cam, center, cam.zoom / PLAN_ZOOM_STEP);
-                            });
-                        })),
-                )
-                .child(
-                    div()
-                        .id("plan-zoom-reset")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h_full()
-                        .min_w(px(44.0))
-                        .px(px(4.0))
-                        .border_x_1()
-                        .border_color(theme::HAIRLINE)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::RAISED))
-                        .tooltip(components::text_tooltip("Reset zoom to 100%"))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::MUTED,
-                            pct,
-                        ))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                            let win_id = window.window_handle().window_id();
-                            let from = {
-                                let slot =
-                                    cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
-                                plan_effective_camera(slot, world, vp_w, vp_h)
-                            };
-                            let mut to = from;
-                            plan_zoom_at(&mut to, center, 1.0);
-                            start_plan_camera_tween(window, world, vp_w, vp_h, to, true, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("plan-zoom-in")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::RAISED))
-                        .tooltip(components::tooltip_with_shortcut(
-                            "Zoom in",
-                            shortcuts::chord("+"),
-                        ))
-                        .child(components::icon("plus", 12.0, theme::BODY))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
-                                plan_zoom_at(cam, center, cam.zoom * PLAN_ZOOM_STEP);
-                            });
-                        })),
-                ),
-        )
-        .into_any_element()
-}
-
-fn render_dag_card(
-    session: &DesktopSession,
-    node: &v1::PlanNode,
-    card_w: f32,
-    card_h: f32,
-    lod: Lod,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let kind_label = plan_kind_label(node.kind);
-    let title = plan_node_title(node);
-    let meta = dag_card_meta(session, node);
-    let is_conflict = node_has_file_conflict(&session.snapshot, &node.id);
-    let has_design_block = session.design_gate(&node.id).is_some_and(|gate| {
-        matches!(
-            gate.state
-                .and_then(|raw| v1::DesignGateState::try_from(raw).ok()),
-            Some(v1::DesignGateState::Pending | v1::DesignGateState::Revise)
-        )
-    });
-    let border_color = dag_card_border_color(meta.state, is_conflict, has_design_block);
-    let wave4_badges = node_wave4_badges(&session.snapshot, node);
-    let owner_id = node.owner.clone();
-    let click_node_id = node.id.clone();
-
-    let base = div()
-        .id(SharedString::from(format!("plan-node-card-{}", node.id)))
-        .flex()
-        .flex_col()
-        .w(px(card_w))
-        .h(px(card_h))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(border_color)
-        .overflow_hidden()
-        .hover(|s| s.border_color(theme::HOVER_EDGE))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-        )
-        .on_click(cx.listener(move |session, _, _, cx| {
-            plan_ui_state().lock().selected_lane_id = Some(click_node_id.clone());
-            session.open_agent_inline_by_id(&owner_id, cx);
-        }))
-        .child(div().w_full().h(px(2.0)).flex_none().bg(meta.state.color()));
-
-    let badge_chip = |badge: &PlanNodeBadge| {
-        div()
-            .px(px(5.0))
-            .py(px(1.0))
-            .rounded(px(4.0))
-            .bg(badge.bg)
-            .font_family(theme::FONT_MONO)
-            .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-            .text_color(badge.fg)
-            .child(badge.label.clone())
-    };
-
-    match lod {
-        Lod::Micro => base
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(6.0))
-                    .gap(px(4.0))
-                    .child(plan_state_icon(
-                        SharedString::from(format!("plan-micro-run-{}", node.id)),
-                        meta.state,
-                        12.0,
-                    ))
-                    .child(
-                        components::text(10.5 + bump, theme::INK, title)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    ),
-            )
-            .into_any_element(),
-        Lod::Compact => base
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
-                            .child(
-                                components::text(theme::size::CHROME + bump, theme::INK, title)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .min_w_0()
-                                    .truncate(),
-                            )
-                            .child(plan_state_icon(
-                                SharedString::from(format!("plan-compact-run-{}", node.id)),
-                                meta.state,
-                                12.0,
-                            )),
-                    )
-                    .child(
-                        components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            meta.badge_fg,
-                            meta.badge_text,
-                        )
-                        .truncate(),
-                    )
-                    .when(!wave4_badges.is_empty(), |col| {
-                        let mut row = div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(3.0))
-                            .overflow_hidden();
-                        for badge in wave4_badges.iter().take(2) {
-                            row = row.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .bg(badge.bg)
-                                    .font_family(theme::FONT_MONO)
-                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                    .text_color(badge.fg)
-                                    .child(badge.label.clone()),
-                            );
-                        }
-                        if wave4_badges.len() > 2 {
-                            row = row.child(
-                                components::mono(
-                                    theme::size::MONO_COUNTER + bump,
-                                    theme::MUTED,
-                                    format!("+{}", wave4_badges.len() - 2),
-                                )
-                                .flex_none(),
-                            );
-                        }
-                        col.child(row)
-                    }),
-            )
-            .into_any_element(),
-        Lod::Full => base
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme::RAISED)
-                                    .font_family(theme::FONT_SANS)
-                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::MUTED)
-                                    .child(kind_label),
-                            )
-                            .child(
-                                components::mono(
-                                    theme::size::MONO_COUNTER + bump,
-                                    theme::TERTIARY,
-                                    meta.progress_label,
-                                )
-                                .truncate(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(theme::FONT_SANS)
-                            .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::INK)
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(meta.badge_bg)
-                                    .font_family(theme::FONT_MONO)
-                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                    .text_color(meta.badge_fg)
-                                    .child(plan_state_icon(
-                                        SharedString::from(format!("plan-full-run-{}", node.id)),
-                                        meta.state,
-                                        12.0,
-                                    ))
-                                    .child(meta.badge_text),
-                            )
-                            .when(!wave4_badges.is_empty(), |row| {
-                                let mut chips = div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .min_w(px(0.0))
-                                    .overflow_hidden();
-                                for badge in wave4_badges.iter().take(3) {
-                                    chips = chips.child(badge_chip(badge));
-                                }
-                                row.child(chips)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(theme::TRACK)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(meta.progress.clamp(0.0, 1.0)))
-                                    .rounded(px(2.0))
-                                    .bg(meta.state.color()),
-                            ),
-                    ),
-            )
-            .into_any_element(),
-    }
-}
-
-fn render_list(
-    session: &DesktopSession,
-    dag: &PlanDagLayout,
-    summary: &PlanSummaryStrip,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let mut buckets: Vec<Vec<&v1::PlanNode>> = vec![Vec::new(); summary.phase_groups.len()];
-    for placed in &dag.nodes {
-        if let (Some(slot), Some(node)) = (
-            buckets.get_mut(placed.layer),
-            session.snapshot.plan_nodes.get(&placed.id),
-        ) {
-            slot.push(node);
-        }
-    }
-    let mut rows = div().flex().flex_col().gap(px(6.0));
-    for group in &summary.phase_groups {
-        let phase_nodes = buckets.get(group.layer).cloned().unwrap_or_default();
-        if phase_nodes.is_empty() {
-            continue;
-        }
-        rows = rows.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .pt(px(4.0))
-                .child(components::section_label(group.label.clone()))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    format!("{}/{} done", group.done_count, group.node_count),
-                )),
-        );
-        for node in phase_nodes {
-            let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
-            let wave4_badges = node_wave4_badges(&session.snapshot, node);
-            let owner_id = node.owner.clone();
-            let row_node_id = node.id.clone();
-            let owner_name = session
-                .agent(&node.owner)
-                .map_or(node.owner.as_str(), |a| a.title.as_str())
-                .to_owned();
-            let adopt_btn = (!node.owner.is_empty() && session.plan_adoption(&node.id).is_none())
-                .then(|| {
-                    let adopt_node = node.id.clone();
-                    let adopt_owner = node.owner.clone();
-                    components::secondary_button(
-                        SharedString::from(format!("plan-list-adopt-{}", node.id)),
-                        "Adopt",
-                    )
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-                    )
-                    .on_click(cx.listener(
-                        move |session, _: &ClickEvent, _, cx| {
-                            session.adopt_agent(&adopt_node, &adopt_owner, cx);
-                        },
-                    ))
-                });
-            let mut badge_chips = div().flex().flex_row().items_center().gap(px(4.0));
-            for badge in wave4_badges.iter().take(4) {
-                badge_chips = badge_chips.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(badge.bg)
-                        .font_family(theme::FONT_MONO)
-                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                        .text_color(badge.fg)
-                        .child(badge.label.clone()),
-                );
-            }
-            let row = div()
-                .id(SharedString::from(format!("plan-list-row-{}", node.id)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(9.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
-                .cursor_pointer()
-                .on_click(cx.listener(move |session, _, _, cx| {
-                    plan_ui_state().lock().selected_lane_id = Some(row_node_id.clone());
-                    session.open_agent_inline_by_id(&owner_id, cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(theme::RAISED)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .text_color(theme::MUTED)
-                                .child(plan_kind_label(node.kind)),
-                        )
-                        .child(
-                            components::text(
-                                theme::size::NODE_TITLE + bump,
-                                theme::INK,
-                                plan_node_title(node),
-                            )
-                            .font_weight(FontWeight::MEDIUM),
-                        )
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::TERTIARY,
-                            format!("rev {}", node.revision),
-                        ))
-                        .when(!wave4_badges.is_empty(), |left| left.child(badge_chips)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            theme::MUTED,
-                            owner_name,
-                        ))
-                        .when_some(adopt_btn, |right, btn| right.child(btn))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(badge_bg)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .text_color(badge_fg)
-                                .child(badge_text),
-                        ),
-                );
-            rows = rows.child(row);
-        }
-    }
-
-    ensure_milestones_fetched(session, cx);
-    let live_milestones = cached_milestones_for_session(session);
-    let approved_count = session
-        .snapshot
-        .plan_nodes
-        .values()
-        .filter(|n| n.verdict == Some(v1::Verdict::Approve as i32))
-        .count();
-    let (compaction_title, compaction_subtitle) = if let Some(latest) = live_milestones.last() {
-        (
-            format!("{} · {} archived", latest.title, latest.archived_count),
-            format!(
-                "Boundary {} · {} live blockers.",
-                plan_node_title_by_id(session, &latest.boundary_node_id),
-                latest.live_blocker_count
-            ),
-        )
-    } else if approved_count > 0 {
-        (
-            format!("{approved_count} verified nodes"),
-            "Compact approved interior nodes into a milestone summary.".to_owned(),
-        )
-    } else {
-        (
-            "No verified nodes yet".to_owned(),
-            "Approved plan nodes can be compacted into milestones once verified.".to_owned(),
-        )
-    };
-    let next_milestone_id = next_compaction_milestone_id(&live_milestones);
-    let compact_btn: AnyElement = if approved_count == 0 {
-        components::disabled_cta(
-            "plan-compact-interior-disabled",
-            "Compact verified interior",
-            "No approved nodes available to compact",
-        )
-        .into_any_element()
-    } else {
-        components::secondary_button("plan-compact-interior", "Compact verified interior")
-            .on_click(cx.listener(move |session, _, _, cx| {
-                let selection = session
-                    .snapshot
-                    .plan_nodes
-                    .values()
-                    .filter(|n| n.verdict == Some(v1::Verdict::Approve as i32))
-                    .map(|n| v1::NodeRevisionPrecondition {
-                        node_id: n.id.clone(),
-                        expected_revision: n.revision,
-                    })
-                    .collect();
-                let rpc = session.store.compact_plan(&next_milestone_id, selection);
-                let handle = session.rt.spawn(rpc);
-                cx.spawn(async move |this, cx| {
-                    let outcome = handle.await;
-                    this.update(cx, |session, cx| {
-                        match outcome {
-                            Ok(Ok(receipt)) => match classify_receipt("compact plan", &receipt) {
-                                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                                    session.last_error = None;
-                                    session.push_info_toast(
-                                        "Compacted verified interior",
-                                        None,
-                                        cx,
-                                    );
-                                }
-                                ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
-                                    session.last_error = Some(msg.clone());
-                                    session.push_error_toast(msg, None, cx);
-                                }
-                            },
-                            Ok(Err(err)) => {
-                                let msg = format!("compact plan: {err}");
-                                session.last_error = Some(msg.clone());
-                                session.push_error_toast(msg, None, cx);
-                            }
-                            Err(join) => {
-                                let msg = format!("compact plan: {join}");
-                                session.last_error = Some(msg.clone());
-                                session.push_error_toast(msg, None, cx);
-                            }
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-            }))
-            .into_any_element()
-    };
-
-    let compaction_bar = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    components::text(theme::size::CHROME + bump, theme::INK, compaction_title)
-                        .font_weight(FontWeight::MEDIUM),
-                )
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::TERTIARY,
-                    compaction_subtitle,
-                )),
-        )
-        .child(compact_btn);
-
-    if session.snapshot.plan_nodes.is_empty() {
-        rows = rows.child(components::text(
-            theme::size::CHROME_SMALL + bump,
-            theme::MUTED,
-            "No plan nodes loaded yet.",
-        ));
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .p(px(16.0))
-        .gap(px(12.0))
-        .child(compaction_bar)
-        .child(components::section_label("PLAN NODES"))
-        .child(rows)
-        .into_any_element()
-}
-
-fn render_findings_view(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .p(px(16.0))
-                .gap(px(14.0))
-                .overflow_hidden()
-                .child(render_follow_ups_section(session, bump, cx))
-                .child(render_plan_findings_section(session, bump)),
-        )
-        .child(render_land_lane_bar(session, bump, cx))
-        .into_any_element()
-}
-
-fn render_land_lane_view(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let (selected_lane_id, selected_finding_id) = {
-        let st = plan_ui_state().lock();
-        (st.selected_lane_id.clone(), st.selected_finding_id.clone())
-    };
-    let active_lane = resolve_active_plan_lane_id(
-        &session.snapshot,
-        selected_lane_id.as_deref(),
-        session.selected_agent_id.as_deref(),
-        &session.selected_pr_id,
-    );
-    if let Some(ref lane_id) = active_lane {
-        ensure_plan_lane_gate_fetched(session, lane_id, cx);
-    }
-    let linked_pr = active_lane
-        .as_deref()
-        .and_then(|id| associated_pr_for_lane(&session.snapshot, id));
-    let linked_pr_id = linked_pr
-        .and_then(|p| p.r#ref.as_ref())
-        .map(|r| r.id.clone())
-        .unwrap_or_default();
-    if !linked_pr_id.is_empty() {
-        ensure_pr_checks_fetched(session, &linked_pr_id, cx);
-    }
-    let pr_checks: Vec<v1::PrCheck> = if linked_pr_id.is_empty() {
-        Vec::new()
-    } else {
-        plan_ui_state()
-            .lock()
-            .pr_checks_cache
-            .get(&linked_pr_id)
-            .map(|(_, rows)| rows.clone())
-            .unwrap_or_default()
-    };
-
-    let lane_title = active_lane
-        .as_deref()
-        .map(|id| plan_node_title_by_id(session, id))
-        .unwrap_or_else(|| "No lane selected".to_owned());
-    let untriaged = active_lane
-        .as_deref()
-        .map_or(0, |id| lane_untriaged_count(session, id));
-    let gate = active_lane
-        .as_deref()
-        .and_then(|id| session.snapshot.lane_gates.get(id));
-    let head_sha = active_lane
-        .as_deref()
-        .and_then(|id| resolve_lane_head_sha(&session.snapshot, id));
-    let failed_checks = pr_checks
-        .iter()
-        .filter(|c| c.status == Some(v1::CheckStatus::Failure as i32))
-        .count();
-    let passed_checks = pr_checks
-        .iter()
-        .filter(|c| c.status == Some(v1::CheckStatus::Success as i32))
-        .count();
-
-    let (verify_status, verify_ok) = if failed_checks > 0 {
-        (format!("{passed_checks}/{} passed", pr_checks.len()), false)
-    } else if let Some(g) = gate {
-        if g.eligible && g.blocker_count == 0 {
-            ("Pass".to_owned(), true)
-        } else if g.blocker_count > 0 {
-            (format!("{} blocked", g.blocker_count), false)
-        } else {
-            ("Blocked".to_owned(), false)
-        }
-    } else {
-        ("Unverified".to_owned(), false)
-    };
-    let (triage_status, triage_ok) = if active_lane.is_none() {
-        ("Unbound", false)
-    } else if untriaged > 0 {
-        ("Blocked", false)
-    } else {
-        ("Cleared", true)
-    };
-
-    let stages = [
-        ("Verify", verify_status, verify_ok),
-        ("Triage", triage_status.to_owned(), triage_ok),
-        ("Merge", "Pending".to_owned(), false),
-        ("Queue", "Pending".to_owned(), false),
-        ("Cleanup", "Pending".to_owned(), false),
-    ];
-
-    let head_badge = match (linked_pr, head_sha.as_deref()) {
-        (Some(pr), Some(sha)) => format!("PR #{} · head {sha}", pr.number),
-        (Some(pr), None) => format!("PR #{} · head pending", pr.number),
-        (None, Some(sha)) => format!("head {sha}"),
-        (None, None) => "No linked PR".to_owned(),
-    };
-
-    let active_lane_badges: Vec<PlanNodeBadge> = active_lane
-        .as_deref()
-        .and_then(|id| session.snapshot.plan_nodes.get(id))
-        .map(|node| {
-            node_wave4_badges(&session.snapshot, node)
-                .into_iter()
-                .filter(|badge| {
-                    matches!(
-                        badge.kind,
-                        PlanBadgeKind::AdoptAgent | PlanBadgeKind::CrossReadGrant
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let lane_badges = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .children(active_lane_badges.into_iter().map(|badge| {
-            div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(badge.bg)
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .text_color(badge.fg)
-                .child(badge.label)
-        }));
-
-    let header = div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            components::text(
-                                theme::size::HEADING + bump,
-                                theme::INK,
-                                format!("Land Lane · {lane_title}"),
-                            )
-                            .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(lane_badges),
-                )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    head_badge,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .children(stages.into_iter().map(|(name, status, ok)| {
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(theme::RAISED)
-                        .border_1()
-                        .border_color(if ok {
-                            AgentState::Running.color()
-                        } else {
-                            theme::LINE
-                        })
-                        .child(components::text(
-                            theme::size::TRAY_LABEL + bump,
-                            theme::INK,
-                            name,
-                        ))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            if ok {
-                                AgentState::Running.color()
-                            } else {
-                                theme::TERTIARY
-                            },
-                            status,
-                        ))
-                })),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(
-            div()
-                .id("plan-land-lane-scroll")
-                .flex_1()
-                .flex()
-                .flex_col()
-                .p(px(16.0))
-                .gap(px(14.0))
-                .overflow_y_scroll()
-                .child(header)
-                .child(render_verification_failure_card(
-                    session,
-                    active_lane.as_deref(),
-                    selected_finding_id.as_deref(),
-                    &pr_checks,
-                    bump,
-                    cx,
-                ))
-                .child(render_follow_ups_section(session, bump, cx)),
-        )
-        .child(render_land_lane_bar(session, bump, cx))
-        .into_any_element()
-}
-
-fn render_verification_failure_card(
-    session: &DesktopSession,
-    lane_id: Option<&str>,
-    selected_finding_id: Option<&str>,
-    pr_checks: &[v1::PrCheck],
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let readiness = plan_land_readiness(&session.snapshot, lane_id);
-    let land_eligible = readiness.is_ok();
-    let assignment =
-        build_followup_assignment(&session.snapshot, lane_id, selected_finding_id, pr_checks);
-    let assigned = lane_id.is_some_and(|id| plan_ui_state().lock().assigned_lanes.contains(id));
-
-    let assign_button: AnyElement = match &assignment {
-        Ok(target) => {
-            let label = format!("Assign to {}", target.owner_title);
-            let thread_id = target.thread_id.clone();
-            let message = target.message.clone();
-            let assign_lane = target.lane_id.clone();
-            let owner_title = target.owner_title.clone();
-            let btn = if land_eligible {
-                components::secondary_button("land-assign-followup", label)
-            } else {
-                components::primary_button("land-assign-followup", label)
-            };
-            btn.on_click(cx.listener(move |session, _, _, cx| {
-                let rpc = session.store.enter_message(&thread_id, &message);
-                let handle = session.rt.spawn(rpc);
-                let lane_key = assign_lane.clone();
-                let owner_name = owner_title.clone();
-                cx.spawn(async move |this, cx| {
-                    let outcome = handle.await;
-                    this.update(cx, |session, cx| {
-                        match outcome {
-                            Ok(Ok(receipt)) => match classify_receipt("assign follow-up", &receipt)
-                            {
-                                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                                    plan_ui_state().lock().assigned_lanes.insert(lane_key);
-                                    session.last_error = None;
-                                }
-                                ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
-                                    session.last_error =
-                                        Some(format!("assign to {owner_name}: {msg}"));
-                                }
-                            },
-                            Ok(Err(error)) => {
-                                session.last_error =
-                                    Some(format!("assign to {owner_name}: {error}"));
-                            }
-                            Err(join) => {
-                                session.last_error =
-                                    Some(format!("assign to {owner_name}: {join}"));
-                            }
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-            }))
-            .into_any_element()
-        }
-        Err(reason) => components::disabled_cta(
-            "land-assign-followup-disabled",
-            "Assign follow-up",
-            reason.clone(),
-        )
-        .into_any_element(),
-    };
-
-    let retry_button: AnyElement = if let Some(id) = lane_id {
-        let retry_lane = id.to_owned();
-        components::secondary_button("land-retry-verification", "Retry verification")
-            .on_click(cx.listener(move |session, _, _, cx| {
-                session.run_ready_lanes(vec![retry_lane.clone()], cx);
-            }))
-            .into_any_element()
-    } else {
-        components::disabled_cta(
-            "land-retry-verification-disabled",
-            "Retry verification",
-            "Select a plan lane to retry verification.",
-        )
-        .into_any_element()
-    };
-
-    let mut right_actions = div().flex().flex_row().items_center().gap(px(6.0));
-    if assigned && let Ok(ref target) = assignment {
-        right_actions = right_actions.child(
-            div()
-                .id("land-assigned-badge")
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .bg(theme::STATUS_POSITIVE)
-                .border_1()
-                .border_color(AgentState::Running.color())
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(AgentState::Running.color())
-                .child(format!("Assigned to {}", target.owner_title)),
-        );
-    }
-    right_actions = right_actions.child(assign_button).child(retry_button);
-
-    let (badge_label, subject_text, detail_text, is_failure) = match &assignment {
-        Ok(target) => (
-            "Follow-up / Verification",
-            target.subject_label.clone(),
-            target.detail_line.clone(),
-            !land_eligible,
-        ),
-        Err(reason) => match &readiness {
-            Ok(target) => (
-                "Gate ready",
-                target.lane_title.clone(),
-                format!(
-                    "All checks and follow-ups passed at head {}.",
-                    target.head_sha
-                ),
-                false,
-            ),
-            Err(blocker) => ("Verification status", blocker.clone(), reason.clone(), true),
-        },
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(if is_failure {
-            theme::STATUS_RED
-        } else {
-            theme::PANEL
-        })
-        .border_1()
-        .border_color(if is_failure {
-            AgentState::Failed.color()
-        } else {
-            theme::CARD_EDGE
-        })
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(theme::BG)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if is_failure {
-                                    AgentState::Failed.color()
-                                } else {
-                                    AgentState::Running.color()
-                                })
-                                .child(components::icon(
-                                    if is_failure {
-                                        AgentState::Failed.icon_name()
-                                    } else {
-                                        AgentState::Done.icon_name()
-                                    },
-                                    12.0,
-                                    if is_failure {
-                                        AgentState::Failed.color()
-                                    } else {
-                                        AgentState::Running.color()
-                                    },
-                                ))
-                                .child(badge_label),
-                        )
-                        .child(
-                            components::mono(
-                                theme::size::MONO_LOG + bump,
-                                theme::INK,
-                                subject_text,
-                            )
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate(),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .p(px(10.0))
-                .rounded(px(6.0))
-                .bg(theme::BG)
-                .border_1()
-                .border_color(theme::LINE)
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::BODY,
-                    detail_text,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    components::secondary_button("land-open-report", "Open report").on_click(
-                        cx.listener(|session, _, _, cx| {
-                            session.pr_sub_tab = PrSubTab::Checks;
-                            session.set_tab(PanelTab::Prs, cx);
-                        }),
-                    ),
-                )
-                .child(right_actions),
-        )
-        .into_any_element()
-}
-
-fn render_follow_ups_section(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let follow_ups = follow_up_findings(session);
-    let untriaged = follow_ups
-        .iter()
-        .filter(|f| f.disposition.is_none() && f.state != Some(v1::FindingState::Resolved as i32))
-        .count();
-
-    let selected_finding = plan_ui_state().lock().selected_finding_id.clone();
-    let mut list = div().flex().flex_col().gap(px(8.0));
-    for finding in follow_ups {
-        let id = finding
-            .r#ref
-            .as_ref()
-            .map(|r| r.id.clone())
-            .unwrap_or_default();
-        let is_selected = selected_finding.as_deref() == Some(id.as_str());
-        let select_id = id.clone();
-        let select_lane = finding.lane_id.clone();
-        let kind_text = follow_up_kind_label(finding.kind);
-        let confirmed_disp = finding
-            .disposition
-            .and_then(|d| v1::TriageDisposition::try_from(d).ok());
-        let pending_disp = session.snapshot.pending_triage(&id);
-        let status_pill = match (confirmed_disp, pending_disp) {
-            (Some(disp), _) => div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(theme::STATUS_POSITIVE)
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .text_color(AgentState::Running.color())
-                .child(disposition_label(disp)),
-            (None, Some(disp)) => div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(theme::STATUS_BLUE)
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .text_color(AgentState::Waiting.color())
-                .child(format!("{}…", disposition_label(disp))),
-            (None, None) => div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(theme::STATUS_WARN)
-                .font_family(theme::FONT_MONO)
-                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                .text_color(AgentState::NeedsYou.color())
-                .child("untriaged"),
-        };
-
-        let actions = [
-            ("Fix now", v1::TriageDisposition::FixNow, None),
-            ("Bind lane", v1::TriageDisposition::BoundLane, None),
-            (
-                "Defer",
-                v1::TriageDisposition::Deferred,
-                Some("deferred in review"),
-            ),
-            ("Spawn hotfix", v1::TriageDisposition::HotfixSpawned, None),
-        ];
-
-        let mut btn_row = div().flex().flex_row().items_center().gap(px(6.0));
-        for (idx, (label, disp, reason)) in actions.into_iter().enumerate() {
-            let finding_id = id.clone();
-            let reason_owned = reason.map(str::to_owned);
-            let selected = confirmed_disp == Some(disp);
-            let btn_id = SharedString::from(format!("triage-btn-{id}-{idx}"));
-            let btn = if selected {
-                components::secondary_button(btn_id, label)
-                    .bg(theme::TINT)
-                    .border_color(theme::PRIMARY)
-                    .text_color(theme::INK)
-            } else {
-                components::secondary_button(btn_id, label)
-            };
-            btn_row = btn_row.child(btn.on_click(cx.listener(move |session, _, _, cx| {
-                session.triage_follow_up(&finding_id, disp, reason_owned.clone(), cx);
-            })));
-        }
-
-        list = list.child(
-            div()
-                .id(SharedString::from(format!("plan-followup-card-{id}")))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(if is_selected {
-                    theme::PRIMARY
-                } else if confirmed_disp.is_none() {
-                    AgentState::NeedsYou.color()
-                } else {
-                    theme::CARD_EDGE
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |_session, _, _, cx| {
-                    let mut st = plan_ui_state().lock();
-                    st.selected_finding_id = Some(select_id.clone());
-                    if !select_lane.is_empty() {
-                        st.selected_lane_id = Some(select_lane.clone());
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme::RAISED)
-                                        .font_family(theme::FONT_SANS)
-                                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::ACCENT)
-                                        .child(kind_text),
-                                )
-                                .child(status_pill)
-                                .child(components::mono(
-                                    theme::size::MONO_COUNTER + bump,
-                                    theme::TERTIARY,
-                                    format!(
-                                        "{} · {}",
-                                        plan_node_title_by_id(session, &finding.lane_id),
-                                        finding.reviewed_sha
-                                    ),
-                                )),
-                        ),
-                )
-                .child(components::text(
-                    theme::size::CHROME + bump,
-                    theme::INK,
-                    finding.summary.clone(),
-                ))
-                .child(btn_row),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(components::section_label(format!(
-            "Follow-ups to triage ({untriaged})"
-        )))
-        .child(list)
-        .into_any_element()
-}
-
-fn render_plan_findings_section(session: &DesktopSession, bump: f32) -> AnyElement {
-    let findings = plan_findings_list(session);
-    let mut rows = div().flex().flex_col().gap(px(6.0));
-    for finding in findings {
-        let (sev_label, sev_bg, sev_fg) = match finding
-            .severity
-            .and_then(|s| v1::Severity::try_from(s).ok())
-        {
-            Some(v1::Severity::P0) => ("P0", theme::STATUS_RED, AgentState::Failed.color()),
-            Some(v1::Severity::P1) => ("P1", theme::STATUS_WARN, AgentState::NeedsYou.color()),
-            _ => ("P2", theme::RAISED, theme::MUTED),
-        };
-        let disp_text = finding
-            .disposition
-            .and_then(|d| v1::TriageDisposition::try_from(d).ok())
-            .map(disposition_label)
-            .unwrap_or("untriaged");
-
-        rows = rows.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(sev_bg)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(sev_fg)
-                                .child(sev_label),
-                        )
-                        .child(components::text(
-                            theme::size::CHROME + bump,
-                            theme::BODY,
-                            finding.summary.clone(),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            theme::TERTIARY,
-                            plan_node_title_by_id(session, &finding.lane_id),
-                        ))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::MUTED,
-                            disp_text,
-                        )),
-                ),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(components::section_label("PLAN FINDINGS"))
-        .child(rows)
-        .into_any_element()
-}
-
-fn render_land_lane_bar(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let selected_lane_id = plan_ui_state().lock().selected_lane_id.clone();
-    let active_lane = resolve_active_plan_lane_id(
-        &session.snapshot,
-        selected_lane_id.as_deref(),
-        session.selected_agent_id.as_deref(),
-        &session.selected_pr_id,
-    );
-    if let Some(ref lane_id) = active_lane {
-        ensure_plan_lane_gate_fetched(session, lane_id, cx);
-    }
-
-    let readiness = plan_land_readiness(&session.snapshot, active_lane.as_deref());
-    let eligible = readiness.is_ok();
-    let status_copy = match &readiness {
-        Ok(target) => format!(
-            "Ready to land {} at {}.",
-            target.lane_title, target.head_sha
-        ),
-        Err(reason) => reason.clone(),
-    };
-
-    let land_button = match readiness {
-        Ok(target) => components::primary_button("plan-land-lane-cta", "Land Lane")
-            .on_click(cx.listener(move |session, _, _, cx| {
-                session.land_lane(&target.lane_id, &target.head_sha, cx);
-            }))
-            .into_any_element(),
-        Err(reason) => components::disabled_cta("plan-land-lane-disabled", "Land Lane", reason)
-            .into_any_element(),
-    };
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_none()
-        .h(px(48.0))
-        .px(px(14.0))
-        .bg(theme::NAV)
-        .border_t_1()
-        .border_color(theme::HAIRLINE)
-        .child(components::text(
-            theme::size::CHROME + bump,
-            if eligible {
-                AgentState::Running.color()
-            } else {
-                theme::BODY
-            },
-            status_copy,
-        ))
-        .child(land_button)
-        .into_any_element()
-}
-
-fn render_ownership_view(
-    session: &DesktopSession,
-    bump: f32,
-    _cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let locks = collect_ownership_locks(&session.snapshot);
-    let worktrees = collect_worktree_rows(&session.snapshot);
-
-    let header_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .px(px(12.0))
-        .py(px(6.0))
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(div().w(px(220.0)).child(components::section_label("FILE")))
-        .child(div().flex_1().child(components::section_label("OWNER")))
-        .child(
-            div()
-                .w(px(110.0))
-                .child(components::section_label("REPOSITORY")),
-        )
-        .child(div().w(px(170.0)).child(components::section_label("LOCK")));
-
-    let mut table = div()
-        .flex()
-        .flex_col()
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(header_row);
-
-    if locks.is_empty() {
-        table = table.child(div().px(px(12.0)).py(px(12.0)).child(components::text(
-            theme::size::CHROME_SMALL + bump,
-            theme::MUTED,
-            "No active file locks.",
-        )));
-    } else {
-        for row in locks {
-            table = table.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .border_b_1()
-                    .border_color(theme::HAIRLINE)
-                    .child(div().w(px(220.0)).child(components::mono(
-                        theme::size::MONO_LOG + bump,
-                        theme::INK,
-                        row.file,
-                    )))
-                    .child(div().flex_1().child(components::text(
-                        theme::size::CHROME + bump,
-                        theme::BODY,
-                        row.owner,
-                    )))
-                    .child(div().w(px(110.0)).child(components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::MUTED,
-                        row.repo,
-                    )))
-                    .child(div().w(px(170.0)).child(components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        if row.conflict {
-                            AgentState::Failed.color()
-                        } else {
-                            theme::TERTIARY
-                        },
-                        row.lock_label,
-                    ))),
-            );
-        }
-    }
-
-    let mut wt_list = div().flex().flex_col().gap(px(6.0));
-    if worktrees.is_empty() {
-        wt_list = wt_list.child(
-            div()
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::MUTED,
-                    "No active worktrees.",
-                )),
-        );
-    } else {
-        for row in worktrees {
-            wt_list = wt_list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme::PANEL)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(components::mono(
-                                theme::size::MONO_COUNTER + bump,
-                                theme::INK,
-                                row.repo,
-                            ))
-                            .child(components::mono(
-                                theme::size::MONO_COUNTER + bump,
-                                theme::ACCENT,
-                                row.branch,
-                            ))
-                            .child(components::text(
-                                theme::size::CHROME_SMALL + bump,
-                                theme::MUTED,
-                                row.owner,
-                            )),
-                    )
-                    .child(components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::TERTIARY,
-                        row.status,
-                    )),
-            );
-        }
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .p(px(16.0))
-        .gap(px(14.0))
-        .child(components::section_label("FILE OWNERSHIP LOCKS"))
-        .child(table)
-        .child(components::section_label("WORKTREES"))
-        .child(wt_list)
-        .into_any_element()
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct PlacedPlanNode {
     id: String,
@@ -3542,6 +1625,56 @@ struct PlanDagLayout {
     nodes: Vec<PlacedPlanNode>,
     edges: Vec<RoutedPlanEdge>,
     world: Rect,
+}
+
+impl PlanDagLayout {
+    /// Widens row spacing, up to a cap, so a wide shallow plan uses the height a fit would leave empty.
+    fn spread_rows(&mut self, vp_w: f32, vp_h: f32) {
+        let rows_h = self.world.h - PLAN_CARD_H;
+        let avail_w = vp_w - 2.0 * PLAN_FIT_PADDING;
+        let avail_h = vp_h - 2.0 * PLAN_FIT_PADDING;
+        if rows_h <= 0.0 || avail_w <= 0.0 || avail_h <= 0.0 {
+            return;
+        }
+        let zoom = (avail_w / self.world.w).min(1.0);
+        let spread = ((avail_h / zoom - PLAN_CARD_H) / rows_h).clamp(1.0, PLAN_MAX_ROW_SPREAD);
+        let mid = self.world.y + self.world.h * 0.5;
+        let place = |y: f32| mid + (y - mid) * spread;
+        for node in &mut self.nodes {
+            node.rect.y = place(node.rect.y + node.rect.h * 0.5) - node.rect.h * 0.5;
+        }
+        for point in self
+            .edges
+            .iter_mut()
+            .flat_map(|edge| edge.segments.iter_mut().flatten())
+        {
+            point.1 = place(point.1);
+        }
+        let height = rows_h * spread + PLAN_CARD_H;
+        self.world = Rect::new(self.world.x, mid - height * 0.5, self.world.w, height);
+    }
+}
+
+fn page_scroll(id: &'static str) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .size_full()
+        .overflow_y_scroll()
+        .p(px(20.0))
+}
+
+fn page_body() -> Div {
+    components::page_column(1040.0).gap(px(20.0))
+}
+
+fn section(label: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(components::section_label(label))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3901,110 +2034,6 @@ fn derive_edge_status(
     }
 }
 
-struct DagCardMeta {
-    state: AgentState,
-    badge_text: String,
-    badge_bg: Token,
-    badge_fg: Token,
-    progress_label: String,
-    progress: f32,
-}
-
-fn dag_card_meta(session: &DesktopSession, node: &v1::PlanNode) -> DagCardMeta {
-    let kind = node.kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok());
-    let owner_state = session
-        .agent(&node.owner)
-        .and_then(DesktopSession::agent_state);
-    let approved = node.verdict == Some(v1::Verdict::Approve as i32);
-
-    if node_has_file_conflict(&session.snapshot, &node.id) {
-        return DagCardMeta {
-            state: AgentState::Failed,
-            badge_text: "File conflict".to_owned(),
-            badge_bg: theme::STATUS_RED,
-            badge_fg: AgentState::Failed.color(),
-            progress_label: format!("rev {}", node.revision),
-            progress: 0.5,
-        };
-    }
-    if let Some(res) = &node.exclusive_resource {
-        return DagCardMeta {
-            state: AgentState::Queued,
-            badge_text: format!("Mutex · {res}"),
-            badge_bg: theme::STATUS_PURPLE,
-            badge_fg: AgentState::Queued.color(),
-            progress_label: "0/4".to_owned(),
-            progress: 0.08,
-        };
-    }
-    if kind == Some(v1::PlanNodeKind::Decision) && !approved {
-        return DagCardMeta {
-            state: AgentState::NeedsYou,
-            badge_text: "Needs you".to_owned(),
-            badge_bg: theme::STATUS_WARN,
-            badge_fg: AgentState::NeedsYou.color(),
-            progress_label: "Blocking".to_owned(),
-            progress: 0.5,
-        };
-    }
-    if kind == Some(v1::PlanNodeKind::Seam) && approved {
-        return DagCardMeta {
-            state: AgentState::Done,
-            badge_text: "Verified".to_owned(),
-            badge_bg: theme::STATUS_POSITIVE,
-            badge_fg: AgentState::Running.color(),
-            progress_label: "Spec 3/3".to_owned(),
-            progress: 1.0,
-        };
-    }
-    if kind == Some(v1::PlanNodeKind::Review) && approved {
-        let sha = node
-            .reviewed_sha
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unreviewed");
-        let count = node.review_count.max(1);
-        return DagCardMeta {
-            state: AgentState::Running,
-            badge_text: format!("Pass · {count}/3 · {sha}"),
-            badge_bg: theme::STATUS_POSITIVE,
-            badge_fg: AgentState::Running.color(),
-            progress_label: format!("{count}/3"),
-            progress: (count as f32 / 3.0).clamp(0.0, 1.0),
-        };
-    }
-    if approved {
-        return DagCardMeta {
-            state: owner_state.unwrap_or(AgentState::Running),
-            badge_text: "Approved".to_owned(),
-            badge_bg: theme::STATUS_POSITIVE,
-            badge_fg: AgentState::Running.color(),
-            progress_label: "Build 3/4".to_owned(),
-            progress: 0.75,
-        };
-    }
-    if kind == Some(v1::PlanNodeKind::Hotfix) {
-        return DagCardMeta {
-            state: owner_state.unwrap_or(AgentState::Waiting),
-            badge_text: "In review".to_owned(),
-            badge_bg: theme::STATUS_BLUE,
-            badge_fg: AgentState::Waiting.color(),
-            progress_label: "Review 1/3".to_owned(),
-            progress: 0.33,
-        };
-    }
-
-    let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
-    DagCardMeta {
-        state: owner_state.unwrap_or(AgentState::Waiting),
-        badge_text,
-        badge_bg,
-        badge_fg,
-        progress_label: format!("rev {}", node.revision),
-        progress: 0.5,
-    }
-}
-
 fn plan_node_title(node: &v1::PlanNode) -> String {
     node.title
         .as_deref()
@@ -4048,60 +2077,6 @@ fn plan_kind_label(kind: Option<i32>) -> &'static str {
     }
 }
 
-fn node_status_badge(session: &DesktopSession, node: &v1::PlanNode) -> (String, Token, Token) {
-    let kind = node.kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok());
-    if node_has_file_conflict(&session.snapshot, &node.id) {
-        return (
-            "File conflict".to_owned(),
-            theme::STATUS_RED,
-            AgentState::Failed.color(),
-        );
-    }
-    if let Some(res) = &node.exclusive_resource {
-        return (
-            format!("Mutex · {res}"),
-            theme::STATUS_PURPLE,
-            AgentState::Queued.color(),
-        );
-    }
-    if kind == Some(v1::PlanNodeKind::Decision) && node.verdict != Some(v1::Verdict::Approve as i32)
-    {
-        return (
-            "Needs you".to_owned(),
-            theme::STATUS_WARN,
-            AgentState::NeedsYou.color(),
-        );
-    }
-    let untriaged = session.snapshot.untriaged(&node.id).len();
-    if untriaged > 0 {
-        return (
-            format!("{untriaged} follow-ups"),
-            theme::STATUS_WARN,
-            AgentState::NeedsYou.color(),
-        );
-    }
-    if node.verdict == Some(v1::Verdict::Approve as i32) {
-        let sha = node.reviewed_sha.as_deref().unwrap_or("ok");
-        if kind == Some(v1::PlanNodeKind::Review) {
-            return (
-                format!("Pass · {}/3 · {sha}", node.review_count.max(1)),
-                theme::STATUS_POSITIVE,
-                AgentState::Running.color(),
-            );
-        }
-        return (
-            format!("Pass · {sha}"),
-            theme::STATUS_POSITIVE,
-            AgentState::Running.color(),
-        );
-    }
-    (
-        "Waiting".to_owned(),
-        theme::STATUS_BLUE,
-        AgentState::Waiting.color(),
-    )
-}
-
 fn plan_findings_list(session: &DesktopSession) -> Vec<&v1::Finding> {
     let mut out: Vec<&v1::Finding> = session
         .snapshot
@@ -4120,15 +2095,6 @@ fn follow_up_findings(session: &DesktopSession) -> Vec<&v1::Finding> {
         .values()
         .filter(|f| f.kind.is_some())
         .collect()
-}
-
-fn total_untriaged(session: &DesktopSession) -> usize {
-    session
-        .snapshot
-        .findings
-        .values()
-        .filter(|f| f.disposition.is_none() && f.state != Some(v1::FindingState::Resolved as i32))
-        .count()
 }
 
 fn lane_untriaged_count(session: &DesktopSession, lane_id: &str) -> usize {
@@ -4528,6 +2494,16 @@ mod tests {
         assert_eq!(dag.edges.len(), 7);
         assert_dag_edges_clear_intervening_cards(&dag);
 
+        // Spreading rows into a tall viewport keeps every routed edge clear and the world tight.
+        let mut tall = dag.clone();
+        tall.spread_rows(784.0, 760.0);
+        assert!(tall.world.h > dag.world.h && tall.world.w == dag.world.w);
+        assert_dag_edges_clear_intervening_cards(&tall);
+        for node in &tall.nodes {
+            assert!(node.rect.y >= tall.world.y - 0.5);
+            assert!(node.rect.bottom() <= tall.world.bottom() + 0.5);
+        }
+
         // Fitting the world rect cleanly handles narrow viewports without 820px horizontal clipping.
         let narrow_cam = plan_fit_camera(dag.world, 520.0, 420.0);
         assert!(narrow_cam.zoom >= CAMERA_ZOOM_MIN && narrow_cam.zoom <= CAMERA_ZOOM_MAX);
@@ -4660,26 +2636,22 @@ mod tests {
         assert_eq!(badges[1].kind, PlanBadgeKind::CrossReadGrant);
         assert_eq!(badges[1].label, "Cross-read · 1");
         assert_eq!(badges[2].label, "Design · Revise");
-        assert_eq!(
-            dag_card_border_color(AgentState::Running, false, false),
-            AgentState::Running.color()
-        );
-        assert_eq!(
-            dag_card_border_color(AgentState::Done, false, false),
-            AgentState::Done.color()
-        );
-        assert_eq!(
-            dag_card_border_color(AgentState::Stopped, false, false),
-            theme::CARD_EDGE
-        );
-        assert_eq!(
-            dag_card_border_color(AgentState::Running, true, false),
-            AgentState::Failed.color()
-        );
-        assert_eq!(
-            dag_card_border_color(AgentState::Running, false, true),
-            AgentState::NeedsYou.color()
-        );
+        for state in AgentState::ALL {
+            let expected = if state == AgentState::NeedsYou {
+                theme::BORDER_AMBER
+            } else {
+                theme::CARD_EDGE
+            };
+            assert_eq!(dag_card_border_color(state, false, false), expected);
+            assert_eq!(
+                dag_card_border_color(state, true, false),
+                theme::BORDER_AMBER
+            );
+            assert_eq!(
+                dag_card_border_color(state, false, true),
+                theme::BORDER_AMBER
+            );
+        }
     }
 
     #[test]
@@ -5166,13 +3138,11 @@ mod tests {
             s.snapshot = Arc::new(snap);
         });
         session.read_with(cx, |s, _| {
-            let meta = dag_card_meta(s, &node);
             assert_ne!(
-                meta.badge_text, "File conflict",
+                node_status(s, &node).label,
+                "File conflict",
                 "must not hardcode conflict on node-location-stream when file_locks is empty"
             );
-            let (badge, _, _) = node_status_badge(s, &node);
-            assert_ne!(badge, "File conflict");
         });
 
         // Real multi-holder file locks trigger conflicts dynamically on any lane ID.
@@ -5234,7 +3204,7 @@ mod tests {
         session.read_with(cx, |s, _| {
             assert_eq!(plan_revision(&s.snapshot), 4);
             let alpha = s.snapshot.plan_nodes.get("lane-alpha").expect("alpha");
-            assert_eq!(dag_card_meta(s, alpha).badge_text, "File conflict");
+            assert_eq!(node_status(s, alpha).label, "File conflict");
             let rows = collect_ownership_locks(&s.snapshot);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].file, "src/engine.rs");
@@ -5267,7 +3237,17 @@ mod tests {
     #[test]
     fn plan_production_source_contains_no_atlas_or_hardcoded_lock_fixtures() {
         let src = include_str!("plan.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let prod = [
+            src.split("#[cfg(test)]").next().unwrap_or(src),
+            include_str!("plan/card.rs"),
+            include_str!("plan/controls.rs"),
+            include_str!("plan/findings.rs"),
+            include_str!("plan/land.rs"),
+            include_str!("plan/list.rs"),
+            include_str!("plan/ownership.rs"),
+            include_str!("plan/toolbar.rs"),
+        ]
+        .concat();
         for forbidden in [
             "shadow::atlas",
             "NODE_LOCATION_STREAM",

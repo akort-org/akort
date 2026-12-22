@@ -622,30 +622,19 @@ fn compute_plan_summary_and_badges_cover_wave4_states() {
         .expect("adoption badge");
     assert_eq!(adopt.label, "Adopted · abcdef1");
 
-    assert_eq!(
-        dag_card_border_color(AgentState::Running, false, false),
-        AgentState::Running.color()
-    );
-    assert_eq!(
-        dag_card_border_color(AgentState::Queued, false, false),
-        AgentState::Queued.color()
-    );
-    assert_eq!(
-        dag_card_border_color(AgentState::Stopped, false, false),
-        theme::CARD_EDGE
-    );
-    assert_eq!(
-        dag_card_border_color(AgentState::Running, true, false),
-        AgentState::Failed.color()
-    );
-    assert_eq!(
-        dag_card_border_color(AgentState::Running, false, true),
-        AgentState::NeedsYou.color()
-    );
-    assert_eq!(
-        dag_card_border_color(AgentState::Failed, false, false),
-        AgentState::Failed.color()
-    );
+    for state in [AgentState::Running, AgentState::Queued, AgentState::Failed] {
+        assert_eq!(dag_card_border_color(state, false, false), theme::CARD_EDGE);
+    }
+    for (state, conflict, design_block) in [
+        (AgentState::NeedsYou, false, false),
+        (AgentState::Running, true, false),
+        (AgentState::Running, false, true),
+    ] {
+        assert_eq!(
+            dag_card_border_color(state, conflict, design_block),
+            theme::BORDER_AMBER
+        );
+    }
 }
 
 #[gpui::test]
