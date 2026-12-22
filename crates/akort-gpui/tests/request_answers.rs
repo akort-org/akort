@@ -140,7 +140,7 @@ impl Form {
 
     fn told(&self, title: &str) -> bool {
         self.h.session.read_with(&self.h.vcx, |s, _| {
-            s.toasts.iter().any(|t| t.title == title.to_owned())
+            s.toasts.iter().any(|t| t.title == title)
         })
     }
 }

@@ -69,7 +69,7 @@ enum Phase {
     /// Accepted at this request revision; its resolution has not arrived yet.
     Accepted(u64),
     Refused(String),
-    Settled(AnswerOutcome),
+    Resolved(AnswerOutcome),
 }
 
 /// What became of a request whose answer was in doubt, as recorded by the backend.
@@ -124,7 +124,7 @@ impl DesktopSession {
         tracked.is_some_and(|tracked| match &tracked.phase {
             Phase::Sending | Phase::Overdue | Phase::Checking => true,
             Phase::Accepted(revision) => self.request_revision(request_id) == *revision,
-            Phase::StillOpen | Phase::Refused(_) | Phase::Settled(_) => false,
+            Phase::StillOpen | Phase::Refused(_) | Phase::Resolved(_) => false,
         })
     }
 
@@ -147,7 +147,7 @@ impl DesktopSession {
                 )))
             }
             Phase::Refused(reason) => Some(AnswerNotice::Refused(reason.clone())),
-            Phase::Sending | Phase::Accepted(_) | Phase::Settled(_) => None,
+            Phase::Sending | Phase::Accepted(_) | Phase::Resolved(_) => None,
         }
     }
 
@@ -158,7 +158,7 @@ impl DesktopSession {
             .by_request
             .iter()
             .filter_map(|(id, tracked)| match &tracked.phase {
-                Phase::Settled(outcome) => Some((tracked.attempt, id.as_str(), outcome)),
+                Phase::Resolved(outcome) => Some((tracked.attempt, id.as_str(), outcome)),
                 _ => None,
             })
             .collect();
@@ -236,7 +236,7 @@ impl DesktopSession {
             return;
         };
         let label = tracked.sent.label();
-        let settled = matches!(tracked.phase, Phase::Settled(_));
+        let settled = matches!(tracked.phase, Phase::Resolved(_));
         match known_outcome(label, reply) {
             Some(Ok(())) => {
                 if !settled {
@@ -307,7 +307,7 @@ impl DesktopSession {
             tracked.phase = if listed {
                 Phase::StillOpen
             } else {
-                Phase::Settled(AnswerOutcome {
+                Phase::Resolved(AnswerOutcome {
                     question: None,
                     label: "This request is no longer open".to_owned(),
                 })
@@ -321,7 +321,7 @@ impl DesktopSession {
             .request_answers
             .by_request
             .iter()
-            .filter(|(_, tracked)| !matches!(tracked.phase, Phase::Settled(_)))
+            .filter(|(_, tracked)| !matches!(tracked.phase, Phase::Resolved(_)))
             .filter_map(|(id, tracked)| {
                 let request = self.snapshot.requests.get(id)?;
                 let resolution = request.resolution.as_ref()?;
@@ -338,7 +338,7 @@ impl DesktopSession {
             };
             let quiet = as_sent && !tracked.in_doubt;
             let on_accepted = as_sent.then(|| tracked.on_accepted.take()).flatten();
-            tracked.phase = Phase::Settled(outcome.clone());
+            tracked.phase = Phase::Resolved(outcome.clone());
             if quiet {
                 self.request_answers.by_request.remove(&id);
             } else {
