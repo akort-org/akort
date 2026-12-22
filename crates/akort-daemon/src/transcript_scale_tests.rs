@@ -1,15 +1,15 @@
 //! Transcript work per operation at 1k and 100k stored rows, asserted exactly.
 //!
-//! BASE table, base 8d5e208 (1k rows / 100k rows):
+//! Current table (1k rows / 100k rows):
 //!
 //! | operation | decoded at boot | visited | decoded |
 //! |---|---|---|---|
 //! | boot | 1,000 / 100,000 | 0 | 0 |
 //! | list newest page (already bounded) | 0 | 51 / 51 | 0 |
 //! | list older page (already bounded) | 0 | 51 / 51 | 0 |
-//! | markers of one thread | 0 | 1,000 / 100,000 | 0 |
+//! | markers of one thread (its rows only) | 0 | 500 / 50,000 | 0 |
 //! | cross-read tail | 0 | 1,000 / 100,000 | 164 / 164 |
-//! | import scope of one thread | 0 | 1,000 / 100,000 | 0 |
+//! | import scope of one thread (its rows only) | 0 | 5 / 505 | 0 |
 //! | artifact link | 0 | 1,000 / 100,000 | 0 |
 //! | staged gc references | 0 | 1,000 / 100,000 | 0 |
 //! | append one row (already bounded) | 0 | 0 / 0 | 0 |
@@ -37,6 +37,7 @@ use crate::server::{AkortService, CREDENTIAL_HEADER};
 use crate::staging::{STAGED_BATCH_KIND, gc_staged};
 use crate::state::AgentMeta;
 use crate::storage::{DATABASE_FILE, Store};
+use crate::transcript::Transcripts;
 use crate::transcript_work::{self, Work};
 use crate::v1;
 
@@ -267,10 +268,9 @@ async fn measure(rows: u64) -> Vec<Row> {
                 bounds: None,
             },
         );
-        transcript_work::reset();
-        let page = service.list_transcript(request).await.expect("page");
-        table.push((name, transcript_work::take()));
-        let page = page.into_inner();
+        let (page, work) = on_reader(service.list_transcript(request)).await;
+        table.push((name, work));
+        let page = page.expect("page").into_inner();
         assert_eq!(page.rows.len(), PAGE as usize);
         assert_eq!(page.rows.iter().map(|row| row.ordinal).max(), Some(newest));
         token = page.page.expect("page info").next_page_token;
@@ -282,10 +282,12 @@ async fn measure(rows: u64) -> Vec<Row> {
             window: window(String::new()),
         },
     );
-    transcript_work::reset();
-    let markers = service.list_markers(request).await.expect("markers");
-    table.push(("markers of one thread", transcript_work::take()));
-    assert_eq!(markers.into_inner().rows.len() as u64, MARKERS);
+    let (markers, work) = on_reader(service.list_markers(request)).await;
+    table.push(("markers of one thread", work));
+    assert_eq!(
+        markers.expect("markers").into_inner().rows.len() as u64,
+        MARKERS
+    );
 
     let bounds = v1::TranscriptReadBounds {
         start: Some(v1::transcript_read_bounds::Start::Tail(PAGE)),
@@ -297,27 +299,33 @@ async fn measure(rows: u64) -> Vec<Row> {
     let page = page.expect("tail");
     assert_eq!(page.rows[0].ordinal, hot_rows - u64::from(PAGE) + 1);
 
-    let (visible, work) = daemon.read(|state| {
-        let viewer = Viewer::canonical(&owner);
-        transcript_work::reset();
-        let visible = agent_can_see_thread(state, &viewer, &thread_name(THREADS - 1));
-        (visible, transcript_work::take())
-    });
+    let decided = daemon.read_snapshot(
+        |state, sql| {
+            let owner = Actor::owner();
+            let viewer = Viewer::resolve(state, sql, &owner);
+            agent_can_see_thread(state, &viewer, &thread_name(THREADS - 1))
+        },
+        |visible, _| Ok(visible),
+    );
+    let (visible, work) = on_reader(decided).await;
     table.push(("import scope of one thread", work));
-    assert!(visible);
+    assert!(visible.expect("scope"));
 
     let artifact = v1::Artifact {
         r#ref: Some(reference("artifact", ARTIFACT)),
         author_id: "owner".into(),
         ..Default::default()
     };
-    let (linked, work) = daemon.read(|state| {
-        transcript_work::reset();
-        let linked = artifact_readable_by_mission(state, MISSION, "", &artifact);
-        (linked, transcript_work::take())
-    });
+    let decided = daemon.read_snapshot(
+        move |state, sql| {
+            let transcripts = Some(Transcripts::new(state, sql));
+            artifact_readable_by_mission(state, transcripts, MISSION, "", &artifact)
+        },
+        |linked, _| Ok(linked),
+    );
+    let (linked, work) = on_reader(decided).await;
     table.push(("artifact link", work));
-    assert!(linked);
+    assert!(linked.expect("link"));
 
     let (removed, work) = on_writer(&daemon, gc_staged(&daemon, at(10, 0))).await;
     table.push(("staged gc references", work));
@@ -327,7 +335,7 @@ async fn measure(rows: u64) -> Vec<Row> {
         transcript_work::reset();
         let ordinal = writer.internal(|tx| {
             let thread_id = thread_name(0);
-            let ordinal = tx.state().tables.transcript.max_ordinal(&thread_id) + 1;
+            let ordinal = tx.transcripts().max_ordinal(&thread_id).expect("newest") + 1;
             tx.put(v1::TranscriptItem {
                 r#ref: Some(reference("transcript", "item-appended")),
                 thread_id,
@@ -383,9 +391,12 @@ fn base(rows: u64) -> Vec<Row> {
         ("boot", work(rows, 0, 0)),
         ("list newest page", work(0, page + 1, 0)),
         ("list older page", work(0, page + 1, 0)),
-        ("markers of one thread", work(0, rows, 0)),
+        ("markers of one thread", work(0, rows / 2, 0)),
         ("cross-read tail", work(0, rows, page + lookbehind)),
-        ("import scope of one thread", work(0, rows, 0)),
+        (
+            "import scope of one thread",
+            work(0, rows / 2 / (THREADS - 1), 0),
+        ),
         ("artifact link", work(0, rows, 0)),
         ("staged gc references", work(0, rows, 0)),
         ("append one row", work(0, 0, 0)),

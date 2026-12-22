@@ -1,5 +1,7 @@
 //! Keyset paging over sorted projection rows with opaque, scope-bound continuation tokens.
 
+use std::borrow::Cow;
+
 use akort_proto::v1;
 use prost::Message;
 use tonic::Status;
@@ -89,8 +91,19 @@ pub fn page<T: Message + Clone>(
     scope: &str,
     rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
+    page_with(cut, window, scope, rows, |row| Ok(Cow::Borrowed(row)))
+}
+
+/// [`page`] over rows named by a handle; `load` is called only for the rows the page considers.
+pub(crate) fn page_with<'a, T: Message + Clone + 'a, R>(
+    cut: &ReadCut,
+    window: Option<&v1::Window>,
+    scope: &str,
+    rows: Vec<(String, R)>,
+    load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
+) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let request = resolve_window(cut, window, scope)?;
-    page_rows(cut, &request, window, rows)
+    page_rows(cut, &request, window, rows, load)
 }
 
 /// Pages rows addressed by an explicit `PageRequest` (recovery envelopes have no Window).
@@ -101,7 +114,7 @@ pub fn page_plain<T: Message + Clone>(
     rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let request = resolve(cut, page, scope, false, None)?;
-    page_rows(cut, &request, None, rows)
+    page_rows(cut, &request, None, rows, |row| Ok(Cow::Borrowed(row)))
 }
 
 /// A validated page request: its token scope, size, direction and the key it resumes after.
@@ -119,6 +132,11 @@ impl ResolvedPage {
 
     pub(crate) fn after(&self) -> Option<&str> {
         self.after.as_deref()
+    }
+
+    /// The most rows [`fill`] looks at: a full page and the row that proves another follows.
+    pub(crate) fn reach(&self) -> usize {
+        self.size + 1
     }
 }
 
@@ -195,11 +213,12 @@ fn resolve(
     })
 }
 
-fn page_rows<T: Message + Clone>(
+fn page_rows<'a, T: Message + Clone + 'a, R>(
     cut: &ReadCut,
     request: &ResolvedPage,
     window: Option<&v1::Window>,
-    mut rows: Vec<(String, &T)>,
+    mut rows: Vec<(String, R)>,
+    load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let (filter, anchor) = filter_and_anchor(window);
     let backward = request.backward;
@@ -228,16 +247,16 @@ fn page_rows<T: Message + Clone>(
             .unwrap_or(rows.len()),
     };
     let rows = rows.into_iter().skip(start);
-    fill(cut, request, total, rows, |key| key)
+    fill(cut, request, total, rows, load)
 }
 
-/// Takes one page from `rows`, already in page order and starting after the token's key; reads at most one row past it and renders only the last key.
-pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
+/// Takes one page from `rows`, already in page order and starting after the token's key; loads at most one row past it.
+pub(crate) fn fill<'a, T: Message + Clone + 'a, R>(
     cut: &ReadCut,
     request: &ResolvedPage,
     total: u64,
-    rows: impl Iterator<Item = (K, &'a T)>,
-    render_key: impl FnOnce(K) -> String,
+    rows: impl Iterator<Item = (String, R)>,
+    mut load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let mut out = Vec::new();
     let mut bytes = 0usize;
@@ -248,6 +267,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
             has_more = true;
             break;
         }
+        let row = load(row)?;
         let len = row.encoded_len();
         if len > MAX_PAGE_BYTES {
             if out.is_empty() {
@@ -263,7 +283,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
             break;
         }
         bytes += len;
-        out.push(row.clone());
+        out.push(row.into_owned());
         last = Some(key);
     }
     let next_page_token = match (has_more, last) {
@@ -271,7 +291,7 @@ pub(crate) fn fill<'a, T: Message + Clone + 'a, K>(
             "{:016x}.{}.{}",
             request.scope_hash,
             cut.head,
-            hex(render_key(last).as_bytes())
+            hex(last.as_bytes())
         ),
         _ => String::new(),
     };

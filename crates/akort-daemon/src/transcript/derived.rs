@@ -14,8 +14,12 @@ pub(super) enum RefRole {
     Staged,
 }
 
+pub(crate) fn is_imported_thread(thread_id: &str) -> bool {
+    thread_id.starts_with(IMPORT_THREAD_PREFIX)
+}
+
 /// The scrubbed import scope a text row carries, if it names the row's own thread.
-pub(super) fn item_import_scope(item: &v1::TranscriptItem) -> Option<ImportedThreadScope> {
+pub(crate) fn item_import_scope(item: &v1::TranscriptItem) -> Option<ImportedThreadScope> {
     let import_id = item.thread_id.strip_prefix(IMPORT_THREAD_PREFIX)?;
     let Some(Body::Text(text)) = item.body.as_ref() else {
         return None;

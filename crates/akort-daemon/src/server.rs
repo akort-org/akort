@@ -589,34 +589,7 @@ service! {
     }
     owned {
         list_markers(ListMarkersRequest) -> ListMarkersResponse |s, r, env, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [with_project_scope(format!("markers:{}", opt(&window_target(&r.window).thread_id)), &window_project_id(&r.window))] {
-            let target = window_target(&r.window);
-            let thread = target.thread_id.unwrap_or_default();
-            let project_id = target.project_id.unwrap_or_default();
-            let mut markers: Vec<(String, v1::Marker)> = s.rows::<v1::TranscriptItem>().values()
-                .inspect(|_| crate::transcript_work::visited())
-                .filter(|item| (thread.is_empty() || item.thread_id == thread) && thread_in_project(s, &item.thread_id, &project_id) && authz::agent_can_see_thread(s, actor, &item.thread_id))
-                .filter_map(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Marker(marker)) => Some((
-                        format!("{}/{:012}/{}", item.thread_id, item.ordinal, marker.marker_id),
-                        v1::Marker {
-                            r#ref: Some(v1::Ref {
-                                kind: "markers".to_owned(),
-                                id: marker.marker_id.clone(),
-                                revision: item.r#ref.as_ref().map_or(0, |r| r.revision),
-                                environment_id: env.clone(),
-                            }),
-                            thread_id: item.thread_id.clone(),
-                            turn_id: item.turn_id.clone(),
-                            ordinal: item.ordinal,
-                            label: marker.label.clone(),
-                            occurred_at: item.occurred_at,
-                        },
-                    )),
-                    _ => None,
-                })
-                .collect();
-            markers.sort_by(|a, b| a.0.cmp(&b.0));
-            markers
+            transcript_page::markers(s, actor, r.window.as_ref(), &env)?
         };
     }
     custom {

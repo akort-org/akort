@@ -13,7 +13,8 @@ use crate::state::transcript_index::IndexedTranscriptTable;
 
 mod derived;
 
-use derived::{RefRole, item_import_scope, references};
+use derived::{RefRole, references};
+pub(crate) use derived::{is_imported_thread, item_import_scope};
 
 /// `(ordinal, id)`: a row's position within its thread.
 pub type ThreadKey = (u64, String);

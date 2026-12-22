@@ -27,6 +27,10 @@ use crate::mesh::{BootClock, ConnCtx, Scope};
 use crate::state::DaemonState;
 use crate::storage::{change_identity, read_events};
 
+mod imports;
+
+use imports::hidden_imports;
+
 const OUTBOUND_DEPTH: usize = 256;
 const REPLAY_PAGE: usize = 512;
 
@@ -939,57 +943,6 @@ async fn serve_upstream(daemon: Arc<AkortDaemon>, mut request: v1::SubscribeRequ
     }
 }
 
-async fn resolve_stream_viewer<'a>(
-    daemon: &AkortDaemon,
-    subscriber: &'a Actor,
-) -> Option<crate::authz::Viewer<'a>> {
-    let (role, allow) = match &subscriber.kind {
-        ActorKind::Agent { role_key, .. } => {
-            let role_key = role_key.clone();
-            daemon
-                .store
-                .read_sql(move |conn| {
-                    Ok((
-                        crate::authz::effective_role_class(conn, &role_key),
-                        crate::authz::role_allowlist(conn, &role_key),
-                    ))
-                })
-                .await
-                .ok()?
-        }
-        _ => (None, None),
-    };
-    Some(crate::authz::Viewer::new(subscriber, role, allow))
-}
-
-fn event_has_imported_transcript(event: &v1::Event) -> bool {
-    matches!(
-        event.change.as_ref(),
-        Some(Change::TranscriptItem(item))
-            if item.thread_id.starts_with(crate::import::IMPORT_THREAD_PREFIX)
-    )
-}
-
-fn imported_event_visible_with_viewer(
-    daemon: &AkortDaemon,
-    viewer: Option<&crate::authz::Viewer<'_>>,
-    event: &v1::Event,
-) -> bool {
-    let Some(Change::TranscriptItem(item)) = event.change.as_ref() else {
-        return true;
-    };
-    if !item
-        .thread_id
-        .starts_with(crate::import::IMPORT_THREAD_PREFIX)
-    {
-        return true;
-    }
-    let Some(viewer) = viewer else {
-        return false;
-    };
-    daemon.read(|state| crate::authz::imported_transcript_item_visible_to(state, viewer, item))
-}
-
 async fn serve_interest(
     daemon: Arc<AkortDaemon>,
     device_id: String,
@@ -1072,14 +1025,8 @@ async fn serve_interest(
                 return;
             }
         };
-        let replay_viewer = if events
-            .iter()
-            .any(|(_, ev, _)| event_has_imported_transcript(ev))
-        {
-            resolve_stream_viewer(&daemon, &subscriber).await
-        } else {
-            None
-        };
+        let replayed = events.iter().map(|(cursor, event, _)| (*cursor, event));
+        let hidden = hidden_imports(&daemon, &subscriber, replayed).await;
         for (cursor, event, scope) in events {
             if revoked() || !out.is_current() {
                 return;
@@ -1089,14 +1036,13 @@ async fn serve_interest(
                 let _ = out.frame(gap(last, head, "replay_unscoped")).await;
                 return;
             };
-            let matched =
-                matches(
-                    &request.collection,
-                    &request.filter,
-                    request.target.as_ref(),
-                    &event,
-                    &scope,
-                ) && imported_event_visible_with_viewer(&daemon, replay_viewer.as_ref(), &event);
+            let matched = matches(
+                &request.collection,
+                &request.filter,
+                request.target.as_ref(),
+                &event,
+                &scope,
+            ) && !hidden.contains(&cursor);
             if matched && !out.frame(delta(cursor, event)).await {
                 return;
             }
@@ -1116,15 +1062,9 @@ async fn serve_interest(
                 if batch.head <= last {
                     continue;
                 }
-                let batch_viewer = if batch
-                    .events
-                    .iter()
-                    .any(|(_, ev, _)| event_has_imported_transcript(ev))
-                {
-                    resolve_stream_viewer(&daemon, &subscriber).await
-                } else {
-                    None
-                };
+                let fresh = batch.events.iter().filter(|(cursor, _, _)| *cursor > last);
+                let fresh = fresh.map(|(cursor, event, _)| (*cursor, event));
+                let hidden = hidden_imports(&daemon, &subscriber, fresh).await;
                 for (cursor, event, scope) in batch.events.iter() {
                     if *cursor <= last {
                         continue;
@@ -1135,11 +1075,7 @@ async fn serve_interest(
                         request.target.as_ref(),
                         event,
                         scope,
-                    ) && imported_event_visible_with_viewer(
-                        &daemon,
-                        batch_viewer.as_ref(),
-                        event,
-                    );
+                    ) && !hidden.contains(cursor);
                     if matched {
                         if !out.frame(delta(*cursor, event.clone())).await {
                             return;

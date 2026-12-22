@@ -459,9 +459,10 @@ pub(super) fn validate_commit_dag(
         }
     };
 
+    let transcripts = sql.map(|sql| crate::transcript::Transcripts::new(state, sql));
     let viewer = agent_auth
         .as_ref()
-        .map(|auth| authz::Viewer::new(actor, Some(auth.role), auth.allow.clone()));
+        .map(|auth| authz::Viewer::new(actor, Some(auth.role), auth.allow.clone(), transcripts));
     let mut overlaps = BoundedDiagnostics::default();
     let mut record_overlap = |node_a: &str,
                               node_b: &str,

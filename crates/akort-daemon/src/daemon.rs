@@ -765,6 +765,7 @@ mod remediation {
                 .is_some_and(|(mission_id, artifact)| {
                     crate::authz::artifact_readable_by_mission(
                         tx.state(),
+                        Some(tx.transcripts()),
                         mission_id,
                         tx.actor,
                         artifact,

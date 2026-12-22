@@ -12,9 +12,16 @@ use crate::error::DaemonError;
 use crate::plan_engine::{MAX_COMPACT_SELECTION, decode_run_selection_bytes};
 use crate::staging::{STAGED_BATCH_KIND, digest as staged_digest, target_key};
 use crate::state::{DaemonState, ref_id};
+use crate::transcript::{Transcripts, is_imported_thread};
 
 pub mod cross_read;
 pub mod custom_roles;
+mod transcript_scope;
+
+use transcript_scope::{ImportMemo, verified_import_scope};
+pub(crate) use transcript_scope::{
+    artifact_readable_by_mission, imported_transcript_item_visible_to,
+};
 
 pub const AGENT_TOKEN_PREFIX: &str = "akort-agent:";
 pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
@@ -1113,6 +1120,7 @@ pub fn authorize_read(
             )?;
             authorize_agent_read(
                 state,
+                viewer.transcripts,
                 role,
                 viewer.allow.as_deref(),
                 agent_id,
@@ -1131,6 +1139,7 @@ const BRIDGE_LIMITED: &str = "bridge credential is limited to local browser RPCs
 
 fn authorize_agent_read(
     state: &DaemonState,
+    transcripts: Option<Transcripts<'_>>,
     role: CanonicalRole,
     allow: Option<&[String]>,
     agent_id: &str,
@@ -1165,6 +1174,7 @@ fn authorize_agent_read(
             node_id,
         } => authorize_agent_read(
             state,
+            transcripts,
             role,
             allow,
             agent_id,
@@ -1259,7 +1269,7 @@ fn authorize_agent_read(
                 return Ok(());
             };
             if is_imported_thread(tid) {
-                let visible = imported_thread_scope(state, tid).is_some_and(|scope| {
+                let visible = verified_import_scope(transcripts, tid).is_some_and(|scope| {
                     scope.scrubbed
                         && scope.mission_id.as_deref() == Some(mission_id)
                         && has(BuiltInTool::SubtreeRead)
@@ -1334,7 +1344,13 @@ fn authorize_agent_read(
                 if let Some(artifact) = state
                     .get::<v1::Artifact>(aid)
                     .or_else(|| state.get::<v1::Artifact>(base_id))
-                    && !artifact_readable_by_mission(state, mission_id, agent_id, artifact)
+                    && !artifact_readable_by_mission(
+                        state,
+                        transcripts,
+                        mission_id,
+                        agent_id,
+                        artifact,
+                    )
                 {
                     return Err(Status::permission_denied(
                         "artifact outside agent mission scope",
@@ -1675,6 +1691,7 @@ fn read_sealed_for_authz(
 }
 
 fn authorize_agent_artifact_ref(
+    sql: Option<&rusqlite::Connection>,
     state: &DaemonState,
     mission_id: &str,
     agent_id: &str,
@@ -1710,7 +1727,8 @@ fn authorize_agent_artifact_ref(
         .get::<v1::Artifact>(&reference.id)
         .or_else(|| state.get::<v1::Artifact>(base_id))
     {
-        if !artifact_readable_by_mission(state, mission_id, agent_id, artifact) {
+        let transcripts = sql.map(|sql| Transcripts::new(state, sql));
+        if !artifact_readable_by_mission(state, transcripts, mission_id, agent_id, artifact) {
             return Err(Status::permission_denied(
                 "referenced artifact is outside caller mission scope",
             ));
@@ -2067,6 +2085,7 @@ fn authorize_agent_command(
             }
             if let Some(evidence) = evidence_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -2125,6 +2144,7 @@ fn authorize_agent_command(
             }
             if let Some(context) = context_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -2186,6 +2206,7 @@ fn authorize_agent_command(
             }
             if let Some(task) = task_ref {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -2837,6 +2858,7 @@ fn authorize_agent_command(
             }
             if let Some(signature) = signature_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -3034,6 +3056,7 @@ fn authorize_agent_command(
             }
             for evidence in &evidence_refs {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -3174,6 +3197,7 @@ fn authorize_agent_command(
             }
             if let Some(evidence) = evidence_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -3427,35 +3451,30 @@ pub struct Viewer<'a> {
     pub actor: &'a Actor,
     role: Option<CanonicalRole>,
     allow: Option<Vec<String>>,
-    imported_threads: std::sync::OnceLock<
-        std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>>,
-    >,
+    /// Decides import scopes and artifact links; without it both deny.
+    transcripts: Option<Transcripts<'a>>,
+    imports: ImportMemo,
 }
 
 impl<'a> Viewer<'a> {
-    pub fn new(actor: &'a Actor, role: Option<CanonicalRole>, allow: Option<Vec<String>>) -> Self {
+    pub fn new(
+        actor: &'a Actor,
+        role: Option<CanonicalRole>,
+        allow: Option<Vec<String>>,
+        transcripts: Option<Transcripts<'a>>,
+    ) -> Self {
         Self {
             actor,
             role,
             allow,
-            imported_threads: std::sync::OnceLock::new(),
+            transcripts,
+            imports: ImportMemo::default(),
         }
-    }
-
-    fn imported_thread_scope(
-        &self,
-        state: &DaemonState,
-        thread_id: &str,
-    ) -> Option<&crate::import::ImportedThreadScope> {
-        self.imported_threads
-            .get_or_init(|| index_imported_threads(state))
-            .get(thread_id)
-            .and_then(|scope| scope.as_ref())
     }
 
     /// The viewer for `actor` on one snapshot, an agent's effective role class and allowlist read from `sql`.
     pub fn resolve(
-        _state: &'a DaemonState,
+        state: &'a DaemonState,
         sql: &'a rusqlite::Connection,
         actor: &'a Actor,
     ) -> Self {
@@ -3466,7 +3485,7 @@ impl<'a> Viewer<'a> {
             ),
             ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => (None, None),
         };
-        Self::new(actor, role, allow)
+        Self::new(actor, role, allow, Some(Transcripts::new(state, sql)))
     }
 
     /// Canonical role key, no `UpdateRole` narrowing.
@@ -3476,7 +3495,21 @@ impl<'a> Viewer<'a> {
             ActorKind::Agent { role_key, .. } => CanonicalRole::parse(role_key),
             ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
         };
-        Self::new(actor, role, None)
+        Self::new(actor, role, None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reading(self, transcripts: Transcripts<'a>) -> Self {
+        Self {
+            transcripts: Some(transcripts),
+            ..self
+        }
+    }
+
+    /// The snapshot's transcript, for a read that already authorized its rows.
+    pub(crate) fn transcripts(&self) -> Result<Transcripts<'a>, DaemonError> {
+        self.transcripts
+            .ok_or_else(|| DaemonError::Unsupported("this viewer reads no transcript".into()))
     }
 
     /// Effective capability check for an agent viewer; owner/device have no role and predicates admit them first.
@@ -3629,132 +3662,9 @@ fn own_unlink_pr_receipt(
         && non_empty(req_target.node_id.as_ref()) == non_empty(target.node_id.as_ref())
 }
 
-fn is_imported_thread(thread_id: &str) -> bool {
-    thread_id.starts_with(crate::import::IMPORT_THREAD_PREFIX)
-}
-
-fn verified_item_import_scope(
-    item: &v1::TranscriptItem,
-) -> Option<crate::import::ImportedThreadScope> {
-    if !is_imported_thread(&item.thread_id) {
-        return None;
-    }
-    let Some(v1::transcript_item::Body::Text(text)) = item.body.as_ref() else {
-        return None;
-    };
-    let scope = crate::import::parse_imported_author(&text.author_id)?;
-    if !scope.scrubbed
-        || format!("{}{}", crate::import::IMPORT_THREAD_PREFIX, scope.import_id) != item.thread_id
-    {
-        return None;
-    }
-    Some(scope)
-}
-
-/// Indexes all imported session threads in a single O(N) pass over `state.tables.transcript`.
-/// Any thread containing an unscrubbed, non-text, malformed, or conflicting item maps to `None`
-/// (fail-closed).
-fn index_imported_threads(
-    state: &DaemonState,
-) -> std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>> {
-    let mut index: std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>> =
-        std::collections::HashMap::new();
-    for item in state.tables.transcript.values() {
-        crate::transcript_work::visited();
-        if !is_imported_thread(&item.thread_id) {
-            continue;
-        }
-        let parsed = verified_item_import_scope(item);
-        match index.get_mut(&item.thread_id) {
-            None => {
-                index.insert(item.thread_id.clone(), parsed);
-            }
-            Some(existing) => {
-                if existing.is_some() && *existing != parsed {
-                    *existing = None;
-                }
-            }
-        }
-    }
-    index
-}
-
-/// Verified creator/mission scope of one imported session thread; fails closed unless every item
-/// in the thread carries an identical scrubbed `import:v1:` scope matching `thread_id`.
-fn imported_thread_scope(
-    state: &DaemonState,
-    thread_id: &str,
-) -> Option<crate::import::ImportedThreadScope> {
-    if !is_imported_thread(thread_id) {
-        return None;
-    }
-    let mut verified: Option<crate::import::ImportedThreadScope> = None;
-    for item in state
-        .tables
-        .transcript
-        .values()
-        .inspect(|_| crate::transcript_work::visited())
-        .filter(|item| item.thread_id == thread_id)
-    {
-        let scope = verified_item_import_scope(item)?;
-        match &verified {
-            Some(existing) if existing != &scope => return None,
-            Some(_) => {}
-            None => verified = Some(scope),
-        }
-    }
-    verified
-}
-
-fn imported_scope_visible_to(
-    viewer: &Viewer<'_>,
-    scope: &crate::import::ImportedThreadScope,
-) -> bool {
-    if !scope.scrubbed {
-        return false;
-    }
-    match &viewer.actor.kind {
-        ActorKind::Owner => true,
-        ActorKind::Device => viewer.actor.principal == scope.creator,
-        ActorKind::Agent { mission_id, .. } => {
-            scope.mission_id.as_deref() == Some(mission_id.as_str())
-                && viewer.has(BuiltInTool::SubtreeRead)
-        }
-        ActorKind::Bridge { .. } => false,
-    }
-}
-
-/// Import visibility gate for a single `TranscriptItem` event (used by `SyncEvents` live + replay).
-/// Fails closed if the item itself lacks a scrubbed `import:v1:` scope or if live state shows a
-/// conflicting/unscrubbed row on the same imported thread.
-pub(crate) fn imported_transcript_item_visible_to(
-    state: &DaemonState,
-    viewer: &Viewer<'_>,
-    item: &v1::TranscriptItem,
-) -> bool {
-    if !is_imported_thread(&item.thread_id) {
-        return true;
-    }
-    let Some(scope) = verified_item_import_scope(item) else {
-        return false;
-    };
-    let index = viewer
-        .imported_threads
-        .get_or_init(|| index_imported_threads(state));
-    if let Some(live_entry) = index.get(&item.thread_id)
-        && live_entry.as_ref() != Some(&scope)
-    {
-        return false;
-    }
-    imported_scope_visible_to(viewer, &scope)
-}
-
 pub fn agent_can_see_thread(state: &DaemonState, viewer: &Viewer<'_>, thread_id: &str) -> bool {
     if is_imported_thread(thread_id) {
-        let Some(scope) = viewer.imported_thread_scope(state, thread_id) else {
-            return false;
-        };
-        return imported_scope_visible_to(viewer, scope);
+        return transcript_scope::imported_thread_visible_to(viewer, thread_id);
     }
     match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
@@ -3804,140 +3714,6 @@ fn mission_from_identifier<'a>(state: &'a DaemonState, identifier: &'a str) -> O
         })
 }
 
-fn artifact_linked_to_mission(state: &DaemonState, mission_id: &str, artifact_id: &str) -> bool {
-    if artifact_id.is_empty() {
-        return false;
-    }
-    let mut matched = false;
-    let mut record = |linked: Option<&str>| -> bool {
-        match linked {
-            Some(found) if found == mission_id => {
-                matched = true;
-                true
-            }
-            Some(_) => false,
-            None => true,
-        }
-    };
-    let artifact_ref = state
-        .tables
-        .artifacts
-        .get(artifact_id)
-        .and_then(|artifact| artifact.r#ref.as_ref());
-    let matches_ref = |r: &Option<v1::Ref>| {
-        r.as_ref().is_some_and(|v| {
-            let kind_ok = matches!(v.kind.as_str(), "artifact" | "artifacts")
-                || artifact_ref.is_some_and(|ar| !ar.kind.is_empty() && v.kind == ar.kind);
-            let env_ok = match artifact_ref {
-                Some(ar) if !ar.environment_id.is_empty() && !v.environment_id.is_empty() => {
-                    v.environment_id == ar.environment_id
-                }
-                _ => true,
-            };
-            kind_ok && env_ok && v.kind != STAGED_BATCH_KIND && v.id == artifact_id
-        })
-    };
-
-    for ms in state.tables.milestones.values() {
-        if matches_ref(&ms.evidence_ref)
-            && !record(canonical_node_mission(state, &ms.boundary_node_id))
-        {
-            return false;
-        }
-    }
-    for ms in state.tables.tree_milestones.values() {
-        if matches_ref(&ms.evidence_ref)
-            && !record(canonical_agent_mission(state, &ms.root_agent_id))
-        {
-            return false;
-        }
-    }
-    for item in state.tables.transcript.values() {
-        crate::transcript_work::visited();
-        let body_linked = match item.body.as_ref() {
-            Some(v1::transcript_item::Body::Text(text)) => matches_ref(&text.continuation_ref),
-            Some(v1::transcript_item::Body::Tool(tool)) => matches_ref(&tool.detail_ref),
-            Some(v1::transcript_item::Body::Handoff(handoff)) => matches_ref(&handoff.artifact_ref),
-            _ => false,
-        };
-        let attachment_linked = item.attachments.iter().any(|att| {
-            att.artifact
-                .as_ref()
-                .map_or(att.id == artifact_id, |_| matches_ref(&att.artifact))
-        });
-        if body_linked || attachment_linked {
-            let thread_mission = canonical_thread_agent(state, &item.thread_id)
-                .and_then(|owner| canonical_agent_mission(state, owner));
-            if !record(thread_mission) {
-                return false;
-            }
-        }
-    }
-    for pin in state.tables.pins.values() {
-        if matches_ref(&pin.checkpoint_ref)
-            && !record(canonical_agent_mission(state, &pin.agent_id))
-        {
-            return false;
-        }
-    }
-    for handoff in state.tables.handoffs.values() {
-        if matches_ref(&handoff.checkpoint_ref)
-            && !record((!handoff.mission_id.is_empty()).then_some(handoff.mission_id.as_str()))
-        {
-            return false;
-        }
-    }
-    for req in state.tables.requests.values() {
-        let linked_here = matches!(
-            req.body.as_ref(),
-            Some(v1::owner_request::Body::Approval(approval)) if matches_ref(&approval.detail_ref)
-        );
-        if linked_here {
-            let req_mission = canonical_agent_mission(state, &req.source_id)
-                .or_else(|| non_empty(req.source_mission_id.as_ref()));
-            if !record(req_mission) {
-                return false;
-            }
-        }
-    }
-    for meta in state.internal.nodes.values() {
-        if meta
-            .attestation
-            .as_ref()
-            .and_then(|att| att.artifact_ref.as_deref())
-            == Some(artifact_id)
-            && !record((!meta.mission_id.is_empty()).then_some(meta.mission_id.as_str()))
-        {
-            return false;
-        }
-    }
-    matched
-}
-
-pub(crate) fn artifact_readable_by_mission(
-    state: &DaemonState,
-    mission_id: &str,
-    agent_id: &str,
-    artifact: &v1::Artifact,
-) -> bool {
-    if !agent_id.is_empty() && artifact.author_id == agent_id {
-        return true;
-    }
-    if let Some(author_mission) = mission_from_identifier(state, &artifact.author_id) {
-        return author_mission == mission_id;
-    }
-    let unattributed_author = artifact.author_id.is_empty()
-        || matches!(artifact.author_id.as_str(), "owner" | "host")
-        || state.rows::<v1::Device>().values().any(|device| {
-            device.principal_id == artifact.author_id || ref_id(&device.r#ref) == artifact.author_id
-        });
-    if !unattributed_author {
-        return false;
-    }
-    let artifact_id = ref_id(&artifact.r#ref);
-    artifact_linked_to_mission(state, mission_id, &artifact_id)
-}
-
 pub fn agent_can_see_artifact(
     state: &DaemonState,
     viewer: &Viewer<'_>,
@@ -3949,7 +3725,9 @@ pub fn agent_can_see_artifact(
             agent_id,
             mission_id,
             ..
-        } => artifact_readable_by_mission(state, mission_id, agent_id, artifact),
+        } => {
+            artifact_readable_by_mission(state, viewer.transcripts, mission_id, agent_id, artifact)
+        }
         ActorKind::Bridge { .. } => false,
     }
 }
@@ -4238,6 +4016,7 @@ mod tests {
         let read = |root_id: &str| {
             authorize_agent_read(
                 &state,
+                None,
                 role,
                 None,
                 "sub",
@@ -4647,8 +4426,9 @@ mod tests {
                     &v1::Target::default(),
                 )
             };
-            let read =
-                |scope: ReadScope| authorize_agent_read(&state, role, None, caller, "m1", &scope);
+            let read = |scope: ReadScope| {
+                authorize_agent_read(&state, None, role, None, caller, "m1", &scope)
+            };
             let subtree = |id: &str| ReadScope::Subtree {
                 root_id: id.to_owned(),
             };
@@ -4877,6 +4657,7 @@ mod tests {
         let read = |scope: &ReadScope| {
             authorize_agent_read(
                 &state,
+                None,
                 CanonicalRole::Lead,
                 allow.as_deref(),
                 "lead",
@@ -4943,13 +4724,13 @@ mod tests {
             root_id: "root".to_owned(),
             ..Default::default()
         };
-        let full_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), None);
-        let narrow_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), narrowed());
+        let full_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), None, None);
+        let narrow_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), narrowed(), None);
         assert!(agent_can_see_agent(&state, &full_lead, "implementer"));
         assert!(!agent_can_see_agent(&state, &narrow_lead, "implementer"));
         assert!(agent_can_see_agent(&state, &narrow_lead, "lead"));
-        let full_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), None);
-        let narrow_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), narrowed());
+        let full_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), None, None);
+        let narrow_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), narrowed(), None);
         assert!(agent_can_see_watcher(&state, &full_root, &watcher));
         assert!(!agent_can_see_watcher(&state, &narrow_root, &watcher));
         assert!(!agent_can_see_thread(
@@ -4971,8 +4752,9 @@ mod tests {
         );
         let lead_actor = agent_actor("lead", "lead");
         let allow = |caps: &[&str]| Some(caps.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>());
-        let viewer =
-            |caps: Option<Vec<String>>| Viewer::new(&lead_actor, Some(CanonicalRole::Lead), caps);
+        let viewer = |caps: Option<Vec<String>>| {
+            Viewer::new(&lead_actor, Some(CanonicalRole::Lead), caps, None)
+        };
         let narrowed = viewer(allow(&["wave_manage"]));
         assert!(!narrowed.has(BuiltInTool::SubtreeRead));
         for own in ["w-lead", "w-fanout"] {
@@ -4983,6 +4765,7 @@ mod tests {
             };
             authorize_agent_read(
                 &state,
+                None,
                 CanonicalRole::Lead,
                 narrowed.allow.as_deref(),
                 "lead",
@@ -5000,6 +4783,7 @@ mod tests {
         assert!(
             authorize_agent_read(
                 &state,
+                None,
                 CanonicalRole::Lead,
                 narrowed.allow.as_deref(),
                 "lead",
@@ -5206,7 +4990,7 @@ mod tests {
         );
         let allow = agent_allowlist(Some(&conn), &state, "lead");
         let read = |role, allow: Option<&[String]>, scope: &ReadScope| {
-            authorize_agent_read(&state, role, allow, "lead", "m1", scope)
+            authorize_agent_read(&state, None, role, allow, "lead", "m1", scope)
         };
         let scope_read = ReadScope::Scope {
             mission_id: None,
@@ -5317,8 +5101,10 @@ mod tests {
                 .artifacts
                 .insert(ref_id(&item.r#ref), item.clone());
         }
+        let sql = rusqlite::Connection::open_in_memory().unwrap();
         let readable = |state: &DaemonState, mission: &str, agent: &str, a: &v1::Artifact| {
-            artifact_readable_by_mission(state, mission, agent, a)
+            let transcripts = Some(Transcripts::new(state, &sql));
+            artifact_readable_by_mission(state, transcripts, mission, agent, a)
         };
 
         for item in &artifacts {
@@ -5439,48 +5225,50 @@ mod tests {
             *mission_id = "m2".into();
         }
 
+        let sql = rusqlite::Connection::open_in_memory().unwrap();
+        let viewer = |actor| Viewer::canonical(actor).reading(Transcripts::new(&state, &sql));
         assert!(agent_can_see_thread(
             &state,
-            &Viewer::canonical(&owner),
-            "import-imp-1"
-        ));
-        assert!(agent_can_see_thread(
-            &state,
-            &Viewer::canonical(&creator_device),
-            "import-imp-1"
-        ));
-        assert!(!agent_can_see_thread(
-            &state,
-            &Viewer::canonical(&other_device),
+            &viewer(&owner),
             "import-imp-1"
         ));
         assert!(agent_can_see_thread(
             &state,
-            &Viewer::canonical(&root_m1),
+            &viewer(&creator_device),
             "import-imp-1"
         ));
         assert!(!agent_can_see_thread(
             &state,
-            &Viewer::canonical(&impl_m1),
+            &viewer(&other_device),
+            "import-imp-1"
+        ));
+        assert!(agent_can_see_thread(
+            &state,
+            &viewer(&root_m1),
             "import-imp-1"
         ));
         assert!(!agent_can_see_thread(
             &state,
-            &Viewer::canonical(&root_m2),
+            &viewer(&impl_m1),
+            "import-imp-1"
+        ));
+        assert!(!agent_can_see_thread(
+            &state,
+            &viewer(&root_m2),
             "import-imp-1"
         ));
 
         for actor in [&owner, &creator_device, &other_device, &root_m1] {
             assert!(!agent_can_see_thread(
                 &state,
-                &Viewer::canonical(actor),
+                &viewer(actor),
                 "import-legacy"
             ));
         }
         assert_eq!(
             authorize_read(
                 &state,
-                &Viewer::canonical(&other_device),
+                &viewer(&other_device),
                 &ReadScope::Thread {
                     thread_id: Some("import-imp-1".into()),
                 },
@@ -5891,12 +5679,12 @@ mod tests {
         };
 
         for actor in [Actor::owner(), Actor::device("owner", "dev-1")] {
-            let viewer = Viewer::new(&actor, None, None);
+            let viewer = Viewer::new(&actor, None, None, None);
             assert!(authorize_read(&state, &viewer, &read_any).is_ok());
             assert!(authorize_command_with_sql(None, &state, &actor, &create_own, &target).is_ok());
         }
         let bridge = Actor::bridge("btok", "prof");
-        let bridge_viewer = Viewer::new(&bridge, None, None);
+        let bridge_viewer = Viewer::new(&bridge, None, None, None);
         assert_eq!(
             authorize_read(&state, &bridge_viewer, &read_any)
                 .unwrap_err()
@@ -5916,7 +5704,7 @@ mod tests {
             ("lead", "lead", CanonicalRole::Lead),
         ] {
             let actor = agent_actor(id, role_key);
-            let viewer = Viewer::new(&actor, Some(role), None);
+            let viewer = Viewer::new(&actor, Some(role), None, None);
             assert!(authorize_read(&state, &viewer, &read_any).is_ok());
             assert!(
                 authorize_read(
@@ -5970,7 +5758,7 @@ mod tests {
             ("tester", "tester", CanonicalRole::Tester),
         ] {
             let actor = agent_actor(id, role_key);
-            let viewer = Viewer::new(&actor, Some(role), None);
+            let viewer = Viewer::new(&actor, Some(role), None, None);
             assert_eq!(
                 authorize_read(&state, &viewer, &read_any)
                     .unwrap_err()
@@ -5988,7 +5776,7 @@ mod tests {
         }
 
         let lead = agent_actor("lead", "lead");
-        let lead_viewer = Viewer::new(&lead, Some(CanonicalRole::Lead), None);
+        let lead_viewer = Viewer::new(&lead, Some(CanonicalRole::Lead), None, None);
         for scope in [
             ReadScope::ScheduledTasks {
                 project_id: Some("proj-2".into()),

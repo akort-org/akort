@@ -1,12 +1,14 @@
 use akort_proto::v1;
+use rusqlite::Connection;
 use tonic::Status;
 
-use super::{MAX_PADDED_ORDINAL, Page, list, scan, seek};
+use super::{MAX_PADDED_ORDINAL, Page, WALK_STEP, list, markers, scan, seek};
 use crate::authz::{ActorKind, Viewer};
 use crate::daemon::Actor;
 use crate::paging::ReadCut;
 use crate::state::transcript_index::tests::{Rng, row};
 use crate::state::{AgentMeta, DaemonState};
+use crate::transcript::Transcripts;
 use crate::transcript_work;
 
 const THREAD: &str = "thread-sub";
@@ -97,7 +99,8 @@ fn both(
     head: u64,
     window: &v1::Window,
 ) -> Result<Page, (tonic::Code, String)> {
-    let viewer = Viewer::canonical(actor);
+    let sql = Connection::open_in_memory().expect("open");
+    let viewer = Viewer::canonical(actor).reading(Transcripts::new(state, &sql));
     let fast = seek(state, &viewer, &cut(head), Some(window))
         .map(|page| page.expect("a single-thread window seeks"));
     let slow = scan(state, &viewer, &cut(head), Some(window));
@@ -280,7 +283,7 @@ fn the_byte_budget_cuts_both_paths_at_the_same_row() {
 fn other_window_shapes_keep_the_scan() {
     let mut state = fixture();
     let owner = Actor::owner();
-    let viewer = Viewer::canonical(&owner);
+    let sql = Connection::open_in_memory().expect("open");
     let forward = window(THREAD, v1::Direction::Forward, 4, "");
     let mut filtered = forward.clone();
     filtered.filter = "t-".into();
@@ -288,6 +291,7 @@ fn other_window_shapes_keep_the_scan() {
     anchored.anchor_id = Some(format!("{THREAD}/000000000004"));
     let every_thread = window("", v1::Direction::Forward, 4, "");
     let check = |state: &DaemonState, window: Option<&v1::Window>| {
+        let viewer = Viewer::canonical(&owner).reading(Transcripts::new(state, &sql));
         let sought = seek(state, &viewer, &cut(5), window).expect("seek");
         assert!(sought.is_none(), "{window:?}");
         assert_eq!(
@@ -306,6 +310,7 @@ fn other_window_shapes_keep_the_scan() {
 #[test]
 fn a_page_reads_only_its_own_rows_however_long_the_thread_is() {
     let owner = Actor::owner();
+    let sql = Connection::open_in_memory().expect("open");
     for rows in [100, 5_000] {
         let mut state = DaemonState::default();
         for n in 1..=rows {
@@ -315,7 +320,7 @@ fn a_page_reads_only_its_own_rows_however_long_the_thread_is() {
             let mut token = String::new();
             for _ in 0..3 {
                 let window = window(THREAD, direction, 10, &token);
-                let viewer = Viewer::canonical(&owner);
+                let viewer = Viewer::canonical(&owner).reading(Transcripts::new(&state, &sql));
                 transcript_work::reset();
                 let page = seek(&state, &viewer, &cut(5), Some(&window)).expect("seek");
                 let read = transcript_work::take().rows_visited;
@@ -326,4 +331,46 @@ fn a_page_reads_only_its_own_rows_however_long_the_thread_is() {
             }
         }
     }
+}
+
+#[test]
+fn an_unreadable_transcript_fails_the_page_instead_of_shortening_it() {
+    let state = fixture();
+    let sql = Connection::open_in_memory().expect("open");
+    let owner = Actor::owner();
+    let viewer = Viewer::canonical(&owner).reading(Transcripts::failing(&state, &sql));
+    let single = window(THREAD, v1::Direction::Forward, 4, "");
+    let every = window("", v1::Direction::Forward, 4, "");
+    for window in [&single, &every] {
+        let failed = list(&state, &viewer, &cut(5), Some(window)).expect_err("page");
+        assert_eq!(failed.code(), tonic::Code::Internal);
+        let failed = markers(&state, &viewer, Some(window), "env").expect_err("markers");
+        assert_eq!(failed.code(), tonic::Code::Internal);
+    }
+}
+
+#[test]
+fn a_walk_longer_than_one_step_returns_every_row_and_marker() {
+    let mut state = DaemonState::default();
+    let rows = 2 * WALK_STEP as u64 + 3;
+    for n in 1..=rows {
+        let mut item = row(&format!("t-{n}"), ["a", "b"][n as usize % 2], n);
+        item.body = Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+            marker_id: format!("m-{n}"),
+            label: "checkpoint".into(),
+        }));
+        put(&mut state, item);
+    }
+    let sql = Connection::open_in_memory().expect("open");
+    let owner = Actor::owner();
+    let viewer = Viewer::canonical(&owner).reading(Transcripts::new(&state, &sql));
+    let every = window("", v1::Direction::Forward, 4, "");
+    let (_, info) = scan(&state, &viewer, &cut(5), Some(&every)).expect("page");
+    assert_eq!(info.total_count_hint, Some(rows));
+    let found = markers(&state, &viewer, Some(&every), "env").expect("markers");
+    assert_eq!(found.len() as u64, rows);
+    assert!(
+        found.is_sorted_by(|a, b| a.0 < b.0),
+        "every marker exactly once"
+    );
 }
