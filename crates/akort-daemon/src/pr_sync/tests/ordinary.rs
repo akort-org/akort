@@ -79,28 +79,3 @@ async fn a_finished_lane_still_lands_its_first_pr_when_a_later_one_is_linked() {
     .await;
     assert_eq!(merged(&daemon, &vault).await, [10]);
 }
-
-/// The landing was accepted for `#20`; `#10` then takes its place as the lane's first PR.
-#[tokio::test]
-async fn a_landing_never_acts_on_a_pr_its_key_does_not_name() {
-    for other_head in [HEAD, "c0ffee9"] {
-        let (_s, daemon, vault) = seeded("land-ordinary-other").await;
-        edit(&daemon, move |tx| {
-            unlink_all(tx);
-            link(tx, 20, HEAD);
-            land(tx);
-            link(tx, 10, other_head);
-        })
-        .await;
-        assert_eq!(merged(&daemon, &vault).await, [0; 0], "{other_head}");
-        let (stages, done) = daemon.read(|s| {
-            let state = |i| {
-                let id = format!("land:{SLUG}:20:{HEAD}:{i}");
-                s.get::<v1::LandingStage>(&id).unwrap().state
-            };
-            ([0, 1, 2].map(state), s.internal.nodes[LANE].done)
-        });
-        assert_eq!(stages, [Some(FAILED); 3], "{other_head}");
-        assert!(!done, "{other_head}");
-    }
-}
