@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::plan_engine::pipelining::{
-    NeedsReconcile, Proof, ReconcileReason, ReconcileState, SpeculativeDep, Upstream, store,
+    NeedsReconcile, Proof, ReconcileBaseline, ReconcileReason, ReconcileState, SpeculativeDep,
+    Upstream, store,
 };
 
 const LANE: &str = "lane-ns-spec";
@@ -208,7 +209,14 @@ async fn a_reconciled_lane_is_sent_to_verification_not_back_to_reconcile() {
         ..dep
     });
     daemon
-        .host(move |tx| store::put_upstream(tx, LANE, UPSTREAM, reconciled))
+        .host(move |tx| {
+            store::put_upstream(tx, LANE, UPSTREAM, reconciled)?;
+            let computed = ReconcileBaseline {
+                sha: "f1".repeat(20),
+                conflicts: Vec::new(),
+            };
+            store::put_baseline(tx, LANE, computed)
+        })
         .await
         .expect("host")
         .expect("upstream row");
@@ -223,5 +231,13 @@ async fn a_reconciled_lane_is_sent_to_verification_not_back_to_reconcile() {
         assert_eq!(tool, Some("akort.lane_verify"), "{step:?}");
         assert_eq!(step.recommended_args.as_ref(), Some(&verify), "{step:?}");
     }
+
+    let allow = [BuiltInTool::LaneVerify.name().to_owned()];
+    let mut narrowed = view(WORKER, CanonicalRole::Implementer);
+    narrowed.allow = Some(&allow);
+    assert!(!narrowed.can(BuiltInTool::PlanRead));
+    let hidden = daemon.read(|state| rail(state, &narrowed, None, Ok(&json!({}))));
+    assert!(!hidden.hint.contains(&tip), "{hidden:?}");
+    assert_eq!(hidden.recommended_args, None);
     daemon.shutdown();
 }

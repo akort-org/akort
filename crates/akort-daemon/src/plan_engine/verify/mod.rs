@@ -323,11 +323,8 @@ pub(crate) fn default_baseline(state: &DaemonState, lane_id: &str) -> Option<Str
     if let Some(adoption) = crate::plan_engine::current_adoption(state, lane_id) {
         return adoption.adopted_at_sha.clone();
     }
-    let mut deps = state.internal.pipelining.deps_of(lane_id);
-    match (deps.next(), deps.next()) {
-        (Some((_, dep)), None) => Some(dep.base_sha.clone()),
-        _ => None,
-    }
+    let launch = state.internal.pipelining.launch_baseline(lane_id);
+    launch.map(str::to_owned)
 }
 
 /// Retires the lane's unclaimed attempts; a claimed one fails its settle once the attestation it names is gone.

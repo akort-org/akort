@@ -502,7 +502,8 @@ fn pipelining_step(state: &DaemonState, view: &RailView<'_>, lane_id: &str) -> O
 
 /// The verification of a lane the reconciler settled, at the commit it settled on.
 fn reconciled_step(state: &DaemonState, view: &RailView<'_>, lane_id: &str) -> Option<NextStep> {
-    if !view.permits(McpTool::LaneVerify, Some(&json!({ "action": "verify" }))) {
+    let can_verify = view.permits(McpTool::LaneVerify, Some(&json!({ "action": "verify" })));
+    if !can_verify || !view.can(BuiltInTool::PlanRead) {
         return None;
     }
     let (hint, args) = super::pipelining::verification_step(state, lane_id)?;

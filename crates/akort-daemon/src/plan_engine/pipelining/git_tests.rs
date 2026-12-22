@@ -469,7 +469,8 @@ async fn a_dropped_call_kills_its_child() {
     );
     let cmdline = PathBuf::from(format!("/proc/{}/cmdline", pid().trim()));
     let running = || fs::read(&cmdline).is_ok_and(|line| !line.is_empty());
-    assert!(running());
+    // The command line reads empty for a moment while the shell execs.
+    assert!(until(&running).await, "child never ran");
     call.abort();
     assert!(call.await.expect_err("aborted").is_cancelled());
     assert!(until(&|| !running()).await, "child outlived its call");

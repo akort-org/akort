@@ -201,6 +201,8 @@ async fn a_rewound_upstream_settles_only_after_the_rebase() {
     rebase_away(&lane).await;
     lane.assert_settled_without_baseline(&[P]);
     assert!(!lane.tree.join("p.txt").exists(), "withdrawn upstream file");
+    let omitted = lane.ask_verify(None, &["n.txt"]).await;
+    assert_eq!(omitted, Some(IssueCode::InvalidArgument));
     lane.finish(&lane.f1, &["n.txt"]).await;
 }
 

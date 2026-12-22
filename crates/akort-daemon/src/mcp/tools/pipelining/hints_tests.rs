@@ -188,13 +188,24 @@ fn reconciled() -> SpeculativeDep {
     settled
 }
 
+/// `reconciled` as a settle leaves it: with the baseline it computed.
+fn settled_with_baseline() -> DaemonState {
+    let mut state = state_with(N, vec![(P, reconciled())]);
+    let computed = ReconcileBaseline {
+        sha: sha('2'),
+        conflicts: Vec::new(),
+    };
+    pipelining(&mut state).baselines.insert(N.into(), computed);
+    state
+}
+
 fn verify_at(tip: char) -> Option<Value> {
     Some(json!({ "action": "verify", "node_id": N, "head_sha": sha(tip) }))
 }
 
 #[test]
 fn a_reconciled_lane_is_sent_to_verification_until_it_has_evidence() {
-    let mut state = state_with(N, vec![(P, reconciled())]);
+    let mut state = settled_with_baseline();
     let (hint_text, args) = verification(&state, N, None).expect("a step");
     assert!(hint_text.contains(&sha('5')), "{hint_text}");
     assert_eq!(args, verify_at('5'));
@@ -229,7 +240,7 @@ fn a_verification_that_would_be_refused_is_not_recommended() {
         head_sha: head,
         ..Default::default()
     };
-    let mut state = state_with(N, vec![(P, reconciled())]);
+    let mut state = settled_with_baseline();
     state.tables.prs.insert("pr-1".into(), pr(sha('8')));
     let (unpushed, args) = verification(&state, N, None).expect("a step");
     assert!(unpushed.contains("push the branch"), "{unpushed}");
