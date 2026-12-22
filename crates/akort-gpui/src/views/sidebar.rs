@@ -15,7 +15,7 @@ use crate::layout::LayoutRects;
 pub use crate::project_icon::project_monogram;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
 use crate::session::DesktopSession;
-use crate::theme;
+use crate::theme::{self, AgentState, radius};
 use crate::v1;
 use crate::views::onboarding;
 use crate::views::shell::ShellUiState;
@@ -63,8 +63,10 @@ fn icon_btn(
     color: theme::Token,
     tooltip: &'static str,
 ) -> Stateful<Div> {
+    let id = id.into();
     div()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .flex()
         .flex_none()
         .items_center()
@@ -74,23 +76,6 @@ fn icon_btn(
         .cursor_pointer()
         .child(components::icon(icon_name, icon_px, color))
         .tooltip(components::text_tooltip(tooltip))
-}
-
-fn active_accent_bar(left: f32, top: f32, h: Option<f32>, bottom: Option<f32>) -> Div {
-    let mut bar = div()
-        .absolute()
-        .left(px(left))
-        .top(px(top))
-        .w(px(2.0))
-        .rounded(px(1.0))
-        .bg(theme::ACCENT);
-    if let Some(height) = h {
-        bar = bar.h(px(height));
-    }
-    if let Some(b) = bottom {
-        bar = bar.bottom(px(b));
-    }
-    bar
 }
 
 fn project_label_from_id(project_id: &str) -> String {
@@ -146,31 +131,33 @@ fn mission_is_active(session: &DesktopSession, id: &str) -> bool {
     mission_counts(session, id).is_some_and(|c| c.running > 0 || c.needs_you > 0)
 }
 
-fn mission_status_indicator(session: &DesktopSession, id: &str) -> AnyElement {
-    let counts = mission_counts(session, id);
-    if counts.is_some_and(|c| c.needs_you == 0 && c.running > 0) {
-        return div()
-            .mt(px(3.0))
-            .flex_none()
-            .child(components::running_icon(
-                SharedString::from(format!("rail-thread-running-{id}")),
-                12.0,
-                theme::RUNNING_DOT,
-            ))
-            .into_any_element();
-    }
-    let dot_color = match counts {
-        Some(c) if c.needs_you > 0 => theme::NEEDS_YOU_DOT,
-        Some(c) if c.running > 0 => theme::RUNNING_DOT,
-        _ => theme::WAITING_DOT,
-    };
+/// The one state a thread's dot and header pill show; `None` when it is idle.
+pub(crate) fn thread_state(session: &DesktopSession, id: &str) -> Option<AgentState> {
+    let c = mission_counts(session, id)?;
+    [
+        (c.needs_you, AgentState::NeedsYou),
+        (c.running, AgentState::Running),
+        (c.waiting, AgentState::Waiting),
+        (c.queued, AgentState::Queued),
+    ]
+    .into_iter()
+    .find_map(|(n, state)| (n > 0).then_some(state))
+}
+
+fn open_agent_count(session: &DesktopSession, id: &str) -> u64 {
+    mission_counts(session, id).map_or(0, |c| c.running + c.waiting + c.needs_you + c.queued)
+}
+
+/// Every state is the same 7px dot in the same 12px slot, so titles never shift.
+fn thread_dot(session: &DesktopSession, id: &str) -> Div {
+    let color = thread_state(session, id).map_or(theme::EDGE_IDLE, AgentState::color);
     div()
-        .mt(px(5.0))
-        .size(px(8.0))
-        .rounded_full()
+        .flex()
         .flex_none()
-        .bg(dot_color)
-        .into_any_element()
+        .items_center()
+        .justify_center()
+        .size(px(12.0))
+        .child(div().size(px(7.0)).rounded_full().bg(color))
 }
 
 fn mission_status_summary(session: &DesktopSession, mission_id: &str, env_id: &str) -> String {
@@ -182,7 +169,7 @@ fn mission_status_summary(session: &DesktopSession, mission_id: &str, env_id: &s
         if c.waiting > 0 {
             parts.push(format!("{} Waiting", c.waiting));
         }
-        if parts.len() < 2 && c.needs_you > 0 {
+        if c.needs_you > 0 {
             parts.push(format!("{} Needs you", c.needs_you));
         }
         if parts.is_empty() && c.done > 0 {
@@ -314,20 +301,62 @@ pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> GroupedP
     GroupedProjects { active, archived }
 }
 
+/// Name and icon tile of the open thread's project.
+pub(crate) fn active_thread_project(
+    session: &DesktopSession,
+    icon_px: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<(String, Div)> {
+    let pid = session.active_mission()?.project_id.trim().to_owned();
+    if pid.is_empty() {
+        return None;
+    }
+    let project = session
+        .all_projects()
+        .into_iter()
+        .find(|p| p.r#ref.as_ref().is_some_and(|r| r.id.trim() == pid));
+    let name = project
+        .as_ref()
+        .map(|p| p.name.trim())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| project_label_from_id(&pid), str::to_owned);
+    let settings = project.as_ref().and_then(|p| p.settings.as_ref());
+    let revision = project
+        .as_ref()
+        .and_then(|p| p.r#ref.as_ref())
+        .map_or(0, |r| r.revision);
+    let favicon = load_favicon(&pid, settings, revision, session, cx);
+    let icon = render_project_icon(&name, settings, favicon, icon_px);
+    Some((name, icon))
+}
+
+fn load_favicon(
+    project_id: &str,
+    settings: Option<&v1::ProjectSettings>,
+    revision: u64,
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Option<Arc<RenderImage>> {
+    if !project_wants_favicon(settings) {
+        return None;
+    }
+    let path = settings.map_or("", |s| s.favicon_path.as_str());
+    let key = favicon_cache_key(revision, path);
+    FaviconCache::ensure_loaded(project_id, &key, session, cx)
+}
+
 pub(crate) fn resolve_project_favicon(
     group: &ProjectGroup,
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> Option<Arc<RenderImage>> {
-    if !project_wants_favicon(group.settings.as_ref()) {
-        return None;
-    }
-    let path = group
-        .settings
-        .as_ref()
-        .map_or("", |s| s.favicon_path.as_str());
-    let key = favicon_cache_key(group.revision, path);
-    FaviconCache::ensure_loaded(&group.id, &key, session, cx)
+    load_favicon(
+        &group.id,
+        group.settings.as_ref(),
+        group.revision,
+        session,
+        cx,
+    )
 }
 
 fn render_mission_row(
@@ -340,60 +369,52 @@ fn render_mission_row(
 ) -> AnyElement {
     let active = id == session.active_mission_id && !session.full_page_open();
     let summary = mission_status_summary(session, &id, env_id);
-    let mut row = div()
+    let count = open_agent_count(session, &id);
+    let row = hrow()
         .id(SharedString::from(format!("rail-mission-{id}")))
         .debug_selector({
             let id = id.clone();
             move || format!("rail-mission-{id}")
         })
-        .relative()
-        .flex()
-        .flex_row()
-        .items_start()
+        .flex_none()
         .min_w_0()
+        .h(px(32.0))
         .gap(px(8.0))
-        .py(px(6.0))
         .mx(px(8.0))
         .px(px(10.0))
-        .rounded(px(8.0))
-        .cursor_pointer();
-    row = if active {
-        row.bg(theme::PANEL)
-            .child(active_accent_bar(0.0, 6.0, None, Some(6.0)))
-    } else {
-        row.hover(|s| s.bg(theme::PANEL))
-    };
-    let weight = if active {
-        FontWeight::MEDIUM
-    } else {
-        FontWeight::NORMAL
-    };
-    let color = if active { theme::INK } else { theme::BODY };
-    row.child(mission_status_indicator(session, &id))
+        .rounded(px(radius::BTN))
+        .cursor_pointer()
+        .child(thread_dot(session, &id))
         .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme::type_px(theme::size::CHROME, bump))
-                        .font_weight(weight)
-                        .text_color(color)
-                        .child(title),
-                )
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, summary)
-                        .w_full()
-                        .min_w_0()
-                        .truncate(),
-                ),
+            components::text(
+                theme::size::NODE_TITLE + bump,
+                if active { theme::INK } else { theme::BODY },
+                title.clone(),
+            )
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            }),
         )
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.select_mission(id.clone(), cx)))
-        .into_any_element()
+        .children((count > 0).then(|| {
+            components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                count.to_string(),
+            )
+            .flex_none()
+        }))
+        .tooltip(components::text_tooltip(format!("{title} · {summary}")))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.select_mission(id.clone(), cx)));
+    if active {
+        row.bg(theme::SURFACE_ACTIVE).into_any_element()
+    } else {
+        row.hover(|s| s.bg(theme::RAISED)).into_any_element()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,14 +436,14 @@ fn render_project_group(
 
     let settings_btn = icon_btn(
         format!("rail-project-settings-{}", group.id),
-        20.0,
-        4.0,
+        24.0,
+        radius::CHIP,
         "settings",
         12.0,
         theme::TERTIARY,
         "Project settings",
     )
-    .hover(|s| s.bg(theme::RAISED))
+    .hover(|s| s.bg(theme::SURFACE_ACTIVE))
     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         cx.stop_propagation();
@@ -439,14 +460,14 @@ fn render_project_group(
     };
     let archive_btn = icon_btn(
         format!("rail-project-archive-{}", group.id),
-        20.0,
-        4.0,
+        24.0,
+        radius::CHIP,
         arch_icon,
         12.0,
         theme::TERTIARY,
         arch_tip,
     )
-    .hover(|s| s.bg(theme::RAISED))
+    .hover(|s| s.bg(theme::SURFACE_ACTIVE))
     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         cx.stop_propagation();
@@ -463,52 +484,62 @@ fn render_project_group(
     } else {
         "chevron-down"
     };
-    let host_badge = div()
-        .px(px(4.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::HAIRLINE)
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            group.host.clone(),
-        ));
+    let host_badge = (!is_local_env(session, &group.env_id)).then(|| {
+        div()
+            .flex_none()
+            .max_w(px(96.0))
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded_full()
+            .bg(theme::RAISED)
+            .child(
+                components::text(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    group.host.clone(),
+                )
+                .truncate(),
+            )
+    });
+    let hover_group = SharedString::from(format!("rail-project-group-{}", group.id));
+    let actions = hrow()
+        .absolute()
+        .right(px(4.0))
+        .top(px(4.0))
+        .rounded(px(radius::CHIP))
+        .bg(theme::RAISED)
+        .invisible()
+        .group_hover(hover_group.clone(), |s| s.visible())
+        .child(settings_btn)
+        .child(archive_btn);
     let header = hrow()
         .id(SharedString::from(format!("rail-project-{}", group.id)))
         .debug_selector({
             let id = group.id.clone();
             move || format!("rail-project-{id}")
         })
-        .justify_between()
-        .gap(px(4.0))
+        .group(hover_group)
+        .relative()
+        .flex_none()
+        .min_w_0()
+        .h(px(32.0))
+        .gap(px(8.0))
+        .mx(px(8.0))
         .px(px(10.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(theme::PANEL))
+        .rounded(px(radius::BTN))
+        .hover(|s| s.bg(theme::RAISED))
         .cursor_pointer()
+        .child(components::icon(chevron, 12.0, theme::TERTIARY))
+        .child(icon_tile)
         .child(
-            hrow()
+            components::text(theme::size::NODE_TITLE + bump, name_color, group.name)
                 .flex_1()
                 .min_w_0()
-                .gap(px(6.0))
-                .child(components::icon(chevron, 12.0, theme::TERTIARY))
-                .child(icon_tile)
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, name_color, group.name)
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate(),
-                ),
+                .font_weight(FontWeight::MEDIUM)
+                .truncate(),
         )
-        .child(
-            hrow()
-                .flex_none()
-                .gap(px(2.0))
-                .child(settings_btn)
-                .child(archive_btn)
-                .child(host_badge),
-        )
+        .children(host_badge)
+        .child(actions)
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
             if let Some(ui) = &toggle_ui {
                 ui.update(cx, |s, cx| {
@@ -518,13 +549,13 @@ fn render_project_group(
             }
         }));
 
-    let mut section = col().gap(px(2.0)).child(header);
+    let mut section = col().flex_none().gap(px(1.0)).child(header);
     if !collapsed {
         if group.missions.is_empty() {
             let empty_pid = group.id.clone();
             let archived_empty = group.archived;
             let empty_label = if archived_empty {
-                "Project archived — Open settings to unarchive"
+                "Archived · Open settings"
             } else {
                 "No threads · New thread"
             };
@@ -538,11 +569,14 @@ fn render_project_group(
                         let id = group.id.clone();
                         move || format!("rail-project-empty-{id}")
                     })
-                    .mx(px(10.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .hover(|s| s.bg(theme::PANEL))
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .mx(px(8.0))
+                    .pl(px(30.0))
+                    .pr(px(10.0))
+                    .rounded(px(radius::BTN))
+                    .hover(|s| s.bg(theme::RAISED))
                     .cursor_pointer()
                     .child(components::text(
                         theme::size::CHROME_SMALL + bump,
@@ -598,14 +632,14 @@ pub(crate) fn render_projects_section(
     let filter_ui = shell_ui.cloned();
     let new_btn = icon_btn(
         "rail-new-project",
-        22.0,
-        5.0,
+        24.0,
+        radius::CHIP,
         "plus",
         13.0,
         theme::TERTIARY,
         "New project",
     )
-    .hover(|s| s.bg(theme::PANEL))
+    .hover(|s| s.bg(theme::RAISED))
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         if in_drawer {
             s.set_drawer_open(false, cx);
@@ -619,8 +653,8 @@ pub(crate) fn render_projects_section(
     };
     let filter_btn = icon_btn(
         "rail-projects-filter",
-        22.0,
-        5.0,
+        24.0,
+        radius::CHIP,
         "list-filter",
         13.0,
         f_color,
@@ -631,7 +665,7 @@ pub(crate) fn render_projects_section(
     } else {
         theme::NAV
     })
-    .hover(|s| s.bg(theme::PANEL))
+    .hover(|s| s.bg(theme::RAISED))
     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
         if let Some(ui) = &filter_ui {
             ui.update(cx, |s, cx| {
@@ -643,7 +677,9 @@ pub(crate) fn render_projects_section(
 
     let header = hrow()
         .justify_between()
-        .px(px(14.0))
+        .flex_none()
+        .pl(px(18.0))
+        .pr(px(12.0))
         .child(components::section_label("PROJECTS"))
         .child(hrow().gap(px(2.0)).child(new_btn).child(filter_btn));
 
@@ -665,7 +701,7 @@ pub(crate) fn render_projects_section(
                 .mx(px(10.0))
                 .px(px(10.0))
                 .py(px(8.0))
-                .rounded(px(8.0))
+                .rounded(px(radius::BTN))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
@@ -701,12 +737,12 @@ pub(crate) fn render_projects_section(
         let toggle = hrow()
             .id("rail-archived-projects-toggle")
             .debug_selector(|| "rail-archived-projects-toggle".to_owned())
-            .gap(px(6.0))
+            .gap(px(8.0))
+            .h(px(32.0))
             .mx(px(8.0))
-            .px(px(6.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .hover(|s| s.bg(theme::PANEL))
+            .px(px(10.0))
+            .rounded(px(radius::BTN))
+            .hover(|s| s.bg(theme::RAISED))
             .cursor_pointer()
             .child(components::icon(chevron, 12.0, theme::TERTIARY))
             .child(components::icon("archive", 12.0, theme::TERTIARY))
@@ -726,12 +762,7 @@ pub(crate) fn render_projects_section(
                     });
                 }
             }));
-        let mut archived_box = col()
-            .gap(px(4.0))
-            .pt(px(4.0))
-            .border_t_1()
-            .border_color(theme::HAIRLINE)
-            .child(toggle);
+        let mut archived_box = col().flex_none().gap(px(4.0)).child(toggle);
         if archived_expanded {
             for group in grouped.archived {
                 archived_box = archived_box.child(render_project_group(
@@ -760,7 +791,7 @@ pub(crate) fn render_folded_project_tiles(
             icon_btn(
                 "folded-new-project",
                 36.0,
-                8.0,
+                radius::BTN,
                 "folder",
                 15.0,
                 theme::ACCENT,
@@ -784,23 +815,25 @@ pub(crate) fn render_folded_project_tiles(
             let active = active_project == Some(group.id.as_str()) && !full_page_open;
             let favicon = resolve_project_favicon(&group, session, cx);
             let icon_tile =
-                render_project_icon(&group.name, group.settings.as_ref(), favicon, 36.0);
+                render_project_icon(&group.name, group.settings.as_ref(), favicon, 24.0);
             let first_mission = group.missions.first().map(|(id, _)| id.clone());
             let pid = group.id.clone();
             let mut tile = div()
                 .id(SharedString::from(format!("folded-proj-{}", group.id)))
-                .relative()
                 .flex()
+                .flex_none()
                 .items_center()
                 .justify_center()
                 .size(px(36.0))
-                .rounded(px(8.0))
+                .rounded(px(radius::BTN))
                 .cursor_pointer()
                 .tooltip(components::text_tooltip(group.name))
                 .child(icon_tile);
-            if active {
-                tile = tile.child(active_accent_bar(-12.0, 8.0, Some(20.0), None));
-            }
+            tile = if active {
+                tile.bg(theme::SURFACE_ACTIVE)
+            } else {
+                tile.hover(|s| s.bg(theme::RAISED))
+            };
             tile.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 if let Some(mission_id) = &first_mission {
                     s.select_mission(mission_id.clone(), cx);

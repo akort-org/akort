@@ -1191,9 +1191,9 @@ fn compact_sidebar_account_avatar_opens_anchored_popover_and_esc_dismisses(
     let mut h = open_root(cx);
     assert!(!h.session.read_with(&h.vcx, |s, _| s.account_popover_open));
 
-    // Expanded rail footer Usage/Account button (#rail-usage, 4th of 5 flex_1 tiles) inside 212px Laptop rail at 1440x900: x=127..161, y=862..894.
+    // Expanded rail footer Usage/Account button (#rail-usage, 4th of 5 flex_1 tiles) inside 232px Laptop rail at 1440x900: x=137..177, y=862..894.
     h.vcx
-        .simulate_click(point(px(144.0), px(877.0)), Modifiers::none());
+        .simulate_click(point(px(157.0), px(877.0)), Modifiers::none());
     h.vcx.run_until_parked();
     assert!(
         h.session.read_with(&h.vcx, |s, _| s.account_popover_open),

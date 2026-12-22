@@ -6,13 +6,16 @@ use gpui::{
 };
 
 use crate::components;
-use crate::layout::{LayoutMode, LayoutRects, Rect};
+use crate::layout::{LayoutRects, Rect};
 use crate::session::DesktopSession;
-use crate::theme;
+use crate::theme::{self, radius};
 use crate::views::placed;
 use crate::views::shortcuts::shift_chord;
 
 use super::ShellUiState;
+use super::thread_header::pause_right_inset;
+
+const MENU_W: f32 = 240.0;
 
 pub(super) fn render_shell_dropdowns(
     session: &DesktopSession,
@@ -40,11 +43,7 @@ pub(super) fn render_shell_dropdowns(
         .or_else(|| session.coordinator_thread_id());
     let extra_rows =
         usize::from(active_mission_id.is_some()) + usize::from(active_thread_id.is_some());
-    let menu_x = if layout.mode == LayoutMode::Portrait {
-        180.0
-    } else {
-        240.0
-    };
+    let menu_x = (layout.window.w - pause_right_inset(session, layout) - MENU_W).max(8.0);
     let menu_h = (if stop_armed { 166.0 } else { 126.0 }) + (extra_rows as f32 * 34.0);
     let ui_pause = shell_ui.clone();
     let ui_resume = shell_ui.clone();
@@ -68,13 +67,17 @@ pub(super) fn render_shell_dropdowns(
                 .justify_between()
                 .h(px(32.0))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::BTN))
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::text(
                     theme::size::CHROME + bump,
                     theme::INK,
-                    if paused { "Resume Tree" } else { "Pause Tree" },
+                    if paused {
+                        "Resume thread"
+                    } else {
+                        "Pause thread"
+                    },
                 ))
                 .child(components::keycap(shift_chord("P")))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
@@ -94,7 +97,7 @@ pub(super) fn render_shell_dropdowns(
                 .justify_between()
                 .h(px(32.0))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::BTN))
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::text(
@@ -121,7 +124,7 @@ pub(super) fn render_shell_dropdowns(
                 .gap(px(8.0))
                 .h(px(32.0))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::BTN))
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::icon("rotate-cw", 12.0, theme::ACCENT))
@@ -150,7 +153,7 @@ pub(super) fn render_shell_dropdowns(
                 .gap(px(8.0))
                 .h(px(32.0))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::BTN))
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::icon("rotate-ccw", 12.0, theme::MUTED))
@@ -178,7 +181,7 @@ pub(super) fn render_shell_dropdowns(
             .justify_between()
             .h(px(32.0))
             .px(px(10.0))
-            .rounded(px(6.0))
+            .rounded(px(radius::BTN))
             .text_color(if stop_armed {
                 theme::DANGER
             } else {
@@ -210,7 +213,7 @@ pub(super) fn render_shell_dropdowns(
                 .justify_between()
                 .h(px(32.0))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::BTN))
                 .bg(theme::STATUS_RED)
                 .cursor_pointer()
                 .child(
@@ -246,6 +249,10 @@ pub(super) fn render_shell_dropdowns(
                     });
                 })),
         )
-        .child(placed(Rect::new(menu_x, layout.chrome.h + 4.0, 240.0, menu_h)).child(menu))
+        .child(
+            placed(Rect::new(menu_x, layout.chrome.h + 4.0, MENU_W, menu_h))
+                .debug_selector(|| "thread-menu".to_owned())
+                .child(menu),
+        )
         .into_any_element()
 }

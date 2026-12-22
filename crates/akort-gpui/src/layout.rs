@@ -16,7 +16,6 @@ pub const COMPOSER_H: f32 = 72.0;
 pub const COMPOSER_BOTTOM_GAP: f32 = 16.0;
 pub const FOLDED_RAIL_W: f32 = 60.0;
 pub const FOLDED_COORDINATOR_W: f32 = 512.0;
-pub const MANAGEMENT_RAIL_W: f32 = 236.0;
 pub const MANAGEMENT_LIST_W: f32 = 280.0;
 pub const PORTRAIT_NARROW_MAX: f32 = 900.0;
 pub const LAPTOP_MIN: f32 = 1280.0;
@@ -87,7 +86,7 @@ pub enum LayoutMode {
 pub struct LayoutRects {
     pub mode: LayoutMode,
     pub window: Rect,
-    /// Unified 40px chrome: mission name, stage pill, Pause Tree and panel tabs.
+    /// Unified 40px chrome: thread title, stage pill, panel tabs and Pause.
     pub chrome: Rect,
     pub rail: Option<Rect>,
     pub folded: bool,
@@ -162,7 +161,7 @@ pub fn mode_for(width: f32, height: f32) -> LayoutMode {
 
 fn expanded_columns(mode: LayoutMode, width: f32) -> (f32, f32) {
     match mode {
-        LayoutMode::Laptop => (212.0, 516.0),
+        LayoutMode::Laptop => (232.0, 496.0),
         LayoutMode::Expanded => {
             let t = ((width - EXPANDED_MIN) / (WIDE_MIN - EXPANDED_MIN)).clamp(0.0, 1.0);
             ((240.0 + 30.0 * t).round(), (700.0 + 80.0 * t).round())
@@ -230,15 +229,12 @@ pub fn compute_layout_full(
     let reading_inset = if wide { 32.0 } else { 18.0 };
 
     let (expanded_rail, expanded_coordinator) = expanded_columns(mode, width);
-    let folded = !management_open && sidebar_collapsed;
-    let (rail_w, coordinator_w) = if management_open {
-        (MANAGEMENT_RAIL_W, 0.0)
-    } else if folded && mode == LayoutMode::Laptop {
-        (FOLDED_RAIL_W, FOLDED_COORDINATOR_W)
-    } else if folded {
-        (FOLDED_RAIL_W, expanded_coordinator)
+    let folded = sidebar_collapsed;
+    let rail_w = if folded { FOLDED_RAIL_W } else { expanded_rail };
+    let coordinator_w = if folded && mode == LayoutMode::Laptop {
+        FOLDED_COORDINATOR_W
     } else {
-        (expanded_rail, expanded_coordinator)
+        expanded_coordinator
     };
 
     let rail = Rect::new(0.0, CHROME_H, rail_w, height - CHROME_H);
@@ -260,7 +256,7 @@ pub fn compute_layout_full(
             window,
             chrome,
             rail: Some(rail),
-            folded: false,
+            folded,
             coordinator: list,
             jump_strip,
             reading_column: list,

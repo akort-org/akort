@@ -172,12 +172,12 @@ pub fn render_inline_error(err: String, bump: f32) -> AnyElement {
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .px(px(12.0))
+        .px(px(16.0))
         .py(px(6.0))
         .bg(theme::STATUS_RED)
         .border_t_1()
         .border_color(theme::DANGER.alpha(0.35))
-        .child(components::icon("triangle-alert", 12.0, theme::DANGER))
+        .child(components::icon("circle-x", 12.0, theme::DANGER))
         .child(components::text(
             theme::size::CHROME_SMALL + bump,
             theme::DANGER,
@@ -295,7 +295,7 @@ pub fn render_folder_picker(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .px(px(12.0))
+        .px(px(16.0))
         .pb(px(8.0))
         .child(
             div()

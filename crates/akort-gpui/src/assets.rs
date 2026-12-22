@@ -203,6 +203,10 @@ pub const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/grip-vertical.svg"),
     ),
     (
+        "icons/house.svg",
+        include_bytes!("../../../assets/icons/house.svg"),
+    ),
+    (
         "icons/inbox.svg",
         include_bytes!("../../../assets/icons/inbox.svg"),
     ),
@@ -293,6 +297,10 @@ pub const ICONS: &[(&str, &[u8])] = &[
     (
         "icons/panel-right-open.svg",
         include_bytes!("../../../assets/icons/panel-right-open.svg"),
+    ),
+    (
+        "icons/panel-right.svg",
+        include_bytes!("../../../assets/icons/panel-right.svg"),
     ),
     (
         "icons/paperclip.svg",
@@ -460,7 +468,7 @@ mod tests {
 
     #[test]
     fn all_icons_embedded_sorted_unique_and_valid_svg() {
-        assert_eq!(ICONS.len(), 106);
+        assert_eq!(ICONS.len(), 108);
         assert!(
             ICONS.windows(2).all(|w| w[0].0 < w[1].0),
             "ICONS must be strictly sorted for binary search"
@@ -497,8 +505,8 @@ mod tests {
     #[test]
     fn list_filters_by_prefix() {
         let assets = AkortAssets;
-        assert_eq!(assets.list("icons/").unwrap().len(), 106);
-        assert_eq!(assets.list("/icons/").unwrap().len(), 106);
+        assert_eq!(assets.list("icons/").unwrap().len(), 108);
+        assert_eq!(assets.list("/icons/").unwrap().len(), 108);
         assert_eq!(assets.list("icons/arrow-").unwrap().len(), 6);
         assert!(assets.list("fonts/").unwrap().is_empty());
     }

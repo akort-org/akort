@@ -9,6 +9,7 @@ mod page_header;
 mod rail;
 mod root;
 mod status;
+mod thread_header;
 
 use std::collections::HashSet;
 

@@ -13,18 +13,15 @@ use crate::perf::ease_out_quint;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
 use crate::session::{DesktopSession, resolve_agent_route_view};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme;
+use crate::theme::{self, radius};
 use crate::v1;
 use crate::views::shortcuts::shift_chord;
 
 use super::folder_picker;
 pub use super::folder_picker::{ProjectChoice, available_projects};
-use super::{
-    AutoFocusSlot, OverlayUiStore, auto_focus_hook, overlay_keycap, project_display_name,
-    top_highlight_seam,
-};
+use super::{AutoFocusSlot, OverlayUiStore, auto_focus_hook, overlay_keycap, project_display_name};
 
-pub(super) const NEW_THREAD_W: f32 = 480.0;
+pub(super) const NEW_THREAD_W: f32 = 560.0;
 pub(super) const NEW_THREAD_INPUT_KEY: &str = "new-thread-prompt";
 
 #[derive(Default)]
@@ -547,7 +544,7 @@ pub(super) fn render_new_thread_popover(
     } else {
         (
             "Project unavailable — pick an active project".to_owned(),
-            components::icon("triangle-alert", 13.0, theme::DANGER).into_any_element(),
+            components::icon("circle-x", 13.0, theme::DANGER).into_any_element(),
         )
     };
 
@@ -557,22 +554,34 @@ pub(super) fn render_new_thread_popover(
     let route_count = routes.len();
 
     let card_w = NEW_THREAD_W.min((layout.window.w - 32.0).max(320.0));
-    let x = ((layout.window.w - card_w) / 2.0).round().max(16.0);
-    let y = (layout.window.h * 0.14)
-        .max(layout.chrome.bottom() + 16.0)
-        .min((layout.window.h - 280.0).max(layout.chrome.bottom() + 12.0))
-        .round();
+    let title_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .pl(px(16.0))
+        .pr(px(12.0))
+        .pt(px(12.0))
+        .child(
+            components::text(theme::size::HEADING + bump, theme::INK, "New thread")
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(
+            components::icon_button("new-thread-close", "x", false)
+                .tooltip(components::tooltip_with_shortcut("Close", "Esc"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    s.close_new_thread_popover(cx);
+                })),
+        );
 
     let chip_row = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(8.0))
+        .px(px(16.0))
+        .py(px(12.0))
         .child(
             div()
                 .flex()
@@ -677,35 +686,17 @@ pub(super) fn render_new_thread_popover(
                         env_chip.cursor_default()
                     }
                 }),
-        )
-        .child(
-            div()
-                .id("new-thread-close")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(24.0))
-                .rounded(px(6.0))
-                .hover(|s| s.bg(theme::HIGHLIGHT))
-                .cursor_pointer()
-                .tooltip(components::tooltip_with_shortcut("Close", "Esc"))
-                .child(components::icon("x", 13.0, theme::MUTED))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    s.close_new_thread_popover(cx);
-                })),
         );
 
     let focus_for_click = input_focus.clone();
     let prompt_box = div()
         .id("new-thread-prompt-container")
-        .mx(px(12.0))
-        .mb(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .min_h(px(76.0))
-        .rounded(px(8.0))
+        .mx(px(16.0))
+        .mb(px(12.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .min_h(px(96.0))
+        .rounded(px(radius::INPUT))
         .bg(theme::PANEL)
         .border_1()
         .border_color(theme::INPUT_EDGE)
@@ -722,8 +713,8 @@ pub(super) fn render_new_thread_popover(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .px(px(12.0))
-        .pb(px(10.0))
+        .px(px(16.0))
+        .pb(px(12.0))
         .child(
             div()
                 .id("new-thread-route-chip")
@@ -735,7 +726,7 @@ pub(super) fn render_new_thread_popover(
                 .gap(px(5.0))
                 .h(px(24.0))
                 .px(px(8.0))
-                .rounded(px(6.0))
+                .rounded_full()
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
@@ -765,7 +756,7 @@ pub(super) fn render_new_thread_popover(
             components::text(
                 theme::size::TRAY_LABEL + bump,
                 theme::TERTIARY,
-                "Starting model · Change anytime",
+                "You can change the model anytime",
             )
             .flex_none()
             .whitespace_nowrap(),
@@ -787,8 +778,8 @@ pub(super) fn render_new_thread_popover(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .px(px(12.0))
-        .py(px(10.0))
+        .px(px(16.0))
+        .py(px(12.0))
         .border_t_1()
         .border_color(theme::HAIRLINE)
         .child({
@@ -800,7 +791,7 @@ pub(super) fn render_new_thread_popover(
                 .gap(px(6.0))
                 .h(px(28.0))
                 .px(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(radius::BTN))
                 .child(
                     components::text(
                         theme::size::CHROME + bump,
@@ -844,7 +835,7 @@ pub(super) fn render_new_thread_popover(
                         .text_size(px(theme::size::MONO_COUNTER))
                         .px(px(4.0))
                         .py(px(1.0))
-                        .rounded(px(4.0))
+                        .rounded(px(radius::CHIP))
                         .bg(theme::ON_PRIMARY.alpha(0.18))
                         .text_color(theme::ON_PRIMARY)
                         .child("↵"),
@@ -857,8 +848,9 @@ pub(super) fn render_new_thread_popover(
                 .into_any_element()
         });
 
-    let mut card = components::l5_surface()
+    let mut card = components::l6_surface()
         .id("new-thread-card")
+        .debug_selector(|| "new-thread-card".to_owned())
         .w(px(card_w))
         .occlude()
         .flex()
@@ -871,7 +863,7 @@ pub(super) fn render_new_thread_popover(
             session_id,
             AutoFocusSlot::NewThread,
         ))
-        .child(top_highlight_seam())
+        .child(title_row)
         .child(chip_row);
     if let Some(proj) = project
         && !proj.tracked_folders.is_empty()
@@ -916,9 +908,10 @@ pub(super) fn render_new_thread_popover(
         .child(
             div()
                 .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(card_w))
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
                 .child(animated_card),
         )
         .into_any_element()

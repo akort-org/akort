@@ -13,14 +13,12 @@ use crate::perf::ease_out_quint;
 use crate::session::{
     DesktopSession, EnvTab, ManagementView, RoutingTab, SettingsTab, sorted_account_sources,
 };
-use crate::theme::{self, AgentState};
+use crate::theme::{self, AgentState, radius};
 use crate::v1;
 use crate::views::routing::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, ensure_cooldown_ticker,
     rows_have_active_countdown,
 };
-
-use super::top_highlight_seam;
 
 pub(super) const ACCOUNT_POPOVER_W: f32 = 324.0;
 const MAX_COMPACT_UNIFIED_ACCOUNTS: usize = 4;
@@ -156,13 +154,10 @@ pub(super) fn render_account_popover(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Signed in".to_owned()),
-            "Coordination account · Syncing",
+            "Syncing across your devices",
         )
     } else {
-        (
-            "Local-only mode · Signed out".to_owned(),
-            "Direct local & peer connections only",
-        )
+        ("Signed out".to_owned(), "Local and direct connections only")
     };
 
     let header = div()
@@ -211,7 +206,7 @@ pub(super) fn render_account_popover(
                             components::text(
                                 theme::size::CHROME_SMALL + bump,
                                 theme::INK,
-                                "Coordination Server",
+                                "Device sync",
                             )
                             .font_weight(FontWeight::MEDIUM),
                         )
@@ -249,7 +244,7 @@ pub(super) fn render_account_popover(
                 .gap(px(6.0))
                 .px(px(8.0))
                 .py(px(5.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::BTN))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::HAIRLINE)
@@ -261,7 +256,7 @@ pub(super) fn render_account_popover(
                 .child(components::text(
                     theme::size::TRAY_LABEL + bump,
                     theme::BODY,
-                    "End-to-end encrypted payloads",
+                    "End-to-end encrypted",
                 )),
         );
 
@@ -273,7 +268,7 @@ pub(super) fn render_account_popover(
                 .gap(px(6.0))
                 .px(px(8.0))
                 .py(px(7.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::BTN))
                 .bg(theme::STATUS_WARN)
                 .border_1()
                 .border_color(theme::RECONNECT.alpha(0.5))
@@ -395,7 +390,7 @@ pub(super) fn render_account_popover(
         devices_section = devices_section.child(components::text(
             theme::size::TRAY_LABEL + bump,
             theme::TERTIARY,
-            format!("+{} more environments", total_envs - 4),
+            format!("+{} more", total_envs - 4),
         ));
     }
 
@@ -419,18 +414,18 @@ pub(super) fn render_account_popover(
                 .items_center()
                 .justify_between()
                 .pb(px(2.0))
-                .child(components::section_label("UNIFIED ACCOUNTS"))
+                .child(components::section_label("ACCOUNTS"))
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     theme::TERTIARY,
-                    format!("{} sources", session.account_sources().len()),
+                    session.account_sources().len().to_string(),
                 )),
         );
 
     if unified_rows.is_empty() {
         unified_section = unified_section.child(components::metadata(
             theme::size::TRAY_LABEL + bump,
-            "No unified account sources configured yet.",
+            "No accounts added yet",
         ));
     } else {
         for row in &unified_rows {
@@ -445,7 +440,7 @@ pub(super) fn render_account_popover(
                         .items_center()
                         .h(px(18.0))
                         .px(px(6.0))
-                        .rounded(px(4.0))
+                        .rounded_full()
                         .bg(theme::STATUS_WARN)
                         .child(components::mono(
                             theme::size::TRAY_LABEL + bump,
@@ -464,7 +459,7 @@ pub(super) fn render_account_popover(
                         .items_center()
                         .h(px(18.0))
                         .px(px(6.0))
-                        .rounded(px(4.0))
+                        .rounded_full()
                         .bg(theme::STATUS_RED)
                         .child(components::mono(
                             theme::size::TRAY_LABEL + bump,
@@ -482,7 +477,7 @@ pub(super) fn render_account_popover(
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .rounded(px(6.0))
+                    .rounded(px(radius::BTN))
                     .bg(theme::PANEL)
                     .border_1()
                     .border_color(theme::HAIRLINE)
@@ -549,7 +544,7 @@ pub(super) fn render_account_popover(
             popover_action_row(
                 "account-manage-unified-accounts",
                 "sliders-horizontal",
-                "Manage Unified Accounts & + Add source",
+                "Manage accounts",
                 bump,
             )
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
@@ -562,7 +557,7 @@ pub(super) fn render_account_popover(
             popover_action_row(
                 "account-open-remote-settings",
                 "settings",
-                "Remote & Account Settings",
+                "Account settings",
                 bump,
             )
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
@@ -574,7 +569,7 @@ pub(super) fn render_account_popover(
             popover_action_row(
                 "account-manage-environments",
                 "monitor",
-                "Manage Environments",
+                "Manage devices",
                 bump,
             )
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
@@ -615,6 +610,7 @@ pub(super) fn render_account_popover(
         });
 
     let card_inner = components::l5_surface()
+        .rounded(px(radius::CARD))
         .id("account-popover-card")
         .w(px(width))
         .occlude()
@@ -623,7 +619,6 @@ pub(super) fn render_account_popover(
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(top_highlight_seam())
         .child(header)
         .child(components::hairline_h())
         .child(coord_section)
@@ -690,9 +685,9 @@ fn popover_action_row(
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(28.0))
+        .h(px(32.0))
         .px(px(8.0))
-        .rounded(px(6.0))
+        .rounded(px(radius::BTN))
         .cursor_pointer()
         .hover(|s| s.bg(theme::HIGHLIGHT))
         .child(

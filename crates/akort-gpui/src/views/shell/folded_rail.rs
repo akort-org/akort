@@ -6,10 +6,9 @@ use gpui::{
 };
 
 use crate::brand;
-use crate::components;
-use crate::layout::LayoutRects;
+use crate::components::{self, Tone};
 use crate::session::{DesktopSession, ManagementView, PanelTab};
-use crate::theme::{self, AgentState};
+use crate::theme::{self, AgentState, radius};
 use crate::views::shortcuts::{chord, shift_chord};
 use crate::views::{schedules, sidebar};
 
@@ -17,10 +16,12 @@ use super::rail::{rail_icon_button, render_account_avatar_button};
 
 pub(super) fn render_folded_rail(
     session: &DesktopSession,
-    layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let bump = layout.type_bump;
+    let home_active = session.visible_management() == Some(ManagementView::Home);
+    let needs_active = session.active_tab == PanelTab::NeedsYou
+        && !session.panel_collapsed
+        && !session.full_page_open();
     let requests = session.owner_requests().len();
     let active_mgmt = session.active_management;
 
@@ -37,19 +38,17 @@ pub(super) fn render_folded_rail(
         .child(
             div()
                 .id("folded-brand")
+                .debug_selector(|| "folded-brand".to_owned())
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(36.0))
-                .rounded(px(8.0))
+                .rounded(px(radius::BTN))
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(brand::pin_block_mark(24.0))
-                .tooltip(components::tooltip_with_shortcut(
-                    "Expand sidebar",
-                    chord("B"),
-                ))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_sidebar(cx))),
+                .tooltip(components::text_tooltip("Home"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
         )
         .child(
             div()
@@ -58,10 +57,10 @@ pub(super) fn render_folded_rail(
                 .items_center()
                 .justify_center()
                 .size(px(34.0))
-                .rounded(px(8.0))
-                .bg(theme::TILE)
+                .rounded(px(radius::BTN))
+                .bg(theme::RAISED)
                 .border_1()
-                .border_color(theme::LINE)
+                .border_color(theme::CARD_EDGE)
                 .hover(|s| s.border_color(theme::HOVER_EDGE))
                 .cursor_pointer()
                 .child(components::icon("plus", 15.0, theme::INK))
@@ -71,16 +70,12 @@ pub(super) fn render_folded_rail(
                 })),
         )
         .child(
-            div()
-                .id("folded-search")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(34.0))
-                .rounded(px(8.0))
-                .hover(|s| s.bg(theme::RAISED))
-                .cursor_pointer()
-                .child(components::icon("search", 15.0, theme::MUTED))
+            folded_nav_button("folded-home", "house", home_active)
+                .tooltip(components::text_tooltip("Home"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
+        )
+        .child(
+            folded_nav_button("folded-search", "search", false)
                 .tooltip(components::tooltip_with_shortcut(
                     "Command palette",
                     chord("K"),
@@ -88,38 +83,36 @@ pub(super) fn render_folded_rail(
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_command_palette(cx))),
         )
         .child(
-            div()
-                .id("folded-needs")
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(2.0))
-                .size(px(34.0))
-                .rounded(px(8.0))
-                .bg(if requests > 0 {
-                    theme::STATUS_WARN
-                } else {
-                    theme::NAV
-                })
-                .hover(|s| s.bg(theme::RAISED))
-                .cursor_pointer()
-                .child(if requests > 0 {
-                    components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        AgentState::NeedsYou.color(),
-                        format!("{requests}"),
-                    )
-                    .into_any_element()
-                } else {
-                    components::icon("inbox", 15.0, theme::MUTED).into_any_element()
-                })
+            folded_nav_button("folded-needs", "inbox", needs_active)
+                .relative()
+                .children((requests > 0).then(|| {
+                    components::count_pill(requests, Tone::Warn)
+                        .absolute()
+                        .top(px(-3.0))
+                        .right(px(-5.0))
+                        .h(px(16.0))
+                        .min_w(px(16.0))
+                        .px(px(4.0))
+                }))
                 .tooltip(components::tooltip_with_shortcut("Needs you", chord("5")))
                 .on_click(
                     cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)),
                 ),
         )
         .child(components::hairline_h().w(px(32.0)))
-        .children(sidebar::render_folded_project_tiles(session, cx));
+        .child(
+            div()
+                .id("folded-projects-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .gap(px(4.0))
+                .overflow_y_scroll()
+                .children(sidebar::render_folded_project_tiles(session, cx)),
+        );
 
     let docs_active = matches!(active_mgmt, Some(ManagementView::Docs));
     let schedules_active = matches!(active_mgmt, Some(ManagementView::Schedules));
@@ -128,9 +121,10 @@ pub(super) fn render_folded_rail(
     let import_active = session.import_modal_open;
     let settings_active = session.settings_open && active_mgmt.is_none();
 
-    rail = rail.child(div().flex_1()).child(
+    rail = rail.child(
         div()
             .flex()
+            .flex_none()
             .flex_col()
             .items_center()
             .gap(px(8.0))
@@ -181,7 +175,7 @@ pub(super) fn render_folded_rail(
                     .items_center()
                     .justify_center()
                     .size(px(30.0))
-                    .rounded(px(8.0))
+                    .rounded(px(radius::BTN))
                     .bg(if settings_active {
                         theme::SURFACE_ACTIVE
                     } else {
@@ -213,4 +207,14 @@ pub(super) fn render_folded_rail(
     );
 
     rail.into_any_element()
+}
+
+fn folded_nav_button(
+    id: &'static str,
+    icon_name: &'static str,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    components::icon_button(id, icon_name, active)
+        .debug_selector(move || id.to_owned())
+        .size(px(34.0))
 }

@@ -1,7 +1,7 @@
 //! The bottom status strip and its update pill.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
 
@@ -10,7 +10,7 @@ use crate::layout::LayoutRects;
 use crate::session::{
     DesktopSession, DetailsSubView, EnvTab, ManagementView, PanelTab, RoutingTab,
 };
-use crate::theme::{self, AgentState};
+use crate::theme::{self, AgentState, radius};
 use crate::v1;
 
 use super::open_update_settings;
@@ -102,24 +102,16 @@ pub fn footer_update_pill(status: Option<&v1::UpdateStatus>) -> Option<UpdatePil
     }
 }
 
-fn format_compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.2}M tok", tokens as f64 / 1_000_000.0)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k tok", tokens as f64 / 1_000.0)
-    } else {
-        format!("{tokens} tok")
-    }
+/// Totals behind the usage readout; `None` until a sample reports tokens or cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusUsage {
+    tokens: String,
+    cached_pct: u32,
+    cost: String,
 }
 
-fn format_status_usage(snapshot: &akort_client::StoreSnapshot) -> String {
-    if snapshot.usage_samples.is_empty() {
-        return "Usage".to_owned();
-    }
-    let mut input = 0u64;
-    let mut cached = 0u64;
-    let mut output = 0u64;
-    let mut cost_micros = 0u64;
+fn status_usage(snapshot: &akort_client::StoreSnapshot) -> Option<StatusUsage> {
+    let (mut input, mut cached, mut output, mut cost_micros) = (0u64, 0u64, 0u64, 0u64);
     for sample in snapshot.usage_samples.values() {
         input = input.saturating_add(sample.input_tokens);
         cached = cached.saturating_add(sample.cached_tokens);
@@ -128,18 +120,48 @@ fn format_status_usage(snapshot: &akort_client::StoreSnapshot) -> String {
     }
     let total = input.saturating_add(cached).saturating_add(output);
     if total == 0 && cost_micros == 0 {
-        return "Usage".to_owned();
+        return None;
     }
-    let cached_pct = if total > 0 {
-        ((cached as f64 / total as f64) * 100.0).round() as u32
+    let tokens = if total >= 1_000_000 {
+        format!("{:.2}M", total as f64 / 1_000_000.0)
+    } else if total >= 1_000 {
+        format!("{:.1}k", total as f64 / 1_000.0)
     } else {
-        0
+        total.to_string()
     };
-    let cost_usd = cost_micros as f64 / 1_000_000.0;
-    format!(
-        "{} · {cached_pct}% cached · ${cost_usd:.2}",
-        format_compact_tokens(total)
-    )
+    Some(StatusUsage {
+        tokens,
+        cached_pct: (cached as f64 / total.max(1) as f64 * 100.0).round() as u32,
+        cost: format!("${:.2}", cost_micros as f64 / 1_000_000.0),
+    })
+}
+
+/// Words are sans and numbers are mono throughout the strip.
+fn word(text: impl Into<SharedString>, bump: f32) -> gpui::Div {
+    components::text(theme::size::TRAY_LABEL + bump, theme::MUTED, text)
+}
+
+fn number(text: impl Into<SharedString>, bump: f32) -> gpui::Div {
+    components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, text)
+}
+
+fn separator(bump: f32) -> gpui::Div {
+    components::text(theme::size::TRAY_LABEL + bump, theme::DISABLED, "·")
+}
+
+fn strip_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(22.0))
+        .px(px(6.0))
+        .rounded(px(radius::CHIP))
+        .hover(|s| s.bg(theme::RAISED))
+        .cursor_pointer()
 }
 
 pub(super) fn render_status(
@@ -149,28 +171,25 @@ pub(super) fn render_status(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let snapshot = &session.snapshot;
-    let env_label = snapshot
-        .environments
-        .get(&snapshot.environment_id)
-        .map(|e| e.name.clone())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "Local".to_owned());
-    let latency = match snapshot
-        .environments
-        .get(&snapshot.environment_id)
-        .and_then(|e| e.latency_ms)
-    {
-        Some(ms) if ms > 0 => format!("{ms} ms"),
-        _ => "Local".to_owned(),
-    };
-    let connection_text = if session.dev_mode {
-        format!("{env_label} · {latency}")
-    } else if latency == "Local" {
-        "Connected".to_owned()
+    let host = snapshot.environments.get(&snapshot.environment_id);
+    let (label, dot) = if host.is_some_and(|e| e.stale_since.is_some()) {
+        ("Unreachable", theme::RECONNECT)
     } else {
-        format!("Connected · {latency}")
+        ("Connected", AgentState::Running.color())
     };
-    let size = theme::size::MONO_COUNTER + bump;
+    let mut connection = strip_button("status-env")
+        .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot))
+        .child(word(label, bump));
+    if let Some(name) = host.map(|e| e.name.trim()).filter(|name| !name.is_empty()) {
+        connection = connection
+            .child(separator(bump))
+            .child(word(name.to_owned(), bump));
+    }
+    if let Some(ms) = host.and_then(|e| e.latency_ms).filter(|ms| *ms > 0) {
+        connection = connection
+            .child(separator(bump))
+            .child(number(format!("{ms}ms"), bump));
+    }
 
     let mut left = div()
         .flex()
@@ -179,45 +198,17 @@ pub(super) fn render_status(
         .flex_1()
         .min_w_0()
         .overflow_hidden()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .child(
-            div()
-                .id("status-env")
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(22.0))
-                .px(px(6.0))
-                .rounded(px(5.0))
-                .hover(|s| s.bg(theme::RAISED))
-                .cursor_pointer()
-                .child(components::icon("wifi", 13.0, theme::MUTED))
-                .child(components::mono(size, theme::MUTED, connection_text))
+            connection
+                .tooltip(components::text_tooltip("Open environments"))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
                 })),
         )
-        .child(div().w(px(1.0)).h(px(12.0)).flex_none().bg(theme::LINE))
         .child(
-            div()
-                .id("status-resources")
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .gap(px(5.0))
-                .h(px(22.0))
-                .px(px(8.0))
-                .rounded(px(5.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::HAIRLINE)
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
-                .cursor_pointer()
-                .child(components::icon("cpu", 13.0, theme::MUTED))
-                .child(components::mono(size, theme::BODY, "Resources"))
+            strip_button("status-resources")
+                .child(word("Resources", bump))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.active_details = DetailsSubView::Resources;
                     s.set_tab(PanelTab::Details, cx);
@@ -233,7 +224,14 @@ pub(super) fn render_status(
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.clear_status_notice(cx)))
-                .child(components::mono(size, theme::ACCENT, notice.clone()).truncate()),
+                .child(
+                    components::text(
+                        theme::size::TRAY_LABEL + bump,
+                        theme::ACCENT,
+                        notice.clone(),
+                    )
+                    .truncate(),
+                ),
         );
     }
 
@@ -262,7 +260,11 @@ pub(super) fn render_status(
                 .hover(|s| s.border_color(pill.color))
                 .cursor_pointer()
                 .child(components::icon(pill.icon, 12.0, pill.color))
-                .child(components::mono(size, pill.color, pill.label))
+                .child(components::text(
+                    theme::size::TRAY_LABEL + bump,
+                    pill.color,
+                    pill.label,
+                ))
                 .tooltip(components::text_tooltip("Open Settings → Updates"))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     open_update_settings(s, cx);
@@ -270,21 +272,21 @@ pub(super) fn render_status(
         );
     }
 
+    let mut usage = strip_button("status-usage");
+    usage = match status_usage(snapshot) {
+        Some(u) => usage
+            .child(number(u.tokens, bump))
+            .child(word("tokens", bump))
+            .child(separator(bump))
+            .child(number(format!("{}%", u.cached_pct), bump))
+            .child(word("cached", bump))
+            .child(separator(bump))
+            .child(number(u.cost, bump)),
+        None => usage.child(word("Usage", bump)),
+    };
     right = right.child(
-        div()
-            .id("status-usage")
-            .flex()
-            .items_center()
-            .h(px(22.0))
-            .px(px(6.0))
-            .rounded(px(5.0))
-            .hover(|s| s.bg(theme::RAISED))
-            .cursor_pointer()
-            .child(components::mono(
-                size,
-                theme::MUTED,
-                format_status_usage(snapshot),
-            ))
+        usage
+            .tooltip(components::text_tooltip("Open usage"))
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                 s.open_management(Some(ManagementView::Routing(RoutingTab::Usage)), cx);
             })),
@@ -297,12 +299,12 @@ pub(super) fn render_status(
                 .items_center()
                 .h(px(20.0))
                 .px(px(7.0))
-                .rounded(px(5.0))
+                .rounded(px(radius::CHIP))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::HAIRLINE)
                 .child(components::mono(
-                    size,
+                    theme::size::MONO_COUNTER + bump,
                     theme::TERTIARY,
                     session.backend_label.clone(),
                 )),

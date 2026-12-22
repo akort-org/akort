@@ -308,6 +308,7 @@ impl Render for RootView {
             .bg(theme::BG)
             .on_action(cx.listener(Self::handle_toggle_palette))
             .on_action(cx.listener(Self::handle_toggle_sidebar))
+            .on_action(cx.listener(Self::handle_toggle_panel))
             .on_action(cx.listener(Self::handle_dismiss_top_layer))
             .on_action(cx.listener(Self::handle_switch_tab_1))
             .on_action(cx.listener(Self::handle_switch_tab_2))

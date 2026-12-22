@@ -8,12 +8,13 @@ use crate::text_input::{TextInputConfig, input_for};
 use crate::views::coordinator::coordinator_composer_focus_handle;
 use crate::views::shortcuts::{
     NewThread, OpenRoutePicker, OpenSettings, PopOutActive, QuoteSelection, SwitchTab1, SwitchTab2,
-    SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, TogglePalette, ToggleSidebar, ZoomIn, ZoomOut,
-    ZoomReset,
+    SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, TogglePalette, TogglePanel, ToggleSidebar,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::views::{agent_chat, details, overlays};
 
-use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion};
+use super::chrome::panel_toggle_available;
+use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for};
 
 impl RootView {
     pub(super) fn restore_prior_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -76,6 +77,25 @@ impl RootView {
                 session.toggle_drawer(cx);
             } else {
                 session.toggle_sidebar(cx);
+            }
+        });
+    }
+
+    pub(super) fn handle_toggle_panel(
+        &mut self,
+        _: &TogglePanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = window.viewport_size();
+        self.session.update(cx, |session, cx| {
+            let layout = layout_for(
+                session,
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+            );
+            if panel_toggle_available(session, &layout) {
+                session.toggle_panel(cx);
             }
         });
     }
