@@ -108,12 +108,12 @@ impl Inner {
             Ok(loaded) => loaded,
             Err(error) => {
                 drop(read_guard);
-                tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
                 let mut state = self.state.lock();
                 // A superseded load must not restart the one that replaced it.
                 if state.table.is_current(&interest_id, generation)
                     && let Some(frame) = state.table.rebase(&interest_id)
                 {
+                    tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
                     state.send(frame);
                 }
                 return;
