@@ -336,7 +336,7 @@ fn sanitize_upload_filename(raw: &str, format: SupportedImageFormat) -> String {
 #[derive(Default)]
 pub struct ComposerAttachmentsState {
     by_thread: HashMap<String, Vec<StagedComposerAttachment>>,
-    reading: HashMap<String, Vec<ReadingAttachment>>,
+    reading: HashMap<String, Vec<intake::ReadingEntry>>,
     upload_generations: HashMap<String, u64>,
     active_uploads: HashMap<String, HashMap<String, tokio::task::AbortHandle>>,
 }

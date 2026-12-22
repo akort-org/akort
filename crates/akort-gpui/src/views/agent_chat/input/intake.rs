@@ -3,6 +3,8 @@
 use std::io::Read as _;
 use std::path::Path;
 
+use tokio::sync::oneshot;
+
 use super::*;
 
 /// One dropped or pasted item that has not been read yet.
@@ -17,6 +19,13 @@ pub enum IncomingAttachment {
 pub struct ReadingAttachment {
     pub id: String,
     pub name: String,
+}
+
+/// A chip and the read behind it: dropping the entry tells the intake to stop waiting.
+#[derive(Debug)]
+pub(super) struct ReadingEntry {
+    chip: ReadingAttachment,
+    _wanted: oneshot::Sender<()>,
 }
 
 struct ReadImage {
@@ -154,7 +163,8 @@ pub fn stage_pasted_image(
 
 pub fn reading_attachments(thread_id: &str, cx: &App) -> Vec<ReadingAttachment> {
     cx.try_global::<ComposerAttachmentsState>()
-        .and_then(|state| state.reading.get(thread_id).cloned())
+        .and_then(|state| state.reading.get(thread_id))
+        .map(|entries| entries.iter().map(|entry| entry.chip.clone()).collect())
         .unwrap_or_default()
 }
 
@@ -165,7 +175,7 @@ pub fn remove_reading_attachment(thread_id: &str, reading_id: &str, cx: &mut App
         return false;
     };
     let before = entries.len();
-    entries.retain(|entry| entry.id != reading_id);
+    entries.retain(|entry| entry.chip.id != reading_id);
     let removed = entries.len() < before;
     if entries.is_empty() {
         state.reading.remove(thread_id);
@@ -214,39 +224,42 @@ pub fn stage_in_background(
     if items.is_empty() {
         return;
     }
-    let queue: Vec<(String, IncomingAttachment)> = items
+    let (entries, queue): (Vec<_>, Vec<_>) = items
         .into_iter()
-        .map(|item| (next_staged_id(), item))
-        .collect();
+        .map(|item| {
+            let (wanted, removed) = oneshot::channel();
+            let id = next_staged_id();
+            let chip = ReadingAttachment {
+                id: id.clone(),
+                name: item.display_name(),
+            };
+            let entry = ReadingEntry {
+                chip,
+                _wanted: wanted,
+            };
+            (entry, (id, item, removed))
+        })
+        .unzip();
     cx.default_global::<ComposerAttachmentsState>()
         .reading
         .entry(target.thread_id.clone())
         .or_default()
-        .extend(queue.iter().map(|(id, item)| ReadingAttachment {
-            id: id.clone(),
-            name: item.display_name(),
-        }));
+        .extend(entries);
     cx.notify();
 
     let target = target.clone();
     cx.spawn(async move |this, cx| {
         let mut outcome = IntakeOutcome::default();
-        let ids: Vec<String> = queue.iter().map(|(id, _)| id.clone()).collect();
-        for (id, item) in queue {
-            let wanted = this.update(cx, |_, cx| {
-                reading_attachments(&target.thread_id, cx)
-                    .iter()
-                    .any(|entry| entry.id == id)
-            });
-            match wanted {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => return,
-            }
-            let read = cx
-                .background_executor()
-                .spawn(async move { item.read() })
-                .await;
+        let ids: Vec<String> = queue.iter().map(|(id, ..)| id.clone()).collect();
+        for (id, item, removed) in queue {
+            let read = async {
+                cx.background_executor()
+                    .spawn(async move { item.read() })
+                    .await
+            };
+            let Some(read) = unless_removed(removed, read).await else {
+                continue;
+            };
             let landed = this.update(cx, |session, cx| {
                 if remove_reading_attachment(&target.thread_id, &id, cx) {
                     land(session, &target, read, &mut outcome, cx)
@@ -269,6 +282,18 @@ pub fn stage_in_background(
         });
     })
     .detach();
+}
+
+/// `None` once the chip is removed, even while a stalled disk still holds the read.
+async fn unless_removed<T>(
+    removed: oneshot::Receiver<()>,
+    read: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = removed => None,
+        read = read => Some(read),
+    }
 }
 
 enum Landing {

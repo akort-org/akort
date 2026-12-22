@@ -105,6 +105,25 @@ fn removing_a_reading_chip_drops_only_that_file(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn removing_a_chip_ends_the_wait_for_a_read_that_never_returns(cx: &mut TestAppContext) {
+    let (wanted, removed) = oneshot::channel();
+    cx.update(|cx| {
+        let entry = ReadingEntry {
+            chip: ReadingAttachment {
+                id: "stalled".to_owned(),
+                name: "a.svg".to_owned(),
+            },
+            _wanted: wanted,
+        };
+        let state = cx.default_global::<ComposerAttachmentsState>();
+        state.reading.insert("thread-a".to_owned(), vec![entry]);
+    });
+    assert!(cx.update(|cx| remove_reading_attachment("thread-a", "stalled", cx)));
+    let read = unless_removed(removed, std::future::pending::<()>()).await;
+    assert_eq!(read, None);
+}
+
+#[gpui::test]
 fn sending_waits_while_a_file_is_read(cx: &mut TestAppContext) {
     let temp = TestDir::new();
     let a = file(temp.path(), "a.svg", SVG);
