@@ -1,6 +1,24 @@
 //! Landing view and its action bar.
 
-use super::*;
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+
+use super::PLAN_FOOTER_H;
+use super::badges::{PlanBadgeKind, node_wave4_badges};
+use super::findings::render_follow_ups_section;
+use super::followup::build_followup_assignment;
+use super::labels::plan_node_title_by_id;
+use super::page::{page_body, page_scroll};
+use super::readiness::{
+    associated_pr_for_lane, lane_untriaged_count, plan_land_readiness, resolve_active_plan_lane_id,
+    resolve_lane_head_sha,
+};
+use super::ui_state::{ensure_plan_lane_gate_fetched, ensure_pr_checks_fetched, plan_ui_state};
+use crate::session::{DesktopSession, PanelTab, PrSubTab, ReceiptOutcome, classify_receipt};
+use crate::theme::AgentState;
+use crate::{components, theme, v1};
 
 pub(super) fn render_land_lane_view(
     session: &DesktopSession,

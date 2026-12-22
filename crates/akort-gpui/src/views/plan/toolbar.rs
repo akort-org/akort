@@ -1,6 +1,15 @@
 //! Plan toolbar and progress line.
 
-use super::*;
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+};
+
+use super::summary::{PLAN_SUMMARY_STRIP_H, PlanSummaryStrip, plan_revision};
+use super::ui_state::cached_milestones_for_session;
+use crate::session::{DesktopSession, PlanSubView};
+use crate::theme::AgentState;
+use crate::{components, layout, theme};
 
 pub(super) fn render_plan_summary_strip(
     summary: &PlanSummaryStrip,

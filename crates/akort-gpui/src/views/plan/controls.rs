@@ -1,6 +1,20 @@
 //! Plan canvas zoom controls.
 
-use super::*;
+use gpui::{
+    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, StatefulInteractiveElement, Styled, div, px,
+};
+
+use super::PLAN_ZOOM_STEP;
+use super::camera::{
+    PlanCanvasRegistry, move_plan_camera, plan_effective_camera, plan_fit_camera, plan_zoom_at,
+    start_plan_camera_tween,
+};
+use crate::layout::Rect;
+use crate::perf::Camera;
+use crate::session::DesktopSession;
+use crate::views::shortcuts;
+use crate::{components, theme};
 
 pub(super) fn render_plan_camera_controls(
     world: Rect,

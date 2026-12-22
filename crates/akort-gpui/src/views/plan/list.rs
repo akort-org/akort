@@ -1,6 +1,22 @@
 //! Plan list view.
 
-use super::*;
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder as _, px,
+};
+
+use super::card::{node_notes, node_status};
+use super::dag::PlanDagLayout;
+use super::labels::{plan_kind_label, plan_node_title, plan_node_title_by_id};
+use super::page::{page_body, page_scroll};
+use super::summary::PlanSummaryStrip;
+use super::ui_state::{
+    cached_milestones_for_session, ensure_milestones_fetched, next_compaction_milestone_id,
+    plan_ui_state,
+};
+use crate::session::{DesktopSession, ReceiptOutcome, classify_receipt};
+use crate::{components, theme, v1};
 
 pub(super) fn render_list(
     session: &DesktopSession,

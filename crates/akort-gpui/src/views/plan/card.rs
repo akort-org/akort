@@ -1,6 +1,21 @@
 //! Plan node cards.
 
-use super::*;
+use gpui::{
+    AnyElement, Context, Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder as _, px,
+};
+
+use super::PLAN_CARD_W;
+use super::badges::node_wave4_badges;
+use super::labels::{plan_kind_label, plan_node_title};
+use super::locks::node_has_file_conflict;
+use super::readiness::lane_untriaged_count;
+use super::ui_state::plan_ui_state;
+use crate::perf::Lod;
+use crate::session::DesktopSession;
+use crate::theme::{AgentState, Token};
+use crate::{components, theme, v1};
 
 /// Edges stay neutral unless the node is waiting for the owner.
 pub fn dag_card_border_color(
