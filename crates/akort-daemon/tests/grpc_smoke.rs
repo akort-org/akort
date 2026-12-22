@@ -2264,7 +2264,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         stored_mission.r#ref.as_ref().map(|r| r.revision),
         Some(created.revision)
     );
-    assert_eq!(stored_mission.title.chars().count(), 80);
+    assert_eq!(stored_mission.title, format!("A{}", "a".repeat(59)));
     assert_eq!(
         stored_mission
             .counts

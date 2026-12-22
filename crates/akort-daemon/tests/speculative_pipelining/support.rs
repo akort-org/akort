@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use akort_daemon::clock::ManualClock;
 use akort_daemon::mcp::dispatch_builtin_tool;
-use akort_daemon::plan_engine::pipelining::command::ReconcileUpstreamRequest;
 use akort_daemon::plan_engine::pipelining::{
     self, NeedsReconcile, Proof, ReconcileState, SpeculativeDep, StopAt, Upstream,
 };
@@ -399,7 +398,7 @@ impl World {
 
     /// `reconcile_upstream` up to its durable intent; the run itself is `step` or `drain`.
     pub async fn ask(&self, id: &str) -> String {
-        let request = ReconcileUpstreamRequest {
+        let request = v1::ReconcileUpstreamRequest {
             meta: meta(node(id), 0),
         };
         let asked = within(self.daemon.submit(&owner(), request)).await;

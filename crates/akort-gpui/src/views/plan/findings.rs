@@ -1,6 +1,17 @@
 //! Follow-ups and findings.
 
-use super::*;
+use gpui::{
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+};
+
+use super::labels::{disposition_label, follow_up_kind_label, plan_node_title_by_id};
+use super::land::render_land_lane_bar;
+use super::page::{page_body, page_scroll, section};
+use super::ui_state::plan_ui_state;
+use crate::session::DesktopSession;
+use crate::theme::AgentState;
+use crate::{components, theme, v1};
 
 pub(super) fn render_findings_view(
     session: &DesktopSession,
@@ -245,4 +256,24 @@ fn render_plan_findings_section(session: &DesktopSession, bump: f32) -> AnyEleme
         );
     }
     section("Findings").child(table).into_any_element()
+}
+
+fn plan_findings_list(session: &DesktopSession) -> Vec<&v1::Finding> {
+    let mut out: Vec<&v1::Finding> = session
+        .snapshot
+        .findings
+        .values()
+        .filter(|f| f.severity.is_some())
+        .collect();
+    out.sort_by_key(|f| f.severity.unwrap_or(99));
+    out
+}
+
+fn follow_up_findings(session: &DesktopSession) -> Vec<&v1::Finding> {
+    session
+        .snapshot
+        .findings
+        .values()
+        .filter(|f| f.kind.is_some())
+        .collect()
 }

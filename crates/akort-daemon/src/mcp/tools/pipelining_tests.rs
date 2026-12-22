@@ -6,7 +6,7 @@ use super::super::wave3c::scope::tests::live_agent;
 use super::*;
 use crate::fixture::ids;
 use crate::plan_engine::pipelining::store;
-use crate::plan_engine::pipelining::{CodeReady, PipeliningState};
+use crate::plan_engine::pipelining::{CodeReady, PipeliningState, Upstream};
 use crate::state::{Attestation, NodeMeta};
 
 pub(super) const N: &str = "lane-n";

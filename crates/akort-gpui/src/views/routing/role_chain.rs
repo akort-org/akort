@@ -313,3 +313,116 @@ pub(super) fn render_fault_simulator(bump: f32, cx: &mut Context<DesktopSession>
         },
     ))
 }
+
+fn next_snapshot_fallback_candidate(
+    snapshot: &StoreSnapshot,
+    draft: &PolicyDraft,
+) -> Option<ChainDraft> {
+    let mut models: Vec<&v1::Model> = snapshot.models.values().collect();
+    models.sort_by(|a, b| {
+        a.harness_key
+            .cmp(&b.harness_key)
+            .then_with(|| a.model_key.cmp(&b.model_key))
+    });
+    for model in models {
+        let pool_key = snapshot
+            .pools
+            .values()
+            .find(|p| p.harness_key == model.harness_key)
+            .map(|p| p.pool_key.clone())
+            .unwrap_or_default();
+        let env_id = if !model.host_environment_id.is_empty() {
+            model.host_environment_id.clone()
+        } else if !snapshot.environment_id.is_empty() {
+            snapshot.environment_id.clone()
+        } else {
+            ENV_LOCAL.to_owned()
+        };
+        let execution_mode =
+            if env_id != snapshot.environment_id && !snapshot.environment_id.is_empty() {
+                v1::RouteExecutionMode::RemoteInferenceLocalExecution
+            } else {
+                v1::RouteExecutionMode::LocalExecution
+            };
+        let dup = draft.chain.iter().any(|c| {
+            c.harness_key == model.harness_key
+                && c.model_key == model.model_key
+                && c.pool_key == pool_key
+                && c.environment_id == env_id
+        });
+        if dup {
+            continue;
+        }
+        let route = v1::RouteTarget {
+            environment_id: env_id,
+            harness_key: model.harness_key.clone(),
+            model_key: model.model_key.clone(),
+            pool_key,
+            effort_key: None,
+            execution_mode: Some(execution_mode as i32),
+        };
+        return Some(route_to_chain_draft(&route, snapshot, None));
+    }
+    None
+}
+
+pub(super) fn try_add_fallback_entry(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft) || draft.chain.len() >= 6 {
+        return false;
+    }
+    let Some(candidate) = next_snapshot_fallback_candidate(snapshot, draft) else {
+        return false;
+    };
+    draft.chain.push(candidate);
+    draft.mark_chain_edited();
+    true
+}
+
+pub(super) fn try_move_fallback_up(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+    idx: usize,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft) || idx == 0 || idx >= draft.chain.len() {
+        return false;
+    }
+    draft.chain.swap(idx, idx - 1);
+    draft.mark_chain_edited();
+    true
+}
+
+pub(super) fn try_move_fallback_down(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+    idx: usize,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft) || idx + 1 >= draft.chain.len() {
+        return false;
+    }
+    draft.chain.swap(idx, idx + 1);
+    draft.mark_chain_edited();
+    true
+}
+
+pub(super) fn try_remove_fallback_entry(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+    idx: usize,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft)
+        || draft.chain.len() <= 1
+        || idx >= draft.chain.len()
+    {
+        return false;
+    }
+    draft.chain.remove(idx);
+    draft.mark_chain_edited();
+    true
+}

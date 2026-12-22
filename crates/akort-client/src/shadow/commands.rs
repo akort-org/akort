@@ -570,7 +570,7 @@ impl World {
         r
     }
 
-    fn node_target(&self, ctx: &Ctx) -> Result<String, Rejection> {
+    pub(super) fn node_target(&self, ctx: &Ctx) -> Result<String, Rejection> {
         ctx.target
             .node_id
             .clone()
@@ -1900,6 +1900,13 @@ impl Shared {
             else {
                 return Err(issue(v1::IssueCode::NotFound));
             };
+            let current = w
+                .nodes
+                .get(&lane)
+                .map_or(0, |rec| rec.node.ownership_version);
+            if req.ownership_version != 0 && req.ownership_version != current {
+                return Err(revision_conflict(current));
+            }
             for id in ids {
                 w.file_locks.remove(&id);
             }
@@ -4254,6 +4261,15 @@ impl Shared {
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             if lease.fence != req.fence {
                 return Err(revision_conflict(lease.fence));
+            }
+            if confirmation.kind == "plan_nodes" {
+                let current = w
+                    .nodes
+                    .get(&lease.holder_id)
+                    .map(|n| n.node.structural_revision);
+                if confirmation.id != lease.holder_id || current != Some(confirmation.revision) {
+                    return Err(revision_conflict(current.unwrap_or(0)));
+                }
             }
             if req.confirm_quiesced {
                 w.release_lease_now(&req.lease_id);

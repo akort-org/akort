@@ -1,0 +1,206 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+use akort_proto::v1;
+use tokio::sync::{Notify, watch};
+use zeroize::Zeroizing;
+
+use super::{
+    AkortDaemon, DaemonConfig, DaemonInstance, SESSION_TOKEN_FILE, acquire_state_lock,
+    lock_state_dir_for_open, reconcile_bridge_files_at, record_store_owner,
+};
+use crate::error::DaemonError;
+use crate::storage::{self, OpenOptions, Store};
+use crate::{fixture, mesh, mission, plan_engine, remote};
+
+/// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
+fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
+    std::fs::create_dir_all(root)?;
+    let root = std::fs::canonicalize(root)?;
+    let state = std::fs::canonicalize(state_dir)?;
+    if root.starts_with(&state) || state.starts_with(&root) {
+        return Err(DaemonError::Containment(format!(
+            "mesh work root {} overlaps the state dir {}",
+            root.display(),
+            state.display()
+        )));
+    }
+    Ok(root)
+}
+
+fn mint_session_token() -> Result<Zeroizing<String>, DaemonError> {
+    use rand::TryRngCore;
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng
+        .try_fill_bytes(bytes.as_mut())
+        .map_err(|error| DaemonError::Invalid(format!("os csprng failed: {error}")))?;
+    Ok(Zeroizing::new(hex::encode(*bytes)))
+}
+
+impl AkortDaemon {
+    pub fn open(config: DaemonConfig) -> Result<Arc<Self>, DaemonError> {
+        let owner_session_token = match config.owner_session_token {
+            Some(token) => {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    return Err(DaemonError::Invalid(
+                        "owner_session_token cannot be empty".into(),
+                    ));
+                }
+                Zeroizing::new(trimmed.to_owned())
+            }
+            None => mint_session_token()?,
+        };
+        let state_dir = config.state_dir.clone();
+        let name = config.environment_name.clone();
+        let seed = config.seed_atlas;
+        let allow_uncontained = config.allow_uncontained_local_workers;
+        let outbox_notify = Arc::new(Notify::new());
+        let (shutdown_tx, _) = watch::channel(false);
+        let mesh = mesh::MeshRuntime::new(config.mesh_clock.clone());
+        let mesh_boot = mesh.clone();
+        let (state_dir_pin, state_lock) = if !state_dir.as_os_str().is_empty() {
+            let pin = crate::ipc::open_verified_state_dir(&state_dir)?;
+            (
+                Some(pin),
+                Some(lock_state_dir_for_open(&state_dir, acquire_state_lock)?),
+            )
+        } else {
+            (None, None)
+        };
+        let process = config.process.clone().or_else(DaemonInstance::current);
+        let predecessors = match &state_lock {
+            Some(file) => record_store_owner(file, process.as_ref())?,
+            None => Vec::new(),
+        };
+        let instance = process
+            .as_ref()
+            .map_or_else(|| uuid::Uuid::now_v7().to_string(), DaemonInstance::encode);
+        let mesh_work_root = config
+            .mesh_work_root
+            .as_deref()
+            .map(|root| check_mesh_work_root(&state_dir, root))
+            .transpose()?;
+        let (boot_state_dir, boot_work_root) = (state_dir.clone(), mesh_work_root.clone());
+        mesh::host_keys::load_or_create_and_install(&state_dir, &mesh)?;
+        mesh::credentials::install_at_boot(&state_dir, &mesh, &config.credentials)?;
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &state_dir,
+                environment_id: config.environment_id.as_deref(),
+                clock: config.clock.clone(),
+                outbox_notify: outbox_notify.clone(),
+                mesh: mesh.clone(),
+            },
+            move |writer| {
+                writer
+                    .internal(|tx| {
+                        remote::register_self(tx, &name)?;
+                        storage::scrub_legacy_pairing_credentials(tx)?;
+                        plan_engine::backfill_outbox_targets(tx)?;
+                        remote::backfill_reservations(tx)?;
+                        let report = mesh::boot_reconcile(tx, &mesh_boot)?;
+                        mesh::host_keys::converge_rotation(tx, &mesh_boot)?;
+                        // Sync local/fence phase; the async CLIProxy probe + transactional settle runs in akortd boot before Mode 2 / live refreshes.
+                        crate::routing::accounts::recover_moves_at_boot(tx)?;
+                        mesh::credentials::settle_interrupted_refreshes(tx)?;
+                        mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
+                        tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
+                        if allow_uncontained {
+                            storage::set_meta(
+                                tx.sql,
+                                "audit.uncontained_local_workers_enabled_at",
+                                &tx.now.to_rfc3339(),
+                            )
+                            .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                        }
+                        Ok(())
+                    })?
+                    .map_err(|issue| DaemonError::Invalid(format!("boot rejected: {issue:?}")))?;
+                if writer.credential_scrub_pending()? {
+                    writer.compact_after_scrub()?;
+                }
+                if seed {
+                    writer.internal(fixture::seed)?.map_err(|issue| {
+                        DaemonError::Invalid(format!("seed rejected: {issue:?}"))
+                    })?;
+                }
+                Ok(())
+            },
+        )?;
+        if !state_dir.as_os_str().is_empty() {
+            crate::ipc::write_private_file(
+                &state_dir,
+                SESSION_TOKEN_FILE,
+                owner_session_token.as_bytes(),
+            )?;
+            // A crash between the mint commit and its rename strands the active secret in a pending file.
+            reconcile_bridge_files_at(&state_dir, &store.path)?;
+        }
+        if allow_uncontained {
+            tracing::warn!(
+                audit = true,
+                environment = %store.env,
+                "allow_uncontained_local_workers is enabled; local harness and MCP child processes bypass OS containment"
+            );
+        }
+        tracing::info!(environment = %store.env, path = %store.path.display(), "akortd state opened");
+        let daemon = Arc::new(Self {
+            store,
+            clock: config.clock,
+            outbox_notify,
+            outbox_parked: Arc::new(Notify::new()),
+            shutdown_tx,
+            active_outbox_workers: Arc::new(AtomicUsize::new(0)),
+            agent_runner: config.agent_runner,
+            title_generator: config.title_generator,
+            active_title_jobs: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            self_weak: std::sync::OnceLock::new(),
+            state_dir,
+            state_lock: parking_lot::Mutex::new(state_lock),
+            instance,
+            predecessors,
+            trusted_local_device: config.trusted_local_device,
+            owner_session_token,
+            allow_uncontained_local_workers: allow_uncontained,
+            ram_high_watermark_pct: config.ram_high_watermark_pct,
+            ram_low_watermark_pct: config.ram_low_watermark_pct,
+            idle_hibernate_secs: config.idle_hibernate_secs,
+            #[cfg(any(test, feature = "dev-insecure-plaintext"))]
+            allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
+            mesh,
+            mesh_work_root,
+            workspaces: config.workspaces,
+            verify: config.verify,
+            akd_bridge: crate::design::akd_bridge::AkortDesignBridge::new(config.akd_bridge),
+            bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
+            activation_notify: Arc::new(Notify::new()),
+            schedule_notify: Arc::new(Notify::new()),
+            draining_for_update: Arc::new(AtomicBool::new(false)),
+            _state_dir_pin: state_dir_pin,
+            #[cfg(test)]
+            enqueue_probe: parking_lot::Mutex::new(None),
+        });
+        let _ = daemon.self_weak.set(Arc::downgrade(&daemon));
+        mission::title::recover_pending_auto_titles(&daemon);
+        Ok(daemon)
+    }
+
+    /// Tells every worker to stop; the writer and the state lock stay held so that they can finish what they began.
+    pub fn signal_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+        self.outbox_notify.notify_waiters();
+        self.schedule_notify.notify_waiters();
+    }
+
+    /// Closes the writer and lets a successor in; join whatever may still move a worktree first.
+    pub fn shutdown(&self) {
+        self.signal_shutdown();
+        if let Some(credentials) = self.mesh.credentials() {
+            credentials.drain();
+        }
+        self.store.shutdown();
+        self.state_lock.lock().take();
+    }
+}

@@ -348,3 +348,9 @@ fn render_source_actions(
             })),
         )
 }
+
+#[derive(Clone)]
+struct SourceDragItem {
+    source_id: String,
+    harness_key: String,
+}

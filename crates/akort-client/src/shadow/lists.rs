@@ -78,14 +78,14 @@ fn by_ref<'a, T: HasRef + Clone + 'a>(items: impl IntoIterator<Item = &'a T>) ->
         .collect()
 }
 
-fn target(window: &Option<v1::Window>) -> v1::Target {
+pub(super) fn target(window: &Option<v1::Window>) -> v1::Target {
     window
         .as_ref()
         .and_then(|w| w.target.clone())
         .unwrap_or_default()
 }
 
-fn window_project_id(window: &Option<v1::Window>) -> &str {
+pub(super) fn window_project_id(window: &Option<v1::Window>) -> &str {
     window
         .as_ref()
         .and_then(|w| w.target.as_ref())
@@ -93,7 +93,7 @@ fn window_project_id(window: &Option<v1::Window>) -> &str {
         .unwrap_or_default()
 }
 
-fn with_project_scope(base: String, project_id: &str) -> String {
+pub(super) fn with_project_scope(base: String, project_id: &str) -> String {
     if project_id.is_empty() {
         base
     } else {
@@ -114,7 +114,7 @@ fn agent_in_project(w: &World, agent_id: &str, project_id: &str) -> bool {
             .is_some_and(|m| mission_in_project(w, &m, project_id))
 }
 
-fn node_in_project(w: &World, node_id: &str, project_id: &str) -> bool {
+pub(super) fn node_in_project(w: &World, node_id: &str, project_id: &str) -> bool {
     project_id.is_empty()
         || w.node_mission(node_id)
             .is_some_and(|m| mission_in_project(w, &m, project_id))

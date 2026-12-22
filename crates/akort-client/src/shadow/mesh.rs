@@ -1521,7 +1521,7 @@ mod tests {
             );
             allowed += usize::from(daemon.is_some());
         }
-        assert_eq!((rpcs.len(), allowed), (115, 38));
+        assert_eq!((rpcs.len(), allowed), (116, 38));
         assert!(
             FORWARDABLE_METHODS
                 .iter()

@@ -172,6 +172,7 @@ pub(crate) fn seed(world: &mut World) {
     seed_coordinator(world);
     seed_requests(world);
     seed_plan(world);
+    super::pipelining::seed(world);
     seed_prs(world);
     seed_routing(world);
     seed_leases(world);

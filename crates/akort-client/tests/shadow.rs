@@ -1,4 +1,6 @@
 mod common;
+#[path = "shadow/pipelining.rs"]
+mod pipelining;
 
 use std::collections::BTreeSet;
 
@@ -3900,24 +3902,53 @@ async fn pr_check_ids_are_collision_free_and_upserts_bump_revision_and_keep_log(
 }
 
 #[tokio::test]
-async fn update_service_commands_are_owner_only_unsupported_and_replayable() {
+async fn update_service_commands_are_owner_only_live_and_replayable() {
     let (c, _controls) = shadow();
-    assert!(matches!(
+    let foreign = || v1::Target {
+        environment_id: "env-unknown".into(),
+        ..Default::default()
+    };
+    let status = async || {
         c.get_update_status(v1::GetUpdateStatusRequest {
             target: Some(target()),
         })
-        .await,
-        Err(ClientError::IncompatibleProtocol(_))
-    ));
+        .await
+        .expect("update status is served")
+    };
+    let initial = status().await;
+    assert_eq!(initial.phase, Some(v1::UpdatePhase::Idle as i32));
+    assert_eq!(
+        (&initial.available, &initial.staged, &initial.last_error),
+        (&None, &None, &None)
+    );
+    let misdirected = c
+        .get_update_status(v1::GetUpdateStatusRequest {
+            target: Some(foreign()),
+        })
+        .await;
+    assert!(
+        matches!(misdirected, Err(ClientError::InvalidArgument(_))),
+        "foreign status target rejected: {misdirected:?}"
+    );
 
     macro_rules! assert_update_command {
-        ($method:ident, $request:expr) => {{
+        ($method:ident, $request:expr, $phase:expr, $issue:expr, $result:expr) => {{
             let request = $request;
             let first = c.$method(request.clone()).await.unwrap();
-            assert_eq!(phase(&first), v1::ReceiptPhase::Rejected);
-            assert_eq!(issue_code(&first), Some(v1::IssueCode::Unsupported));
+            assert_eq!(phase(&first), $phase);
+            assert_eq!(issue_code(&first), $issue);
+            let expected: Option<(&str, u64)> = $result;
+            assert_eq!(
+                first
+                    .result
+                    .as_ref()
+                    .map(|r| (r.kind.as_str(), r.id.as_str(), r.revision)),
+                expected.map(|(id, revision)| ("update", id, revision))
+            );
+            let settled = status().await;
             let replay = c.$method(request.clone()).await.unwrap();
             assert_eq!(replay, first, "same id and payload replays identically");
+            assert_eq!(status().await, settled, "a replay changes nothing");
 
             let mut spoofed = request.clone();
             spoofed.meta.as_mut().unwrap().device_id = "device-spoofed".into();
@@ -3928,16 +3959,26 @@ async fn update_service_commands_are_owner_only_unsupported_and_replayable() {
             );
 
             let mut unknown_env = request.clone();
-            let fresh = meta(target(), 0).unwrap().client_request_id;
-            let m = unknown_env.meta.as_mut().unwrap();
-            m.client_request_id = fresh;
-            m.target = Some(v1::Target {
-                environment_id: "env-unknown".into(),
-                ..Default::default()
-            });
-            let missing = c.$method(unknown_env).await.unwrap();
-            assert_eq!(phase(&missing), v1::ReceiptPhase::Rejected);
-            assert_eq!(issue_code(&missing), Some(v1::IssueCode::NotFound));
+            unknown_env.meta = meta(foreign(), 0);
+            let client_request_id = unknown_env.meta.as_ref().unwrap().client_request_id.clone();
+            let missing = c.$method(unknown_env).await;
+            assert!(
+                matches!(missing, Err(ClientError::NotFound(_))),
+                "unknown environment refused: {missing:?}"
+            );
+            let lookup = c
+                .get_receipt(v1::ReceiptQuery {
+                    environment_id: ENV_LOCAL.into(),
+                    device_id: DEVICE.into(),
+                    client_request_id,
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(lookup.lookup, Some(v1::receipt_lookup::Lookup::Absent(_))),
+                "a refused target records no receipt: {lookup:?}"
+            );
+            assert_eq!(status().await, settled, "refused callers change nothing");
         }};
     }
 
@@ -3946,14 +3987,20 @@ async fn update_service_commands_are_owner_only_unsupported_and_replayable() {
         v1::CheckForUpdateRequest {
             meta: meta(target(), 0),
             manifest_url: None,
-        }
+        },
+        v1::ReceiptPhase::Rejected,
+        Some(v1::IssueCode::GateBlocked),
+        None
     );
     assert_update_command!(
         stage_update,
         v1::StageUpdateRequest {
             meta: meta(target(), 0),
             version: "1.2.3".into(),
-        }
+        },
+        v1::ReceiptPhase::Rejected,
+        Some(v1::IssueCode::NotFound),
+        None
     );
     assert_update_command!(
         apply_update,
@@ -3963,28 +4010,40 @@ async fn update_service_commands_are_owner_only_unsupported_and_replayable() {
             apply_target: None,
             drain_mode: None,
             grace_secs: None,
-        }
+        },
+        v1::ReceiptPhase::Rejected,
+        Some(v1::IssueCode::NotFound),
+        None
     );
     assert_update_command!(
         cancel_update,
         v1::CancelUpdateRequest {
             meta: meta(target(), 0),
             version: None,
-        }
+        },
+        v1::ReceiptPhase::Completed,
+        None,
+        Some(("active", 1))
     );
+    let policy = v1::UpdatePolicy {
+        auto_check: true,
+        auto_stage: false,
+        channel: Some(v1::UpdateChannel::Stable as i32),
+        drain_grace_secs: 30,
+        manifest_url: None,
+    };
+    assert_ne!(initial.policy.as_ref(), Some(&policy));
     assert_update_command!(
         set_update_policy,
         v1::SetUpdatePolicyRequest {
             meta: meta(target(), 0),
-            policy: Some(v1::UpdatePolicy {
-                auto_check: true,
-                auto_stage: false,
-                channel: Some(v1::UpdateChannel::Stable as i32),
-                drain_grace_secs: 30,
-                manifest_url: None,
-            }),
-        }
+            policy: Some(policy.clone()),
+        },
+        v1::ReceiptPhase::Completed,
+        None,
+        Some(("policy", 2))
     );
+    assert_eq!(status().await.policy, Some(policy));
 }
 
 #[tokio::test]

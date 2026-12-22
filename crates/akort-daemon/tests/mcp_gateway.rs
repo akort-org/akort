@@ -28,8 +28,6 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 
-const COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
-
 // Unix socket paths are capped near 108 bytes and the default temp dir can exceed that.
 struct ShortDir(PathBuf);
 
@@ -569,7 +567,7 @@ async fn tools_list_over_the_socket_has_exact_counts_for_all_eleven_roles() {
         );
         counts.push(names.len());
     }
-    assert_eq!(counts, COUNTS);
+    assert_eq!(counts, common::ROLE_TOOL_COUNTS);
     rig.stop().await;
 }
 

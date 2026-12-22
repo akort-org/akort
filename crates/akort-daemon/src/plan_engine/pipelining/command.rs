@@ -42,12 +42,6 @@ pub struct MarkCodeReadyRequest {
     pub branch: Option<String>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ReconcileUpstreamRequest {
-    #[prost(message, optional, tag = "1")]
-    pub meta: Option<v1::CommandMeta>,
-}
-
 impl Command for MarkCodeReadyRequest {
     const METHOD: &'static str = "MarkCodeReadyRequest";
 
@@ -77,7 +71,7 @@ impl Command for MarkCodeReadyRequest {
     }
 }
 
-impl Command for ReconcileUpstreamRequest {
+impl Command for v1::ReconcileUpstreamRequest {
     const METHOD: &'static str = "ReconcileUpstreamRequest";
 
     fn identity(&self, env: &str) -> Result<CommandIdentity, Status> {
@@ -364,7 +358,7 @@ fn bump_vector(state: &DaemonState, node_id: &str) -> BTreeMap<String, Vec<Contr
 
 fn decide_reconcile(
     tx: &mut Tx,
-    request: &ReconcileUpstreamRequest,
+    request: &v1::ReconcileUpstreamRequest,
     admission: TipAdmission,
 ) -> Decision {
     let (node_id, node) = open_node(tx, &request.meta)?;

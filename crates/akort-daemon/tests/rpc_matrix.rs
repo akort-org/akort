@@ -507,6 +507,7 @@ async fn drive_plan(live: &Live, m: &mut Matrix) {
         list_file_locks(v1::ListFileLocksRequest::default()),
         list_contracts(v1::ListContractsRequest::default()),
         list_landing_stages(v1::ListLandingStagesRequest::default()),
+        list_node_pipelining(v1::ListNodePipeliningRequest::default()),
         get_lane_gate(node(ids::NODE_MAP_VIEW)),
         lane_inspect(node(ids::NODE_MAP_VIEW)),
         get_scope(entity(ids::AGENT_CLIENT)),
@@ -532,6 +533,7 @@ async fn drive_plan(live: &Live, m: &mut Matrix) {
         approve_design(cmd!(ApproveDesignRequest)),
         revise_design(cmd!(ReviseDesignRequest)),
         waive_design_gate(cmd!(WaiveDesignGateRequest)),
+        reconcile_upstream(cmd!(ReconcileUpstreamRequest)),
     });
 }
 
@@ -809,7 +811,7 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 14, "public services: {services:?}");
-    assert_eq!(declared.len(), 210, "public RPC count drifted");
+    assert_eq!(declared.len(), 212, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

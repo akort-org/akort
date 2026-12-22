@@ -1,9 +1,27 @@
 //! Plan list view.
 
-use super::*;
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder as _, px,
+};
+
+use super::card::{node_notes, node_status};
+use super::dag::PlanDagLayout;
+use super::labels::{plan_kind_label, plan_node_title, plan_node_title_by_id};
+use super::page::{page_body, page_scroll};
+use super::pipelining;
+use super::summary::PlanSummaryStrip;
+use super::ui_state::{
+    cached_milestones_for_session, ensure_milestones_fetched, next_compaction_milestone_id,
+    plan_ui_state,
+};
+use crate::session::{DesktopSession, ReceiptOutcome, classify_receipt};
+use crate::{components, theme, v1};
 
 pub(super) fn render_list(
     session: &DesktopSession,
+    mission_id: &str,
     dag: &PlanDagLayout,
     summary: &PlanSummaryStrip,
     bump: f32,
@@ -27,7 +45,9 @@ pub(super) fn render_list(
         let last = phase_nodes.len() - 1;
         let mut table = components::card().flex_none();
         for (index, node) in phase_nodes.into_iter().enumerate() {
-            table = table.child(list_row(session, node, index == 0, index == last, bump, cx));
+            let badges = pipelining::list_badges(mission_id, &node.id, bump, cx);
+            let row = list_row(session, node, badges, index == 0, index == last, bump, cx);
+            table = table.child(row);
         }
         rows = rows.child(
             div()
@@ -178,6 +198,7 @@ pub(super) fn render_list(
 fn list_row(
     session: &DesktopSession,
     node: &v1::PlanNode,
+    pipelining_badges: Option<AnyElement>,
     first: bool,
     last: bool,
     bump: f32,
@@ -223,7 +244,7 @@ fn list_row(
         .hover(|s| s.bg(theme::RAISED))
         .cursor_pointer()
         .on_click(cx.listener(move |session, _, _, cx| {
-            plan_ui_state().lock().selected_lane_id = Some(row_node_id.clone());
+            plan_ui_state().lock().select_node(&row_node_id);
             session.open_agent_inline_by_id(&owner_id, cx);
         }))
         .child(
@@ -252,5 +273,6 @@ fn list_row(
         )
         .child(components::text(small, theme::MUTED, owner_name).flex_none())
         .children(adopt_btn)
+        .children(pipelining_badges)
         .child(node_status(session, node).pill(bump).flex_none())
 }
