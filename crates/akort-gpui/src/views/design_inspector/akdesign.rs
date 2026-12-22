@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gpui::{App, Context, RenderImage};
 
 use super::model::{self, DesignDocument};
-use super::state::{DesignInspectorUiState, canonical_expected_sha256};
+use super::state::{ArtifactFetchState, DesignInspectorUiState, canonical_expected_sha256};
 use super::steer::collect_artifact_bytes;
 use crate::session::DesktopSession;
 use crate::v1::{self, RenderDesignPreviewRequest, RenderDesignPreviewResponse};
@@ -390,6 +390,9 @@ fn start_load(
         ui.akdesign_generation = ui.akdesign_generation.wrapping_add(1);
         // Bump fetch_generation so stale gate fetches and cached layer trees cannot collide.
         ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
+        if matches!(ui.fetch_state, ArtifactFetchState::Loading { .. }) {
+            ui.fetch_state = ArtifactFetchState::Idle;
+        }
         reset_selection(ui);
         let g = ui.akdesign_generation;
         ui.akdesign_target = target_override;

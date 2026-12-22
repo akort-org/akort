@@ -2,6 +2,22 @@
 
 use super::*;
 
+pub(super) const SENDING: &str = "Sending your note";
+
+/// A note on its way to the agent; it stays in the composer until the backend accepts it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendingPin {
+    generation: u64,
+    mode: steer::PinDispatchMode,
+    pin: PendingPin,
+}
+
+impl SendingPin {
+    pub(super) fn artifact_mut(&mut self) -> &mut ArtifactCacheKey {
+        &mut self.pin.artifact
+    }
+}
+
 /// The Inspect / Add note switch above the canvas.
 pub(super) fn render_mode_switch(cx: &mut Context<DesktopSession>) -> gpui::Div {
     let pin_mode = cx.default_global::<DesignInspectorUiState>().pin_mode;
@@ -23,10 +39,105 @@ pub(super) fn render_mode_switch(cx: &mut Context<DesktopSession>) -> gpui::Div 
     ])
 }
 
+/// Sends the placed note about exactly the revision it was placed on.
+pub fn trigger_pin_note(
+    session: &mut DesktopSession,
+    note: &str,
+    cx: &mut Context<DesktopSession>,
+) -> Result<steer::PinDispatchMode, &'static str> {
+    if let Some(reason) = review::pin_block(session, cx) {
+        return Err(reason);
+    }
+    let placed = cx
+        .default_global::<DesignInspectorUiState>()
+        .pending_pin
+        .clone()
+        .ok_or("Place the note first")?;
+    let pin = placed.clone();
+    let payload = steer::DesignPin {
+        node_id: pin.artifact.node_id,
+        artifact_id: pin.artifact.artifact_id,
+        artifact_revision: pin.artifact.revision,
+        content_digest: pin.artifact.content_digest,
+        artboard_id: pin.artboard_id,
+        layer_id: pin.layer_id,
+        layer_kind: pin.layer_kind,
+        x: pin.x,
+        y: pin.y,
+        layer_bounds: pin.layer_bounds,
+        note: note.to_owned(),
+    };
+    let generation = {
+        let ui = cx.default_global::<DesignInspectorUiState>();
+        ui.pin_generation = ui.pin_generation.wrapping_add(1);
+        ui.pin_generation
+    };
+    let sent_note = note.to_owned();
+    let mode = steer::dispatch_pin_steer(session, &payload, cx, move |session, result, cx| {
+        finish_pin(session, generation, &sent_note, result, cx);
+    })?;
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    ui.sending_pin = Some(SendingPin {
+        generation,
+        mode,
+        pin: placed,
+    });
+    ui.last_status = Some(SENDING.to_owned());
+    Ok(mode)
+}
+
+/// Only an accepted note leaves the composer; a refused one stays placed and written.
+fn finish_pin(
+    session: &mut DesktopSession,
+    generation: u64,
+    note: &str,
+    result: Result<(), String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    let sent = ui
+        .sending_pin
+        .take_if(|sending| sending.generation == generation);
+    match (result, sent) {
+        (Ok(()), None) => {}
+        (Ok(()), Some(sent)) => {
+            ui.pending_pin.take_if(|pin| *pin == sent.pin);
+            ui.last_status = Some(match sent.mode {
+                steer::PinDispatchMode::SteerActiveTurn => "Note sent to the agent".to_owned(),
+                steer::PinDispatchMode::QueueMessage => "Note queued for the agent".to_owned(),
+            });
+            let input = pin_input(cx);
+            if input.read(cx).text() == note {
+                input.update(cx, |input, cx| input.clear(cx));
+            }
+        }
+        (Err(message), Some(sent)) => {
+            if ui.pending_pin.is_none() {
+                ui.pending_pin = Some(sent.pin);
+                ui.pin_mode = true;
+            }
+            ui.last_status = Some(format!("Your note was not sent. {message}"));
+            session.push_error_toast("Your note was not sent", Some(message.into()), cx);
+        }
+        (Err(message), None) => {
+            let detail = format!("{message}\n{note}");
+            session.push_error_toast("Your note was not sent", Some(detail.into()), cx);
+        }
+    }
+}
+
+fn pin_input(cx: &mut Context<DesktopSession>) -> gpui::Entity<TextInput> {
+    ensure_design_input(
+        PIN_INPUT_KEY,
+        "What should the agent change here?",
+        true,
+        cx,
+    )
+}
+
 /// The note bar under the canvas, shown only in pin mode.
 pub(super) fn render_pin_composer(
-    node_id: &str,
-    artifact: &v1::DesignArtifact,
+    session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
@@ -37,71 +148,32 @@ pub(super) fn render_pin_composer(
         }
         ui.pending_pin.clone()
     };
-    let input = ensure_design_input(
-        PIN_INPUT_KEY,
-        "What should the agent change here?",
-        true,
-        cx,
-    );
+    let input = pin_input(cx);
+    let blocked = review::pin_block(session, cx);
     let place = match &pending_pin {
         None => "Click the design to place your note".to_owned(),
+        Some(pin) if review::newer_design(session, &pin.artifact).is_some() => format!(
+            "Placed on version {}. Place it again on the latest version",
+            pin.artifact.revision
+        ),
         Some(pin) => match pin.layer_id.as_deref() {
             Some(layer) => format!("Note on {layer}"),
             None => "Note on the whole artboard".to_owned(),
         },
     };
-    let send_node = node_id.to_owned();
-    let send_artifact = artifact.clone();
-    let send_pin = pending_pin.clone();
     let send_input = input.clone();
-    let can_send = pending_pin.is_some();
-    let send_button = if can_send {
-        components::primary_button("design-pin-send", "Send note").on_click(cx.listener(
+    let send_button = match blocked {
+        Some(reason) => components::disabled_cta("design-pin-send", "Send note", reason),
+        None => components::primary_button("design-pin-send", "Send note").on_click(cx.listener(
             move |s, _: &ClickEvent, _, cx| {
-                let Some(pin) = send_pin.as_ref() else {
-                    return;
-                };
-                let payload = steer::DesignPin {
-                    node_id: send_node.clone(),
-                    artifact_id: send_artifact
-                        .r#ref
-                        .as_ref()
-                        .map(|r| r.id.clone())
-                        .unwrap_or_else(|| format!("{send_node}@{}", send_artifact.revision)),
-                    artifact_revision: send_artifact.revision,
-                    content_digest: send_artifact.content_digest.clone(),
-                    artboard_id: pin.artboard_id.clone(),
-                    layer_id: pin.layer_id.clone(),
-                    layer_kind: pin.layer_kind,
-                    x: pin.x,
-                    y: pin.y,
-                    layer_bounds: pin.layer_bounds,
-                    note: send_input.read(cx).text().to_owned(),
-                };
-                match steer::dispatch_pin_steer(s, &payload, cx) {
-                    Ok(mode) => {
-                        let ui = cx.default_global::<DesignInspectorUiState>();
-                        ui.pending_pin = None;
-                        ui.last_status = Some(match mode {
-                            steer::PinDispatchMode::SteerActiveTurn => {
-                                "Note sent to the agent".to_owned()
-                            }
-                            steer::PinDispatchMode::QueueMessage => {
-                                "Note queued for the agent".to_owned()
-                            }
-                        });
-                        send_input.update(cx, |input, cx| input.clear(cx));
-                    }
-                    Err(message) => {
-                        cx.default_global::<DesignInspectorUiState>().last_status =
-                            Some(message.to_owned());
-                    }
+                let note = send_input.read(cx).text().to_owned();
+                if let Err(message) = trigger_pin_note(s, &note, cx) {
+                    cx.default_global::<DesignInspectorUiState>().last_status =
+                        Some(message.to_owned());
                 }
                 cx.notify();
             },
-        ))
-    } else {
-        components::disabled_cta("design-pin-send", "Send note", "Place the note first")
+        )),
     };
     Some(
         col(8.0)

@@ -37,17 +37,13 @@ fn sync_layer_list_state(ui: &mut DesignInspectorUiState, key: String, count: us
 
 fn select_layer_row(
     weak: &gpui::WeakEntity<DesktopSession>,
-    layer_id: String,
-    pin: PendingPin,
+    row: &FlatLayerRow,
+    artifact: Option<&ArtifactCacheKey>,
     cx: &mut App,
 ) {
     let _ = weak.update(cx, |_, cx| {
         let ui = cx.default_global::<DesignInspectorUiState>();
-        ui.selected_layer_id = Some(layer_id.clone());
-        if ui.pin_mode {
-            ui.pending_pin = Some(pin.clone());
-        }
-        ui.last_status = None;
+        state::select_layer(ui, row, Some(row.id.clone()), artifact);
         cx.notify();
     });
 }
@@ -66,6 +62,7 @@ fn render_layer_row(
     row: &FlatLayerRow,
     selected: bool,
     hovered: bool,
+    artifact: Option<&ArtifactCacheKey>,
     weak: &gpui::WeakEntity<DesktopSession>,
     bump: f32,
 ) -> AnyElement {
@@ -119,7 +116,7 @@ fn render_layer_row(
 
     let weak_row = weak.clone();
     let weak_hover = weak.clone();
-    let pin_for_click = state::pending_pin_for_row(row);
+    let (clicked, artifact) = (row.clone(), artifact.cloned());
     let row = div()
         .id(SharedString::from(format!("design-layer-{row_id}")))
         .flex()
@@ -172,7 +169,7 @@ fn render_layer_row(
             });
         })
         .on_click(move |_: &ClickEvent, _, cx: &mut App| {
-            select_layer_row(&weak_row, row_id.clone(), pin_for_click.clone(), cx);
+            select_layer_row(&weak_row, &clicked, artifact.as_ref(), cx);
         });
     row.into_any_element()
 }
@@ -182,6 +179,7 @@ pub(super) fn render_layer_card(
     doc: &DesignDocument,
     artboard_id: &str,
     flat: &Arc<FlatLayerList>,
+    artifact: Option<&ArtifactCacheKey>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -197,7 +195,7 @@ pub(super) fn render_layer_card(
             .into_any_element();
     }
     let hidden = flat.truncated + doc.truncated_layers;
-    let (rows, weak) = (Arc::clone(flat), cx.weak_entity());
+    let (rows, weak, artifact) = (Arc::clone(flat), cx.weak_entity(), artifact.cloned());
     let height = (count as f32 * LAYER_ROW_H).min(LAYER_LIST_MAX_H);
     card.child(
         div().h(px(height)).w_full().child(
@@ -207,7 +205,7 @@ pub(super) fn render_layer_card(
                 };
                 let selected = selected_id.as_deref() == Some(row.id.as_str());
                 let hovered = hovered_id.as_deref() == Some(row.id.as_str());
-                render_layer_row(row, selected, hovered, &weak, bump)
+                render_layer_row(row, selected, hovered, artifact.as_ref(), &weak, bump)
             })
             .size_full(),
         ),

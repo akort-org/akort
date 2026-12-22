@@ -12,21 +12,24 @@ use gpui::{
 
 use super::model::{Bounds, DesignDocument, FlatLayerRow, LayerKind, parse_hex_color};
 use super::redline::{compute_redlines, hit_test_layer};
-use super::state::{DesignInspectorUiState, cached_canvas_layers, pending_pin_for_row};
+use super::state::{ArtifactCacheKey, DesignInspectorUiState, cached_canvas_layers, select_layer};
 use crate::components;
+use crate::perf::Camera;
 use crate::session::DesktopSession;
 use crate::theme;
+use crate::views::tree;
 
 const PREVIEW_PAD: f32 = 16.0;
-const DOT_PITCH: f32 = 20.0;
 const ZOOM_MIN: f64 = 0.1;
 const ZOOM_MAX: f64 = 4.0;
 const ZOOM_STEP: f64 = 1.25;
+const ZOOM_BELOW_FIT: f64 = 0.25;
 
 #[derive(Default)]
 struct CanvasViewportState {
     bounds: Option<GpuiBounds<Pixels>>,
     fit: Option<CanvasFit>,
+    fitted_scale: Option<f64>,
 }
 
 impl gpui::Global for CanvasViewportState {}
@@ -65,6 +68,12 @@ fn clamp_pan(artboard: Bounds, viewport: (f32, f32), scale: f64, pan: (f64, f64)
     (pan.0.clamp(-x, x), pan.1.clamp(-y, y))
 }
 
+fn fitted_scale(artboard: Bounds, viewport: (f32, f32)) -> f64 {
+    fit_artboard(artboard, viewport.0, viewport.1)
+        .scale
+        .min(1.0)
+}
+
 /// The artboard fitted to the viewport (never enlarged), or at an explicit zoom and pan.
 pub fn view_artboard(
     artboard: Bounds,
@@ -72,11 +81,7 @@ pub fn view_artboard(
     zoom: Option<f64>,
     pan: (f64, f64),
 ) -> CanvasFit {
-    let scale = zoom.unwrap_or_else(|| {
-        fit_artboard(artboard, viewport.0, viewport.1)
-            .scale
-            .min(1.0)
-    });
+    let scale = zoom.unwrap_or_else(|| fitted_scale(artboard, viewport));
     let pan = clamp_pan(artboard, viewport, scale, pan);
     let centre = |room: f32, at: f64, extent: f64, pan: f64| {
         (f64::from(room) - extent.max(1.0) * scale) / 2.0 - at * scale + pan
@@ -286,23 +291,6 @@ pub(super) fn redline_target<'a>(
         .find(|row| row.kind == LayerKind::Artboard && row.artboard_id == selected.artboard_id)
 }
 
-fn paint_dots(window: &mut Window, bounds: GpuiBounds<Pixels>) {
-    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    let mut y = DOT_PITCH / 2.0;
-    while y < h {
-        let mut x = DOT_PITCH / 2.0;
-        while x < w {
-            let at = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
-            window.paint_quad(fill(
-                GpuiBounds::new(at, size(px(1.5), px(1.5))),
-                theme::DOTS,
-            ));
-            x += DOT_PITCH;
-        }
-        y += DOT_PITCH;
-    }
-}
-
 /// The dotted stage; `paint` draws in artboard space through the fit it receives.
 fn render_stage(
     id: &'static str,
@@ -322,10 +310,11 @@ fn render_stage(
             let viewport = cx.default_global::<CanvasViewportState>();
             viewport.bounds = Some(bounds);
             viewport.fit = Some(fit);
+            viewport.fitted_scale = Some(fitted_scale(artboard, room));
             fit
         },
         move |bounds, fit, window, cx| {
-            paint_dots(window, bounds);
+            tree::paint_dot_grid(bounds, Camera::default(), window);
             let origin = (f64::from(bounds.origin.x), f64::from(bounds.origin.y));
             paint(window, cx, &fit, origin);
         },
@@ -378,14 +367,28 @@ fn pan_by(artboard: Bounds, dx: f64, dy: f64, cx: &mut Context<DesktopSession>) 
     }
 }
 
+/// The scale after one zoom step; zooming out never enlarges, however small the fitted scale is.
+fn stepped_zoom(from: f64, factor: f64, fitted: f64) -> f64 {
+    let min = ZOOM_MIN.min(fitted * ZOOM_BELOW_FIT).min(from);
+    (from * factor).clamp(min, ZOOM_MAX.max(from))
+}
+
+fn zoom_step(factor: f64, cx: &App) -> (f64, f64) {
+    let viewport = cx.try_global::<CanvasViewportState>();
+    let fitted = viewport.and_then(|v| v.fitted_scale).unwrap_or(1.0);
+    let from = cx
+        .try_global::<DesignInspectorUiState>()
+        .and_then(|ui| ui.canvas_zoom)
+        .unwrap_or(fitted);
+    (from, stepped_zoom(from, factor, fitted))
+}
+
 fn zoom_by(factor: f64, cx: &mut Context<DesktopSession>) {
-    let fitted = cx
-        .try_global::<CanvasViewportState>()
-        .and_then(|v| v.fit)
-        .map_or(1.0, |fit| fit.scale);
+    let (from, to) = zoom_step(factor, cx);
+    if from == to {
+        return;
+    }
     let ui = cx.default_global::<DesignInspectorUiState>();
-    let from = ui.canvas_zoom.unwrap_or(fitted);
-    let to = (from * factor).clamp(ZOOM_MIN, ZOOM_MAX);
     ui.canvas_zoom = Some(to);
     ui.canvas_pan = (ui.canvas_pan.0 * to / from, ui.canvas_pan.1 * to / from);
     cx.notify();
@@ -397,6 +400,7 @@ pub(super) fn render_zoom_control(bump: f32, cx: &mut Context<DesktopSession>) -
     let label = zoom.map_or_else(|| "Fit".to_owned(), |z| format!("{:.0}%", z * 100.0));
     let step = |id: &'static str, icon: &'static str, tip: &'static str, factor: f64| {
         components::icon_button(id, icon, false)
+            .debug_selector(move || id.to_owned())
             .tooltip(components::text_tooltip(tip))
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| zoom_by(factor, cx)))
     };
@@ -464,6 +468,7 @@ pub(super) fn render_image_canvas(
 
 pub fn render_canvas(
     doc: &Arc<DesignDocument>,
+    artifact: &ArtifactCacheKey,
     artboard_id: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -486,7 +491,9 @@ pub fn render_canvas(
             ui.selected_layer_id.clone(),
             ui.hovered_layer_id.clone(),
             ui.pin_mode,
-            ui.pending_pin.clone(),
+            ui.pending_pin
+                .clone()
+                .filter(|pin| pin.artifact == *artifact),
         )
     };
     let flat = cached_canvas_layers(doc, &artboard.id, cx);
@@ -534,6 +541,7 @@ pub fn render_canvas(
     );
 
     let (down_flat, move_flat) = (Arc::clone(&flat), flat);
+    let artifact = artifact.clone();
     let (down_board, move_board) = (artboard.id.clone(), artboard.id.clone());
     stage
         .when(pin_mode, |el| el.cursor(CursorStyle::Crosshair))
@@ -541,7 +549,7 @@ pub fn render_canvas(
             MouseButton::Left,
             cx.listener(move |_, event: &MouseDownEvent, _, cx| {
                 let at = event.position;
-                handle_canvas_pointer(&down_flat.rows, &down_board, at.x, at.y, cx);
+                handle_canvas_pointer(&down_flat.rows, &down_board, &artifact, at.x, at.y, cx);
             }),
         )
         .on_mouse_move(cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
@@ -569,6 +577,7 @@ fn canvas_point_to_artboard(cx: &App, screen_x: Pixels, screen_y: Pixels) -> Opt
 fn handle_canvas_pointer(
     rows: &[FlatLayerRow],
     artboard_id: &str,
+    artifact: &ArtifactCacheKey,
     screen_x: Pixels,
     screen_y: Pixels,
     cx: &mut Context<DesktopSession>,
@@ -585,17 +594,9 @@ fn handle_canvas_pointer(
     let Some(row) = hit else {
         return;
     };
+    let selected = (row.kind != LayerKind::Artboard).then(|| row.id.clone());
     let ui = cx.default_global::<DesignInspectorUiState>();
-    let pin_mode = ui.pin_mode;
-    if row.kind == LayerKind::Artboard {
-        ui.selected_layer_id = None;
-    } else {
-        ui.selected_layer_id = Some(row.id.clone());
-    }
-    if pin_mode {
-        ui.pending_pin = Some(pending_pin_for_row(row));
-    }
-    ui.last_status = None;
+    select_layer(ui, row, selected, Some(artifact));
     cx.notify();
 }
 
@@ -697,5 +698,21 @@ mod tests {
         assert_eq!(zoomed.offset_y, 16.0);
         let (ax, ay) = zoomed.screen_to_artboard(16.0, 16.0, (0.0, 0.0));
         assert_eq!((ax, ay), (0.0, 0.0));
+    }
+
+    #[test]
+    fn zooming_out_never_enlarges_even_below_the_usual_minimum() {
+        for fitted in [0.01, 0.05, 0.1, 0.5, 1.0] {
+            let mut scale = fitted;
+            for _ in 0..40 {
+                let next = stepped_zoom(scale, 1.0 / ZOOM_STEP, fitted);
+                assert!(next <= scale, "{scale} grew to {next} from fit {fitted}");
+                scale = next;
+            }
+            assert!(scale < fitted, "fit {fitted} could not be zoomed out");
+            assert!(stepped_zoom(scale, ZOOM_STEP, fitted) > scale);
+        }
+        assert_eq!(stepped_zoom(ZOOM_MAX, ZOOM_STEP, 1.0), ZOOM_MAX);
+        assert_eq!(stepped_zoom(0.01, 1.0 / ZOOM_STEP, 1.0), 0.01);
     }
 }

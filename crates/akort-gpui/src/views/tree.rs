@@ -2445,7 +2445,7 @@ fn render_canvas(
     stage.into_any_element()
 }
 
-fn paint_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Window) {
+pub(crate) fn paint_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Window) {
     let step = (DOT_PITCH * camera.zoom).max(DOT_PITCH);
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);

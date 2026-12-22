@@ -121,7 +121,7 @@ const TABS: [TabCase; 8] = [
         tab: "design-tab-Design",
         demo_text: &[],
         local_buttons: &[],
-        live_text: "No design gates yet",
+        live_text: "No designs to review yet",
     },
 ];
 

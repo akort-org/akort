@@ -38,6 +38,9 @@ pub enum PreviewReply {
 
 #[derive(Default)]
 pub struct InterceptState {
+    /// Every client method a surface reached, in order.
+    pub all_calls: Mutex<Vec<&'static str>>,
+    pub docs: Mutex<Vec<(v1::DocMeta, String)>>,
     pub call_log: Mutex<Vec<&'static str>>,
     pub preview_reqs: Mutex<Vec<v1::RenderDesignPreviewRequest>>,
     pub preview_replies: Mutex<VecDeque<PreviewReply>>,
@@ -95,9 +98,27 @@ impl InterceptClient {
 macro_rules! delegate_client {
     ($( $method:ident ( $req:ident ) -> $resp:ident ; )*) => {
         impl AkortClient for InterceptClient {
-            $( fn $method(&self, r: v1::$req) -> Rpc<v1::$resp> { self.inner.$method(r) } )*
+            $( fn $method(&self, r: v1::$req) -> Rpc<v1::$resp> {
+                self.state.all_calls.lock().push(stringify!($method));
+                self.inner.$method(r)
+            } )*
+            fn docs_index(&self, _req: v1::DocsIndexRequest) -> Rpc<v1::DocsIndexResponse> {
+                self.state.all_calls.lock().push("docs_index");
+                let rows = self.state.docs.lock().iter().map(|(meta, _)| meta.clone()).collect();
+                Box::pin(async move { Ok(v1::DocsIndexResponse { rows, ..Default::default() }) })
+            }
+            fn docs_read(&self, req: v1::DocsReadRequest) -> Rpc<v1::DocsReadResponse> {
+                self.state.all_calls.lock().push("docs_read");
+                let found = self.state.docs.lock().iter().find(|(meta, _)| meta.id == req.doc_id).cloned();
+                Box::pin(async move {
+                    let (meta, body) = found.ok_or_else(|| ClientError::NotFound("doc".into()))?;
+                    let content = Some(v1::docs_read_response::Content::Body(body));
+                    Ok(v1::DocsReadResponse { meta: Some(meta), content })
+                })
+            }
             fn sync_events(&self, out: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> { self.inner.sync_events(out) }
             fn render_design_preview(&self, req: v1::RenderDesignPreviewRequest) -> Rpc<v1::RenderDesignPreviewResponse> {
+                self.state.all_calls.lock().push("render_design_preview");
                 self.state.call_log.lock().push("render_design_preview");
                 self.state.preview_reqs.lock().push(req);
                 let reply = self.state.preview_replies.lock().pop_front();
@@ -112,6 +133,7 @@ macro_rules! delegate_client {
                 })
             }
             fn fetch_artifact(&self, req: v1::FetchArtifactRequest) -> Rpc<ArtifactStream> {
+                self.state.all_calls.lock().push("fetch_artifact");
                 self.state.call_log.lock().push("fetch_artifact");
                 let expected = req.expected_sha256.clone();
                 self.state.artifact_reqs.lock().push(req);

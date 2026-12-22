@@ -7,10 +7,13 @@ use akort_client::StoreSnapshot;
 use gpui::{App, Context, Global, ListState, Subscription};
 
 use super::akdesign::{AkDesignPreviewState, AkDesignSource};
+use super::decision::PendingDecision;
 use super::model::{
     self, Bounds, DesignDocument, FlatLayerList, FlatLayerRow, LayerKind,
     MAX_INSPECTOR_ARTIFACT_BYTES, MAX_INSPECTOR_LAYERS, flatten_layer_tree, parse_design_document,
 };
+use super::pin::SendingPin;
+use super::review::{DisplayedDesign, is_loaded};
 use super::steer::collect_artifact_bytes;
 use crate::session::DesktopSession;
 use crate::text_input;
@@ -70,6 +73,8 @@ pub enum GateFeedbackMode {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingPin {
+    /// The revision the pin was placed on.
+    pub artifact: ArtifactCacheKey,
     pub artboard_id: String,
     pub layer_id: Option<String>,
     pub layer_kind: Option<LayerKind>,
@@ -90,8 +95,15 @@ pub struct DesignInspectorUiState {
     pub canvas_pan: (f64, f64),
     pub pin_mode: bool,
     pub pending_pin: Option<PendingPin>,
+    /// The note the backend has not answered yet.
+    pub sending_pin: Option<SendingPin>,
+    pub pin_generation: u64,
+    pub displayed: Option<DisplayedDesign>,
     pub feedback_mode: Option<GateFeedbackMode>,
-    pub last_feedback_mode: Option<GateFeedbackMode>,
+    /// The revision the written change request is about.
+    pub feedback_artifact: Option<ArtifactCacheKey>,
+    pub pending_decision: Option<PendingDecision>,
+    pub decision_generation: u64,
     pub fetch_state: ArtifactFetchState,
     pub fetch_generation: u64,
     pub cached_tree_flat: Option<((u64, String, u64), Arc<FlatLayerList>)>,
@@ -120,8 +132,13 @@ impl Default for DesignInspectorUiState {
             canvas_pan: (0.0, 0.0),
             pin_mode: false,
             pending_pin: None,
+            sending_pin: None,
+            pin_generation: 0,
+            displayed: None,
             feedback_mode: None,
-            last_feedback_mode: None,
+            feedback_artifact: None,
+            pending_decision: None,
+            decision_generation: 0,
             fetch_state: ArtifactFetchState::Idle,
             fetch_generation: 0,
             cached_tree_flat: None,
@@ -157,26 +174,36 @@ pub fn canonical_expected_sha256(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
-pub fn pending_pin_for_row(row: &FlatLayerRow) -> PendingPin {
-    if row.kind == LayerKind::Artboard {
-        PendingPin {
-            artboard_id: row.artboard_id.clone(),
-            layer_id: None,
-            layer_kind: None,
-            x: row.bounds.center_x(),
-            y: row.bounds.center_y(),
-            layer_bounds: Some(row.bounds),
-        }
-    } else {
-        PendingPin {
-            artboard_id: row.artboard_id.clone(),
-            layer_id: Some(row.id.clone()),
-            layer_kind: Some(row.kind),
-            x: row.bounds.center_x(),
-            y: row.bounds.center_y(),
-            layer_bounds: Some(row.bounds),
-        }
+pub fn pending_pin_for_row(row: &FlatLayerRow, artifact: &ArtifactCacheKey) -> PendingPin {
+    let layer = row.kind != LayerKind::Artboard;
+    PendingPin {
+        artifact: artifact.clone(),
+        artboard_id: row.artboard_id.clone(),
+        layer_id: layer.then(|| row.id.clone()),
+        layer_kind: layer.then_some(row.kind),
+        x: row.bounds.center_x(),
+        y: row.bounds.center_y(),
+        layer_bounds: Some(row.bounds),
     }
+}
+
+/// Selects a layer of the design in `artifact`, or of a standalone preview when `None`; a pin needs a design under review.
+pub(super) fn select_layer(
+    ui: &mut DesignInspectorUiState,
+    row: &FlatLayerRow,
+    selected: Option<String>,
+    artifact: Option<&ArtifactCacheKey>,
+) {
+    if artifact.is_some_and(|key| !is_loaded(ui, key)) {
+        return;
+    }
+    ui.selected_layer_id = selected;
+    if ui.pin_mode
+        && let Some(key) = artifact
+    {
+        ui.pending_pin = Some(pending_pin_for_row(row, key));
+    }
+    ui.last_status = None;
 }
 
 fn node_is_known(snapshot: &StoreSnapshot, node_id: &str) -> bool {
@@ -268,6 +295,8 @@ pub fn ensure_artifact_loaded(
         }
         ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
         ui.fetch_state = ArtifactFetchState::Loading { key: key.clone() };
+        ui.selected_layer_id = None;
+        ui.hovered_layer_id = None;
         ui.last_status = None;
         ui.fetch_generation
     };
@@ -312,7 +341,14 @@ pub fn retry_artifact_fetch(
         ui.cached_tree_flat = None;
         ui.cached_canvas_flat = None;
     }
-    if let Some(artifact) = active_design_artifact(session, node_id).cloned() {
+    let displayed = cx
+        .default_global::<DesignInspectorUiState>()
+        .displayed
+        .as_ref()
+        .filter(|shown| shown.key.node_id == node_id)
+        .map(|shown| shown.artifact.clone());
+    if let Some(artifact) = displayed.or_else(|| active_design_artifact(session, node_id).cloned())
+    {
         ensure_artifact_loaded(session, node_id, &artifact, cx);
     }
 }
@@ -402,101 +438,6 @@ fn apply_fetch_outcome(
     }
 }
 
-fn structural_revision(session: &DesktopSession, node_id: &str) -> u64 {
-    session
-        .snapshot
-        .plan_nodes
-        .get(node_id)
-        .map_or(0, |node| node.structural_revision)
-}
-
-pub fn trigger_approve(
-    session: &mut DesktopSession,
-    node_id: &str,
-    cx: &mut Context<DesktopSession>,
-) -> Result<(), &'static str> {
-    let structural = structural_revision(session, node_id);
-    let artifact =
-        active_design_artifact(session, node_id).ok_or("no design artifact attached to node")?;
-    if artifact.content_digest.is_empty() {
-        return Err("design artifact has no content digest");
-    }
-    if artifact.revision == 0 {
-        return Err("design artifact revision is missing");
-    }
-    let revision = artifact.revision;
-    let content_digest = artifact.content_digest.clone();
-    session.approve_design(node_id, structural, revision, &content_digest, cx);
-    Ok(())
-}
-
-pub fn trigger_revise(
-    session: &mut DesktopSession,
-    node_id: &str,
-    feedback: &str,
-    cx: &mut Context<DesktopSession>,
-) -> Result<(), &'static str> {
-    let feedback = feedback.trim();
-    if feedback.is_empty() {
-        return Err("revise feedback is required");
-    }
-    let structural = structural_revision(session, node_id);
-    let revision = active_design_artifact(session, node_id)
-        .map(|artifact| artifact.revision)
-        .or_else(|| {
-            session
-                .design_gate(node_id)
-                .and_then(|gate| gate.artifact.as_ref())
-                .map(|artifact| artifact.revision)
-        })
-        .filter(|revision| *revision > 0)
-        .ok_or("no design artifact revision to revise")?;
-    session.revise_design(node_id, structural, revision, feedback, cx);
-    Ok(())
-}
-
-pub fn trigger_waive(
-    session: &mut DesktopSession,
-    node_id: &str,
-    reason: &str,
-    cx: &mut Context<DesktopSession>,
-) -> Result<(), &'static str> {
-    let reason = reason.trim();
-    if reason.is_empty() {
-        return Err("waiver reason is required");
-    }
-    let structural = structural_revision(session, node_id);
-    session.waive_design(node_id, structural, reason, cx);
-    Ok(())
-}
-
-pub fn trigger_revoke_waiver(
-    session: &mut DesktopSession,
-    node_id: &str,
-    reason: &str,
-    cx: &mut Context<DesktopSession>,
-) -> Result<(), &'static str> {
-    let reason = reason.trim();
-    if reason.is_empty() {
-        return Err("revocation reason is required");
-    }
-    let gate = session
-        .design_gate(node_id)
-        .ok_or("no design gate cached for node")?;
-    if gate.state != Some(v1::DesignGateState::Waived as i32) {
-        return Err("design gate is not waived");
-    }
-    let waiver_revision = gate
-        .artifact
-        .as_ref()
-        .map(|artifact| artifact.revision)
-        .filter(|revision| *revision > 0)
-        .ok_or("waiver revision is missing")?;
-    let structural = structural_revision(session, node_id);
-    session.revoke_design_waiver(node_id, structural, waiver_revision, reason, cx);
-    Ok(())
-}
-
 fn reset_node_fields(ui: &mut DesignInspectorUiState) {
     ui.selected_artboard_id = None;
     ui.selected_layer_id = None;
@@ -507,8 +448,11 @@ fn reset_node_fields(ui: &mut DesignInspectorUiState) {
     ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
     ui.pin_mode = false;
     ui.pending_pin = None;
+    ui.sending_pin = None;
+    ui.displayed = None;
     ui.feedback_mode = None;
-    ui.last_feedback_mode = None;
+    ui.feedback_artifact = None;
+    ui.pending_decision = None;
     ui.fetch_state = ArtifactFetchState::Idle;
     ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
     ui.cached_tree_flat = None;
@@ -575,7 +519,10 @@ pub fn reset_ui_state(cx: &mut Context<DesktopSession>) {
     let ui = cx.default_global::<DesignInspectorUiState>();
     let generation = ui.fetch_generation.wrapping_add(1);
     let akdesign_generation = ui.akdesign_generation.wrapping_add(1);
+    let (decision_generation, pin_generation) = (ui.decision_generation, ui.pin_generation);
     *ui = DesignInspectorUiState {
+        decision_generation,
+        pin_generation,
         fetch_generation: generation,
         akdesign_generation,
         ..DesignInspectorUiState::default()
@@ -826,78 +773,43 @@ mod tests {
         store.close();
     }
 
-    #[gpui::test]
-    fn trigger_guards_reject_empty_inputs_and_waived_reverse(cx: &mut TestAppContext) {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime"),
-        );
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let store = akort_client::AkortStore::new(
-                connected.client,
-                akort_client::DeviceScope {
-                    environment_id: akort_client::shadow::atlas::ENV_LOCAL.to_owned(),
-                    principal_id: "owner-test".to_owned(),
-                    device_id: "desktop-local".to_owned(),
-                },
-            );
-            let mission_id = bootstrap_store(&store).await.expect("bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        let session = cx.new(|cx| {
-            DesktopSession::new(
-                rt.clone(),
-                store.clone(),
-                shadow,
-                "Shadow",
-                mission_id,
-                false,
-                cx,
-            )
-        });
-        session.update(cx, |s, cx| {
-            assert_eq!(
-                trigger_approve(s, NODE_MAP_VIEW, cx),
-                Err("no design artifact attached to node")
-            );
-            assert_eq!(
-                trigger_revise(s, NODE_MAP_VIEW, "  ", cx),
-                Err("revise feedback is required")
-            );
-            assert_eq!(
-                trigger_waive(s, NODE_MAP_VIEW, " ", cx),
-                Err("waiver reason is required")
-            );
-            assert_eq!(
-                trigger_revoke_waiver(s, NODE_MAP_VIEW, "why", cx),
-                Err("no design gate cached for node")
-            );
-            s.snapshot = Arc::new(akort_client::StoreSnapshot {
-                design_gates: Arc::new(
-                    [(
-                        NODE_MAP_VIEW.to_owned(),
-                        v1::DesignGate {
-                            state: Some(v1::DesignGateState::Pending as i32),
-                            artifact: Some(v1::DesignArtifact {
-                                revision: 2,
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                ),
-                ..(*s.snapshot).clone()
-            });
-            assert_eq!(
-                trigger_revoke_waiver(s, NODE_MAP_VIEW, "why", cx),
-                Err("design gate is not waived")
-            );
-        });
-        store.close();
+    fn one_layer_design() -> Arc<DesignDocument> {
+        let doc = parse_design_document(
+            br#"{"schema_version":1,"artboards":[{"id":"b","width":10,"height":10,"children":[{"type":"rect","id":"title","width":5,"height":5}]}]}"#,
+        )
+        .expect("parses");
+        Arc::new(doc)
+    }
+
+    #[test]
+    fn a_layer_click_only_counts_for_the_design_it_was_made_on() {
+        let doc = one_layer_design();
+        let flat = flatten_layer_tree(&doc, Some("b"), &BTreeSet::new(), 10);
+        let row = flat.rows.last().expect("layer row").clone();
+        let select = |ui: &mut DesignInspectorUiState, key: Option<&ArtifactCacheKey>| {
+            select_layer(ui, &row, Some(row.id.clone()), key);
+        };
+        let first = ArtifactCacheKey::new("node-1", &external_artifact("node-1"));
+        let second = ArtifactCacheKey {
+            revision: 4,
+            ..first.clone()
+        };
+        let mut ui = DesignInspectorUiState {
+            pin_mode: true,
+            fetch_state: ArtifactFetchState::Loaded {
+                key: second.clone(),
+                doc,
+            },
+            ..Default::default()
+        };
+        select(&mut ui, Some(&first));
+        assert_eq!((&ui.selected_layer_id, &ui.pending_pin), (&None, &None));
+
+        select(&mut ui, None);
+        assert_eq!(ui.selected_layer_id.as_deref(), Some("title"));
+        assert_eq!(ui.pending_pin, None, "a standalone preview takes no notes");
+
+        select(&mut ui, Some(&second));
+        assert_eq!(ui.pending_pin.map(|pin| pin.artifact), Some(second));
     }
 }

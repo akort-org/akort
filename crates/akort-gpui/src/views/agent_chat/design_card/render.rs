@@ -268,57 +268,50 @@ fn render_card_shell(
         ));
     }
 
-    let pill_id = format!("akd-pill-{}-{}", shell.card_key, shell.pill_label);
     let header = hrow(8.0)
         .w_full()
         .justify_between()
         .child(
-            hrow(8.0)
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .child(components::icon("layers", 14.0, theme::MUTED))
-                .child(
-                    components::title(theme::size::NODE_TITLE + bump, title)
-                        .min_w_0()
-                        .truncate(),
-                )
-                .child(
-                    components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::TERTIARY,
-                        shell.pill_label,
-                    )
-                    .flex_none()
-                    .debug_selector(move || pill_id.clone()),
-                )
+            card_heading(&shell.card_key, title, shell.pill_label, bump)
                 .child(status_pill(&shell.status)),
         )
         .child(controls);
-    let card_id = format!("akd-card-{}", shell.card_key);
+    let card_key = shell.card_key.clone();
     let body = match (view_mode, shell.raw_source) {
         (AkDesignCardViewMode::Source, Some(src)) => {
-            let clipped = if src.chars().count() > MAX_INLINE_SOURCE_PREVIEW_CHARS {
-                let head: String = src.chars().take(MAX_INLINE_SOURCE_PREVIEW_CHARS).collect();
-                format!("{head}\n… (truncated)")
-            } else {
-                src.to_owned()
-            };
-            div()
-                .w_full()
-                .px(px(12.0))
-                .py(px(10.0))
-                .font_family(theme::FONT_MONO)
-                .text_size(px(12.0 + bump))
-                .line_height(px(18.0 + bump))
-                .text_color(theme::INK)
-                .child(SharedString::from(clipped))
-                .into_any_element()
+            render_source_body(src, bump).into_any_element()
         }
         _ => render_preview_body(session_entity, shell),
     };
+    card_frame(&card_key, header, body)
+}
+
+fn card_heading(card_key: &str, title: String, pill_label: &'static str, bump: f32) -> Div {
+    let pill_id = format!("akd-pill-{card_key}-{pill_label}");
+    hrow(8.0)
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .child(components::icon("layers", 14.0, theme::MUTED))
+        .child(
+            components::title(theme::size::NODE_TITLE + bump, title)
+                .min_w_0()
+                .truncate(),
+        )
+        .child(
+            components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                pill_label,
+            )
+            .flex_none()
+            .debug_selector(move || pill_id.clone()),
+        )
+}
+
+fn card_frame(card_key: &str, header: Div, body: AnyElement) -> AnyElement {
     components::card()
-        .id(SharedString::from(card_id))
+        .id(SharedString::from(format!("akd-card-{card_key}")))
         .w_full()
         .max_w(px(CARD_MAX_WIDTH))
         .gap(px(10.0))
@@ -326,6 +319,43 @@ fn render_card_shell(
         .child(header)
         .child(components::sub_card().w_full().child(body))
         .into_any_element()
+}
+
+fn render_source_body(source: &str, bump: f32) -> Div {
+    let clipped = if source.chars().count() > MAX_INLINE_SOURCE_PREVIEW_CHARS {
+        let head: String = source
+            .chars()
+            .take(MAX_INLINE_SOURCE_PREVIEW_CHARS)
+            .collect();
+        format!("{head}\n… (truncated)")
+    } else {
+        source.to_owned()
+    };
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(10.0))
+        .font_family(theme::FONT_MONO)
+        .text_size(px(12.0 + bump))
+        .line_height(px(18.0 + bump))
+        .text_color(theme::INK)
+        .child(SharedString::from(clipped))
+}
+
+/// The design's source without a preview: no daemon render, no artifact and no way into a thread's canvas.
+pub fn render_inert_design_card(
+    card_key: String,
+    source: &AkDesignSource,
+    bump: f32,
+) -> AnyElement {
+    let text = match source {
+        AkDesignSource::Inline { source, .. } => source.as_str(),
+        AkDesignSource::WorkspaceFile { rel_path, .. } => rel_path.as_str(),
+    };
+    let header =
+        card_heading(&card_key, source.display_title(), source.pill_label(), bump).w_full();
+    let body = render_source_body(text, bump).into_any_element();
+    card_frame(&card_key, header, body)
 }
 
 fn render_preview_body(
