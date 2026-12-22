@@ -11,49 +11,49 @@ use crate::theme;
 use crate::v1;
 use crate::views::shortcuts;
 
+/// The turn an agent is running; `turn_id` is `None` until the thread's transcript has caught up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTurn {
+    pub agent_id: String,
+    pub turn_id: Option<String>,
+}
+
+impl ActiveTurn {
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.agent_id == other.agent_id
+            && match (&self.turn_id, &other.turn_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
+/// A mode picked for one turn; it applies to that turn only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliverySelection {
+    pub turn: ActiveTurn,
+    pub mode: v1::SendDeliveryMode,
+}
+
 #[derive(Debug, Clone, Default)]
-pub struct ThreadDeliveryState {
-    pub selected_mode: Option<v1::SendDeliveryMode>,
-    pub slash_popup_dismissed: bool,
+struct ThreadDeliveryState {
+    selection: Option<DeliverySelection>,
+    slash_popup_dismissed: bool,
 }
 
 #[derive(Default)]
-pub struct ComposerDeliveryState {
+struct ComposerDeliveryState {
     by_thread: HashMap<String, ThreadDeliveryState>,
+    surface_threads: HashMap<ComposerSurface, String>,
 }
 
 impl Global for ComposerDeliveryState {}
 
-impl ComposerDeliveryState {
-    pub fn selected_mode(&self, thread_id: &str) -> Option<v1::SendDeliveryMode> {
-        self.by_thread.get(thread_id).and_then(|e| e.selected_mode)
-    }
-
-    pub fn set_mode(&mut self, thread_id: &str, mode: v1::SendDeliveryMode) {
-        self.by_thread
-            .entry(thread_id.to_owned())
-            .or_default()
-            .selected_mode = Some(mode);
-    }
-
-    pub fn reset_mode(&mut self, thread_id: &str) {
-        if let Some(entry) = self.by_thread.get_mut(thread_id) {
-            entry.selected_mode = None;
-        }
-    }
-
-    pub fn is_slash_popup_dismissed(&self, thread_id: &str) -> bool {
-        self.by_thread
-            .get(thread_id)
-            .is_some_and(|e| e.slash_popup_dismissed)
-    }
-
-    pub fn set_slash_popup_dismissed(&mut self, thread_id: &str, dismissed: bool) {
-        self.by_thread
-            .entry(thread_id.to_owned())
-            .or_default()
-            .slash_popup_dismissed = dismissed;
-    }
+/// Composers that move from one target to another; pop-outs keep theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ComposerSurface {
+    Coordinator,
+    InlineAgent,
 }
 
 pub fn resolve_delivery_mode(
@@ -71,37 +71,96 @@ pub fn resolve_delivery_mode(
     }
 }
 
+pub(crate) fn current_selection(
+    thread_id: &str,
+    active: Option<&ActiveTurn>,
+    cx: &App,
+) -> Option<DeliverySelection> {
+    let state = cx.try_global::<ComposerDeliveryState>()?;
+    let selection = state.by_thread.get(thread_id)?.selection.as_ref()?;
+    active
+        .is_some_and(|turn| selection.turn.is_same(turn))
+        .then(|| selection.clone())
+}
+
 pub fn effective_delivery_mode(
     thread_id: &str,
-    is_running: bool,
+    active: Option<&ActiveTurn>,
     cx: &App,
 ) -> v1::SendDeliveryMode {
-    let selected = cx
-        .try_global::<ComposerDeliveryState>()
-        .and_then(|s| s.selected_mode(thread_id));
-    resolve_delivery_mode(selected, is_running)
+    let selected = current_selection(thread_id, active, cx).map(|selection| selection.mode);
+    resolve_delivery_mode(selected, active.is_some())
 }
 
-pub fn set_delivery_mode(thread_id: &str, mode: v1::SendDeliveryMode, cx: &mut App) {
+pub(crate) fn select_delivery_mode(
+    thread_id: &str,
+    turn: ActiveTurn,
+    mode: v1::SendDeliveryMode,
+    cx: &mut App,
+) {
     cx.default_global::<ComposerDeliveryState>()
-        .set_mode(thread_id, mode);
+        .by_thread
+        .entry(thread_id.to_owned())
+        .or_default()
+        .selection = Some(DeliverySelection { turn, mode });
 }
 
-pub fn reset_delivery_mode(thread_id: &str, cx: &mut App) {
-    if cx.has_global::<ComposerDeliveryState>() {
-        cx.global_mut::<ComposerDeliveryState>()
-            .reset_mode(thread_id);
+/// Drops the selection an accepted send used, keeping a different one made while it was in flight.
+pub(crate) fn consume_selection(thread_id: &str, used: &DeliverySelection, cx: &mut App) {
+    let state = cx.default_global::<ComposerDeliveryState>();
+    if let Some(entry) = state.by_thread.get_mut(thread_id) {
+        entry
+            .selection
+            .take_if(|now| now.mode == used.mode && now.turn.is_same(&used.turn));
+    }
+}
+
+/// Drops selections whose turn ended and pins ones made before the turn was known.
+pub(crate) fn reconcile_selections(cx: &mut App, active_turn: impl Fn(&str) -> Option<ActiveTurn>) {
+    if !cx.has_global::<ComposerDeliveryState>() {
+        return;
+    }
+    let state = cx.global_mut::<ComposerDeliveryState>();
+    for (thread_id, entry) in &mut state.by_thread {
+        let Some(selection) = &mut entry.selection else {
+            continue;
+        };
+        match active_turn(thread_id) {
+            Some(now) if selection.turn.is_same(&now) => {
+                if now.turn_id.is_some() {
+                    selection.turn = now;
+                }
+            }
+            _ => entry.selection = None,
+        }
+    }
+}
+
+/// Records what `surface` now shows and drops the selection made for the thread it left.
+pub(crate) fn retarget(surface: ComposerSurface, thread_id: &str, cx: &mut App) {
+    let state = cx.default_global::<ComposerDeliveryState>();
+    if state.surface_threads.get(&surface).map(String::as_str) == Some(thread_id) {
+        return;
+    }
+    if let Some(left) = state.surface_threads.insert(surface, thread_id.to_owned())
+        && let Some(entry) = state.by_thread.get_mut(&left)
+    {
+        entry.selection = None;
     }
 }
 
 pub fn is_slash_popup_dismissed(thread_id: &str, cx: &App) -> bool {
     cx.try_global::<ComposerDeliveryState>()
-        .is_some_and(|s| s.is_slash_popup_dismissed(thread_id))
+        .and_then(|state| state.by_thread.get(thread_id))
+        .is_some_and(|entry| entry.slash_popup_dismissed)
 }
 
 pub fn set_slash_popup_dismissed(thread_id: &str, dismissed: bool, cx: &mut App) {
     cx.default_global::<ComposerDeliveryState>()
-        .set_slash_popup_dismissed(thread_id, dismissed);
+        .by_thread
+        .entry(thread_id.to_owned())
+        .or_default()
+        .slash_popup_dismissed = dismissed;
 }
 
 /// One `Queue | Steer | Restart` control; `None` when no turn is active. Send performs `active`.

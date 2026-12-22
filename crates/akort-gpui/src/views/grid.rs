@@ -382,7 +382,7 @@ fn send_pane_draft(
             .last_synced_drafts
             .insert(key, text.clone());
         session.set_thread_draft(&target.thread_id, text.clone(), cx);
-        session.send_or_queue_for_target(&target, text, cx);
+        session.submit_pane_draft(&target, &text, false, cx);
     } else {
         session.push_toast(
             ToastKind::Error,
@@ -423,7 +423,7 @@ fn steer_pane_draft(
             .last_synced_drafts
             .insert(key, text.clone());
         session.set_thread_draft(&target.thread_id, text.clone(), cx);
-        session.steer_thread(&target, text, cx);
+        session.submit_pane_draft(&target, &text, true, cx);
     } else {
         session.push_toast(
             ToastKind::Error,

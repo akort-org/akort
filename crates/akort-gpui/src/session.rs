@@ -491,7 +491,6 @@ pub struct DesktopSession {
     pub inline_transcript_interest: Option<String>,
     pub inline_queue_interest: Option<String>,
     inline_interest_gen: u64,
-    pub inline_steer_armed: bool,
     pub portrait_fraction: f32,
     pub drawer_open: bool,
     pub settings_open: bool,
@@ -670,7 +669,6 @@ impl DesktopSession {
             inline_transcript_interest: None,
             inline_queue_interest: None,
             inline_interest_gen: 0,
-            inline_steer_armed: false,
             portrait_fraction: crate::layout::PORTRAIT_TOP_FRACTION,
             drawer_open: false,
             settings_open: false,
@@ -1010,7 +1008,6 @@ impl DesktopSession {
 
     fn release_inline_agent(&mut self) {
         self.inline_agent = None;
-        self.inline_steer_armed = false;
         close_inline_interest_pair(
             &self.store,
             &mut self.inline_transcript_interest,
@@ -1036,7 +1033,6 @@ impl DesktopSession {
         self.schedule_form_open = false;
         self.route_picker_open = false;
         self.selected_agent_id = Some(target.agent_id.clone());
-        self.inline_steer_armed = false;
         let same_target = self.inline_agent.as_ref() == Some(&target)
             && self.inline_transcript_interest.is_some()
             && self.inline_queue_interest.is_some();
@@ -1159,6 +1155,7 @@ impl DesktopSession {
             self.staged_handoffs.remove(&agent_id);
         }
         self.snapshot = next;
+        self.reconcile_delivery_selections(cx);
         self.projects_hydrated = self.snapshot.projects_hydrated;
         if self.projects_hydrated {
             self.projects = self.snapshot.projects.values().cloned().collect();
@@ -2915,7 +2912,6 @@ impl DesktopSession {
             .store
             .steer_agent(&target.agent_id, &turn, method, body, None);
         self.run_receipt("steer", rpc, cx, move |session, _receipt, cx| {
-            session.inline_steer_armed = false;
             session.clear_thread_draft_if_unchanged(&thread_id, &expected_draft, cx);
         });
     }
@@ -3028,9 +3024,9 @@ impl DesktopSession {
                 true
             }
             AgentAction::SteerNow => {
+                let thread_id = target.thread_id.clone();
                 self.open_agent_inline(target, cx);
-                self.inline_steer_armed = true;
-                cx.notify();
+                self.select_steer_for_thread(&thread_id, cx);
                 true
             }
             AgentAction::SwitchModel => {

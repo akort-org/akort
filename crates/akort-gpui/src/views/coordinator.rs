@@ -23,9 +23,7 @@ use gpui::{
 
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
-use crate::session::{
-    AgentPresentation, AgentTarget, DesktopSession, PanelTab, resolve_agent_route_view,
-};
+use crate::session::{AgentTarget, DesktopSession, PanelTab, resolve_agent_route_view};
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
@@ -94,7 +92,8 @@ struct CoordinatorComposerState {
 
 impl Global for CoordinatorComposerState {}
 
-pub(crate) fn clear_coordinator_inputs_if_unchanged(thread_id: &str, expected: &str, cx: &mut App) {
+/// Empties the mounted inputs of a thread whose accepted `draft` was just cleared.
+pub(crate) fn clear_coordinator_inputs(thread_id: &str, draft: &str, cx: &mut App) {
     let targets: Vec<(String, Entity<TextInput>)> = cx
         .try_global::<CoordinatorComposerState>()
         .map(|state| {
@@ -106,7 +105,7 @@ pub(crate) fn clear_coordinator_inputs_if_unchanged(thread_id: &str, expected: &
                 .collect()
         })
         .unwrap_or_default();
-    let (_, expected_body) = agent_chat::draft_quotes::split_draft(expected);
+    let (_, expected_body) = agent_chat::draft_quotes::split_draft(draft);
     for (draft_key, entity) in targets {
         if entity.read(cx).text() == expected_body {
             entity.update(cx, |ti, cx| ti.clear(cx));
@@ -247,7 +246,6 @@ pub fn render_coordinator_with_state(
     );
     let queue_strip = (!queue_entries.is_empty()).then(|| {
         render_queue_section(
-            session,
             &composer_target,
             &queue_entries,
             queue_editor_open,

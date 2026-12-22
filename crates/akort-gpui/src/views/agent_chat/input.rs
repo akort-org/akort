@@ -1,6 +1,7 @@
 //! Editable per-window, per-agent multi-line composer for inline and detached agent chat surfaces.
 
 pub(super) mod staged;
+mod submit;
 mod view;
 
 pub(crate) use staged::render_staged_handoff_pill;
@@ -24,7 +25,7 @@ use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{
     AgentPresentation, AgentTarget, DesktopSession, HandoffContextMode, HandoffTiming,
-    ReceiptOutcome, StagedHandoff, classify_receipt, resolve_agent_route_view,
+    StagedHandoff, resolve_agent_route_view,
 };
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme;
@@ -218,395 +219,6 @@ impl StagedComposerAttachment {
             Self::start_uploads_for_target(session, target, cx);
         }
     }
-
-    pub fn submit_for_target(
-        session: &mut DesktopSession,
-        target: &AgentTarget,
-        text: &str,
-        presentation: AgentPresentation,
-        cx: &mut Context<DesktopSession>,
-    ) {
-        let mode = selected_delivery_mode(session, target, presentation, cx);
-        Self::submit_for_target_with_mode(session, target, text, presentation, mode, cx);
-    }
-
-    fn submit_for_target_with_mode(
-        session: &mut DesktopSession,
-        target: &AgentTarget,
-        text: &str,
-        presentation: AgentPresentation,
-        mode: v1::SendDeliveryMode,
-        cx: &mut Context<DesktopSession>,
-    ) {
-        let trimmed = text.trim().to_owned();
-        let thread_id = target.thread_id.clone();
-        let current_draft = session.thread_draft(&thread_id);
-        let expected_draft = if current_draft == text || current_draft.trim() == trimmed {
-            current_draft
-        } else {
-            text.to_owned()
-        };
-        let (send_body, fresh_context) = match delivery::parse_slash_command(&trimmed) {
-            Some(delivery::ComposerSlashCommand::ClearOnly) => {
-                if mode == v1::SendDeliveryMode::Steer {
-                    session.push_error_toast(
-                        "Cannot combine /clear with Steer — switch to Queue or Restart",
-                        None,
-                        cx,
-                    );
-                    return;
-                }
-                delivery::set_slash_popup_dismissed(&thread_id, false, cx);
-                session.clear_context_for_thread_with_draft(thread_id, Some(expected_draft), cx);
-                return;
-            }
-            Some(delivery::ComposerSlashCommand::SendFresh { body }) => {
-                if mode == v1::SendDeliveryMode::Steer {
-                    session.push_error_toast(
-                        "Cannot combine /clear with Steer — switch to Queue or Restart",
-                        None,
-                        cx,
-                    );
-                    return;
-                }
-                (body, true)
-            }
-            None => (trimmed.clone(), false),
-        };
-        let staged = staged_attachments(&thread_id, cx);
-        if mode == v1::SendDeliveryMode::Steer && !staged.is_empty() {
-            session.push_info_toast(
-                "Steer doesn't support attachments — use Send or remove staged attachments",
-                None,
-                cx,
-            );
-            return;
-        }
-
-        if staged.is_empty() {
-            if send_body.is_empty() {
-                return;
-            }
-            delivery::set_slash_popup_dismissed(&thread_id, false, cx);
-            let submitted_citations =
-                citations::snapshot_proto_citations_for_thread(&thread_id, cx);
-            let options = akort_client::SendOptions {
-                citations: submitted_citations.clone(),
-                delivery_mode: Some(mode),
-                fresh_context,
-                attachment_refs: Vec::new(),
-            };
-            session.send_message_with_ux_accepted(
-                thread_id,
-                send_body,
-                options,
-                Some(expected_draft),
-                submitted_citations,
-                cx,
-            );
-            return;
-        }
-
-        if cx
-            .try_global::<ComposerAttachmentsState>()
-            .is_some_and(|state| state.submitting_threads.contains(&thread_id))
-        {
-            return;
-        }
-        if staged.iter().any(Self::is_uploading) {
-            session.push_info_toast("Waiting for attachments to finish uploading…", None, cx);
-            return;
-        }
-        if let Some(failed) = staged.iter().find(|entry| entry.is_failed()) {
-            let detail = failed
-                .upload_error()
-                .unwrap_or("Retry or remove failed attachments before sending");
-            session.status_notice = None;
-            session.last_error = Some(format!("upload attachment: {detail}"));
-            session.push_error_toast(
-                "Attachment upload failed",
-                Some(detail.to_owned().into()),
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-
-        let mission_id = resolve_upload_mission_id(session, target);
-        let staged_ids: Vec<String> = staged.iter().map(|entry| entry.id.clone()).collect();
-        let submitted_citations = citations::snapshot_proto_citations_for_thread(&thread_id, cx);
-
-        enum SubmitPlanItem {
-            Uploaded(v1::Ref),
-            NeedsUpload {
-                id: String,
-                format: SupportedImageFormat,
-                filename: String,
-                bytes: Vec<u8>,
-            },
-        }
-
-        let (generation, plan_items): (u64, Vec<SubmitPlanItem>) = {
-            let state = cx.default_global::<ComposerAttachmentsState>();
-            state.submitting_threads.insert(thread_id.clone());
-            let generation = *state
-                .upload_generations
-                .entry(thread_id.clone())
-                .or_insert(1);
-            let mut items = Vec::with_capacity(staged_ids.len());
-            if let Some(entries) = state.by_thread.get_mut(&thread_id) {
-                for entry in entries.iter_mut() {
-                    if !staged_ids.contains(&entry.id) {
-                        continue;
-                    }
-                    match &entry.upload_state {
-                        AttachmentUploadState::Uploaded { artifact_ref, .. } => {
-                            items.push(SubmitPlanItem::Uploaded(artifact_ref.clone()));
-                        }
-                        AttachmentUploadState::Pending => {
-                            entry.upload_state = AttachmentUploadState::Uploading;
-                            items.push(SubmitPlanItem::NeedsUpload {
-                                id: entry.id.clone(),
-                                format: entry.format,
-                                filename: sanitize_upload_filename(&entry.name, entry.format),
-                                bytes: (*entry.bytes).clone(),
-                            });
-                        }
-                        AttachmentUploadState::Uploading | AttachmentUploadState::Failed(_) => {}
-                    }
-                }
-            }
-            (generation, items)
-        };
-        cx.notify();
-
-        let rt = session.rt.clone();
-        let store = session.store.clone();
-        let tid = thread_id.clone();
-        cx.spawn(async move |this, cx| {
-            let mut attachment_refs: Vec<v1::Ref> = Vec::with_capacity(plan_items.len());
-            for item in plan_items {
-                match item {
-                    SubmitPlanItem::Uploaded(reference) => attachment_refs.push(reference),
-                    SubmitPlanItem::NeedsUpload {
-                        id,
-                        format,
-                        filename,
-                        bytes,
-                    } => {
-                        let rpc = store.upload_artifact(
-                            format.media_type(),
-                            &filename,
-                            bytes,
-                            Some(tid.clone()),
-                            mission_id.clone(),
-                        );
-                        let handle = rt.spawn(rpc);
-                        let abort_handle = handle.abort_handle();
-                        let registered = this
-                            .update(cx, |_, cx| {
-                                let state = cx.default_global::<ComposerAttachmentsState>();
-                                if state.upload_generations.get(&tid).copied() != Some(generation) {
-                                    abort_handle.abort();
-                                    return false;
-                                }
-                                state
-                                    .active_uploads
-                                    .entry(tid.clone())
-                                    .or_default()
-                                    .insert(id.clone(), abort_handle);
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !registered {
-                            return;
-                        }
-                        let outcome = handle.await;
-                        let uploaded_ref = this
-                            .update(cx, |session, cx| {
-                                match apply_upload_outcome(&tid, &id, generation, outcome, cx) {
-                                    UploadApplyResult::Uploaded(reference) => {
-                                        cx.notify();
-                                        Ok(Some(reference))
-                                    }
-                                    UploadApplyResult::Failed(reason) => {
-                                        cx.default_global::<ComposerAttachmentsState>()
-                                            .submitting_threads
-                                            .remove(&tid);
-                                        session.status_notice = None;
-                                        session.last_error =
-                                            Some(format!("upload attachment: {reason}"));
-                                        session.push_error_toast(
-                                            "Attachment upload failed",
-                                            Some(reason.into()),
-                                            cx,
-                                        );
-                                        cx.notify();
-                                        Err(())
-                                    }
-                                    UploadApplyResult::Stale => {
-                                        cx.default_global::<ComposerAttachmentsState>()
-                                            .submitting_threads
-                                            .remove(&tid);
-                                        Ok(None)
-                                    }
-                                }
-                            })
-                            .unwrap_or(Err(()));
-                        match uploaded_ref {
-                            Ok(Some(reference)) => attachment_refs.push(reference),
-                            Ok(None) | Err(()) => return,
-                        }
-                    }
-                }
-            }
-
-            let still_valid = this
-                .update(cx, |_, cx| {
-                    let state = cx.default_global::<ComposerAttachmentsState>();
-                    let same_gen = state.upload_generations.get(&tid).copied() == Some(generation);
-                    let all_present = state.by_thread.get(&tid).is_some_and(|entries| {
-                        staged_ids
-                            .iter()
-                            .all(|id| entries.iter().any(|entry| entry.id == *id))
-                    });
-                    if !same_gen || !all_present {
-                        state.submitting_threads.remove(&tid);
-                        return false;
-                    }
-                    delivery::set_slash_popup_dismissed(&tid, false, cx);
-                    true
-                })
-                .unwrap_or(false);
-            if !still_valid {
-                return;
-            }
-
-            let send_options = akort_client::SendOptions {
-                citations: submitted_citations.clone(),
-                delivery_mode: Some(mode),
-                fresh_context,
-                attachment_refs,
-            };
-            let send_rpc = store.send_message_with_options(&tid, &send_body, send_options);
-            let send_outcome = rt.spawn(send_rpc).await;
-            let _ = this.update(cx, |session, cx| {
-                cx.default_global::<ComposerAttachmentsState>()
-                    .submitting_threads
-                    .remove(&tid);
-                match send_outcome {
-                    Ok(Ok(receipt)) => match classify_receipt("send with attachments", &receipt) {
-                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
-                            if presentation == AgentPresentation::Inline
-                                && session.inline_steer_armed
-                            {
-                                session.inline_steer_armed = false;
-                            }
-                            let state = cx.default_global::<ComposerAttachmentsState>();
-                            if let Some(entries) = state.by_thread.get_mut(&tid) {
-                                entries.retain(|entry| !staged_ids.contains(&entry.id));
-                                if entries.is_empty() {
-                                    state.by_thread.remove(&tid);
-                                }
-                            }
-                            citations::remove_matching_citations(&tid, &submitted_citations, cx);
-                            session.clear_thread_draft_if_unchanged(&tid, &expected_draft, cx);
-                            clear_composer_inputs_if_unchanged(&tid, &expected_draft, cx);
-                            crate::views::coordinator::clear_coordinator_inputs_if_unchanged(
-                                &tid,
-                                &expected_draft,
-                                cx,
-                            );
-                        }
-                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                            tracing::warn!(
-                                reason = %message,
-                                action = "send with attachments",
-                                "receipt rejected"
-                            );
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
-                            session.push_error_toast(
-                                "Failed to send attachments",
-                                Some(message.into()),
-                                cx,
-                            );
-                        }
-                    },
-                    Ok(Err(error)) => {
-                        let message = format!("send with attachments: {error}");
-                        tracing::warn!(%error, action = "send with attachments", "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(
-                            "Failed to send attachments",
-                            Some(message.into()),
-                            cx,
-                        );
-                    }
-                    Err(join) => {
-                        let message = format!("send with attachments: {join}");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(
-                            "Failed to send attachments",
-                            Some(message.into()),
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn steer_for_target(
-        session: &mut DesktopSession,
-        target: &AgentTarget,
-        text: &str,
-        cx: &mut Context<DesktopSession>,
-    ) {
-        let mode = session.steer_delivery_mode();
-        Self::submit_for_target_with_mode(
-            session,
-            target,
-            text,
-            AgentPresentation::Inline,
-            mode,
-            cx,
-        );
-    }
-}
-
-/// A context-menu "steer" request aimed at this thread's active turn; idle threads just send.
-pub(super) fn steer_is_armed(
-    session: &DesktopSession,
-    target: &AgentTarget,
-    presentation: AgentPresentation,
-) -> bool {
-    presentation == AgentPresentation::Inline
-        && session.inline_steer_armed
-        && session
-            .inline_agent
-            .as_ref()
-            .is_some_and(|inline| inline.thread_id == target.thread_id)
-        && session.is_thread_running(&target.thread_id)
-}
-
-/// The mode the composer shows and that Send and Enter both perform.
-pub(super) fn selected_delivery_mode(
-    session: &DesktopSession,
-    target: &AgentTarget,
-    presentation: AgentPresentation,
-    cx: &App,
-) -> v1::SendDeliveryMode {
-    if steer_is_armed(session, target, presentation) {
-        return session.steer_delivery_mode();
-    }
-    let is_running = session.is_thread_running(&target.thread_id);
-    delivery::effective_delivery_mode(&target.thread_id, is_running, cx)
 }
 
 enum UploadApplyResult {
@@ -722,7 +334,6 @@ pub struct ComposerAttachmentsState {
     by_thread: HashMap<String, Vec<StagedComposerAttachment>>,
     upload_generations: HashMap<String, u64>,
     active_uploads: HashMap<String, HashMap<String, tokio::task::AbortHandle>>,
-    submitting_threads: HashSet<String>,
 }
 
 impl Global for ComposerAttachmentsState {}
@@ -739,7 +350,6 @@ fn cancel_uploads_for_thread(thread_id: &str, cx: &mut App) {
             handle.abort();
         }
     }
-    state.submitting_threads.remove(thread_id);
     if let Some(entries) = state.by_thread.get_mut(thread_id) {
         for entry in entries.iter_mut() {
             if matches!(entry.upload_state, AttachmentUploadState::Uploading) {
@@ -931,6 +541,12 @@ pub fn remove_staged_attachment(thread_id: &str, attachment_id: &str, cx: &mut A
     }
 }
 
+pub(crate) fn discard_sent_attachments(thread_id: &str, sent_ids: &[String], cx: &mut App) {
+    for id in sent_ids {
+        remove_staged_attachment(thread_id, id, cx);
+    }
+}
+
 pub fn clear_staged_attachments(thread_id: &str, cx: &mut App) {
     cancel_uploads_for_thread(thread_id, cx);
     cx.default_global::<ComposerAttachmentsState>()
@@ -1006,7 +622,8 @@ pub fn focus_composer_for_thread(thread_id: &str, window: &mut Window, cx: &mut 
     false
 }
 
-pub(crate) fn clear_composer_inputs_if_unchanged(thread_id: &str, expected: &str, cx: &mut App) {
+/// Empties the mounted inputs of a thread whose accepted `draft` was just cleared.
+pub(crate) fn clear_composer_inputs(thread_id: &str, draft: &str, cx: &mut App) {
     let targets: Vec<(String, Entity<TextInput>)> = cx
         .try_global::<AgentChatInputState>()
         .map(|state| {
@@ -1018,7 +635,7 @@ pub(crate) fn clear_composer_inputs_if_unchanged(thread_id: &str, expected: &str
                 .collect()
         })
         .unwrap_or_default();
-    let (_, expected_body) = draft_quotes::split_draft(expected);
+    let (_, expected_body) = draft_quotes::split_draft(draft);
     for (draft_key, entity) in targets {
         if entity.read(cx).text() == expected_body {
             entity.update(cx, |ti, cx| ti.clear(cx));
@@ -1104,6 +721,11 @@ fn ensure_agent_composer_input(
     };
 
     if presentation == AgentPresentation::Inline {
+        delivery::retarget(
+            delivery::ComposerSurface::InlineAgent,
+            &target.thread_id,
+            cx,
+        );
         let stale: Vec<ComposerKey> = cx
             .try_global::<AgentChatInputState>()
             .map(|state| {
@@ -1179,13 +801,7 @@ fn ensure_agent_composer_input(
                         &sub_target.thread_id,
                         entity.read(cx).text(),
                     );
-                    StagedComposerAttachment::submit_for_target(
-                        session,
-                        &sub_target,
-                        &current,
-                        presentation,
-                        cx,
-                    );
+                    StagedComposerAttachment::submit_for_target(session, &sub_target, &current, cx);
                 }
                 TextInputEvent::SecondarySubmit => {
                     let current = draft_quotes::full_draft(

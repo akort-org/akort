@@ -3,7 +3,6 @@
 use akort_client::QueueEdit;
 
 use super::*;
-use crate::session::ToastUndoAction;
 use crate::views::agent_chat::queue as strip;
 
 fn current_editing_queue_item(ui: Option<&Entity<CoordinatorUiState>>, cx: &App) -> Option<String> {
@@ -31,9 +30,31 @@ fn set_editing_queue_item(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Saves the open editor; it closes on the accepted receipt, and only if its text is still what was saved.
+fn save_queue_edit(
+    session: &mut DesktopSession,
+    item_id: &str,
+    input: &Entity<TextInput>,
+    ui: Option<&Entity<CoordinatorUiState>>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let submitted = input.read(cx).text().to_owned();
+    let text = submitted.trim().to_owned();
+    if text.is_empty() {
+        session.push_error_toast("A queued prompt can't be empty", None, cx);
+        return;
+    }
+    let (saved_id, input, ui) = (item_id.to_owned(), input.clone(), ui.cloned());
+    session.edit_queue_item(item_id, QueueEdit::Replace(text), cx, move |_, cx| {
+        let still_open =
+            current_editing_queue_item(ui.as_ref(), cx).as_deref() == Some(saved_id.as_str());
+        if still_open && input.read(cx).text() == submitted {
+            set_editing_queue_item(ui.as_ref(), None, cx);
+        }
+    });
+}
+
 pub(super) fn render_queue_section(
-    session: &DesktopSession,
     target: &AgentTarget,
     entries: &[akort_client::QueueEntry],
     editor_open: bool,
@@ -118,15 +139,7 @@ pub(super) fn render_queue_section(
                 let ui_sub = ui.cloned();
                 let sub = cx.subscribe(&input_entity, move |s, entity, ev: &TextInputEvent, cx| {
                     if *ev == TextInputEvent::Submit {
-                        let next_text = entity.read(cx).text().trim().to_owned();
-                        if !next_text.is_empty() {
-                            let rpc = s
-                                .store
-                                .edit_queue(&item_id_sub, QueueEdit::Replace(next_text));
-                            s.rt.spawn(rpc);
-                        }
-                        set_editing_queue_item(ui_sub.as_ref(), None, cx);
-                        cx.notify();
+                        save_queue_edit(s, &item_id_sub, &entity, ui_sub.as_ref(), cx);
                     }
                 });
                 cx.default_global::<CoordinatorComposerState>()
@@ -150,25 +163,25 @@ pub(super) fn render_queue_section(
                     .bg(theme::PANEL)
                     .border_1()
                     .border_color(theme::BORDER_PRIMARY)
-                    .child(div().flex_1().min_w_0().child(input_entity))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("q-input-{idx}"))
+                            .flex_1()
+                            .min_w_0()
+                            .child(input_entity),
+                    )
                     .child(
                         components::secondary_button(
                             SharedString::from(format!("q-save-{idx}")),
                             "Save",
                         )
+                        .debug_selector(move || format!("q-save-{idx}"))
                         .h(px(22.0))
                         .px(px(8.0))
                         .on_click(cx.listener(
                             move |s, _: &ClickEvent, _, cx| {
-                                let next_text = save_input.read(cx).text().trim().to_owned();
-                                if !next_text.is_empty() {
-                                    let rpc = s
-                                        .store
-                                        .edit_queue(&save_item_id, QueueEdit::Replace(next_text));
-                                    s.rt.spawn(rpc);
-                                }
-                                set_editing_queue_item(ui_save.as_ref(), None, cx);
-                                cx.notify();
+                                let ui = ui_save.as_ref();
+                                save_queue_edit(s, &save_item_id, &save_input, ui, cx);
                             },
                         )),
                     )
@@ -195,10 +208,6 @@ pub(super) fn render_queue_section(
         let item_id_rm = entry.item_id.clone();
         let rm_thread_id = target.thread_id.clone();
         let rm_text = label.clone();
-        let store_hold = session.store.clone();
-        let rt_hold = session.rt.clone();
-        let store_rm = session.store.clone();
-        let rt_rm = session.rt.clone();
         let steer_target = target.clone();
         let steer_item_id = entry.item_id.clone();
         let edit_item_id = entry.item_id.clone();
@@ -211,30 +220,22 @@ pub(super) fn render_queue_section(
             if idx > 0 {
                 let up_id = entry.item_id.clone();
                 let before_id = entries[idx - 1].item_id.clone();
-                let store_up = session.store.clone();
-                let rt_up = session.rt.clone();
                 actions = actions.child(
                     strip::queue_icon_action(format!("q-up-{idx}"), "arrow-up", "Move up")
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
-                            let rpc = store_up
-                                .edit_queue(&up_id, QueueEdit::MoveBefore(Some(before_id.clone())));
-                            rt_up.spawn(rpc);
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            let edit = QueueEdit::MoveBefore(Some(before_id.clone()));
+                            s.edit_queue_item(&up_id, edit, cx, |_, _| {});
                         })),
                 );
             }
             if idx + 1 < entries.len() {
                 let down_id = entry.item_id.clone();
                 let before_after_next = entries.get(idx + 2).map(|e| e.item_id.clone());
-                let store_down = session.store.clone();
-                let rt_down = session.rt.clone();
                 actions = actions.child(
                     strip::queue_icon_action(format!("q-down-{idx}"), "arrow-down", "Move down")
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
-                            let rpc = store_down.edit_queue(
-                                &down_id,
-                                QueueEdit::MoveBefore(before_after_next.clone()),
-                            );
-                            rt_down.spawn(rpc);
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            let edit = QueueEdit::MoveBefore(before_after_next.clone());
+                            s.edit_queue_item(&down_id, edit, cx, |_, _| {});
                         })),
                 );
             }
@@ -262,9 +263,9 @@ pub(super) fn render_queue_section(
                     if entry.held { "Release" } else { "Hold" },
                     bump,
                 )
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
-                    let rpc = store_hold.edit_queue(&item_id_hold, QueueEdit::SetHeld(next_held));
-                    rt_hold.spawn(rpc);
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    let edit = QueueEdit::SetHeld(next_held);
+                    s.edit_queue_item(&item_id_hold, edit, cx, |_, _| {});
                 })),
             )
             .child(
@@ -277,17 +278,7 @@ pub(super) fn render_queue_section(
             .child(
                 strip::queue_icon_action(format!("q-rm-{idx}"), "x", "Remove").on_click(
                     cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        let rpc = store_rm.edit_queue(&item_id_rm, QueueEdit::Remove);
-                        rt_rm.spawn(rpc);
-                        s.push_undo_toast(
-                            "Removed queued prompt",
-                            "Undo",
-                            ToastUndoAction::RestoreQueueItem {
-                                thread_id: rm_thread_id.clone(),
-                                text: rm_text.clone(),
-                            },
-                            cx,
-                        );
+                        s.remove_queue_item(rm_thread_id.clone(), &item_id_rm, rm_text.clone(), cx);
                     }),
                 ),
             );

@@ -72,7 +72,8 @@ pub(crate) fn queue_row(idx: usize, label: String, dimmed: bool, bump: f32) -> D
 }
 
 pub(crate) fn queue_action(id: String, label: &'static str, bump: f32) -> Stateful<Div> {
-    components::ghost_button(SharedString::from(id), label)
+    components::ghost_button(SharedString::from(id.clone()), label)
+        .debug_selector(move || id)
         .h(px(24.0))
         .px(px(6.0))
         .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
@@ -83,13 +84,13 @@ pub(crate) fn queue_icon_action(
     icon: &'static str,
     tooltip: &'static str,
 ) -> Stateful<Div> {
-    components::icon_button(SharedString::from(id), icon, false)
+    components::icon_button(SharedString::from(id.clone()), icon, false)
+        .debug_selector(move || id)
         .size(px(24.0))
         .tooltip(components::text_tooltip(tooltip))
 }
 
 pub(super) fn render_queue_strip(
-    session: &DesktopSession,
     target: &AgentTarget,
     entries: &[QueueEntry],
     compact: bool,
@@ -122,13 +123,9 @@ pub(super) fn render_queue_strip(
         if !entry.tentative {
             let hold_id = entry.item_id.clone();
             let next_held = !entry.held;
-            let hold_store = session.store.clone();
-            let hold_rt = session.rt.clone();
             let steer_target = target.clone();
             let steer_item_id = entry.item_id.clone();
             let rm_id = entry.item_id.clone();
-            let rm_store = session.store.clone();
-            let rm_rt = session.rt.clone();
             let rm_thread_id = target.thread_id.clone();
             row = row.child(
                 div()
@@ -143,10 +140,9 @@ pub(super) fn render_queue_strip(
                             bump,
                         )
                         .on_click(cx.listener(
-                            move |_, _: &ClickEvent, _, _| {
-                                let rpc =
-                                    hold_store.edit_queue(&hold_id, QueueEdit::SetHeld(next_held));
-                                hold_rt.spawn(rpc);
+                            move |s, _: &ClickEvent, _, cx| {
+                                let edit = QueueEdit::SetHeld(next_held);
+                                s.edit_queue_item(&hold_id, edit, cx, |_, _| {});
                             },
                         )),
                     )
@@ -159,15 +155,10 @@ pub(super) fn render_queue_strip(
                     .child(
                         queue_icon_action(format!("agent-chat-q-rm-{idx}"), "x", "Remove")
                             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                                let rpc = rm_store.edit_queue(&rm_id, QueueEdit::Remove);
-                                rm_rt.spawn(rpc);
-                                s.push_undo_toast(
-                                    "Removed queued prompt",
-                                    "Undo",
-                                    ToastUndoAction::RestoreQueueItem {
-                                        thread_id: rm_thread_id.clone(),
-                                        text: base_label.clone(),
-                                    },
+                                s.remove_queue_item(
+                                    rm_thread_id.clone(),
+                                    &rm_id,
+                                    base_label.clone(),
                                     cx,
                                 );
                             })),
