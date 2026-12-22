@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
 
-use super::{ReconcileState, SpeculativeDep, UnlockOn, Upstream, gate, hooks, store};
+use super::{ReconcileState, SpeculativeDep, UnlockOn, Upstream, hooks, store};
 use crate::error::{Rejection, gate_blocked};
 use crate::plan_engine::contracts::{contract_id, parse_requirement};
 use crate::plan_engine::{current_adoption, pr_order};
@@ -133,7 +133,6 @@ pub(crate) fn record(tx: &mut Tx, node_id: &str, kind: LaunchKind) -> Result<(),
     } else {
         kind
     };
-    let had_deps = gate::has_deps(tx.state(), node_id);
     let mut finished_upstream = false;
     for (prerequisite_id, outputs) in missing {
         let done = is_done(tx.state(), &prerequisite_id);
@@ -164,9 +163,6 @@ pub(crate) fn record(tx: &mut Tx, node_id: &str, kind: LaunchKind) -> Result<(),
     }
     if finished_upstream {
         hooks::enqueue(tx, node_id, None);
-    }
-    if !had_deps && gate::has_deps(tx.state(), node_id) {
-        pr_order::on_obliged(tx, node_id);
     }
     hooks::drop_foreign_baseline(tx, node_id)
 }

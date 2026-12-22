@@ -4,9 +4,12 @@ use akort_daemon::plan_engine::pipelining::{ReconcileReason, ReconcileState};
 
 use crate::support::*;
 
-/// 2
+/// 2. The body runs in a process of its own, whose `git` is counted.
 #[tokio::test]
 async fn unchanged_upstream_lands_without_git() {
+    let Some(git) = CountedGit::here("landing::unchanged_upstream_lands_without_git") else {
+        return;
+    };
     let world = World::new("pipe-2").await;
     let nodes = [lane(P, &[P_FILE]), lane(N, &[N_FILE, P_FILE])];
     world.dag(&nodes, &[code_ready(P, N)]).await;
@@ -28,7 +31,12 @@ async fn unchanged_upstream_lands_without_git() {
     world.link_pr(P, 1).await;
     world.push(1, &c1).await;
     world.evidence(P, &c1, Some(&base)).await;
+    let runs = git.runs();
+    let by_daemon = |run: &String| run.contains("--no-replace-objects");
+    assert!(runs.iter().any(by_daemon), "the daemon's git is counted");
     world.land_now(P, 1, &c1).await;
+    world.drain().await;
+    assert_eq!(git.runs(), runs, "the completion of P ran git");
 
     assert_eq!(world.dep(N, P).state, ReconcileState::Clean);
     assert_eq!(world.reconcile_rows("1"), rows, "no run was queued");

@@ -212,14 +212,15 @@ fn oblige(tx: &mut Tx) -> Result<(), Rejection> {
     store::put_mark(tx, "p", mark)
 }
 
-/// `#249`, then `#248`, linked before the order was recorded; `n` then gains its first obligation.
+/// `#249` and `#248`, linked before the order was recorded; `n` then gains its first obligation.
 #[tokio::test]
-async fn only_a_lone_open_pr_becomes_current_with_the_first_obligation() {
-    use v1::MergeQueueState::{Merged, NotQueued, Queued};
-    for (first, second, known) in [
-        (Merged, NotQueued, Some(248)),
-        (Merged, Merged, None),
-        (NotQueued, Queued, None),
+async fn several_prs_without_an_order_stay_unknown_until_a_relink() {
+    use v1::MergeQueueState::{Merged, NotQueued};
+    for (first, second) in [
+        (Merged, NotQueued),
+        (NotQueued, Merged),
+        (Merged, Merged),
+        (NotQueued, NotQueued),
     ] {
         let mut f = Fixture::new(false).await;
         f.run(move |tx| {
@@ -230,26 +231,24 @@ async fn only_a_lone_open_pr_becomes_current_with_the_first_obligation() {
         .await;
         assert_eq!(f.current(), Some(248), "today's first PR");
         f.run(oblige).await;
-        assert_eq!(f.current(), None, "an edge alone settles nothing");
-        assert!(!f.recorded());
-        f.run(|tx| record(tx, LANE, LaunchKind::Late)).await;
+        assert_eq!(f.current(), None, "an edge without a row");
         for merged in [None, Some(248), Some(249)] {
             if let Some(merged) = merged {
                 f.merge(merged).await;
             }
             f.run(|tx| record(tx, LANE, LaunchKind::Late)).await;
-            assert_eq!(f.current(), known, "{first:?} {second:?} {merged:?}");
+            assert_eq!(f.current(), None, "{first:?} {second:?} {merged:?}");
         }
         f.reopen();
-        assert_eq!(f.current(), known);
-        assert_eq!(f.recorded(), known.is_some());
+        assert_eq!(f.current(), None);
+        assert!(!f.recorded());
 
         f.link(249).await;
-        assert_eq!(f.current(), known.or(Some(249)), "a relink is the choice");
+        assert_eq!(f.current(), Some(249), "a relink is the choice");
         f.link(248).await;
-        assert_eq!(f.current(), known.or(Some(249)), "made once");
+        assert_eq!(f.current(), Some(249), "made once");
         f.reopen();
-        assert_eq!(f.current(), known.or(Some(249)));
+        assert_eq!(f.current(), Some(249));
     }
 }
 

@@ -229,8 +229,18 @@ async fn an_open_old_pr_is_never_merged_but_a_merge_under_way_is_recorded() {
         Waiting,
         Calling,
         QueuedAtForge,
+        /// The merge call failed in a way that leaves open whether the forge performed it.
+        Unanswered {
+            merged: bool,
+        },
     }
-    for old in [Old::Waiting, Old::Calling, Old::QueuedAtForge] {
+    for old in [
+        Old::Waiting,
+        Old::Calling,
+        Old::QueuedAtForge,
+        Old::Unanswered { merged: true },
+        Old::Unanswered { merged: false },
+    ] {
         let (_s, daemon, vault) = seeded("land-old-open").await;
         edit(&daemon, |tx| {
             unlinked_lane(tx);
@@ -241,9 +251,13 @@ async fn an_open_old_pr_is_never_merged_but_a_merge_under_way_is_recorded() {
         .await;
         let forge = Recorder::default();
         let mut call = None;
-        if old == Old::QueuedAtForge {
-            let queued = Ok(ForgeMergeOutcome::Queued);
-            forge.merge_answers.lock().unwrap().push(queued);
+        let answer = match old {
+            Old::QueuedAtForge => Some(Ok(ForgeMergeOutcome::Queued)),
+            Old::Unanswered { .. } => Some(Err(ForgeError::Transient("HTTP 502".into()))),
+            Old::Waiting | Old::Calling => None,
+        };
+        if let Some(answer) = answer {
+            forge.merge_answers.lock().unwrap().push(answer);
             drain(&daemon, &forge, &vault).await;
         } else if old == Old::Calling {
             let open = |sql: &rusqlite::Connection| open_forge_rows(sql).map_err(Into::into);
@@ -259,8 +273,13 @@ async fn an_open_old_pr_is_never_merged_but_a_merge_under_way_is_recorded() {
         })
         .await;
         let sent = forge.merges.lock().unwrap().len();
+        let performed = old != Old::Unanswered { merged: false };
         *forge.pull_answer.lock().unwrap() = Some(ForgePr {
-            state: ForgePrState::Merged,
+            state: if performed {
+                ForgePrState::Merged
+            } else {
+                ForgePrState::Open
+            },
             head_sha: HEAD.to_owned(),
             checks: Ok(Vec::new()),
         });
@@ -274,16 +293,46 @@ async fn an_open_old_pr_is_never_merged_but_a_merge_under_way_is_recorded() {
             let pr = s.get::<v1::PullRequest>(&pr_id(248)).unwrap();
             pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
         });
-        let under_way = old != Old::Waiting;
-        assert_eq!(merged, under_way, "{old:?}");
-        let expected = if under_way {
-            [Some(OK), Some(OK), Some(FAILED)]
-        } else {
-            [Some(FAILED); 3]
+        assert_eq!(merged, performed && old != Old::Waiting, "{old:?}");
+        let expected = match old {
+            Old::Waiting => [Some(FAILED); 3],
+            Old::Unanswered { merged: false } => [Some(OK), Some(FAILED), Some(P as i32)],
+            _ => [Some(OK), Some(OK), Some(FAILED)],
         };
         assert_eq!(stages(&daemon, 248, HEAD), expected, "{old:?}");
         assert_eq!(forge.merges.lock().unwrap().len(), sent, "{old:?}");
         assert!(!lane_done(&daemon), "{old:?}");
+        let row = outbox_state(&daemon, &key(248, HEAD)).await;
+        assert_eq!(row.as_deref(), Some("done"), "{old:?}");
+    }
+}
+
+/// An ordinary lane: only a removed node, whose gate is empty, loses its landing.
+#[tokio::test]
+async fn a_landing_of_a_removed_node_is_never_merged() {
+    for (removed, done) in [(true, true), (false, true), (false, false)] {
+        let (_s, daemon, vault) = seeded("land-removed-node").await;
+        stage(&daemon, HEAD, [P, P, P]).await;
+        edit(&daemon, move |tx| {
+            tx.internal().nodes.modify(LANE, |meta| meta.done = done);
+            if removed {
+                tx.remove::<v1::PlanNode>(LANE);
+                tx.internal().nodes.remove(LANE);
+            }
+        })
+        .await;
+        let forge = Recorder::default();
+        let merged = Ok(ForgeMergeOutcome::Merged);
+        forge.merge_answers.lock().unwrap().push(merged);
+        drain(&daemon, &forge, &vault).await;
+        let sent = forge.merges.lock().unwrap().len();
+        assert_eq!(
+            sent,
+            usize::from(!removed),
+            "removed {removed}, done {done}"
+        );
+        let expected = if removed { FAILED } else { OK };
+        assert_eq!(stage_states(&daemon, HEAD), [Some(expected); 3]);
     }
 }
 

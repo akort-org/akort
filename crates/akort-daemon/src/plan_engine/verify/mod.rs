@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
-use super::pipelining::{ReconcileBaseline, hooks};
+use super::pipelining::{ReconcileBaseline, gate, hooks};
 use super::pr_order::PrUnknown;
 use super::{contracts, live_node, node_target, review_gates};
 use crate::daemon::AkortDaemon;
@@ -442,12 +442,7 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     let lane_id = node_target(&request.meta)?;
     let mut node = live_node(tx, &lane_id)?;
     let binding = AttemptBinding::current(tx, &lane_id)?;
-    let speculative = tx
-        .internal_ref()
-        .pipelining
-        .deps_of(&lane_id)
-        .next()
-        .is_some();
+    let speculative = gate::has_obligations(tx.state(), &lane_id);
     let baseline = match &request.baseline_ref {
         Some(baseline) => baseline.id.clone(),
         None if speculative => default_baseline(tx.state(), &lane_id).ok_or_else(invalid)?,

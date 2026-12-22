@@ -298,4 +298,13 @@ impl World {
         let retried = self.mcp("akort.lane_complete", args).await;
         assert_eq!(phase(&retried), "accepted", "{retried}");
     }
+
+    /// Folds the done node `id` into `milestone`.
+    pub async fn compact(&self, milestone: &str, id: &str) -> Value {
+        let args = json!({
+            "action": "compact_plan", "mission_id": MISSION, "milestone_id": milestone,
+            "selection": [{ "node_id": id, "expected_revision": self.node(id).revision }],
+        });
+        self.mcp("akort.plan_manage", args).await
+    }
 }

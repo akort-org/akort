@@ -1326,17 +1326,15 @@ pub(super) async fn dispatch_lane_verify(
                             .unwrap_or_default()
                             .map(|pr| pr.head_sha.as_str())
                             .filter(|s| valid_sha(s));
-                        let mut deps = state.internal.pipelining.deps_of(node_id);
-                        // `plan_verify_lane` picks the baseline of a lane with speculative deps.
-                        let (base, unselectable) = match deps.next() {
-                            Some(_) => {
-                                let picked = super::pipelining::verify_baseline(state, node_id);
-                                (None, picked.is_none())
-                            }
-                            None => {
-                                let base = adopted.or(att_head).or(reviewed).or(pr_head);
-                                (base.map(str::to_owned), base.is_none())
-                            }
+                        // `plan_verify_lane` picks the baseline of a lane with speculative obligations.
+                        let obliged =
+                            plan_engine::pipelining::gate::has_obligations(state, node_id);
+                        let (base, unselectable) = if obliged {
+                            let picked = super::pipelining::verify_baseline(state, node_id);
+                            (None, picked.is_none())
+                        } else {
+                            let base = adopted.or(att_head).or(reviewed).or(pr_head);
+                            (base.map(str::to_owned), base.is_none())
                         };
                         let head = pr_head
                             .or(att_head)

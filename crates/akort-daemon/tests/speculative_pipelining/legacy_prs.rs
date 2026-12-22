@@ -64,21 +64,6 @@ async fn settle(world: &World, c1: &str) {
     world.drain().await;
 }
 
-#[tokio::test]
-async fn the_open_follow_up_stays_current_when_it_merges_after_the_upgrade() {
-    let (world, c1, c2) = upgraded("pipe-pr-open", ForgePrState::Merged, ForgePrState::Open).await;
-    settle(&world, &c1).await;
-    assert_eq!(world.gate(N).await, ["check_failed"], "the CI of 248");
-    assert_blocked(&world.land(N, &c2).await, "lane_blockers");
-
-    observe_red(&world, ForgePrState::Merged, &c2).await;
-    assert_eq!(world.gate(N).await, ["check_failed"], "still that of 248");
-    assert_blocked(&world.mark_done(N).await, "lane_blockers");
-    assert!(!world.is_done(N));
-    world.observe(248, ForgePrState::Merged, &c2).await;
-    assert_done(&world.mark_done(N).await);
-}
-
 /// Every way to judge or finish the lane is refused for the same reason.
 async fn assert_unknown(world: &World, c1: &str, c2: &str) {
     assert!(world.gate(N).await.contains(&UNKNOWN.to_owned()));
@@ -118,4 +103,30 @@ async fn two_open_prs_wait_for_a_relink_and_the_chosen_one_lands() {
     assert_eq!(world.gate(N).await, [""; 0]);
     world.link_pr(N, 249).await;
     world.land_now(N, 248, &c2).await;
+}
+
+/// The two PRs merge in either order as the sync sees it; neither view of them picks one.
+#[tokio::test]
+async fn merges_seen_in_either_order_leave_the_choice_to_a_relink() {
+    let (open, merged) = (ForgePrState::Open, ForgePrState::Merged);
+    for (name, first, second) in [
+        ("pipe-pr-follow-up-last", merged, open),
+        ("pipe-pr-follow-up-first", open, merged),
+    ] {
+        let (world, c1, c2) = upgraded(name, first, second).await;
+        settle(&world, &c1).await;
+        assert_unknown(&world, &c1, &c2).await;
+        if first == open {
+            world.observe(249, merged, &c2).await;
+        } else {
+            observe_red(&world, merged, &c2).await;
+        }
+        assert_unknown(&world, &c1, &c2).await;
+
+        world.link_pr(N, 248).await;
+        assert_eq!(world.gate(N).await, ["check_failed"], "the CI of 248");
+        assert_blocked(&world.mark_done(N).await, "lane_blockers");
+        world.observe(248, merged, &c2).await;
+        assert_done(&world.mark_done(N).await);
+    }
 }

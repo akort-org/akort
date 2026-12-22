@@ -83,6 +83,26 @@ async fn bump_while_queued_keeps_the_lane_open() {
     land_a_follow_up(&world).await;
 }
 
+/// N's old landing outlives N, which finished on a follow-up PR, and the compaction of what N owed.
+#[tokio::test]
+async fn compaction_never_revives_a_superseded_landing() {
+    let (world, c2) = landing("pipe-5e-compacted").await;
+    world.link_pr(N, 3).await;
+    world.push(3, &c2).await;
+    world.observe(3, ForgePrState::Merged, &c2).await;
+    assert_done(&world.mark_done(N).await);
+    world.release(P).await;
+    let folded = world.compact("m1", P).await;
+    assert_ne!(phase(&folded), "rejected", "{folded}");
+    assert_eq!(world.upstream(N, P), None, "nothing is owed any more");
+    let forge = Forge::default();
+    world.drain_forge(&forge).await;
+    assert_eq!(forge.merges(), []);
+    assert_eq!(world.landing(2, &c2), [Stage::Failed; 3]);
+    assert_eq!(queue_state(&world, 2), v1::MergeQueueState::Failed);
+    assert!(world.is_done(N));
+}
+
 /// 5e
 #[tokio::test]
 async fn superseded_pr_cannot_finish_the_lane() {

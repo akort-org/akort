@@ -24,6 +24,7 @@ use crate::error::{Rejection, issue, not_found};
 use crate::mesh::SecretVault;
 use crate::mission::bump;
 use crate::plan_engine::pipelining::{gate, hooks};
+use crate::plan_engine::pr_order;
 use crate::plan_engine::review_gates::{is_merged, lane_blockers, lane_pr};
 use crate::state::ref_id;
 use crate::storage::Tx;
@@ -1849,6 +1850,16 @@ fn superseded(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
         && lane_pr(tx.state(), &landing.lane_id).is_none_or(|pr| ref_id(&pr.r#ref) != pr_id)
 }
 
+/// Whether the landing may no longer send a merge: its node is gone, or finished while a later PR was linked.
+/// An ordinary lane may still land its last linked PR after it is done.
+fn retired(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
+    let state = tx.state();
+    let nodes = &state.internal.nodes;
+    state.get::<v1::PlanNode>(&landing.lane_id).is_none()
+        || nodes.get(&landing.lane_id).is_some_and(|meta| meta.done)
+            && pr_order::replaced(state, &landing.lane_id, pr_id)
+}
+
 fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
     for id in (0..3).map(|i| landing.stage(i)) {
         if stage_state(tx, &id) != Some(v1::LandingStageState::Succeeded) {
@@ -1875,6 +1886,16 @@ fn finish_landing(tx: &mut Tx, landing: &Landing, pr_id: &str) -> Result<Step, R
     Ok(Step::Completed)
 }
 
+/// What a landing asks of the forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForgeCall {
+    Merge,
+    /// The forge already queued this merge, so the drain only checks whether it landed.
+    AwaitQueued,
+    /// An earlier merge call got no answer and must not be repeated; asks once whether it went through.
+    CheckSent,
+}
+
 #[derive(Debug)]
 struct MergeJob {
     intent_key: String,
@@ -1884,8 +1905,7 @@ struct MergeJob {
     repo_id: String,
     number: u64,
     root: Option<PathBuf>,
-    /// The forge already queued this merge, so the drain only checks whether it landed.
-    queued: bool,
+    call: ForgeCall,
 }
 
 /// Whether an unresolved review thread, failing check or other lane blocker at the landing head forbids merging.
@@ -1920,11 +1940,11 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
     let pr_id = ref_id(&pr.r#ref);
     let merged = is_merged(&pr);
     let states: Vec<Option<S>> = ids.iter().map(|id| stage_state(tx, id)).collect();
-    // A merge the forge already queued is only observed from here on, so it is recorded even when superseded.
-    let queued =
-        states[1] == Some(S::Running) && pr.queue_state == Some(v1::MergeQueueState::Queued as i32);
-    if !queued && superseded(tx, &landing, &pr_id) {
-        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane now lands through another PR, or its current PR is unknown; this landing never finishes it");
+    let sent = !merged && states[1] == Some(S::Running);
+    let replaced = superseded(tx, &landing, &pr_id) || !merged && retired(tx, &landing, &pr_id);
+    // The result of a merge that was already sent is still recorded.
+    if replaced && !sent {
+        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane is gone, done or lands through another PR, or its current PR is unknown; this landing never finishes it");
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
         }
@@ -1953,13 +1973,23 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
         } else {
-            if !queued && states[0] == Some(S::Succeeded) && landing_blocked(tx, &landing, &pr)? {
+            let call = if sent && pr.queue_state == Some(v1::MergeQueueState::Queued as i32) {
+                ForgeCall::AwaitQueued
+            } else if replaced {
+                ForgeCall::CheckSent
+            } else {
+                ForgeCall::Merge
+            };
+            if call == ForgeCall::Merge
+                && states[0] == Some(S::Succeeded)
+                && landing_blocked(tx, &landing, &pr)?
+            {
                 set_stage(tx, &ids[1], S::Failed);
                 fail_queue(tx, &pr_id);
                 finish(tx)?;
                 return Ok(Prep::Done(Step::Failed));
             }
-            if !queued {
+            if call == ForgeCall::Merge {
                 set_stage(tx, &ids[1], S::Running);
                 set_queue(tx, &pr_id, v1::MergeQueueState::Merging);
             }
@@ -1971,7 +2001,7 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
                 pr_id,
                 repo_id: pr.repo_id,
                 number: pr.number,
-                queued,
+                call,
             }));
         }
     }
@@ -1988,7 +2018,7 @@ async fn run_merge(
     let slug = resolve_slug(&job.repo_id, job.root.clone())
         .await
         .ok_or_else(no_remote)?;
-    if !job.queued {
+    if job.call == ForgeCall::Merge {
         return client
             .merge_pr(token, &slug, job.number, &job.landing.head)
             .await;
@@ -1998,6 +2028,9 @@ async fn run_merge(
         ForgePrState::Merged if observed.head_sha == job.landing.head => {
             Ok(ForgeMergeOutcome::Merged)
         }
+        ForgePrState::Open if job.call == ForgeCall::CheckSent => Err(ForgeError::Conflict(
+            "the superseded landing was not merged".into(),
+        )),
         ForgePrState::Open if observed.head_sha == job.landing.head => {
             Ok(ForgeMergeOutcome::Queued)
         }

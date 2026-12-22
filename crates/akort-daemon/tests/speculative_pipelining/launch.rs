@@ -1,9 +1,10 @@
 //! Wave 2 starts at C1 while Wave 1 is still in review; nothing about landing is relaxed.
 
+use akort_daemon::mcp::dispatch_builtin_tool;
 use akort_daemon::plan_engine::pipelining::{ReconcileState, Upstream};
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::common::node_revision;
+use crate::common::owner;
 use crate::support::*;
 
 /// 1a
@@ -188,16 +189,6 @@ async fn late_work_on_an_unmarked_upstream_owes_nothing() {
     assert_done(&world.mark_done(N).await);
 }
 
-async fn compact(world: &World, milestone: &str, id: &str) -> Value {
-    let args = json!({
-        "action": "compact_plan", "mission_id": MISSION, "milestone_id": milestone,
-        "selection": [{
-            "node_id": id, "expected_revision": node_revision(&world.daemon, id),
-        }],
-    });
-    world.mcp("akort.plan_manage", args).await
-}
-
 /// 1f
 #[tokio::test]
 async fn compaction_waits_for_dependents() {
@@ -206,18 +197,44 @@ async fn compaction_waits_for_dependents() {
     world.finish(P, &c1).await;
     world.release(P).await;
     assert_eq!(world.dep(N, P).state, ReconcileState::None);
-    assert_blocked(&compact(&world, "m1", P).await, "speculative_deps");
+    assert_blocked(&world.compact("m1", P).await, "speculative_deps");
 
     world.evidence(N, &c2, None).await;
     world.drain().await;
     assert_eq!(world.dep(N, P).state, ReconcileState::Clean);
-    assert_blocked(&compact(&world, "m1", P).await, "speculative_deps");
+    assert_blocked(&world.compact("m1", P).await, "speculative_deps");
 
     assert_done(&world.mark_done(N).await);
-    let folded = compact(&world, "m1", P).await;
+    let folded = world.compact("m1", P).await;
     assert_ne!(phase(&folded), "rejected", "{folded}");
     assert_eq!(world.upstream(N, P), None, "its rows went with it");
     world.daemon.read(|s| {
         assert!(!s.internal.pipelining.nodes.contains_key(P));
     });
+}
+
+/// The lane is verified before `run_ready` recorded what it owes, without naming a baseline.
+#[tokio::test]
+async fn a_late_verification_never_measures_a_lane_against_its_own_head() {
+    let world = World::new("pipe-1e-scope").await;
+    let nodes = [seam(P, &[P_FILE]), lane(N, &[N_FILE])];
+    world.dag(&nodes, &[code_ready(P, N)]).await;
+    let c1 = world.open_upstream(P, P_FILE).await;
+    world.start(N, &c1).await;
+    let c2 = world.commit(N, &[(N_FILE, "n\n"), (P_FILE, "not mine\n")]);
+    world.link_pr(N, 2).await;
+    world.push(2, &c2).await;
+    assert_eq!(world.upstream(N, P), None, "nothing is recorded yet");
+
+    let args = json!({ "action": "verify", "node_id": N, "head_sha": c2 });
+    let actor = owner();
+    let asked = dispatch_builtin_tool(&world.daemon, &actor, "akort.lane_verify", args);
+    let refused = within(asked).await.expect_err("no baseline to pick");
+    assert!(refused.to_string().contains("baseline_ref="), "{refused}");
+    assert_eq!(world.attestation(N), None);
+
+    let ran = world.verify(N, &c2, Some(&c1)).await;
+    assert!(!ran.passed);
+    let reason = ran.reason.unwrap_or_default();
+    assert!(reason.contains(P_FILE), "{reason}");
 }

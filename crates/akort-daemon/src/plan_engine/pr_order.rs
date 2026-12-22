@@ -3,7 +3,6 @@
 use akort_proto::v1;
 
 use super::pipelining::gate;
-use super::review_gates::is_merged;
 use crate::state::{DaemonState, ref_id};
 use crate::storage::Tx;
 
@@ -84,18 +83,12 @@ pub(crate) fn on_unlinked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
     store(tx, lane_id, order);
 }
 
-/// Call with the lane's first speculative obligation: its only unmerged PR is the follow-up of the merged ones.
-pub(super) fn on_obliged(tx: &mut Tx, lane_id: &str) {
-    if current(tx.state(), lane_id).is_ok() {
-        return;
-    }
-    let open = linked(tx.state(), lane_id).filter(|pr| !is_merged(pr));
-    let open: Vec<String> = open.map(|pr| ref_id(&pr.r#ref)).collect();
-    if open.len() == 1 {
-        store(tx, lane_id, open);
-    } else {
-        tracing::warn!(lane = %lane_id, open = open.len(), "several linked PRs and no recorded order; link the PR that lands the lane again");
-    }
+/// Whether another PR is known to have been linked after `pr_id`.
+pub(crate) fn replaced(state: &DaemonState, lane_id: &str, pr_id: &str) -> bool {
+    let order = state.internal.lane_pr_order.get(lane_id);
+    order
+        .and_then(|order| order.last())
+        .is_some_and(|last| last != pr_id)
 }
 
 #[cfg(test)]

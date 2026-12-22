@@ -1,9 +1,12 @@
 //! Real git on real worktrees.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
+use crate::common::TestDir;
 use crate::support::World;
 
 /// Runs git under a wall-clock limit, away from the user's configuration.
@@ -80,5 +83,62 @@ impl Checkout {
     #[track_caller]
     pub fn assert_unchanged(&self, world: &World, id: &str) {
         assert_eq!(&Self::of(world, id), self, "{id} was touched");
+    }
+}
+
+/// Every git run of this process, one line each, logged by a wrapper that is first on its PATH.
+pub struct CountedGit(PathBuf);
+
+const GIT_LOG: &str = "AKORT_TEST_GIT_LOG";
+/// Bounds the process of a counted test.
+const COUNTED_LIMIT: Duration = Duration::from_secs(240);
+
+impl CountedGit {
+    /// `Some` in the process that counts; else runs `test` there, to its end, and returns `None`.
+    pub fn here(test: &str) -> Option<Self> {
+        if let Some(log) = std::env::var_os(GIT_LOG) {
+            return Some(Self(log.into()));
+        }
+        let dir = TestDir::new("counted-git");
+        let path = std::env::var_os("PATH").expect("PATH");
+        let real = std::env::split_paths(&path)
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .expect("git on PATH");
+        let log = dir.path().join("git.log");
+        let wrapper = dir.path().join("git");
+        let (logged, real) = (log.display(), real.display());
+        let script = format!("#!/bin/sh\necho \"$*\" >>'{logged}'\nexec '{real}' \"$@\"\n");
+        std::fs::write(&wrapper, script).expect("wrapper");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&wrapper, mode).expect("chmod");
+        let dirs = [dir.path().to_owned()];
+        let path = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(&path)));
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env("PATH", path.expect("PATH"))
+            .env(GIT_LOG, &log)
+            .spawn()
+            .expect("counted test");
+        let until = Instant::now() + COUNTED_LIMIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll") {
+                break status;
+            }
+            if Instant::now() > until {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{test} did not end");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{test}: {status}");
+        assert!(log.exists(), "{test} never ran");
+        None
+    }
+
+    pub fn runs(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(&self.0).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
     }
 }
