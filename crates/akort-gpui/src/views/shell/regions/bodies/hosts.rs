@@ -1,108 +1,21 @@
-//! The parts of the main window: what each draws and the key it compares on a store change.
+//! The parts whose views read the session itself: the chat, the Control Panel and the overlays.
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     Styled, WindowId, div,
 };
 
+use super::super::keys::{ChatKey, OverlayKey, Page, PanelKey};
+use super::RegionBody;
 use crate::layout::{LayoutRects, Rect};
 use crate::session::{AgentPresentation, DesktopSession, ManagementView, PanelTab};
 use crate::views::coordinator::{CoordinatorUiState, render_coordinator_with_state};
 use crate::views::shell::ShellUiState;
-use crate::views::shell::chrome::render_chrome;
 use crate::views::shell::menus::render_shell_dropdowns;
-use crate::views::shell::rail::{render_expanded_rail_content, render_rail};
-use crate::views::shell::status::render_status;
 use crate::views::{
     agent_chat, details, docs, environments, grid, home, needs_you, onboarding, overlays, plan,
     prs, routing, schedules, settings, tree,
 };
-
-use super::frame::header_rect;
-use super::keys::{ChatKey, OverlayKey, Page, PanelKey, SnapshotArcs};
-
-/// One part of the main window. A key must cover every store input of `render`; UI inputs notify.
-pub(crate) trait RegionBody: 'static {
-    type Key: PartialEq + 'static;
-
-    fn key(&self, session: &DesktopSession, cx: &App) -> Self::Key;
-
-    fn render(
-        &self,
-        session: &DesktopSession,
-        layout: &LayoutRects,
-        cx: &mut Context<DesktopSession>,
-    ) -> AnyElement;
-}
-
-pub(crate) struct Rail {
-    pub(crate) shell_ui: Option<Entity<ShellUiState>>,
-    /// Drawn over the page in portrait, always expanded.
-    pub(crate) in_drawer: bool,
-}
-
-impl RegionBody for Rail {
-    type Key = SnapshotArcs;
-
-    fn key(&self, session: &DesktopSession, _: &App) -> SnapshotArcs {
-        SnapshotArcs::of(session)
-    }
-
-    fn render(
-        &self,
-        session: &DesktopSession,
-        layout: &LayoutRects,
-        cx: &mut Context<DesktopSession>,
-    ) -> AnyElement {
-        let shell_ui = self.shell_ui.as_ref();
-        if self.in_drawer {
-            render_expanded_rail_content(session, layout, shell_ui, true, cx)
-        } else {
-            render_rail(session, layout, shell_ui, cx)
-        }
-    }
-}
-
-pub(crate) struct Header {
-    pub(crate) shell_ui: Option<Entity<ShellUiState>>,
-}
-
-impl RegionBody for Header {
-    type Key = SnapshotArcs;
-
-    fn key(&self, session: &DesktopSession, _: &App) -> SnapshotArcs {
-        SnapshotArcs::of(session)
-    }
-
-    fn render(
-        &self,
-        session: &DesktopSession,
-        layout: &LayoutRects,
-        cx: &mut Context<DesktopSession>,
-    ) -> AnyElement {
-        let rect = header_rect(layout);
-        render_chrome(session, layout, rect, self.shell_ui.as_ref(), cx)
-    }
-}
-
-pub(crate) struct Status;
-
-impl RegionBody for Status {
-    type Key = SnapshotArcs;
-
-    fn key(&self, session: &DesktopSession, _: &App) -> SnapshotArcs {
-        SnapshotArcs::of(session)
-    }
-
-    fn render(
-        &self,
-        session: &DesktopSession,
-        layout: &LayoutRects,
-        cx: &mut Context<DesktopSession>,
-    ) -> AnyElement {
-        render_status(session, layout, cx)
-    }
-}
 
 pub(crate) struct Chat {
     pub(crate) coordinator_ui: Option<Entity<CoordinatorUiState>>,
