@@ -1,28 +1,36 @@
 const GITHUB = "https://github.com/akort-org/akort";
 const GITHUB_RELEASES = `${GITHUB}/releases`;
+const VERSION = "0.1.0";
+const RELEASE_DOWNLOAD = `${GITHUB_RELEASES}/download/v${VERSION}`;
 
 export type InstallOs = "windows" | "linux" | "macos";
-
-export interface InstallLineComment {
-  readonly id: string;
-  readonly comment: string;
-}
+export type InstallMethodId = "release" | "nix" | "cargo" | "installer" | "wsl2";
 
 export interface InstallLineCommand {
   readonly id: string;
   readonly command: string;
 }
 
-export type InstallLine = InstallLineComment | InstallLineCommand;
+export interface InstallMethodSpec {
+  readonly id: InstallMethodId;
+  readonly label: string;
+  readonly badge?: string;
+  readonly commandsLabel: string;
+  readonly copyAriaLabel: string;
+  readonly lines: readonly InstallLineCommand[];
+  readonly notice?: {
+    readonly title: string;
+    readonly body: string;
+  };
+  readonly footnote?: string;
+}
 
 export interface InstallTabSpec {
   readonly id: InstallOs;
   readonly label: string;
   readonly badge?: string;
-  readonly blockLabel: string;
-  readonly commandsLabel: string;
-  readonly copyAriaLabel: string;
-  readonly lines: readonly InstallLine[];
+  readonly defaultMethod: InstallMethodId;
+  readonly methods: readonly InstallMethodSpec[];
 }
 
 export interface InstallNavigatorLike {
@@ -31,49 +39,18 @@ export interface InstallNavigatorLike {
   readonly userAgent?: string | undefined;
 }
 
-const BUILD_COMMANDS: readonly InstallLine[] = [
+const SOURCE_BUILD_LINES: readonly InstallLineCommand[] = [
   { id: "clone", command: "git clone https://github.com/akort-org/akort && cd akort" },
   {
     id: "build",
     command:
       "cargo build --release -p akort-daemon -p akort-shim -p akort-mcp-bridge -p akort-desktop -p akort-browser-host",
   },
+  { id: "run", command: "./target/release/akort-desktop" },
 ];
 
-const DAEMON_COMMAND: InstallLineCommand = {
-  id: "daemon",
-  command:
-    './target/release/akortd --state-dir "${AKORT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/akort}" --mcp-bridge "$PWD/target/release/akort-mcp-bridge"',
-};
-
-const DESKTOP_COMMAND: InstallLineCommand = {
-  id: "desktop",
-  command: "./target/release/akort-desktop",
-};
-
-const EXTENSIONS_COMMENT: InstallLineComment = {
-  id: "extensions",
-  comment: "# Browser extension: Chrome MV3 (.zip) and Firefox (.xpi) packages are attached to the same release",
-};
-
-const UNIX_TAIL: readonly InstallLine[] = [
-  EXTENSIONS_COMMENT,
-  { id: "nix-comment", comment: "# Or run with Nix" },
+const NIX_LINES: readonly InstallLineCommand[] = [
   { id: "nix", command: "nix run github:akort-org/akort" },
-  { id: "source-comment", comment: "# Or build from source" },
-  ...BUILD_COMMANDS,
-  {
-    id: "terminal-1",
-    comment:
-      "# Terminal 1: start the local daemon with a state dir and point your agent at the MCP bridge",
-  },
-  DAEMON_COMMAND,
-  {
-    id: "terminal-2",
-    comment:
-      "# Terminal 2 (in the akort checkout): launch the desktop app and create your first project",
-  },
-  DESKTOP_COMMAND,
 ];
 
 export const INSTALL_TABS: readonly InstallTabSpec[] = [
@@ -81,59 +58,109 @@ export const INSTALL_TABS: readonly InstallTabSpec[] = [
     id: "windows",
     label: "Windows",
     badge: "soon",
-    blockLabel: "Install Akort 0.1.0 · Windows (soon)",
-    commandsLabel: "Install commands for Akort 0.1.0 on Windows",
-    copyAriaLabel: "Copy Windows install commands",
-    lines: [
+    defaultMethod: "installer",
+    methods: [
       {
-        id: "releases",
-        comment:
-          "# Native Windows x86_64 installers/binaries for 0.1.0 are coming soon on GitHub Releases",
+        id: "installer",
+        label: "Installer",
+        badge: "soon",
+        commandsLabel: "Windows installer availability for Akort 0.1.0",
+        copyAriaLabel: "Copy Windows release URL",
+        lines: [],
+        notice: {
+          title: `Native Windows x86_64 builds for ${VERSION} are coming soon.`,
+          body: "Signed via SignPath Foundation on GitHub Releases. Switch to WSL2 to build and run Akort today.",
+        },
+        footnote: "Chrome MV3 (.zip) and Firefox (.xpi) extensions ship on GitHub Releases.",
       },
       {
-        id: "signing",
-        comment: "# Signed via SignPath Foundation — https://github.com/akort-org/akort/releases",
+        id: "wsl2",
+        label: "WSL2",
+        commandsLabel: "Install commands for Akort 0.1.0 in WSL2",
+        copyAriaLabel: "Copy WSL2 install commands",
+        lines: SOURCE_BUILD_LINES,
+        footnote: "Run inside Ubuntu or Debian WSL2 (requires Rust 1.100+ and WSLg).",
       },
-      EXTENSIONS_COMMENT,
-      { id: "wsl-comment", comment: "# Until then, build from source inside WSL2 (Ubuntu/Debian)" },
-      ...BUILD_COMMANDS,
-      {
-        id: "wsl-daemon",
-        comment: "# In WSL2: start the local daemon and point your agent at the MCP bridge",
-      },
-      DAEMON_COMMAND,
-      { id: "wsl-desktop", comment: "# Launch the desktop app (WSLg or native Windows release when ready)" },
-      DESKTOP_COMMAND,
     ],
   },
   {
     id: "linux",
     label: "Linux",
-    blockLabel: "Install Akort 0.1.0 · Linux",
-    commandsLabel: "Install commands for Akort 0.1.0 on Linux",
-    copyAriaLabel: "Copy Linux install commands",
-    lines: [
+    defaultMethod: "release",
+    methods: [
       {
-        id: "releases",
-        comment: "# Akort 0.1.0 binaries on GitHub Releases: linux-x86_64 / linux-aarch64 (.tar.gz)",
+        id: "release",
+        label: "Release",
+        commandsLabel: "Release archive install commands for Akort 0.1.0 on Linux",
+        copyAriaLabel: "Copy Linux release install commands",
+        lines: [
+          {
+            id: "fetch",
+            command: `curl -fLO ${RELEASE_DOWNLOAD}/akort-${VERSION}-linux-x86_64.tar.gz`,
+          },
+          {
+            id: "extract",
+            command: `tar -xzf akort-${VERSION}-linux-x86_64.tar.gz && ./akort-${VERSION}-linux-x86_64/akort-desktop`,
+          },
+        ],
+        footnote: `Also available for linux-aarch64, plus Chrome (.zip) and Firefox (.xpi) on GitHub Releases.`,
       },
-      { id: "releases-url", comment: `# ${GITHUB_RELEASES}` },
-      ...UNIX_TAIL,
+      {
+        id: "nix",
+        label: "Nix",
+        commandsLabel: "Nix install command for Akort 0.1.0 on Linux",
+        copyAriaLabel: "Copy Linux Nix command",
+        lines: NIX_LINES,
+        footnote: "Flake ships package, NixOS module, and devShell for x86_64 and aarch64.",
+      },
+      {
+        id: "cargo",
+        label: "Cargo",
+        commandsLabel: "Source build commands for Akort 0.1.0 on Linux",
+        copyAriaLabel: "Copy Linux Cargo build commands",
+        lines: SOURCE_BUILD_LINES,
+        footnote: "Requires Rust 1.100+ (edition 2024). akort-desktop starts akortd automatically.",
+      },
     ],
   },
   {
     id: "macos",
     label: "macOS",
-    blockLabel: "Install Akort 0.1.0 · macOS",
-    commandsLabel: "Install commands for Akort 0.1.0 on macOS",
-    copyAriaLabel: "Copy macOS install commands",
-    lines: [
+    defaultMethod: "release",
+    methods: [
       {
-        id: "releases",
-        comment: "# Akort 0.1.0 binaries on GitHub Releases: macos-arm64 / macos-x86_64 (.tar.gz)",
+        id: "release",
+        label: "Release",
+        commandsLabel: "Release archive install commands for Akort 0.1.0 on macOS",
+        copyAriaLabel: "Copy macOS release install commands",
+        lines: [
+          {
+            id: "fetch",
+            command: `curl -fLO ${RELEASE_DOWNLOAD}/akort-${VERSION}-macos-arm64.tar.gz`,
+          },
+          {
+            id: "extract",
+            command: `tar -xzf akort-${VERSION}-macos-arm64.tar.gz && ./akort-${VERSION}-macos-arm64/akort-desktop`,
+          },
+        ],
+        footnote: `Also available for macos-x86_64, plus Chrome (.zip) and Firefox (.xpi) on GitHub Releases.`,
       },
-      { id: "releases-url", comment: `# ${GITHUB_RELEASES}` },
-      ...UNIX_TAIL,
+      {
+        id: "nix",
+        label: "Nix",
+        commandsLabel: "Nix install command for Akort 0.1.0 on macOS",
+        copyAriaLabel: "Copy macOS Nix command",
+        lines: NIX_LINES,
+        footnote: "Flake ships package, nix-darwin module, and devShell for Apple Silicon and Intel.",
+      },
+      {
+        id: "cargo",
+        label: "Cargo",
+        commandsLabel: "Source build commands for Akort 0.1.0 on macOS",
+        copyAriaLabel: "Copy macOS Cargo build commands",
+        lines: SOURCE_BUILD_LINES,
+        footnote: "Requires Rust 1.100+ (edition 2024). akort-desktop starts akortd automatically.",
+      },
     ],
   },
 ] as const;
@@ -145,17 +172,23 @@ export const INSTALL_COPY = {
   headingId: "install-heading",
   heading: "Take back the loop",
   switcherLabel: "Operating system",
+  methodSwitcherLabel: "Install method",
   tabs: INSTALL_TABS,
   copy: {
     idle: "Copy",
     copied: "Copied",
     failed: "Select and copy",
-    idleAriaLabel: "Copy all install commands",
+    idleAriaLabel: "Copy install commands",
     copiedAnnounce: "Install commands copied to clipboard.",
     failedAnnounce: "Copy failed. The commands are selected; press Ctrl+C or Command+C to copy them.",
   },
+  releasesButton: {
+    label: "Releases",
+    href: GITHUB_RELEASES,
+    ariaLabel: "Open Akort 0.1.0 releases on GitHub",
+  },
   note: {
-    prefix: "Akort 0.1.0 is available now on ",
+    prefix: `Akort ${VERSION} is available now on `,
     linkLabel: "GitHub Releases",
     href: GITHUB_RELEASES,
   },
@@ -210,8 +243,18 @@ export function getInstallTab(os: InstallOs): InstallTabSpec {
   return INSTALL_TABS.find((tab) => tab.id === os) ?? INSTALL_TABS[1]!;
 }
 
-export function formatInstallCommands(tab: InstallTabSpec): string {
-  return tab.lines.map((line) => ("comment" in line ? line.comment : line.command)).join("\n");
+export function getInstallMethod(tab: InstallTabSpec, methodId?: InstallMethodId): InstallMethodSpec {
+  return (
+    tab.methods.find((method) => method.id === (methodId ?? tab.defaultMethod)) ?? tab.methods[0]!
+  );
+}
+
+export function formatInstallCommands(tab: InstallTabSpec, methodId?: InstallMethodId): string {
+  const method = getInstallMethod(tab, methodId);
+  if (method.lines.length > 0) {
+    return method.lines.map((line) => line.command).join("\n");
+  }
+  return method.notice ? `${method.notice.title}\n${method.notice.body}` : GITHUB_RELEASES;
 }
 
 export function getNextInstallTabIndex(currentIndex: number, key: string, count = INSTALL_TABS.length): number | null {

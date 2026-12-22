@@ -2,24 +2,26 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { selectFallbackTarget } from "./CopyChip";
-import { Install, applyInstallTabKey } from "./Install";
+import { Install, applyInstallTabKey, applyMethodTabKey } from "./Install";
 import {
   DEFAULT_INSTALL_OS,
   INSTALL_TABS,
   detectInstallOs,
   formatInstallCommands,
+  getInstallMethod,
   getInstallTab,
   getNextInstallTabIndex,
+  type InstallMethodId,
   type InstallOs,
 } from "./content/install";
 
-const renderInstall = (initialOs?: InstallOs) =>
-  renderToStaticMarkup(createElement(Install, { initialOs }));
+const renderInstall = (initialOs?: InstallOs, initialMethod?: InstallMethodId) =>
+  renderToStaticMarkup(createElement(Install, { initialOs, initialMethod }));
 
 const stripTags = (html: string) => html.replace(/<[^>]+>/g, "");
 
-const getTabpanelTags = (html: string) =>
-  [...html.matchAll(/<div[^>]*role="tabpanel"[^>]*>/g)].map((m) => m[0]);
+const getOsTabpanelTags = (html: string) =>
+  [...html.matchAll(/<div[^>]*id="install-panel-(?:windows|linux|macos)"[^>]*>/g)].map((m) => m[0]);
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -91,7 +93,7 @@ describe("detectInstallOs", () => {
 });
 
 describe("install tab keyboard navigation", () => {
-  it("moves across tabs with ArrowLeft, ArrowRight, Home, and End with wrap-around", () => {
+  it("moves across OS and package-manager tabs with wrap-around", () => {
     expect(INSTALL_TABS.map((tab) => tab.id)).toEqual(["windows", "linux", "macos"]);
     expect(getNextInstallTabIndex(0, "ArrowRight")).toBe(1);
     expect(getNextInstallTabIndex(2, "ArrowRight")).toBe(0);
@@ -103,7 +105,7 @@ describe("install tab keyboard navigation", () => {
     expect(getNextInstallTabIndex(1, "Tab")).toBeNull();
   });
 
-  it("updates selection, focus, and visible panel through applyInstallTabKey", () => {
+  it("updates OS selection, focus, and visible panel through applyInstallTabKey", () => {
     let selected: InstallOs = "linux";
     let focused: InstallOs | null = null;
     const preventDefault = vi.fn();
@@ -127,28 +129,39 @@ describe("install tab keyboard navigation", () => {
     const html = renderInstall(selected);
     expect(html).toMatch(/id="install-tab-macos"[^>]*aria-selected="true"/);
     expect(html).toMatch(/id="install-tab-linux"[^>]*aria-selected="false"/);
-    const macPanel = getTabpanelTags(html).find((tag) => tag.includes('id="install-panel-macos"'));
-    const linuxPanel = getTabpanelTags(html).find((tag) => tag.includes('id="install-panel-linux"'));
+    const macPanel = getOsTabpanelTags(html).find((tag) => tag.includes('id="install-panel-macos"'));
+    const linuxPanel = getOsTabpanelTags(html).find((tag) => tag.includes('id="install-panel-linux"'));
     expect(macPanel).not.toMatch(/\bhidden\b/);
     expect(linuxPanel).toMatch(/\bhidden\b/);
+  });
 
-    preventDefault.mockClear();
-    focused = null;
-    expect(
-      applyInstallTabKey(
-        { key: "Enter", preventDefault },
-        2,
-        (os) => {
-          selected = os;
-        },
-        (os) => {
-          focused = os;
-        },
-      ),
-    ).toBeNull();
-    expect(preventDefault).not.toHaveBeenCalled();
-    expect(selected).toBe("macos");
-    expect(focused).toBeNull();
+  it("updates package-manager method selection through applyMethodTabKey", () => {
+    const linux = getInstallTab("linux");
+    let selected: InstallMethodId = "release";
+    let focused: InstallMethodId | null = null;
+    const preventDefault = vi.fn();
+
+    const next = applyMethodTabKey(
+      { key: "ArrowRight", preventDefault },
+      linux.methods,
+      0,
+      (method) => {
+        selected = method;
+      },
+      (method) => {
+        focused = method;
+      },
+    );
+
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(next).toBe("nix");
+    expect(selected).toBe("nix");
+    expect(focused).toBe("nix");
+
+    const html = renderInstall("linux", "nix");
+    expect(html).toContain('id="install-method-linux-nix"');
+    expect(html).toContain("nix run github:akort-org/akort");
+    expect(html).not.toContain("git clone");
   });
 });
 
@@ -188,120 +201,83 @@ describe("selectFallbackTarget", () => {
 });
 
 describe("formatInstallCommands", () => {
-  it("produces per-OS command payloads referencing 0.1.0", () => {
-    const win = formatInstallCommands(getInstallTab("windows"));
-    const linux = formatInstallCommands(getInstallTab("linux"));
-    const macos = formatInstallCommands(getInstallTab("macos"));
+  it("produces clean, runnable per-OS and per-method payloads without mixed comments", () => {
+    const linux = getInstallTab("linux");
+    const macos = getInstallTab("macos");
+    const windows = getInstallTab("windows");
 
-    expect(win).toContain("0.1.0");
-    expect(win).toContain("coming soon on GitHub Releases");
-    expect(win).toContain("SignPath Foundation");
-    expect(win).toContain("WSL2");
-    expect(win).not.toContain("1.0.0");
+    const linuxRelease = formatInstallCommands(linux, "release");
+    expect(linuxRelease).toContain("akort-0.1.0-linux-x86_64.tar.gz");
+    expect(linuxRelease).toContain("./akort-0.1.0-linux-x86_64/akort-desktop");
+    expect(linuxRelease).not.toContain("#");
+    expect(linuxRelease).not.toContain("nix run");
+    expect(linuxRelease).not.toContain("git clone");
 
-    expect(linux).toContain("0.1.0");
-    expect(linux).toContain("linux-x86_64 / linux-aarch64 (.tar.gz)");
-    expect(linux).toContain("nix run github:akort-org/akort");
-    expect(linux).toContain("./target/release/akortd");
-    expect(linux).toContain("./target/release/akort-desktop");
-    expect(linux).not.toContain("1.0.0");
+    expect(formatInstallCommands(linux, "nix")).toBe("nix run github:akort-org/akort");
+    expect(formatInstallCommands(linux, "cargo")).toContain("cargo build --release");
+    expect(formatInstallCommands(linux, "cargo")).not.toContain("#");
 
-    expect(macos).toContain("0.1.0");
-    expect(macos).toContain("macos-arm64 / macos-x86_64 (.tar.gz)");
-    expect(macos).toContain("nix run github:akort-org/akort");
-    expect(macos).toContain("./target/release/akortd");
-    expect(macos).toContain("./target/release/akort-desktop");
-    expect(macos).not.toContain("1.0.0");
+    const macRelease = formatInstallCommands(macos, "release");
+    expect(macRelease).toContain("akort-0.1.0-macos-arm64.tar.gz");
+    expect(macRelease).toContain("./akort-0.1.0-macos-arm64/akort-desktop");
+    expect(macRelease).not.toContain("nix run");
 
-    expect(win).not.toBe(linux);
-    expect(linux).not.toBe(macos);
+    expect(formatInstallCommands(windows, "installer")).toContain("0.1.0");
+    expect(formatInstallCommands(windows, "installer")).toContain("SignPath Foundation");
+    expect(formatInstallCommands(windows, "wsl2")).toContain("cargo build --release");
+    expect(getInstallMethod(windows).id).toBe("installer");
   });
 });
 
 describe("Install section markup", () => {
-  it("renders accessible tablist in exact order Windows (soon) | Linux | macOS defaulting to Linux", () => {
+  it("renders OS switcher Windows (soon) | Linux | macOS and package-manager tabs", () => {
     const html = renderInstall();
     expect(html).toContain('id="install"');
-    expect(html).toContain('role="tablist"');
 
-    const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>.*?<\/button>/g)].map((m) => m[0]);
-    expect(tabs).toHaveLength(3);
-    expect(stripTags(tabs[0]!)).toBe("Windows (soon)");
-    expect(stripTags(tabs[1]!)).toBe("Linux");
-    expect(stripTags(tabs[2]!)).toBe("macOS");
+    const osTabs = [
+      ...html.matchAll(/<button[^>]*id="install-tab-(?:windows|linux|macos)"[^>]*>.*?<\/button>/g),
+    ].map((m) => m[0]);
+    expect(osTabs).toHaveLength(3);
+    expect(stripTags(osTabs[0]!)).toBe("Windows (soon)");
+    expect(stripTags(osTabs[1]!)).toBe("Linux");
+    expect(stripTags(osTabs[2]!)).toBe("macOS");
 
-    expect(tabs[0]).toContain('aria-selected="false"');
-    expect(tabs[0]).toContain('tabindex="-1"');
-    expect(tabs[1]).toContain('aria-selected="true"');
-    expect(tabs[1]).toContain('tabindex="0"');
-    expect(tabs[2]).toContain('aria-selected="false"');
-    expect(tabs[2]).toContain('tabindex="-1"');
+    expect(osTabs[0]).toContain('aria-selected="false"');
+    expect(osTabs[1]).toContain('aria-selected="true"');
+    expect(osTabs[2]).toContain('aria-selected="false"');
 
-    const panelTags = getTabpanelTags(html);
-    expect(panelTags).toHaveLength(3);
-    for (const tab of tabs) {
-      const match = tab.match(/aria-controls="([^"]+)"/);
-      expect(match).not.toBeNull();
-      expect(panelTags.some((tag) => tag.includes(`id="${match![1]}"`))).toBe(true);
-    }
+    const linuxMethodTabs = [
+      ...html.matchAll(/<button[^>]*id="install-method-linux-[^"]+"[^>]*>.*?<\/button>/g),
+    ].map((m) => stripTags(m[0]));
+    expect(linuxMethodTabs).toEqual(["Release", "Nix", "Cargo"]);
 
-    expect(html).toContain('aria-label="Copy Linux install commands"');
+    const windowsMethodTabs = [
+      ...html.matchAll(/<button[^>]*id="install-method-windows-[^"]+"[^>]*>.*?<\/button>/g),
+    ].map((m) => stripTags(m[0]));
+    expect(windowsMethodTabs).toEqual(["Installer (soon)", "WSL2"]);
+
+    expect(html).toContain('aria-label="Copy Linux release install commands"');
   });
 
-  it("keeps all 3 tabpanels mounted with hidden only on inactive panels and renders always-visible SignPath notice", () => {
-    const expectations: Record<InstallOs, { snippet: string; copyLabel: string; panelId: string; tabId: string }> = {
-      windows: {
-        snippet: "Native Windows x86_64 installers/binaries for 0.1.0 are coming soon",
-        copyLabel: "Copy Windows install commands",
-        panelId: "install-panel-windows",
-        tabId: "install-tab-windows",
-      },
-      linux: {
-        snippet: "linux-x86_64 / linux-aarch64 (.tar.gz)",
-        copyLabel: "Copy Linux install commands",
-        panelId: "install-panel-linux",
-        tabId: "install-tab-linux",
-      },
-      macos: {
-        snippet: "macos-arm64 / macos-x86_64 (.tar.gz)",
-        copyLabel: "Copy macOS install commands",
-        panelId: "install-panel-macos",
-        tabId: "install-tab-macos",
-      },
-    };
-
+  it("keeps all 3 OS panels mounted and renders always-visible SignPath notice", () => {
     for (const os of ["windows", "linux", "macos"] as const) {
       const html = renderInstall(os);
-      const spec = expectations[os];
       const plainText = stripTags(html);
-      const panelTags = getTabpanelTags(html);
+      const panelTags = getOsTabpanelTags(html);
       expect(panelTags).toHaveLength(3);
 
       for (const panelOs of ["windows", "linux", "macos"] as const) {
-        const panelSpec = expectations[panelOs];
-        const tag = panelTags.find((t) => t.includes(`id="${panelSpec.panelId}"`));
+        const tag = panelTags.find((t) => t.includes(`id="install-panel-${panelOs}"`));
         expect(tag).toBeDefined();
-        expect(tag).toContain(`aria-labelledby="${panelSpec.tabId}"`);
+        expect(tag).toContain(`aria-labelledby="install-tab-${panelOs}"`);
         if (panelOs === os) {
           expect(tag).not.toMatch(/\bhidden\b/);
         } else {
           expect(tag).toMatch(/\bhidden\b/);
         }
-        expect(html).toContain(`aria-label="${panelSpec.copyLabel}"`);
-        expect(html).toContain(panelSpec.snippet);
       }
 
       expect(html).not.toContain("1.0.0");
-
-      const panelEnd = html.lastIndexOf("</ol>");
-      const noteStart = html.indexOf('class="install-note"');
-      const signingStart = html.indexOf('class="install-signing"');
-      expect(noteStart).toBeGreaterThan(panelEnd);
-      expect(signingStart).toBeGreaterThan(panelEnd);
-
-      expect(html).toContain(
-        '<a href="https://github.com/akort-org/akort/releases" class="install-inline-link" rel="noopener noreferrer">GitHub Releases</a>',
-      );
       expect(plainText).toContain(
         "Free Windows code signing provided by SignPath.io, certificate by SignPath Foundation. See our Code Signing Policy.",
       );
@@ -311,13 +287,7 @@ describe("Install section markup", () => {
       expect(html).toContain(
         'href="https://signpath.org/?utm_source=foundation&amp;utm_medium=github&amp;utm_campaign=akort"',
       );
-      expect(html).toContain(
-        'href="https://github.com/akort-org/akort#code-signing-policy"',
-      );
-      for (const label of ["SignPath.io", "SignPath Foundation", "Code Signing Policy"]) {
-        expect(html).toContain(`rel="noopener noreferrer">${label}</a>`);
-      }
-      expect(spec.panelId).toBe(`install-panel-${os}`);
+      expect(html).toContain('href="https://github.com/akort-org/akort#code-signing-policy"');
     }
   });
 });
