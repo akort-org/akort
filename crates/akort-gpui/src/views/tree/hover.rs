@@ -455,6 +455,8 @@ pub struct WindowTreeSlot {
     pub menu_was_open_for_active: bool,
     pub focus_handle: Option<FocusHandle>,
     pub space_held: bool,
+    /// The user picked Canvas in this window, so a narrow panel keeps it.
+    pub canvas_chosen: bool,
     pub camera_tween: Option<CameraTween>,
     pub pending_camera_commit: Option<(Camera, bool)>,
     pub window_observers: Vec<Subscription>,

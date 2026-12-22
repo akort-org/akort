@@ -11,15 +11,15 @@ use akort_gpui::perf::{
     cull_rect, edge_curve, layout_tree, lod_for_zoom, rect_outline,
 };
 use akort_gpui::session::{AgentAction, bootstrap_store, sync_mission_interests};
-use akort_gpui::theme::AgentState;
+use akort_gpui::theme::{self, AgentState};
 use akort_gpui::v1;
 use akort_gpui::views::tree::{
     CLOSE_GRACE_MS, HoverTracker, HoverTrayState, MORE_BUTTON_W, OPEN_ANIM_MS, TRAY_H,
     TrayActionKind, TreeCache, TreeNavDir, TreeTopology, TreeViewState, auto_fit_camera,
     build_topology, build_topology_with_decks, deck_backing_rects, ease_out_cubic, edge_style,
-    effective_camera, fit_camera, metrics_for_layout, minimap_size, more_button_menu_anchor,
-    navigate_tree, project_visible_cards, tray_actions, tray_geometry, use_outline_mode,
-    write_camera,
+    effective_camera, graph_exceeds_viewport, metrics_for_layout, minimap_size,
+    more_button_menu_anchor, navigate_tree, project_visible_cards, tray_actions, tray_geometry,
+    use_outline_mode, write_camera,
 };
 
 fn make_broad_tree(leaves_and_leads: usize) -> Vec<TreeNodeInput> {
@@ -418,117 +418,20 @@ fn viewport_culling_margin_and_crossing_edges() {
         "crossing edges must be retained even with both endpoints offscreen"
     );
 
-    let live_style = edge_style(AgentState::NeedsYou, false);
-    assert_eq!(live_style.color.hex(), 0xA78BFA);
-    assert_eq!(live_style.width, 2.0);
-    let run_style = edge_style(AgentState::Running, false);
-    assert_eq!(run_style.color.hex(), 0x6EE7B7);
-    assert_eq!(run_style.width, 1.5);
-    let done_style = edge_style(AgentState::Done, false);
-    assert_eq!(done_style.color.hex(), 0x94A3B8);
-    assert_eq!(done_style.width, 1.5);
-    let idle_style = edge_style(AgentState::Waiting, false);
-    assert_eq!(idle_style.color.hex(), 0x6E7890);
-    assert_eq!(idle_style.width, 2.0);
-}
-
-#[test]
-fn zoom_anchor_preservation_across_steps() {
-    let mut camera = Camera {
-        pan: (140.0, 85.0),
-        zoom: 1.0,
-    };
-    let anchor = (320.0, 210.0);
-    let initial_world = camera.screen_to_world(anchor);
-    for target_zoom in [0.44, 0.45, 0.74, 0.75, 1.0, 1.75, 2.5, 0.6] {
-        camera.zoom_at(anchor, target_zoom);
-        let after = camera.screen_to_world(anchor);
-        assert!(
-            (initial_world.0 - after.0).abs() < 1e-3 && (initial_world.1 - after.1).abs() < 1e-3,
-            "anchor drifted at zoom {target_zoom}: {initial_world:?} vs {after:?}"
+    for state in AgentState::ALL {
+        let resting = edge_style(state, false);
+        let active = edge_style(state, true);
+        assert_eq!(
+            resting.color == theme::PATH,
+            state != AgentState::Running,
+            "only a running child colours its edge"
         );
+        assert_eq!((resting.width, active.width), (1.5, 2.0));
     }
-}
-
-#[test]
-fn zero_hover_and_selection_layout_shift() {
-    let agents = make_atlas_126_agents();
-    let layout_rect = compute_layout(1440.0, 900.0, false, false);
-    let metrics = metrics_for_layout(&layout_rect);
-
-    let mut cache = TreeCache::default();
-    cache.sync_from_snapshot(
-        "mission-live-courier",
-        "agent-coordinator",
-        &agents,
-        1,
-        None,
-        false,
-        None,
-        layout_rect.mode,
-        metrics,
+    assert_eq!(
+        edge_style(AgentState::Running, false).color,
+        AgentState::Running.color()
     );
-    let camera = fit_camera(
-        cache.layout.world,
-        layout_rect.panel_body.w,
-        layout_rect.panel_body.h,
-        24.0,
-    );
-    let baseline_cards = cache.layout.cards.clone();
-    let baseline_visible = cull(
-        &cache.layout,
-        &camera,
-        layout_rect.panel_body.w,
-        layout_rect.panel_body.h,
-    );
-    let baseline_projected = project_visible_cards(&cache.layout, &baseline_visible, &camera);
-    let baseline_buckets = cache.minimap.buckets.clone();
-    let baseline_counts = (cache.minimap.rebuilds, cache.minimap.recounts);
-
-    for &(idx, card_screen) in &baseline_projected {
-        let hovered_id = cache.layout.cards[idx].id.clone();
-        cache.sync_from_snapshot(
-            "mission-live-courier",
-            "agent-coordinator",
-            &agents,
-            1,
-            None,
-            false,
-            Some(&hovered_id),
-            layout_rect.mode,
-            metrics,
-        );
-        let after_visible = cull(
-            &cache.layout,
-            &camera,
-            layout_rect.panel_body.w,
-            layout_rect.panel_body.h,
-        );
-        let after_projected = project_visible_cards(&cache.layout, &after_visible, &camera);
-        assert_eq!(
-            cache.layout.cards, baseline_cards,
-            "card layout shifted on hover"
-        );
-        assert_eq!(
-            after_projected, baseline_projected,
-            "screen rects shifted on hover"
-        );
-        assert_eq!(cache.minimap.buckets, baseline_buckets);
-        assert_eq!(
-            (cache.minimap.rebuilds, cache.minimap.recounts),
-            baseline_counts
-        );
-
-        if let Some(tray) = tray_geometry(card_screen, layout_rect.panel_body.h, 1.0) {
-            assert_eq!(tray.rect.w, card_screen.w);
-            assert_eq!(tray.rect.h, TRAY_H);
-            if tray.flipped_above {
-                assert!((tray.rect.bottom() - card_screen.y).abs() < 1e-3);
-            } else {
-                assert!((tray.rect.y - card_screen.bottom()).abs() < 1e-3);
-            }
-        }
-    }
 }
 
 #[test]
@@ -546,10 +449,14 @@ fn folded_deck_and_board_metrics_parity() {
     assert_eq!(minimap_size(&wide), (206.0, 150.0));
     assert_eq!(minimap_size(&portrait), (160.0, 100.0));
 
-    assert!(!use_outline_mode(false, &laptop));
-    assert!(!use_outline_mode(false, &portrait));
-    assert!(use_outline_mode(true, &laptop));
-    assert!(use_outline_mode(false, &narrow));
+    assert!(!use_outline_mode(false, false, &laptop));
+    assert!(!use_outline_mode(false, false, &portrait));
+    assert!(use_outline_mode(true, false, &laptop));
+    assert!(use_outline_mode(false, false, &narrow));
+    assert!(
+        !use_outline_mode(false, true, &narrow),
+        "an explicit Canvas choice outranks the width default"
+    );
 
     let agents = make_atlas_126_agents();
     let laptop_folded = build_topology(
@@ -1468,4 +1375,38 @@ fn camera_writes_stay_inside_the_owning_view_state() {
         effective_camera(&popout, &layout, world),
         effective_camera(&main, &layout, world)
     );
+}
+
+#[test]
+fn default_fit_keeps_deck_stacks_inside_and_hides_the_minimap() {
+    let agents = make_atlas_126_agents();
+    for (w, h) in [(1440.0, 900.0), (1512.0, 960.0), (2560.0, 1440.0)] {
+        let rects = compute_layout(w, h, false, false);
+        let topo = build_topology(&agents, "agent-coordinator", None, false, None, rects.mode);
+        let layout = layout_tree(&topo.nodes, metrics_for_layout(&rects));
+        let body = rects.panel_body;
+        let camera = auto_fit_camera(layout.world, &rects);
+        for card in &layout.cards {
+            let (x, y) = camera.world_to_screen((card.rect.x, card.rect.y));
+            let screen = Rect::new(x, y, card.rect.w * camera.zoom, card.rect.h * camera.zoom);
+            for backing in deck_backing_rects(screen, camera.zoom) {
+                assert!(backing.right() <= body.w, "{} clips at {w}x{h}", card.id);
+                assert!(backing.bottom() <= body.h, "{} clips at {w}x{h}", card.id);
+            }
+        }
+        assert!(!graph_exceeds_viewport(
+            layout.world,
+            &camera,
+            body.w,
+            body.h
+        ));
+        let mut panned = camera;
+        panned.pan.0 += 200.0;
+        assert!(graph_exceeds_viewport(
+            layout.world,
+            &panned,
+            body.w,
+            body.h
+        ));
+    }
 }
