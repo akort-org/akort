@@ -10,14 +10,13 @@ use std::time::Duration;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
-use crate::state::DaemonState;
 use crate::storage::{self, Accepted, DATABASE_FILE, Decision, Tx};
 use crate::updater::activate::{self, ActivationPlan, begin_daemon_activation};
 use crate::updater::manifest::{
@@ -1992,7 +1991,7 @@ fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
     let (tx, rx) = oneshot::channel::<(PostCommitJob, PendingDispatchGuard)>();
     let state_dir = daemon.state_dir().to_path_buf();
     let db_path = daemon.store.path.clone();
-    let state_lock: Arc<RwLock<DaemonState>> = daemon.store.state.clone();
+    let state_lock = daemon.store.state.clone();
     let clock = daemon.clock.clone();
     let mut shutdown_rx = daemon.shutdown_tx.subscribe();
 

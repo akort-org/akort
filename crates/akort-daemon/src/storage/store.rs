@@ -1,4 +1,4 @@
-//! The open store: writer mailbox, SQL reader and shutdown.
+//! The open store: writer mailbox, SQL readers and shutdown.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -7,13 +7,15 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 
 use chrono::{DateTime, Utc};
-use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
 use super::flush::CommitBatch;
-use super::migrations::{STATEMENT_CACHE, configure, migrate};
+use super::migrations::{configure, migrate};
 use super::open::{DATABASE_FILE, OpenOptions, PreflightStore, StoreRuntime, load_state};
+use super::projection::Projection;
+use super::readers::Readers;
 use super::staged::Flushed;
 use super::tx::{RollbackHooks, Tx};
 use super::writer::{Job, Writer};
@@ -34,13 +36,13 @@ pub(crate) struct Store {
     pub env: String,
     pub epoch: String,
     pub path: PathBuf,
-    pub state: Arc<RwLock<DaemonState>>,
+    pub state: Arc<Projection>,
     pub events: broadcast::Sender<Arc<CommitBatch>>,
     pub process_effects_notify: Arc<Notify>,
     pub(super) head: Arc<AtomicU64>,
     pub(super) permits: Arc<Semaphore>,
     pub(super) mailbox: Arc<WriterMailbox>,
-    pub(super) reader: Arc<Mutex<Connection>>,
+    pub(super) readers: Readers,
     pub(super) thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -119,7 +121,7 @@ impl Store {
             state,
             ..
         } = opened;
-        let state = Arc::new(RwLock::new(state));
+        let state = Arc::new(Projection::new(state));
         let head_shared = Arc::new(AtomicU64::new(head));
         let (events, _) = broadcast::channel(EVENT_FANOUT_DEPTH);
         let process_effects_notify = Arc::new(Notify::new());
@@ -138,12 +140,7 @@ impl Store {
         };
         prepare(&mut writer)?;
 
-        let reader = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        reader.busy_timeout(std::time::Duration::from_secs(5))?;
-        reader.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+        let readers = Readers::open(&path)?;
 
         let permits = Arc::new(Semaphore::new(MAILBOX_DEPTH));
         let mailbox = Arc::new(WriterMailbox {
@@ -185,7 +182,7 @@ impl Store {
             head: head_shared,
             permits,
             mailbox,
-            reader: Arc::new(Mutex::new(reader)),
+            readers,
             thread: Mutex::new(Some(thread)),
         })
     }
@@ -225,17 +222,14 @@ impl Store {
         response.await.map_err(|_| DaemonError::WriterStopped)
     }
 
+    /// Runs `read` on a pooled read-only connection. Lock order is connection, then projection.
     pub async fn read_sql<R: Send + 'static>(
         &self,
         read: impl FnOnce(&Connection) -> Result<R, DaemonError> + Send + 'static,
     ) -> Result<R, DaemonError> {
-        let reader = self.reader.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = reader.lock();
-            read(&conn)
-        })
-        .await
-        .map_err(|error| DaemonError::Invalid(format!("reader task failed: {error}")))?
+        self.state
+            .assert_unread("wait for a connection while reading the projection");
+        self.readers.read(read).await
     }
 
     /// [`Self::read_sql`] on the calling thread, for callers that cannot await.
@@ -243,10 +237,12 @@ impl Store {
         &self,
         read: impl FnOnce(&Connection) -> Result<R, DaemonError>,
     ) -> Result<R, DaemonError> {
-        read(&self.reader.lock())
+        self.state
+            .assert_unread("wait for a connection while reading the projection");
+        self.readers.read_blocking(read)
     }
 
-    /// Stops accepting new jobs and drains every already-admitted job before exiting; idempotent.
+    /// Stops accepting new jobs, drains every already-admitted one, then closes the readers; idempotent.
     pub fn shutdown(&self) {
         self.permits.close();
         {
@@ -261,6 +257,7 @@ impl Store {
         if let Some(thread) = self.thread.lock().take() {
             let _ = thread.join();
         }
+        self.readers.close();
     }
 }
 

@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use akort_proto::v1;
-use parking_lot::RwLock;
 use prost::Message;
 use rusqlite::{Connection, TransactionBehavior, params};
 use tokio::sync::{Notify, broadcast};
 
 use super::flush::{CommitBatch, flush};
+use super::projection::Projection;
 use super::receipts::{
     RECEIPT_FORMAT_VERSION, command_digest, encode_owner_epoch_columns, replay_receipt,
     request_owner_epoch,
@@ -65,7 +65,7 @@ pub struct CommandEnvelope {
 
 pub(crate) struct Writer {
     pub(super) conn: Connection,
-    pub(super) state: Arc<RwLock<DaemonState>>,
+    pub(super) state: Arc<Projection>,
     pub(super) env: String,
     pub(super) epoch: String,
     pub(super) head: u64,

@@ -27,6 +27,7 @@ mod grants;
 mod guardrail_rows;
 mod interlock;
 mod model_approval;
+mod readers;
 mod receipts;
 mod rowids;
 mod savepoints;

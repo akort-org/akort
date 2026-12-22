@@ -27,6 +27,8 @@ pub enum DaemonError {
     InsecureListener(std::net::SocketAddr),
     #[error("writer thread stopped")]
     WriterStopped,
+    #[error("the store's read connections are closed")]
+    ReadersStopped,
     #[error("mesh handshake failed: {0}")]
     MeshHandshake(String),
     #[error("presented TLS SPKI is not covered by a pinned rotation record; re-pair required")]
