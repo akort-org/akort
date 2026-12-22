@@ -157,3 +157,24 @@ async fn a_gap_in_answer_to_the_resume_loads_at_a_fresh_cut() {
     assert_eq!(host.subscribes(), [None, Some(kept), None]);
     store.close();
 }
+
+#[tokio::test]
+async fn a_host_that_lags_in_every_replay_is_still_loaded_once() {
+    let (host, store, _) = Host::start(true);
+    let load = host.next_load().await;
+    let kept = host.flood();
+    host.commit(mission("m-1", 2));
+    host.commit(deleted("missions", "m-2"));
+    host.drained().await;
+    host.world.lock().lags = 8;
+    load.send(host.page()).unwrap();
+    host.assert_in_step(&store).await;
+    let resumes = host.subscribes();
+    assert_eq!((resumes.len(), resumes[0]), (10, None));
+    assert_eq!(resumes[1], Some(kept));
+    assert!(
+        resumes.is_sorted_by(|a, b| a < b),
+        "each resume starts later than the one before: {resumes:?}"
+    );
+    store.close();
+}

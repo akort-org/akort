@@ -328,6 +328,68 @@ fn an_overflowed_load_ends_at_its_last_buffered_cursor() {
     );
 }
 
+/// Answers a gap in the current generation and returns the `after_cursor` it reopens with.
+fn reopened_after(t: &mut InterestTable, reason: &str) -> Option<u64> {
+    let generation = t.generation("A").unwrap();
+    let mut actions = t.on_gap(v1::GapFrame {
+        interest_id: "A".into(),
+        generation,
+        from_cursor: 1,
+        to_cursor: 100,
+        reason: reason.into(),
+    });
+    let Some(SyncAction::Send(frame)) = actions.pop() else {
+        panic!("a gap reopens the interest");
+    };
+    let (next, after) = resumed_after(Some(*frame));
+    assert_eq!(next, generation + 1);
+    after
+}
+
+/// Brings the resumed generation live at `from` and applies one delta at `to`, unless they are equal.
+fn advance(t: &mut InterestTable, from: u64, to: u64) {
+    let generation = t.generation("A").unwrap();
+    let ready = v1::SubscribeReady {
+        interest_id: "A".into(),
+        generation,
+        snapshot_cursor: from,
+    };
+    assert!(t.on_ready(ready).is_empty(), "a resume loads nothing");
+    let actions = t.on_delta(v1::DeltaFrame {
+        generation,
+        ..delta_frame(to, "evt")
+    });
+    assert_eq!(actions.len(), usize::from(to > from));
+    if to > from {
+        t.applied("A", generation, to);
+    }
+}
+
+#[test]
+fn a_lagging_host_is_resumed_only_while_that_makes_progress() {
+    let mut t = loading_at(1, 1024);
+    install(&mut t);
+    assert_eq!(reopened_after(&mut t, "overflow"), Some(1));
+    for to in 2..6 {
+        advance(&mut t, to - 1, to);
+        assert_eq!(reopened_after(&mut t, "overflow"), Some(to));
+    }
+    advance(&mut t, 5, 5);
+    assert_eq!(reopened_after(&mut t, "overflow"), None, "no progress");
+    assert!(t.statuses()[0].applied_cursor.is_none());
+}
+
+#[test]
+fn a_gap_the_log_may_not_cover_loads_again() {
+    for reason in ["replay_unavailable", "replay_unscoped", "", "something new"] {
+        let mut t = loading_at(1, 1024);
+        install(&mut t);
+        assert_eq!(reopened_after(&mut t, reason), None, "{reason}");
+    }
+    let mut t = loading_at(1, 1024);
+    assert_eq!(reopened_after(&mut t, "overflow"), None, "still loading");
+}
+
 #[test]
 fn transcript_attachment_decoder_enforces_wave_4_caps() {
     assert_eq!(MAX_ATTACHMENTS_PER_ITEM, 16);

@@ -89,6 +89,8 @@ pub struct World {
     is_busy: bool,
     /// Leaves subscribes unanswered.
     pub is_mute: bool,
+    /// How many more replays end in a lag: changes commit unseen, then a gap ends the generation.
+    pub lags: u32,
     noise: u64,
 }
 
@@ -195,6 +197,18 @@ impl World {
             generation,
             cursor: head,
         }));
+        if after.is_some() && self.lags > 0 {
+            self.lags -= 1;
+            (0..3).for_each(|_| self.make_noise());
+            self.send(Frame::Gap(v1::GapFrame {
+                interest_id: INTEREST.into(),
+                generation,
+                from_cursor: head,
+                to_cursor: self.head(),
+                reason: "overflow".into(),
+            }));
+            return;
+        }
         self.served = Some(generation);
         self.make_noise();
     }

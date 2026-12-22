@@ -231,6 +231,8 @@ impl DeviceSigner {
 
 /// Default per-interest byte budget for deltas buffered while a snapshot loads.
 pub const DEFAULT_BUFFER_BUDGET: usize = 4 * 1024 * 1024;
+/// `GapFrame.reason` of a host whose live channel lagged; its event log still has every change.
+const LAGGED: &str = "overflow";
 
 /// Maximum attachments one `TranscriptItem` may carry.
 pub const MAX_ATTACHMENTS_PER_ITEM: usize = akort_proto::MAX_ATTACHMENTS_PER_ITEM;
@@ -487,6 +489,8 @@ struct Interest {
     caught_up: bool,
     /// The load's buffer ran full: this generation takes no more frames and a resume replays what it missed.
     is_overflowed: bool,
+    /// Where the last resume after a lag started; the next one must start later, or the interest loads again.
+    lag_resume: Option<u64>,
 }
 
 /// Pure `(interest_id, generation)` state machine; never acks loading interests and drops retired generations.
@@ -593,6 +597,7 @@ impl InterestTable {
             acknowledged: None,
             caught_up: false,
             is_overflowed: false,
+            lag_resume: None,
         };
         let frame = self.subscribe_frame(&interest, None);
         self.interests
@@ -632,6 +637,7 @@ impl InterestTable {
         };
         if after.is_none() {
             interest.applied = None;
+            interest.lag_resume = None;
         }
         interest.phase = Phase::Subscribing { after };
         interest.epoch = after.and(self.epoch.clone());
@@ -787,7 +793,29 @@ impl InterestTable {
             );
             return Vec::new();
         }
-        self.rebase(&gap.interest_id)
+        let after = match interest.phase {
+            Phase::Live { .. } if gap.reason == LAGGED => interest.applied,
+            _ => None,
+        };
+        let frame = if after > interest.lag_resume {
+            interest.lag_resume = after;
+            tracing::warn!(
+                interest = %gap.interest_id,
+                reason = %gap.reason,
+                cursor = after,
+                "the host fell behind; resuming after the applied cursor"
+            );
+            self.resubscribe(&gap.interest_id)
+        } else {
+            tracing::warn!(
+                interest = %gap.interest_id,
+                reason = %gap.reason,
+                cursor = interest.applied,
+                "changes were lost; loading again at a fresh cut"
+            );
+            self.rebase(&gap.interest_id)
+        };
+        frame
             .map(|frame| SyncAction::Send(Box::new(frame)))
             .into_iter()
             .collect()
