@@ -16,6 +16,7 @@ use gpui::{
 
 mod agent;
 mod chat_ux;
+mod docs;
 mod home;
 mod layers;
 mod pr_guides;
@@ -4645,17 +4646,6 @@ impl DesktopSession {
             .store
             .docs_upsert(project_id, rel_path, body, expected_revision);
         self.run_receipt("upsert doc", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn docs_mark_verified(
-        &mut self,
-        project_id: &str,
-        doc_id: &str,
-        commit: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self.store.docs_mark_verified(project_id, doc_id, commit);
-        self.run_receipt("verify doc", rpc, cx, |_, _, _| {});
     }
 
     pub fn docs_rebuild_index(&mut self, project_id: &str, cx: &mut Context<Self>) {

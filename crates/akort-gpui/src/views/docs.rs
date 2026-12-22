@@ -9,6 +9,7 @@ mod model;
 mod reader;
 #[cfg(test)]
 mod tests;
+mod verify;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,

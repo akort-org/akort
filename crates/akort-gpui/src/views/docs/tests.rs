@@ -1,5 +1,6 @@
 mod actions;
 mod client;
+mod verify;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;

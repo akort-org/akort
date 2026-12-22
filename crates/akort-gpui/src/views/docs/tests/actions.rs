@@ -15,9 +15,11 @@ use super::super::model::{VerificationCommit, parse_file_paths, verification_com
 use super::super::*;
 use super::client::{LiveDocsTestClient, LiveDocsTestState};
 
-type State = Arc<Mutex<LiveDocsTestState>>;
+pub(super) type State = Arc<Mutex<LiveDocsTestState>>;
 
-fn open(cx: &mut TestAppContext) -> (Arc<tokio::runtime::Runtime>, State, Entity<DesktopSession>) {
+pub(super) fn open(
+    cx: &mut TestAppContext,
+) -> (Arc<tokio::runtime::Runtime>, State, Entity<DesktopSession>) {
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -44,7 +46,7 @@ fn open(cx: &mut TestAppContext) -> (Arc<tokio::runtime::Runtime>, State, Entity
     (rt, state, session)
 }
 
-fn drain(rt: &tokio::runtime::Runtime, cx: &TestAppContext) {
+pub(super) fn drain(rt: &tokio::runtime::Runtime, cx: &TestAppContext) {
     for _ in 0..20 {
         rt.block_on(tokio::task::yield_now());
         cx.run_until_parked();
