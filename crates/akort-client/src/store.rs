@@ -222,6 +222,10 @@ pub struct StoreSnapshot {
     pub waves: Arc<BTreeMap<String, v1::Wave>>,
     pub queue: Arc<BTreeMap<String, v1::QueueItem>>,
     pub transcript: Arc<BTreeMap<String, v1::TranscriptItem>>,
+    /// Thread ids whose newest transcript page reported `has_more`: older messages exist but are not loaded.
+    pub threads_with_older: Arc<BTreeSet<String>>,
+    /// List collections cut off at the client's page ceiling, as wire/list name to rows loaded.
+    pub truncated_lists: Arc<BTreeMap<String, usize>>,
     pub requests: Arc<BTreeMap<String, v1::OwnerRequest>>,
     pub plan_nodes: Arc<BTreeMap<String, v1::PlanNode>>,
     pub plan_edges: Arc<BTreeMap<String, v1::Edge>>,
