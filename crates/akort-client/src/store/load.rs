@@ -123,7 +123,7 @@ impl Inner {
                 return;
             }
         };
-        {
+        let resume = {
             let mut state = self.state.lock();
             if let Some(guard) = read_guard.as_mut() {
                 guard.finish(&mut state);
@@ -395,7 +395,12 @@ impl Inner {
                     .advance_cursor(scope, cursor);
             }
             self.note_applied(&mut state, &interest_id, generation, cursor);
+            let resume = state.table.resume_after_overflow(&interest_id, generation);
             self.publish(&mut state);
+            resume
+        };
+        if let Some(frame) = resume {
+            self.send(frame);
         }
     }
 }

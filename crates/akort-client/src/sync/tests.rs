@@ -220,9 +220,8 @@ fn a_reopened_interest_never_reuses_the_generation_of_the_closed_one() {
     assert!(t.generation("A").unwrap() > retired);
 }
 
-#[test]
-fn on_delta_rebases_oversized_frame_before_inserting_it() {
-    let mut t = InterestTable::new("env-a").with_buffer_budget(16);
+fn loading_at(cut: u64, budget: usize) -> InterestTable {
+    let mut t = InterestTable::new("env-a").with_buffer_budget(budget);
     t.subscribe(InterestSpec {
         interest_id: "A".into(),
         collection: Collection::All,
@@ -230,49 +229,103 @@ fn on_delta_rebases_oversized_frame_before_inserting_it() {
         filter: String::new(),
         page_size: 0,
     });
-    t.on_frame(v1::ServerFrame {
-        frame: Some(ServerFrameKind::Ready(v1::SubscribeReady {
-            interest_id: "A".into(),
-            generation: 1,
-            snapshot_cursor: 1,
-        })),
+    t.on_ready(v1::SubscribeReady {
+        interest_id: "A".into(),
+        generation: 1,
+        snapshot_cursor: cut,
     });
-    let oversized = delta_frame(2, &"x".repeat(200));
-    assert!(oversized.encoded_len() > 16);
-    let actions = t.on_delta(oversized);
-    let [SyncAction::Send(frame)] = actions.as_slice() else {
-        panic!("expected rebase subscribe, got {actions:?}");
-    };
-    let Some(ClientFrameKind::Subscribe(subscribe)) = &frame.frame else {
-        panic!("expected subscribe");
-    };
-    assert_eq!(subscribe.generation, 2);
-    let interest = t.interests.get("A").unwrap();
-    assert!(matches!(interest.phase, Phase::Subscribing { after: None }));
-    assert!(t.snapshot_installed("A", 1).is_none());
+    t
+}
 
-    let mut t = InterestTable::new("env-a").with_buffer_budget(1024);
-    t.subscribe(InterestSpec {
-        interest_id: "A".into(),
-        collection: Collection::All,
-        target: v1::Target::default(),
-        filter: String::new(),
-        page_size: 0,
-    });
-    t.on_frame(v1::ServerFrame {
-        frame: Some(ServerFrameKind::Ready(v1::SubscribeReady {
-            interest_id: "A".into(),
-            generation: 1,
-            snapshot_cursor: 1,
-        })),
-    });
-    let small = delta_frame(2, "evt-2");
-    assert!(t.on_delta(small).is_empty());
-    let Phase::Loading { buffer, bytes, .. } = &t.interests.get("A").unwrap().phase else {
+fn buffered(t: &InterestTable) -> (Vec<u64>, usize) {
+    let Phase::Loading { buffer, bytes, .. } = &t.interests["A"].phase else {
         panic!("expected loading");
     };
-    assert_eq!(buffer.len(), 1);
-    assert_eq!(*bytes, buffer.values().next().unwrap().encoded_len());
+    (buffer.keys().copied().collect(), *bytes)
+}
+
+fn resumed_after(frame: Option<v1::ClientFrame>) -> (u64, Option<u64>) {
+    match frame.and_then(|frame| frame.frame) {
+        Some(ClientFrameKind::Subscribe(s)) => (s.generation, s.after_cursor),
+        other => panic!("expected subscribe, got {other:?}"),
+    }
+}
+
+/// Installs the load, applies what it kept and returns the cursor and number of events.
+fn install(t: &mut InterestTable) -> (u64, usize) {
+    let Some(SyncAction::Apply { cursor, events, .. }) = t.snapshot_installed("A", 1) else {
+        panic!("the load is still current");
+    };
+    t.applied("A", 1, cursor);
+    (cursor, events.len())
+}
+
+#[test]
+fn on_delta_overflows_on_an_oversized_frame_without_inserting_it() {
+    let mut t = loading_at(1, 16);
+    let oversized = delta_frame(2, &"x".repeat(200));
+    assert!(oversized.encoded_len() > 16);
+    assert!(t.on_delta(oversized).is_empty(), "the load goes on");
+    assert_eq!(buffered(&t), (vec![], 0));
+    assert_eq!(install(&mut t), (1, 0));
+    assert_eq!(resumed_after(t.resume_after_overflow("A", 1)), (2, Some(1)));
+
+    let mut t = loading_at(1, 1024);
+    let small = delta_frame(2, "evt-2");
+    let small_len = small.encoded_len();
+    assert!(t.on_delta(small).is_empty());
+    assert_eq!(buffered(&t), (vec![2], small_len));
+    assert_eq!(install(&mut t), (2, 1));
+    assert!(
+        t.resume_after_overflow("A", 1).is_none(),
+        "nothing was dropped"
+    );
+}
+
+#[test]
+fn an_overflowed_load_ends_at_its_last_buffered_cursor() {
+    let mut t = loading_at(1, 64);
+    t.on_delta(delta_frame(2, "evt-2"));
+    t.on_delta(delta_frame(3, "evt-3"));
+    t.on_delta(delta_frame(4, &"x".repeat(200)));
+    let kept = buffered(&t);
+    assert_eq!(kept.0, [2, 3]);
+    t.on_delta(delta_frame(5, "evt-5"));
+    assert_eq!(
+        buffered(&t),
+        kept,
+        "a small delta after the hole is dropped"
+    );
+    t.on_caught_up(v1::CaughtUpFrame {
+        interest_id: "A".into(),
+        generation: 1,
+        cursor: 9,
+    });
+    let gap = v1::GapFrame {
+        interest_id: "A".into(),
+        generation: 1,
+        from_cursor: 9,
+        to_cursor: 20,
+        reason: "overflow".into(),
+    };
+    assert!(t.on_gap(gap).is_empty(), "the resume replays the gap too");
+
+    assert_eq!(install(&mut t), (3, 2));
+    let status = &t.statuses()[0];
+    assert!(!status.caught_up, "changes up to 9 are still missing");
+    assert!(
+        t.on_delta(delta_frame(10, "evt-10")).is_empty(),
+        "applying it would skip the hole"
+    );
+    assert_eq!(resumed_after(t.resume_after_overflow("A", 1)), (2, Some(3)));
+    assert!(t.committed("A", 1, 3).is_none(), "generation 1 is retired");
+
+    let again = t.reconnect().pop();
+    assert_eq!(
+        resumed_after(again),
+        (3, Some(3)),
+        "an unanswered resume survives a reconnect"
+    );
 }
 
 #[test]

@@ -291,19 +291,27 @@ fn gap_rebases_only_that_interest() {
 }
 
 #[test]
-fn buffer_overflow_rebases_and_epoch_change_forces_fresh_cuts() {
+fn buffer_overflow_resumes_after_the_load_and_epoch_change_forces_fresh_cuts() {
     let mut t = InterestTable::new(ENV).with_buffer_budget(64);
     t.subscribe(spec("A"));
     t.on_frame(ready("A", 1, 1));
-    let mut rebased = false;
     for cursor in 2..20 {
-        if let [SyncAction::Send(frame)] = t.on_frame(delta("A", 1, cursor)).as_slice() {
-            assert_eq!(subscribe(frame).generation, 2);
-            rebased = true;
-            break;
-        }
+        assert!(
+            t.on_frame(delta("A", 1, cursor)).is_empty(),
+            "an overflow never restarts the load"
+        );
     }
-    assert!(rebased, "per-interest byte budget enforced");
+    let installed = t.snapshot_installed("A", 1).unwrap();
+    let kept = apply(&mut t, vec![installed])[0].cursor;
+    assert!((1..19).contains(&kept), "per-interest byte budget enforced");
+    let resume = t.resume_after_overflow("A", 1).unwrap();
+    assert_eq!(
+        (
+            subscribe(&resume).generation,
+            subscribe(&resume).after_cursor
+        ),
+        (2, Some(kept))
+    );
 
     let mut t = InterestTable::new(ENV);
     t.observe_epoch("epoch-1");

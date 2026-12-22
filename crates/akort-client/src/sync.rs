@@ -485,6 +485,8 @@ struct Interest {
     applied: Option<u64>,
     acknowledged: Option<u64>,
     caught_up: bool,
+    /// The load's buffer ran full: this generation takes no more frames and a resume replays what it missed.
+    is_overflowed: bool,
 }
 
 /// Pure `(interest_id, generation)` state machine; never acks loading interests and drops retired generations.
@@ -590,6 +592,7 @@ impl InterestTable {
             applied: None,
             acknowledged: None,
             caught_up: false,
+            is_overflowed: false,
         };
         let frame = self.subscribe_frame(&interest, None);
         self.interests
@@ -620,9 +623,12 @@ impl InterestTable {
         let mut interest = self.interests.remove(interest_id)?;
         interest.generation += 1;
         interest.caught_up = false;
+        interest.is_overflowed = false;
         let after = match interest.phase {
             Phase::Live { .. } => interest.applied,
-            Phase::Subscribing { .. } | Phase::Loading { .. } => None,
+            // A resume the host has not answered yet still stands at its applied cursor.
+            Phase::Subscribing { after } => after.and(interest.applied),
+            Phase::Loading { .. } => None,
         };
         if after.is_none() {
             interest.applied = None;
@@ -633,6 +639,19 @@ impl InterestTable {
         let frame = self.subscribe_frame(&interest, after);
         self.interests.insert(interest_id.to_owned(), interest);
         Some(frame)
+    }
+
+    /// Reopens an interest whose load overflowed right after its applied cursor; `None` when the load kept every delta.
+    pub fn resume_after_overflow(
+        &mut self,
+        interest_id: &str,
+        generation: u64,
+    ) -> Option<v1::ClientFrame> {
+        let interest = self.current_mut(interest_id, generation)?;
+        if !interest.is_overflowed || !matches!(interest.phase, Phase::Live { .. }) {
+            return None;
+        }
+        self.resubscribe(interest_id)
     }
 
     /// Retires only this interest's generation and reopens it at a fresh cut.
@@ -715,6 +734,9 @@ impl InterestTable {
         let Some(interest) = self.current_mut(&delta.interest_id, delta.generation) else {
             return Vec::new();
         };
+        if interest.is_overflowed {
+            return Vec::new();
+        }
         match &mut interest.phase {
             Phase::Subscribing { .. } => Vec::new(),
             Phase::Loading {
@@ -725,12 +747,14 @@ impl InterestTable {
                 }
                 let next_bytes = bytes.saturating_add(delta.encoded_len());
                 if next_bytes > budget {
-                    let id = interest.spec.interest_id.clone();
-                    return self
-                        .rebase(&id)
-                        .map(|frame| SyncAction::Send(Box::new(frame)))
-                        .into_iter()
-                        .collect();
+                    interest.is_overflowed = true;
+                    tracing::warn!(
+                        interest = %delta.interest_id,
+                        buffered_bytes = *bytes,
+                        cursor = buffer.keys().next_back().unwrap_or(cut),
+                        "too many changes while a snapshot loads; the host replays those after this cursor"
+                    );
+                    return Vec::new();
                 }
                 *bytes = next_bytes;
                 buffer.insert(delta.cursor, delta);
@@ -752,7 +776,15 @@ impl InterestTable {
     }
 
     fn on_gap(&mut self, gap: v1::GapFrame) -> Vec<SyncAction> {
-        if self.current_mut(&gap.interest_id, gap.generation).is_none() {
+        let Some(interest) = self.current_mut(&gap.interest_id, gap.generation) else {
+            return Vec::new();
+        };
+        if interest.is_overflowed {
+            tracing::debug!(
+                interest = %gap.interest_id,
+                reason = %gap.reason,
+                "gap in changes that a replay covers anyway"
+            );
             return Vec::new();
         }
         self.rebase(&gap.interest_id)
@@ -765,6 +797,9 @@ impl InterestTable {
         let Some(interest) = self.current_mut(&frame.interest_id, frame.generation) else {
             return Vec::new();
         };
+        if interest.is_overflowed {
+            return Vec::new();
+        }
         match &mut interest.phase {
             Phase::Subscribing { .. } => Vec::new(),
             Phase::Loading { caught_up, .. } => {
@@ -791,7 +826,7 @@ impl InterestTable {
         }
     }
 
-    /// Completes a snapshot load: returns `None` for a retired generation, else drains the buffer in cursor order.
+    /// Completes a snapshot load: returns `None` for a retired generation, else drains the buffer in cursor order. Once that is applied, call `resume_after_overflow`.
     pub fn snapshot_installed(&mut self, interest_id: &str, generation: u64) -> Option<SyncAction> {
         let epoch = self.epoch.clone();
         let interest = self.current_mut(interest_id, generation)?;
@@ -804,6 +839,7 @@ impl InterestTable {
         else {
             return None;
         };
+        let caught_up = caught_up.filter(|_| !interest.is_overflowed);
         let last_delta = buffer.keys().next_back().copied().unwrap_or(cut);
         let cursor = last_delta.max(cut).max(caught_up.unwrap_or(0));
         interest.caught_up = caught_up.is_some();
