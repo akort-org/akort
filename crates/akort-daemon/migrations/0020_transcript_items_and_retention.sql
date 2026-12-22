@@ -13,6 +13,7 @@ CREATE INDEX transcript_thread ON transcript_items (thread_id, ordinal, id);
 CREATE INDEX transcript_turn ON transcript_items (thread_id, turn_id, ordinal, id);
 CREATE INDEX transcript_scope ON transcript_items (thread_id, import_scope);
 CREATE INDEX transcript_marker ON transcript_items (thread_id, ordinal, id) WHERE marker_id <> '';
+CREATE INDEX transcript_marker_id ON transcript_items (thread_id, marker_id) WHERE marker_id <> '';
 
 -- Every id a transcript row references, by the lookup it serves ('artifact' or 'staged').
 CREATE TABLE transcript_refs (

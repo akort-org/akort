@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 
-use super::{MARKERS, POSITIONS, ROWS, STATEMENTS, Walk};
+use super::{HAS_MARKER, MARKERS, POSITIONS, ROWS, STATEMENTS, Walk};
 use crate::transcript::test_support::ledger;
 
 fn plan(sql: &Connection, statement: &str) -> Vec<String> {
@@ -53,6 +53,22 @@ fn every_statement_seeks_an_index_without_scan_or_sort() {
             }
         }
     }
+}
+
+#[test]
+fn has_marker_seeks_the_marker_and_never_walks_the_threads_others() {
+    let sql = ledger();
+    let plan: String = sql
+        .query_row(
+            &format!("EXPLAIN QUERY PLAN {HAS_MARKER}"),
+            ["t", "m"],
+            |row| row.get(3),
+        )
+        .expect("plan");
+    assert_eq!(
+        plan,
+        "SEARCH transcript_items USING COVERING INDEX transcript_marker_id (thread_id=? AND marker_id=?)"
+    );
 }
 
 #[test]
