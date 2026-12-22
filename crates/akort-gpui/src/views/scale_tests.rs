@@ -26,8 +26,6 @@ const HOME_REGIONS: [usize; REGIONS] = [1, 1, 0, 0, 1, 1];
 const ROW_READERS: [usize; REGIONS] = [0, 0, 1, 1, 0, 0];
 /// Most short rows that fit in the viewport and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;
-/// Rows the coordinator list adds to the transcript: eight workers and "more in the tree".
-const WORKER_ROWS: usize = 9;
 
 /// Work done by one scenario.
 #[derive(Clone, Copy, Debug)]
@@ -168,8 +166,8 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
     first.assert_one_frame(EVERY_REGION_ONCE);
     first.assert_coordinator_built_is_bounded();
     first.assert_sidebar_rebuilt();
-    // TARGET the same rows visited at 1k and 100k: every row is scanned, and the thread's looked up twice.
-    assert_eq!(first.visited(Surface::Coordinator), total + 2 * rows);
+    // The first frame of a thread reads its loaded messages once, for batches and spawn notices.
+    assert_eq!(first.visited(Surface::Coordinator), rows);
     // TARGET 0 rows of other threads touched.
     first.assert_tree_visited_at_least(total);
     assert_eq!(first.turn_rows, total);
@@ -177,15 +175,13 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
     report.app.publish(|_| {});
     report.step("unchanged frame").assert_nothing_drawn();
 
-    // Scan every row, look the thread's up twice, compare the list and remeasure all of it.
-    let rebuilt = total + 2 * rows + 2 * (rows + WORKER_ROWS);
     let streamed = "A longer streamed answer";
     let delta = report.put_row("delta, visible thread", 0, rows - 1, streamed);
     delta.assert_one_frame(ROW_READERS);
     delta.assert_coordinator_built_is_bounded();
     delta.assert_sidebar_untouched();
-    // TARGET one delta: <= 64 rows visited, 0 rows of other threads touched.
-    assert_eq!(delta.visited(Surface::Coordinator), rebuilt);
+    // The message before and after the change, in a thread of any length.
+    assert_eq!(delta.visited(Surface::Coordinator), 2);
     delta.assert_tree_visited_at_least(total);
     assert_eq!(delta.turn_rows, total);
 
@@ -196,8 +192,7 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
     // TARGET 0 rows built, since the chat does not render.
     background.assert_coordinator_built_is_bounded();
     background.assert_sidebar_untouched();
-    // TARGET 0 rows of other threads touched, here the visible one.
-    assert_eq!(background.visited(Surface::Coordinator), rebuilt);
+    assert_eq!(background.visited(Surface::Coordinator), 0);
     background.assert_tree_visited_at_least(total);
     assert_eq!(background.turn_rows, total);
 
@@ -205,8 +200,7 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
     appended.assert_one_frame(ROW_READERS);
     appended.assert_coordinator_built_is_bounded();
     appended.assert_sidebar_untouched();
-    // TARGET append: the same rows visited at 1k and 100k. The new row itself is not compared.
-    assert_eq!(appended.visited(Surface::Coordinator), rebuilt + 4);
+    assert_eq!(appended.visited(Surface::Coordinator), 1);
     appended.assert_tree_visited_at_least(total + 1);
     assert_eq!(appended.turn_rows, total + 1);
 
@@ -232,7 +226,6 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
 fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
     let (mut report, _) = Report::open(rows, cx);
     let scale = report.app.scale;
-    let total = scale.total_rows();
 
     report
         .app
@@ -241,9 +234,7 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
     switched.assert_one_frame(EVERY_REGION_ONCE);
     switched.assert_coordinator_built_is_bounded();
     switched.assert_sidebar_rebuilt();
-    // TARGET 0 rows of other threads touched, whatever the thread holds.
-    let opened = total + 2 * scale.rows_in(1);
-    assert_eq!(switched.visited(Surface::Coordinator), opened);
+    assert_eq!(switched.visited(Surface::Coordinator), scale.rows_in(1));
     assert_eq!(switched.turn_rows, 0);
 
     report
@@ -252,9 +243,7 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
     let back = report.step("switch back");
     back.assert_one_frame(EVERY_REGION_ONCE);
     back.assert_coordinator_built_is_bounded();
-    // TARGET the same rows visited at 1k and 100k.
-    let reopened = 2 * rows + 2 * (rows + WORKER_ROWS);
-    assert_eq!(back.visited(Surface::Coordinator), reopened);
+    assert_eq!(back.visited(Surface::Coordinator), 0);
 
     // The coordinator's own thread, so the panel shows `rows` rows too.
     report.app.act(|session, cx| {

@@ -1,12 +1,16 @@
 //! Conversation rows built only from the snapshot: transcript, workers, batches and handoffs.
 
-use gpui::list;
+use gpui::{Edges, WindowId};
 
-use super::live_index::{LiveRow, ShownRows};
-use super::live_scroll::{LiveConversations, LiveView};
-use super::phase::{conversation_phase, render_phase_placeholder};
-use super::transcript_row::{CitationJump, ThreadScope, render_transcript_row};
+use super::phase::{conversation_phase, render_phase_placeholder, render_updating_marker};
+use super::timeline::UnrecordedSwitch;
+use super::transcript_row::{ThreadScope, render_transcript_row};
 use super::*;
+use crate::views::chat_view::registry::{self, Surface};
+use crate::views::chat_view::{
+    ChatModel, ChatRows, ChatStyle, ChatView, CitationJump, CoordinatorModel, RowId, RowScope,
+    jump_to_citation,
+};
 
 /// Progress of a batch; a batch may finish before every member does.
 fn batch_status(wave: &v1::Wave) -> Option<String> {
@@ -49,18 +53,82 @@ fn row_box(selector: String, row: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
+/// Cards sit closer to each other and to the row they follow than two turns do.
+pub(super) fn row_gap(rows: &ChatRows, position: usize, _: ChatStyle) -> f32 {
+    let is_worker = |position: usize| {
+        let row = rows.row(position);
+        row.is_some_and(|row| matches!(row.id, RowId::Worker(_) | RowId::MoreWorkers(_)))
+    };
+    match position.checked_sub(1) {
+        None => 0.0,
+        Some(previous) if is_worker(position) && is_worker(previous) => GROUP_GAP,
+        Some(_) if is_worker(position) => CARDS_AFTER_TURN,
+        Some(_) => TURN_GAP,
+    }
+}
+
+/// What the conversation of `thread_id` is drawn from.
+fn chat_model(
+    snapshot: &StoreSnapshot,
+    root_id: &str,
+    thread_id: &str,
+    filter: JumpFilter,
+    switch: Option<&UnrecordedSwitch>,
+    outgoing: Vec<SharedString>,
+    bump: f32,
+) -> ChatModel {
+    let style = ChatStyle {
+        bump,
+        compact: false,
+        padding: Edges {
+            top: px(COLUMN_PAD_TOP),
+            right: px(READING_PAD),
+            bottom: px(COLUMN_PAD_BOTTOM),
+            left: px(READING_PAD),
+        },
+    };
+    let mut model = ChatModel::of(snapshot, thread_id, style);
+    model.outgoing = outgoing;
+    model.coordinator = Some(CoordinatorModel {
+        root_id: root_id.to_owned().into(),
+        filter,
+        agents: Arc::clone(&snapshot.agents),
+        waves: Arc::clone(&snapshot.waves),
+        route_switch: switch.map(|switch| switch.row.clone()),
+    });
+    model
+}
+
 /// `None` when the row has nothing to show.
 fn render_row(
     scope: ThreadScope<'_>,
-    row: &LiveRow,
-    position: usize,
+    view: &Entity<ChatView>,
+    switch: Option<&UnrecordedSwitch>,
+    row: &RowScope,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     let ThreadScope { session, bump, .. } = scope;
-    let snapshot = &session.snapshot;
-    match row {
-        LiveRow::Batch(wave_id) => {
-            let wave = snapshot.waves.get(wave_id)?;
+    let item = row
+        .row
+        .item
+        .and_then(|index| row.rows.window().row(index))
+        .map(|item| &**item);
+    match &row.row.id {
+        RowId::Item(key) => {
+            let el = render_transcript_row(scope, view, key, item?, None, cx)?;
+            Some(row_box(format!("conversation-row-{key}"), el))
+        }
+        RowId::RouteSwitch(key) => {
+            let switch = switch.filter(|switch| switch.row.key == *key);
+            let Some(switch) = switch else {
+                tracing::error!(%key, "the conversation lists a route switch it was not given");
+                return None;
+            };
+            let el = switch.render(session, bump, cx);
+            Some(row_box(format!("conversation-row-{key}"), el))
+        }
+        RowId::Batch(wave_id) => {
+            let wave = session.snapshot.waves.get(&**wave_id)?;
             Some(row_box(
                 format!("conversation-batch-{wave_id}"),
                 render_batch_divider(
@@ -70,59 +138,38 @@ fn render_row(
                 ),
             ))
         }
-        LiveRow::Worker {
-            agent_id,
-            notice_key,
-        } => {
-            let notice = notice_key
-                .as_ref()
-                .and_then(|key| snapshot.transcript.get(key))
-                .and_then(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Spawn(notice)) => Some(notice),
-                    _ => None,
-                });
+        RowId::Worker(agent_id) => {
+            let notice = item.and_then(|item| match &item.body {
+                Some(v1::transcript_item::Body::Spawn(notice)) => Some(notice),
+                _ => None,
+            });
             Some(message::inset(render_spawn_card(
                 session, agent_id, notice, bump, cx,
             )))
         }
-        LiveRow::OlderNotLoaded => Some(agent_chat::older_notice::render_older_notice(bump)),
-        LiveRow::MoreWorkers { batch, hidden } => Some(message::inset(render_hidden_workers(
+        RowId::MoreWorkers(batch) => Some(message::inset(render_hidden_workers(
             batch.as_deref(),
-            *hidden,
+            row.row.hidden_workers,
             bump,
             cx,
         ))),
-        LiveRow::Outgoing(request_id) => Some(agent_chat::outgoing_row::render_outgoing_row(
-            session,
-            session.outgoing(request_id)?,
-            TurnScope {
-                target: None,
-                agent: None,
-                thread_id: scope.thread_id,
-                window_id: session.main_window_id,
-                view: None,
-            },
-            bump,
-            cx,
-        )),
-        LiveRow::Entry(entry) => {
-            let (key, el) = match entry {
-                CoordinatorTimelineEntry::Transcript { key } => (
-                    key,
-                    render_transcript_row(
-                        scope,
-                        key,
-                        position,
-                        None,
-                        &mut CitationJump::default(),
-                        cx,
-                    ),
-                ),
-                CoordinatorTimelineEntry::FallbackHandoff { key, .. } => {
-                    (key, render_fallback_handoff(session, entry, bump, cx))
-                }
+        RowId::Older => Some(agent_chat::older_notice::render_older_notice(bump)),
+        RowId::Outgoing(request_id) => {
+            let Some(message) = session.outgoing(request_id) else {
+                tracing::error!(%request_id, "a sent message left the session before its row");
+                return None;
             };
-            Some(row_box(format!("conversation-row-{key}"), el?))
+            Some(agent_chat::outgoing_row::render_outgoing_row(
+                session,
+                message,
+                scope.turns(view),
+                bump,
+                cx,
+            ))
+        }
+        RowId::Verification(agent_id) => {
+            tracing::error!(%agent_id, "the Coordinator conversation has no verification card");
+            None
         }
     }
 }
@@ -130,7 +177,23 @@ fn render_row(
 /// The conversation as a virtualised list, or the placeholder that replaces it when it has no rows.
 pub(super) fn render_live_conversation(
     scope: ThreadScope<'_>,
-    item_keys: &[String],
+    filter: JumpFilter,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let transcript = &scope.session.snapshot.transcript;
+    let is_updating = transcript
+        .thread(scope.thread_id)
+        .is_some_and(|window| window.is_stale() && !window.is_empty());
+    div()
+        .relative()
+        .size_full()
+        .child(render_conversation(scope, filter, cx))
+        .children(is_updating.then(|| render_updating_marker(scope.bump)))
+        .into_any_element()
+}
+
+fn render_conversation(
+    scope: ThreadScope<'_>,
     filter: JumpFilter,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -141,98 +204,103 @@ pub(super) fn render_live_conversation(
         bump,
     } = scope;
     let snapshot = &session.snapshot;
-    let outgoing: Vec<LiveRow> = if filter == JumpFilter::Errors {
-        Vec::new()
-    } else {
-        let messages = session.outgoing_in(thread_id);
-        messages
-            .map(|message| LiveRow::Outgoing(message.request_id.clone()))
-            .collect()
-    };
-    let has_rows = !item_keys.is_empty() || !outgoing.is_empty();
+    let outgoing: Vec<SharedString> = session
+        .outgoing_in(thread_id)
+        .map(|message| message.request_id.clone().into())
+        .collect();
+    let shows_outgoing = filter != JumpFilter::Errors && !outgoing.is_empty();
+    let switch = UnrecordedSwitch::latest(snapshot, root_id, cx);
+    let model = chat_model(
+        snapshot,
+        root_id,
+        thread_id,
+        filter,
+        switch.as_deref(),
+        outgoing,
+        bump,
+    );
+    let has_rows = !model.window.is_empty() || shows_outgoing;
     let phase = conversation_phase(session, thread_id, has_rows);
     if let Some(placeholder) = render_phase_placeholder(phase) {
         return placeholder;
     }
-    let conversations = cx.default_global::<LiveConversations>();
-    let indexed = conversations
-        .index
-        .rows(snapshot, root_id, thread_id, item_keys, filter);
-    if filter == JumpFilter::Errors && indexed.is_empty() {
-        return components::empty_state("info", "Nothing went wrong", NO_ERRORS_COPY)
-            .debug_selector(|| "conversation-no-errors".to_owned())
-            .into_any_element();
-    }
-    let rows = ShownRows { indexed, outgoing };
-    let LiveView {
-        list: list_state,
-        unread,
-        at_tail,
-    } = conversations.sync(thread_id, &rows, item_keys.len(), bump);
 
-    if filter != JumpFilter::Errors {
-        let mut jump = CitationJump::take(thread_id, cx);
-        if let Some(position) = jump.resolve_in(&rows.indexed, snapshot) {
-            list_state.scroll_to(gpui::ListOffset {
-                item_ix: position,
-                offset_in_item: px(0.0),
-            });
+    let view = registry::open(
+        Surface::Coordinator,
+        session.main_window_id,
+        thread_id,
+        row_gap,
+        cx,
+    );
+    let tail = view.update(cx, |view, _| view.sync(&model));
+    let mut has_jumped = false;
+    if filter == JumpFilter::Errors {
+        let view = view.read(cx);
+        if view.filter() != JumpFilter::Errors || view.rows().is_empty() {
+            return components::empty_state("info", "Nothing went wrong", NO_ERRORS_COPY)
+                .debug_selector(|| "conversation-no-errors".to_owned())
+                .into_any_element();
         }
-        jump.finish(thread_id, cx);
+    } else {
+        match jump_to_citation(thread_id, &view, cx) {
+            CitationJump::None => {}
+            CitationJump::Jumped => has_jumped = true,
+            CitationJump::NotLoaded(item_id) => {
+                tracing::warn!(%thread_id, %item_id, "the quoted message is not loaded");
+            }
+        }
     }
 
-    let row_root = root_id.to_owned();
-    let row_thread = thread_id.to_owned();
-    let render_item = cx.processor(move |session, position: usize, _, cx| {
-        let Some(row) = rows.get(position) else {
-            return div().into_any_element();
-        };
-        #[cfg(test)]
-        {
-            cx.default_global::<LiveConversations>().rows_built += 1;
-            crate::views::scale_counters::built(crate::views::scale_counters::Surface::Coordinator);
-        }
+    let (row_root, row_thread) = (root_id.to_owned(), thread_id.to_owned());
+    let row_view = view.clone();
+    let render_item = cx.processor(move |session: &mut DesktopSession, row: RowScope, _, cx| {
         let scope = ThreadScope {
             session,
             root_id: &row_root,
             thread_id: &row_thread,
             bump,
         };
-        let previous = position.checked_sub(1).and_then(|ix| rows.get(ix));
-        match render_row(scope, row, position, cx) {
-            Some(el) => div()
-                .w_full()
-                .min_w_0()
-                .pt(px(row.gap_after(previous)))
-                .child(el)
-                .into_any_element(),
-            None => div().into_any_element(),
-        }
+        render_row(scope, &row_view, switch.as_deref(), &row, cx)
     });
-    let pill = (!at_tail).then(|| {
-        let jump_list = list_state.clone();
+    let list = view.read(cx).render_rows(render_item);
+    let pill_view = view.clone();
+    let pill = (!tail.is_at_end && !has_jumped).then(|| {
         agent_chat::render_new_messages_pill(
             &format!("coordinator:{thread_id}"),
-            unread,
+            tail.unread,
             bump,
-            move |_| jump_list.set_follow_mode(gpui::FollowMode::Tail),
+            move |cx| pill_view.read(cx).scroll_to_end(),
             cx,
         )
     });
     div()
         .size_full()
         .debug_selector(|| "coordinator-thread".to_owned())
-        .child(
-            list(list_state, render_item)
-                .size_full()
-                .px(px(READING_PAD))
-                .pt(px(COLUMN_PAD_TOP))
-                .pb(px(COLUMN_PAD_BOTTOM)),
-        )
+        .children(follow_reader(view, session.main_window_id))
+        .child(list)
         .children(pill)
         .into_any_element()
 }
 
+/// Children that keep a drag alive while its text is scrolled away, and the view registered while it is drawn.
+/// They come before the rows, so that they hear of a mouse button after them.
+pub(super) fn follow_reader(
+    view: Entity<ChatView>,
+    window_id: Option<WindowId>,
+) -> [AnyElement; 2] {
+    let surface = Surface::Coordinator;
+    [
+        agent_chat::selectable_text::track_drag(view.clone()).into_any_element(),
+        agent_chat::on_screen::keep_on_screen(view, surface, window_id).into_any_element(),
+    ]
+}
+
+#[cfg(test)]
+#[path = "reader_tests.rs"]
+mod reader_tests;
+#[cfg(test)]
+#[path = "live_rows_tests.rs"]
+mod rows_tests;
 #[cfg(test)]
 #[path = "live_tests.rs"]
 mod tests;

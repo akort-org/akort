@@ -4,8 +4,11 @@
 mod budget_tests;
 #[cfg(test)]
 mod counters;
+#[cfg(test)]
+mod follow_tests;
 mod groups;
 mod hold;
+mod jump;
 pub(crate) mod late;
 mod mentions;
 mod model;
@@ -20,6 +23,7 @@ mod test_host;
 pub(in crate::views) mod test_rows;
 mod view;
 
+pub(crate) use jump::{CitationJump, jump_to_citation};
 pub(crate) use model::{ChatModel, ChatStyle, CoordinatorModel, RouteSwitch};
 pub(crate) use route_switch::switch_index;
 pub(crate) use rows::{ChatRows, Row, RowId};

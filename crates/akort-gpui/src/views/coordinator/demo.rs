@@ -5,8 +5,14 @@ use akort_client::shadow::atlas::{
     THREAD_COORDINATOR, WAVE_01, WAVE_02, WAVE_03,
 };
 
-use super::transcript_row::{CitationJump, ThreadScope, item_time, render_transcript_row};
+use akort_client::ThreadWindow;
+use gpui::ScrollHandle;
+
+use super::timeline::UnrecordedSwitch;
+use super::transcript_row::{ThreadScope, item_time, render_transcript_row};
 use super::*;
+use crate::views::chat_view::registry::{self, Surface};
+use crate::views::chat_view::{ChatView, switch_index};
 
 /// The one gate for demo copy: a shadow session showing the seeded Atlas coordinator thread.
 pub(super) fn is_demo_thread(session: &DesktopSession, thread_id: &str) -> bool {
@@ -15,24 +21,14 @@ pub(super) fn is_demo_thread(session: &DesktopSession, thread_id: &str) -> bool 
         && thread_id == THREAD_COORDINATOR
 }
 
-fn timeline_spawn_agent_ids(snapshot: &StoreSnapshot, thread_id: &str) -> Vec<String> {
+fn timeline_spawn_agent_ids(snapshot: &StoreSnapshot, window: &ThreadWindow) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
-    let mut spawns: Vec<(u64, &str)> = snapshot
-        .transcript
-        .values()
-        .filter(|item| item.thread_id == thread_id && item.wave_id == WAVE_03)
-        .filter_map(|item| match &item.body {
-            Some(v1::transcript_item::Body::Spawn(notice)) => {
-                Some((item.ordinal, notice.child_agent_id.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
-    spawns.sort_by_key(|(ordinal, _)| *ordinal);
-
-    for (_, child_id) in spawns {
-        if snapshot.agents.contains_key(child_id) && !ids.iter().any(|id| id == child_id) {
-            ids.push(child_id.to_owned());
+    for item in window.rows().filter(|item| item.wave_id == WAVE_03) {
+        if let Some(v1::transcript_item::Body::Spawn(notice)) = &item.body
+            && snapshot.agents.contains_key(&notice.child_agent_id)
+            && !ids.contains(&notice.child_agent_id)
+        {
+            ids.push(notice.child_agent_id.clone());
         }
     }
     if ids.is_empty() {
@@ -85,9 +81,36 @@ fn summary_turn(
     ))
 }
 
-pub(super) fn render_demo_rows(
+/// The thread's latest route switch, as its last handoff message or else as a route event records it.
+fn render_latest_handoff(
     scope: ThreadScope<'_>,
-    item_keys: &[String],
+    window: &ThreadWindow,
+    switch: Option<&UnrecordedSwitch>,
+    cx: &mut Context<DesktopSession>,
+) -> Option<AnyElement> {
+    let ThreadScope { session, bump, .. } = scope;
+    let Some((key, item)) = window.latest_handoff() else {
+        return Some(switch?.render(session, bump, cx));
+    };
+    let Some(v1::transcript_item::Body::Handoff(notice)) = &item.body else {
+        tracing::error!(%key, "the latest handoff of the window is another kind of message");
+        return None;
+    };
+    Some(agent_chat::render_handoff_divider_concise(
+        session,
+        scope.root_id,
+        key,
+        notice,
+        &item_time(item),
+        bump,
+        cx,
+    ))
+}
+
+fn render_demo_rows(
+    scope: ThreadScope<'_>,
+    view: &Entity<ChatView>,
+    window: &ThreadWindow,
     jump_filter: JumpFilter,
     expanded_waves: &HashSet<String>,
     ui: Option<&Entity<CoordinatorUiState>>,
@@ -99,6 +122,7 @@ pub(super) fn render_demo_rows(
         thread_id,
         bump,
     } = scope;
+    let switch = UnrecordedSwitch::latest(&session.snapshot, root_id, cx);
     let mut out = Vec::new();
     if jump_filter != JumpFilter::Errors {
         let folded = [
@@ -144,12 +168,9 @@ pub(super) fn render_demo_rows(
 
     if jump_filter == JumpFilter::Errors {
         out.push(
-            render_latest_handoff_divider(session, root_id, thread_id, bump, cx).unwrap_or_else(
-                || {
-                    components::metadata(theme::size::CHROME + bump, NO_ERRORS_COPY)
-                        .into_any_element()
-                },
-            ),
+            render_latest_handoff(scope, window, switch.as_deref(), cx).unwrap_or_else(|| {
+                components::metadata(theme::size::CHROME + bump, NO_ERRORS_COPY).into_any_element()
+            }),
         );
         return out;
     }
@@ -170,7 +191,7 @@ pub(super) fn render_demo_rows(
     ));
 
     if jump_filter != JumpFilter::Decisions {
-        let cards: Vec<AnyElement> = timeline_spawn_agent_ids(&session.snapshot, thread_id)
+        let cards: Vec<AnyElement> = timeline_spawn_agent_ids(&session.snapshot, window)
             .iter()
             .map(|agent_id| render_spawn_card(session, agent_id, None, bump, cx))
             .collect();
@@ -179,43 +200,161 @@ pub(super) fn render_demo_rows(
         }
     }
 
-    let batch_keys: Vec<String> = item_keys
-        .iter()
-        .filter(|key| {
-            session
-                .snapshot
-                .transcript
-                .get(key)
-                .is_some_and(|item| item.wave_id != WAVE_01 && item.wave_id != WAVE_02)
-        })
-        .cloned()
-        .collect();
-    let mut jump = CitationJump::take(thread_id, cx);
-    let timeline = ordered_coordinator_timeline(
-        &session.snapshot,
-        root_id,
-        &batch_keys,
-        jump_filter != JumpFilter::Decisions,
-    );
-    for (idx, entry) in timeline.iter().enumerate() {
-        match entry {
-            CoordinatorTimelineEntry::Transcript { key, .. } => {
-                let summary = session
-                    .snapshot
-                    .transcript
-                    .get(key)
-                    .and_then(|item| summary_turn(item, done, required, bump));
-                out.extend(render_transcript_row(
-                    scope, key, idx, summary, &mut jump, cx,
-                ));
-            }
-            CoordinatorTimelineEntry::FallbackHandoff { .. } => {
-                out.extend(render_fallback_handoff(session, entry, bump, cx));
-            }
+    // The folded batches above stand for their own messages.
+    let is_listed = |item: &v1::TranscriptItem| item.wave_id != WAVE_01 && item.wave_id != WAVE_02;
+    let is_handoff = |item: &v1::TranscriptItem| {
+        matches!(item.body, Some(v1::transcript_item::Body::Handoff(_)))
+    };
+    let shows_switch = jump_filter != JumpFilter::Decisions
+        && !window
+            .rows()
+            .any(|item| is_listed(item) && is_handoff(item));
+    let mut switch = switch
+        .filter(|_| shows_switch)
+        .map(|switch| (switch_index(window, switch.row.occurred_at), switch));
+    highlight_jump_target(thread_id, window, cx);
+    for (index, (key, item)) in window.ids().zip(window.rows()).enumerate() {
+        if let Some((_, switch)) = switch.take_if(|(at, _)| *at <= index) {
+            out.push(switch.render(session, bump, cx));
+        }
+        if is_listed(item) {
+            let summary = summary_turn(item, done, required, bump);
+            out.extend(render_transcript_row(scope, view, key, item, summary, cx));
         }
     }
-    jump.finish(thread_id, cx);
+    if let Some((_, switch)) = switch {
+        out.push(switch.render(session, bump, cx));
+    }
     out
+}
+
+/// The demo draws every row, so a citation only highlights the message it quotes.
+fn highlight_jump_target(thread_id: &str, window: &ThreadWindow, cx: &mut App) {
+    use agent_chat::citations::{TranscriptCitationUiState, schedule_highlight_expiry_refresh};
+    if !cx.has_global::<TranscriptCitationUiState>() {
+        return;
+    }
+    let ui = cx.global_mut::<TranscriptCitationUiState>();
+    let Some(source) = ui.take_pending_jump(thread_id) else {
+        return;
+    };
+    if window.index_of(&source).is_none() {
+        tracing::warn!(%thread_id, item_id = %source, "the quoted message is not in the demo thread");
+        return;
+    }
+    ui.mark_highlighted(thread_id, &source);
+    schedule_highlight_expiry_refresh(cx);
+}
+
+/// Distance from the end that still counts as the end; any more is a scroll away from it.
+const TAIL_TOLERANCE: f32 = 1.0;
+
+/// Where the demo conversation is scrolled to; it draws all its rows, so it has no virtual list.
+#[derive(Default)]
+struct DemoScroll {
+    handle: ScrollHandle,
+    /// Set by the jump pill until the next frame, because the offset only moves at layout.
+    jump_to_end: bool,
+    messages: usize,
+    unread: usize,
+    /// Request IDs of the sent messages in the last frame.
+    outgoing: Vec<String>,
+}
+
+impl Global for DemoScroll {}
+
+impl DemoScroll {
+    /// Pins the next layout to the end unless the reader scrolled away; true when the pill shows.
+    fn sync(&mut self, messages: usize, outgoing: Vec<String>) -> bool {
+        let max = f32::from(self.handle.max_offset().y);
+        let from_end = max + f32::from(self.handle.offset().y);
+        let is_sent_now = outgoing.iter().any(|id| !self.outgoing.contains(id));
+        let is_at_end = self.jump_to_end || is_sent_now || from_end <= TAIL_TOLERANCE;
+        self.jump_to_end = false;
+        if is_at_end {
+            self.handle.scroll_to_bottom();
+            self.unread = 0;
+        } else {
+            self.unread += messages.saturating_sub(self.messages);
+        }
+        self.messages = messages;
+        self.outgoing = outgoing;
+        !is_at_end && max > 0.0
+    }
+}
+
+/// The scripted conversation, its sent messages and the pill that jumps to its end.
+pub(super) fn render_demo_conversation(
+    scope: ThreadScope<'_>,
+    jump_filter: JumpFilter,
+    expanded_waves: &HashSet<String>,
+    ui: Option<&Entity<CoordinatorUiState>>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let ThreadScope {
+        session,
+        thread_id,
+        bump,
+        ..
+    } = scope;
+    // It holds the selection and the scroll of code blocks here, and no rows.
+    let view = registry::open(
+        Surface::Coordinator,
+        session.main_window_id,
+        thread_id,
+        live::row_gap,
+        cx,
+    );
+    let window = session.snapshot.transcript.thread(thread_id);
+    let window = window.map(Arc::clone).unwrap_or_default();
+    let mut rows = render_demo_rows(scope, &view, &window, jump_filter, expanded_waves, ui, cx);
+    rows.extend(agent_chat::outgoing_row::render_outgoing_rows(
+        session,
+        scope.turns(&view),
+        bump,
+        cx,
+    ));
+    let col = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap(px(TURN_GAP))
+        .px(px(READING_PAD))
+        .pt(px(COLUMN_PAD_TOP))
+        .pb(px(COLUMN_PAD_BOTTOM))
+        .children(rows);
+
+    let sent = session.outgoing_in(thread_id);
+    let sent = sent.map(|message| message.request_id.clone()).collect();
+    let scroll = cx.default_global::<DemoScroll>();
+    let shows_pill = scroll.sync(window.len(), sent);
+    let (handle, unread) = (scroll.handle.clone(), scroll.unread);
+    let pill = shows_pill.then(|| {
+        agent_chat::render_new_messages_pill(
+            &format!("coordinator:{thread_id}"),
+            unread,
+            bump,
+            |cx| cx.default_global::<DemoScroll>().jump_to_end = true,
+            cx,
+        )
+    });
+    div()
+        .size_full()
+        .children(live::follow_reader(view, session.main_window_id))
+        .child(
+            div()
+                .id("coordinator-thread")
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(col),
+        )
+        .children(pill)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -263,7 +402,8 @@ mod tests {
             );
         }
 
-        let ordered = timeline_spawn_agent_ids(&snapshot, "thread-coord");
+        let window = snapshot.transcript.thread("thread-coord").expect("filled");
+        let ordered = timeline_spawn_agent_ids(&snapshot, window);
         assert_eq!(
             ordered,
             vec![
