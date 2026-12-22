@@ -292,6 +292,31 @@ fn a_message_stays_once_through_a_reconnect(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_send_whose_task_dies_keeps_its_message_and_says_so(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx, AGENT_PR_WATCH);
+    chat.faults
+        .panic_on_next_stage
+        .store(true, Ordering::SeqCst);
+    chat.send(TEXT);
+    pump_until(&mut chat.h, |s| s.last_error.is_some());
+    let text = chat.h.session.read_with(&chat.h.vcx, |s, _| {
+        let message = s.outgoing_in(&chat.tid).next().expect("the text is kept");
+        message.body.clone()
+    });
+    assert_eq!(text, TEXT);
+    assert_eq!(chat.phases(), ["AwaitingReply"]);
+    assert_eq!(chat.draft(), "");
+
+    // Nobody can say how far it got, so another Enter must not send a second message.
+    chat.send("Newer");
+    chat.h.vcx.run_until_parked();
+    assert_eq!(chat.draft(), "Newer");
+    assert_eq!(chat.phases(), ["AwaitingReply"]);
+    assert_eq!(chat.drawn(TEXT), 1);
+    assert_eq!(chat.faults.sent.lock().unwrap().len(), 0);
+}
+
+#[gpui::test]
 fn attachments_upload_after_the_message_is_shown(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx, AGENT_PR_WATCH);
     let tid = chat.tid.clone();
