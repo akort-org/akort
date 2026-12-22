@@ -1,7 +1,10 @@
+use std::collections::HashSet;
+
 use akort_proto::utc_to_timestamp;
 use chrono::{DateTime, Utc};
 
 use super::*;
+use crate::views::scale_support::summarize_threads;
 
 /// The per-mission walk this module replaced, kept as the reference for its results.
 fn thread_latest_timestamp(snapshot: &StoreSnapshot, mission_id: &str) -> (i64, i32, u64) {
@@ -140,6 +143,7 @@ fn varied_snapshot(seed: u64) -> StoreSnapshot {
             },
         );
     }
+    summarize_threads(&mut snapshot);
     let events = Arc::make_mut(&mut snapshot.route_events);
     for ix in 0..6 {
         events.insert(
@@ -200,7 +204,7 @@ fn recency_is_computed_once_per_snapshot_and_holds_no_old_rows() {
         snapshot = snapshot.clone();
     }
     assert_eq!(PASSES.get(), 1, "one pass for all missions and renders");
-    assert_eq!(Arc::strong_count(&snapshot.transcript), 1);
+    assert_eq!(Arc::strong_count(&snapshot.thread_summaries), 1);
 
     Arc::make_mut(&mut snapshot.transcript).insert(
         "item-new".to_owned(),
@@ -210,6 +214,7 @@ fn recency_is_computed_once_per_snapshot_and_holds_no_old_rows() {
             ..Default::default()
         },
     );
+    summarize_threads(&mut snapshot);
     let recency = cached_thread_recency(&snapshot);
     assert_eq!(PASSES.get(), 2);
     for id in snapshot.missions.keys() {

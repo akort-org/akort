@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 
-use akort_client::{InterestStatus, RequestRows, StoreSnapshot, ThreadSummaries, Transcripts};
+use akort_client::{
+    InterestStatus, RequestRows, StoreSnapshot, ThreadSummaries, ThreadWindow, Transcripts,
+};
 
 use crate::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
 use crate::views::shortcuts::DismissTarget;
+use crate::views::tree::{ThreadFacts, thread_facts_below};
 
 /// Everything in a snapshot but the transcript. Holding the snapshot keeps its addresses from being reused.
 #[derive(Clone)]
@@ -174,18 +177,18 @@ impl AllRowsKey {
     }
 }
 
-/// The rows of one thread. A row of any thread changes it until views read one thread's window.
+/// The loaded rows of one thread; no other thread's rows change it.
 #[derive(Clone, PartialEq)]
 pub(crate) struct ThreadRowsKey {
     thread_id: String,
-    transcript: SameArc<Transcripts>,
+    window: Option<SameArc<ThreadWindow>>,
 }
 
 impl ThreadRowsKey {
     pub(crate) fn of(snapshot: &StoreSnapshot, thread_id: &str) -> Self {
         Self {
             thread_id: thread_id.to_owned(),
-            transcript: SameArc(Arc::clone(&snapshot.transcript)),
+            window: snapshot.transcript.thread(thread_id).cloned().map(SameArc),
         }
     }
 }
@@ -208,6 +211,10 @@ pub(crate) enum Page {
 enum PageRows {
     Unread,
     Thread(ThreadRowsKey),
+    /// The thread of each pinned pane.
+    Threads(Vec<ThreadRowsKey>),
+    /// The latest line and time of each agent the Tree can show.
+    Facts(Vec<ThreadFacts>),
     All(AllRowsKey),
 }
 
@@ -239,21 +246,54 @@ impl Page {
         }
     }
 
-    fn rows(&self, snapshot: &Arc<StoreSnapshot>) -> PageRows {
+    fn rows(&self, session: &DesktopSession) -> PageRows {
+        let snapshot = &session.snapshot;
         match self {
             Self::Inline(target) => {
                 PageRows::Thread(ThreadRowsKey::of(snapshot, &target.thread_id))
             }
-            // The Tree folds each card's latest line from all rows; phase 2 narrows it to thread facts.
-            Self::Tab(PanelTab::Tree | PanelTab::Grid | PanelTab::Details) => {
-                PageRows::All(AllRowsKey::of(snapshot))
+            Self::Tab(PanelTab::Tree) => {
+                let mission = snapshot.missions.get(&session.active_mission_id);
+                let roots: Vec<&str> = mission
+                    .map(|mission| mission.root_id.as_str())
+                    .into_iter()
+                    .chain(session.tree_focused_subtree.as_deref())
+                    .collect();
+                PageRows::Facts(thread_facts_below(snapshot, &roots))
             }
+            Self::Tab(PanelTab::Grid) => {
+                let pinned = session.pinned_grid_ids.iter();
+                let agents = pinned.filter_map(|id| snapshot.agents.get(id));
+                PageRows::Threads(
+                    agents
+                        .map(|agent| ThreadRowsKey::of(snapshot, &agent.thread_id))
+                        .collect(),
+                )
+            }
+            Self::Tab(PanelTab::Details) => details_rows(session),
             Self::Tab(PanelTab::Plan | PanelTab::Prs | PanelTab::NeedsYou)
             | Self::Onboarding
             | Self::Management(_)
             | Self::Settings => PageRows::Unread,
         }
     }
+}
+
+/// Of the Details sub-views only the Log reads rows, those of the agent the composer targets.
+fn details_rows(session: &DesktopSession) -> PageRows {
+    let snapshot = &session.snapshot;
+    let target = session
+        .composer_target_agent_id()
+        .and_then(|id| session.resolve_agent_target(&id));
+    let Some(target) = target else {
+        return PageRows::Unread;
+    };
+    let window = snapshot.transcript.thread(&target.thread_id);
+    if window.is_none_or(|window| window.is_empty()) {
+        // The Log then reads the store's own snapshot, which can be ahead of the session's.
+        return PageRows::All(AllRowsKey::of(snapshot));
+    }
+    PageRows::Thread(ThreadRowsKey::of(snapshot, &target.thread_id))
 }
 
 #[derive(Clone, PartialEq)]
@@ -286,7 +326,7 @@ impl PanelKey {
         let page = Page::of(session);
         Self {
             snapshot: SnapshotArcs::of(session),
-            rows: page.rows(&session.snapshot),
+            rows: page.rows(session),
             page,
         }
     }
@@ -337,3 +377,7 @@ impl RootModel {
         self.page.is_full()
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rows.rs"]
+mod tests;

@@ -151,7 +151,7 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
     assert_eq!(lookups, 2 * ITEMS, "one ordering and one indexing pass");
     assert!((1..200).contains(&built), "{built} rows built");
     assert!(vcx.debug_bounds("delivery-mode-Restart").is_some());
-    assert_eq!(turn_items, ITEMS, "one pass finds every thread's turn");
+    assert_eq!(turn_items, 0, "the window knows its latest turn");
     assert_eq!(turn_state(&vcx), running((ITEMS - 1) / 10));
 
     for _ in 0..5 {
@@ -184,7 +184,7 @@ fn long_conversation_is_indexed_once_and_builds_only_rows_near_the_viewport(
     let (lookups, rebuilds, built, turn_items) = take_counts(&mut vcx);
     println!("one streamed update: {lookups} lookups, {rebuilds} rebuilds, {built} rows built");
     assert_eq!((lookups, rebuilds), (2 * (ITEMS + 1), 1));
-    assert_eq!(turn_items, ITEMS + 1);
+    assert_eq!(turn_items, 0);
     assert_eq!(turn_state(&vcx), running(ITEMS / 10));
     assert!(built < 100, "{built} rows built");
 }

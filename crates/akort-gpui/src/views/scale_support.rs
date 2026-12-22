@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use akort_client::{ConnectionState, InterestPhase, InterestStatus, StoreSnapshot};
+use akort_client::{ConnectionState, InterestPhase, InterestStatus, StoreSnapshot, ThreadSummary};
 use gpui::{Context, Entity, TestAppContext, VisualTestContext, px, size};
 
 use crate::RootView;
@@ -84,6 +84,14 @@ pub(crate) fn text_row(thread: usize, ordinal: usize, text: String) -> v1::Trans
 pub(crate) fn put_row(snapshot: &mut StoreSnapshot, thread: usize, ordinal: usize, text: String) {
     Arc::make_mut(&mut snapshot.transcript)
         .insert(row_id(thread, ordinal), text_row(thread, ordinal, text));
+    summarize_threads(snapshot);
+}
+
+/// Brings the thread summaries in line with the loaded rows, as the store does.
+pub(crate) fn summarize_threads(snapshot: &mut StoreSnapshot) {
+    let threads = snapshot.transcript.threads();
+    let summaries = threads.map(|(id, window)| (id.to_owned(), ThreadSummary::from(&**window)));
+    snapshot.thread_summaries = Arc::new(summaries.collect());
 }
 
 impl Scale {
@@ -109,6 +117,7 @@ impl Scale {
             })
         });
         snapshot.transcript = Arc::new(rows.collect());
+        summarize_threads(snapshot);
     }
 
     pub(crate) fn snapshot(&self) -> StoreSnapshot {

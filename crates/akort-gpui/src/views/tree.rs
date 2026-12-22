@@ -39,6 +39,7 @@ use card::{
     CardFlags, card_radius, card_surface, deck_chip, render_standalone_card,
     render_unified_hover_card, state_or_reconnecting,
 };
+pub(crate) use display::{ThreadFacts, thread_facts_below};
 use display::{agent_display, machine_badge_label, wave_status_label};
 use outline::render_outline;
 use overview::{render_minimap, render_zoom_controls};

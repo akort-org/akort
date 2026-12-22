@@ -9,6 +9,7 @@ pub mod environments;
 pub mod grid;
 pub mod home;
 pub mod import_wizard;
+pub(crate) mod mission_lookup;
 pub mod needs_you;
 pub mod onboarding;
 pub mod overlays;
