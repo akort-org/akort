@@ -134,9 +134,10 @@ pub(crate) fn rail(
     tool: Option<McpTool>,
     outcome: Result<&Value, &McpError>,
 ) -> NextStep {
-    if tool == Some(McpTool::PlanManage)
-        && let Ok(payload) = outcome
-        && payload.get("phase").and_then(Value::as_str) == Some("rejected")
+    if let Ok(payload) = outcome
+        && (tool == Some(McpTool::LaneComplete)
+            || tool == Some(McpTool::PlanManage)
+                && payload.get("phase").and_then(Value::as_str) == Some("rejected"))
         && let Some(step) = payload
             .get("next_step")
             .cloned()
@@ -258,6 +259,9 @@ fn rejection_step(
             if blockers("kind") == Some(plan_engine::review_gates::USE_LAND_LANE) =>
         {
             let node_id = blockers("id").unwrap_or_default();
+            if let Some(step) = pipelining_step(state, view, node_id) {
+                return Some(step);
+            }
             // The PR head is plan data: without `plan_read` it stays out of the arguments.
             let head_sha = view
                 .can(BuiltInTool::PlanRead)
@@ -290,6 +294,16 @@ fn rejection_step(
                     None,
                     None,
                 )),
+                Some(LOCAL_TIP_MOVED) => Some(view.step(
+                    format!("local_tip_moved: the branch of {node_id} is not at its attested head; verify and approve the tip, or reset the branch to the evidence"),
+                    None,
+                    None,
+                )),
+                Some(LOCAL_TIP_UNRESOLVED) => Some(view.step(
+                    format!("local_tip_unresolved: no local branch tip for {node_id}; bind its worktree with plan_manage(edit_node), or recreate the branch"),
+                    None,
+                    None,
+                )),
                 _ => None,
             }
         }
@@ -298,6 +312,8 @@ fn rejection_step(
 }
 
 const NO_LINKED_PR: &str = "no_linked_pr";
+const LOCAL_TIP_MOVED: &str = "local_tip_moved";
+const LOCAL_TIP_UNRESOLVED: &str = "local_tip_unresolved";
 
 fn error_step(
     state: &DaemonState,
@@ -408,6 +424,9 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
         if meta.done {
             continue;
         }
+        if let Some(step) = pipelining_step(state, view, &lane.id) {
+            return step;
+        }
         let attested = meta
             .attestation
             .as_ref()
@@ -469,6 +488,15 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
     }
 
     view.step("no pending plan obligations".into(), None, None)
+}
+
+/// What the lane owes its upstreams; it outranks verification, review and landing.
+fn pipelining_step(state: &DaemonState, view: &RailView<'_>, lane_id: &str) -> Option<NextStep> {
+    if !view.can(BuiltInTool::PlanRead) {
+        return None;
+    }
+    let (hint, args) = super::pipelining::lane_step(state, lane_id)?;
+    Some(view.step(hint, Some(McpTool::LaneComplete), Some(args)))
 }
 
 fn verify_step(view: &RailView<'_>, lane_id: &str) -> NextStep {
@@ -638,6 +666,8 @@ pub(crate) fn with_invariant_docs(step: NextStep, hints: &[DocHint]) -> NextStep
 
 #[cfg(test)]
 mod tests {
+    mod pipelining;
+
     use std::path::PathBuf;
     use std::sync::Arc;
 

@@ -319,7 +319,7 @@ fn lane_inspection_json(
         .collect();
     file_locks.sort_unstable();
     file_locks.dedup();
-    json!({
+    let mut payload = json!({
         "node_id": node_id,
         "revision": node.revision,
         "title": node.title,
@@ -364,7 +364,11 @@ fn lane_inspection_json(
             "head_sha": pr.head_sha,
             "unresolved_count": pr.unresolved_count,
         })),
-    })
+    });
+    if let Some(speculative) = pipelining::node_json(state, node_id) {
+        payload["pipelining"] = speculative;
+    }
+    payload
 }
 
 /// Compact lane state for leads: gate, review, verification, diffstat and finding counts.
@@ -422,6 +426,8 @@ pub(in crate::mcp::tools) async fn plan_lane_inspect(
 
 #[cfg(test)]
 pub(in crate::mcp::tools) mod tests {
+    mod pipelining;
+
     use super::super::super::handlers::dispatch_tests::open_daemon;
     use super::super::super::*;
     use crate::fixture::ids;
