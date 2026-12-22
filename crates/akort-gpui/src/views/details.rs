@@ -187,8 +187,8 @@ pub fn render_details(
         render_route(session, selected_agent_id.as_deref(), bump, cx)
     } else {
         match active {
-            DetailsSubView::Resources => render_resources(bump, cx),
-            DetailsSubView::Ownership => render_ownership(bump, cx),
+            DetailsSubView::Resources => render_resources(session, bump, cx),
+            DetailsSubView::Ownership => render_ownership(session, bump, cx),
             DetailsSubView::Contracts => render_contracts(session, bump, cx),
             DetailsSubView::Stages => {
                 render_stages(session, selected_agent_id.as_deref(), bump, cx)

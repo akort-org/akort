@@ -7,6 +7,9 @@ pub(super) fn render_contracts(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    if !session.is_shadow() {
+        return render_live_contracts(session, bump, cx);
+    }
     let contracts = [
         (
             "C1 Position",
@@ -54,29 +57,7 @@ pub(super) fn render_contracts(
 
     let mut column = page_body();
     if session.is_paused() {
-        column = column.child(
-            components::card()
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .px(px(16.0))
-                .py(px(12.0))
-                .border_color(theme::BORDER_AMBER)
-                .child(badge(
-                    "Paused · 6 checkpoints saved",
-                    components::Tone::Warn,
-                    bump,
-                ))
-                .child(
-                    components::primary_button("details-resume-tree", "Resume thread").on_click(
-                        cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.pause_or_resume_tree(cx);
-                        }),
-                    ),
-                ),
-        );
+        column = column.child(paused_card("Paused · 6 checkpoints saved", bump, cx));
     }
 
     let mut contracts_card = card().child(section_header("Contracts", bump));
@@ -146,4 +127,45 @@ pub(super) fn render_contracts(
                 .child(verification_note),
         )
         .into_any_element()
+}
+
+fn render_live_contracts(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let empty = components::empty_state(
+        "file-text",
+        "No contracts yet",
+        "This thread isn't reporting contracts or artifacts.",
+    );
+    if !session.is_paused() {
+        return empty.into_any_element();
+    }
+    page("details-contracts-scroll")
+        .flex()
+        .flex_col()
+        .child(page_body().child(paused_card("Paused", bump, cx)))
+        .child(empty)
+        .into_any_element()
+}
+
+fn paused_card(label: &'static str, bump: f32, cx: &mut Context<DesktopSession>) -> gpui::Div {
+    components::card()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .border_color(theme::BORDER_AMBER)
+        .child(badge(label, components::Tone::Warn, bump))
+        .child(
+            components::primary_button("details-resume-tree", "Resume thread")
+                .debug_selector(|| "details-resume-tree".to_owned())
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    s.pause_or_resume_tree(cx);
+                })),
+        )
 }

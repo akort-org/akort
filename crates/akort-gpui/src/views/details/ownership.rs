@@ -2,7 +2,19 @@
 
 use super::*;
 
-pub(super) fn render_ownership(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+pub(super) fn render_ownership(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    if !session.is_shadow() {
+        return components::empty_state(
+            "shield-check",
+            "No ownership data yet",
+            "This thread isn't reporting file owners or worktrees.",
+        )
+        .into_any_element();
+    }
     let granted = cx
         .try_global::<DetailsUiState>()
         .is_some_and(|s| s.files_granted);
@@ -29,6 +41,7 @@ pub(super) fn render_ownership(bump: f32, cx: &mut Context<DesktopSession>) -> A
                 "details-grant-files",
                 if granted { "Granted" } else { "Grant files" },
             )
+            .debug_selector(|| "details-grant-files".to_owned())
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                 let ui = cx.default_global::<DetailsUiState>();
                 ui.files_granted = !ui.files_granted;
