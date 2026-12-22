@@ -6,7 +6,7 @@ use super::support::{row, rows, text};
 use crate::transcripts::counters::{Counters, measure};
 use crate::transcripts::{ThreadSummaries, ThreadSummary, ThreadWindow, Transcripts};
 
-/// Four full trie levels: enough for a million ids.
+/// Four full trie levels: enough for a million ids. The cost below it grows with the logarithm of their number.
 const MAX_TRIE_ENTRIES: usize = 128;
 
 fn worst(a: Counters, b: Counters) -> Counters {
@@ -131,7 +131,7 @@ fn reads_and_pages_do_not_scan_the_window() {
 
 #[test]
 fn one_summary_update_copies_a_bounded_number_of_entries() {
-    for threads in [100_u64, 1000, 10_000] {
+    for threads in [100_u64, 1000, 10_000, 100_000] {
         let mut summaries: ThreadSummaries = (0..threads)
             .map(|n| (format!("thread-{n}"), ThreadSummary::default()))
             .collect();

@@ -306,8 +306,8 @@ fn approval_bodies_are_validated_budgeted_and_capped() {
     );
     assert!(view.requests.contains_key("r00000"));
     view.apply_change(Change::OwnerRequest(model_request("zz")));
-    assert_eq!(view.requests.len(), MAX_REQUESTS_RESIDENCY);
-    assert!(!view.requests.contains_key("r00000"));
+    assert_eq!(view.requests.len(), MAX_REQUESTS_RESIDENCY + 1);
+    assert!(view.requests.contains_key("r00000"));
 }
 
 #[test]

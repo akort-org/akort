@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::Notify;
 
 use crate::client::AkortClient;
 use crate::command::Command;
@@ -21,6 +20,8 @@ mod hot_tail;
 mod limits;
 mod listing;
 mod load;
+mod page_reads;
+mod prefetch;
 mod publish;
 mod reduce;
 mod request_rows;
@@ -28,6 +29,7 @@ mod row_bytes;
 mod scheduled;
 mod scoped_rows;
 mod snapshot;
+mod state_cell;
 mod stream;
 mod submit;
 #[cfg(test)]
@@ -43,9 +45,13 @@ pub use row_bytes::*;
 pub use types::*;
 
 use cursor_flush::CursorLedger;
-use hot_tail::PinnedThreads;
+use hot_tail::{Feeds, HotTails, PinnedThreads};
 use listing::ShortLists;
+use page_reads::PageReads;
+use prefetch::Prefetch;
 use scheduled::ScheduledTasksWatermark;
+use state_cell::StateCell;
+use stream::Uplink;
 
 const OUTBOUND_CAPACITY: usize = 1024;
 const ROUTE_EVENT_RESIDENCY: usize = 1000;
@@ -130,6 +136,8 @@ pub struct StoreSnapshot {
     /// Peer rows refused by a Wave 4 validator or byte budget; the stream keeps flowing.
     pub rejected_malformed_events: u64,
     pub indexes: StoreIndexes,
+    #[cfg(test)]
+    drop_probe: state_cell::tests::DropProbe,
 }
 
 /// Opaque secondary indexes the reducer keeps beside `requests` and `import_items` for `O(log N)` eviction and cascades.
@@ -159,24 +167,18 @@ struct State {
     project_sync: crate::project_sync::ProjectSyncState,
     in_flight_project_reads: usize,
     short_lists: ShortLists,
-}
-
-struct Link {
-    session: u64,
-    outbound: Option<mpsc::Sender<v1::ClientFrame>>,
-    closed: bool,
-    supervising: bool,
+    page_reads: PageReads,
+    tails: HotTails,
+    feeds: Feeds,
+    prefetch: Prefetch,
 }
 
 struct Inner {
     client: Arc<dyn AkortClient>,
     scope: DeviceScope,
     storage: Arc<dyn DeviceStorage>,
-    state: Mutex<State>,
-    published: RwLock<Arc<StoreSnapshot>>,
-    revision: watch::Sender<u64>,
-    link: Mutex<Link>,
-    wake: Notify,
+    state: StateCell,
+    uplink: Arc<Uplink>,
     /// Held for the whole of a cursor commit, so there is at most one in flight.
     cursor_write: tokio::sync::Mutex<()>,
     flush_cursors_now: Arc<Notify>,

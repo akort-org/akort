@@ -1,6 +1,6 @@
 //! The windows of all resident threads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,6 +16,8 @@ use crate::v1::TranscriptItem;
 #[derive(Default)]
 pub struct Transcripts {
     windows: BTreeMap<Arc<str>, Arc<ThreadWindow>>,
+    /// Threads whose window changed, came or went since `take_touched`.
+    touched: BTreeSet<Arc<str>>,
 }
 
 impl Transcripts {
@@ -90,7 +92,8 @@ impl Transcripts {
 
     /// Keeps the rows `keep` accepts; a window that loses none is left as it is.
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &TranscriptItem) -> bool) {
-        self.windows.retain(|_, window| {
+        let touched = &mut self.touched;
+        self.windows.retain(|thread_id, window| {
             let dropped: Vec<Arc<String>> = window
                 .entries()
                 .filter(|(id, row)| !keep(id, row))
@@ -99,6 +102,7 @@ impl Transcripts {
             if dropped.is_empty() {
                 return true;
             }
+            touched.insert(Arc::clone(thread_id));
             let window = Arc::make_mut(window);
             window.remove_all(dropped.iter().map(|id| id.as_str()));
             !window.is_blank()
@@ -124,6 +128,7 @@ impl Transcripts {
             }
             _ => None,
         };
+        self.touch(&item.thread_id);
         let replaced = match self.windows.get_mut(item.thread_id.as_str()) {
             Some(window) => Arc::make_mut(window).upsert(id, item),
             None => {
@@ -137,6 +142,7 @@ impl Transcripts {
     }
 
     fn take(&mut self, thread_id: &str, id: &str) -> Option<Arc<TranscriptItem>> {
+        self.touch(thread_id);
         let window = Arc::make_mut(self.windows.get_mut(thread_id)?);
         let removed = window.remove(id);
         if window.is_blank() {
@@ -173,6 +179,7 @@ impl Transcripts {
         thread_id: &str,
         change: impl FnOnce(&mut ThreadWindow) -> R,
     ) -> Option<R> {
+        self.touch(thread_id);
         self.windows
             .get_mut(thread_id)
             .map(|window| change(Arc::make_mut(window)))
@@ -184,11 +191,27 @@ impl Transcripts {
         thread_id: &str,
         window: Arc<ThreadWindow>,
     ) -> Option<Arc<ThreadWindow>> {
+        self.touch(thread_id);
         self.windows.insert(Arc::from(thread_id), window)
     }
 
     pub(crate) fn remove_thread(&mut self, thread_id: &str) -> Option<Arc<ThreadWindow>> {
+        self.touch(thread_id);
         self.windows.remove(thread_id)
+    }
+
+    pub(crate) fn has_touched(&self) -> bool {
+        !self.touched.is_empty()
+    }
+
+    pub(crate) fn take_touched(&mut self) -> BTreeSet<Arc<str>> {
+        std::mem::take(&mut self.touched)
+    }
+
+    fn touch(&mut self, thread_id: &str) {
+        if !self.touched.contains(thread_id) {
+            self.touched.insert(Arc::from(thread_id));
+        }
     }
 }
 
@@ -197,6 +220,7 @@ impl Clone for Transcripts {
         counters::spine_pointers_cloned(self.windows.len());
         Self {
             windows: self.windows.clone(),
+            touched: self.touched.clone(),
         }
     }
 }
@@ -233,8 +257,9 @@ impl From<BTreeMap<String, TranscriptItem>> for Transcripts {
         let windows = threads
             .into_iter()
             .map(|(id, rows)| (id, Arc::new(ThreadWindow::from_rows(rows))))
-            .collect();
-        Self { windows }
+            .collect::<BTreeMap<_, _>>();
+        let touched = windows.keys().cloned().collect();
+        Self { windows, touched }
     }
 }
 

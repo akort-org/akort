@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::bounded::{BoundedRow, SelectRows, admit_rows, check_row, install_rows};
 use super::listing::{ListReport, ListSource};
 use super::reduce::ProjectReadGuard;
+use super::state_cell::StateGuard;
 use super::{ConnectionState, Inner, PagedList, PendingPhase, State, StoreSnapshot};
 use crate::client::Rpc;
 use crate::outbox::LocalBatch;
@@ -19,11 +20,35 @@ pub(super) fn dispatch<Req, Resp: Send + 'static>(
     }
 }
 
+impl State {
+    /// Whether readers must learn of the interests now: anything but a cursor that only moved forward.
+    pub(super) fn has_new_interest_status(&self) -> bool {
+        let published = &self.view.interests;
+        let current = self.table.statuses();
+        current.len() != published.len()
+            || current.iter().zip(published.iter()).any(|(now, seen)| {
+                let is_only_ahead = match (seen.applied_cursor, now.applied_cursor) {
+                    (Some(seen), Some(now)) => seen <= now,
+                    (seen, now) => seen == now,
+                };
+                !is_only_ahead
+                    || now.interest_id != seen.interest_id
+                    || now.generation != seen.generation
+                    || now.phase != seen.phase
+                    || now.caught_up != seen.caught_up
+            })
+    }
+}
+
 impl Inner {
     pub(super) fn set_connection(&self, connection: ConnectionState) {
         let mut state = self.state.lock();
         if state.view.connection != connection {
+            let was_live = state.view.connection == ConnectionState::Live;
             state.view.connection = connection;
+            if was_live || connection == ConnectionState::Closed {
+                state.end_reads();
+            }
             self.publish(&mut state);
         }
     }
@@ -143,25 +168,15 @@ impl Inner {
         listed
     }
 
-    /// Publishes under the state lock so revisions never go backwards.
-    pub(super) fn publish(&self, state: &mut State) {
-        state.view.revision += 1;
-        state.view.interests = Arc::new(state.table.statuses());
-        let snapshot = Arc::new(state.view.clone());
-        let revision = snapshot.revision;
-        *self.published.write() = snapshot;
-        self.revision.send_replace(revision);
+    /// Publishes under the state lock; the replaced snapshot is freed after the lock is released.
+    pub(super) fn publish(&self, state: &mut StateGuard<'_>) {
+        state.publish();
     }
 
+    /// Sends a frame now; under the state lock use `StateGuard::send`, which keeps frames in state order.
     pub(super) fn send(&self, frame: v1::ClientFrame) {
-        let link = self.link.lock();
-        if let Some(outbound) = &link.outbound
-            && outbound.try_send(frame).is_err()
-        {
-            drop(link);
-            self.link.lock().outbound = None;
-            self.wake.notify_one();
-        }
+        self.uplink.queue(frame);
+        self.uplink.flush();
     }
 
     pub(super) fn mark_unknown(&self, id: &str) {

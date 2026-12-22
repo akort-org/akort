@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use super::bounded::{admit_rows, rid, rrev, upsert};
 use super::listing::{ListReport, ListSource};
+use super::page_reads::PageRead;
 use super::reduce::ProjectReadGuard;
 use super::scheduled::{ScheduledTasksFilter, covers_scheduled_tasks};
-use super::transcript_tail::TranscriptTail;
+use super::transcript_tail::{TranscriptTail, whole_thread};
 use super::{Inner, PagedList, State};
 use crate::sync::{Collection, SyncAction};
 use crate::v1::event::Change;
@@ -83,42 +84,29 @@ impl Inner {
         let Some(spec) = self.state.lock().table.spec(&interest_id).cloned() else {
             return;
         };
-        let (epoch, generation_fetch) = {
+        let (epoch, generation_fetch, page_read) = {
             let mut state = self.state.lock();
             (
                 state.table.epoch().map(str::to_owned),
                 state.begin_refresh(),
+                whole_thread(&spec).map(|id| PageRead::for_interest(&self, &mut state, id)),
             )
         };
-        let t = &spec.target;
-        let unscoped = spec.filter.is_empty()
-            && [
-                &t.project_id,
-                &t.mission_id,
-                &t.node_id,
-                &t.thread_id,
-                &t.turn_id,
-                &t.entity_id,
-            ]
-            .iter()
-            .all(|scope| scope.is_none());
+        let unscoped = spec.is_unscoped();
         let mut read_guard = matches!(spec.collection, Collection::All | Collection::Projects)
             .then(|| ProjectReadGuard::new(self.clone()));
         let loaded = match self.fetch(&spec, generation, cut, epoch.clone()).await {
             Ok(loaded) => loaded,
             Err(error) => {
                 drop(read_guard);
-                let frame = {
-                    let mut state = self.state.lock();
-                    // A superseded load must not restart the one that replaced it.
-                    if !state.table.is_current(&interest_id, generation) {
-                        return;
-                    }
-                    state.table.rebase(&interest_id)
-                };
-                tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
-                if let Some(frame) = frame {
-                    self.send(frame);
+                let mut state = self.state.lock();
+                // A superseded load must not restart the one that replaced it.
+                if state.table.is_current(&interest_id, generation)
+                    && let Some(frame) = state.table.rebase(&interest_id)
+                {
+                    tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
+                    state.follow_feeds();
+                    state.send(frame);
                 }
                 return;
             }
@@ -132,16 +120,30 @@ impl Inner {
                 return;
             }
             let (rows, at) = loaded;
+            if let Some(ended) = epoch.as_deref()
+                && page_read.is_some()
+                && at.as_ref().is_some_and(|at| at.stream_epoch == ended)
+                && state.table.epoch() != Some(ended)
+            {
+                tracing::warn!(interest = %interest_id, %ended, "newest page is from an ended stream epoch; loading again");
+                if let Some(frame) = state.table.rebase(&interest_id) {
+                    state.follow_feeds();
+                    state.send(frame);
+                }
+                return;
+            }
             if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
                 state.table.observe_epoch(&ep);
                 state.scheduled_tasks_watermark.observe_epoch(&ep);
                 state.project_sync.observe_epoch(&ep);
             }
+            state.follow_epoch();
             let Some(SyncAction::Apply { cursor, events, .. }) =
                 state.table.snapshot_installed(&interest_id, generation)
             else {
                 return;
             };
+            state.follow_feeds();
             for row in rows {
                 match row {
                     Loaded::Change(change) => {
@@ -389,12 +391,18 @@ impl Inner {
             for event in events {
                 state.apply_event_at(event, cursor);
             }
+            if let Some(read) = page_read {
+                read.finish(&mut state);
+            }
             if let Some(scope) = covers_scheduled_tasks(&spec) {
                 state
                     .scheduled_tasks_watermark
                     .advance_cursor(scope, cursor);
             }
             self.note_applied(&mut state, &interest_id, generation, cursor);
+            if let Some(frame) = state.table.resume_after_overflow(&interest_id, generation) {
+                state.send(frame);
+            }
             self.publish(&mut state);
         }
     }

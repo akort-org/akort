@@ -1,36 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
 use super::design::decision_only_gate;
 use super::helpers::{reference, shadow_store, test_state};
 use crate::store::bounded::{check_row, guide_pr_id};
-use crate::store::cursor_flush::CursorLedger;
-use crate::store::listing::ShortLists;
-use crate::store::scheduled::ScheduledTasksWatermark;
 use crate::store::validate::validate_update_status;
-use crate::store::{State, StoreSnapshot};
-use crate::sync::InterestTable;
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
 
 #[test]
 fn an_older_roi_response_never_overwrites_a_newer_one() {
-    let mut state = State {
-        view: StoreSnapshot::default(),
-        table: InterestTable::new(String::from("env-local")),
-        commands: BTreeMap::new(),
-        unrecorded: BTreeMap::new(),
-        cursors: CursorLedger::default(),
-        seen: BTreeSet::new(),
-        seen_order: VecDeque::new(),
-        refresh_requests: 0,
-        refresh_applied: BTreeMap::new(),
-        refresh_scoped_latest: BTreeMap::new(),
-        global_guide_invalidated_gen: 0,
-        scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
-        project_sync: crate::project_sync::ProjectSyncState::default(),
-        in_flight_project_reads: 0,
-        short_lists: ShortLists::default(),
-    };
+    let mut state = test_state();
     let summary = |cost| v1::MissionRoiSummary {
         observed_cost_micros: cost,
         ..Default::default()
@@ -51,23 +28,7 @@ fn an_older_roi_response_never_overwrites_a_newer_one() {
 
 #[test]
 fn refresh_generations_drop_older_responses_per_key() {
-    let mut state = State {
-        view: StoreSnapshot::default(),
-        table: InterestTable::new(String::from("env-local")),
-        commands: BTreeMap::new(),
-        unrecorded: BTreeMap::new(),
-        cursors: CursorLedger::default(),
-        seen: BTreeSet::new(),
-        seen_order: VecDeque::new(),
-        refresh_requests: 0,
-        refresh_applied: BTreeMap::new(),
-        refresh_scoped_latest: BTreeMap::new(),
-        global_guide_invalidated_gen: 0,
-        scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
-        project_sync: crate::project_sync::ProjectSyncState::default(),
-        in_flight_project_reads: 0,
-        short_lists: ShortLists::default(),
-    };
+    let mut state = test_state();
     let older = state.begin_refresh();
     let newer = state.begin_refresh();
     assert!(state.accept_generation("tab_bindings", newer));

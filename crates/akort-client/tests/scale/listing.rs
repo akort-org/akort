@@ -55,7 +55,7 @@ fn serve<T>(
         } else {
             String::new()
         },
-        total_count_hint: Some(total as u64),
+        total_count_hint: None,
     };
     ((start..end).map(row).collect(), Some(info))
 }

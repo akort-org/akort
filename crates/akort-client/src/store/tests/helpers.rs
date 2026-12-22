@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::outbox::DeviceScope;
 use crate::store::cursor_flush::CursorLedger;
 use crate::store::listing::ShortLists;
+use crate::store::page_reads::PageReads;
 use crate::store::scheduled::ScheduledTasksWatermark;
 use crate::store::{AkortStore, State, StoreSnapshot};
 use crate::sync::InterestTable;
@@ -143,6 +144,10 @@ pub(super) fn test_state() -> State {
         project_sync: crate::project_sync::ProjectSyncState::default(),
         in_flight_project_reads: 0,
         short_lists: ShortLists::default(),
+        page_reads: PageReads::default(),
+        tails: Default::default(),
+        feeds: Default::default(),
+        prefetch: Default::default(),
     }
 }
 

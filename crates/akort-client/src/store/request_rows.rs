@@ -38,6 +38,11 @@ impl RequestRows {
         self.rows.is_empty()
     }
 
+    /// The stream epoch the store follows; `None` until a host names one.
+    pub(super) fn epoch(&self) -> Option<&Arc<str>> {
+        self.epoch.as_ref()
+    }
+
     fn insert(&mut self, request_id: &str, item_id: &str) {
         self.rows
             .push_back((Arc::from(request_id), Arc::from(item_id)));
@@ -106,25 +111,30 @@ impl StoreSnapshot {
 
 impl State {
     /// Follows the stream epoch: a new one ends the request rows, older-page tokens and loads of the last.
-    pub(super) fn sync_transcript_epoch(&mut self) {
+    ///
+    /// Returns whether it changed, and with it every window went stale.
+    pub(super) fn sync_transcript_epoch(&mut self) -> bool {
         let Some(epoch) = self.table.epoch() else {
-            return;
+            return false;
         };
-        let known = self.view.request_rows.epoch.as_deref();
-        if known == Some(epoch) {
-            return;
+        let known = self.view.request_rows.epoch.clone();
+        if known.as_deref() == Some(epoch) {
+            return false;
         }
-        let is_first = known.is_none();
         let epoch: Arc<str> = Arc::from(epoch);
         let request_rows = Arc::make_mut(&mut self.view.request_rows);
         request_rows.epoch = Some(Arc::clone(&epoch));
-        if is_first {
-            return;
-        }
+        let Some(ended) = known else {
+            return false;
+        };
         let dropped = request_rows.rows.len();
         request_rows.rows.clear();
+        self.end_reads();
+        self.page_reads.forget_changes();
         let generation = self.begin_refresh();
-        let windows = self.view.outdate_windows(&epoch, generation);
+        let windows = self.view.outdate_windows(&ended, generation);
+        self.prefetch.begin_round();
         tracing::info!(%epoch, request_rows = dropped, windows, "stream epoch changed; transcript windows wait for a new page");
+        true
     }
 }

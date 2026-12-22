@@ -104,13 +104,15 @@ impl State {
             .is_some_and(|&latest| latest > generation)
     }
 
+    /// Whether a later-issued refresh of `key` already landed.
+    pub(super) fn is_superseded(&self, key: &str, generation: u64) -> bool {
+        let applied = self.refresh_applied.get(key);
+        applied.is_some_and(|&applied| generation < applied)
+    }
+
     /// Records `generation` for `key` unless a later-issued refresh of that key already landed; returns whether it may apply.
     pub(super) fn accept_generation(&mut self, key: &str, generation: u64) -> bool {
-        if self
-            .refresh_applied
-            .get(key)
-            .is_some_and(|&stored| generation < stored)
-        {
+        if self.is_superseded(key, generation) {
             return false;
         }
         self.refresh_applied.insert(key.to_owned(), generation);
@@ -207,11 +209,16 @@ impl State {
             return;
         }
         // A refused row is counted and marked stale on the view; the stream keeps applying.
-        if self
-            .view
-            .apply_change_with_seen(change, &mut self.seen)
-            .is_ok()
-        {
+        let applied = match change {
+            Change::TranscriptItem(item) => self.apply_transcript_row(item),
+            change => {
+                if let Change::Deleted(r) = &change {
+                    self.note_deleted_row(r);
+                }
+                self.view.apply_change_with_seen(change, &mut self.seen)
+            }
+        };
+        if applied.is_ok() {
             if let Some((request_id, item_id)) = request_row {
                 self.view.note_request_row(&request_id, &item_id);
             }

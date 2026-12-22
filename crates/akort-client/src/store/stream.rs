@@ -1,15 +1,73 @@
+use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::sync::{Arc, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use parking_lot::{Mutex, MutexGuard};
+use tokio::sync::{Notify, mpsc};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::scheduled::covers_scheduled_tasks;
-use super::{ConnectionState, Inner, MAX_BACKOFF_MS, OUTBOUND_CAPACITY};
+use super::{ConnectionState, Inner, MAX_BACKOFF_MS, OUTBOUND_CAPACITY, State};
 use crate::client::Inbound;
 use crate::sync::SyncAction;
+use crate::v1::server_frame::Frame as ServerFrame;
 use crate::{ClientError, v1};
+
+/// Most frames reduced under one state lock and published as one snapshot.
+const MAX_FRAME_BATCH: usize = 256;
+
+#[derive(Default)]
+pub(super) struct Link {
+    pub(super) session: u64,
+    pub(super) outbound: Option<mpsc::Sender<v1::ClientFrame>>,
+    pub(super) closed: bool,
+    pub(super) supervising: bool,
+    /// Frames in the order the state produced them, not yet handed to `outbound`.
+    queued: VecDeque<v1::ClientFrame>,
+}
+
+/// The sending half of the environment stream; its lock is only ever held for a few memory operations.
+#[derive(Default)]
+pub(super) struct Uplink {
+    link: Mutex<Link>,
+    pub(super) wake: Notify,
+}
+
+impl Uplink {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Link> {
+        self.link.lock()
+    }
+
+    pub(super) fn queue(&self, frame: v1::ClientFrame) {
+        self.link.lock().queued.push_back(frame);
+    }
+
+    /// Hands over every queued frame without waiting; a stream that takes no more is dropped and reopened.
+    pub(super) fn flush(&self) {
+        let mut link = self.link.lock();
+        let frames = std::mem::take(&mut link.queued);
+        let count = frames.len();
+        if count == 0 {
+            return;
+        }
+        let Some(outbound) = link.outbound.clone() else {
+            tracing::debug!(count, "no event stream; reconnecting subscribes again");
+            return;
+        };
+        for (sent, frame) in frames.into_iter().enumerate() {
+            if let Err(error) = outbound.try_send(frame) {
+                let dropped = count - sent;
+                tracing::warn!(%error, dropped, "event stream takes no more frames; reconnecting");
+                link.outbound = None;
+                self.wake.notify_one();
+                return;
+            }
+        }
+    }
+}
 
 impl Inner {
     async fn open_stream(self: &Arc<Self>) -> Result<(u64, Inbound), ClientError> {
@@ -27,7 +85,7 @@ impl Inner {
             Err(error) => return Err(error),
         };
         let session = {
-            let mut link = self.link.lock();
+            let mut link = self.uplink.lock();
             if link.closed {
                 return Err(ClientError::Closed);
             }
@@ -35,77 +93,91 @@ impl Inner {
             link.outbound = Some(tx);
             link.session
         };
-        let frames = {
-            let mut state = self.state.lock();
-            let frames = state.table.reconnect();
-            state.view.connection = ConnectionState::Live;
-            self.publish(&mut state);
-            frames
-        };
+        let mut state = self.state.lock();
+        let frames = state.table.reconnect();
+        state.follow_feeds();
         for frame in frames {
-            self.send(frame);
+            state.send(frame);
         }
+        state.view.connection = ConnectionState::Live;
+        self.publish(&mut state);
+        drop(state);
         Ok((session, inbound))
     }
 
-    fn handle_frame(self: &Arc<Self>, frame: v1::ServerFrame) {
-        let actions = {
+    /// Reduces `frames` in order under one lock and publishes at most once.
+    ///
+    /// Events and new interest statuses publish; cursors that only moved forward wait for the next publish.
+    fn handle_frames(self: &Arc<Self>, frames: Vec<v1::ServerFrame>) {
+        let mut loads = Vec::new();
+        {
             let mut state = self.state.lock();
-            let actions = state.table.on_frame(frame);
-            if let Some(ep) = state.table.epoch().map(str::to_owned) {
-                state.scheduled_tasks_watermark.observe_epoch(&ep);
-                state.sync_transcript_epoch();
+            let mut has_events = false;
+            if let Some(epoch) = state.table.epoch().map(str::to_owned) {
+                state.scheduled_tasks_watermark.observe_epoch(&epoch);
+                has_events |= state.follow_epoch();
             }
-            if actions.is_empty() {
+            for frame in frames {
+                let is_turn = matches!(
+                    frame.frame,
+                    Some(ServerFrame::Ready(_) | ServerFrame::Gap(_))
+                );
+                let actions = state.table.on_frame(frame);
+                if is_turn {
+                    state.follow_feeds();
+                }
+                for action in actions {
+                    match action {
+                        SyncAction::LoadSnapshot {
+                            interest_id,
+                            generation,
+                            cut,
+                        } => loads.push((interest_id, generation, cut)),
+                        SyncAction::Apply {
+                            interest_id,
+                            generation,
+                            cursor,
+                            events,
+                        } => {
+                            has_events |= !events.is_empty();
+                            self.apply_commit(&mut state, &interest_id, generation, cursor, events);
+                        }
+                        SyncAction::Send(frame) => state.send(*frame),
+                    }
+                }
+            }
+            if has_events || state.has_new_interest_status() {
                 self.publish(&mut state);
             }
-            actions
-        };
-        for action in actions {
-            self.run_action(action);
+        }
+        for (interest_id, generation, cut) in loads {
+            let inner = self.clone();
+            tokio::spawn(async move { inner.load_snapshot(interest_id, generation, cut).await });
         }
     }
 
-    fn run_action(self: &Arc<Self>, action: SyncAction) {
-        match action {
-            SyncAction::LoadSnapshot {
-                interest_id,
-                generation,
-                cut,
-            } => {
-                let inner = self.clone();
-                tokio::spawn(
-                    async move { inner.load_snapshot(interest_id, generation, cut).await },
-                );
-            }
-            SyncAction::Apply {
-                interest_id,
-                generation,
-                cursor,
-                events,
-            } => {
-                let mut state = self.state.lock();
-                if !state.table.is_current(&interest_id, generation) {
-                    return;
-                }
-                let sched_scope = state
-                    .table
-                    .spec(&interest_id)
-                    .and_then(covers_scheduled_tasks)
-                    .map(|s| s.map(str::to_owned));
-                for event in events {
-                    state.apply_event_at(event, cursor);
-                }
-                if let Some(scope) = sched_scope {
-                    state
-                        .scheduled_tasks_watermark
-                        .advance_cursor(scope.as_deref(), cursor);
-                }
-                self.note_applied(&mut state, &interest_id, generation, cursor);
-                self.publish(&mut state);
-            }
-            SyncAction::Send(frame) => self.send(*frame),
+    fn apply_commit(
+        self: &Arc<Self>,
+        state: &mut State,
+        interest_id: &str,
+        generation: u64,
+        cursor: u64,
+        events: Vec<v1::Event>,
+    ) {
+        let scheduled_scope = state
+            .table
+            .spec(interest_id)
+            .and_then(covers_scheduled_tasks)
+            .map(|scope| scope.map(str::to_owned));
+        for event in events {
+            state.apply_event_at(event, cursor);
         }
+        if let Some(scope) = scheduled_scope {
+            state
+                .scheduled_tasks_watermark
+                .advance_cursor(scope.as_deref(), cursor);
+        }
+        self.note_applied(state, interest_id, generation, cursor);
     }
 }
 
@@ -125,7 +197,7 @@ pub(super) async fn supervise(weak: Weak<Inner>) {
     let mut attempt = 0u32;
     loop {
         let Some(inner) = weak.upgrade() else { return };
-        if inner.link.lock().closed {
+        if inner.uplink.lock().closed {
             return;
         }
         inner.set_connection(if attempt == 0 {
@@ -143,7 +215,7 @@ pub(super) async fn supervise(weak: Weak<Inner>) {
             Err(_) => attempt += 1,
         }
         let Some(inner) = weak.upgrade() else { return };
-        if inner.link.lock().closed {
+        if inner.uplink.lock().closed {
             return;
         }
         inner.set_connection(ConnectionState::Reconnecting { attempt });
@@ -151,23 +223,57 @@ pub(super) async fn supervise(weak: Weak<Inner>) {
         if !delay.is_zero() {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                () = inner.wake.notified() => {}
+                () = inner.uplink.wake.notified() => {}
             }
         }
     }
 }
 
+/// Waits for one frame, then takes those that are already there; `false` once the stream has ended.
+async fn next_frames(inbound: &mut Inbound) -> (Vec<v1::ServerFrame>, bool) {
+    let mut frames = Vec::new();
+    let mut next = Poll::Ready(inbound.next().await);
+    loop {
+        match next {
+            Poll::Ready(Some(Ok(frame))) => frames.push(frame),
+            Poll::Ready(Some(Err(error))) => {
+                tracing::warn!(%error, "event stream failed");
+                return (frames, false);
+            }
+            Poll::Ready(None) => return (frames, false),
+            Poll::Pending => return (frames, true),
+        }
+        if frames.len() == MAX_FRAME_BATCH {
+            return (frames, true);
+        }
+        // The cooperative budget would report ready frames as pending; the batch cap bounds this instead.
+        let ready = poll_fn(|cx| Poll::Ready(inbound.as_mut().poll_next(cx)));
+        next = tokio::task::unconstrained(ready).await;
+    }
+}
+
 /// Dropping the outbound sender (close, Retry) ends the inbound stream, which ends this reader.
 async fn read_stream(weak: Weak<Inner>, session: u64, mut inbound: Inbound) {
-    while let Some(Ok(frame)) = inbound.next().await {
+    loop {
+        let (frames, is_open) = next_frames(&mut inbound).await;
         let Some(inner) = weak.upgrade() else { return };
-        if inner.link.lock().session != session {
+        if inner.uplink.lock().session != session {
             break;
         }
-        inner.handle_frame(frame);
+        let is_full = frames.len() == MAX_FRAME_BATCH;
+        if !frames.is_empty() {
+            inner.handle_frames(frames);
+        }
+        if !is_open {
+            break;
+        }
+        drop(inner);
+        if is_full {
+            tokio::task::yield_now().await;
+        }
     }
     if let Some(inner) = weak.upgrade() {
-        let mut link = inner.link.lock();
+        let mut link = inner.uplink.lock();
         if link.session == session {
             link.outbound = None;
         }
