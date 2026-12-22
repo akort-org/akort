@@ -510,12 +510,7 @@ pub fn canonical_node_mission<'a>(state: &'a DaemonState, node_id: &str) -> Opti
 }
 
 pub fn canonical_thread_agent<'a>(state: &'a DaemonState, thread_id: &str) -> Option<&'a str> {
-    state
-        .tables
-        .agents
-        .iter()
-        .find(|(_, agent)| agent.thread_id == thread_id)
-        .map(|(id, _)| id.as_str())
+    state.tables.agents.on_thread(thread_id)
 }
 
 pub fn is_same_or_descendant(state: &DaemonState, ancestor_id: &str, candidate_id: &str) -> bool {
@@ -4801,10 +4796,12 @@ mod tests {
     #[test]
     fn token_without_live_pin_is_denied() {
         let mut state = spawn_tree(&[]);
-        state.tables.agents.get_mut("lead").unwrap().r#ref = Some(v1::Ref {
+        let mut lead = state.tables.agents.remove("lead").unwrap();
+        lead.r#ref = Some(v1::Ref {
             id: "lead".to_owned(),
             ..Default::default()
         });
+        state.tables.agents.insert("lead".to_owned(), lead);
         state
             .internal
             .missions

@@ -292,8 +292,9 @@ fn a_command_without_a_ledger_cannot_prove_an_artifact_link() {
         .tables
         .artifacts
         .insert("art".into(), artifact("owner"));
-    let agent = state.tables.agents.get_mut("root-m1").expect("agent");
+    let mut agent = state.tables.agents.remove("root-m1").expect("agent");
     agent.role_key = "lead".into();
+    state.tables.agents.insert("root-m1".into(), agent);
     let actor = Actor::agent("tok", "root-m1", "lead", "m1", 1, 1);
     let action = CommandAction::AskParent {
         context_ref: Some(reference("artifacts", "art")),

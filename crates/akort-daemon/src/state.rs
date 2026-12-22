@@ -11,6 +11,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::error::DaemonError;
 use crate::storage::Tx;
 
+mod agents;
+mod secondary;
+
+pub use agents::IndexedAgentTable;
+use secondary::{insert_secondary, remove_secondary};
+
 /// Capability matrix row: one effective capability for a (harness, model) pair.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CapabilityRow {
@@ -22,29 +28,6 @@ pub struct CapabilityRow {
     pub model_key: String,
     #[prost(message, optional, tag = "4")]
     pub capability: Option<v1::Capability>,
-}
-
-fn insert_secondary(index: &mut BTreeMap<String, BTreeSet<String>>, bucket: &str, key: &str) {
-    if bucket.is_empty() {
-        return;
-    }
-    index
-        .entry(bucket.to_owned())
-        .or_default()
-        .insert(key.to_owned());
-}
-
-fn remove_secondary(index: &mut BTreeMap<String, BTreeSet<String>>, bucket: &str, key: &str) {
-    if bucket.is_empty() {
-        return;
-    }
-    let empty = index.get_mut(bucket).is_some_and(|keys| {
-        keys.remove(key);
-        keys.is_empty()
-    });
-    if empty {
-        index.remove(bucket);
-    }
 }
 
 /// Edge table with an eagerly maintained `node_id -> incident edge keys` secondary index.
@@ -443,7 +426,7 @@ macro_rules! tables {
 }
 
 tables! {
-    agents: v1::Agent => "agents", |v| ref_id(&v.r#ref), change Agent;
+    agents: v1::Agent => "agents", |v| ref_id(&v.r#ref), change Agent, indexed IndexedAgentTable;
     missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
     waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
     queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;

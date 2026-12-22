@@ -280,12 +280,8 @@ fn node_mission(state: &DaemonState, node_id: &str) -> Option<String> {
 }
 
 fn thread_owner(state: &DaemonState, thread_id: &str) -> Option<String> {
-    state
-        .tables
-        .agents
-        .iter()
-        .find(|(_, agent)| agent.thread_id == thread_id)
-        .map(|(agent_id, _)| agent_id.clone())
+    let owner = state.tables.agents.on_thread(thread_id);
+    owner.map(str::to_owned)
 }
 
 /// `start` and every ancestor above it, so a subtree interest on any of them matches.
