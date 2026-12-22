@@ -55,6 +55,8 @@ pub(super) struct Prefetch {
     in_flight: BTreeMap<ReadId, Wanted>,
     /// The worker has reads that were stopped, even if it could go on by the time it looks.
     was_stopped: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    is_only_by_hand: bool,
 }
 
 impl Prefetch {
@@ -64,6 +66,11 @@ impl Prefetch {
 
     /// Lets every thread be loaded once more, up to the size of a round.
     pub(super) fn begin_round(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.is_only_by_hand {
+            tracing::debug!("no threads prefetched: this store was built without it");
+            return;
+        }
         self.round_left = ROUND_THREADS;
         self.round_asked.clear();
         self.wake();
@@ -200,6 +207,18 @@ impl State {
 }
 
 impl AkortStore {
+    /// Builds a store that loads no thread ahead of time by itself; `prefetch_thread` still works. For tests only.
+    ///
+    /// It is for fixtures that use a live store under a GPUI test scheduler, which forbids wakes from another
+    /// thread: a prefetched page wakes the snapshot's observers from the runtime's thread long after the start.
+    /// Call it on the new store, before `start`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn without_automatic_prefetch(self) -> Self {
+        self.inner.state.lock().prefetch.is_only_by_hand = true;
+        self
+    }
+
     /// Loads the thread's newest messages unless they are loaded, for example while the pointer rests on its row.
     ///
     /// Returns at once. A repeated call loads nothing twice, and a call made offline waits for the environment.

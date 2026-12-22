@@ -13,14 +13,21 @@ const THREAD: &str = "t";
 /// What ends the reads in flight.
 type End = fn(&AkortStore);
 
-/// The environment is live, and one agent's thread is known.
-fn live_store() -> AkortStore {
+fn new_store() -> AkortStore {
     let scope = DeviceScope {
         environment_id: "env-local".into(),
         principal_id: "owner".into(),
         device_id: "dev".into(),
     };
-    let store = AkortStore::new(Arc::new(crate::shadow::ShadowBackend::atlas().0), scope);
+    AkortStore::new(Arc::new(crate::shadow::ShadowBackend::atlas().0), scope)
+}
+
+fn live_store() -> AkortStore {
+    make_live(new_store())
+}
+
+/// Makes the environment live, with the thread of one agent known.
+fn make_live(store: AkortStore) -> AkortStore {
     store.open_environment_interest();
     {
         let mut state = store.inner.state.lock();
@@ -120,4 +127,18 @@ fn a_page_that_comes_too_late_changes_nothing_and_its_thread_is_asked_for_once_m
             assert!(store.snapshot().transcript.thread(THREAD).is_some());
         }
     }
+}
+
+#[test]
+fn a_store_prefetches_by_itself_unless_it_was_built_without() {
+    let by_default = next_reads(&live_store());
+    assert_eq!(by_default.len(), 1);
+    assert!(!by_default[0].by_hand);
+
+    let store = make_live(new_store().without_automatic_prefetch());
+    assert!(next_reads(&store).is_empty());
+    change_epoch(&store);
+    assert!(next_reads(&store).is_empty(), "nor in a new epoch");
+    store.prefetch_thread(THREAD);
+    assert_eq!(next_reads(&store).len(), 1, "asked for by hand");
 }
