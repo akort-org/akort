@@ -15,9 +15,12 @@ pub(crate) use hosts::{Chat, Overlays, Panel};
 pub(crate) use rail::Rail;
 pub(crate) use status::Status;
 
-/// One part of the main window. A key must cover every store input of `render`; UI inputs notify.
+/// One part of the main window. A key must cover every store input of `render`.
 pub(crate) trait RegionBody: 'static {
     type Key: PartialEq + 'static;
+
+    /// True promises that the key also covers every UI field and gpui global `render` draws, so an equal key skips a session notify.
+    const KEY_COVERS_UI: bool = false;
 
     fn key(&self, session: &DesktopSession, cx: &App) -> Self::Key;
 

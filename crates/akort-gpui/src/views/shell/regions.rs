@@ -41,7 +41,11 @@ impl<B: RegionBody> Region<B> {
             key: body.key(session.read(cx), cx),
             body,
             subscriptions: vec![
-                cx.observe(session, |region: &mut Self, _, cx| region.repaint(cx)),
+                cx.observe(session, |region: &mut Self, _, cx| {
+                    if region.renew_key(cx) || !B::KEY_COVERS_UI {
+                        cx.notify();
+                    }
+                }),
                 cx.subscribe(
                     session,
                     |region: &mut Self, _, SessionEvent::StoreChanged, cx| {
@@ -58,7 +62,10 @@ impl<B: RegionBody> Region<B> {
     /// Also repaints when `ui`, which `render` reads, notifies.
     fn reading<T: 'static>(entity: Entity<Self>, ui: &Entity<T>, cx: &mut App) -> Entity<Self> {
         entity.update(cx, |region, cx| {
-            let observed = cx.observe(ui, |region, _, cx| region.repaint(cx));
+            let observed = cx.observe(ui, |region, _, cx| {
+                region.renew_key(cx);
+                cx.notify();
+            });
             region.subscriptions.push(observed);
         });
         entity
@@ -68,11 +75,6 @@ impl<B: RegionBody> Region<B> {
     fn renew_key(&mut self, cx: &mut Context<Self>) -> bool {
         let key = self.body.key(self.session.read(cx), cx);
         std::mem::replace(&mut self.key, key) != self.key
-    }
-
-    fn repaint(&mut self, cx: &mut Context<Self>) {
-        self.renew_key(cx);
-        cx.notify();
     }
 }
 
@@ -88,6 +90,8 @@ impl<B: RegionBody> Render for Region<B> {
             );
             body.render(session, &layout, cx)
         });
+        // Drawing can start an icon load, which a key may record.
+        self.renew_key(cx);
         div().relative().size_full().child(content)
     }
 }
