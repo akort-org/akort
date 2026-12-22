@@ -33,11 +33,6 @@ pub(in crate::views::details) struct Listing<T> {
 }
 
 impl<T> Listing<T> {
-    fn keep(mut self, keep: impl Fn(&T) -> bool) -> Self {
-        self.rows.retain(keep);
-        self
-    }
-
     fn cut_note(&self, noun: &str) -> Option<String> {
         self.cut.map(|read| {
             format!("This list is incomplete: only the first {read} {noun} on this host were read.")
@@ -272,6 +267,8 @@ pub(in crate::views::details) struct Watchers {
     pub(in crate::views::details) watchers: Listing<v1::Watcher>,
     /// By watcher id, newest run first; a cut listing holds the latest runs only.
     pub(in crate::views::details) runs: BTreeMap<String, Listing<v1::WatcherRun>>,
+    /// Watchers on the host whose agent isn't in the snapshot, so their mission is unknown.
+    unplaced: usize,
 }
 
 impl Feed for Watchers {
@@ -283,15 +280,18 @@ impl Feed for Watchers {
 
     fn load(source: Source) -> Rpc<Self> {
         Box::pin(async move {
-            let watchers = list!(
+            let mut watchers = list!(
                 source.client,
                 list_watchers,
                 ListWatchersRequest {},
                 v1::Direction::Forward,
                 MAX_PAGES
-            )
-            .keep(|w| {
-                source.snapshot.agent_mission(&w.root_id).as_ref() == Some(&source.mission_id)
+            );
+            let mut unplaced = 0;
+            watchers.rows.retain(|w| {
+                let mission = source.snapshot.agent_mission(&w.root_id);
+                unplaced += usize::from(mission.is_none());
+                mission.as_deref() == Some(source.mission_id.as_str())
             });
             let mut runs = BTreeMap::new();
             for watcher in &watchers.rows {
@@ -314,7 +314,11 @@ impl Feed for Watchers {
                     .sort_by_key(|run| std::cmp::Reverse(started(run)));
                 runs.insert(id, listing);
             }
-            Ok(Self { watchers, runs })
+            Ok(Self {
+                watchers,
+                runs,
+                unplaced,
+            })
         })
     }
 
@@ -323,12 +327,23 @@ impl Feed for Watchers {
     }
 
     fn cut_note(&self) -> Option<String> {
-        self.watchers.cut_note("watchers").or_else(|| {
+        let cut = self.watchers.cut_note("watchers").or_else(|| {
             let read = self.runs.values().filter_map(|runs| runs.cut).max()?;
             Some(format!(
                 "Only the latest {read} runs of a watcher are shown."
             ))
-        })
+        });
+        let unplaced = (self.unplaced > 0).then(|| {
+            format!(
+                "{} not shown: the agent isn't loaded, so the thread is unknown.",
+                match self.unplaced {
+                    1 => "1 watcher is".to_owned(),
+                    n => format!("{n} watchers are"),
+                }
+            )
+        });
+        let notes: Vec<String> = cut.into_iter().chain(unplaced).collect();
+        (!notes.is_empty()).then(|| notes.join(" "))
     }
 }
 
