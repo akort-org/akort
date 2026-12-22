@@ -1,114 +1,19 @@
 use std::sync::Arc;
-use std::time::Duration;
 
-use akort_client::shadow::atlas::ENV_LOCAL;
-use akort_client::{
-    AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, StoreSnapshot, connect, v1,
-};
-use akort_gpui::RootView;
-use akort_gpui::session::{DesktopSession, ManagementView, PanelTab, bootstrap_store};
+use akort_client::{StoreSnapshot, v1};
+use akort_gpui::session::{ManagementView, PanelTab};
 use akort_gpui::views::home::{
     MAX_THREADS_PER_PROJECT, MAX_TRIAGE_CARDS, ThreadState, composer_error, composer_input,
-    filter_groups, host_pulse, live_filter, order_groups, provider_quotas, relative_age,
-    requests_for_project, thread_state, thread_summary,
+    composer_project_id, filter_groups, host_pulse, live_filter, order_groups, provider_quotas,
+    relative_age, requests_for_project, thread_state, thread_summary,
 };
-use akort_gpui::views::shortcuts::register_keybindings;
+use akort_gpui::views::needs_you::focused_request_id;
 use akort_gpui::views::sidebar::{ProjectGroup, grouped_projects};
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{TestAppContext, px, size};
 
-const HOME: Option<ManagementView> = Some(ManagementView::Home);
+mod home_support;
 
-fn open_home(
-    cx: &mut TestAppContext,
-    seeded: bool,
-    prepare: impl FnOnce(&mut DesktopSession),
-) -> (Entity<DesktopSession>, VisualTestContext) {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime"),
-    );
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: if seeded { ENV_LOCAL } else { "env-home-test" }.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::with_storage(
-            connected.client.clone(),
-            scope,
-            Arc::new(MemoryDeviceStorage::new()),
-        );
-        let mission_id = if seeded {
-            bootstrap_store(&store).await.expect("bootstraps")
-        } else {
-            String::new()
-        };
-        (store, connected.shadow, mission_id)
-    });
-    cx.update(register_keybindings);
-    let session = cx.new(|cx| {
-        let mut s = DesktopSession::new(rt.clone(), store, shadow, "Shadow", mission_id, false, cx);
-        s.projects_loaded = true;
-        prepare(&mut s);
-        s
-    });
-    let (_root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
-    let mut vcx = vcx.clone();
-    vcx.simulate_resize(size(px(1512.0), px(1600.0)));
-    session.update(&mut vcx, |s, cx| {
-        s.open_management(HOME, cx);
-    });
-    vcx.run_until_parked();
-    (session, vcx)
-}
-
-fn click(vcx: &mut VisualTestContext, selector: &'static str) {
-    let bounds = vcx
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    vcx.simulate_click(bounds.center(), Modifiers::default());
-    vcx.run_until_parked();
-}
-
-fn leak(selector: String) -> &'static str {
-    Box::leak(selector.into_boxed_str())
-}
-
-fn settle(
-    session: &Entity<DesktopSession>,
-    vcx: &mut VisualTestContext,
-    done: impl Fn(&DesktopSession) -> bool,
-) {
-    let rt = session.read_with(vcx, |s, _| s.rt.clone());
-    for _ in 0..500 {
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-        vcx.run_until_parked();
-        if session.read_with(vcx, |s, _| done(s)) {
-            return;
-        }
-    }
-    panic!("session did not settle within one second");
-}
-
-fn draft(vcx: &mut VisualTestContext) -> String {
-    vcx.update(|_, cx| composer_input(cx).read(cx).text().to_owned())
-}
-
-fn project(id: &str, name: &str) -> v1::Project {
-    v1::Project {
-        r#ref: Some(v1::Ref {
-            kind: "projects".to_owned(),
-            id: id.to_owned(),
-            revision: 1,
-            environment_id: "env-home-test".to_owned(),
-        }),
-        name: name.to_owned(),
-        ..Default::default()
-    }
-}
+use home_support::*;
 
 fn group(id: &str, threads: usize) -> ProjectGroup {
     ProjectGroup {
@@ -373,23 +278,104 @@ fn recommended_answer_resolves_the_request(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn review_opens_needs_you_in_the_requesting_thread(cx: &mut TestAppContext) {
+fn review_from_another_thread_reveals_and_focuses_that_request(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_home(cx, true, |_| {});
     let (req_id, mission) = session.read_with(&vcx, |s, _| {
-        let req = s.owner_requests()[0].clone();
-        let mission = s
-            .snapshot
-            .needs_you_source(&req)
-            .mission_id
-            .map(str::to_owned);
-        (req.r#ref.expect("request ref").id, mission)
+        s.owner_requests()
+            .into_iter()
+            .take(MAX_TRIAGE_CARDS)
+            .skip(1)
+            .filter_map(|req| {
+                let mission = s.snapshot.needs_you_source(req).mission_id?;
+                Some((req.r#ref.as_ref()?.id.clone(), mission.to_owned()))
+            })
+            .next_back()
+            .expect("the seed has several requests from threads")
     });
-    click(&mut vcx, leak(format!("home-review-{req_id}")));
+    session.update(&mut vcx, |s, cx| {
+        let elsewhere = s.snapshot.missions.keys().find(|id| **id != mission);
+        let elsewhere = elsewhere.expect("another thread").clone();
+        s.select_mission(elsewhere, cx);
+        s.open_home(cx);
+    });
+    vcx.run_until_parked();
+    let review = leak(format!("home-review-{req_id}"));
+    vcx.update(|window, cx| assert_eq!(focused_request_id(window, cx), None));
+    assert!(vcx.debug_bounds(review).is_some());
+    vcx.simulate_resize(size(px(1512.0), px(900.0)));
+    vcx.run_until_parked();
+    click(&mut vcx, review);
+
     session.read_with(&vcx, |s, _| {
         assert_eq!(s.active_tab, PanelTab::NeedsYou);
         assert_eq!(s.visible_management(), None);
-        assert_eq!(Some(s.active_mission_id.clone()), mission);
+        assert_eq!(s.active_mission_id, mission);
     });
+    let focused = vcx.update(|window, cx| focused_request_id(window, cx));
+    assert_eq!(focused.as_ref(), Some(&req_id));
+    let card = vcx
+        .debug_bounds(leak(format!("inbox-card-{req_id}")))
+        .expect("the reviewed card is laid out");
+    assert!(card.top() >= px(0.0) && card.top() < px(900.0), "{card:?}");
+
+    vcx.simulate_keystrokes("ctrl-enter");
+    settle(&session, &mut vcx, |s| {
+        s.snapshot.requests[&req_id].resolution.is_some()
+    });
+}
+
+#[gpui::test]
+fn an_archived_filter_asks_for_a_project_instead_of_picking_one(cx: &mut TestAppContext) {
+    let (session, mut vcx) = open_home(cx, true, |_| {});
+    let target = |vcx: &mut _| session.update(vcx, |s, cx| composer_project_id(s, cx));
+    let project = session.read_with(&vcx, |s, _| {
+        let groups = grouped_projects(s, false).active;
+        groups.last().expect("a project").id.clone()
+    });
+    assert_ne!(target(&mut vcx).as_ref(), Some(&project));
+    click(&mut vcx, leak(format!("home-filter-{project}")));
+    assert_eq!(target(&mut vcx).as_ref(), Some(&project));
+
+    click(&mut vcx, "home-composer-field");
+    vcx.simulate_input("Do not send this elsewhere");
+    session.update(&mut vcx, |s, cx| {
+        s.toggle_project_archived(project.clone(), true, cx);
+    });
+    settle(&session, &mut vcx, |s| {
+        !grouped_projects(s, false)
+            .active
+            .iter()
+            .any(|g| g.id == project)
+    });
+    assert_eq!(target(&mut vcx), None);
+    vcx.simulate_keystrokes("enter");
+    session.update(&mut vcx, |s, cx| {
+        assert!(!s.new_thread_submitting);
+        assert!(composer_error(cx).is_some());
+    });
+
+    click(&mut vcx, "home-composer-project");
+    assert!(target(&mut vcx).is_some());
+    assert_eq!(draft(&mut vcx), "Do not send this elsewhere");
+}
+
+#[gpui::test]
+fn a_draft_stays_with_the_project_it_was_typed_for(cx: &mut TestAppContext) {
+    let (session, mut vcx) = open_home(cx, true, |_| {});
+    let target = |vcx: &mut _| session.update(vcx, |s, cx| composer_project_id(s, cx));
+    let shown = target(&mut vcx).expect("a default project");
+    let other = session.read_with(&vcx, |s, _| {
+        let mut missions = s.snapshot.missions.iter();
+        let other = missions.find(|(_, m)| !m.project_id.is_empty() && m.project_id != shown);
+        other.expect("a thread in another project").0.clone()
+    });
+    vcx.simulate_input("Keep me here");
+    session.update(&mut vcx, |s, cx| {
+        s.select_mission(other, cx);
+        s.open_home(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(target(&mut vcx), Some(shown));
 }
 
 #[gpui::test]

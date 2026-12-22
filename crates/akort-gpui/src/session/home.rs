@@ -5,6 +5,11 @@ use gpui::Context;
 use super::{DesktopSession, ManagementView, PanelTab, SettingsTab};
 use crate::v1;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OWNER_REQUEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl DesktopSession {
     /// The management page on screen: the open one, or Home when there is no thread to show.
     pub fn visible_management(&self) -> Option<ManagementView> {
@@ -22,6 +27,11 @@ impl DesktopSession {
     /// True when a management page or Settings replaces Coordinator + panel.
     pub fn full_page_open(&self) -> bool {
         self.settings_open || self.visible_management().is_some()
+    }
+
+    /// True while typing on Home reaches Home: it is on screen and nothing covers it.
+    pub fn home_owns_input(&self) -> bool {
+        self.visible_management() == Some(ManagementView::Home) && !self.main_window_overlay_open()
     }
 
     pub fn open_home(&mut self, cx: &mut Context<Self>) {
@@ -56,6 +66,8 @@ impl DesktopSession {
 
     /// Open owner requests for presentation; empty in the `w2-home-zero` capture.
     pub fn owner_requests(&self) -> Vec<&v1::OwnerRequest> {
+        #[cfg(test)]
+        OWNER_REQUEST_READS.with(|reads| reads.set(reads.get() + 1));
         if self.capture_home_zero {
             return Vec::new();
         }

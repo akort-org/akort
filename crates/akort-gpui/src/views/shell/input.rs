@@ -32,20 +32,28 @@ impl RootView {
             session.reset_palette_search_state();
             cx.notify();
         });
-        self.palette_was_open = false;
-        self.restore_prior_focus(window, cx);
+        match self.page_overlay(window, cx) {
+            Some(overlay) => self.focus_overlay(overlay, window, cx),
+            None => {
+                self.focused_overlay = None;
+                self.restore_prior_focus(window, cx);
+            }
+        }
         cx.notify();
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_prior_focus(window, cx);
+        if self.focused_overlay.is_none() {
+            self.prior_focus = window.focused(cx);
+        }
         self.session.update(cx, |session, cx| {
             session.command_palette_open = true;
             session.schedule_palette_search(cx);
             cx.notify();
         });
-        self.palette_was_open = true;
-        self.palette_focus.focus(window, cx);
+        if let Some(overlay) = self.page_overlay(window, cx) {
+            self.focus_overlay(overlay, window, cx);
+        }
         cx.notify();
     }
 

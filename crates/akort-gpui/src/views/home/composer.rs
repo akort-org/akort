@@ -8,13 +8,13 @@ use gpui::{
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::project_icon::render_project_icon;
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, ThreadLaunch};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, radius};
 use crate::v1;
 use crate::views::overlays::{
-    available_environments, available_projects, available_starting_routes, available_worktrees,
-    next_project_id, resolve_selected_project, should_clear_new_thread_prompt,
+    ProjectChoice, available_environments, available_projects, available_starting_routes,
+    available_worktrees, next_project_id, resolve_selected_project, should_clear_new_thread_prompt,
     validate_submission_selection,
 };
 use crate::views::sidebar::{ProjectGroup, resolve_project_favicon};
@@ -42,34 +42,67 @@ fn set_error(message: impl Into<String>, cx: &mut Context<DesktopSession>) {
     cx.notify();
 }
 
-fn submit(session: &mut DesktopSession, filter: Option<&str>, cx: &mut Context<DesktopSession>) {
+/// The project a launch goes to: the chip shows it and the submission uses it.
+struct Target {
+    projects: Vec<ProjectChoice>,
+    selected: Option<String>,
+}
+
+impl Target {
+    /// A selection that vanished stays selected, so nothing else takes its place unasked.
+    fn resolve(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> Self {
+        let st = state(cx);
+        Self {
+            selected: [&st.composer_project, &st.project_filter, &st.draft_project]
+                .into_iter()
+                .find_map(Clone::clone),
+            projects: available_projects(session),
+        }
+    }
+
+    fn project(&self) -> Option<&ProjectChoice> {
+        resolve_selected_project(&self.projects, self.selected.as_deref())
+    }
+
+    fn id(&self) -> Option<&str> {
+        self.project()
+            .map(|p| p.id.as_str())
+            .or(self.selected.as_deref())
+    }
+}
+
+/// The project a launch from Home goes to; `None` when the user has to choose one.
+pub fn composer_project_id(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Option<String> {
+    Target::resolve(session, cx).project().map(|p| p.id.clone())
+}
+
+fn submit(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     if composer_input(cx).read(cx).text().trim().is_empty() {
         set_error(EMPTY_PROMPT, cx);
         return;
     }
-    launch(session, filter, cx);
+    launch(session, cx);
 }
 
 /// Creates the thread through the shared session path; the draft goes only once it is accepted.
-fn launch(session: &mut DesktopSession, filter: Option<&str>, cx: &mut Context<DesktopSession>) {
+fn launch(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     if session.new_thread_submitting {
         return;
     }
-    let st = state(cx);
-    let selected = st
-        .composer_project
-        .clone()
-        .or_else(|| filter.map(str::to_owned));
-    let policy = if st.shared_checkout {
+    let policy = if state(cx).shared_checkout {
         v1::WorktreePolicy::SharedCheckout
     } else {
         v1::WorktreePolicy::IsolatedPerLane
     };
-    let projects = available_projects(session);
-    let project_id = match validate_submission_selection(&projects, selected.as_deref(), &[]) {
-        Ok((project, _)) => project.id.clone(),
-        Err(message) => return set_error(message, cx),
-    };
+    let target = Target::resolve(session, cx);
+    let project_id =
+        match validate_submission_selection(&target.projects, target.selected.as_deref(), &[]) {
+            Ok((project, _)) => project.id.clone(),
+            Err(message) => return set_error(message, cx),
+        };
     let Some(env) = available_environments(session).into_iter().next() else {
         return set_error("This computer is not connected yet.", cx);
     };
@@ -90,29 +123,22 @@ fn launch(session: &mut DesktopSession, filter: Option<&str>, cx: &mut Context<D
         route,
         Vec::new(),
         cx,
-        move |accepted, cx| {
-            if !accepted {
-                report_failure(cx);
-                return false;
+        move |launch, cx| {
+            match launch {
+                ThreadLaunch::Accepted => {}
+                ThreadLaunch::Detached => return false,
+                ThreadLaunch::Failed { reason, .. } => {
+                    set_error(reason, cx);
+                    return false;
+                }
             }
             if should_clear_new_thread_prompt(input.read(cx).text(), &submitted) {
                 input.update(cx, |i, cx| i.sync_external("", cx));
+                state(cx).draft_project = None;
             }
             true
         },
     );
-}
-
-/// The session records the reason right after its callback returns, so read it once it settles.
-fn report_failure(cx: &mut Context<DesktopSession>) {
-    let session = cx.weak_entity();
-    cx.defer(move |cx| {
-        let _ = session.update(cx, |session, cx| {
-            if let Some(message) = session.last_error.clone() {
-                set_error(message, cx);
-            }
-        });
-    });
 }
 
 fn ensure_subscription(input: &Entity<TextInput>, cx: &mut Context<DesktopSession>) {
@@ -124,35 +150,43 @@ fn ensure_subscription(input: &Entity<TextInput>, cx: &mut Context<DesktopSessio
     {
         return;
     }
-    let sub = cx.subscribe(input, |session, _, event: &TextInputEvent, cx| {
-        let filter = state(cx).project_filter.clone();
-        match event {
-            TextInputEvent::Change(_) => {
-                state(cx).error = None;
+    let sub = cx.subscribe(
+        input,
+        |session, _, event: &TextInputEvent, cx| match event {
+            TextInputEvent::Change(text) => {
+                let target = Target::resolve(session, cx);
+                let st = state(cx);
+                st.error = None;
+                st.draft_project = target
+                    .id()
+                    .filter(|_| !text.trim().is_empty())
+                    .map(str::to_owned);
                 cx.notify();
             }
-            TextInputEvent::Submit | TextInputEvent::SecondarySubmit => {
-                submit(session, filter.as_deref(), cx);
+            TextInputEvent::Submit | TextInputEvent::SecondarySubmit
+                if session.home_owns_input() =>
+            {
+                submit(session, cx);
             }
-            TextInputEvent::TertiarySubmit
+            TextInputEvent::Submit
+            | TextInputEvent::SecondarySubmit
+            | TextInputEvent::TertiarySubmit
             | TextInputEvent::Up
             | TextInputEvent::Down
             | TextInputEvent::Tab(_) => {}
-        }
-    });
+        },
+    );
     state(cx).input_sub = Some((input_id, sub));
 }
 
-/// Focuses the composer on the first frame Home is on screen, unless an overlay owns the keyboard.
+/// Focuses the composer once Home is on screen and no overlay owns the keyboard.
 fn focus_on_arrival(handle: FocusHandle, blocked: bool) -> gpui::Canvas<()> {
     gpui::canvas(
         move |_, window, cx| {
             let arrived = window.use_keyed_state("home-composer-arrived", cx, |_, _| false);
-            if !*arrived.read(cx) {
+            if !blocked && !*arrived.read(cx) {
                 arrived.update(cx, |seen, _| *seen = true);
-                if !blocked {
-                    window.focus(&handle, cx);
-                }
+                window.focus(&handle, cx);
             }
         },
         |_, _, _, _| {},
@@ -164,7 +198,6 @@ fn focus_on_arrival(handle: FocusHandle, blocked: bool) -> gpui::Canvas<()> {
 pub(super) fn render_composer(
     session: &DesktopSession,
     groups: &[ProjectGroup],
-    filter: Option<&str>,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -187,7 +220,7 @@ pub(super) fn render_composer(
             window.focus(&click_focus, cx);
         }))
         .child(input);
-    let chip = render_project_chip(session, groups, filter, bump, cx);
+    let chip = render_project_chip(session, groups, bump, cx);
     let toggle = render_worktree_toggle(session, bump, cx);
     let start = render_start(session, cx);
 
@@ -213,7 +246,7 @@ pub(super) fn render_composer(
         .relative()
         .p(px(12.0))
         .gap(px(8.0))
-        .child(focus_on_arrival(focus, session.main_window_overlay_open()))
+        .child(focus_on_arrival(focus, !session.home_owns_input()))
         .child(body);
     if let Some(message) = error {
         card = card.child(
@@ -235,18 +268,12 @@ pub(super) fn render_composer(
 fn render_project_chip(
     session: &DesktopSession,
     groups: &[ProjectGroup],
-    filter: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let projects = available_projects(session);
-    let selected = state(cx)
-        .composer_project
-        .clone()
-        .or_else(|| filter.map(str::to_owned));
-    let project = resolve_selected_project(&projects, selected.as_deref());
-    let current = project.map(|p| p.id.as_str()).or(selected.as_deref());
-    let next = next_project_id(&projects, current);
+    let target = Target::resolve(session, cx);
+    let project = target.project();
+    let next = next_project_id(&target.projects, target.id());
     let (label, tile) = match project {
         Some(project) => {
             let favicon = groups
@@ -274,7 +301,7 @@ fn render_project_chip(
                 .min_w_0()
                 .truncate(),
         );
-    if projects.len() > 1 || project.is_none() {
+    if target.projects.len() > 1 || project.is_none() {
         chip = chip
             .hover(|s| s.bg(theme::SURFACE_ACTIVE).border_color(theme::HOVER_EDGE))
             .cursor_pointer()
@@ -369,8 +396,7 @@ fn render_start(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> A
                 .child("↵"),
         )
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            let filter = state(cx).project_filter.clone();
-            submit(s, filter.as_deref(), cx);
+            submit(s, cx);
         }))
         .into_any_element()
 }

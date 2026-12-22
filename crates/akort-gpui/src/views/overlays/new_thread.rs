@@ -11,7 +11,7 @@ use crate::favicon_cache::{FaviconCache, favicon_cache_key};
 use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
-use crate::session::{DesktopSession, resolve_agent_route_view};
+use crate::session::{DesktopSession, ThreadLaunch, resolve_agent_route_view};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, radius};
 use crate::v1;
@@ -37,6 +37,46 @@ pub(super) struct NewThreadState {
     pub(super) error: Option<String>,
     pub(super) open_gen: u64,
     pub(super) sub: Option<(EntityId, Subscription)>,
+    /// A launch that failed after its popover closed; the next popover starts from it.
+    failed_draft: Option<ThreadDraft>,
+}
+
+#[derive(Clone)]
+struct ThreadDraft {
+    prompt: String,
+    project_id: Option<String>,
+    worktree_index: usize,
+    env_index: usize,
+    route_index: usize,
+    folders: Vec<String>,
+}
+
+impl NewThreadState {
+    fn select(&mut self, draft: ThreadDraft) {
+        self.selected_project_id = draft.project_id;
+        self.worktree_index = draft.worktree_index;
+        self.env_index = draft.env_index;
+        self.route_index = draft.route_index;
+        self.selected_folders = draft.folders;
+        self.error = None;
+    }
+}
+
+/// Puts a failed draft back: into a blank open popover, else into the next one opened.
+fn keep_failed_draft(draft: ThreadDraft, cx: &mut Context<DesktopSession>) {
+    let session_id = cx.entity_id();
+    let input = new_thread_input(cx);
+    let blank = input.read(cx).text().trim().is_empty();
+    let prompt = draft.prompt.clone();
+    let store = cx.default_global::<OverlayUiStore>();
+    let state = &mut store.sessions.entry(session_id).or_default().new_thread;
+    if state.was_open && blank {
+        state.select(draft);
+        input.update(cx, |i, cx| i.sync_external(&prompt, cx));
+    } else {
+        state.failed_draft = Some(draft);
+    }
+    cx.notify();
 }
 
 pub(crate) fn should_clear_new_thread_prompt(current_prompt: &str, submitted_prompt: &str) -> bool {
@@ -349,8 +389,20 @@ pub(super) fn sync_new_thread_lifecycle(
                 });
             });
         }
+        let kept = opening
+            .then(|| {
+                cx.default_global::<OverlayUiStore>()
+                    .sessions
+                    .entry(session_id)
+                    .or_default()
+                    .new_thread
+                    .failed_draft
+                    .take_if(|draft| requested_id.is_none() || draft.project_id == requested_id)
+            })
+            .flatten();
         if opening {
-            input.update(cx, |i, cx| i.sync_external("", cx));
+            let prompt = kept.as_ref().map_or("", |draft| draft.prompt.as_str());
+            input.update(cx, |i, cx| i.sync_external(prompt, cx));
         }
         let store = cx.default_global::<OverlayUiStore>();
         let state = &mut store.sessions.entry(session_id).or_default().new_thread;
@@ -366,6 +418,9 @@ pub(super) fn sync_new_thread_lifecycle(
             state.selected_folders.clear();
             state.error = None;
             state.open_gen = state.open_gen.wrapping_add(1);
+            if let Some(draft) = kept {
+                state.select(draft);
+            }
         } else if let Some(pid) = requested_id {
             state.selected_project_id = Some(pid);
             state.selected_folders.clear();
@@ -442,6 +497,14 @@ pub fn submit_new_thread(
 
     let input_for_cb = new_thread_input(cx);
     let visible_draft_at_submit = input_for_cb.read(cx).text().to_owned();
+    let draft = ThreadDraft {
+        prompt: visible_draft_at_submit.clone(),
+        project_id: Some(project.id.clone()),
+        worktree_index: worktree_idx,
+        env_index: env_idx,
+        route_index: route_idx,
+        folders: selected_folders,
+    };
     session.create_thread_with_folders_and_callback(
         project.id.clone(),
         worktree.policy,
@@ -450,9 +513,16 @@ pub fn submit_new_thread(
         route,
         target_folders,
         cx,
-        move |belongs_to_open, cx| {
-            if !belongs_to_open {
-                return false;
+        move |launch, cx| {
+            match launch {
+                ThreadLaunch::Accepted => {}
+                ThreadLaunch::Failed {
+                    form_open: false, ..
+                } if !draft.prompt.trim().is_empty() => {
+                    keep_failed_draft(draft, cx);
+                    return false;
+                }
+                ThreadLaunch::Detached | ThreadLaunch::Failed { .. } => return false,
             }
             let same_open = cx
                 .default_global::<OverlayUiStore>()

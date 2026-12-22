@@ -73,15 +73,32 @@ pub enum DismissTarget {
     ProjectSettings,
     RoutePicker,
     CommandPalette,
+    ImportModal,
     ShellDropdown,
     RecoveryDrawer,
     QueueEditor,
     SidebarDrawer,
+    Settings,
+    ManagementView,
     InlineAgent,
     FocusedSubtree,
     SelectedAgent,
-    Settings,
-    ManagementView,
+}
+
+impl DismissTarget {
+    /// Overlays that cover the page behind them, so they own the keyboard while open.
+    pub const fn covers_page(self) -> bool {
+        matches!(
+            self,
+            Self::ContextMenu
+                | Self::AccountPopover
+                | Self::NewThreadPopover
+                | Self::ProjectSettings
+                | Self::RoutePicker
+                | Self::CommandPalette
+                | Self::ImportModal
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,6 +109,7 @@ pub struct DismissState {
     pub project_settings_open: bool,
     pub route_picker_open: bool,
     pub command_palette_open: bool,
+    pub import_modal_open: bool,
     pub shell_dropdown_open: bool,
     pub recovery_drawer_open: bool,
     pub queue_editor_open: bool,
@@ -103,6 +121,7 @@ pub struct DismissState {
     pub management_open: bool,
 }
 
+/// Overlays first, then the visible page, then the state of the thread underneath.
 pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
     if state.context_menu_open {
         Some(DismissTarget::ContextMenu)
@@ -116,6 +135,8 @@ pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
         Some(DismissTarget::RoutePicker)
     } else if state.command_palette_open {
         Some(DismissTarget::CommandPalette)
+    } else if state.import_modal_open {
+        Some(DismissTarget::ImportModal)
     } else if state.shell_dropdown_open {
         Some(DismissTarget::ShellDropdown)
     } else if state.recovery_drawer_open {
@@ -124,16 +145,16 @@ pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
         Some(DismissTarget::QueueEditor)
     } else if state.drawer_open {
         Some(DismissTarget::SidebarDrawer)
+    } else if state.settings_open {
+        Some(DismissTarget::Settings)
+    } else if state.management_open {
+        Some(DismissTarget::ManagementView)
     } else if state.inline_agent_open {
         Some(DismissTarget::InlineAgent)
     } else if state.focused_subtree_active {
         Some(DismissTarget::FocusedSubtree)
     } else if state.selected_agent_active {
         Some(DismissTarget::SelectedAgent)
-    } else if state.settings_open {
-        Some(DismissTarget::Settings)
-    } else if state.management_open {
-        Some(DismissTarget::ManagementView)
     } else {
         None
     }
@@ -259,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_precedence_unwinds_all_fifteen_layers_in_order() {
+    fn escape_precedence_unwinds_all_sixteen_layers_in_order() {
         let mut state = DismissState {
             context_menu_open: true,
             account_popover_open: true,
@@ -267,6 +288,7 @@ mod tests {
             project_settings_open: true,
             route_picker_open: true,
             command_palette_open: true,
+            import_modal_open: true,
             shell_dropdown_open: true,
             recovery_drawer_open: true,
             queue_editor_open: true,
@@ -288,6 +310,7 @@ mod tests {
                 DismissTarget::ProjectSettings => state.project_settings_open = false,
                 DismissTarget::RoutePicker => state.route_picker_open = false,
                 DismissTarget::CommandPalette => state.command_palette_open = false,
+                DismissTarget::ImportModal => state.import_modal_open = false,
                 DismissTarget::ShellDropdown => state.shell_dropdown_open = false,
                 DismissTarget::RecoveryDrawer => state.recovery_drawer_open = false,
                 DismissTarget::QueueEditor => state.queue_editor_open = false,
@@ -309,15 +332,16 @@ mod tests {
                 DismissTarget::ProjectSettings,
                 DismissTarget::RoutePicker,
                 DismissTarget::CommandPalette,
+                DismissTarget::ImportModal,
                 DismissTarget::ShellDropdown,
                 DismissTarget::RecoveryDrawer,
                 DismissTarget::QueueEditor,
                 DismissTarget::SidebarDrawer,
+                DismissTarget::Settings,
+                DismissTarget::ManagementView,
                 DismissTarget::InlineAgent,
                 DismissTarget::FocusedSubtree,
                 DismissTarget::SelectedAgent,
-                DismissTarget::Settings,
-                DismissTarget::ManagementView,
             ]
         );
         assert_eq!(resolve_dismiss_state(&DismissState::default()), None);

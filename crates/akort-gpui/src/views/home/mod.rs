@@ -2,6 +2,8 @@
 
 mod composer;
 mod pulse;
+#[cfg(test)]
+mod tests;
 mod threads;
 mod triage;
 
@@ -19,11 +21,12 @@ use crate::theme;
 use crate::views::onboarding;
 use crate::views::sidebar::{ProjectGroup, grouped_projects};
 
-pub use composer::{composer_error, composer_input};
+pub use composer::{composer_error, composer_input, composer_project_id};
 pub use pulse::{HostPulse, ProviderQuota, host_pulse, provider_quotas};
 pub use threads::{
     MAX_THREADS_PER_PROJECT, ThreadState, filter_groups, order_groups, thread_state, thread_summary,
 };
+use triage::HomeRequests;
 pub use triage::{MAX_TRIAGE_CARDS, relative_age, requests_for_project};
 
 const PAGE_W: f32 = 1080.0;
@@ -35,6 +38,8 @@ const GAP: f32 = 16.0;
 struct HomeState {
     project_filter: Option<String>,
     composer_project: Option<String>,
+    /// The project shown when the draft was typed, so a changing default cannot move it.
+    draft_project: Option<String>,
     shared_checkout: bool,
     error: Option<String>,
     expanded_projects: HashSet<String>,
@@ -100,11 +105,9 @@ pub fn render_home(
     if groups.is_empty() {
         page = page.child(render_no_projects(session, cx));
     } else {
-        page = page.child(composer::render_composer(
-            session, &groups, filter, layout, cx,
-        ));
+        page = page.child(composer::render_composer(session, &groups, layout, cx));
         let shown = filter_groups(&groups, filter);
-        let requests = requests_for_project(session, filter);
+        let HomeRequests { requests, asking } = HomeRequests::project(session, filter);
         if requests.is_empty() && shown.is_empty() {
             page = page.child(render_quiet_page(&groups, filter));
         } else {
@@ -115,7 +118,7 @@ pub fn render_home(
             });
             if !shown.is_empty() {
                 page = page.child(threads::render_threads(
-                    session, shown, two_column, bump, cx,
+                    session, shown, &asking, two_column, bump, cx,
                 ));
             }
         }
@@ -176,12 +179,24 @@ fn filter_pill(
             let st = state(cx);
             st.project_filter = target.clone();
             st.composer_project = None;
+            st.draft_project = None;
             cx.notify();
         }))
         .into_any_element()
 }
 
 fn render_no_projects(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> AnyElement {
+    if let (false, Some(error)) = (session.projects_loaded, &session.projects_error) {
+        return components::empty_state("folder", "Couldn't load your projects", error.clone())
+            .debug_selector(|| "home-projects-error".to_owned())
+            .child(
+                components::primary_button("home-projects-retry", "Retry")
+                    .debug_selector(|| "home-projects-retry".to_owned())
+                    .mt(px(8.0))
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.refresh_projects(cx))),
+            )
+            .into_any_element();
+    }
     if !session.projects_loaded {
         return components::empty_state(
             "folder",

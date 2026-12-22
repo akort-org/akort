@@ -1,9 +1,8 @@
 //! `RootView` lifecycle, focus arbitration, portrait splitter drag and render.
 
 use gpui::{
-    App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window,
-    div,
+    AppContext as _, Context, CursorStyle, Entity, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window, div,
 };
 
 use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
@@ -45,10 +44,9 @@ impl RootView {
             }
         });
         let observe_focus_lost = cx.on_focus_lost(window, |this, window, cx| {
-            if this.session.read(cx).command_palette_open {
-                this.palette_focus.focus(window, cx);
-            } else {
-                this.focus.focus(window, cx);
+            match this.page_overlay(window, cx) {
+                Some(overlay) => this.focus_overlay(overlay, window, cx),
+                None => this.focus.focus(window, cx),
             }
         });
         let main_window_id = window.window_handle().window_id();
@@ -85,6 +83,7 @@ impl RootView {
         };
         let focus = cx.focus_handle();
         let palette_focus = cx.focus_handle();
+        let overlay_focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
             session,
@@ -92,8 +91,9 @@ impl RootView {
             coordinator_ui,
             focus,
             palette_focus,
+            overlay_focus,
             prior_focus: None,
-            palette_was_open: false,
+            focused_overlay: None,
             last_inline_target,
             last_active_tab,
             last_settings_open,
@@ -125,19 +125,17 @@ impl RootView {
         &self.palette_focus
     }
 
+    /// Focus of the open overlay, except the palette, which has its own.
+    pub fn overlay_focus_handle(&self) -> &FocusHandle {
+        &self.overlay_focus
+    }
+
     pub fn focused_region(&self) -> ShellRegion {
         self.focused_region
     }
 
     pub fn render_count(&self) -> u64 {
         self.render_count
-    }
-
-    pub(super) fn save_prior_focus(&mut self, window: &Window, cx: &App) {
-        let current = window.focused(cx);
-        if current.as_ref() != Some(&self.palette_focus) {
-            self.prior_focus = current;
-        }
     }
 
     pub(super) fn start_splitter_drag(
@@ -215,10 +213,9 @@ impl Render for RootView {
             self.splitter_grab_offset = 0.0;
         }
 
-        let (palette_open, inline_target, active_tab, settings_open, full_page_open, mission_id) = {
+        let (inline_target, active_tab, settings_open, full_page_open, mission_id) = {
             let s = self.session.read(cx);
             (
-                s.command_palette_open,
                 s.inline_agent.clone(),
                 s.active_tab,
                 s.settings_open,
@@ -247,30 +244,10 @@ impl Render for RootView {
         let on_coordinator =
             !full_page_open && same_mission && focused.as_ref() == Some(&coordinator_focus);
 
-        if palette_open && !self.palette_was_open {
-            self.save_prior_focus(window, cx);
-            self.palette_was_open = true;
-            self.palette_focus.focus(window, cx);
-        } else if !palette_open && self.palette_was_open {
-            self.palette_was_open = false;
-            if surface_transitioned {
-                self.prior_focus = None;
-                if !on_coordinator && focused.as_ref() != Some(&self.focus) {
-                    self.focus.focus(window, cx);
-                }
-            } else if focused.is_none() || focused.as_ref() == Some(&self.palette_focus) {
-                self.restore_prior_focus(window, cx);
-            } else {
-                self.prior_focus = None;
-            }
-        } else if palette_open {
-            if surface_transitioned {
-                self.prior_focus = None;
-            }
-            if focused.is_none() {
-                self.palette_focus.focus(window, cx);
-            }
-        } else if (focused.is_none() || surface_transitioned)
+        let overlay_involved =
+            self.sync_overlay_focus(surface_transitioned, on_coordinator, window, cx);
+        if !overlay_involved
+            && (focused.is_none() || surface_transitioned)
             && focused.as_ref() != Some(&self.focus)
             && !on_coordinator
         {
@@ -281,6 +258,11 @@ impl Render for RootView {
         let shell_ui = self.shell_ui.clone();
         let coordinator_ui = self.coordinator_ui.clone();
         let palette_focus = self.palette_focus.clone();
+        let overlay_focus = self
+            .session
+            .read(cx)
+            .main_window_overlay_open()
+            .then(|| self.overlay_focus.clone());
         let weak_root = cx.weak_entity();
         let splitter_visual = (self.splitter_dragging, self.splitter_hovered);
         let window_id = window.window_handle().window_id();
@@ -294,6 +276,7 @@ impl Render for RootView {
                 Some(&shell_ui),
                 Some(&coordinator_ui),
                 Some(&palette_focus),
+                overlay_focus.as_ref(),
                 Some(&weak_root),
                 splitter_visual,
                 cx,

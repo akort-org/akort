@@ -1,6 +1,7 @@
 //! Active threads: one card per project, one row per thread.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
@@ -14,7 +15,6 @@ use crate::theme::{self, AgentState, Token, radius};
 use crate::v1;
 use crate::views::sidebar::{ProjectGroup, resolve_project_favicon};
 
-use super::triage::request_mission;
 use super::{GAP, col, row, state};
 
 pub const MAX_THREADS_PER_PROJECT: usize = 6;
@@ -140,15 +140,11 @@ pub fn order_groups(mut groups: Vec<ProjectGroup>) -> Vec<ProjectGroup> {
 pub(super) fn render_threads(
     session: &DesktopSession,
     groups: Vec<ProjectGroup>,
+    asking: &HashSet<&str>,
     two_column: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let needs_you: Vec<String> = session
-        .owner_requests()
-        .into_iter()
-        .filter_map(|req| request_mission(session, req).map(|(id, _)| id.to_owned()))
-        .collect();
     let total = groups.iter().map(|g| g.missions.len()).sum();
     let header = row()
         .h(px(24.0))
@@ -158,7 +154,7 @@ pub(super) fn render_threads(
 
     let mut cards = order_groups(groups)
         .into_iter()
-        .map(|group| render_project(session, group, &needs_you, bump, cx))
+        .map(|group| render_project(session, group, asking, bump, cx))
         .collect::<Vec<_>>()
         .into_iter();
     let section = col().gap(px(GAP)).child(header).children(cards.next());
@@ -189,7 +185,7 @@ pub(super) fn render_threads(
 fn render_project(
     session: &DesktopSession,
     group: ProjectGroup,
-    needs_you: &[String],
+    asking: &HashSet<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -241,7 +237,7 @@ fn render_project(
                 .missions
                 .get(&id)
                 .map_or(ThreadState::Idle, |m| {
-                    thread_state(m, needs_you.contains(&id))
+                    thread_state(m, asking.contains(id.as_str()))
                 });
             (state, id, title)
         })

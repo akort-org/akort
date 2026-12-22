@@ -5,6 +5,7 @@ mod dismiss;
 mod folded_rail;
 mod input;
 mod menus;
+mod overlay_focus;
 mod page_header;
 mod rail;
 mod root;
@@ -26,6 +27,7 @@ use crate::session::{
 };
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, render_coordinator_with_state};
+use crate::views::shortcuts::DismissTarget;
 use crate::views::{
     agent_chat, details, docs, environments, grid, home, local, needs_you, onboarding, overlays,
     placed, plan, prs, routing, schedules, settings, tree,
@@ -125,8 +127,9 @@ pub struct RootView {
     coordinator_ui: Entity<CoordinatorUiState>,
     focus: FocusHandle,
     palette_focus: FocusHandle,
+    overlay_focus: FocusHandle,
     prior_focus: Option<FocusHandle>,
-    palette_was_open: bool,
+    focused_overlay: Option<DismissTarget>,
     last_inline_target: Option<AgentTarget>,
     last_active_tab: PanelTab,
     last_settings_open: bool,
@@ -171,6 +174,7 @@ pub fn compose(
         None,
         None,
         None,
+        None,
         (false, false),
         cx,
     )
@@ -184,6 +188,7 @@ fn compose_with_state(
     shell_ui: Option<&Entity<ShellUiState>>,
     coordinator_ui: Option<&Entity<CoordinatorUiState>>,
     palette_focus: Option<&FocusHandle>,
+    overlay_focus: Option<&FocusHandle>,
     root_view: Option<&WeakEntity<RootView>>,
     splitter_visual: (bool, bool),
     cx: &mut Context<DesktopSession>,
@@ -210,13 +215,16 @@ fn compose_with_state(
                 &onboarding_layout,
                 cx,
             )))
-            .child(overlays::render_overlays_for_window(
-                session,
-                layout,
-                window_id,
-                true,
-                palette_focus,
-                cx,
+            .child(overlay_host(
+                overlays::render_overlays_for_window(
+                    session,
+                    layout,
+                    window_id,
+                    true,
+                    palette_focus,
+                    cx,
+                ),
+                overlay_focus,
             ))
             .into_any_element();
     }
@@ -299,15 +307,24 @@ fn compose_with_state(
     if let Some(ui) = shell_ui {
         root = root.child(render_shell_dropdowns(session, layout, ui, cx));
     }
-    root.child(overlays::render_overlays_for_window(
-        session,
-        layout,
-        window_id,
-        true,
-        palette_focus,
-        cx,
+    root.child(overlay_host(
+        overlays::render_overlays_for_window(session, layout, window_id, true, palette_focus, cx),
+        overlay_focus,
     ))
     .into_any_element()
+}
+
+/// Gives the open overlays one focusable parent; without one, clicks keep falling through.
+fn overlay_host(overlays: AnyElement, focus: Option<&FocusHandle>) -> AnyElement {
+    match focus {
+        Some(focus) => div()
+            .absolute()
+            .inset_0()
+            .track_focus(focus)
+            .child(overlays)
+            .into_any_element(),
+        None => overlays,
+    }
 }
 
 fn render_portrait_splitter(

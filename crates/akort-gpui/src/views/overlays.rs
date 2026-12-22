@@ -249,10 +249,6 @@ pub(super) fn overlay_keycap(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-pub(super) fn top_highlight_seam() -> Div {
-    div().w_full().h(px(1.0)).flex_none().bg(theme::HIGHLIGHT)
-}
-
 fn context_menu_visible_in_window(
     menu: &crate::session::ContextMenuState,
     window_id: Option<WindowId>,
@@ -1648,8 +1644,8 @@ mod tests {
     use crate::layout::compute_layout;
     use crate::perf::layout_tree;
     use crate::session::{
-        AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ToastUndoAction,
-        bootstrap_store, is_watcher_paused, operational_stop_kind,
+        AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ThreadLaunch,
+        ToastUndoAction, bootstrap_store, is_watcher_paused, operational_stop_kind,
     };
     use crate::views::shortcuts::register_keybindings;
     use crate::views::tree::{TreeViewState, build_topology, effective_camera, metrics_for_layout};
@@ -2437,7 +2433,8 @@ mod tests {
                 "Keep this prompt on failure".to_owned(),
                 None,
                 cx,
-                move |accepted, cx| {
+                move |launch, cx| {
+                    let accepted = launch == ThreadLaunch::Accepted;
                     if accepted {
                         input_for_cb.update(cx, |i, cx| i.sync_external("", cx));
                     }
