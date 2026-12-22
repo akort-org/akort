@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FontWeight, Global,
     HighlightStyle, ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
-    TextAlign, UnderlineStyle, WindowId, div, img, px,
+    TextAlign, UnderlineStyle, WindowId, div, img, prelude::FluentBuilder as _, px,
 };
 
 use crate::components;
@@ -28,6 +28,15 @@ use super::selectable_text;
 struct SelectionCtx<'a> {
     thread_id: &'a str,
     source_item_id: &'a str,
+}
+
+/// What a rendered body may act on: open links, fetch designs, show overlays. Inert bodies have none.
+struct LiveScope<'a> {
+    session: &'a DesktopSession,
+    entity: Entity<DesktopSession>,
+    target: Option<&'a crate::session::AgentTarget>,
+    root: Option<PathBuf>,
+    window_id: Option<WindowId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1031,13 +1040,10 @@ fn build_selectable_text(
 
 #[allow(clippy::too_many_arguments)]
 fn render_paragraph(
-    session: &DesktopSession,
-    session_entity: &Entity<DesktopSession>,
-    target: Option<&crate::session::AgentTarget>,
+    live: Option<&LiveScope<'_>>,
     message_key: &str,
     block_idx: usize,
     text: &str,
-    root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
     selection: Option<SelectionCtx<'_>>,
@@ -1046,6 +1052,7 @@ fn render_paragraph(
     let code_ranges = inline_code_ranges(text);
     let mut clickable: Vec<(Range<usize>, String)> = Vec::new();
     let mut design_paths: Vec<String> = Vec::new();
+    let root = live.and_then(|live| live.root.as_deref());
     if let Some(root) = root {
         for (range, token) in links::extract_file_line_tokens(text) {
             if code_ranges
@@ -1059,7 +1066,10 @@ fn render_paragraph(
             }
         }
     }
-    for (range, token) in links::extract_design_file_tokens_for_root(text, root) {
+    let design_tokens = live
+        .map(|_| links::extract_design_file_tokens_for_root(text, root))
+        .unwrap_or_default();
+    for (range, token) in design_tokens {
         let Some(rel) = links::normalize_design_rel_path_for_root(root, &token) else {
             continue;
         };
@@ -1139,6 +1149,9 @@ fn render_paragraph(
         )
     };
 
+    let Some(live) = live else {
+        return wrapper.child(styled).into_any_element();
+    };
     let paragraph_el = if clickable.is_empty() {
         if let Some(sel) = selection {
             selectable_paragraph_element(
@@ -1153,8 +1166,8 @@ fn render_paragraph(
             wrapper.child(styled).into_any_element()
         }
     } else {
-        let entity = session_entity.clone();
-        let click_target = target.cloned();
+        let entity = live.entity.clone();
+        let click_target = live.target.cloned();
         let resolve_root = root.map(Path::to_path_buf);
         if let Some(sel) = selection {
             let block_id = format!("{}:p:{block_idx}", sel.source_item_id);
@@ -1201,7 +1214,7 @@ fn render_paragraph(
         return paragraph_el;
     }
 
-    let (_, project_id) = session.build_preview_target_for_agent(target);
+    let (_, project_id) = live.session.build_preview_target_for_agent(live.target);
     let mut stack = div()
         .w_full()
         .min_w_0()
@@ -1216,9 +1229,9 @@ fn render_paragraph(
             rel_path,
         };
         stack = stack.child(design_card::render_inline_design_card(
-            session,
-            session_entity,
-            target,
+            live.session,
+            &live.entity,
+            live.target,
             card_key,
             &source,
             bump,
@@ -1886,7 +1899,7 @@ fn render_inline_svg_block(
     block_idx: usize,
     sanitized: &sanitize::SanitizedSvg,
     bump: f32,
-    window_id: Option<WindowId>,
+    live: Option<&LiveScope<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let cache_key = media::inline_svg_cache_key(&sanitized.bytes);
@@ -1916,6 +1929,7 @@ fn render_inline_svg_block(
             let (dw, dh) = fit_dimensions(item.width, item.height, 420.0, 240.0);
             let preview = item.clone();
             if let Some(image) = item.image.clone() {
+                let window_id = live.map(|live| live.window_id);
                 div()
                     .id(SharedString::from(format!(
                         "rich-svg-{message_key}-{block_idx}"
@@ -1924,10 +1938,13 @@ fn render_inline_svg_block(
                     .items_center()
                     .justify_center()
                     .p(px(10.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        overlays::open_lightbox_for_window(window_id, preview.clone(), cx);
-                    }))
+                    .when_some(window_id, |el, window_id| {
+                        el.cursor_pointer().on_click(cx.listener(
+                            move |_, _: &ClickEvent, _, cx| {
+                                overlays::open_lightbox_for_window(window_id, preview.clone(), cx);
+                            },
+                        ))
+                    })
                     .child(
                         img(ImageSource::from(image))
                             .w(px(dw))
@@ -1989,28 +2006,21 @@ fn render_inline_svg_block(
 
 #[allow(clippy::too_many_arguments)]
 fn render_prepared_block(
-    session: &DesktopSession,
-    session_entity: &Entity<DesktopSession>,
-    target: Option<&crate::session::AgentTarget>,
+    live: Option<&LiveScope<'_>>,
     message_key: &str,
     block_idx: usize,
     block: &PreparedRichBlock,
-    root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
-    window_id: Option<WindowId>,
     selection: Option<SelectionCtx<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     match block {
         PreparedRichBlock::Plain(RichBlock::Paragraph(text)) => render_paragraph(
-            session,
-            session_entity,
-            target,
+            live,
             message_key,
             block_idx,
             text,
-            root,
             body_color,
             bump,
             selection,
@@ -2038,20 +2048,27 @@ fn render_prepared_block(
         }
         PreparedRichBlock::Html(inspected) => render_inert_html_block(inspected, bump),
         PreparedRichBlock::SvgSanitized(sanitized) => {
-            render_inline_svg_block(message_key, block_idx, sanitized, bump, window_id, cx)
+            render_inline_svg_block(message_key, block_idx, sanitized, bump, live, cx)
         }
         PreparedRichBlock::SvgBlocked(reason) => {
             security_banner("circle-x", "SVG blocked", reason.clone(), bump)
         }
-        PreparedRichBlock::AkDesign(src) => design_card::render_inline_design_card(
-            session,
-            session_entity,
-            target,
-            format!("fence-{message_key}-{block_idx}"),
-            src,
-            bump,
-            cx,
-        ),
+        PreparedRichBlock::AkDesign(src) => match live {
+            Some(live) => design_card::render_inline_design_card(
+                live.session,
+                &live.entity,
+                live.target,
+                format!("fence-{message_key}-{block_idx}"),
+                src,
+                bump,
+                cx,
+            ),
+            None => design_card::render_inert_design_card(
+                format!("fence-{message_key}-{block_idx}"),
+                src,
+                bump,
+            ),
+        },
         PreparedRichBlock::Plain(
             RichBlock::MermaidBlock { .. }
             | RichBlock::InertHtmlBlock { .. }
@@ -2269,6 +2286,44 @@ fn render_rich_message_body_inner(
     selection: Option<SelectionCtx<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let live = LiveScope {
+        session,
+        entity: cx.entity(),
+        target,
+        root: links::workspace_root_for_target(session, target, cx),
+        window_id,
+    };
+    render_body(
+        Some(&live),
+        message_key,
+        text,
+        body_color,
+        bump,
+        selection,
+        cx,
+    )
+}
+
+/// Text from outside a conversation: nothing in it may reach the daemon, a thread, or the agent's workspace.
+pub fn render_inert_rich_body(
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_body(None, message_key, text, body_color, bump, None, cx)
+}
+
+fn render_body(
+    live: Option<&LiveScope<'_>>,
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    selection: Option<SelectionCtx<'_>>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
     if !has_markdown_or_rich_syntax(text) {
         return plain_body_element(text, body_color, bump, selection);
     }
@@ -2278,8 +2333,6 @@ fn render_rich_message_body_inner(
         return plain_body_element(text, body_color, bump, selection);
     }
 
-    let root = links::workspace_root_for_target(session, target, cx);
-    let entity = cx.entity();
     let mut column = div()
         .w_full()
         .min_w_0()
@@ -2291,16 +2344,12 @@ fn render_rich_message_body_inner(
         .text_color(body_color);
     for (idx, block) in prepared.blocks.iter().enumerate() {
         column = column.child(render_prepared_block(
-            session,
-            &entity,
-            target,
+            live,
             message_key,
             idx,
             block,
-            root.as_deref(),
             body_color,
             bump,
-            window_id,
             selection,
             cx,
         ));

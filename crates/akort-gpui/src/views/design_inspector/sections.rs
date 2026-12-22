@@ -328,6 +328,7 @@ pub(super) fn render_external_fig_card(
 pub(super) struct Inspected<'a> {
     pub doc: &'a DesignDocument,
     pub artifact: Option<&'a v1::DesignArtifact>,
+    pub key: Option<&'a ArtifactCacheKey>,
     pub artboard_id: &'a str,
     pub tree: &'a Arc<FlatLayerList>,
     pub canvas: &'a FlatLayerList,
@@ -355,6 +356,7 @@ pub(super) fn render_inspector_pane(
     let Some(Inspected {
         doc,
         artifact,
+        key,
         artboard_id,
         tree,
         canvas,
@@ -382,6 +384,7 @@ pub(super) fn render_inspector_pane(
             doc,
             artboard_id,
             tree,
+            key,
             bump,
             cx,
         ))

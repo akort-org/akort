@@ -270,7 +270,7 @@ pub(super) fn render_reader(
     }
     let body = match &resp.content {
         Some(v1::docs_read_response::Content::Body(body)) if !body.trim().is_empty() => {
-            markdown::render(session, doc_id, &title, body, bump, cx)
+            markdown::render(doc_id, &title, body, bump, cx)
         }
         Some(v1::docs_read_response::Content::Toc(toc)) => {
             render_outline(toc, project_id, doc_id, bump, cx)

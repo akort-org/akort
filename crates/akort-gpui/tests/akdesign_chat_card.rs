@@ -23,6 +23,8 @@ use gpui::TestAppContext;
 
 #[path = "akdesign_chat_card/akd_ext.rs"]
 mod akd_ext;
+#[path = "akdesign_chat_card/docs.rs"]
+mod docs;
 #[path = "akdesign_chat_card/harness.rs"]
 mod harness;
 #[path = "akdesign_chat_card/workspace_roots.rs"]

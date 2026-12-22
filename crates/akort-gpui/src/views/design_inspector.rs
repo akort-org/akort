@@ -17,11 +17,14 @@ use crate::v1;
 
 pub mod akdesign;
 pub mod canvas;
+pub mod decision;
 mod gate;
 mod layers;
 pub mod model;
 mod pin;
+mod receipt;
 pub mod redline;
+pub mod review;
 mod sections;
 pub mod state;
 pub mod steer;
@@ -32,17 +35,25 @@ pub use akdesign::{
     refresh_akdesign_source,
 };
 
+pub use decision::{
+    GateDecision, PendingDecision, trigger_approve, trigger_revise, trigger_revoke_waiver,
+    trigger_waive,
+};
 pub use model::{
     Bounds, DesignDocument, ExternalFigMeta, FigRef, FlatLayerList, FlatLayerRow, LaidOutLayer,
     LayerKind, MAX_INSPECTOR_ARTBOARDS, MAX_INSPECTOR_ARTIFACT_BYTES, MAX_INSPECTOR_DEPTH,
     MAX_INSPECTOR_LAYERS, SCHEMA_VERSION, Stack, Tokens,
 };
+pub use pin::trigger_pin_note;
+pub use review::{
+    DisplayedDesign, confirm_feedback, feedback_block, pin_block, review_block,
+    review_newer_design, sync_displayed_design,
+};
 pub use state::{
     ArtifactCacheKey, ArtifactFetchState, DesignInspectorUiState, GateFeedbackMode, PendingPin,
     active_design_artifact, cached_canvas_layers, cached_tree_layers, canonical_expected_sha256,
     ensure_artifact_loaded, reset_ui_state, resolve_inspector_node_id, retry_artifact_fetch,
-    select_node, sync_selected_node, toggle_layer_collapse, trigger_approve, trigger_revise,
-    trigger_revoke_waiver, trigger_waive,
+    select_node, sync_selected_node, toggle_layer_collapse,
 };
 
 const PIN_INPUT_KEY: &str = "design-inspector-pin-note";
@@ -187,7 +198,7 @@ fn render_canvas_bar(
 }
 
 fn render_center_pane(
-    node_id: &str,
+    session: &DesktopSession,
     artifact: Option<&v1::DesignArtifact>,
     artboard_id: Option<&str>,
     fetch_state: &ArtifactFetchState,
@@ -222,8 +233,8 @@ fn render_center_pane(
             )
             .into_any_element();
     }
-    let doc = match fetch_state {
-        ArtifactFetchState::Loaded { doc, .. } => doc,
+    let (key, doc) = match fetch_state {
+        ArtifactFetchState::Loaded { key, doc } => (key, doc),
         ArtifactFetchState::Error { message, .. } => {
             return empty(
                 "circle-x",
@@ -243,8 +254,8 @@ fn render_center_pane(
     col(0.0)
         .size_full()
         .child(render_canvas_bar(Some(modes), bump, cx))
-        .child(canvas::render_canvas(doc, artboard_id, bump, cx))
-        .children(pin::render_pin_composer(node_id, artifact, bump, cx))
+        .child(canvas::render_canvas(doc, key, artboard_id, bump, cx))
+        .children(pin::render_pin_composer(session, bump, cx))
         .into_any_element()
 }
 
@@ -290,7 +301,8 @@ pub fn render_design_inspector_body(
         .into_any_element();
     };
 
-    let artifact = active_design_artifact(session, &node_id);
+    let shown = sync_displayed_design(session, &node_id, cx);
+    let artifact = shown.as_ref().map(|shown| &shown.artifact);
     if let Some(artifact) = artifact.filter(|a| is_native(a)) {
         ensure_artifact_loaded(session, &node_id, artifact, cx);
     }
@@ -314,6 +326,7 @@ pub fn render_design_inspector_body(
         let inspected = sections::Inspected {
             doc,
             artifact,
+            key: shown.as_ref().map(|shown| &shown.key),
             artboard_id,
             tree: &tree,
             canvas: &canvas,
@@ -321,8 +334,8 @@ pub fn render_design_inspector_body(
         sections::render_inspector_pane(session, Some(inspected), None, bump, cx)
     });
     let artboard_id = loaded.as_ref().map(|(_, id)| id.as_str());
-    let header = gate::render_gate_header(session, &node_id, artifact, bump, cx);
-    let center = render_center_pane(&node_id, artifact, artboard_id, &fetch_state, bump, cx);
+    let header = gate::render_gate_header(session, &node_id, shown.as_ref(), bump, cx);
+    let center = render_center_pane(session, artifact, artboard_id, &fetch_state, bump, cx);
     render_split(header, center, right)
 }
 
@@ -404,9 +417,12 @@ mod tests {
             include_str!("design_inspector/akdesign.rs"),
             include_str!("design_inspector/akdesign/view.rs"),
             include_str!("design_inspector/canvas.rs"),
+            include_str!("design_inspector/decision.rs"),
             include_str!("design_inspector/gate.rs"),
             include_str!("design_inspector/layers.rs"),
             include_str!("design_inspector/pin.rs"),
+            include_str!("design_inspector/receipt.rs"),
+            include_str!("design_inspector/review.rs"),
             include_str!("design_inspector/sections.rs"),
             include_str!("design_inspector/state.rs"),
         ] {

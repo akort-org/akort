@@ -309,6 +309,7 @@ fn render_right(
     let inspected = Inspected {
         doc,
         artifact: None,
+        key: None,
         artboard_id: &artboard_id,
         tree: &tree,
         canvas: &canvas,

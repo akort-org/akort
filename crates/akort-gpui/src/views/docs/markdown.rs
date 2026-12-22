@@ -1,4 +1,4 @@
-//! Reading layout for a project doc: headings, paragraphs, lists, quotes; code and tables reuse chat's renderer.
+//! Reading layout for a project doc: headings, paragraphs, lists, quotes; code and tables reuse chat's renderer in its inert mode.
 
 use std::ops::Range;
 
@@ -10,7 +10,7 @@ use gpui::{
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme::{self, size};
-use crate::views::agent_chat::rich_text::render_rich_message_body;
+use crate::views::agent_chat::rich_text::render_inert_rich_body;
 
 const LINE: f32 = 22.0;
 
@@ -200,7 +200,6 @@ fn styled(raw: &str) -> StyledText {
 
 /// `title` is already shown above the body, so a matching first heading is dropped.
 pub(super) fn render(
-    session: &DesktopSession,
     doc_key: &str,
     title: &str,
     body: &str,
@@ -275,8 +274,7 @@ pub(super) fn render(
             Block::Rich(source) => div()
                 .pt(px(4.0))
                 .pb(px(16.0))
-                .child(render_rich_message_body(
-                    session,
+                .child(render_inert_rich_body(
                     &format!("docs-{doc_key}-{ix}"),
                     source,
                     theme::BODY,
