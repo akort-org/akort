@@ -110,7 +110,7 @@ pub struct SendOptions {
     pub delivery_mode: Option<v1::SendDeliveryMode>,
     pub fresh_context: bool,
     pub attachment_refs: Vec<v1::Ref>,
-    /// Restart only: the turn it is meant for; the host refuses it once that turn is not the current one.
+    /// Steer and Restart only: the turn it is meant for; the host refuses it once that turn is not the current one.
     pub expected_turn_id: Option<String>,
 }
 

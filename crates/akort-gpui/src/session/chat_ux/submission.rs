@@ -120,7 +120,7 @@ pub(super) struct Outgoing {
     pub(super) accepted_notice: Option<&'static str>,
 }
 
-/// Names the turn a Steer or Restart acts on, except a Steer that `SteerRequest` cannot carry whole.
+/// Names the turn a Steer or Restart acts on, so the host refuses it once that turn is over.
 fn delivery_for(turn: &TurnState, mut options: SendOptions) -> Delivery {
     let method = match options.delivery_mode {
         Some(v1::SendDeliveryMode::Steer) => Some(v1::SteerMethod::SendNow),
@@ -135,7 +135,7 @@ fn delivery_for(turn: &TurnState, mut options: SendOptions) -> Delivery {
             turn_id: turn.turn_id.clone(),
             method,
         },
-        (Some(v1::SteerMethod::SafeRestart), Some(turn)) => {
+        (Some(_), Some(turn)) => {
             options.expected_turn_id = Some(turn.turn_id.clone());
             Delivery::Send(options)
         }
@@ -390,7 +390,7 @@ impl DesktopSession {
             agent_id: agent_id.clone(),
             handoff: handoff.clone(),
         });
-        // Seen here first, a changed turn queues the message; the host refuses a Restart that slips past.
+        // Seen here first, a changed turn queues the message; the host refuses one that slips past.
         let send_mode = match &delivery {
             Delivery::Send(options) => options.delivery_mode.filter(|m| delivery::acts_on_turn(*m)),
             Delivery::OnTurn { .. } | Delivery::ClearContext => None,

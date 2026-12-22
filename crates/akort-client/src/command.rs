@@ -1039,7 +1039,7 @@ impl Command {
         Ok(Self::Send(request))
     }
 
-    /// Makes a Restart apply only while `turn_id` is still the agent's current turn.
+    /// Makes a Steer or Restart apply only while `turn_id` is still the agent's current turn.
     pub fn expecting_turn(mut self, turn_id: String) -> Result<Self, ClientError> {
         let send = match &mut self {
             Self::Send(send) => Some(send),

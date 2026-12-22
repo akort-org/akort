@@ -359,6 +359,12 @@ pub(super) fn execute_send(
             Ok(outcome)
         }
         Some(v1::SendDeliveryMode::Steer) => {
+            if let Some(expected) = &req.expected_turn_id {
+                super::commands::require_current_turn(w, &agent_id, expected)?;
+                if state != Some(v1::AgentState::Running) {
+                    return Err(issue(v1::IssueCode::StaleTurn));
+                }
+            }
             if state != Some(v1::AgentState::Running) {
                 return Err(blocked(w, "not_running", &agent_id, 1));
             }

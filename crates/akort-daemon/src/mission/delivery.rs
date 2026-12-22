@@ -181,13 +181,20 @@ pub(crate) fn send_with_attachments(
             if request.fresh_context {
                 return Err(invalid());
             }
+            let is_running = agent_state(&agent) == Some(AgentState::Running);
+            if let Some(expected) = &request.expected_turn_id {
+                require_current_turn(tx, &agent, expected)?;
+                if !is_running {
+                    return Err(issue(IssueCode::StaleTurn));
+                }
+            }
             let turn = tx
                 .internal_ref()
                 .agents
                 .get(&agent_id)
                 .map(|m| m.turn_id.clone())
                 .unwrap_or_default();
-            if agent_state(&agent) != Some(AgentState::Running) || turn.is_empty() {
+            if !is_running || turn.is_empty() {
                 return Err(issue(IssueCode::GateBlocked));
             }
             let text = read_sealed_text(tx, &message, &stored_target)?;

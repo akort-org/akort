@@ -684,36 +684,38 @@ fn saving_a_queued_prompt_never_overwrites_a_newer_one(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn a_restart_refused_by_the_host_keeps_everything_and_can_be_sent_anew(cx: &mut TestAppContext) {
-    let mut chat = Chat::open(cx);
-    assert!(chat.select(Mode::Restart));
-    chat.quote();
-    let (started, release) = chat.storage.hold_next(SEND);
-    chat.submit("Only for turn one");
-    chat.h.rt.block_on(started).expect("the send is recorded");
-    let newer = chat.change_turn("Turn two");
-    release.send(()).expect("the send still waits");
-    chat.wait_until_settled();
-    chat.pump();
+fn a_mode_refused_by_the_host_keeps_everything_and_can_be_sent_anew(cx: &mut TestAppContext) {
+    for mode in [Mode::Restart, Mode::Steer] {
+        let mut chat = Chat::open(cx);
+        assert!(chat.select(mode));
+        chat.quote();
+        let (started, release) = chat.storage.hold_next(SEND);
+        chat.submit("Only for turn one");
+        chat.h.rt.block_on(started).expect("the send is recorded");
+        let newer = chat.change_turn("Turn two");
+        release.send(()).expect("the send still waits");
+        chat.wait_until_settled();
+        chat.pump();
 
-    assert_eq!(chat.count("send"), 1, "only the other client's");
-    assert_eq!(chat.known_turn(), newer, "turn two keeps running");
-    assert_eq!(chat.texts("Only for turn one"), 0);
-    assert_eq!(chat.draft(), "Only for turn one");
-    assert_eq!(chat.quotes(), 1);
-    assert_eq!(
-        chat.toasts("The turn changed, so your message was not sent"),
-        1
-    );
+        assert_eq!(chat.count("send"), 1, "only the other client's");
+        assert_eq!(chat.known_turn(), newer, "turn two keeps running");
+        assert_eq!(chat.texts("Only for turn one"), 0);
+        assert_eq!(chat.draft(), "Only for turn one");
+        assert_eq!(chat.quotes(), 1);
+        assert_eq!(
+            chat.toasts("The turn changed, so your message was not sent"),
+            1
+        );
 
-    chat.h.vcx.simulate_keystrokes("enter");
-    chat.wait_until_settled();
-    chat.pump();
-    let sent = chat.sent();
-    assert_eq!(sent.len(), 3);
-    assert!(sent[2] != sent[0] && sent[2] != sent[1], "a new request");
-    assert_eq!(queued(&chat.h, &chat.tid()), ["Only for turn one"]);
-    assert_eq!(chat.draft(), "");
+        chat.h.vcx.simulate_keystrokes("enter");
+        chat.wait_until_settled();
+        chat.pump();
+        let sent = chat.sent();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[2] != sent[0] && sent[2] != sent[1], "a new request");
+        assert_eq!(queued(&chat.h, &chat.tid()), ["Only for turn one"]);
+        assert_eq!(chat.draft(), "");
+    }
 }
 
 #[gpui::test]

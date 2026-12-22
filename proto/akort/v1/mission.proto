@@ -749,7 +749,7 @@ message SendRequest {
   repeated MessageCitation citations = 3;
   optional SendDeliveryMode delivery_mode = 4;
   bool fresh_context = 5;
-  // Restart only: refused as STALE_TURN unless this is the agent's current turn; unset applies to the current turn.
+  // Steer and Restart only: refused as STALE_TURN unless this is the agent's current turn; unset applies to the current turn.
   optional string expected_turn_id = 6;
 }
 

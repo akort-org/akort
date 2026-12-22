@@ -129,10 +129,13 @@ pub fn validate_send_request(req: &v1::SendRequest) -> Result<(), ConversionErro
         if turn_id.is_empty() {
             return Err(invalid("expected_turn_id", "expected_turn_id is empty"));
         }
-        if mode != Some(v1::SendDeliveryMode::Restart) {
+        if !matches!(
+            mode,
+            Some(v1::SendDeliveryMode::Steer | v1::SendDeliveryMode::Restart)
+        ) {
             return Err(invalid(
                 "expected_turn_id",
-                "expected_turn_id needs Restart delivery mode",
+                "expected_turn_id needs Steer or Restart delivery mode",
             ));
         }
     }

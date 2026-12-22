@@ -711,7 +711,7 @@ async fn a_restart_for_the_current_turn_or_without_one_still_runs() {
 }
 
 #[tokio::test]
-async fn an_expected_turn_needs_a_name_and_a_restart() {
+async fn an_expected_turn_needs_a_name_and_a_mode_that_acts_on_it() {
     let dir = TestDir::new("ux-expected-turn-invalid");
     let d = common::open_seeded(&dir, clock());
     let (mid, aid, tid) = mk_mission(&d, Some("Expected turn"), "").await;
@@ -722,7 +722,7 @@ async fn an_expected_turn_needs_a_name_and_a_restart() {
         (None, "turn-1"),
         (Some(M::Auto), "turn-1"),
         (Some(M::Queue), "turn-1"),
-        (Some(M::Steer), "turn-1"),
+        (Some(M::Steer), ""),
     ] {
         let request = v1::SendRequest {
             meta: meta(target.clone(), 0),
@@ -738,4 +738,62 @@ async fn an_expected_turn_needs_a_name_and_a_restart() {
         }
         assert_eq!(effects(&d, &aid, &tid), before, "{mode:?} {expected:?}");
     }
+}
+
+#[tokio::test]
+async fn a_quoted_steer_reaches_only_the_turn_it_expects() {
+    let dir = TestDir::new("ux-expected-turn-steer");
+    let d = common::open_seeded(&dir, clock());
+    let (mid, aid, tid) = mk_mission(&d, Some("Expected turn"), "").await;
+    let target = tgt(&mid, &tid, &aid);
+    pin_claude(&d, &aid, ids::MODEL_CLAUDE_OPUS).await;
+    let (_, hib, ledger, runner) = rig(&d);
+    let steer = async |expected: Option<&str>| {
+        let request = v1::SendRequest {
+            meta: meta(target.clone(), 0),
+            message_ref: stage(&d, &target, "STEER_BODY").await,
+            citations: vec![cite("q1", "quoted", "look here")],
+            delivery_mode: Some(v1::SendDeliveryMode::Steer as i32),
+            expected_turn_id: expected.map(str::to_owned),
+            ..Default::default()
+        };
+        d.submit(&owner(), request).await.expect("steer")
+    };
+    let refuse = async |expected: Option<&str>, code: v1::IssueCode, when: &str| {
+        let before = effects(&d, &aid, &tid);
+        common::assert_rejected(&steer(expected).await, code);
+        assert_eq!(effects(&d, &aid, &tid), before, "{when}");
+    };
+    let mut last = String::new();
+    for text in ["TURN_ONE", "TURN_TWO"] {
+        assert_accepted(&send(&d, &target, text, vec![], None, false).await.unwrap());
+        drain_one(&d, &runner, &hib).await;
+        let current = turn_of(&d, &aid);
+        if !last.is_empty() {
+            refuse(
+                Some(&last),
+                v1::IssueCode::StaleTurn,
+                "running the next turn",
+            )
+            .await;
+            for expected in [Some(current.as_str()), None] {
+                let receipt = steer(expected).await;
+                assert_accepted(&receipt);
+                let id = receipt.result.unwrap().id;
+                let item = d
+                    .read(|s| s.get::<v1::TranscriptItem>(&id).cloned())
+                    .unwrap();
+                assert_eq!((item.turn_id, item.citations.len()), (current.clone(), 1));
+            }
+        }
+        settle_active(&d, &ledger, &aid).await;
+        last = current;
+        refuse(
+            Some(&last),
+            v1::IssueCode::StaleTurn,
+            "idle after that turn",
+        )
+        .await;
+    }
+    refuse(None, v1::IssueCode::GateBlocked, "idle, as before").await;
 }

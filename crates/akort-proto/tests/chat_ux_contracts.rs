@@ -566,6 +566,13 @@ fn expected_turn_travels_with_a_restart_and_old_payloads_decode_without_it() {
     };
     round_trip(restart.clone());
     assert_eq!(validate_send_request(&restart), Ok(()));
+    let steer = v1::SendRequest {
+        delivery_mode: Some(v1::SendDeliveryMode::Steer as i32),
+        fresh_context: false,
+        ..restart.clone()
+    };
+    round_trip(steer.clone());
+    assert_eq!(validate_send_request(&steer), Ok(()));
 
     // delivery_mode = Restart, fresh_context = true: what a client without field 6 writes.
     let mode = v1::SendDeliveryMode::Restart as u8;
@@ -588,7 +595,6 @@ fn expected_turn_travels_with_a_restart_and_old_payloads_decode_without_it() {
         None,
         Some(v1::SendDeliveryMode::Auto),
         Some(v1::SendDeliveryMode::Queue),
-        Some(v1::SendDeliveryMode::Steer),
     ] {
         let other = v1::SendRequest {
             delivery_mode: mode.map(|m| m as i32),

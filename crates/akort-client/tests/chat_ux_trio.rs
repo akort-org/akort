@@ -854,3 +854,34 @@ async fn a_restart_applies_only_to_the_turn_it_expects() {
     taken(&send_mode(&store, &thread_id, "Without a turn", M::Restart).await);
     wait_state(&store, &root_id, v1::AgentState::Running).await;
 }
+
+#[tokio::test]
+async fn a_quoted_steer_reaches_only_the_turn_it_expects() {
+    use v1::SendDeliveryMode as M;
+    let (_client, controls, store) = setup_store().await;
+    let (_, root_id, tid) = new_mission(&store, "Expected turn").await;
+    let started = send_mode(&store, &tid, "Turn one", M::Auto).await;
+    let turn = wait_item(&store, &tid, &rid(&started.result)).await.turn_id;
+    wait_state(&store, &root_id, v1::AgentState::Running).await;
+    let steer = |expected: Option<&str>| {
+        let options = SendOptions {
+            expected_turn_id: expected.map(str::to_owned),
+            ..opts(M::Steer, false, vec![cite("c-1", "quoted", "")], vec![])
+        };
+        send_opt(&store, &tid, "Steer with a quote", options)
+    };
+    let sends = controls.dispatch_count("send");
+    let stale = steer(Some("turn-of-someone-else")).await;
+    assert_rejected(&stale, v1::IssueCode::StaleTurn);
+    assert_eq!(controls.dispatch_count("send"), sends);
+    for expected in [Some(turn.as_str()), None] {
+        let receipt = steer(expected).await;
+        ok(&receipt);
+        let item = wait_item(&store, &tid, &rid(&receipt.result)).await;
+        assert_eq!((&item.turn_id, item.citations.len()), (&turn, 1));
+    }
+    ok(&store.stop_agent(&root_id, &turn).await.unwrap());
+    wait_state(&store, &root_id, v1::AgentState::Stopped).await;
+    assert_rejected(&steer(Some(&turn)).await, v1::IssueCode::StaleTurn);
+    assert_rejected(&steer(None).await, v1::IssueCode::GateBlocked);
+}

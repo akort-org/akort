@@ -42,7 +42,7 @@ pub(super) struct Link {
 
 struct Attempts {
     link: Link,
-    /// Set for a Restart or Steer the host cannot check against a turn itself.
+    /// Set for a Restart or Steer that is sent as a message and so could be queued instead.
     fence: Option<TurnFence>,
     queued: bool,
 }
