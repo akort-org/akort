@@ -359,8 +359,16 @@ fn running_turn_delivery_mode_pills_dispatch_and_clear_steer_rejection(cx: &mut 
             delivery::effective_delivery_mode(&target.thread_id, true, cx),
             v1::SendDeliveryMode::Queue
         );
-        assert!(delivery::render_delivery_mode_pills(&target.thread_id, true, cx).is_some());
-        assert!(delivery::render_delivery_mode_pills(&target.thread_id, false, cx).is_none());
+        let pills = |running| {
+            delivery::render_delivery_mode_pills(
+                &target.thread_id,
+                running,
+                Mode::Queue,
+                true,
+                |_, _, _| {},
+            )
+        };
+        assert!(pills(true).is_some() && pills(false).is_none());
     });
     assert_eq!(
         set_mode(&mut h, &target.thread_id, Mode::Steer, true),
@@ -741,4 +749,73 @@ fn in_flight_attachment_and_comment_edits_preserve_citations(cx: &mut TestAppCon
         live_input.read_with(&h.vcx, |ti, _| ti.text().to_owned()),
         "edited while in flight"
     );
+}
+
+#[gpui::test]
+fn armed_steer_makes_send_steer_the_running_turn(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let target = open_inline(&mut h, AGENT_EVENTS);
+    let tid = &target.thread_id;
+    send_inline(&mut h, &target, "First steer", true);
+    let turn = pump_text(&mut h, tid, "First steer").turn_id;
+
+    h.session
+        .update(&mut h.vcx, |s, _| s.inline_steer_armed = true);
+    send_inline(&mut h, &target, "Armed send", false);
+    assert_eq!(pump_text(&mut h, tid, "Armed send").turn_id, turn);
+    assert!(!h.session.read_with(&h.vcx, |s, _| s.inline_steer_armed));
+
+    let queued = |h: &Harness| {
+        h.session
+            .read_with(&h.vcx, |s, _| s.snapshot.queue_view(tid).len())
+    };
+    let before = queued(&h);
+    send_inline(&mut h, &target, "Queued by default", false);
+    pump_until(&mut h, |s| s.snapshot.queue_view(tid).len() > before);
+}
+
+#[gpui::test]
+fn steer_mode_refuses_attachments_from_send_and_shortcut(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let target = open_inline(&mut h, AGENT_EVENTS);
+    h.vcx.update(|_, cx| {
+        let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
+        stage_pasted_image(&target.thread_id, &png, cx).expect("stage png");
+    });
+    set_mode(&mut h, &target.thread_id, Mode::Steer, true);
+    send_inline(&mut h, &target, "Steer with image", false);
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.title.contains("Steer doesn't support attachments"))
+        );
+        assert!(find_text_item(s, &target.thread_id, "Steer with image").is_none());
+    });
+}
+
+#[gpui::test]
+fn code_quote_markers_leave_the_input_but_are_sent(cx: &mut TestAppContext) {
+    let mut h = open_harness(cx);
+    let marker = "[quote src/tx.rs:84-112 @ deadbeef]";
+    set_draft(&mut h, THREAD_COORDINATOR, marker);
+    h.vcx.run_until_parked();
+    h.vcx.update(|w, cx| {
+        akort_gpui::views::coordinator::coordinator_composer_focus_handle(cx).focus(w, cx);
+        w.refresh();
+    });
+    h.vcx.run_until_parked();
+    h.vcx.simulate_input("Check this");
+    let full = format!("Check this {marker}");
+    assert_eq!(draft(&h, THREAD_COORDINATOR), full);
+    h.vcx.simulate_keystrokes("enter");
+    pump_until(&mut h, |s| {
+        find_text_item(s, THREAD_COORDINATOR, &full).is_some()
+            || s.snapshot
+                .queue_view(THREAD_COORDINATOR)
+                .iter()
+                .any(|q| q.text.as_deref() == Some(full.as_str()))
+    });
+    pump_until(&mut h, |s| s.thread_draft(THREAD_COORDINATOR).is_empty());
 }

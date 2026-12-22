@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
     App, ClickEvent, Div, FontWeight, Global, InteractiveElement, ParentElement, SharedString,
@@ -8,6 +9,7 @@ use gpui::{
 use crate::components;
 use crate::theme;
 use crate::v1;
+use crate::views::shortcuts;
 
 #[derive(Debug, Clone, Default)]
 pub struct ThreadDeliveryState {
@@ -102,89 +104,59 @@ pub fn set_slash_popup_dismissed(thread_id: &str, dismissed: bool, cx: &mut App)
         .set_slash_popup_dismissed(thread_id, dismissed);
 }
 
-fn mode_colors(
-    mode: v1::SendDeliveryMode,
-    selected: bool,
-) -> (gpui::Hsla, theme::Token, gpui::Hsla) {
-    if !selected {
-        return (theme::PANEL.hsla(), theme::MUTED, theme::PANEL.hsla());
-    }
-    match mode {
-        v1::SendDeliveryMode::Steer => (
-            theme::STATUS_PURPLE.hsla(),
-            theme::ACCENT,
-            theme::ACCENT.alpha(0.55),
-        ),
-        v1::SendDeliveryMode::Restart => (
-            theme::STATUS_RED.hsla(),
-            theme::DANGER,
-            theme::BRAND.alpha(0.6),
-        ),
-        v1::SendDeliveryMode::Queue | v1::SendDeliveryMode::Auto => (
-            theme::SURFACE_ACTIVE.hsla(),
-            theme::INK,
-            theme::HOVER_EDGE.hsla(),
-        ),
-    }
-}
-
-pub fn render_delivery_mode_pills(thread_id: &str, is_running: bool, cx: &App) -> Option<Div> {
+/// One `Queue | Steer | Restart` control; `None` when no turn is active. Send performs `active`.
+pub fn render_delivery_mode_pills(
+    thread_id: &str,
+    is_running: bool,
+    active: v1::SendDeliveryMode,
+    steer_native: bool,
+    on_select: impl Fn(v1::SendDeliveryMode, &mut Window, &mut App) + 'static,
+) -> Option<Div> {
     if !is_running {
         return None;
     }
-    let active = effective_delivery_mode(thread_id, is_running, cx);
+    let on_select = Rc::new(on_select);
     let specs = [
-        (v1::SendDeliveryMode::Queue, "Queue", "list-plus"),
-        (v1::SendDeliveryMode::Steer, "Steer", "zap"),
-        (v1::SendDeliveryMode::Restart, "Restart", "rotate-cw"),
+        (
+            v1::SendDeliveryMode::Queue,
+            "Queue",
+            "Send after the current turn finishes",
+        ),
+        (
+            v1::SendDeliveryMode::Steer,
+            "Steer",
+            "Live steer: add to the current turn now",
+        ),
+        (
+            v1::SendDeliveryMode::Restart,
+            "Restart",
+            "Stop the current turn and restart with this message",
+        ),
     ];
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE);
-    for (mode, label, icon_name) in specs {
-        let selected = active == mode;
-        let tid = thread_id.to_owned();
-        let (fill, text_color, edge) = mode_colors(mode, selected);
-        let pill = div()
-            .id(SharedString::from(format!(
-                "delivery-mode-{thread_id}-{label}"
-            )))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .h(px(22.0))
-            .px(px(8.0))
-            .rounded_full()
-            .bg(fill)
-            .border_1()
-            .border_color(edge)
-            .text_color(text_color)
-            .font_family(theme::FONT_SANS)
-            .text_size(px(theme::size::TRAY_LABEL))
-            .font_weight(if selected {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::RAISED).text_color(theme::INK))
+    Some(components::segmented(specs.map(
+        |(mode, label, description)| {
+            let on_select = Rc::clone(&on_select);
+            let segment = components::segment(
+                SharedString::from(format!("delivery-mode-{thread_id}-{label}")),
+                label,
+                active == mode,
+            )
+            .text_size(px(theme::size::CHROME_SMALL))
             .on_click(move |_, window, cx| {
-                set_delivery_mode(&tid, mode, cx);
+                on_select(mode, window, cx);
                 window.refresh();
-            })
-            .child(components::icon(icon_name, 11.0, text_color))
-            .child(label);
-        row = row.child(pill);
-    }
-    Some(row)
+            });
+            let steers = mode == v1::SendDeliveryMode::Steer;
+            if steers == steer_native && mode != v1::SendDeliveryMode::Queue {
+                segment.tooltip(components::tooltip_with_shortcut(
+                    description,
+                    shortcuts::chord("↵"),
+                ))
+            } else {
+                segment.tooltip(components::text_tooltip(description))
+            }
+        },
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,7 +217,7 @@ pub fn render_slash_command_popup(
                     .gap(px(8.0))
                     .px(px(8.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(px(theme::radius::CHIP))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::SURFACE_ACTIVE))
                     .on_click(on_select_clear)

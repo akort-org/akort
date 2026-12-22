@@ -1,28 +1,33 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod view;
+
+pub(super) use view::render_route_picker;
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use akort_client::StoreSnapshot;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Entity, EntityId,
-    Focusable as _, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, div, px,
+    Context, Entity, EntityId, InteractiveElement, ScrollHandle, SharedString, Styled, Subscription,
 };
 
-use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
-use crate::perf::ease_out_quint;
 use crate::session::{
-    DesktopSession, HandoffContextMode, HandoffTiming, ManagementView, RoutingTab, StagedHandoff,
-    default_context_mode, resolve_agent_route_view,
+    DesktopSession, HandoffContextMode, HandoffTiming, StagedHandoff, default_context_mode,
+    resolve_agent_route_view,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::placed;
 
-use super::{
-    AutoFocusSlot, OverlayUiStore, ROUTE_PICKER_H, ROUTE_PICKER_W, auto_focus_hook, footer_hint,
-    overlay_keycap, route_picker_rect, top_highlight_seam,
-};
+use super::{OverlayUiStore, ROUTE_PICKER_H, ROUTE_PICKER_W, route_picker_rect};
+
+/// Rendered height of an idle composer card, so the picker sits above it.
+const COMPOSER_CARD_H: f32 = 104.0;
+const HEADER_H: f32 = 42.0;
+const SEARCH_H: f32 = 36.0;
+const FOOTER_H: f32 = 90.0;
+const LIST_PAD: f32 = 8.0;
+const LABEL_H: f32 = 26.0;
+const ROW_H: f32 = 33.0;
 
 pub(super) const ROUTE_PICKER_INPUT_KEY: &str = "route-picker-search";
 
@@ -145,12 +150,31 @@ pub(super) fn clamped_route_picker_rect(layout: &LayoutRects) -> Rect {
             .max(16.0)
             .min((coord.right() - w - 12.0).max(16.0))
             .min((window.w - w - 16.0).max(16.0));
-        let y = (layout.composer.y - h - 8.0)
+        let composer_top = layout
+            .composer
+            .y
+            .min(layout.composer.bottom() - COMPOSER_CARD_H);
+        let y = (composer_top - h - 8.0)
             .max(layout.chrome.bottom() + 12.0)
             .min((window.h - h - 16.0).max(12.0));
         return Rect::new(x.round(), y.round(), w.round(), h.round());
     }
     route_picker_rect(layout)
+}
+
+/// Sizes the picker to its unfiltered list, growing upward, so rows are only cut when the window is too short.
+fn fitted_route_picker_rect(layout: &LayoutRects, routes: &[RouteCandidate]) -> Rect {
+    let base = clamped_route_picker_rect(layout);
+    let Some(last_child) = route_list_child_index(routes, routes.len().saturating_sub(1)) else {
+        return base;
+    };
+    let labels = (last_child + 1 - routes.len()) as f32;
+    let list_h = labels * LABEL_H + routes.len() as f32 * ROW_H + 2.0 * LIST_PAD;
+    let borders = 2.0;
+    let wanted = HEADER_H + SEARCH_H + FOOTER_H + list_h + borders;
+    let available = base.bottom() - layout.chrome.bottom() - 12.0;
+    let h = wanted.min(available).max(280.0);
+    Rect::new(base.x, base.bottom() - h, base.w, h)
 }
 
 pub(super) fn route_list_child_index(
@@ -695,605 +719,4 @@ fn confirm_selected_route(session: &mut DesktopSession, cx: &mut Context<Desktop
     if let Some(candidate) = candidates.get(selected_idx.min(candidates.len().saturating_sub(1))) {
         confirm_candidate(session, candidate, timing, context_mode, cx);
     }
-}
-
-pub(super) fn render_route_picker(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let rect = clamped_route_picker_rect(layout);
-    let session_id = cx.entity_id();
-    let input = route_picker_input(cx);
-    let input_focus = input.focus_handle(cx);
-
-    let (target_id, current_harness) = target_agent_and_harness(session);
-    let current_view = target_id
-        .as_deref()
-        .map(|id| resolve_agent_route_view(&session.snapshot, id));
-    let target_title = target_id
-        .as_deref()
-        .and_then(|id| session.agent(id))
-        .map(|a| a.title.clone())
-        .unwrap_or_else(|| "Active agent".to_owned());
-
-    let (query, raw_selected, timing, context_mode, open_gen, scroll_handle) = {
-        let store = cx.default_global::<OverlayUiStore>();
-        let st = &store.sessions.entry(session_id).or_default().route_picker;
-        (
-            st.search_query.clone(),
-            st.selected_index,
-            st.timing,
-            st.context_mode,
-            st.open_gen,
-            st.scroll_handle.clone(),
-        )
-    };
-
-    let candidates = build_route_candidates(&session.snapshot, target_id.as_deref(), &query);
-    let selected_idx = if candidates.is_empty() {
-        0
-    } else {
-        raw_selected.min(candidates.len() - 1)
-    };
-    let selected_candidate = candidates.get(selected_idx).cloned();
-
-    let header = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(6.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .min_w_0()
-                .child(components::icon("arrow-left-right", 13.0, theme::ACCENT))
-                .child(
-                    components::text(
-                        theme::size::CHROME + bump,
-                        theme::INK,
-                        format!("Hand off · {target_title}"),
-                    )
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate(),
-                )
-                .children(current_view.as_ref().map(|view| {
-                    components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::TERTIARY,
-                        format!("Current: {}", view.display_full),
-                    )
-                    .truncate()
-                })),
-        )
-        .child(
-            overlay_keycap("Esc")
-                .id("route-picker-esc")
-                .cursor_pointer()
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    s.route_picker_open = false;
-                    s.route_picker_target_agent = None;
-                    cx.notify();
-                })),
-        );
-
-    let focus_for_click = input_focus.clone();
-    let search_bar = div()
-        .id("route-picker-search-bar")
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .gap(px(8.0))
-        .h(px(36.0))
-        .mx(px(10.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::INPUT_EDGE)
-        .cursor_text()
-        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-            cx.stop_propagation();
-            window.focus(&focus_for_click, cx);
-        }))
-        .child(components::icon("search", 14.0, theme::MUTED))
-        .child(div().flex_1().min_w_0().child(input.clone()));
-
-    let mut list = div()
-        .id("route-picker-results-scroll")
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .px(px(10.0))
-        .pt(px(8.0))
-        .pb(px(10.0))
-        .overflow_y_scroll()
-        .track_scroll(&scroll_handle);
-
-    if candidates.is_empty() {
-        list = list.child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .py(px(28.0))
-                .gap(px(4.0))
-                .child(components::text(
-                    theme::size::CHROME + bump,
-                    theme::MUTED,
-                    "No matching connected routes",
-                ))
-                .child(components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::TERTIARY,
-                    "Connect a harness or adjust your search query.",
-                )),
-        );
-    } else {
-        let mut last_harness = String::new();
-        for (idx, candidate) in candidates.iter().enumerate() {
-            if candidate.harness_key != last_harness {
-                let mut label_el =
-                    components::section_label(candidate.harness_label.to_ascii_uppercase())
-                        .px(px(8.0))
-                        .pb(px(3.0));
-                label_el = if last_harness.is_empty() {
-                    label_el.pt(px(2.0))
-                } else {
-                    label_el.pt(px(8.0))
-                };
-                list = list.child(label_el);
-                last_harness = candidate.harness_key.clone();
-            }
-
-            let is_selected = idx == selected_idx;
-            let cand_for_click = candidate.clone();
-            let cur_harness_for_click = current_harness.clone();
-            let child_ix = route_list_child_index(&candidates, idx);
-            let row = render_route_row(candidate, is_selected, bump).on_click(cx.listener(
-                move |s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    let was_selected = cx
-                        .default_global::<OverlayUiStore>()
-                        .sessions
-                        .entry(session_id)
-                        .or_default()
-                        .route_picker
-                        .selected_index
-                        == idx;
-                    let next_mode =
-                        default_context_mode(&cur_harness_for_click, &cand_for_click.harness_key);
-                    if was_selected {
-                        let (cur_timing, cur_mode) = {
-                            let store = cx.default_global::<OverlayUiStore>();
-                            let st = &store.sessions.entry(session_id).or_default().route_picker;
-                            (st.timing, st.context_mode)
-                        };
-                        confirm_candidate(s, &cand_for_click, cur_timing, cur_mode, cx);
-                    } else {
-                        let store = cx.default_global::<OverlayUiStore>();
-                        let st = &mut store.sessions.entry(session_id).or_default().route_picker;
-                        st.selected_index = idx;
-                        st.context_mode = next_mode;
-                        if let Some(ix) = child_ix {
-                            st.scroll_handle.scroll_to_item(ix);
-                        }
-                        cx.notify();
-                    }
-                },
-            ));
-            list = list.child(row);
-        }
-    }
-
-    let timing_control = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(7.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            segment_button(
-                "route-timing-after-turn",
-                "After this turn",
-                timing == HandoffTiming::AfterCurrentTurn,
-                bump,
-            )
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                cx.default_global::<OverlayUiStore>()
-                    .sessions
-                    .entry(session_id)
-                    .or_default()
-                    .route_picker
-                    .timing = HandoffTiming::AfterCurrentTurn;
-                cx.notify();
-            })),
-        )
-        .child(
-            segment_button(
-                "route-timing-immediate",
-                "Hand off now",
-                timing == HandoffTiming::Immediate,
-                bump,
-            )
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                cx.default_global::<OverlayUiStore>()
-                    .sessions
-                    .entry(session_id)
-                    .or_default()
-                    .route_picker
-                    .timing = HandoffTiming::Immediate;
-                cx.notify();
-            })),
-        );
-
-    let context_control = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(7.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            segment_button(
-                "route-ctx-smart-summary",
-                "Smart summary",
-                context_mode == HandoffContextMode::SmartSummary,
-                bump,
-            )
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                cx.default_global::<OverlayUiStore>()
-                    .sessions
-                    .entry(session_id)
-                    .or_default()
-                    .route_picker
-                    .context_mode = HandoffContextMode::SmartSummary;
-                cx.notify();
-            })),
-        )
-        .child(
-            segment_button(
-                "route-ctx-full-context",
-                "Full context",
-                context_mode == HandoffContextMode::FullContext,
-                bump,
-            )
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                cx.default_global::<OverlayUiStore>()
-                    .sessions
-                    .entry(session_id)
-                    .or_default()
-                    .route_picker
-                    .context_mode = HandoffContextMode::FullContext;
-                cx.notify();
-            })),
-        )
-        .child(
-            segment_button(
-                "route-ctx-fresh-start",
-                "Fresh start",
-                context_mode == HandoffContextMode::FreshStart,
-                bump,
-            )
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                cx.default_global::<OverlayUiStore>()
-                    .sessions
-                    .entry(session_id)
-                    .or_default()
-                    .route_picker
-                    .context_mode = HandoffContextMode::FreshStart;
-                cx.notify();
-            })),
-        );
-
-    let confirm_label = match timing {
-        HandoffTiming::AfterCurrentTurn => "Stage switch",
-        HandoffTiming::Immediate => "Hand off now",
-    };
-
-    let controls_band = div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap(px(8.0))
-        .px(px(12.0))
-        .py(px(8.0))
-        .border_t_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(timing_control)
-                .child(context_control),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(footer_hint("↑↓", "Navigate", bump))
-                        .child(footer_hint("↵", "Confirm", bump))
-                        .child(
-                            div()
-                                .id("route-picker-all-routes")
-                                .cursor_pointer()
-                                .child(components::text(
-                                    theme::size::TRAY_LABEL + bump,
-                                    theme::ACCENT,
-                                    "All routes",
-                                ))
-                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    s.route_picker_open = false;
-                                    s.route_picker_target_agent = None;
-                                    s.active_management =
-                                        Some(ManagementView::Routing(RoutingTab::Registry));
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(if let Some(cand) = selected_candidate {
-                    if cand.selectable {
-                        components::primary_button("route-picker-confirm", confirm_label)
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .gap(px(6.0))
-                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                confirm_candidate(s, &cand, timing, context_mode, cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        components::disabled_cta(
-                            "route-picker-confirm-disabled",
-                            confirm_label,
-                            cand.quota_label.clone(),
-                        )
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .into_any_element()
-                    }
-                } else {
-                    components::disabled_cta(
-                        "route-picker-confirm-empty",
-                        confirm_label,
-                        "Select a connected route",
-                    )
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .into_any_element()
-                }),
-        );
-
-    let surface = components::l5_surface()
-        .flex()
-        .flex_col()
-        .size_full()
-        .overflow_hidden()
-        .child(auto_focus_hook(
-            input_focus,
-            session_id,
-            AutoFocusSlot::RoutePicker,
-        ))
-        .child(top_highlight_seam())
-        .child(header)
-        .child(search_bar)
-        .child(list)
-        .child(controls_band);
-
-    let card_body = if cx.reduce_motion() {
-        surface.into_any_element()
-    } else {
-        surface
-            .with_animation(
-                SharedString::from(format!("route-picker-anim-{open_gen}")),
-                Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint),
-                |el, delta| el.opacity(0.2 + 0.8 * delta),
-            )
-            .into_any_element()
-    };
-
-    div()
-        .absolute()
-        .inset_0()
-        .child(
-            components::scrim("route-picker-backdrop", theme::POPOVER_SCRIM_ALPHA)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    s.route_picker_open = false;
-                    s.route_picker_target_agent = None;
-                    cx.notify();
-                })),
-        )
-        .child(
-            placed(rect)
-                .id("route-picker-card")
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(card_body),
-        )
-        .into_any_element()
-}
-
-fn render_route_row(
-    candidate: &RouteCandidate,
-    active: bool,
-    bump: f32,
-) -> gpui::Stateful<gpui::Div> {
-    let mut left = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .flex_1()
-        .min_w_0()
-        .child(
-            div()
-                .size(px(7.0))
-                .rounded_full()
-                .flex_none()
-                .bg(candidate.health_color),
-        )
-        .child(
-            components::text(
-                theme::size::NODE_TITLE + bump,
-                if candidate.selectable {
-                    theme::INK
-                } else {
-                    theme::MUTED
-                },
-                candidate.display_label(),
-            )
-            .font_weight(FontWeight::MEDIUM)
-            .truncate(),
-        );
-    if candidate.is_current {
-        left = left.child(
-            div()
-                .flex_none()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(theme::TINT)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::ACCENT,
-                    "Current",
-                )),
-        );
-    }
-
-    let mut right = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .gap(px(6.0));
-    if let Some(env_badge) = &candidate.env_badge {
-        right = right.child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            env_badge.clone(),
-        ));
-    }
-    let quota_color = match candidate.quota_remaining_pct {
-        Some(pct) if pct <= 15 => AgentState::Failed.color(),
-        Some(pct) if pct <= 35 => AgentState::NeedsYou.color(),
-        Some(_) => theme::MUTED,
-        None => theme::TERTIARY,
-    };
-    right = right
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            quota_color,
-            candidate.quota_label.clone(),
-        ))
-        .child(
-            div()
-                .flex_none()
-                .w(px(14.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .children(active.then(|| components::icon("check", 13.0, theme::ACCENT))),
-        );
-
-    let row = div()
-        .id(SharedString::from(candidate.id.clone()))
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .h(px(34.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .border_1()
-        .cursor_pointer()
-        .child(left)
-        .child(right);
-    if active {
-        row.bg(theme::TINT)
-            .border_color(theme::ACCENT.alpha(0.7))
-            .hover(|s| s.bg(theme::TINT).border_color(theme::ACCENT))
-    } else {
-        row.border_color(gpui::transparent_black())
-            .hover(|s| s.bg(theme::PALETTE))
-    }
-}
-
-fn segment_button(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    bump: f32,
-) -> gpui::Stateful<gpui::Div> {
-    let mut el = div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .child(label);
-    if active {
-        el = el.bg(theme::TINT).text_color(theme::INK);
-    } else {
-        el = el
-            .text_color(theme::MUTED)
-            .hover(|s| s.bg(theme::RAISED).text_color(theme::BODY));
-    }
-    el
 }

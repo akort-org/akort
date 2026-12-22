@@ -1,16 +1,27 @@
 //! Single-agent chat surface shared by inline Control Panel drill-in and detached agent pop-outs.
 
 pub mod citations;
+pub(crate) mod composer;
 pub mod decode;
 pub mod delivery;
 pub mod design_card;
+pub(crate) mod draft_quotes;
+mod handoff;
+mod header;
 mod input;
 pub mod links;
 pub mod media;
+pub(crate) mod message;
 pub mod overlays;
+pub(crate) mod queue;
 pub mod rich_text;
+pub(crate) mod rows;
 pub mod sanitize;
 pub mod selectable_text;
+mod verification;
+
+pub(crate) use handoff::{render_handoff_divider, render_handoff_divider_concise};
+pub(crate) use header::{StopButtonSpec, stop_spec_for_session};
 pub use input::{
     StagedComposerAttachment, clear_staged_attachments, focus_composer_for_thread,
     is_any_composer_focused, is_any_composer_selecting, prune_unmounted_composers,
@@ -41,8 +52,11 @@ use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::shortcuts;
 
+use header::{agent_route_pill_in_snapshot, render_header};
+use message::{GROUP_GAP, TURN_GAP, TurnScope};
+use queue::{render_queue_strip, render_status_banner};
+
 const CONTENT_MAX_W: f32 = 760.0;
-const MESSAGE_AVATAR_SIZE: f32 = 28.0;
 const DEFAULT_VISIBLE_ITEMS: usize = 60;
 const VISIBLE_ITEMS_STEP: usize = 60;
 
@@ -52,26 +66,6 @@ struct TranscriptWindowState {
 }
 
 impl Global for TranscriptWindowState {}
-
-#[derive(Default)]
-struct HandoffDisclosureState {
-    overrides: HashMap<String, bool>,
-}
-
-impl Global for HandoffDisclosureState {}
-
-fn handoff_disclosure_expanded(key: &str, default_open: bool, cx: &App) -> bool {
-    cx.try_global::<HandoffDisclosureState>()
-        .and_then(|s| s.overrides.get(key).copied())
-        .unwrap_or(default_open)
-}
-
-fn toggle_handoff_disclosure(key: &str, default_open: bool, cx: &mut App) {
-    let current = handoff_disclosure_expanded(key, default_open, cx);
-    cx.default_global::<HandoffDisclosureState>()
-        .overrides
-        .insert(key.to_owned(), !current);
-}
 
 pub(crate) struct ThreadScrollEntry {
     pub(crate) handle: ScrollHandle,
@@ -168,15 +162,15 @@ pub(crate) fn render_new_messages_pill(
         .rounded_full()
         .bg(theme::MENU)
         .border_1()
-        .border_color(theme::ACCENT.alpha(0.55))
+        .border_color(theme::LIP)
         .shadow_md()
-        .hover(|s| s.bg(theme::RAISED).border_color(theme::ACCENT))
+        .hover(|s| s.bg(theme::PALETTE).border_color(theme::HOVER_EDGE))
         .font_family(theme::FONT_SANS)
         .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::INK)
         .cursor_pointer()
-        .child(components::icon("arrow-down", 12.0, theme::ACCENT))
+        .child(components::icon("arrow-down", 12.0, theme::MUTED))
         .child(label)
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
             jump_transcript_to_bottom(&key, cx);
@@ -292,83 +286,6 @@ impl AgentChatView {
             target,
             presentation,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StopButtonSpec {
-    pub(crate) icon: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) action: AgentAction,
-}
-
-impl StopButtonSpec {
-    pub(crate) fn is_resume(self) -> bool {
-        self.icon == "play"
-    }
-}
-
-fn stop_spec_with_paused(agent: Option<&v1::Agent>, watcher_paused: bool) -> StopButtonSpec {
-    match operational_stop_kind(agent) {
-        OperationalStopKind::Watcher => {
-            if watcher_paused {
-                StopButtonSpec {
-                    icon: "play",
-                    label: "Resume",
-                    action: AgentAction::StopAgentOrSubtree,
-                }
-            } else {
-                StopButtonSpec {
-                    icon: "pause",
-                    label: "Pause",
-                    action: AgentAction::StopAgentOrSubtree,
-                }
-            }
-        }
-        OperationalStopKind::Subtree => StopButtonSpec {
-            icon: "square",
-            label: "Stop subtree",
-            action: AgentAction::StopAgentOrSubtree,
-        },
-        OperationalStopKind::SingleAgent => StopButtonSpec {
-            icon: "square",
-            label: "Stop",
-            action: AgentAction::StopAgentOrSubtree,
-        },
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn stop_spec(agent: Option<&v1::Agent>) -> StopButtonSpec {
-    stop_spec_with_paused(agent, agent.is_some_and(crate::session::is_watcher_paused))
-}
-
-pub(crate) fn stop_spec_for_session(session: &DesktopSession, agent_id: &str) -> StopButtonSpec {
-    stop_spec_with_paused(
-        session.agent(agent_id),
-        session.is_watcher_agent_paused(agent_id),
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HeaderNavVisibility {
-    show_back_to_tree: bool,
-    show_pop_out: bool,
-    show_return_to_main: bool,
-}
-
-fn header_nav_visibility(presentation: AgentPresentation) -> HeaderNavVisibility {
-    match presentation {
-        AgentPresentation::Inline => HeaderNavVisibility {
-            show_back_to_tree: true,
-            show_pop_out: true,
-            show_return_to_main: false,
-        },
-        AgentPresentation::Detached => HeaderNavVisibility {
-            show_back_to_tree: false,
-            show_pop_out: false,
-            show_return_to_main: false,
-        },
     }
 }
 
@@ -500,7 +417,7 @@ pub fn render_agent_chat_for_window(
         &title,
         state,
         reconnecting,
-        route_pill,
+        route_pill.filter(|_| layout.panel.w >= input::ROOMY_PANEL_W),
         stop,
         compact,
         bump,
@@ -532,21 +449,12 @@ pub fn render_agent_chat_for_window(
         .flex_col()
         .gap(px(if compact { 6.0 } else { 8.0 }));
 
-    if !queue_entries.is_empty() {
-        footer_inner = footer_inner.child(render_queue_strip(
-            session,
-            target,
-            &queue_entries,
-            compact,
-            bump,
-            cx,
-        ));
-    }
-
     if let Some(banner) = render_status_banner(session, bump, cx) {
         footer_inner = footer_inner.child(banner);
     }
 
+    let queue_strip = (!queue_entries.is_empty())
+        .then(|| render_queue_strip(session, target, &queue_entries, compact, bump, cx));
     footer_inner = footer_inner.child(input::render_composer(
         session,
         target,
@@ -554,6 +462,7 @@ pub fn render_agent_chat_for_window(
         window_id,
         &title,
         layout,
+        queue_strip,
         cx,
     ));
 
@@ -600,224 +509,32 @@ pub fn render_agent_chat_for_window(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_header(
-    target: &AgentTarget,
-    presentation: AgentPresentation,
-    role_key: &str,
-    title: &str,
-    state: AgentState,
-    reconnecting: Option<Option<u32>>,
-    route_pill: Option<String>,
-    stop_spec: StopButtonSpec,
-    compact: bool,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let header_h = if compact {
-        34.0
-    } else {
-        crate::layout::PANEL_TOOLBAR_H
-    };
-    let nav = header_nav_visibility(presentation);
-    let mut left = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .overflow_hidden()
-        .gap(px(if compact { 6.0 } else { 8.0 }));
+/// Consecutive tools or workers sit together; everything else gets the full turn gap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowGroup {
+    Tool,
+    Worker,
+    Turn,
+}
 
-    if nav.show_back_to_tree {
-        left = left
-            .child(
-                div()
-                    .id("agent-chat-back")
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(theme::PANEL)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .hover(|s| {
-                        s.bg(theme::RAISED)
-                            .border_color(theme::HOVER_EDGE)
-                            .text_color(theme::INK)
-                    })
-                    .font_family(theme::FONT_SANS)
-                    .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::BODY)
-                    .cursor_pointer()
-                    .child(components::icon("arrow-left", 13.0, theme::BODY))
-                    .child("Tree")
-                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.back_to_tree(cx))),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .bg(theme::hairline_rgba()),
-            );
-    }
-
-    left = left
-        .child(components::role_tile(role_key))
-        .child(
-            components::text(theme::size::CHROME + bump, theme::INK, title.to_owned())
-                .font_weight(FontWeight::SEMIBOLD)
-                .min_w_0()
-                .truncate(),
-        )
-        .child(components::status_badge(state));
-
-    if let Some(attempt) = reconnecting {
-        left = left.child(components::reconnecting_badge(attempt));
-    }
-
-    if let Some(route) = route_pill {
-        let route_agent_id = target.agent_id.clone();
-        left = left.child(
-            div()
-                .id("agent-chat-header-route-pill")
-                .min_w_0()
-                .flex_shrink(1.0)
-                .overflow_hidden()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .h(px(20.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::hairline_rgba())
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
-                .cursor_pointer()
-                .tooltip(components::tooltip_with_shortcut(
-                    "Switch model / Context handoff",
-                    shortcuts::chord("M"),
-                ))
-                .child(
-                    components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, route)
-                        .min_w_0()
-                        .truncate(),
-                )
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.open_route_picker_for(Some(route_agent_id.clone()), cx);
-                })),
-        );
-    }
-
-    let mut right = div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0));
-
-    if nav.show_pop_out {
-        let popout_target = target.clone();
-        right = right.child(
-            div()
-                .id("agent-chat-popout")
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .whitespace_nowrap()
-                .gap(px(5.0))
-                .h(px(24.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .hover(|s| {
-                    s.bg(theme::RAISED)
-                        .border_color(theme::HOVER_EDGE)
-                        .text_color(theme::INK)
-                })
-                .font_family(theme::FONT_SANS)
-                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::BODY)
-                .cursor_pointer()
-                .child(components::icon("external-link", 13.0, theme::BODY))
-                .child("Pop out")
-                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    s.dispatch_agent_action(
-                        popout_target.clone(),
-                        AgentAction::PopOutWindow,
-                        window,
-                        cx,
-                    );
-                })),
-        );
-    }
-
-    let stop_target = target.clone();
-    let header_stop_btn = {
-        let base = div()
-            .id("agent-chat-header-stop")
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .whitespace_nowrap()
-            .gap(px(5.0))
-            .h(px(24.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .bg(theme::PANEL)
-            .border_1()
-            .border_color(theme::CARD_EDGE)
-            .font_family(theme::FONT_SANS)
-            .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::BODY)
-            .cursor_pointer()
-            .child(components::icon(stop_spec.icon, 12.0, theme::BODY))
-            .child(stop_spec.label)
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                s.dispatch_agent_action(stop_target.clone(), stop_spec.action, window, cx);
-            }));
-        if stop_spec.is_resume() {
-            base.hover(|s| {
-                s.bg(theme::RAISED)
-                    .border_color(theme::HOVER_EDGE)
-                    .text_color(theme::INK)
-            })
-        } else {
-            base.hover(|s| s.text_color(theme::DANGER).border_color(theme::DANGER))
+impl RowGroup {
+    fn of(item: &v1::TranscriptItem) -> Self {
+        match item.body {
+            Some(v1::transcript_item::Body::Tool(_)) => Self::Tool,
+            Some(v1::transcript_item::Body::Spawn(_)) => Self::Worker,
+            _ => Self::Turn,
         }
-    };
-    right = right.child(header_stop_btn);
+    }
 
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_none()
-        .w_full()
-        .h(px(header_h))
-        .px(px(if compact { 10.0 } else { 14.0 }))
-        .gap(px(8.0))
-        .bg(theme::NAV)
-        .border_b_1()
-        .border_color(theme::hairline_rgba())
-        .child(left)
-        .child(right)
-        .into_any_element()
+    /// Padding added on top of the list's own `GROUP_GAP`.
+    fn gap_after(self, previous: Option<Self>, turn_gap: f32) -> f32 {
+        match previous {
+            None => 0.0,
+            Some(prev) if prev == self && self != Self::Turn => 0.0,
+            Some(Self::Turn) if self != Self::Turn => 4.0,
+            Some(_) => turn_gap - GROUP_GAP,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -832,8 +549,8 @@ fn render_transcript(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let pad_x = if compact { 12.0 } else { 18.0 };
-    let pad_y = if compact { 8.0 } else { 14.0 };
-    let gap = if compact { 10.0 } else { 14.0 };
+    let pad_y = if compact { 8.0 } else { 20.0 };
+    let turn_gap = if compact { 14.0 } else { TURN_GAP };
 
     let pending_jump = if cx.has_global::<citations::TranscriptCitationUiState>() {
         cx.global_mut::<citations::TranscriptCitationUiState>()
@@ -874,23 +591,11 @@ fn render_transcript(
                 .flex()
                 .justify_center()
                 .px(px(pad_x))
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(CONTENT_MAX_W))
-                        .py(px(if compact { 20.0 } else { 36.0 }))
-                        .px(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(8.0))
-                        .child(components::icon("messages-square", 18.0, theme::TERTIARY))
-                        .child(components::metadata(
-                            theme::size::CONVERSATION + bump,
-                            "No messages in this thread yet — send a prompt below.",
-                        )),
-                )
+                .child(components::empty_state(
+                    "messages-square",
+                    "No messages yet",
+                    "Send a message below to start this conversation.",
+                ))
                 .into_any_element(),
         );
     } else {
@@ -926,7 +631,7 @@ fn render_transcript(
                                     .gap(px(5.0))
                                     .h(px(26.0))
                                     .px(px(10.0))
-                                    .rounded(px(6.0))
+                                    .rounded_full()
                                     .bg(theme::PANEL)
                                     .border_1()
                                     .border_color(theme::CARD_EDGE)
@@ -951,6 +656,7 @@ fn render_transcript(
                     .into_any_element(),
             );
         }
+        let mut previous: Option<RowGroup> = None;
         for (offset, key) in window.visible.iter().enumerate() {
             let Some(item) = session.snapshot.transcript.get(key) else {
                 continue;
@@ -978,10 +684,13 @@ fn render_transcript(
                 || cx
                     .try_global::<citations::TranscriptCitationUiState>()
                     .is_some_and(|s| s.is_highlighted(&target.thread_id, &item_id));
+            let group = RowGroup::of(item);
+            let extra_gap = group.gap_after(previous, turn_gap);
+            previous = Some(group);
             let mut inner = div().w_full().max_w(px(CONTENT_MAX_W)).min_w_0();
             if highlighted {
                 inner = inner
-                    .rounded(px(8.0))
+                    .rounded(px(theme::radius::INPUT))
                     .bg(theme::ACCENT.alpha(0.10))
                     .border_1()
                     .border_color(theme::ACCENT)
@@ -995,7 +704,30 @@ fn render_transcript(
                     .flex()
                     .justify_center()
                     .px(px(pad_x))
+                    .pt(px(extra_gap))
                     .child(inner.child(el))
+                    .into_any_element(),
+            );
+        }
+        if let Some(card) =
+            verification::render_verification_card(session, &target.agent_id, bump, cx)
+        {
+            rows.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .px(px(pad_x))
+                    .pt(px(GROUP_GAP))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(CONTENT_MAX_W))
+                            .min_w_0()
+                            .child(card),
+                    )
                     .into_any_element(),
             );
         }
@@ -1026,7 +758,7 @@ fn render_transcript(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(gap))
+        .gap(px(GROUP_GAP))
         .py(px(pad_y))
         .overflow_hidden()
         .overflow_y_scroll()
@@ -1105,28 +837,35 @@ fn render_transcript_item(
         .filter(|s| !s.is_empty())
         .map_or_else(|| format!("{}-{idx}", target.thread_id), str::to_owned);
     let body = match item.body.as_ref() {
-        Some(v1::transcript_item::Body::Text(seg)) => Some(render_text_item(
+        Some(v1::transcript_item::Body::Text(seg)) => Some(message::render_text_turn(
             session,
-            target,
-            agent,
+            TurnScope {
+                target: Some(target),
+                agent,
+                thread_id: &target.thread_id,
+                window_id,
+            },
             seg,
             &item.citations,
             &item_key,
             &time,
             bump,
-            window_id,
             cx,
         )),
-        Some(v1::transcript_item::Body::Tool(tool)) => Some(render_tool_item(tool, &time, bump)),
+        Some(v1::transcript_item::Body::Tool(tool)) => {
+            Some(rows::render_tool_item(tool, &time, bump))
+        }
         Some(v1::transcript_item::Body::Spawn(notice)) => {
-            Some(render_spawn_item(session, notice, idx, bump, cx))
+            Some(rows::render_spawn_item(session, notice, idx, bump, cx))
         }
-        Some(v1::transcript_item::Body::Approval(notice)) => {
-            Some(render_approval_item(session, notice, &time, idx, bump, cx))
+        Some(v1::transcript_item::Body::Approval(notice)) => Some(rows::render_approval_item(
+            session, notice, &time, idx, bump, cx,
+        )),
+        Some(v1::transcript_item::Body::Marker(notice)) => {
+            Some(rows::render_marker_item(notice, bump))
         }
-        Some(v1::transcript_item::Body::Marker(notice)) => Some(render_marker_item(notice, bump)),
         Some(v1::transcript_item::Body::Evidence(evidence_ref)) => {
-            Some(render_evidence_item(evidence_ref, &time, bump))
+            Some(rows::render_evidence_item(evidence_ref, &time, bump))
         }
         Some(v1::transcript_item::Body::Handoff(notice)) => Some(render_handoff_divider(
             session,
@@ -1140,1579 +879,6 @@ fn render_transcript_item(
         None => None,
     };
     attach_transcript_attachments(session, target, item, &item_key, bump, window_id, cx, body)
-}
-
-pub(crate) enum AuthorIdentity<'a> {
-    Owner,
-    Coordinator(&'a str),
-    Agent { role_key: &'a str, title: &'a str },
-    System(&'a str),
-}
-
-pub(crate) fn resolve_text_author<'a>(
-    session: &'a DesktopSession,
-    target: Option<&'a AgentTarget>,
-    current_agent: Option<&'a v1::Agent>,
-    seg: &'a v1::TextSegment,
-) -> AuthorIdentity<'a> {
-    let label = seg.author_label.as_deref().filter(|s| !s.is_empty());
-    match seg
-        .author_role
-        .and_then(|raw| v1::TranscriptSpeakerRole::try_from(raw).ok())
-    {
-        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner) => AuthorIdentity::Owner,
-        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator) => {
-            AuthorIdentity::Coordinator(label.unwrap_or("Coordinator"))
-        }
-        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent) => {
-            let author_agent = session.agent(&seg.author_id).or(current_agent);
-            AuthorIdentity::Agent {
-                role_key: author_agent.map_or("worker", |a| a.role_key.as_str()),
-                title: label
-                    .or_else(|| author_agent.map(|a| a.title.as_str()))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Agent"),
-            }
-        }
-        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem) => {
-            AuthorIdentity::System(label.unwrap_or("System"))
-        }
-        None => classify_author(session, target, current_agent, &seg.author_id),
-    }
-}
-
-fn classify_author<'a>(
-    session: &'a DesktopSession,
-    target: Option<&'a AgentTarget>,
-    current_agent: Option<&'a v1::Agent>,
-    author_id: &'a str,
-) -> AuthorIdentity<'a> {
-    let principal = session.store.scope().principal_id.as_str();
-    if matches!(author_id, "owner" | "user" | "you")
-        || (!principal.is_empty() && author_id == principal)
-    {
-        return AuthorIdentity::Owner;
-    }
-    if author_id == "system" {
-        return AuthorIdentity::System("System");
-    }
-    if let Some(author_agent) = session.agent(author_id) {
-        if matches!(author_agent.role_key.as_str(), "coordinator" | "root") {
-            let label = if author_agent.title.is_empty() {
-                "Coordinator"
-            } else {
-                author_agent.title.as_str()
-            };
-            return AuthorIdentity::Coordinator(label);
-        }
-        return AuthorIdentity::Agent {
-            role_key: author_agent.role_key.as_str(),
-            title: author_agent.title.as_str(),
-        };
-    }
-    if author_id == "agent-coordinator"
-        || session
-            .coordinator_agent_id()
-            .as_deref()
-            .is_some_and(|root| root == author_id)
-    {
-        return AuthorIdentity::Coordinator("Coordinator");
-    }
-    if author_id.is_empty() || target.is_some_and(|t| author_id == t.agent_id) {
-        return AuthorIdentity::Agent {
-            role_key: current_agent.map_or("worker", |a| a.role_key.as_str()),
-            title: current_agent
-                .map(|a| a.title.as_str())
-                .or_else(|| target.map(|t| t.agent_id.as_str()))
-                .unwrap_or("Agent"),
-        };
-    }
-    AuthorIdentity::Owner
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_text_item(
-    session: &DesktopSession,
-    target: &AgentTarget,
-    current_agent: Option<&v1::Agent>,
-    seg: &v1::TextSegment,
-    item_citations: &[v1::MessageCitation],
-    item_key: &str,
-    time: &str,
-    bump: f32,
-    window_id: Option<WindowId>,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let identity = resolve_text_author(session, Some(target), current_agent, seg);
-    let is_assistant = !matches!(identity, AuthorIdentity::Owner);
-    let (avatar, author_name, author_color, body_color) = match identity {
-        AuthorIdentity::Owner => (
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(MESSAGE_AVATAR_SIZE))
-                .rounded_full()
-                .bg(theme::RAISED)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .font_family(theme::FONT_SANS)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::INK)
-                .child("JD"),
-            "You".to_owned(),
-            theme::INK,
-            theme::INK,
-        ),
-        AuthorIdentity::Coordinator(name) => (
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(MESSAGE_AVATAR_SIZE))
-                .rounded_full()
-                .bg(theme::STATUS_PURPLE)
-                .border_1()
-                .border_color(theme::ACCENT.alpha(0.35))
-                .child(components::icon("orbit", 15.0, theme::ACCENT)),
-            name.to_owned(),
-            theme::ACCENT,
-            theme::BODY,
-        ),
-        AuthorIdentity::Agent { role_key, title } => (
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(MESSAGE_AVATAR_SIZE))
-                .rounded(px(7.0))
-                .bg(theme::TILE)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .child(components::icon(
-                    theme::role_icon_name(role_key),
-                    14.0,
-                    theme::BODY,
-                )),
-            title.to_owned(),
-            theme::INK,
-            theme::BODY,
-        ),
-        AuthorIdentity::System(name) => (
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(MESSAGE_AVATAR_SIZE))
-                .rounded(px(7.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::hairline_rgba())
-                .child(components::icon("info", 13.0, theme::MUTED)),
-            name.to_owned(),
-            theme::MUTED,
-            theme::MUTED,
-        ),
-    };
-
-    let mut header_left = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .min_w_0()
-        .gap(px(8.0))
-        .child(
-            components::text(theme::size::CHROME + bump, author_color, author_name)
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate(),
-        );
-    if !time.is_empty() {
-        header_left = header_left.child(
-            components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::TERTIARY,
-                time.to_owned(),
-            )
-            .flex_none(),
-        );
-    }
-
-    let show_quote_pill = is_assistant
-        && cx
-            .try_global::<selectable_text::AssistantSelectionState>()
-            .and_then(|s| s.active.as_ref())
-            .is_some_and(|a| {
-                a.thread_id == target.thread_id
-                    && a.source_item_id == item_key
-                    && a.selected_range().is_some()
-            });
-    let quote_pill = show_quote_pill.then(|| {
-        selectable_text::render_floating_quote_pill(
-            SharedString::from(format!("quote-pill-{}-{item_key}", target.thread_id)),
-            Some(QUOTE_SHORTCUT_HINT),
-            move |_, window, cx| {
-                quote_active_assistant_selection(window, cx);
-            },
-        )
-    });
-
-    let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .gap(px(8.0))
-        .child(header_left)
-        .children(quote_pill);
-
-    let citation_cards =
-        citations::render_message_citations(&target.thread_id, item_key, item_citations, cx);
-
-    let message_key = format!("{}:{}:{}", target.thread_id, seg.author_id, item_key);
-    let body_element = if is_assistant {
-        rich_text::render_selectable_assistant_body_for_target(
-            session,
-            Some(target),
-            &message_key,
-            &target.thread_id,
-            item_key,
-            &seg.text,
-            body_color,
-            bump,
-            window_id,
-            cx,
-        )
-    } else {
-        rich_text::render_rich_message_body_for_target(
-            session,
-            Some(target),
-            &message_key,
-            &seg.text,
-            body_color,
-            bump,
-            window_id,
-            cx,
-        )
-    };
-
-    div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(10.0))
-        .child(avatar)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .gap(px(4.0))
-                .child(header)
-                .children(citation_cards)
-                .child(body_element),
-        )
-        .into_any_element()
-}
-
-fn tool_icon_name(tool_key: &str) -> &'static str {
-    let key = tool_key.to_ascii_lowercase();
-    if key.contains("file") || key.contains("diff") || key.contains("patch") || key.contains("edit")
-    {
-        "file-code"
-    } else if key.contains("command")
-        || key.contains("shell")
-        || key.contains("bash")
-        || key.contains("exec")
-        || key.contains("code")
-        || key.contains("test")
-    {
-        "code-xml"
-    } else {
-        "wrench"
-    }
-}
-
-fn tool_outcome_badge(
-    outcome: Option<i32>,
-) -> (&'static str, &'static str, theme::Token, theme::Token) {
-    match outcome.and_then(|raw| v1::ToolOutcome::try_from(raw).ok()) {
-        Some(v1::ToolOutcome::Succeeded) => (
-            "circle-check",
-            "Succeeded",
-            AgentState::Running.color(),
-            theme::STATUS_POSITIVE,
-        ),
-        Some(v1::ToolOutcome::Failed) => (
-            "circle-x",
-            "Failed",
-            AgentState::Failed.color(),
-            theme::STATUS_RED,
-        ),
-        Some(v1::ToolOutcome::Ambiguous) => (
-            "triangle",
-            "Ambiguous",
-            AgentState::NeedsYou.color(),
-            theme::STATUS_WARN,
-        ),
-        Some(v1::ToolOutcome::Pending) | None => (
-            "loader",
-            "Pending",
-            AgentState::Running.color(),
-            theme::RAISED,
-        ),
-    }
-}
-
-pub(crate) fn render_tool_item(tool: &v1::ToolSummary, time: &str, bump: f32) -> AnyElement {
-    let icon_name = tool_icon_name(&tool.tool_key);
-    let (status_icon, status_label, status_color, status_bg) = tool_outcome_badge(tool.outcome);
-    let summary = if tool.summary.is_empty() {
-        tool.tool_key.clone()
-    } else {
-        tool.summary.clone()
-    };
-
-    let mut right = div()
-        .flex_none()
-        .h(px(20.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0));
-    if !time.is_empty() {
-        right = right.child(
-            components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::TERTIARY,
-                time.to_owned(),
-            )
-            .flex_none()
-            .whitespace_nowrap(),
-        );
-    }
-    right = right.child(
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .whitespace_nowrap()
-            .gap(px(4.0))
-            .h(px(20.0))
-            .px(px(6.0))
-            .rounded(px(5.0))
-            .bg(status_bg)
-            .font_family(theme::FONT_SANS)
-            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(status_color)
-            .child(components::icon(status_icon, 11.5, status_color))
-            .child(status_label),
-    );
-
-    let mut left = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap(px(8.0))
-        .overflow_hidden();
-
-    let summary_text = div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .line_height(px(20.0 + bump))
-        .text_color(theme::BODY)
-        .child(summary);
-
-    if !tool.tool_key.is_empty() {
-        let tool_badge = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_none()
-            .whitespace_nowrap()
-            .gap(px(5.0))
-            .h(px(20.0))
-            .px(px(6.0))
-            .rounded(px(5.0))
-            .bg(theme::RAISED)
-            .child(components::icon(icon_name, 12.5, theme::MUTED))
-            .child(
-                components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    tool.tool_key.clone(),
-                )
-                .whitespace_nowrap(),
-            );
-        left = left.child(tool_badge);
-        if tool.summary != tool.tool_key && !tool.summary.is_empty() {
-            left = left.child(summary_text);
-        }
-    } else {
-        left = left
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(20.0))
-                    .flex()
-                    .items_center()
-                    .child(components::icon(icon_name, 13.5, theme::MUTED)),
-            )
-            .child(summary_text);
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::hairline_rgba())
-        .child(left)
-        .child(right)
-        .into_any_element()
-}
-
-fn render_spawn_item(
-    session: &DesktopSession,
-    notice: &v1::SpawnNotice,
-    idx: usize,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let live_child = session.agent(&notice.child_agent_id);
-    let title = if !notice.title.is_empty() {
-        notice.title.clone()
-    } else if let Some(child) = live_child {
-        child.title.clone()
-    } else {
-        notice.child_agent_id.clone()
-    };
-    let role_key = if !notice.role_key.is_empty() {
-        notice.role_key.as_str()
-    } else {
-        live_child.map_or("worker", |a| a.role_key.as_str())
-    };
-    let child_id = notice.child_agent_id.clone();
-
-    let mut right = div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0));
-    if let Some(state) = live_child.and_then(DesktopSession::agent_state) {
-        right = right.child(components::status_badge(state));
-    }
-    right = right.child(components::icon("chevron-right", 14.0, theme::TERTIARY));
-
-    div()
-        .id(SharedString::from(format!(
-            "agent-chat-spawn-{idx}-{}",
-            notice.child_agent_id
-        )))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::hairline_rgba())
-        .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
-        .cursor_pointer()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .overflow_hidden()
-                .child(components::role_tile(role_key))
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::TERTIARY, "Spawned")
-                        .flex_none(),
-                )
-                .child(
-                    components::text(theme::size::CHROME + bump, theme::INK, title)
-                        .font_weight(FontWeight::MEDIUM)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        )
-        .child(right)
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            let _ = s.open_agent_inline_by_id(&child_id, cx);
-        }))
-        .into_any_element()
-}
-
-pub(crate) fn render_approval_item(
-    session: &DesktopSession,
-    notice: &v1::ApprovalNotice,
-    time: &str,
-    idx: usize,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let summary = if notice.summary.is_empty() {
-        notice.request_id.clone()
-    } else {
-        notice.summary.clone()
-    };
-    let is_open = session
-        .snapshot
-        .requests
-        .get(&notice.request_id)
-        .is_some_and(|r| r.resolution.is_none());
-
-    let mut right = div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0));
-    if !time.is_empty() {
-        right = right.child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            time.to_owned(),
-        ));
-    }
-    if is_open {
-        right = right.child(
-            components::secondary_button(
-                SharedString::from(format!("agent-chat-approval-{idx}")),
-                "Review",
-            )
-            .h(px(22.0))
-            .px(px(8.0))
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx))),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::hairline_rgba())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .overflow_hidden()
-                .child(components::icon(
-                    "shield-check",
-                    14.0,
-                    AgentState::NeedsYou.color(),
-                ))
-                .child(
-                    components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        AgentState::NeedsYou.color(),
-                        "Approval",
-                    )
-                    .font_weight(FontWeight::MEDIUM)
-                    .flex_none(),
-                )
-                .child(
-                    components::text(theme::size::CHROME + bump, theme::BODY, summary)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        )
-        .child(right)
-        .into_any_element()
-}
-
-pub(crate) fn render_marker_item(notice: &v1::MarkerNotice, bump: f32) -> AnyElement {
-    if akort_proto::is_context_cleared_marker(notice) {
-        return delivery::render_context_cleared_divider(notice).into_any_element();
-    }
-    let label = if notice.label.is_empty() {
-        notice.marker_id.clone()
-    } else {
-        notice.label.clone()
-    };
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .min_w_0()
-        .gap(px(8.0))
-        .py(px(2.0))
-        .child(div().flex_1().h(px(1.0)).bg(theme::hairline_rgba()))
-        .child(
-            components::mono(theme::size::MONO_COUNTER + bump, theme::TERTIARY, label)
-                .min_w_0()
-                .truncate(),
-        )
-        .child(div().flex_1().h(px(1.0)).bg(theme::hairline_rgba()))
-        .into_any_element()
-}
-
-pub(crate) fn render_evidence_item(evidence_ref: &v1::Ref, time: &str, bump: f32) -> AnyElement {
-    let label = if evidence_ref.kind.is_empty() {
-        evidence_ref.id.clone()
-    } else if evidence_ref.id.is_empty() {
-        evidence_ref.kind.clone()
-    } else {
-        format!("{} · {}", evidence_ref.kind, evidence_ref.id)
-    };
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::hairline_rgba())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .overflow_hidden()
-                .child(components::icon("file-text", 13.5, theme::MUTED))
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, "Evidence")
-                        .font_weight(FontWeight::MEDIUM)
-                        .flex_none(),
-                )
-                .child(
-                    components::mono(theme::size::MONO_COUNTER + bump, theme::BODY, label)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        );
-    if !time.is_empty() {
-        row = row.child(
-            components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::TERTIARY,
-                time.to_owned(),
-            )
-            .flex_none(),
-        );
-    }
-    row.into_any_element()
-}
-
-pub(crate) fn handoff_reason_label(reason: Option<i32>) -> &'static str {
-    match reason.and_then(|raw| v1::HandoffReason::try_from(raw).ok()) {
-        Some(v1::HandoffReason::Manual) => "Manual",
-        Some(v1::HandoffReason::Quota) => "Auto · quota",
-        Some(v1::HandoffReason::Outage) => "Auto · outage",
-        Some(v1::HandoffReason::Failback) => "Switch back",
-        None => "Manual",
-    }
-}
-
-pub(crate) fn handoff_cache_impact_label(impact: Option<i32>) -> &'static str {
-    match impact.and_then(|raw| v1::CacheImpact::try_from(raw).ok()) {
-        Some(v1::CacheImpact::Warm) => "Warm cache preserved",
-        Some(v1::CacheImpact::Partial) => "Partial cache rebuild",
-        Some(v1::CacheImpact::Cold) => "Prompt cache rebuilt on new provider",
-        None => "Prompt cache impact unavailable",
-    }
-}
-
-fn format_compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000 {
-        format!("{:.1}k tok", tokens as f64 / 1_000.0)
-    } else {
-        format!("{tokens} tok")
-    }
-}
-
-pub(crate) fn format_handoff_carried_line(notice: &v1::HandoffNotice) -> String {
-    let policy = notice
-        .context_policy
-        .and_then(|raw| v1::ContextPolicy::try_from(raw).ok())
-        .unwrap_or(v1::ContextPolicy::Compact);
-    match policy {
-        v1::ContextPolicy::Keep => match notice.summary_stats.as_ref() {
-            Some(stats) if stats.tokens_after > 0 => format!(
-                "Full context · {} retained",
-                format_compact_tokens(stats.tokens_after)
-            ),
-            _ => "Full context requested".to_owned(),
-        },
-        v1::ContextPolicy::Compact => match notice.summary_stats.as_ref() {
-            Some(stats) if stats.turns_compacted > 0 && stats.tokens_before > 0 => {
-                let unit = if stats.turns_compacted == 1 {
-                    "turn"
-                } else {
-                    "turns"
-                };
-                format!(
-                    "Smart summary · {} {unit} compacted · {} → {}",
-                    stats.turns_compacted,
-                    format_compact_tokens(stats.tokens_before),
-                    format_compact_tokens(stats.tokens_after),
-                )
-            }
-            Some(stats) if stats.turns_compacted > 0 => {
-                let unit = if stats.turns_compacted == 1 {
-                    "turn"
-                } else {
-                    "turns"
-                };
-                format!("Smart summary · {} {unit} compacted", stats.turns_compacted)
-            }
-            Some(stats) if stats.tokens_after > 0 => format!(
-                "Smart summary · {} retained",
-                format_compact_tokens(stats.tokens_after)
-            ),
-            _ => "Smart summary requested".to_owned(),
-        },
-        v1::ContextPolicy::Fresh => match notice.summary_stats.as_ref() {
-            Some(_) => "Fresh start · clean context".to_owned(),
-            None => "Fresh start requested".to_owned(),
-        },
-    }
-}
-
-fn handoff_model_label(
-    snapshot: &StoreSnapshot,
-    route: Option<&v1::RouteTarget>,
-) -> Option<String> {
-    route.and_then(|r| {
-        let model_id = format!("{}/{}", r.harness_key, r.model_key);
-        snapshot
-            .models
-            .get(&model_id)
-            .or_else(|| {
-                snapshot
-                    .models
-                    .values()
-                    .find(|m| m.harness_key == r.harness_key && m.model_key == r.model_key)
-            })
-            .map(|m| m.label.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!r.model_key.is_empty()).then(|| model_display(&r.model_key)))
-            .or_else(|| (!r.harness_key.is_empty()).then(|| harness_display(&r.harness_key)))
-    })
-}
-
-fn handoff_account_label(snapshot: &StoreSnapshot, account_key: &str) -> Option<String> {
-    if account_key.is_empty() {
-        return None;
-    }
-    Some(
-        snapshot
-            .accounts
-            .get(account_key)
-            .map(|a| a.label.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| account_key.to_owned()),
-    )
-}
-
-fn short_handoff_model_label(label: &str) -> String {
-    let trimmed = label
-        .strip_prefix("Codex · ")
-        .or_else(|| label.strip_prefix("Claude "))
-        .unwrap_or(label)
-        .trim();
-    match trimmed {
-        "Qwen4-35B-A3B" => "Qwen4-35B".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-fn format_handoff_endpoint(
-    snapshot: &StoreSnapshot,
-    route: Option<&v1::RouteTarget>,
-    account_key: &str,
-) -> String {
-    let model = handoff_model_label(snapshot, route);
-    let account = handoff_account_label(snapshot, account_key);
-    match (model, account) {
-        (Some(m), Some(a)) => format!("{m} ({a})"),
-        (Some(m), None) => m,
-        (None, Some(a)) => a,
-        (None, None) => "Default route".to_owned(),
-    }
-}
-
-pub(crate) fn format_handoff_route_detail(
-    snapshot: &StoreSnapshot,
-    notice: &v1::HandoffNotice,
-    time: &str,
-) -> String {
-    let from = format_handoff_endpoint(
-        snapshot,
-        notice.from_route.as_ref(),
-        &notice.from_account_key,
-    );
-    let to = format_handoff_endpoint(snapshot, notice.to_route.as_ref(), &notice.to_account_key);
-    let reason = handoff_reason_label(notice.reason);
-    if time.is_empty() {
-        format!("{from} → {to} · {reason}")
-    } else {
-        format!("{from} → {to} · {reason} · {time}")
-    }
-}
-
-pub(crate) fn format_handoff_headline(
-    snapshot: &StoreSnapshot,
-    notice: &v1::HandoffNotice,
-    time: &str,
-) -> String {
-    format!(
-        "Context handoff · {}",
-        format_handoff_route_detail(snapshot, notice, time)
-    )
-}
-
-pub(crate) fn format_handoff_concise_headline(
-    snapshot: &StoreSnapshot,
-    notice: &v1::HandoffNotice,
-) -> String {
-    let same_model = match (notice.from_route.as_ref(), notice.to_route.as_ref()) {
-        (Some(from), Some(to)) if !from.model_key.is_empty() && !to.model_key.is_empty() => {
-            from.model_key == to.model_key && from.harness_key == to.harness_key
-        }
-        _ => false,
-    };
-    let from_account = handoff_account_label(snapshot, &notice.from_account_key);
-    let to_account = handoff_account_label(snapshot, &notice.to_account_key);
-    if same_model
-        && let (Some(from_acc), Some(to_acc)) = (from_account.as_deref(), to_account.as_deref())
-        && from_acc != to_acc
-    {
-        return format!("Context handoff · {from_acc} → {to_acc}");
-    }
-    let from_model = handoff_model_label(snapshot, notice.from_route.as_ref())
-        .map(|label| short_handoff_model_label(&label));
-    let to_model = handoff_model_label(snapshot, notice.to_route.as_ref())
-        .map(|label| short_handoff_model_label(&label));
-    let from = from_model
-        .or(from_account)
-        .unwrap_or_else(|| "Default".to_owned());
-    let to = to_model
-        .or(to_account)
-        .unwrap_or_else(|| "Default".to_owned());
-    format!("Context handoff · {from} → {to}")
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_handoff_divider(
-    session: &DesktopSession,
-    agent_id: &str,
-    item_key: &str,
-    notice: &v1::HandoffNotice,
-    time: &str,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    render_handoff_divider_inner(session, agent_id, item_key, notice, time, bump, false, cx)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_handoff_divider_concise(
-    session: &DesktopSession,
-    agent_id: &str,
-    item_key: &str,
-    notice: &v1::HandoffNotice,
-    time: &str,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    render_handoff_divider_inner(session, agent_id, item_key, notice, time, bump, true, cx)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_handoff_divider_inner(
-    session: &DesktopSession,
-    agent_id: &str,
-    item_key: &str,
-    notice: &v1::HandoffNotice,
-    time: &str,
-    bump: f32,
-    concise: bool,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let headline = if concise {
-        format_handoff_concise_headline(&session.snapshot, notice)
-    } else {
-        format_handoff_headline(&session.snapshot, notice, time)
-    };
-    let default_open = session.route_picker_open;
-    let expanded = handoff_disclosure_expanded(item_key, default_open, cx);
-    let route_view = resolve_agent_route_view(&session.snapshot, agent_id);
-    let is_failback = notice.reason == Some(v1::HandoffReason::Failback as i32);
-    let show_switch_back = route_view.can_switch_back && !is_failback;
-
-    let toggle_key = item_key.to_owned();
-    let failback_agent = agent_id.to_owned();
-
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .min_w_0()
-        .gap(px(6.0))
-        .py(px(2.0))
-        .child(
-            div()
-                .w(px(14.0))
-                .flex_none()
-                .h(px(1.0))
-                .bg(theme::hairline_rgba()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .overflow_hidden()
-                .child(components::icon("arrow-left-right", 12.0, theme::ACCENT))
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, headline)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        )
-        .child(
-            div()
-                .w(px(14.0))
-                .flex_none()
-                .h(px(1.0))
-                .bg(theme::hairline_rgba()),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("handoff-details-{item_key}")))
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(3.0))
-                .h(px(20.0))
-                .px(px(6.0))
-                .rounded(px(5.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::hairline_rgba())
-                .hover(|s| {
-                    s.bg(theme::RAISED)
-                        .border_color(theme::HOVER_EDGE)
-                        .text_color(theme::INK)
-                })
-                .font_family(theme::FONT_SANS)
-                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                .text_color(theme::MUTED)
-                .cursor_pointer()
-                .child("Details")
-                .child(components::icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    11.0,
-                    theme::TERTIARY,
-                ))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    toggle_handoff_disclosure(&toggle_key, default_open, cx);
-                    cx.notify();
-                })),
-        );
-
-    if show_switch_back {
-        row = row.child(
-            components::secondary_button(
-                SharedString::from(format!("handoff-switch-back-{item_key}")),
-                "Switch back",
-            )
-            .h(px(20.0))
-            .px(px(7.0))
-            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                s.failback_agent(&failback_agent, cx);
-            })),
-        );
-    }
-
-    if !expanded {
-        return row.into_any_element();
-    }
-
-    let carried = format_handoff_carried_line(notice);
-    let cache_impact = handoff_cache_impact_label(notice.cache_impact);
-
-    let mut details_card = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .gap(px(3.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(7.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::hairline_rgba());
-
-    if concise {
-        let route_detail = format_handoff_route_detail(&session.snapshot, notice, time);
-        details_card = details_card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .min_w_0()
-                .child(
-                    components::text(theme::size::TRAY_LABEL + bump, theme::TERTIARY, "Route:")
-                        .font_weight(FontWeight::MEDIUM)
-                        .flex_none(),
-                )
-                .child(
-                    components::text(theme::size::TRAY_LABEL + bump, theme::BODY, route_detail)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        );
-    }
-
-    details_card = details_card
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .min_w_0()
-                .child(
-                    components::text(theme::size::TRAY_LABEL + bump, theme::TERTIARY, "Carried:")
-                        .font_weight(FontWeight::MEDIUM)
-                        .flex_none(),
-                )
-                .child(
-                    components::text(theme::size::TRAY_LABEL + bump, theme::BODY, carried)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .min_w_0()
-                .child(
-                    components::text(
-                        theme::size::TRAY_LABEL + bump,
-                        theme::TERTIARY,
-                        "Cache impact:",
-                    )
-                    .font_weight(FontWeight::MEDIUM)
-                    .flex_none(),
-                )
-                .child(
-                    components::text(theme::size::TRAY_LABEL + bump, theme::MUTED, cache_impact)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .gap(px(4.0))
-        .child(row)
-        .child(details_card)
-        .into_any_element()
-}
-
-fn render_queue_strip(
-    session: &DesktopSession,
-    target: &AgentTarget,
-    entries: &[QueueEntry],
-    compact: bool,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .gap(px(4.0))
-        .px(px(10.0))
-        .py(px(if compact { 6.0 } else { 8.0 }))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::hairline_rgba())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(components::icon(
-                    "list-ordered",
-                    12.0,
-                    AgentState::Queued.color(),
-                ))
-                .child(
-                    components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        AgentState::Queued.color(),
-                        format!("{} queued", entries.len()),
-                    )
-                    .font_weight(FontWeight::MEDIUM),
-                ),
-        );
-
-    let mut rows = div()
-        .id("agent-chat-queue-list")
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .max_h(px(if compact { 68.0 } else { 112.0 }))
-        .overflow_hidden()
-        .overflow_y_scroll()
-        .gap(px(4.0));
-
-    for (idx, entry) in entries.iter().enumerate() {
-        let base_label = entry
-            .text
-            .clone()
-            .unwrap_or_else(|| format!("Queued prompt #{}", idx + 1));
-        let label = if entry.tentative {
-            format!("{base_label} · sending")
-        } else if entry.held {
-            format!("{base_label} · held")
-        } else {
-            base_label
-        };
-
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .min_w_0()
-            .gap(px(8.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .bg(theme::RAISED)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .child(
-                        components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            AgentState::Queued.color(),
-                            format!("{}", idx + 1),
-                        )
-                        .flex_none(),
-                    )
-                    .child(
-                        components::text(
-                            theme::size::CHROME_SMALL + bump,
-                            if entry.held || entry.tentative {
-                                theme::MUTED
-                            } else {
-                                theme::BODY
-                            },
-                            label,
-                        )
-                        .min_w_0()
-                        .truncate(),
-                    ),
-            );
-
-        if !entry.tentative {
-            let hold_id = entry.item_id.clone();
-            let next_held = !entry.held;
-            let hold_store = session.store.clone();
-            let hold_rt = session.rt.clone();
-            let steer_target = target.clone();
-            let steer_item_id = entry.item_id.clone();
-            let rm_id = entry.item_id.clone();
-            let rm_store = session.store.clone();
-            let rm_rt = session.rt.clone();
-            let rm_thread_id = target.thread_id.clone();
-            let rm_text = entry
-                .text
-                .clone()
-                .unwrap_or_else(|| format!("Queued prompt #{}", idx + 1));
-
-            row = row.child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        components::secondary_button(
-                            SharedString::from(format!("agent-chat-q-hold-{idx}")),
-                            if entry.held { "Release" } else { "Hold" },
-                        )
-                        .h(px(20.0))
-                        .px(px(6.0))
-                        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                        .on_click(cx.listener(
-                            move |_, _: &ClickEvent, _, _| {
-                                let rpc =
-                                    hold_store.edit_queue(&hold_id, QueueEdit::SetHeld(next_held));
-                                hold_rt.spawn(rpc);
-                            },
-                        )),
-                    )
-                    .child(
-                        components::secondary_button(
-                            SharedString::from(format!("agent-chat-q-steer-{idx}")),
-                            "Steer now",
-                        )
-                        .h(px(20.0))
-                        .px(px(6.0))
-                        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                        .on_click(cx.listener(
-                            move |s, _: &ClickEvent, _, cx| {
-                                s.steer_queue_item(&steer_target, &steer_item_id, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("agent-chat-q-rm-{idx}")))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(20.0))
-                            .rounded(px(5.0))
-                            .bg(theme::PANEL)
-                            .border_1()
-                            .border_color(theme::CARD_EDGE)
-                            .hover(|s| s.border_color(theme::DANGER))
-                            .cursor_pointer()
-                            .child(components::icon("x", 11.0, theme::MUTED))
-                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                                let rpc = rm_store.edit_queue(&rm_id, QueueEdit::Remove);
-                                rm_rt.spawn(rpc);
-                                s.push_undo_toast(
-                                    "Removed queued prompt",
-                                    "Undo",
-                                    ToastUndoAction::RestoreQueueItem {
-                                        thread_id: rm_thread_id.clone(),
-                                        text: rm_text.clone(),
-                                    },
-                                    cx,
-                                );
-                            })),
-                    ),
-            );
-        }
-
-        rows = rows.child(row);
-    }
-
-    list = list.child(rows);
-    list.into_any_element()
-}
-
-fn render_status_banner(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Option<AnyElement> {
-    if let Some(error) = session.last_error.as_ref() {
-        return Some(
-            div()
-                .id("agent-chat-error-banner")
-                .flex()
-                .flex_row()
-                .items_start()
-                .justify_between()
-                .w_full()
-                .min_w_0()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(theme::STATUS_RED)
-                .border_1()
-                .border_color(theme::DANGER.alpha(0.45))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(8.0))
-                        .child(div().flex_none().pt(px(1.0)).child(components::icon(
-                            "circle-x",
-                            14.0,
-                            theme::DANGER,
-                        )))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                                .line_height(px(17.0 + bump))
-                                .text_color(theme::INK)
-                                .child(error.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("agent-chat-error-dismiss")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(theme::RAISED))
-                        .cursor_pointer()
-                        .child(components::icon("x", 12.0, theme::MUTED))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.last_error = None;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        );
-    }
-
-    if let Some(notice) = session.status_notice.as_ref() {
-        return Some(
-            div()
-                .id("agent-chat-notice-banner")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .min_w_0()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::hairline_rgba())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(components::icon("info", 13.0, theme::ACCENT))
-                        .child(
-                            components::text(
-                                theme::size::CHROME_SMALL + bump,
-                                theme::BODY,
-                                notice.clone(),
-                            )
-                            .min_w_0()
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("agent-chat-notice-dismiss")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(theme::RAISED))
-                        .cursor_pointer()
-                        .child(components::icon("x", 12.0, theme::MUTED))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.clear_status_notice(cx);
-                        })),
-                )
-                .into_any_element(),
-        );
-    }
-
-    None
-}
-
-fn agent_route_pill_in_snapshot(
-    snapshot: &StoreSnapshot,
-    agent: Option<&v1::Agent>,
-    agent_id: &str,
-    mission_id: &str,
-) -> Option<String> {
-    let pin = agent
-        .and_then(|a| a.pin_ref.as_ref())
-        .and_then(|r| snapshot.pins.get(&r.id))
-        .or_else(|| snapshot.pins.get(agent_id))
-        .or_else(|| snapshot.pins.values().find(|p| p.agent_id == agent_id));
-
-    if let Some(pin) = pin {
-        return format_route_and_account(snapshot, pin.route.as_ref(), &pin.account_key);
-    }
-
-    if let Some(event) = snapshot
-        .route_events
-        .values()
-        .filter(|e| e.agent_id == agent_id)
-        .max_by_key(|e| e.pin_generation)
-    {
-        return format_route_and_account(snapshot, event.to_route.as_ref(), &event.to_account_key);
-    }
-
-    let role_key = agent.map(|a| a.role_key.as_str()).unwrap_or("");
-    let policy = snapshot
-        .policies
-        .values()
-        .find(|p| matches!(&p.scope, Some(v1::fallback_policy::Scope::MissionId(m)) if m == mission_id))
-        .or_else(|| {
-            snapshot
-                .policies
-                .values()
-                .find(|p| matches!(&p.scope, Some(v1::fallback_policy::Scope::RoleKey(r)) if r == role_key))
-        });
-
-    policy.and_then(|p| format_route_and_account(snapshot, p.primary.as_ref(), ""))
-}
-
-fn format_route_and_account(
-    snapshot: &StoreSnapshot,
-    route: Option<&v1::RouteTarget>,
-    account_key: &str,
-) -> Option<String> {
-    let model = route.and_then(|r| {
-        if !r.model_key.is_empty() {
-            Some(model_display(&r.model_key))
-        } else if !r.harness_key.is_empty() {
-            Some(harness_display(&r.harness_key))
-        } else {
-            None
-        }
-    });
-    let account = if account_key.is_empty() {
-        None
-    } else {
-        Some(
-            snapshot
-                .accounts
-                .get(account_key)
-                .map(|a| a.label.clone())
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| account_key.to_owned()),
-        )
-    };
-    match (model, account) {
-        (Some(m), Some(a)) => Some(format!("{m} · {a}")),
-        (Some(m), None) => Some(m),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
-}
-
-fn model_display(key: &str) -> String {
-    match key {
-        "claude-opus" => "Claude Opus".to_owned(),
-        "claude-sonnet" => "Claude Sonnet".to_owned(),
-        "gpt-5" => "GPT-5".to_owned(),
-        "neon" => "Neon".to_owned(),
-        "qwen4-35b-a3b" => "Qwen4-35B".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-fn harness_display(key: &str) -> String {
-    match key {
-        "claude" => "Claude".to_owned(),
-        "codex" => "Codex".to_owned(),
-        "antigravity" => "Antigravity".to_owned(),
-        "opencode" => "OpenCode".to_owned(),
-        "local-v1" => "Local /v1".to_owned(),
-        other => other.to_owned(),
-    }
 }
 
 pub(crate) fn format_timestamp(ts: Option<(i64, i32)>) -> String {
@@ -2729,6 +895,8 @@ pub(crate) fn format_timestamp(ts: Option<(i64, i32)>) -> String {
 mod tests {
     use gpui::AssetSource;
 
+    use super::handoff::*;
+    use super::header::*;
     use super::*;
     use crate::views::agent_chat::input::{focus_handle_for_test, tracked_composer_count_for_test};
 
@@ -3242,11 +1410,11 @@ mod tests {
             timing: crate::session::HandoffTiming::AfterCurrentTurn,
         };
         assert_eq!(
-            input::format_staged_handoff_pill_summary(&staged, false),
+            input::staged::format_staged_handoff_pill_summary(&staged, false),
             "Next message → Claude Opus · Max · Smart summary"
         );
         assert_eq!(
-            input::format_staged_handoff_pill_summary(&staged, true),
+            input::staged::format_staged_handoff_pill_summary(&staged, true),
             "Queued for next turn → Claude Opus · Max · Smart summary"
         );
 
