@@ -82,6 +82,11 @@ impl<B: RegionBody> Render for Region<B> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let body = &self.body;
+        self.session
+            .update(cx, |session, cx| body.prepare(session, cx));
+        // Taken before the draw, so a change made by the draw itself still differs from it.
+        self.renew_key(cx);
+        let body = &self.body;
         let content = self.session.update(cx, |session, cx| {
             let layout = layout_for(
                 session,
@@ -90,8 +95,6 @@ impl<B: RegionBody> Render for Region<B> {
             );
             body.render(session, &layout, cx)
         });
-        // Drawing can start an icon load, which a key may record.
-        self.renew_key(cx);
         div().relative().size_full().child(content)
     }
 }

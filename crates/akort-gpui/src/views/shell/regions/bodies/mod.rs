@@ -24,6 +24,9 @@ pub(crate) trait RegionBody: 'static {
 
     fn key(&self, session: &DesktopSession, cx: &App) -> Self::Key;
 
+    /// Starts what the next `render` needs, such as an icon load, before the key records it.
+    fn prepare(&self, _: &DesktopSession, _: &mut Context<DesktopSession>) {}
+
     fn render(
         &self,
         session: &DesktopSession,
