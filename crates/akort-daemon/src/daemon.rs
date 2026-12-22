@@ -56,6 +56,7 @@ pub struct DaemonConfig {
 }
 
 mod instance;
+mod pinned;
 pub use instance::{DaemonInstance, instance_gone};
 
 impl DaemonConfig {
@@ -1370,18 +1371,6 @@ impl Command for v1::SetAccountStatusRequest {
     }
 }
 
-/// The read viewer for `actor`, resolving an agent's effective role class and allowlist from `sql`.
-fn read_viewer<'a>(sql: &rusqlite::Connection, actor: &'a Actor) -> authz::Viewer<'a> {
-    let (role, allow) = match &actor.kind {
-        ActorKind::Agent { role_key, .. } => (
-            authz::effective_role_class(sql, role_key),
-            authz::role_allowlist(sql, role_key),
-        ),
-        _ => (None, None),
-    };
-    authz::Viewer::new(actor, role, allow)
-}
-
 /// Normalizes `target`'s node selector (`node_id` / `entity_id`, which must agree) in place and
 /// returns the `ReadScope::Browser` bound to exactly that selector, so authz and query never diverge.
 pub(crate) fn canonical_browser_read_scope(target: &mut v1::Target) -> Result<ReadScope, Status> {
@@ -2277,44 +2266,6 @@ impl AkortDaemon {
         read(&self.store.state.read())
     }
 
-    pub async fn read_authorized<R: Send + 'static>(
-        &self,
-        actor: &Actor,
-        scope: ReadScope,
-        read: impl FnOnce(&DaemonState) -> R + Send + 'static,
-    ) -> Result<R, Status> {
-        self.read_visible(actor, scope, move |state, _| read(state))
-            .await
-    }
-
-    /// `read_authorized` that also hands the read the caller's effective caps for row visibility.
-    pub async fn read_visible<R: Send + 'static>(
-        &self,
-        actor: &Actor,
-        scope: ReadScope,
-        read: impl FnOnce(&DaemonState, &authz::Viewer<'_>) -> R + Send + 'static,
-    ) -> Result<R, Status> {
-        self.verify_actor_active(actor).await?;
-        let (role, allow) = match &actor.kind {
-            ActorKind::Agent { role_key, .. } => {
-                let role_key = role_key.clone();
-                self.store
-                    .read_sql(move |conn| {
-                        Ok((
-                            authz::effective_role_class(conn, &role_key),
-                            authz::role_allowlist(conn, &role_key),
-                        ))
-                    })
-                    .await?
-            }
-            _ => (None, None),
-        };
-        let viewer = authz::Viewer::new(actor, role, allow);
-        let state = self.store.state.read();
-        authz::authorize_read(&state, &viewer, &scope)?;
-        Ok(read(&state, &viewer))
-    }
-
     /// Authorizes `scope` against the projection, then runs `read` on the ledger reader.
     pub async fn read_sql_authorized<R: Send + 'static>(
         &self,
@@ -2324,36 +2275,6 @@ impl AkortDaemon {
     ) -> Result<R, Status> {
         self.read_authorized(actor, scope, |_| ()).await?;
         self.query_ledger(read).await
-    }
-
-    /// Authorizes `scope` and runs `read` against a single coherent `(DaemonState, &Connection)`
-    /// snapshot under the projection read lock and one SQLite read transaction.
-    pub async fn read_state_and_sql_authorized<R: Send + 'static>(
-        &self,
-        actor: &Actor,
-        scope: ReadScope,
-        read: impl FnOnce(&DaemonState, &rusqlite::Connection) -> Result<R, DaemonError>
-        + Send
-        + 'static,
-    ) -> Result<R, Status> {
-        let state_arc = self.store.state.clone();
-        let actor = actor.clone();
-        let clock = self.clock.clone();
-        self.store
-            .read_sql(move |conn| {
-                let tx = conn.unchecked_transaction()?;
-                let state = state_arc.read();
-                let now_ms = clock.now().timestamp_millis();
-                let result = authz::verify_actor_active_in_tx_at(&tx, &state, &actor, now_ms)
-                    .and_then(|()| {
-                        let viewer = read_viewer(&tx, &actor);
-                        authz::authorize_read(&state, &viewer, &scope)?;
-                        read(&state, &tx).map_err(Status::from)
-                    });
-                tx.rollback()?;
-                Ok(result)
-            })
-            .await?
     }
 
     pub async fn get_project_favicon(
@@ -2421,42 +2342,18 @@ impl AkortDaemon {
     ) -> Result<v1::ListThreadReadGrantsResponse, Status> {
         crate::authz::cross_read::normalize_grant_thread_selector(&request)
             .map_err(Status::from)?;
-        let state_arc = self.store.state.clone();
-        let actor = actor.clone();
-        let clock = self.clock.clone();
-        self.store
-            .read_sql(move |conn| {
-                let tx = conn.unchecked_transaction()?;
-                // Pin the WAL snapshot and authorize under the projection lock, then scan grants without it.
-                let authorized = {
-                    let state = state_arc.read();
-                    crate::authz::cross_read::read_cut_from_sql(&tx)
-                        .map_err(Status::from)
-                        .and_then(|_| {
-                            authz::verify_actor_active_in_tx_at(
-                                &tx,
-                                &state,
-                                &actor,
-                                clock.now().timestamp_millis(),
-                            )
-                        })
-                        .and_then(|()| {
-                            let viewer = read_viewer(&tx, &actor);
-                            authz::authorize_read(
-                                &state,
-                                &viewer,
-                                &ReadScope::Thread { thread_id: None },
-                            )
-                        })
-                };
-                let result = authorized.and_then(|()| {
-                    crate::authz::cross_read::list_thread_read_grants(&tx, &actor, &request)
-                        .map_err(Status::from)
-                });
-                tx.rollback()?;
-                Ok(result)
-            })
-            .await?
+        let grantor = actor.clone();
+        self.read_pinned(
+            actor,
+            ReadScope::Thread { thread_id: None },
+            authz::UnknownBridge::Denied,
+            |_, _, _| Ok(()),
+            move |(), sql| {
+                crate::authz::cross_read::list_thread_read_grants(sql, &grantor, &request)
+                    .map_err(Status::from)
+            },
+        )
+        .await
     }
 
     pub async fn read_design_gate(
@@ -2750,7 +2647,7 @@ impl AkortDaemon {
         let actor_for_read = actor.clone();
         let (rows, page) = self
             .read_state_and_sql_authorized(actor, scope, move |state, sql| {
-                let viewer = read_viewer(sql, &actor_for_read);
+                let viewer = authz::Viewer::resolve(state, sql, &actor_for_read);
                 let mut stmt = sql.prepare(
                     "SELECT file_id, pr_id, path, old_path, change_kind, additions, deletions, hunk_count, revision
                      FROM pr_changes WHERE (?1 = '' OR pr_id = ?1) ORDER BY pr_id, path, file_id",
@@ -2806,7 +2703,7 @@ impl AkortDaemon {
         let scope = ReadScope::PullRequests { pr_id: None };
         let (rows, page) = self
             .read_state_and_sql_authorized(actor, scope, move |state, sql| {
-                let viewer = read_viewer(sql, &actor_for_read);
+                let viewer = authz::Viewer::resolve(state, sql, &actor_for_read);
                 let mut stmt = sql.prepare(
                     "SELECT hunk_id, file_id, pr_id, ordinal, old_start, old_lines, new_start, new_lines,
                             body_ref_kind, body_ref_id, revision
@@ -3036,19 +2933,16 @@ impl AkortDaemon {
             authorize_commit_dag, canonical_request_bytes, evaluate_dry_run, execute_commit_dag,
         };
         if input.dry_run {
-            let state_arc = self.store.state.clone();
             let actor = actor.clone();
             let clock = self.clock.clone();
             return self
-                .store
-                .read_sql(move |conn| {
-                    let tx = conn.unchecked_transaction()?;
-                    let state = state_arc.read();
-                    let now_ms = clock.now().timestamp_millis();
-                    let outcome = evaluate_dry_run(Some(&tx), &state, &actor, &input, now_ms);
-                    tx.rollback()?;
-                    Ok(outcome)
-                })
+                .read_snapshot(
+                    move |state, sql| {
+                        let now_ms = clock.now().timestamp_millis();
+                        evaluate_dry_run(Some(sql), state, &actor, &input, now_ms)
+                    },
+                    |outcome, _| Ok(outcome),
+                )
                 .await;
         }
         if actor.device.is_empty() {

@@ -237,6 +237,14 @@ impl Store {
         .map_err(|error| DaemonError::Invalid(format!("reader task failed: {error}")))?
     }
 
+    /// [`Self::read_sql`] on the calling thread, for callers that cannot await.
+    pub fn read_sql_blocking<R>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<R, DaemonError>,
+    ) -> Result<R, DaemonError> {
+        read(&self.reader.lock())
+    }
+
     /// Stops accepting new jobs and drains every already-admitted job before exiting; idempotent.
     pub fn shutdown(&self) {
         self.permits.close();

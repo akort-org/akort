@@ -17,8 +17,8 @@ use tonic::Status;
 
 use super::{
     ActorKind, BuiltInTool, ReadScope, Viewer, agent_can_see_thread, authorize_read,
-    canonical_agent_mission, canonical_thread_agent, effective_role_class, is_direct_child,
-    is_direct_scope_role, is_imported_thread, role_allowlist, verify_actor_active_in_tx,
+    canonical_agent_mission, canonical_thread_agent, is_direct_child, is_direct_scope_role,
+    is_imported_thread, verify_actor_active_in_tx,
 };
 use crate::DaemonError;
 use crate::clock::fnv64;
@@ -229,12 +229,11 @@ fn authorize_cross_mission_read_with_work(
     }
     let ActorKind::Agent {
         agent_id,
-        role_key,
         mission_id,
         ..
     } = &actor.kind
     else {
-        if let Some(result) = imported_read(state, &Viewer::new(actor, None, None), target) {
+        if let Some(result) = imported_read(state, &Viewer::resolve(state, conn, actor), target) {
             return (result, work);
         }
         let found = resolve_target_counted(state, target, &mut work);
@@ -243,11 +242,7 @@ fn authorize_cross_mission_read_with_work(
             work,
         );
     };
-    let viewer = Viewer::new(
-        actor,
-        effective_role_class(conn, role_key),
-        role_allowlist(conn, role_key),
-    );
+    let viewer = Viewer::resolve(state, conn, actor);
     // Caller-only fence verification (thread_id: None never invokes canonical_thread_agent).
     if authorize_read(state, &viewer, &ReadScope::Thread { thread_id: None }).is_err() {
         return (Err(denied()), work);

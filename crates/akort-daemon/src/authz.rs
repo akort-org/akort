@@ -957,6 +957,23 @@ pub fn verify_actor_active_in_tx_at(
     actor: &Actor,
     now_ms: i64,
 ) -> Result<(), Status> {
+    verify_actor_active_at(conn, state, actor, now_ms, UnknownBridge::Denied)
+}
+
+/// How a bridge whose token record is gone is refused.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UnknownBridge {
+    Denied,
+    Unauthenticated,
+}
+
+pub(crate) fn verify_actor_active_at(
+    conn: &rusqlite::Connection,
+    state: &DaemonState,
+    actor: &Actor,
+    now_ms: i64,
+    unknown_bridge: UnknownBridge,
+) -> Result<(), Status> {
     if state
         .get::<v1::Device>(&actor.device)
         .is_some_and(|device| device.revoked)
@@ -964,8 +981,17 @@ pub fn verify_actor_active_in_tx_at(
         return Err(Status::permission_denied("device revoked"));
     }
     if let ActorKind::Bridge { token_id, .. } = &actor.kind {
-        let record = crate::ipc::lookup_bridge_token(conn, token_id)?
-            .ok_or_else(|| Status::permission_denied("bridge token revoked or unknown"))?;
+        let record =
+            crate::ipc::lookup_bridge_token(conn, token_id)?.ok_or_else(
+                || match unknown_bridge {
+                    UnknownBridge::Denied => {
+                        Status::permission_denied("bridge token revoked or unknown")
+                    }
+                    UnknownBridge::Unauthenticated => {
+                        Status::unauthenticated("unknown bridge token")
+                    }
+                },
+            )?;
         check_bridge_token_live(&record, now_ms)?;
     }
     if let ActorKind::Agent {
@@ -3425,6 +3451,22 @@ impl<'a> Viewer<'a> {
             .get_or_init(|| index_imported_threads(state))
             .get(thread_id)
             .and_then(|scope| scope.as_ref())
+    }
+
+    /// The viewer for `actor` on one snapshot, an agent's effective role class and allowlist read from `sql`.
+    pub fn resolve(
+        _state: &'a DaemonState,
+        sql: &'a rusqlite::Connection,
+        actor: &'a Actor,
+    ) -> Self {
+        let (role, allow) = match &actor.kind {
+            ActorKind::Agent { role_key, .. } => (
+                effective_role_class(sql, role_key),
+                role_allowlist(sql, role_key),
+            ),
+            ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => (None, None),
+        };
+        Self::new(actor, role, allow)
     }
 
     /// Canonical role key, no `UpdateRole` narrowing.
