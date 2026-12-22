@@ -1368,25 +1368,29 @@ pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decisio
     Ok(Accepted::completed(rev, result))
 }
 
+/// The agent's current turn, refused as stale unless it is `expected` and the agent has not finished.
+pub(super) fn require_current_turn(
+    tx: &Tx,
+    agent: &v1::Agent,
+    expected: &str,
+) -> Result<String, crate::error::Rejection> {
+    let is_unfinished = matches!(
+        agent_state(agent),
+        Some(AgentState::Running | AgentState::Waiting | AgentState::NeedsYou)
+    );
+    tx.internal_ref()
+        .agents
+        .get(&ref_id(&agent.r#ref))
+        .map(|meta| meta.turn_id.clone())
+        .filter(|turn| is_unfinished && !turn.is_empty() && turn == expected)
+        .ok_or_else(|| issue(IssueCode::StaleTurn))
+}
+
 pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
-    if !matches!(
-        agent_state(&agent),
-        Some(AgentState::Running | AgentState::Waiting | AgentState::NeedsYou)
-    ) {
-        return Err(issue(IssueCode::StaleTurn));
-    }
+    let current_turn = require_current_turn(tx, &agent, &request.turn_id)?;
     let method: v1::SteerMethod = enum_field("method", request.method)?;
-    let current_turn = tx
-        .internal_ref()
-        .agents
-        .get(&agent_id)
-        .map(|meta| meta.turn_id.clone())
-        .unwrap_or_default();
-    if request.turn_id.is_empty() || request.turn_id != current_turn {
-        return Err(issue(IssueCode::StaleTurn));
-    }
     let promote_id = non_empty(&request.promote_item_id).map(str::to_owned);
     let (full_text, source_ref, promoted_item_id) = match (request.message_ref.clone(), promote_id)
     {

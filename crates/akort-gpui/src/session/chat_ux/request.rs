@@ -61,23 +61,7 @@ pub(super) fn meta(store: &AkortStore, id: &str, target: v1::Target) -> v1::Comm
 impl MessageRequest {
     fn command(&self, meta: v1::CommandMeta, message: v1::Ref) -> Result<Command, ClientError> {
         match &self.delivery {
-            Delivery::Send(options) if options.attachment_refs.is_empty() => {
-                Command::send_with_options(
-                    Some(meta),
-                    message,
-                    options.citations.clone(),
-                    options.delivery_mode,
-                    options.fresh_context,
-                )
-            }
-            Delivery::Send(options) => Command::send_with_attachments_and_options(
-                Some(meta),
-                message,
-                options.attachment_refs.clone(),
-                options.citations.clone(),
-                options.delivery_mode,
-                options.fresh_context,
-            ),
+            Delivery::Send(options) => options.clone().into_command(Some(meta), message),
             Delivery::OnTurn { turn_id, method } => Ok(Command::Steer(v1::SteerRequest {
                 meta: Some(meta),
                 turn_id: turn_id.clone(),

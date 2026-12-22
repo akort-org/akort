@@ -61,6 +61,7 @@ async fn send(
         citations,
         delivery_mode: mode.map(|m| m as i32),
         fresh_context: fresh,
+        expected_turn_id: None,
     };
     d.submit(&owner(), req).await
 }

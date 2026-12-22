@@ -11,8 +11,8 @@ use super::{
     AgentOutboxPayload, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW,
     ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
     OUTBOX_KIND_STEER, close_unsettled_sends, encode_intent, mission_of_agent, pause_phase,
-    refresh_mission, repin_after_stop, revision, send_intent_key, set_agent_state,
-    steer_intent_key, target, thread_agent, truncate_utf8, try_pin_migrated_route,
+    refresh_mission, repin_after_stop, require_current_turn, revision, send_intent_key,
+    set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8, try_pin_migrated_route,
     unsettled_send_or_restart, with_envelope,
 };
 use crate::clock::ts;
@@ -348,6 +348,9 @@ fn dispatch_restart_send(
     attachments: Vec<v1::Attachment>,
 ) -> Decision {
     let agent_id = ref_id(&agent.r#ref);
+    if let Some(expected) = &request.expected_turn_id {
+        require_current_turn(tx, agent, expected)?;
+    }
     let full_text = read_sealed_text(tx, &message, stored_target)?;
     let (turn, has_attempt) = tx
         .internal_ref()
@@ -534,6 +537,7 @@ pub(crate) fn promote_one_queued_item(
         citations: from_queued_citations(&qmeta.citations),
         delivery_mode: None,
         fresh_context: qmeta.fresh_context,
+        expected_turn_id: None,
     };
     let attachments = decode_queued_attachments(&qmeta.attachments);
     dispatch_send_body(

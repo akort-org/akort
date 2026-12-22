@@ -21,8 +21,8 @@ use akort_client::{
 };
 use akort_gpui::session::{AgentTarget, HandoffContextMode, HandoffTiming, StagedHandoff};
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
-use akort_gpui::views::agent_chat::citations;
-use gpui::{Modifiers, TestAppContext};
+use akort_gpui::views::agent_chat::{citations, stage_pasted_image, staged_attachments};
+use gpui::{Image, ImageFormat, Modifiers, TestAppContext};
 use tokio::sync::oneshot;
 
 use harness::*;
@@ -681,4 +681,116 @@ fn saving_a_queued_prompt_never_overwrites_a_newer_one(cx: &mut TestAppContext) 
     chat.pump();
     assert_eq!(queued(&chat.h, THREAD_COORDINATOR)[0], theirs);
     assert_eq!(chat.count("edit_queue"), 1);
+}
+
+#[gpui::test]
+fn a_restart_refused_by_the_host_keeps_everything_and_can_be_sent_anew(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    assert!(chat.select(Mode::Restart));
+    chat.quote();
+    let (started, release) = chat.storage.hold_next(SEND);
+    chat.submit("Only for turn one");
+    chat.h.rt.block_on(started).expect("the send is recorded");
+    let newer = chat.change_turn("Turn two");
+    release.send(()).expect("the send still waits");
+    chat.wait_until_settled();
+    chat.pump();
+
+    assert_eq!(chat.count("send"), 1, "only the other client's");
+    assert_eq!(chat.known_turn(), newer, "turn two keeps running");
+    assert_eq!(chat.texts("Only for turn one"), 0);
+    assert_eq!(chat.draft(), "Only for turn one");
+    assert_eq!(chat.quotes(), 1);
+    assert_eq!(
+        chat.toasts("The turn changed, so your message was not sent"),
+        1
+    );
+
+    chat.h.vcx.simulate_keystrokes("enter");
+    chat.wait_until_settled();
+    chat.pump();
+    let sent = chat.sent();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2] != sent[0] && sent[2] != sent[1], "a new request");
+    assert_eq!(queued(&chat.h, &chat.tid()), ["Only for turn one"]);
+    assert_eq!(chat.draft(), "");
+}
+
+#[gpui::test]
+fn a_retry_after_the_host_refused_the_turn_reports_that_refusal(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    assert!(chat.select(Mode::Restart));
+    chat.quote();
+    let (started, release) = chat.storage.hold_next(SEND);
+    let (_reply, held) = oneshot::channel();
+    chat.plan([Fault::None, Fault::HoldReply(held)]);
+    chat.faults.hide_receipts.store(true, Ordering::SeqCst);
+    chat.submit("Only for turn one");
+    chat.h.rt.block_on(started).expect("the send is recorded");
+    chat.change_turn("Turn two");
+    release.send(()).expect("the send still waits");
+    chat.wait_until_sent(2);
+    chat.pump();
+    chat.pass_a_minute();
+    assert!(
+        chat.is_submitting(),
+        "refused, but the reply is not here yet"
+    );
+
+    chat.faults.hide_receipts.store(false, Ordering::SeqCst);
+    chat.h.vcx.simulate_keystrokes("enter");
+    chat.wait_until_settled();
+    chat.pump();
+    let sent = chat.sent();
+    assert_eq!((sent.len(), &sent[1]), (3, &sent[2]), "the same request");
+    assert_eq!(chat.count("send"), 1, "only the other client's");
+    assert_eq!(queued(&chat.h, &chat.tid()).len(), 0);
+    assert_eq!(chat.draft(), "Only for turn one");
+    assert_eq!(
+        chat.toasts("The turn changed, so your message was not sent"),
+        1
+    );
+}
+
+#[gpui::test]
+fn a_restart_refused_by_the_host_keeps_its_attachments(cx: &mut TestAppContext) {
+    let storage = Arc::new(FaultyStorage::default());
+    let mut h = open_harness_on(cx, |client| client, storage.clone());
+    let tid = open_inline(&mut h, AGENT_MAP_VIEW).thread_id;
+    pump_until(&mut h, |s| s.known_turn(&tid).is_some());
+    focus_inline(&mut h, &tid);
+    h.session.update(&mut h.vcx, |s, cx| {
+        assert!(s.select_delivery_mode(&tid, Mode::Restart, cx));
+    });
+    h.vcx.update(|_, cx| {
+        let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
+        stage_pasted_image(&tid, &png, cx).expect("stage png");
+    });
+    let staged = |h: &mut Harness| h.vcx.update(|_, cx| staged_attachments(&tid, cx).len());
+    let (started, release) = storage.hold_next("send_with_attachments");
+    h.vcx.simulate_input("With a picture");
+    h.vcx.simulate_keystrokes("enter");
+    let mut started = Some(started);
+    pump_until(&mut h, |_| {
+        let done = started.as_mut().is_some_and(|s| s.try_recv().is_ok());
+        done.then(|| started.take()).is_some()
+    });
+    let other = h.session.read_with(&h.vcx, |s, _| {
+        let options = SendOptions {
+            delivery_mode: Some(Mode::Restart),
+            ..Default::default()
+        };
+        s.store.send_message_with_options(&tid, "Turn two", options)
+    });
+    h.rt.block_on(other).expect("the other client restarts");
+    release.send(()).expect("the send still waits");
+    pump_until(&mut h, |s| s.last_error.is_some());
+    assert_eq!(staged(&mut h), 1);
+    assert_eq!(draft(&h, &tid), "With a picture");
+
+    pump_until(&mut h, |s| s.known_turn(&tid).is_some());
+    h.vcx.simulate_keystrokes("enter");
+    pump_until(&mut h, |s| s.thread_draft(&tid).is_empty());
+    assert_eq!(staged(&mut h), 0);
+    assert_eq!(queued(&h, &tid), ["With a picture"]);
 }

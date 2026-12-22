@@ -125,6 +125,17 @@ pub fn validate_send_request(req: &v1::SendRequest) -> Result<(), ConversionErro
             "fresh_context cannot be combined with Steer delivery mode",
         ));
     }
+    if let Some(turn_id) = &req.expected_turn_id {
+        if turn_id.is_empty() {
+            return Err(invalid("expected_turn_id", "expected_turn_id is empty"));
+        }
+        if mode != Some(v1::SendDeliveryMode::Restart) {
+            return Err(invalid(
+                "expected_turn_id",
+                "expected_turn_id needs Restart delivery mode",
+            ));
+        }
+    }
     Ok(())
 }
 

@@ -110,7 +110,7 @@ impl StagedComposerAttachment {
             citations: submission.citations.clone(),
             delivery_mode: Some(mode),
             fresh_context,
-            attachment_refs: Vec::new(),
+            ..Default::default()
         };
         if submission.attachment_ids.is_empty() {
             session.dispatch_submission(submission, body, options, cx);

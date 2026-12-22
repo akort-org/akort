@@ -81,6 +81,7 @@ impl Attempts {
             .is_some_and(|fence| !fence.holds(&store.snapshot()));
         if self.queued {
             send.delivery_mode = Some(v1::SendDeliveryMode::Queue as i32);
+            send.expected_turn_id = None;
         }
         command
     }

@@ -208,6 +208,23 @@ pub(super) fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.is_empty())
 }
 
+/// Mirrors the daemon: stale unless `expected` is the current turn of an agent that has not finished.
+pub(super) fn require_current_turn(
+    w: &World,
+    agent_id: &str,
+    expected: &str,
+) -> Result<(), Rejection> {
+    let rec = &w.agents[agent_id];
+    let is_unfinished = matches!(
+        state_of(&rec.agent),
+        Some(v1::AgentState::Running | v1::AgentState::Waiting | v1::AgentState::NeedsYou)
+    );
+    if !is_unfinished || expected.is_empty() || rec.current_turn != expected {
+        return Err(issue(v1::IssueCode::StaleTurn));
+    }
+    Ok(())
+}
+
 impl World {
     pub(crate) fn agent_by_thread(&self, thread_id: &str) -> Option<String> {
         self.agents
@@ -1183,15 +1200,8 @@ impl Shared {
         self.command("steer", &req, req.meta.as_ref(), |w, ctx| {
             let agent_id = w.ctx_agent(ctx)?;
             let method = enum_of::<v1::SteerMethod>(req.method)?;
+            require_current_turn(w, &agent_id, &req.turn_id)?;
             let rec = &w.agents[&agent_id];
-            if !matches!(
-                state_of(&rec.agent),
-                Some(v1::AgentState::Running | v1::AgentState::Waiting | v1::AgentState::NeedsYou)
-            ) || req.turn_id.is_empty()
-                || rec.current_turn != req.turn_id
-            {
-                return Err(issue(v1::IssueCode::StaleTurn));
-            }
             let stored_target = w.agent_stored_target(&agent_id);
             let thread = rec.agent.thread_id.clone();
             let promote_id = non_empty(&req.promote_item_id).map(str::to_owned);

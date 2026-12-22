@@ -113,6 +113,7 @@ fn proto_descriptor_matches_chat_ux_trio_contract() {
         ("SendRequest", "citations", 3, Type::Message, c_ty),
         ("SendRequest", "delivery_mode", 4, Type::Enum, m_ty),
         ("SendRequest", "fresh_context", 5, Type::Bool, None),
+        ("SendRequest", "expected_turn_id", 6, Type::String, None),
         ("RenameMissionRequest", "title", 2, Type::String, None),
         ("MarkerNotice", "marker_id", 1, Type::String, None),
         ("MarkerNotice", "label", 2, Type::String, None),
@@ -128,6 +129,7 @@ fn proto_descriptor_matches_chat_ux_trio_contract() {
         Label::Repeated
     );
     assert!(fld(&msg("SendRequest"), "delivery_mode").proto3_optional());
+    assert!(fld(&msg("SendRequest"), "expected_turn_id").proto3_optional());
     assert_eq!(msg("MarkerNotice").field.len(), 2);
 
     let all = files();
@@ -174,6 +176,7 @@ fn wire_round_trip_and_context_cleared_marker() {
         citations: vec![citation("c1")],
         delivery_mode: Some(v1::SendDeliveryMode::Restart as i32),
         fresh_context: true,
+        expected_turn_id: None,
     });
     round_trip(v1::Mission {
         title: "Wire seam".into(),
@@ -550,4 +553,48 @@ fn shared_title_normalization_create_and_regeneration_helpers() {
     }
     assert_eq!(regen_tx(std::iter::empty(), &long_existing), clamped);
     assert_eq!(regen_tx([(true, "hi")], "### ---"), PH_TITLE);
+}
+
+#[test]
+fn expected_turn_travels_with_a_restart_and_old_payloads_decode_without_it() {
+    let restart = v1::SendRequest {
+        message_ref: Some(ref_of("staged", "m1")),
+        delivery_mode: Some(v1::SendDeliveryMode::Restart as i32),
+        fresh_context: true,
+        expected_turn_id: Some("turn-7".into()),
+        ..Default::default()
+    };
+    round_trip(restart.clone());
+    assert_eq!(validate_send_request(&restart), Ok(()));
+
+    // delivery_mode = Restart, fresh_context = true: what a client without field 6 writes.
+    let mode = v1::SendDeliveryMode::Restart as u8;
+    let old = [0x20, mode, 0x28, 0x01];
+    let decoded = v1::SendRequest::decode(old.as_slice()).unwrap();
+    assert_eq!(decoded.expected_turn_id, None);
+    assert_eq!(decoded.encode_to_vec(), old, "unset adds no bytes");
+    assert_eq!(validate_send_request(&decoded), Ok(()));
+
+    let refused = |request: v1::SendRequest| match validate_send_request(&request) {
+        Err(ConversionError::Invalid { field, .. }) => field,
+        other => panic!("{other:?}"),
+    };
+    let empty = v1::SendRequest {
+        expected_turn_id: Some(String::new()),
+        ..restart.clone()
+    };
+    assert_eq!(refused(empty), "expected_turn_id");
+    for mode in [
+        None,
+        Some(v1::SendDeliveryMode::Auto),
+        Some(v1::SendDeliveryMode::Queue),
+        Some(v1::SendDeliveryMode::Steer),
+    ] {
+        let other = v1::SendRequest {
+            delivery_mode: mode.map(|m| m as i32),
+            fresh_context: false,
+            ..restart.clone()
+        };
+        assert_eq!(refused(other), "expected_turn_id", "{mode:?}");
+    }
 }

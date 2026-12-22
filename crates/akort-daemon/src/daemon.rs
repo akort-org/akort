@@ -827,6 +827,7 @@ mod remediation {
             citations: send.citations.clone(),
             delivery_mode: send.delivery_mode,
             fresh_context: send.fresh_context,
+            expected_turn_id: send.expected_turn_id.clone(),
         };
         crate::mission::send_with_attachments(tx, &effective, attachments)
     }

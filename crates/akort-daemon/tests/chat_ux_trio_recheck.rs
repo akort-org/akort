@@ -128,6 +128,7 @@ async fn send(
             citations,
             delivery_mode: mode.map(|m| m as i32),
             fresh_context: fresh,
+            expected_turn_id: None,
         },
     )
     .await
@@ -560,4 +561,181 @@ async fn p2_4_transcript_replay_preserves_citations() {
     assert!(replayed[0].text.contains("fn important() -&gt; bool"));
     assert!(replayed[0].text.contains("preserve this quote in replay"));
     assert!(replayed[0].text.contains("Update the function."));
+}
+
+async fn stage(d: &AkortDaemon, target: &v1::Target, text: &str) -> Option<v1::Ref> {
+    let request = v1::StageBatchRequest {
+        meta: meta(target.clone(), 0),
+        batch_id: rid(),
+        purpose: Some(v1::StagePurpose::MessageBody as i32),
+        ordinal: 0,
+        digest: akort_daemon::staging::digest(text.as_bytes()),
+        chunk: text.as_bytes().to_vec(),
+        final_chunk: true,
+    };
+    let staged = d.submit(&owner(), request).await.expect("stage");
+    assert_accepted(&staged);
+    staged.result
+}
+
+/// A fresh Restart for `expected`, plain and through the attachments wrapper.
+async fn restart_both_ways(
+    d: &AkortDaemon,
+    target: &v1::Target,
+    expected: &str,
+) -> [v1::Receipt; 2] {
+    let send = v1::SendRequest {
+        meta: meta(target.clone(), 0),
+        message_ref: stage(d, target, "RESTART_BODY").await,
+        delivery_mode: Some(v1::SendDeliveryMode::Restart as i32),
+        fresh_context: true,
+        expected_turn_id: Some(expected.to_owned()),
+        ..Default::default()
+    };
+    let wrapped = v1::SendWithAttachmentsRequest {
+        meta: meta(target.clone(), 0),
+        send: Some(v1::SendRequest {
+            meta: None,
+            ..send.clone()
+        }),
+        attachment_refs: Vec::new(),
+    };
+    [
+        d.submit(&owner(), send).await.expect("send"),
+        d.submit(&owner(), wrapped).await.expect("wrapped send"),
+    ]
+}
+
+fn turn_of(d: &AkortDaemon, aid: &str) -> String {
+    d.read(|s| s.internal.agents[aid].turn_id.clone())
+}
+
+/// Everything a Restart could touch.
+fn effects(d: &AkortDaemon, aid: &str, tid: &str) -> String {
+    let outbox = common::count(d, "SELECT COUNT(*) FROM outbox");
+    d.read(|s| {
+        let items = s.rows::<v1::TranscriptItem>();
+        let items = items.values().filter(|i| i.thread_id == tid).count();
+        format!(
+            "{outbox} {items} {} {:?} {:?} {:?}",
+            s.rows::<v1::QueueItem>().len(),
+            s.get::<v1::Agent>(aid),
+            s.get::<v1::Pin>(aid),
+            s.internal.agents[aid],
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_restart_for_another_turn_is_refused_before_it_does_anything() {
+    let dir = TestDir::new("ux-expected-turn-stale");
+    let d = common::open_seeded(&dir, clock());
+    let (mid, aid, tid) = mk_mission(&d, Some("Expected turn"), "").await;
+    let target = tgt(&mid, &tid, &aid);
+    pin_claude(&d, &aid, ids::MODEL_CLAUDE_OPUS).await;
+    let (adapter, hib, ledger, runner) = rig(&d);
+    let refuse = async |expected: &str, when: &str| {
+        let before = effects(&d, &aid, &tid);
+        for receipt in restart_both_ways(&d, &target, expected).await {
+            common::assert_rejected(&receipt, v1::IssueCode::StaleTurn);
+        }
+        assert_eq!(effects(&d, &aid, &tid), before, "{when}");
+    };
+
+    // The idle path would cancel this unsent message.
+    let waiting = send(&d, &target, "NOT_YET_SENT", vec![], None, false).await;
+    assert_accepted(&waiting.unwrap());
+    refuse("turn-of-someone-else", "idle, with a message still to send").await;
+    drain_one(&d, &runner, &hib).await;
+    assert!(adapter.delivered_turns()[0].text.contains("NOT_YET_SENT"));
+
+    let first = turn_of(&d, &aid);
+    refuse("turn-of-someone-else", "running another turn").await;
+    settle_active(&d, &ledger, &aid).await;
+    let next = send(&d, &target, "TURN_TWO", vec![], None, false).await;
+    assert_accepted(&next.unwrap());
+    drain_one(&d, &runner, &hib).await;
+    assert_ne!(turn_of(&d, &aid), first);
+    refuse(&first, "running the next turn").await;
+    settle_active(&d, &ledger, &aid).await;
+    refuse(&first, "waiting after the next turn").await;
+
+    let last = turn_of(&d, &aid);
+    let stop = v1::StopAgentRequest {
+        meta: meta(entity(&aid), 0),
+        turn_id: String::new(),
+    };
+    assert_accepted(&d.submit(&owner(), stop).await.unwrap());
+    refuse(&last, "stopped on that very turn").await;
+    assert_eq!(adapter.delivered_turns().len(), 2);
+}
+
+#[tokio::test]
+async fn a_restart_for_the_current_turn_or_without_one_still_runs() {
+    let dir = TestDir::new("ux-expected-turn-current");
+    let d = common::open_seeded(&dir, clock());
+    for (ix, expects) in [true, false].into_iter().enumerate() {
+        let (mid, aid, tid) = mk_mission(&d, Some("Expected turn"), "").await;
+        let target = tgt(&mid, &tid, &aid);
+        pin_claude(&d, &aid, ids::MODEL_CLAUDE_OPUS).await;
+        let (adapter, hib, ledger, runner) = rig(&d);
+        let first = send(&d, &target, "TURN_ONE", vec![], None, false).await;
+        assert_accepted(&first.unwrap());
+        drain_one(&d, &runner, &hib).await;
+
+        let request = v1::SendRequest {
+            meta: meta(target.clone(), 0),
+            message_ref: stage(&d, &target, "RESTART_BODY").await,
+            delivery_mode: Some(v1::SendDeliveryMode::Restart as i32),
+            expected_turn_id: expects.then(|| turn_of(&d, &aid)),
+            ..Default::default()
+        };
+        assert_accepted(&d.submit(&owner(), request).await.unwrap());
+        settle_active(&d, &ledger, &aid).await;
+        drain_one(&d, &runner, &hib).await;
+        let turns = adapter.delivered_turns();
+        assert_eq!(turns.len(), 2, "case {ix}");
+        assert!(turns[1].text.contains("RESTART_BODY"));
+    }
+
+    let (mid, aid, tid) = mk_mission(&d, Some("Through the wrapper"), "").await;
+    let target = tgt(&mid, &tid, &aid);
+    pin_claude(&d, &aid, ids::MODEL_CLAUDE_OPUS).await;
+    let (_, hib, _, runner) = rig(&d);
+    let first = send(&d, &target, "TURN_ONE", vec![], None, false).await;
+    assert_accepted(&first.unwrap());
+    drain_one(&d, &runner, &hib).await;
+    let turn = turn_of(&d, &aid);
+    let [_, wrapped] = restart_both_ways(&d, &target, &turn).await;
+    assert_accepted(&wrapped);
+}
+
+#[tokio::test]
+async fn an_expected_turn_needs_a_name_and_a_restart() {
+    let dir = TestDir::new("ux-expected-turn-invalid");
+    let d = common::open_seeded(&dir, clock());
+    let (mid, aid, tid) = mk_mission(&d, Some("Expected turn"), "").await;
+    let target = tgt(&mid, &tid, &aid);
+    use v1::SendDeliveryMode as M;
+    for (mode, expected) in [
+        (Some(M::Restart), ""),
+        (None, "turn-1"),
+        (Some(M::Auto), "turn-1"),
+        (Some(M::Queue), "turn-1"),
+        (Some(M::Steer), "turn-1"),
+    ] {
+        let request = v1::SendRequest {
+            meta: meta(target.clone(), 0),
+            message_ref: stage(&d, &target, "BODY").await,
+            delivery_mode: mode.map(|m| m as i32),
+            expected_turn_id: Some(expected.to_owned()),
+            ..Default::default()
+        };
+        let before = effects(&d, &aid, &tid);
+        match d.submit(&owner(), request).await {
+            Ok(receipt) => common::assert_rejected(&receipt, v1::IssueCode::InvalidArgument),
+            Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
+        }
+        assert_eq!(effects(&d, &aid, &tid), before, "{mode:?} {expected:?}");
+    }
 }

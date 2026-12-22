@@ -1033,9 +1033,24 @@ impl Command {
             citations,
             delivery_mode: delivery_mode.map(|mode| mode as i32),
             fresh_context,
+            expected_turn_id: None,
         };
         akort_proto::validate_send_request(&request)?;
         Ok(Self::Send(request))
+    }
+
+    /// Makes a Restart apply only while `turn_id` is still the agent's current turn.
+    pub fn expecting_turn(mut self, turn_id: String) -> Result<Self, ClientError> {
+        let send = match &mut self {
+            Self::Send(send) => Some(send),
+            Self::SendWithAttachments(request) => request.send.as_mut(),
+            _ => None,
+        };
+        let send = send
+            .ok_or_else(|| ClientError::InvalidArgument("only a send can expect a turn".into()))?;
+        send.expected_turn_id = Some(turn_id);
+        akort_proto::validate_send_request(send)?;
+        Ok(self)
     }
 
     pub fn upsert_project(
@@ -1211,6 +1226,7 @@ impl Command {
             citations,
             delivery_mode: delivery_mode.map(|mode| mode as i32),
             fresh_context,
+            expected_turn_id: None,
         };
         akort_proto::validate_send_request(&send)?;
         Ok(Self::SendWithAttachments(v1::SendWithAttachmentsRequest {
@@ -2275,6 +2291,18 @@ mod tests {
                 true,
             )
             .unwrap(),
+        );
+        let restart = |mode| {
+            Command::send_with_options(meta(), import_ref(), vec![cite.clone()], Some(mode), true)
+                .and_then(|command| command.expecting_turn("turn-7".into()))
+        };
+        assert_round_trip(restart(v1::SendDeliveryMode::Restart).unwrap());
+        assert!(restart(v1::SendDeliveryMode::Queue).is_err());
+        assert!(
+            Command::clear_context(meta())
+                .unwrap()
+                .expecting_turn("turn-7".into())
+                .is_err()
         );
         assert_round_trip(Command::rename_mission(meta(), "Renamed Mission").unwrap());
         assert_round_trip(Command::regenerate_mission_title(meta()).unwrap());

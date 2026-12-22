@@ -110,6 +110,40 @@ pub struct SendOptions {
     pub delivery_mode: Option<v1::SendDeliveryMode>,
     pub fresh_context: bool,
     pub attachment_refs: Vec<v1::Ref>,
+    /// Restart only: the turn it is meant for; the host refuses it once that turn is not the current one.
+    pub expected_turn_id: Option<String>,
+}
+
+impl SendOptions {
+    /// The send command these options describe.
+    pub fn into_command(
+        self,
+        meta: Option<v1::CommandMeta>,
+        message_ref: v1::Ref,
+    ) -> Result<Command, ClientError> {
+        let command = if self.attachment_refs.is_empty() {
+            Command::send_with_options(
+                meta,
+                message_ref,
+                self.citations,
+                self.delivery_mode,
+                self.fresh_context,
+            )
+        } else {
+            Command::send_with_attachments_and_options(
+                meta,
+                message_ref,
+                self.attachment_refs,
+                self.citations,
+                self.delivery_mode,
+                self.fresh_context,
+            )
+        }?;
+        match self.expected_turn_id {
+            Some(turn_id) => command.expecting_turn(turn_id),
+            None => Ok(command),
+        }
+    }
 }
 
 /// Queue edits a surface can request; the server alone advances one eligible item.
@@ -4560,6 +4594,7 @@ impl AkortStore {
                 citations: Vec::new(),
                 delivery_mode: None,
                 fresh_context: false,
+                expected_turn_id: None,
             };
             store.submit(Command::Send(request)).await
         })
@@ -4581,24 +4616,9 @@ impl AkortStore {
                 id: "pending".into(),
                 ..Default::default()
             };
-            if options.attachment_refs.is_empty() {
-                Command::send_with_options(
-                    store.meta(target.clone(), 0),
-                    placeholder,
-                    options.citations.clone(),
-                    options.delivery_mode,
-                    options.fresh_context,
-                )?;
-            } else {
-                Command::send_with_attachments_and_options(
-                    store.meta(target.clone(), 0),
-                    placeholder,
-                    options.attachment_refs.clone(),
-                    options.citations.clone(),
-                    options.delivery_mode,
-                    options.fresh_context,
-                )?;
-            }
+            options
+                .clone()
+                .into_command(store.meta(target.clone(), 0), placeholder)?;
             let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
                 target.clone()
             } else {
@@ -4611,24 +4631,7 @@ impl AkortStore {
                     body.into_bytes(),
                 )
                 .await?;
-            let command = if options.attachment_refs.is_empty() {
-                Command::send_with_options(
-                    store.meta(target, 0),
-                    message_ref,
-                    options.citations,
-                    options.delivery_mode,
-                    options.fresh_context,
-                )?
-            } else {
-                Command::send_with_attachments_and_options(
-                    store.meta(target, 0),
-                    message_ref,
-                    options.attachment_refs,
-                    options.citations,
-                    options.delivery_mode,
-                    options.fresh_context,
-                )?
-            };
+            let command = options.into_command(store.meta(target, 0), message_ref)?;
             store.submit(command).await
         })
     }

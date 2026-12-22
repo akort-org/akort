@@ -161,6 +161,7 @@ async fn send(
             citations,
             delivery_mode: mode.map(|m| m as i32),
             fresh_context: fresh,
+            expected_turn_id: None,
         },
     )
     .await
@@ -265,6 +266,7 @@ async fn p1_2_p1_3_p1_4_idle_queue_unhold_strict_validation_and_steer_restore() 
                 citations: vec![],
                 delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
                 fresh_context: false,
+                expected_turn_id: None,
             },
         )
         .await
@@ -281,6 +283,7 @@ async fn p1_2_p1_3_p1_4_idle_queue_unhold_strict_validation_and_steer_restore() 
                 citations: vec![],
                 delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
                 fresh_context: false,
+                expected_turn_id: None,
             },
         )
         .await

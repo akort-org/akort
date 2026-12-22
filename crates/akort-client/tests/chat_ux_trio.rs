@@ -114,6 +114,7 @@ fn opts(
         delivery_mode: Some(mode),
         fresh_context: fresh,
         attachment_refs,
+        ..Default::default()
     }
 }
 
@@ -271,6 +272,7 @@ async fn citations_sync_to_snapshot_and_reject_violations() {
             citations: vec![c1],
             delivery_mode: Some(v1::SendDeliveryMode::Steer as i32),
             fresh_context: true,
+            expected_turn_id: None,
         })
         .await
         .unwrap();
@@ -773,4 +775,82 @@ async fn an_edit_from_an_older_version_never_replaces_a_newer_one() {
         .edit_queue_at(&opened.item_id, current, mine())
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn a_restart_applies_only_to_the_turn_it_expects() {
+    use v1::SendDeliveryMode as M;
+    let (_client, controls, store) = setup_store().await;
+    let taken = |r: &v1::Receipt| assert_eq!(phase(r), v1::ReceiptPhase::Accepted, "{r:?}");
+    let (_, root_id, thread_id) = new_mission(&store, "Expected turn").await;
+    taken(&send_mode(&store, &thread_id, "Turn one", M::Auto).await);
+    let turn_of = |text: &'static str| {
+        let (store, thread_id) = (store.clone(), thread_id.clone());
+        async move {
+            let has = move |i: &v1::TranscriptItem| matches!(&i.body, Some(v1::transcript_item::Body::Text(t)) if t.text == text);
+            let tid = thread_id.clone();
+            let snap = until(&store, move |s| {
+                s.thread_transcript(&tid).into_iter().any(has)
+            })
+            .await;
+            let item = snap
+                .thread_transcript(&thread_id)
+                .into_iter()
+                .find(|i| has(i));
+            item.unwrap().turn_id.clone()
+        }
+    };
+    let restart = |body: &'static str, turn: &str, refs: Vec<v1::Ref>| {
+        let options = SendOptions {
+            expected_turn_id: Some(turn.to_owned()),
+            ..opts(M::Restart, true, vec![cite("c-1", "quoted", "")], refs)
+        };
+        send_opt(&store, &thread_id, body, options)
+    };
+    let first = turn_of("Turn one").await;
+    taken(&restart("Turn two", &first, vec![]).await);
+    let second = turn_of("Turn two").await;
+    assert_ne!(first, second);
+    wait_state(&store, &root_id, v1::AgentState::Running).await;
+
+    let sends = controls.dispatch_count("send");
+    let before = store.snapshot().thread_transcript(&thread_id).len();
+    assert_rejected(
+        &restart("Too late", &first, vec![]).await,
+        v1::IssueCode::StaleTurn,
+    );
+    let artifact = store
+        .upload_artifact(
+            "text/plain",
+            "note.txt",
+            b"note".to_vec(),
+            Some(thread_id.clone()),
+            None,
+        )
+        .await
+        .unwrap()
+        .artifact_ref
+        .unwrap();
+    assert_rejected(
+        &restart("Too late with a file", &first, vec![artifact.clone()]).await,
+        v1::IssueCode::StaleTurn,
+    );
+    assert_eq!(controls.dispatch_count("send"), sends);
+    assert_eq!(
+        store.snapshot().thread_transcript(&thread_id).len(),
+        before,
+        "no divider, no message"
+    );
+    taken(&restart("Turn three", &second, vec![artifact]).await);
+    let third = turn_of("Turn three").await;
+
+    ok(&store.stop_agent(&root_id, &third).await.unwrap());
+    wait_state(&store, &root_id, v1::AgentState::Stopped).await;
+    assert_rejected(
+        &restart("After the end", &third, vec![]).await,
+        v1::IssueCode::StaleTurn,
+    );
+    wait_state(&store, &root_id, v1::AgentState::Stopped).await;
+    taken(&send_mode(&store, &thread_id, "Without a turn", M::Restart).await);
+    wait_state(&store, &root_id, v1::AgentState::Running).await;
 }

@@ -468,6 +468,7 @@ pub(super) async fn dispatch_agent_control(
                         citations: Vec::new(),
                         delivery_mode: None,
                         fresh_context: false,
+                        expected_turn_id: None,
                     },
                 )
                 .await?

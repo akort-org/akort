@@ -381,6 +381,9 @@ pub(super) fn execute_send(
             Ok(Committed::completed(w.r("transcript", &r.id, 1)))
         }
         Some(v1::SendDeliveryMode::Restart) => {
+            if let Some(expected) = &req.expected_turn_id {
+                super::commands::require_current_turn(w, &agent_id, expected)?;
+            }
             let body = w.body_of_scoped(
                 &req.message_ref,
                 v1::StagePurpose::MessageBody,

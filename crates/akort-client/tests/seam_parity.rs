@@ -1953,6 +1953,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             citations: Vec::new(),
             delivery_mode: None,
             fresh_context: false,
+            expected_turn_id: None,
         })
         .await
         .expect("send mismatched");
@@ -1964,6 +1965,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             citations: Vec::new(),
             delivery_mode: None,
             fresh_context: false,
+            expected_turn_id: None,
         })
         .await
         .expect("send mismatched mission");
@@ -1975,6 +1977,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             citations: Vec::new(),
             delivery_mode: None,
             fresh_context: false,
+            expected_turn_id: None,
         })
         .await
         .expect("send cross mission batch");
@@ -1986,6 +1989,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             citations: Vec::new(),
             delivery_mode: None,
             fresh_context: false,
+            expected_turn_id: None,
         })
         .await
         .expect("send spoofed target");
@@ -1997,6 +2001,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             citations: Vec::new(),
             delivery_mode: None,
             fresh_context: false,
+            expected_turn_id: None,
         })
         .await
         .expect("send cross target");
@@ -2008,6 +2013,7 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
             citations: Vec::new(),
             delivery_mode: None,
             fresh_context: false,
+            expected_turn_id: None,
         })
         .await
         .expect("send wrong purpose");
@@ -10826,6 +10832,7 @@ async fn artifacts_parity_scenario(b: Backend) -> ArtifactParityObs {
                 citations: Vec::new(),
                 delivery_mode: None,
                 fresh_context: false,
+                expected_turn_id: None,
             }),
             attachment_refs: vec![v1::Ref {
                 kind: "artifacts".into(),
@@ -10858,6 +10865,7 @@ async fn artifacts_parity_scenario(b: Backend) -> ArtifactParityObs {
                 citations: Vec::new(),
                 delivery_mode: None,
                 fresh_context: false,
+                expected_turn_id: None,
             }),
             attachment_refs: artifact_ref
                 .as_ref()

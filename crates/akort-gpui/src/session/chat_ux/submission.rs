@@ -120,8 +120,8 @@ pub(super) struct Outgoing {
     pub(super) accepted_notice: Option<&'static str>,
 }
 
-/// Steer and Restart name their turn whenever the host's fenced request can carry the whole message.
-fn delivery_for(turn: &TurnState, options: SendOptions) -> Delivery {
+/// Names the turn a Steer or Restart acts on, except a Steer that `SteerRequest` cannot carry whole.
+fn delivery_for(turn: &TurnState, mut options: SendOptions) -> Delivery {
     let method = match options.delivery_mode {
         Some(v1::SendDeliveryMode::Steer) => Some(v1::SteerMethod::SendNow),
         Some(v1::SendDeliveryMode::Restart) => Some(v1::SteerMethod::SafeRestart),
@@ -135,8 +135,21 @@ fn delivery_for(turn: &TurnState, options: SendOptions) -> Delivery {
             turn_id: turn.turn_id.clone(),
             method,
         },
+        (Some(v1::SteerMethod::SafeRestart), Some(turn)) => {
+            options.expected_turn_id = Some(turn.turn_id.clone());
+            Delivery::Send(options)
+        }
         _ => Delivery::Send(options),
     }
+}
+
+/// The host refused the message because its turn was over; it did nothing, so a new send is safe.
+fn is_stale_turn(receipt: &v1::Receipt) -> bool {
+    receipt.phase == Some(v1::ReceiptPhase::Rejected as i32)
+        && receipt
+            .issue
+            .as_ref()
+            .is_some_and(|issue| issue.code == Some(v1::IssueCode::StaleTurn as i32))
 }
 
 /// What a message whose turn was over really did, read from the receipt of whichever attempt won.
@@ -377,15 +390,15 @@ impl DesktopSession {
             agent_id: agent_id.clone(),
             handoff: handoff.clone(),
         });
-        // The host checks no turn for these, so the last look at the store decides.
-        let unfenced_mode = match &delivery {
+        // Seen here first, a changed turn queues the message; the host refuses a Restart that slips past.
+        let send_mode = match &delivery {
             Delivery::Send(options) => options.delivery_mode.filter(|m| delivery::acts_on_turn(*m)),
             Delivery::OnTurn { .. } | Delivery::ClearContext => None,
         };
         let fence = submission
             .turn
             .known()
-            .filter(|_| unfenced_mode.is_some())
+            .filter(|_| send_mode.is_some())
             .map(|turn| self.turns.fence(turn, &thread_id, submission.was_running));
         let message = MessageRequest {
             id: message_id.clone(),
@@ -400,14 +413,8 @@ impl DesktopSession {
             move |cx| mark_awaiting_reply(&waiting_thread, &waiting_id, cx),
             cx,
             move |session, delivered, cx| {
-                let accepted = session.finish_submission(
-                    submission,
-                    label,
-                    handoff,
-                    unfenced_mode,
-                    delivered,
-                    cx,
-                );
+                let accepted =
+                    session.finish_submission(submission, label, handoff, send_mode, delivered, cx);
                 if let Some(notice) = accepted_notice.filter(|_| accepted) {
                     session.push_info_toast(notice, None, cx);
                 }
@@ -427,7 +434,7 @@ impl DesktopSession {
         submission: ComposerSubmission,
         label: &'static str,
         handoff: Option<(String, StagedHandoff)>,
-        unfenced_mode: Option<v1::SendDeliveryMode>,
+        send_mode: Option<v1::SendDeliveryMode>,
         delivered: Result<Delivered, JoinError>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -451,6 +458,9 @@ impl DesktopSession {
             label
         };
         let outcome = match outcome {
+            Outcome::Answered(receipt) if is_stale_turn(&receipt) => {
+                Err("The turn changed, so your message was not sent".to_owned())
+            }
             Outcome::Answered(receipt) => match classify_receipt(step, &receipt) {
                 ReceiptOutcome::Accepted | ReceiptOutcome::Completed => Ok(receipt),
                 ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
@@ -462,7 +472,7 @@ impl DesktopSession {
                 self.last_error = None;
                 self.accept_submission(submission, cx);
                 if queued {
-                    self.push_info_toast(turn_over_notice(&receipt, unfenced_mode), None, cx);
+                    self.push_info_toast(turn_over_notice(&receipt, send_mode), None, cx);
                 }
                 if let Some((_, handoff)) = handoff {
                     let title = format!("Switched to {} and sent", handoff.display_label);
