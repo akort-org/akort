@@ -255,8 +255,20 @@ async fn a_merge_that_brings_a_withdrawn_mark_back_is_not_made() {
     repo.git(&repo.dir().join("wt q"), &["merge", "-q", "--no-edit", &p1]);
     let qf = repo.tip("q");
     let deps = vec![dep("p", &p1, Some(&start)), dep("q", &q1, Some(&qf))];
-    let outcome = run(&repo, &facts(&repo, "n", deps)).await;
+    let facts = facts(&repo, "n", deps);
+    let outcome = run(&repo, &facts).await;
     assert_unmoved(&outcome, &tip);
-    assert!(refusal(&outcome, 0).detail.contains("git rebase --onto"));
+    let replan = |outcome: &Outcome| {
+        let detail = refusal(outcome, 0).detail.clone();
+        for part in [&format!("q finished at {qf}"), &p1, "replan"] {
+            assert!(detail.contains(part), "{part}: {detail}");
+        }
+        assert!(!detail.contains("git rebase"), "{detail}");
+    };
+    replan(&outcome);
     assert_eq!(outcome.plan.updates[1].state, ReconcileState::None);
+
+    // Merged by hand, the lane holds the mark, and a rebase would only lose `q` again.
+    repo.git(&lane, &["merge", "-q", "--no-edit", &qf]);
+    replan(&run(&repo, &facts).await);
 }

@@ -76,6 +76,29 @@ fn surface_bumps(state: &mut ReconcileState, live: &[ContractBump], tip: Option<
     }
 }
 
+const fn is_reconciled(state: &ReconcileState) -> bool {
+    matches!(state, ReconcileState::Reconciled { .. })
+}
+
+/// Evidence, settled or in flight, survives a new baseline only if it was measured against exactly that one; without a computed one none does.
+fn retire_other_baselines(tx: &mut Tx, node_id: &str, unchecked: bool) -> Result<(), Rejection> {
+    let internal = tx.internal_ref();
+    let measured = internal
+        .nodes
+        .get(node_id)
+        .and_then(|meta| meta.attestation.as_ref())
+        .map(|attestation| attestation.baseline_id.clone());
+    let Some(measured) = measured else {
+        return Ok(());
+    };
+    let in_force = internal.pipelining.baselines.get(node_id);
+    if !unchecked && in_force.is_some_and(|baseline| baseline.sha == measured) {
+        return Ok(());
+    }
+    tracing::info!(%node_id, %measured, in_force = ?in_force.map(|baseline| &baseline.sha), "the lane's baseline changed; retiring its evidence");
+    hooks::drop_attestation(tx, node_id)
+}
+
 /// Writes `settlement` for the node of `facts`, which this transaction has just read or compared.
 pub(super) fn apply(
     tx: &mut Tx,
@@ -86,6 +109,7 @@ pub(super) fn apply(
     let revision = live_node(tx, node_id)?.revision;
     let tip = settlement.tip.as_deref();
     let mut renewed = settlement.moved;
+    let mut rebased = settlement.plan.baseline.is_some();
     for update in settlement.plan.updates {
         let id = update.prerequisite_id.as_str();
         let stored = tx.internal_ref().pipelining.upstream(node_id, id);
@@ -122,6 +146,7 @@ pub(super) fn apply(
             });
         }
         renewed |= dep.state.settled() && !before.state.settled();
+        rebased |= is_reconciled(&dep.state) && !is_reconciled(&before.state);
         if dep != before {
             store::put_upstream(tx, node_id, id, Upstream::Speculative(dep))?;
         }
@@ -129,23 +154,19 @@ pub(super) fn apply(
     if let (true, Some(tip)) = (renewed, tip) {
         hooks::drop_stale_evidence(tx, node_id, tip, settlement.moved)?;
     }
-    if let Some(BaselineChange::Drop) = settlement.plan.baseline {
-        store::drop_baseline(tx, node_id)?;
+    let known = |tx: &Tx| {
+        let stored = tx.internal_ref().pipelining.baselines.get(node_id);
+        stored.map_or_else(Vec::new, |baseline| baseline.conflicts.clone())
+    };
+    let checked = known(tx);
+    match settlement.plan.baseline {
+        Some(BaselineChange::Set(baseline)) => store::put_baseline(tx, node_id, baseline)?,
+        Some(BaselineChange::Drop) => store::drop_baseline(tx, node_id)?,
+        None => {}
     }
-    if let Some(BaselineChange::Set(baseline)) = settlement.plan.baseline {
-        let old = tx.internal_ref().pipelining.baselines.get(node_id);
-        let checked = |path: &String| old.is_some_and(|old| old.conflicts.contains(path));
-        let unchecked = !baseline.conflicts.iter().all(checked);
-        store::put_baseline(tx, node_id, baseline)?;
-        let attested = tx
-            .internal_ref()
-            .nodes
-            .get(node_id)
-            .is_some_and(|meta| meta.attestation.is_some());
-        // A passing attestation of an adopted lane covers only the baseline it was verified against.
-        if attested && (unchecked || facts.adopted_at.is_some()) {
-            hooks::drop_attestation(tx, node_id)?;
-        }
+    if rebased {
+        let unchecked = known(tx).iter().any(|path| !checked.contains(path));
+        retire_other_baselines(tx, node_id, unchecked)?;
     }
     let node = live_node(tx, node_id)?;
     if node.revision == revision {

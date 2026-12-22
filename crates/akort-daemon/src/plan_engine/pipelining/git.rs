@@ -1,18 +1,18 @@
 //! Pinned git invocations of the reconciler against the bound repository.
 
+mod advance;
 mod exec;
 mod parse;
 
 use std::collections::BTreeSet;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::plan_engine::parse_adopt_status;
 use crate::plan_engine::verify::TempHome;
+pub(super) use advance::{FastForward, Held};
 use exec::{LIMITS, exec, fail};
 use parse::{
-    COLLISION, DETACHED, DIRTY, FOREIGN, check_own_ref, check_revs, conflict_path, fields,
-    require_minimum, text, worktree_entries,
+    check_own_ref, check_revs, conflict_path, fields, require_minimum, text, worktree_entries,
 };
 pub(super) use parse::{needs, short_branch};
 
@@ -22,6 +22,9 @@ const STATUS_CHUNK: usize = 1024;
 pub(super) struct RepoGit {
     repo_root: PathBuf,
     home: TempHome,
+    /// Runs once, right after the next `dirty` has looked at the worktree.
+    #[cfg(test)]
+    after_status: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +46,6 @@ pub(super) enum Merge {
         /// Git made up a file name in `tree`, as it does when a file meets a directory.
         generated: bool,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FastForward {
-    Moved,
-    Refused { paths: Vec<String>, stderr: String },
 }
 
 /// `branch` is the short name; `None` when HEAD is detached.
@@ -75,6 +72,8 @@ impl RepoGit {
         let git = Self {
             repo_root: repo_root.to_owned(),
             home,
+            #[cfg(test)]
+            after_status: std::sync::Mutex::new(None),
         };
         let version = git.run(OP, &[OP]).await?.success(OP)?;
         require_minimum(&String::from_utf8_lossy(&version))?;
@@ -217,6 +216,7 @@ impl RepoGit {
         if !self.owns(worktree).await? {
             return Ok(None);
         }
+        let branch = self.head_branch(worktree).await?;
         let args = [OP, "--verify", "--quiet", "HEAD^{commit}"];
         let done = self.run_in(worktree, OP, &args).await?;
         let tip = match done.code {
@@ -224,7 +224,6 @@ impl RepoGit {
             1 => None,
             _ => return Err(done.error(OP)),
         };
-        let branch = self.head_branch(worktree).await?;
         Ok(Some(Head { branch, tip }))
     }
 
@@ -264,6 +263,8 @@ impl RepoGit {
                 .map_err(|_| fail(OP, None, "git status listed a path that is not UTF-8"))?;
             paths.extend(parsed);
         }
+        #[cfg(test)]
+        self.changed_meanwhile();
         Ok(paths.into_iter().collect())
     }
 
@@ -323,113 +324,6 @@ impl RepoGit {
             }
         }
         Ok(filtered.into_iter().collect())
-    }
-
-    /// Untracked and ignored paths standing where the files that `to` adds must go.
-    async fn collisions(&self, worktree: &Path, to: &str) -> Result<Vec<String>, GitError> {
-        const OP: &str = "ls-files";
-        let added = self
-            .changed(worktree, "--diff-filter=A", "HEAD", to)
-            .await?;
-        let removed: BTreeSet<String> = self
-            .changed(worktree, "--diff-filter=D", "HEAD", to)
-            .await?
-            .into_iter()
-            .collect();
-        let mut found = BTreeSet::new();
-        for path in &added {
-            let parents = path.match_indices('/').map(|(at, _)| at);
-            for end in parents.chain([path.len()]) {
-                let part = &path[..end];
-                let kind = match tokio::fs::symlink_metadata(worktree.join(part)).await {
-                    Ok(meta) => meta.file_type(),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(fail(OP, None, format!("{part}: {error}"))),
-                };
-                if !kind.is_dir() {
-                    if !removed.contains(part) {
-                        found.insert(part.to_owned());
-                    }
-                    break;
-                }
-                if end == path.len() {
-                    let args = ["--literal-pathspecs", OP, "-z", "--others", "--", part];
-                    let inside = self.run_in(worktree, OP, &args).await?.success(OP)?;
-                    found.extend(fields(OP, &inside)?);
-                }
-            }
-        }
-        Ok(found.into_iter().collect())
-    }
-
-    /// What in the worktree forbids a move to `to`, with every path.
-    async fn obstacle(
-        &self,
-        worktree: &Path,
-        to: &str,
-    ) -> Result<Option<(Vec<String>, &'static str)>, GitError> {
-        if self.head_branch(worktree).await?.is_none() {
-            return Ok(Some((Vec::new(), DETACHED)));
-        }
-        let colliding = self.collisions(worktree, to).await?;
-        if !colliding.is_empty() {
-            return Ok(Some((colliding, COLLISION)));
-        }
-        let dirty = self.dirty(worktree).await?;
-        Ok((!dirty.is_empty()).then_some((dirty, DIRTY)))
-    }
-
-    /// Moves a clean worktree and its branch forward to `to`, or refuses and changes nothing.
-    pub(super) async fn fast_forward(
-        &self,
-        worktree: &Path,
-        to: &str,
-    ) -> Result<FastForward, GitError> {
-        const OP: &str = "merge";
-        check_revs(OP, &[to])?;
-        // Computed rather than read from git's message, which git cuts at 4096 bytes.
-        if let Some((paths, why)) = self.obstacle(worktree, to).await? {
-            return Ok(FastForward::Refused {
-                paths,
-                stderr: why.to_owned(),
-            });
-        }
-        if !self.owns(worktree).await? {
-            return Ok(FastForward::Refused {
-                paths: Vec::new(),
-                stderr: FOREIGN.to_owned(),
-            });
-        }
-        let args = [
-            OP,
-            "--ff-only",
-            "--no-squash",
-            "--no-overwrite-ignore",
-            "--no-autostash",
-            "--no-verify-signatures",
-            "-q",
-            to,
-        ];
-        let command = self.command_in(worktree, &args);
-        let done = self.run_hookless(worktree, command, OP, &[]).await?;
-        if done.code == 0 {
-            return Ok(FastForward::Moved);
-        }
-        let mut stderr = done.error(OP).stderr;
-        let paths = match self.obstacle(worktree, to).await {
-            Ok(Some((paths, _))) => paths,
-            // Such as an edit hidden by skip-worktree, which only git's own message names.
-            Ok(None) => stderr
-                .lines()
-                .filter_map(|line| line.strip_prefix('\t'))
-                .map(str::to_owned)
-                .collect(),
-            Err(error) => {
-                stderr.push_str(&format!("\nakortd: paths unavailable: {}", error.stderr));
-                Vec::new()
-            }
-        };
-        Ok(FastForward::Refused { paths, stderr })
     }
 
     /// Points `name`, a full ref under `refs/akort/`, at `sha` so gc keeps it.

@@ -103,7 +103,7 @@ async fn a_rebind_after_the_journal_drops_the_plan_but_not_the_moved_evidence() 
         assert_eq!(lane.dep(P), before, "crash: {crash}");
         assert_eq!((lane.open_move(), lane.baseline()), (None, None));
         assert_eq!((lane.attested(), lane.node().verdict), (None, None));
-        assert_eq!(lane.row(&key).await.0, "pending");
+        assert_eq!(lane.row(&key).await.0, "done");
         lane.drain().await;
         assert_eq!(lane.refusal().reason, ReconcileReason::WorktreeUnresolved);
     }

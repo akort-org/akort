@@ -20,6 +20,7 @@ mod foreign;
 mod histories;
 mod ledger;
 mod overtaken;
+mod requests;
 
 const MISSION: &str = "mission-1";
 const P: &str = "p";
@@ -81,8 +82,14 @@ fn worktree_ref(path: &Path) -> Option<v1::Ref> {
 
 /// A passing attestation and an approval at `head`, after three review rounds.
 fn approve(tx: &mut Tx, head: &str) -> Result<(), Rejection> {
+    approve_against(tx, head, "")
+}
+
+/// `approve`, verified against `baseline`.
+fn approve_against(tx: &mut Tx, head: &str, baseline: &str) -> Result<(), Rejection> {
     let mut node = live_node(tx, N)?;
     let attestation = Attestation {
+        baseline_id: baseline.to_owned(),
         head_sha: head.to_owned(),
         passed: Some(true),
         evidence_revision: node.evidence_revision,
@@ -292,6 +299,17 @@ impl Lane {
         assert_eq!(git(&["status", "--porcelain"]), "");
         assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]), N);
         git(&["rev-parse", "HEAD"])
+    }
+
+    /// A reset of the lane's checkout, for a hook that outlives this borrow.
+    fn resetting_to(&self, commit: &str) -> impl FnOnce() + Send + 'static {
+        let (tree, commit) = (self.tree.clone(), commit.to_owned());
+        move || {
+            let mut git = std::process::Command::new("timeout");
+            git.args(["30", "git", "-C"]).arg(tree);
+            let reset = git.args(["reset", "-q", "--hard", &commit]).status();
+            assert!(reset.expect("run git").success());
+        }
     }
 
     fn merges(&self) -> usize {

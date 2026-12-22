@@ -16,7 +16,7 @@ mod worker;
 
 pub(crate) use locate::{Locator, RepoBinding};
 pub(crate) use worker::wait_intent;
-pub use worker::{StopAt, recover, run_one, spawn_reconcile_worker};
+pub use worker::{StopAt, intent_note, recover, run_one, spawn_reconcile_worker};
 
 /// When an edge stops blocking the launch of its dependent. It never relaxes landing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +208,13 @@ pub struct Plan {
     pub baseline: Option<BaselineChange>,
 }
 
+/// One claim of an outbox row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentClaim {
+    pub key: String,
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Move {
     pub repo_root: String,
@@ -216,6 +223,8 @@ pub struct Move {
     pub old_tip: String,
     pub new_tip: String,
     pub plan: Plan,
+    /// The run that opened the move; closing the move also ends or reopens it.
+    pub intent: Option<IntentClaim>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

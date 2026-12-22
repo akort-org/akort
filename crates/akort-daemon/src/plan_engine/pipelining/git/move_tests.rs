@@ -1,5 +1,28 @@
 use super::*;
 
+impl RepoGit {
+    /// Lets `change` happen between the next look at a worktree's files and whatever git reads after it.
+    pub(in crate::plan_engine::pipelining) fn after_status(
+        &self,
+        change: impl FnOnce() + Send + 'static,
+    ) {
+        *self.after_status.lock().expect("hook") = Some(Box::new(change));
+    }
+
+    /// What `worktree`, one of the bound repository, has checked out now.
+    pub(super) async fn at(&self, worktree: &Path) -> Head {
+        let head = self.head(worktree).await.expect("head");
+        head.expect("a worktree of this repository")
+    }
+
+    pub(in crate::plan_engine::pipelining::git) fn changed_meanwhile(&self) {
+        let change = self.after_status.lock().expect("hook").take();
+        if let Some(change) = change {
+            change();
+        }
+    }
+}
+
 /// A lane at `main` and an `upstream` commit ahead of it that carries `files`.
 fn ahead(repo: &Repo, files: &[(&str, &str)]) -> (PathBuf, String) {
     let (lane, upstream) = (repo.worktree("lane"), repo.worktree("upstream"));
@@ -14,8 +37,8 @@ fn exclude(repo: &Repo, pattern: &str) {
 /// The refusal of a move that must leave HEAD, the index and every file as they were.
 async fn refused(repo: &Repo, lane: &Path, to: &str) -> NeedsReconcile {
     let git = repo.open().await;
-    let before = repo.snapshot(lane);
-    let outcome = git.fast_forward(lane, to).await.expect("run");
+    let (before, at) = (repo.snapshot(lane), git.at(lane).await);
+    let outcome = git.fast_forward(lane, &at, to).await.expect("run");
     assert_eq!(before, repo.snapshot(lane), "{outcome:?}");
     let record = outcome.refusal().expect("the move must be refused");
     assert_eq!(record.paths_total, record.paths.len() as u64);
@@ -96,7 +119,9 @@ async fn untracked_and_ignored_collisions_are_refused_with_their_paths() {
     let lane = repo.worktree("lane");
     write(&lane, "other.log", "ignored and out of the way\n");
     let git = repo.open().await;
-    assert_eq!(git.fast_forward(&lane, &to).await, Ok(FastForward::Moved));
+    let at = git.at(&lane).await;
+    let moved = git.fast_forward(&lane, &at, &to).await;
+    assert_eq!(moved, Ok(FastForward::Moved));
     assert_eq!(repo.tip("lane"), to);
 }
 
@@ -124,7 +149,8 @@ async fn collisions_beyond_gits_message_limit_are_all_counted() {
 
     let before = repo.snapshot(&lane);
     let git = repo.open().await;
-    let outcome = git.fast_forward(&lane, &to).await.expect("run");
+    let at = git.at(&lane).await;
+    let outcome = git.fast_forward(&lane, &at, &to).await.expect("run");
     assert_eq!(before, repo.snapshot(&lane));
     let record = outcome.refusal().expect("refused");
     let FastForward::Refused { paths, .. } = outcome else {
@@ -140,10 +166,14 @@ async fn collisions_beyond_gits_message_limit_are_all_counted() {
 async fn detached_moved_and_busy_worktrees_are_refused() {
     let repo = Repo::new();
     let (lane, to) = ahead(&repo, &[("u.txt", "u\n")]);
+    let git = repo.open().await;
+    let at = git.at(&lane).await;
     repo.git(&lane, &["checkout", "-q", "--detach"]);
-    let record = refused(&repo, &lane, &to).await;
-    assert_eq!(record.reason, ReconcileReason::WorktreeDetached);
-    assert_eq!(repo.open().await.head_branch(&lane).await, Ok(None));
+    let before = repo.snapshot(&lane);
+    let left = git.fast_forward(&lane, &at, &to).await;
+    assert_eq!(left, Ok(FastForward::Left));
+    assert_eq!(before, repo.snapshot(&lane));
+    assert_eq!(git.head_branch(&lane).await, Ok(None));
 
     repo.git(&lane, &["checkout", "-q", "lane"]);
     let git_dir = repo.git(&lane, &["rev-parse", "--absolute-git-dir"]);
@@ -171,7 +201,12 @@ async fn a_worktree_without_its_git_file_never_moves_the_repository_around_it() 
     fs::remove_file(nested.join(".git")).expect("remove .git");
     let before = repo.tip("main");
     let git = repo.open().await;
-    let error = git.fast_forward(&nested, &to).await.expect_err("no repo");
+    let at = Head {
+        branch: Some("lane".into()),
+        tip: Some(before.clone()),
+    };
+    let error = git.fast_forward(&nested, &at, &to).await;
+    let error = error.expect_err("no repo");
     assert!(error.stderr.contains("not a git repository"), "{error:?}");
     assert_eq!(repo.tip("main"), before);
 }
@@ -186,7 +221,14 @@ async fn a_clone_that_took_the_path_of_a_worktree_is_not_moved() {
     let git = repo.open().await;
     assert_eq!(git.head(&lane).await, Ok(None));
     let before = repo.tip("lane");
-    let record = refused(&repo, &lane, &to).await;
+    let at = Head {
+        branch: Some("lane".into()),
+        tip: Some(before.clone()),
+    };
+    let snapshot = repo.snapshot(&lane);
+    let outcome = git.fast_forward(&lane, &at, &to).await.expect("run");
+    assert_eq!(snapshot, repo.snapshot(&lane));
+    let record = outcome.refusal().expect("refused");
     assert_eq!(record.reason, ReconcileReason::WorktreeUnresolved);
     assert_eq!(repo.tip("lane"), before);
 }
@@ -236,7 +278,8 @@ async fn no_hook_runs_whether_a_file_or_a_config_entry() {
     git.keep_ref(name, &to).await.expect("keep");
     git.prune_refs(name, &BTreeSet::new()).await.expect("prune");
     assert_eq!(git.dirty(&lane).await, Ok(Vec::new()));
-    let moved = git.fast_forward(&lane, &to).await;
+    let at = git.at(&lane).await;
+    let moved = git.fast_forward(&lane, &at, &to).await;
     assert_eq!(moved, Ok(FastForward::Moved));
     let log = fs::read_to_string(&ran).unwrap_or_default();
     assert_eq!(log, "", "a hook ran");

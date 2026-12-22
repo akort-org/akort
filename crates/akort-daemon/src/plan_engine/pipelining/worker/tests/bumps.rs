@@ -197,7 +197,7 @@ async fn an_acknowledgement_overtaken_while_planning_keeps_the_newer_bump() {
 }
 
 /// The bump to v2 was observed at C2, and the lane then committed its adaptation.
-async fn adapted() -> (Lane, String) {
+pub(super) async fn adapted() -> (Lane, String) {
     let lane = bumped(2).await;
     lane.ask(None).await;
     lane.drain().await;
@@ -269,4 +269,23 @@ async fn a_worktree_that_gets_dirty_after_planning_acknowledges_nothing() {
     lane.drain().await;
     assert_eq!(lane.dep(P).consumed_contracts["api"], 2);
     lane.assert_settled_at(&tip);
+}
+
+#[tokio::test]
+async fn a_reset_during_the_last_look_at_the_files_acknowledges_nothing() {
+    let (lane, _) = adapted().await;
+    lane.git(&["merge", "-q", "--no-edit", &lane.f1]);
+    let tip = lane.clean_tip();
+    lane.ask(request(&tip, bump(1, 2))).await;
+    let claim = claimed(&lane).await;
+    let draft = within(plan::draft(&lane.daemon, &claim.seen.facts)).await;
+    let draft = draft.expect("draft");
+    draft.after_status(lane.resetting_to(&lane.c2));
+    let carried = carry_out(&lane.daemon, &claim, draft, StopAt::Settled);
+    within(carried).await.expect("carried out");
+    assert_eq!(lane.clean_tip(), lane.c2, "the reset happened");
+    assert_eq!(lane.dep(P).consumed_contracts["api"], 1);
+    lane.drain().await;
+    assert_eq!(lane.refusal().reason, ReconcileReason::ContractBumped);
+    assert_eq!(lane.dep(P).consumed_contracts["api"], 1);
 }

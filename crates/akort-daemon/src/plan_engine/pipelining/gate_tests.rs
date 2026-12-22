@@ -291,6 +291,7 @@ async fn open_move_blocks() {
                 updates: Vec::new(),
                 baseline: None,
             },
+            intent: None,
         };
         open_move(tx, LANE, record).expect("open move");
         assert_eq!(reasons(tx, LANE), [MOVE_IN_PROGRESS]);

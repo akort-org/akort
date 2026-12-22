@@ -13,11 +13,11 @@ use crate::plan_engine::shape::truncate_utf8;
 const MIN_GIT: (u32, u32) = (2, 40);
 const MIN_GIT_OP: &str = "minimum version";
 const OWN_REFS: &str = "refs/akort/";
-pub(super) const DETACHED: &str = "akortd: HEAD is detached";
-pub(super) const DIRTY: &str = "akortd: the worktree has uncommitted or untracked files";
-pub(super) const COLLISION: &str = "akortd: untracked or ignored files are in the way";
+pub(super) const DIRTY: &str = "akortd: the worktree has uncommitted or untracked files; commit or move them, then rerun reconcile_upstream";
+pub(super) const COLLISION: &str =
+    "akortd: untracked or ignored files are in the way; move them, then rerun reconcile_upstream";
 
-pub(super) const FOREIGN: &str = "akortd: the worktree belongs to another repository";
+pub(super) const FOREIGN: &str = "akortd: the worktree's path now holds another repository; put the lane's worktree back or correct it with edit_node, then rerun reconcile_upstream";
 
 /// Builds the record with `detail` and `paths` cut to their limits and an exact `paths_total`.
 pub(in crate::plan_engine::pipelining) fn needs(
@@ -50,7 +50,7 @@ impl From<GitError> for NeedsReconcile {
 }
 
 impl FastForward {
-    /// The record of a refused move; `None` when the worktree moved.
+    /// The record of a refused move; `None` when the worktree moved or had already left.
     pub(in crate::plan_engine::pipelining) fn refusal(&self) -> Option<NeedsReconcile> {
         let Self::Refused { paths, stderr } = self else {
             return None;
@@ -68,8 +68,6 @@ impl FastForward {
             ReconcileReason::WorktreeCollision
         } else if says(&[DIRTY, "error: Your local changes to the following files"]) {
             ReconcileReason::WorktreeDirty
-        } else if says(&[DETACHED]) {
-            ReconcileReason::WorktreeDetached
         } else if says(&[FOREIGN]) {
             ReconcileReason::WorktreeUnresolved
         } else {

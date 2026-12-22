@@ -95,6 +95,10 @@ fn unresolved(detail: &str) -> NeedsReconcile {
     needs(ReconcileReason::WorktreeUnresolved, detail, Vec::new())
 }
 
+pub(super) fn branch_ref(branch: &str) -> String {
+    format!("refs/heads/{branch}")
+}
+
 /// Rejects names that git would read as an expression such as `main~1` instead of a branch.
 fn is_branch_name(name: &str) -> bool {
     !name.is_empty()
@@ -154,37 +158,19 @@ pub(super) async fn resolve(
         )));
     };
     let entries = git.worktrees().await?;
-    let (branch, tip) = match locator {
+    let branch = match locator {
         Locator::Worktree(path) => {
             let head = head_at(git, &entries, path).await?;
-            let Some(branch) = head.branch else {
+            head.branch.ok_or_else(|| {
                 let detail = format!(
                     "HEAD of {} is detached at {}; check out the lane's branch there",
                     path.display(),
                     head.tip.as_deref().unwrap_or("no commit")
                 );
-                return Err(needs(
-                    ReconcileReason::WorktreeDetached,
-                    &detail,
-                    Vec::new(),
-                ));
-            };
-            (branch, head.tip)
+                needs(ReconcileReason::WorktreeDetached, &detail, Vec::new())
+            })?
         }
-        Locator::Branch(name) => {
-            let branch = short_branch(name).to_owned();
-            let tip = if is_branch_name(&branch) {
-                git.commit(&format!("refs/heads/{branch}")).await?
-            } else {
-                None
-            };
-            (branch, tip)
-        }
-    };
-    let Some(tip) = tip else {
-        return Err(unresolved(&format!(
-            "the bound repository has no branch {branch:?} with a commit; fetch or create it, or set the lane's worktree with {SET_WORKTREE}"
-        )));
+        Locator::Branch(name) => short_branch(name).to_owned(),
     };
     let mut holders = Vec::new();
     for entry in &entries {
@@ -202,6 +188,17 @@ pub(super) async fn resolve(
             "branch {branch:?} is checked out in several worktrees, so moving it would leave the others stale: {holders:?}"
         )));
     }
+    // Read last, so a caller can rely on it.
+    let tip = if is_branch_name(&branch) {
+        git.commit(&branch_ref(&branch)).await?
+    } else {
+        None
+    };
+    let Some(tip) = tip else {
+        return Err(unresolved(&format!(
+            "the bound repository has no branch {branch:?} with a commit; fetch or create it, or set the lane's worktree with {SET_WORKTREE}"
+        )));
+    };
     Ok(Lane {
         branch,
         tip,

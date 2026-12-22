@@ -2,6 +2,7 @@
 
 use akort_proto::v1::IssueCode;
 
+use super::super::super::gate;
 use super::*;
 use crate::daemon::Actor;
 use crate::plan_engine::review_gates;
@@ -333,4 +334,62 @@ async fn a_file_and_a_directory_of_one_name_leave_no_generated_path_behind() {
     let omitted = lane.ask_verify(None, &grants).await;
     assert_eq!(omitted, Some(IssueCode::InvalidArgument));
     lane.finish(&qf, &[]).await;
+}
+
+/// Commits files the lane holds no grant for, exactly as C1 had them, and is verified without naming a baseline.
+async fn verified_against_c1(lane: &Lane, restored: &[(&str, &str)]) {
+    let head = lane.repo.commit(&lane.tree, restored);
+    assert_eq!(lane.ask_verify(None, &["n.txt"]).await, None);
+    let outcome = lane.verified().await;
+    assert!(outcome.passed, "{:?}", outcome.reason);
+    assert_eq!(lane.attested(), Some(head));
+}
+
+#[tokio::test]
+async fn evidence_against_a_withdrawn_mark_does_not_survive_the_settle() {
+    let lane = rewound().await;
+    lane.git(&["rebase", "-q", "--onto", &lane.f1, &lane.c1]);
+    let restored = [("p.txt", "p\n"), (".gitignore", "*.log\n")];
+    verified_against_c1(&lane, &restored).await;
+    lane.drain().await;
+    lane.assert_settled_without_baseline(&[P]);
+    assert_eq!(lane.attested(), None, "C1 hides the restored files");
+    let blocked = lane.daemon.read(|s| gate::blockers(s, "env", N));
+    let reasons: Vec<&str> = blocked.iter().map(|b| b.reason_code.as_str()).collect();
+    assert!(reasons.contains(&"verification_missing"), "{reasons:?}");
+
+    assert_eq!(lane.ask_verify(Some(&lane.f1), &[]).await, None);
+    let reason = lane.verified().await.reason.expect("refused");
+    assert!(reason.starts_with("OUT_OF_SCOPE:"), "{reason}");
+}
+
+#[tokio::test]
+async fn evidence_against_c1_does_not_survive_an_upstream_merged_by_hand() {
+    let lane = Lane::disjoint().await;
+    lane.git(&["merge", "-q", "--no-edit", &lane.f1]);
+    // Undoes upstream's change, which only a baseline at F1 shows.
+    verified_against_c1(&lane, &[("p.txt", "p\n")]).await;
+    lane.drain().await;
+    let tip = lane.clean_tip();
+    lane.assert_settled_at(&tip);
+    assert_eq!(lane.baseline().map(|b| b.sha), Some(lane.f1.clone()));
+    assert_eq!(lane.attested(), None);
+    assert_eq!(lane.ask_verify(None, &[]).await, None);
+    let reason = lane.verified().await.reason;
+    assert_eq!(reason.as_deref(), Some("OUT_OF_SCOPE:p.txt"));
+}
+
+#[tokio::test]
+async fn one_verification_after_the_settle_is_enough() {
+    let lane = rewound().await;
+    rebase_away(&lane).await;
+    lane.assert_settled_without_baseline(&[P]);
+    for text in ["one more\n", "and another\n"] {
+        let head = lane.repo.commit(&lane.tree, &[("n.txt", text)]);
+        assert_eq!(lane.ask_verify(Some(&lane.f1), &["n.txt"]).await, None);
+        assert!(lane.verified().await.passed);
+        lane.drain().await;
+        lane.assert_settled_without_baseline(&[P]);
+        assert_eq!(lane.attested(), Some(head), "a new proof retires nothing");
+    }
 }

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use tonic::Status;
 
-use super::super::git::{GitError, RepoGit, needs};
-use super::super::{Move, NeedsReconcile, ReconcileReason, locate, store};
+use super::super::git::{GitError, Head, Held, RepoGit, needs};
+use super::super::{IntentClaim, Move, NeedsReconcile, ReconcileReason, hooks, locate, store};
 use super::claim::{self, Claim};
 use super::settle::{self, Settlement};
 use super::{StopAt, write};
@@ -27,50 +27,36 @@ enum Landing {
     },
 }
 
-enum Ready {
-    Go,
-    /// The branch or its worktree is not where the journal says; git must not run.
-    Not(Option<NeedsReconcile>),
-}
-
 const DIRTY: &str = "the lane's worktree has uncommitted or untracked files; commit them, or after an interrupted move run git restore --staged --worktree :/, then rerun reconcile_upstream";
 
 async fn branch_tip(git: &RepoGit, record: &Move) -> Result<Option<String>, GitError> {
-    git.commit(&format!("refs/heads/{}", record.branch)).await
+    git.commit(&locate::branch_ref(&record.branch)).await
 }
 
-/// What in the journaled worktree forbids the move, if it still is a worktree of the bound repository at all.
-async fn obstacle(git: &RepoGit, record: &Move) -> Result<Option<NeedsReconcile>, GitError> {
+/// The checkout the journaled move starts from.
+fn start(record: &Move) -> Head {
+    Head {
+        branch: Some(record.branch.clone()),
+        tip: Some(record.old_tip.clone()),
+    }
+}
+
+/// What an interrupted move left in the worktree, while that is still at the old tip.
+async fn leftovers(git: &RepoGit, record: &Move) -> Result<Option<NeedsReconcile>, GitError> {
     let worktree = Path::new(&record.worktree_path);
-    if !git.owns(worktree).await? {
-        return Ok(Some(locate::foreign(worktree)));
-    }
-    let paths = git.dirty(worktree).await?;
-    Ok((!paths.is_empty()).then(|| needs(ReconcileReason::WorktreeDirty, DIRTY, paths)))
-}
-
-async fn ready(git: &RepoGit, record: &Move) -> Result<Ready, GitError> {
-    // A reset to an older ancestor would still fast-forward, so only the exact old tip may move.
-    if let Some(head) = git.head(Path::new(&record.worktree_path)).await?
-        && (head.branch.as_ref(), head.tip.as_ref())
-            != (Some(&record.branch), Some(&record.old_tip))
-    {
-        return Ok(Ready::Not(None));
-    }
-    Ok(match obstacle(git, record).await? {
-        None => Ready::Go,
-        refusal => Ready::Not(refusal),
+    Ok(match git.held(worktree, &start(record), None).await? {
+        Held::Still | Held::Left => None,
+        Held::Foreign => Some(locate::foreign(worktree)),
+        Held::InTheWay { paths, .. } => Some(needs(ReconcileReason::WorktreeDirty, DIRTY, paths)),
     })
 }
 
 /// Runs the fast-forward if the lane is still as journaled; returns why it was refused.
 async fn advance(git: &RepoGit, record: &Move) -> Option<NeedsReconcile> {
     let worktree = Path::new(&record.worktree_path);
-    let done = match ready(git, record).await {
-        Ok(Ready::Go) => git.fast_forward(worktree, &record.new_tip).await,
-        Ok(Ready::Not(refusal)) => return refusal,
-        Err(error) => Err(error),
-    };
+    let done = git
+        .fast_forward(worktree, &start(record), &record.new_tip)
+        .await;
     done.map_or_else(|error| Some(error.into()), |moved| moved.refusal())
 }
 
@@ -121,7 +107,7 @@ fn close(
         .is_none_or(|meta| meta.done);
     if finished {
         tracing::error!(%node_id, ?landing, "a node finished while its worktree move was open");
-        return claim.map_or(Ok(()), |claim| claim::finish(tx, claim));
+        return end_run(tx, node_id, &record.intent, claim, After::Finish);
     }
     let explicit = claim.and_then(|claim| claim.seen.facts.explicit.clone());
     let now = claim::gather(tx, node_id, explicit)?;
@@ -130,49 +116,112 @@ fn close(
         .repo
         .as_ref()
         .is_some_and(|repo| repo.repo_root == Path::new(&record.repo_root));
-    let mut again = None;
-    let settlement = match landing {
+    let intent = record.intent;
+    let (settlement, after) = match landing {
         // Only what git did to the old checkout still counts, not what was planned for it.
         landing if !same_repo || !facts.still_support(&record.plan) => {
             tracing::warn!(%node_id, same_repo, ?landing, "the journaled plan no longer fits the lane; planning again");
-            again = Some("the lane's recorded state changed during the move");
             let tip = match landing {
                 Landing::Moved => Some(record.new_tip),
                 Landing::Interrupted { found, .. } => Some(found.unwrap_or(record.new_tip)),
                 Landing::Unmoved(_) => None,
             };
-            tip.map(Settlement::evidence_only)
+            let after = match tip {
+                Some(_) => After::FinishAndQueue,
+                None => After::Again("the lane's recorded state changed during the move"),
+            };
+            (tip.map(Settlement::evidence_only), after)
         }
         Landing::Moved => {
-            if claim.is_some_and(|claim| claim.seen != now) {
-                again = Some("the lane's recorded state changed during the move");
-            }
-            Some(Settlement {
-                tip: Some(record.new_tip),
+            let settlement = Settlement {
+                tip: Some(record.new_tip.clone()),
                 moved: true,
                 plan: record.plan,
                 observations: BTreeMap::new(),
-            })
+            };
+            (Some(settlement), After::FinishAt(record.new_tip))
         }
         Landing::Unmoved(None) => {
-            again = Some("the lane was not as planned when git was about to move it");
-            None
+            let why = "the lane was not as planned when git was about to move it";
+            (None, After::Again(why))
         }
-        Landing::Unmoved(Some(refusal)) => Some(Settlement::refusal(facts, &refusal)),
-        Landing::Interrupted { found, record: why } => Some(Settlement {
-            tip: Some(found.unwrap_or(record.new_tip)),
-            moved: true,
-            ..Settlement::refusal(facts, &why)
-        }),
+        // A live run has read the refusal itself; one found at recovery is tried again.
+        Landing::Unmoved(Some(refusal)) => {
+            let after = match claim {
+                Some(_) => After::Finish,
+                None => After::Again("the interrupted move left the worktree unusable"),
+            };
+            (Some(Settlement::refusal(facts, &refusal)), after)
+        }
+        Landing::Interrupted { found, record: why } => {
+            let settlement = Settlement {
+                tip: Some(found.unwrap_or(record.new_tip)),
+                moved: true,
+                ..Settlement::refusal(facts, &why)
+            };
+            let after = match claim {
+                Some(_) => After::Finish,
+                None => After::FinishAndQueue,
+            };
+            (Some(settlement), after)
+        }
     };
     if let Some(settlement) = settlement {
         settle::apply(tx, facts, settlement)?;
     }
-    match (claim, again) {
-        (Some(claim), Some(why)) => claim::release(tx, claim, why),
-        (Some(claim), None) => claim::finish(tx, claim),
-        (None, _) => claim::ensure_queued(tx, node_id),
+    end_run(tx, node_id, &intent, claim, after)
+}
+
+/// What becomes of the request that opened a move once the move is closed.
+enum After {
+    Finish,
+    /// Finished with the lane at this tip; the rest, if any, runs in the background.
+    FinishAt(String),
+    /// Whatever tip the request named is history, so only a background run can go on.
+    FinishAndQueue,
+    /// Nothing moved, so the request still says what it said.
+    Again(&'static str),
+}
+
+fn end_run(
+    tx: &mut Tx,
+    node_id: &str,
+    intent: &Option<IntentClaim>,
+    claim: Option<&Claim>,
+    after: After,
+) -> Result<(), Rejection> {
+    let queue = match &after {
+        After::Again(why) => {
+            if let Some(claim) = claim {
+                return claim::release(tx, claim, why);
+            }
+            let reopened = match intent {
+                Some(intent) => claim::end(tx, intent, "pending")?,
+                None => false,
+            };
+            if !reopened {
+                hooks::enqueue(tx, node_id, None);
+            }
+            return Ok(());
+        }
+        After::Finish => false,
+        After::FinishAndQueue => true,
+        After::FinishAt(tip) => {
+            let now = claim::gather(tx, node_id, None)?;
+            !now.facts.deps.iter().all(|dep| dep.fulfilled_at(tip))
+        }
+    };
+    match (claim, intent) {
+        (Some(claim), _) => claim::finish(tx, claim)?,
+        (None, Some(intent)) if claim::end(tx, intent, "done")? => {}
+        (None, _) => {
+            tracing::warn!(%node_id, ?intent, "the request behind an interrupted move is no longer claimed");
+        }
     }
+    if queue {
+        hooks::enqueue(tx, node_id, None);
+    }
+    Ok(())
 }
 
 /// Journals `record`, moves the worktree and settles; nothing is written if the claim was overtaken.
@@ -230,7 +279,7 @@ pub(super) async fn resolve_open(
 ) -> Result<(), Status> {
     let landing = match RepoGit::open(Path::new(&record.repo_root)).await {
         Ok(git) => {
-            let refusal = obstacle(&git, &record).await.unwrap_or_else(|error| {
+            let refusal = leftovers(&git, &record).await.unwrap_or_else(|error| {
                 tracing::warn!(%node_id, detail = %error.stderr, "worktree of an interrupted move not readable");
                 None
             });

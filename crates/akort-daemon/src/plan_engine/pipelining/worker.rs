@@ -16,7 +16,7 @@ use super::RECONCILE_KIND;
 use super::git::RepoGit;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue_status};
-use crate::storage::Tx;
+use crate::storage::{Tx, blob_payload};
 use claim::Claim;
 use plan::Next;
 
@@ -69,7 +69,7 @@ pub async fn run_one(daemon: &AkortDaemon, stop: StopAt) -> Result<Option<String
         carry_out(daemon, &claim, draft, stop).await?;
     }
     SETTLED.notify_waiters();
-    Ok(Some(claim.key.clone()))
+    Ok(Some(claim.intent.key.clone()))
 }
 
 async fn carry_out(
@@ -80,7 +80,7 @@ async fn carry_out(
 ) -> Result<(), Status> {
     match draft.confirm(daemon, claim).await {
         Next::Replan(why) => release(daemon, claim, &why).await,
-        Next::Settle(settlement) => settle_unmoved(daemon, claim, settlement).await,
+        Next::Settle(settlement, note) => settle_unmoved(daemon, claim, settlement, note).await,
         Next::Move { git, record } => moves::run(daemon, claim, &git, record, stop).await,
     }
 }
@@ -95,6 +95,7 @@ async fn settle_unmoved(
     daemon: &AkortDaemon,
     claim: &Arc<Claim>,
     settlement: settle::Settlement,
+    note: Option<String>,
 ) -> Result<(), Status> {
     let claim = claim.clone();
     write(daemon, move |tx| {
@@ -102,6 +103,9 @@ async fn settle_unmoved(
             return claim::release(tx, &claim, why);
         }
         settle::apply(tx, &claim.seen.facts, settlement)?;
+        if let Some(note) = note {
+            claim::leave_note(tx, &claim, note)?;
+        }
         claim::finish(tx, &claim)
     })
     .await
@@ -118,6 +122,7 @@ pub async fn recover(daemon: &AkortDaemon) -> Result<(), Status> {
         }
     }
     let stranded = write(daemon, claim::requeue_stranded).await?;
+    SETTLED.notify_waiters();
     if stranded > 0 {
         tracing::warn!(
             stranded,
@@ -185,6 +190,23 @@ pub(crate) async fn wait_intent(
             return is_finished(daemon, intent_key).await;
         }
     }
+}
+
+/// What a finished explicit call has to be told besides the lane's state: that its tip was overtaken.
+pub async fn intent_note(daemon: &AkortDaemon, intent_key: &str) -> Result<Option<String>, Status> {
+    let key = intent_key.to_owned();
+    let query = "SELECT payload FROM outbox WHERE intent_key = ?1 AND kind = ?2";
+    let payload = daemon
+        .query_ledger(move |sql| {
+            Ok(sql
+                .query_row(query, params![key, RECONCILE_KIND], |row| {
+                    blob_payload(row, 0)
+                })
+                .optional()?)
+        })
+        .await?
+        .ok_or_else(|| Status::not_found(format!("no reconcile intent {intent_key}")))?;
+    Ok(claim::read_note(intent_key, payload.as_deref()))
 }
 
 async fn is_finished(daemon: &AkortDaemon, intent_key: &str) -> Result<bool, Status> {

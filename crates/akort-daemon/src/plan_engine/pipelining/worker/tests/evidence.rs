@@ -6,10 +6,11 @@ use super::*;
 async fn merged_by_hand(adopted: bool) -> (Lane, String) {
     let lane = Lane::disjoint().await;
     lane.git(&["merge", "-q", "-m", "by hand", &lane.f1]);
-    let (head, c1) = (lane.clean_tip(), lane.c1.clone());
+    let (head, c1, f1) = (lane.clean_tip(), lane.c1.clone(), lane.f1.clone());
     let at = head.clone();
     lane.tx(move |tx| {
-        approve(tx, &at)?;
+        // An adopted lane can only be verified against its adoption.
+        approve_against(tx, &at, if adopted { &c1 } else { &f1 })?;
         if adopted {
             adopt(tx, &c1)?;
         }
@@ -48,8 +49,8 @@ async fn a_new_baseline_of_an_adopted_lane_retires_its_attestation_at_the_same_h
     assert_eq!(node.reviewed_sha, Some(head.clone()), "the verdict stays");
 
     // Verified again against the new baseline, a further run has nothing to retire.
-    let at = head.clone();
-    lane.tx(move |tx| approve(tx, &at)).await;
+    let (at, f1) = (head.clone(), lane.f1.clone());
+    lane.tx(move |tx| approve_against(tx, &at, &f1)).await;
     lane.ask(None).await;
     lane.drain().await;
     assert_eq!(lane.attested(), Some(head));
@@ -83,7 +84,7 @@ async fn new_conflict_paths_in_the_baseline_retire_the_attestation() {
                 baseline(&f1, &["a"]),
                 baseline(&c1, &["a"]),
             ] {
-                approve(tx, &at)?;
+                approve_against(tx, &at, &next.sha)?;
                 let settlement = settle::Settlement {
                     tip: Some(at.clone()),
                     moved: false,

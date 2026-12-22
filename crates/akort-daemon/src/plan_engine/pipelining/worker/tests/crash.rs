@@ -98,7 +98,7 @@ async fn a_ref_that_moved_is_settled_from_the_journal() {
     lane.recover().await;
     assert_eq!(lane.assert_merged_once(), record.new_tip);
     assert!(lane.node().review_generation > generation);
-    assert_eq!(lane.row(&key).await.0, "pending");
+    assert_eq!(lane.row(&key).await.0, "done");
     lane.drain().await;
     assert_eq!(lane.assert_merged_once(), record.new_tip);
     lane.recover().await;

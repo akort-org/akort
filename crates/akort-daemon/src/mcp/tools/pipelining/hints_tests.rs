@@ -228,6 +228,7 @@ fn a_reconciled_lane_is_sent_to_verification_until_it_has_evidence() {
             updates: Vec::new(),
             baseline: None,
         },
+        intent: None,
     };
     pipelining(&mut state).moves.insert(N.into(), open);
     assert!(hint(&state).contains("unfinished reconcile move"));

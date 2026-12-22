@@ -40,6 +40,22 @@ pub(super) struct Facts {
     pub deps: Vec<DepFacts>,
 }
 
+impl DepFacts {
+    /// Whether a run at `tip` has nothing left to record: no bump, and what upstream gave so far proven there.
+    pub(super) fn fulfilled_at(&self, tip: &str) -> bool {
+        let dep = &self.dep;
+        self.bumps.is_empty()
+            && dep.proof.as_ref().is_some_and(|proof| {
+                let finished = dep.final_sha.as_ref();
+                proof.tip == tip && finished.is_none_or(|sha| *sha == proof.upstream_sha)
+            })
+            && match dep.final_sha {
+                Some(_) => dep.state.settled(),
+                None => dep.state == ReconcileState::None,
+            }
+    }
+}
+
 impl Facts {
     fn basis(&self, dep: &DepFacts) -> Basis {
         Basis {
@@ -68,6 +84,8 @@ pub(super) struct Outcome {
     pub tip: Option<String>,
     pub move_from: Option<Lane>,
     pub plan: Plan,
+    /// What an explicit call has to be told: the lane had left the tip it named.
+    pub note: Option<String>,
 }
 
 /// The outcome of a run that cannot start, before any repository is opened.
@@ -108,6 +126,7 @@ pub(super) fn refuse(facts: &Facts, record: &NeedsReconcile) -> Outcome {
             updates: updates.collect(),
             baseline: None,
         },
+        note: None,
     }
 }
 
@@ -180,8 +199,8 @@ async fn check_movable(
     Ok(())
 }
 
-/// Set when an explicit call named another tip than the branch has now; it then settles nothing.
-fn overtaken(facts: &Facts, branch_tip: Option<&String>) -> Option<NeedsReconcile> {
+/// Set when an explicit call named another tip than the branch has now; it then settles and acknowledges nothing.
+fn overtaken(facts: &Facts, branch_tip: Option<&String>) -> Option<String> {
     let request = facts.explicit.as_ref()?;
     if request.tip.as_ref() == branch_tip {
         return None;
@@ -189,10 +208,9 @@ fn overtaken(facts: &Facts, branch_tip: Option<&String>) -> Option<NeedsReconcil
     let shown = |tip: Option<&String>| tip.map_or("an unreadable tip", String::as_str).to_owned();
     let (named, found) = (shown(request.tip.as_ref()), shown(branch_tip));
     tracing::warn!(node_id = %facts.node_id, named, found, "the lane moved after reconcile_upstream was called; nothing is settled");
-    let detail = format!(
-        "the call was overtaken and settled nothing: it saw the lane at {named}, now it is at {found}; check the lane, then rerun reconcile_upstream"
-    );
-    Some(needs(ReconcileReason::MoveInterrupted, &detail, Vec::new()))
+    Some(format!(
+        "the call was overtaken and settled nothing: it saw the lane at {named}, now it is at {found}"
+    ))
 }
 
 /// Every failure becomes a `NeedsReconcile`.
@@ -206,20 +224,26 @@ pub(super) async fn reconcile(facts: &Facts, git: &RepoGit) -> Outcome {
         Ok(start) => start,
         Err(record) => {
             return Outcome {
+                note: overtaken(facts, branch_tip.as_ref()),
                 branch_tip,
                 ..refuse(facts, &record)
             };
         }
     };
-    let overtaken = overtaken(facts, branch_tip.as_ref());
+    let note = overtaken(facts, branch_tip.as_ref());
     let mut merged = start.clone();
     let (mut bumps, mut standings) = (Vec::new(), Vec::new());
     for dep in &facts.deps {
         bumps.push(bumps::check(facts, dep, &lane, git).await);
-        // A bumped dep reports the same mismatch together with its bumps.
-        let standing = match &overtaken {
-            Some(record) if dep.bumps.is_empty() => Err(record.clone()),
-            _ => judge(git, &facts.node_id, dep, &start, &mut merged).await,
+        // A bumped dep reports the same mismatch with its bumps; one already settled here has nothing to lose or gain.
+        let current = !dep.bumps.is_empty() || dep.fulfilled_at(&start);
+        let standing = match &note {
+            Some(note) if !current => {
+                let detail = format!("{note}; check the lane, then rerun reconcile_upstream");
+                let reason = ReconcileReason::MoveInterrupted;
+                Err(needs(reason, &detail, Vec::new()))
+            }
+            _ => judge(git, facts, dep, &start, &mut merged).await,
         };
         standings.push(standing.unwrap_or_else(Standing::Blocked));
     }
@@ -228,7 +252,10 @@ pub(super) async fn reconcile(facts: &Facts, git: &RepoGit) -> Outcome {
             if let (Standing::Holds(_), Some(final_sha)) = (&*standing, &dep.dep.final_sha) {
                 match held_upstream(git, dep, &merged).await {
                     Ok(Some(_)) => {}
-                    Ok(None) => *standing = Standing::Blocked(rewind_record(dep, final_sha)),
+                    Ok(None) => {
+                        let record = rewind_record(git, facts, dep, final_sha).await;
+                        *standing = Standing::Blocked(record.unwrap_or_else(Into::into));
+                    }
                     Err(error) => *standing = Standing::Blocked(error.into()),
                 }
             }
@@ -292,6 +319,7 @@ pub(super) async fn reconcile(facts: &Facts, git: &RepoGit) -> Outcome {
         move_from: lane.ok().filter(|_| moves),
         plan: Plan { updates, baseline },
         tip: Some(tip),
+        note,
     }
 }
 

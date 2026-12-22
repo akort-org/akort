@@ -171,7 +171,7 @@ async fn a_lane_that_changes_right_before_the_move_is_not_fast_forwarded() {
 }
 
 #[tokio::test]
-async fn a_change_after_the_journal_lets_the_move_finish_and_runs_again() {
+async fn a_change_after_the_journal_lets_the_move_finish() {
     let lane = Lane::disjoint().await;
     let (key, claim, git, record) = planned(&lane).await;
     let moved = moves::run(&lane.daemon, &claim, &git, record.clone(), StopAt::RefMoved);
@@ -190,7 +190,11 @@ async fn a_change_after_the_journal_lets_the_move_finish_and_runs_again() {
     let closed = moves::land_and_close(&lane.daemon, &claim, &git, record, None);
     within(closed).await.expect("settled");
     let tip = lane.assert_merged_once();
-    assert_eq!(lane.row(&key).await.0, "pending");
+    assert_eq!(
+        lane.row(&key).await.0,
+        "done",
+        "a mark changes nothing here"
+    );
     lane.drain().await;
     assert_eq!(lane.assert_merged_once(), tip);
 }
@@ -202,7 +206,7 @@ async fn a_lane_that_never_holds_still_is_given_up_loudly() {
     for claims in 1..=claim::MAX_CLAIMS {
         assert_eq!(lane.dep(P).state, ReconcileState::None);
         let claim = claimed(&lane).await;
-        assert_eq!(claim.generation, claims);
+        assert_eq!(claim.intent.generation, claims);
         let draft = within(plan::draft(&lane.daemon, &claim.seen.facts)).await;
         lane.repo.commit(&lane.tree, &[]);
         let draft = draft.expect("draft");
@@ -257,8 +261,19 @@ async fn a_failed_recheck_reports_the_git_operation() {
     std::fs::rename(&away, &main).expect("rename back");
     let why = match next {
         Next::Replan(why) => why.to_string(),
-        Next::Settle(settlement) => format!("{:?}", settlement.plan),
+        Next::Settle(settlement, _) => format!("{:?}", settlement.plan),
         Next::Move { .. } => panic!("the repository was gone"),
     };
     assert!(why.contains("git ") && why.contains("failed"), "{why}");
+}
+
+#[tokio::test]
+async fn a_reset_during_the_last_look_at_the_files_is_not_fast_forwarded() {
+    let lane = Lane::disjoint().await;
+    let (_, claim, git, record) = planned(&lane).await;
+    git.after_status(lane.resetting_to(&lane.c1));
+    let moved = moves::run(&lane.daemon, &claim, &git, record, StopAt::Settled);
+    within(moved).await.expect("ended");
+    assert_eq!((lane.clean_tip(), lane.merges()), (lane.c1.clone(), 0));
+    assert_eq!(lane.refusal().reason, ReconcileReason::MoveInterrupted);
 }

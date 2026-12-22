@@ -6,8 +6,8 @@ use std::path::Path;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
-use super::super::git::{GitError, RepoGit, needs};
-use super::super::locate::{self, Lane};
+use super::super::git::{GitError, Head, Held, RepoGit, needs};
+use super::super::locate;
 use super::super::reconcile::{self, Facts, Outcome};
 use super::super::{BaselineChange, Move, NeedsReconcile, ReconcileReason};
 use super::claim::Claim;
@@ -26,35 +26,50 @@ pub(super) struct Draft {
 
 pub(super) enum Next {
     Replan(String),
-    Settle(Settlement),
-    Move { git: RepoGit, record: Move },
+    /// With what an explicit call has to be told.
+    Settle(Settlement, Option<String>),
+    Move {
+        git: RepoGit,
+        record: Move,
+    },
 }
 
-/// Why the lane, as found right before the plan is carried out, is not the one it was made for.
-fn moved_on(planned: Option<&String>, now: &Result<Lane, NeedsReconcile>) -> Option<String> {
-    match (planned, now) {
-        (Some(planned), Ok(lane)) if *planned == lane.tip => None,
+/// Why the lane is no longer as it was planned on; its tip is the last thing read, right before the caller relies on it.
+async fn moved_on(
+    git: &RepoGit,
+    facts: &Facts,
+    planned: Option<&String>,
+    acknowledges: bool,
+) -> Option<String> {
+    let lane = match (locate::resolve(git, facts.locator.as_ref()).await, planned) {
+        (Ok(lane), _) => lane,
         // Unreadable before and after: the plan is about that.
-        (None, Err(_)) => None,
-        (_, Ok(lane)) => Some(format!(
-            "the lane's branch moved to {} while it was being planned",
-            lane.tip
-        )),
-        (Some(_), Err(lost)) => Some(format!(
-            "the lane's branch could not be read again: {}",
-            lost.detail
-        )),
-    }
-}
-
-/// Why an acknowledgement may not be stored: it speaks for a commit, not for later edits.
-async fn edited_since(git: &RepoGit, now: &Result<Lane, NeedsReconcile>) -> Option<String> {
-    let worktree = now.as_ref().ok()?.worktree.as_ref()?;
-    match git.dirty(worktree).await {
-        Ok(paths) if paths.is_empty() => None,
-        Ok(_) => {
-            Some("the lane's worktree was edited before its acknowledgement was stored".into())
+        (Err(_), None) => return None,
+        (Err(lost), Some(_)) => {
+            let detail = lost.detail;
+            return Some(format!(
+                "the lane's branch could not be read again: {detail}"
+            ));
         }
+    };
+    let at = Head {
+        branch: Some(lane.branch.clone()),
+        tip: planned.cloned(),
+    };
+    let held = match &lane.worktree {
+        // An acknowledgement speaks for a commit, not for later edits.
+        Some(worktree) if acknowledges => git.held(worktree, &at, None).await,
+        _ if at.tip.as_ref() == Some(&lane.tip) => Ok(Held::Still),
+        _ => Ok(Held::Left),
+    };
+    match held {
+        Ok(Held::Still) => None,
+        Ok(Held::Left) => Some(format!(
+            "the lane's branch left {} while it was being planned",
+            planned.map_or("an unreadable tip", String::as_str)
+        )),
+        Ok(Held::Foreign) => Some("another repository took the lane's worktree".to_owned()),
+        Ok(Held::InTheWay { why, .. }) => Some(why.to_owned()),
         Err(error) => Some(NeedsReconcile::from(error).detail),
     }
 }
@@ -129,7 +144,7 @@ async fn keep_baseline(
     Ok(())
 }
 
-fn journal_entry(facts: &Facts, outcome: Outcome) -> Result<Move, NeedsReconcile> {
+fn journal_entry(claim: &Claim, outcome: Outcome) -> Result<Move, NeedsReconcile> {
     let lost = |what: &str| {
         let detail = format!("the planned move has no {what}; rerun reconcile_upstream");
         needs(ReconcileReason::WorktreeUnresolved, &detail, Vec::new())
@@ -138,6 +153,7 @@ fn journal_entry(facts: &Facts, outcome: Outcome) -> Result<Move, NeedsReconcile
         let shown = path.and_then(|path| path.to_str()).map(str::to_owned);
         shown.ok_or_else(|| lost(what))
     };
+    let facts = &claim.seen.facts;
     let lane = outcome.move_from.ok_or_else(|| lost("starting point"))?;
     Ok(Move {
         repo_root: utf8(
@@ -149,10 +165,19 @@ fn journal_entry(facts: &Facts, outcome: Outcome) -> Result<Move, NeedsReconcile
         old_tip: lane.tip,
         new_tip: outcome.tip.ok_or_else(|| lost("target commit"))?,
         plan: outcome.plan,
+        intent: Some(claim.intent.clone()),
     })
 }
 
 impl Draft {
+    #[cfg(test)]
+    pub(super) fn after_status(&self, change: impl FnOnce() + Send + 'static) {
+        self.git
+            .as_ref()
+            .expect("a repository")
+            .after_status(change);
+    }
+
     /// Decides what the plan leads to; one made on a tip the lane has left leads nowhere.
     pub(super) async fn confirm(self, daemon: &AkortDaemon, claim: &Claim) -> Next {
         let facts = &claim.seen.facts;
@@ -161,6 +186,7 @@ impl Draft {
             mut outcome,
             mut observations,
         } = self;
+        let note = outcome.note.take();
         if let Some(git) = git {
             let planned = outcome.branch_tip.clone();
             if let Some(BaselineChange::Set(baseline)) = &outcome.plan.baseline
@@ -169,28 +195,26 @@ impl Draft {
                 outcome = reconcile::refuse(facts, &error.into());
                 observations.clear();
             }
-            let now = locate::resolve(&git, facts.locator.as_ref()).await;
-            if let Some(why) = moved_on(planned.as_ref(), &now) {
-                return Next::Replan(why);
-            }
             let mut updates = outcome.plan.updates.iter();
-            if updates.any(|update| update.acknowledged.is_some())
-                && let Some(why) = edited_since(&git, &now).await
-            {
+            // Git looks at the files again when it moves the lane, so only a settle in place needs it here.
+            let acknowledges =
+                outcome.move_from.is_none() && updates.any(|update| update.acknowledged.is_some());
+            if let Some(why) = moved_on(&git, facts, planned.as_ref(), acknowledges).await {
                 return Next::Replan(why);
             }
             if outcome.move_from.is_some() {
-                match journal_entry(facts, outcome) {
+                match journal_entry(claim, outcome) {
                     Ok(record) => return Next::Move { git, record },
                     Err(record) => outcome = reconcile::refuse(facts, &record),
                 }
             }
         }
-        Next::Settle(Settlement {
+        let settlement = Settlement {
             tip: outcome.tip,
             moved: false,
             plan: outcome.plan,
             observations,
-        })
+        };
+        Next::Settle(settlement, note)
     }
 }

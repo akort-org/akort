@@ -2,7 +2,7 @@
 
 use super::super::git::{GitError, Merge, RepoGit, needs};
 use super::super::{NeedsReconcile, ReconcileReason};
-use super::DepFacts;
+use super::{DepFacts, Facts};
 
 /// How one dep stands against the lane, before contract bumps are considered.
 pub(super) enum Standing {
@@ -122,19 +122,34 @@ async fn branch_base(
     }
 }
 
-/// The way out of a rewind; a merge of F1 would change nothing.
-pub(super) fn rewind_record(dep: &DepFacts, final_sha: &str) -> NeedsReconcile {
+/// Why the lane does not hold a rewound upstream; a merge of F1 would change nothing.
+pub(super) async fn rewind_record(
+    git: &RepoGit,
+    facts: &Facts,
+    dep: &DepFacts,
+    final_sha: &str,
+) -> Result<NeedsReconcile, GitError> {
     let (upstream_id, base_sha) = (&dep.prerequisite_id, &dep.dep.base_sha);
-    let detail = format!(
-        "{upstream_id} finished at {final_sha}, before its mark {base_sha}, so the lane must drop what came after: in its worktree run git rebase --onto {final_sha} {base_sha} (git merge {final_sha} changes nothing), then rerun reconcile_upstream"
-    );
-    needs(ReconcileReason::NoSafeBase, &detail, Vec::new())
+    let record = |detail: &str| needs(ReconcileReason::NoSafeBase, detail, Vec::new());
+    for other in &facts.deps {
+        if let Some(other_final) = &other.dep.final_sha
+            && holds(git, base_sha, other_final).await?
+        {
+            return Ok(record(&format!(
+                "{} finished at {other_final}, which still contains {base_sha}; {upstream_id} withdrew that mark by finishing at {final_sha}. No commit can hold both and a rebase does not help: replan these dependencies",
+                other.prerequisite_id
+            )));
+        }
+    }
+    Ok(record(&format!(
+        "{upstream_id} finished at {final_sha}, before its mark {base_sha}, so the lane must drop what came after: in its worktree run git rebase --onto {final_sha} {base_sha} (a git merge changes nothing), then rerun reconcile_upstream"
+    )))
 }
 
 /// Judges `dep` at `start`; a clean merge advances `merged`, the tip all planned merges build on.
 pub(super) async fn judge(
     git: &RepoGit,
-    node_id: &str,
+    facts: &Facts,
     dep: &DepFacts,
     start: &str,
     merged: &mut String,
@@ -158,7 +173,7 @@ pub(super) async fn judge(
         return blocked(ReconcileReason::FinalShaUnavailable, detail, Vec::new());
     }
     if rewound(git, base_sha, final_sha).await? {
-        return Err(rewind_record(dep, final_sha));
+        return Err(rewind_record(git, facts, dep, final_sha).await?);
     }
     if merged != start && git.contains(final_sha, merged).await? {
         return Ok(Standing::Merged);
@@ -177,7 +192,10 @@ pub(super) async fn judge(
             blocked(ReconcileReason::Conflict, detail, paths)
         }
         Merge::Clean { tree } => {
-            let message = format!("akort: reconcile {node_id} onto {upstream_id}@{final_sha}");
+            let message = format!(
+                "akort: reconcile {} onto {upstream_id}@{final_sha}",
+                facts.node_id
+            );
             let parents = [merged.as_str(), final_sha];
             *merged = git.commit_tree(&tree, &parents, &message, false).await?;
             Ok(Standing::Merged)

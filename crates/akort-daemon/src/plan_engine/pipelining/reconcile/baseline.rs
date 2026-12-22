@@ -167,7 +167,14 @@ async fn advance(
                 .map_err(|error| (Some(index), error))?;
         }
     }
-    Ok((baseline != before).then_some(BaselineChange::Set(baseline)))
+    // Stored even if it equals the lane's start, so that "none stored" means none could be computed.
+    let settled_elsewhere =
+        facts.deps.iter().zip(settled).any(|(dep, settled)| {
+            *settled && dep.dep.final_sha.as_ref() != Some(&dep.dep.base_sha)
+        });
+    let changed = baseline != before || settled_elsewhere;
+    let stored = facts.baseline.as_ref() == Some(&baseline);
+    Ok((changed && !stored).then_some(BaselineChange::Set(baseline)))
 }
 
 /// What the settled deps make of the lane's baseline; `None` when nothing changes.

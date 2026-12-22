@@ -5,8 +5,8 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use super::super::{
-    BaselineChange, Basis, BumpObservation, ContractBump, DepUpdate, Locator, NeedsReconcile, Plan,
-    ReconcileReason,
+    BaselineChange, Basis, BumpObservation, ContractBump, DepUpdate, IntentClaim, Locator,
+    NeedsReconcile, Plan, ReconcileReason,
 };
 use super::*;
 use crate::AkortDaemon;
@@ -127,6 +127,10 @@ fn a_move() -> Move {
             }],
             baseline: Some(BaselineChange::Set(baseline())),
         },
+        intent: Some(IntentClaim {
+            key: "reconcile:n:1".to_owned(),
+            generation: 2,
+        }),
     }
 }
 

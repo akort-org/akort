@@ -92,14 +92,16 @@ pub(crate) fn load(conn: &Connection) -> Result<PipeliningState, DaemonError> {
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let (node_id, plan): (String, String) = (row.get(0)?, row.get(6)?);
+        let (node_id, journal): (String, String) = (row.get(0)?, row.get(6)?);
+        let (plan, intent) = from_json("node_reconcile_moves", &node_id, &journal)?;
         let record = Move {
             repo_root: row.get(1)?,
             worktree_path: row.get(2)?,
             branch: row.get(3)?,
             old_tip: row.get(4)?,
             new_tip: row.get(5)?,
-            plan: from_json("node_reconcile_moves", &node_id, &plan)?,
+            plan,
+            intent,
         };
         state.moves.insert(node_id, record);
     }
@@ -342,7 +344,7 @@ pub(crate) fn open_move(tx: &mut Tx, node_id: &str, record: Move) -> Result<(), 
             record.branch,
             record.old_tip,
             record.new_tip,
-            to_json(&record.plan)?,
+            to_json(&(&record.plan, &record.intent))?,
         ],
     )?;
     mirror(tx).moves.insert(node_id.to_owned(), record);

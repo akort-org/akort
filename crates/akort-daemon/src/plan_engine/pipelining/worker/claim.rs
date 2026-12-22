@@ -2,9 +2,12 @@
 
 use akort_proto::v1;
 use rusqlite::{OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
 
 use super::super::reconcile::{DepFacts, Facts};
-use super::super::{Intent, RECONCILE_KIND, RepoBinding, gate, hooks, locate};
+use super::super::{
+    ExplicitRequest, Intent, IntentClaim, RECONCILE_KIND, RepoBinding, gate, locate,
+};
 use super::settle;
 use crate::error::{Rejection, issue};
 use crate::mesh::interlock;
@@ -25,8 +28,7 @@ pub(super) struct Snapshot {
 
 #[derive(Debug)]
 pub(super) struct Claim {
-    pub key: String,
-    pub generation: u64,
+    pub intent: IntentClaim,
     pub seen: Snapshot,
 }
 
@@ -63,7 +65,7 @@ pub(super) fn retired(state: &DaemonState, node_id: &str) -> Option<&'static str
 pub(super) fn gather(
     tx: &Tx,
     node_id: &str,
-    explicit: Option<super::super::ExplicitRequest>,
+    explicit: Option<ExplicitRequest>,
 ) -> Result<Snapshot, Rejection> {
     let state = tx.state();
     let node = live_node(tx, node_id)?;
@@ -161,11 +163,8 @@ pub(super) fn next(tx: &mut Tx) -> Result<Option<Claim>, Rejection> {
             )
             .map_err(sql_error)?;
         let seen = gather(tx, &node_id, intent.explicit)?;
-        return Ok(Some(Claim {
-            key,
-            generation,
-            seen,
-        }));
+        let intent = IntentClaim { key, generation };
+        return Ok(Some(Claim { intent, seen }));
     }
 }
 
@@ -176,7 +175,7 @@ pub(super) fn overtaken(tx: &Tx, claim: &Claim) -> Result<Option<&'static str>, 
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM outbox
              WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
-            params![claim.key, claim.generation as i64],
+            params![claim.intent.key, claim.intent.generation as i64],
             |row| row.get(0),
         )
         .map_err(sql_error)?;
@@ -190,16 +189,21 @@ pub(super) fn overtaken(tx: &Tx, claim: &Claim) -> Result<Option<&'static str>, 
     Ok((now != claim.seen).then_some("the lane's recorded state changed during the run"))
 }
 
-fn end(tx: &Tx, claim: &Claim, state: &str) -> Result<(), Rejection> {
+/// Whether `intent` was still claimed and is now in `state`.
+pub(super) fn end(tx: &Tx, intent: &IntentClaim, state: &str) -> Result<bool, Rejection> {
     let ended = tx
         .sql()
         .execute(
             "UPDATE outbox SET state = ?3
              WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
-            params![claim.key, claim.generation as i64, state],
+            params![intent.key, intent.generation as i64, state],
         )
         .map_err(sql_error)?;
-    if ended == 1 {
+    Ok(ended == 1)
+}
+
+fn end_held(tx: &Tx, claim: &Claim, state: &str) -> Result<(), Rejection> {
+    if end(tx, &claim.intent, state)? {
         Ok(())
     } else {
         Err(issue(v1::IssueCode::StaleTurn))
@@ -207,36 +211,54 @@ fn end(tx: &Tx, claim: &Claim, state: &str) -> Result<(), Rejection> {
 }
 
 pub(super) fn finish(tx: &Tx, claim: &Claim) -> Result<(), Rejection> {
-    end(tx, claim, "done")
+    end_held(tx, claim, "done")
+}
+
+/// The answer of a finished explicit call, kept in its row beside the request.
+#[derive(Serialize, Deserialize)]
+struct Answered {
+    explicit: Option<ExplicitRequest>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Leaves `note` for whoever waits for the claimed call.
+pub(super) fn leave_note(tx: &Tx, claim: &Claim, note: String) -> Result<(), Rejection> {
+    let answered = Answered {
+        explicit: claim.seen.facts.explicit.clone(),
+        note: Some(note),
+    };
+    let payload = serde_json::to_vec(&answered).expect("string-keyed answer always serializes");
+    tx.sql()
+        .execute(
+            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+            params![claim.intent.key, payload],
+        )
+        .map(drop)
+        .map_err(sql_error)
+}
+
+pub(super) fn read_note(key: &str, payload: Option<&[u8]>) -> Option<String> {
+    let decoded = serde_json::from_slice::<Answered>(payload.unwrap_or_default());
+    decoded.map_or_else(
+        |error| {
+            tracing::warn!(%key, %error, "undecodable reconcile intent; it has no note");
+            None
+        },
+        |answered| answered.note,
+    )
 }
 
 /// Puts the row back for a run on fresh facts; the last allowed claim records the failure instead.
 pub(super) fn release(tx: &mut Tx, claim: &Claim, why: &str) -> Result<(), Rejection> {
-    let (key, generation) = (&claim.key, claim.generation);
-    if generation < MAX_CLAIMS {
+    let IntentClaim { key, generation } = &claim.intent;
+    if *generation < MAX_CLAIMS {
         tracing::info!(%key, node_id = claim.node_id(), generation, why, "reconcile run overtaken; planning again");
-        return end(tx, claim, "pending");
+        return end_held(tx, claim, "pending");
     }
     tracing::warn!(%key, node_id = claim.node_id(), generation, why, "reconcile intent given up");
     settle::give_up(tx, claim.node_id(), why)?;
     finish(tx, claim)
-}
-
-/// Queues a background run unless the node already has an unfinished row.
-pub(super) fn ensure_queued(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
-    let queued: bool = tx
-        .sql()
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM outbox WHERE target_kind = 'plan_nodes'
-             AND target_id = ?1 AND kind = ?2 AND state != 'done')",
-            params![node_id, RECONCILE_KIND],
-            |row| row.get(0),
-        )
-        .map_err(sql_error)?;
-    if !queued {
-        hooks::enqueue(tx, node_id, None);
-    }
-    Ok(())
 }
 
 /// Only valid under the engine lock, where no run of this process holds a claim.

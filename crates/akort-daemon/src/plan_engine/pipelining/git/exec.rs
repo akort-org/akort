@@ -174,14 +174,12 @@ impl RepoGit {
         exec(self.command_in(worktree, args), op, &[], LIMITS).await
     }
 
-    /// Runs `command` with every hook declared as `hook.<name>.command` off; `core.hooksPath` does not cover them.
-    pub(super) async fn run_hookless(
+    /// Switches every hook declared as `hook.<name>.command` off for `command`; `core.hooksPath` does not cover them.
+    pub(super) async fn without_hooks(
         &self,
         dir: &Path,
         mut command: Command,
-        op: &'static str,
-        input: &[u8],
-    ) -> Result<Done, GitError> {
+    ) -> Result<Command, GitError> {
         const LIST: &str = "config --get-regexp";
         let args = [
             "config",
@@ -205,6 +203,17 @@ impl RepoGit {
                 .env(format!("GIT_CONFIG_KEY_{index}"), format!("{hook}.enabled"))
                 .env(format!("GIT_CONFIG_VALUE_{index}"), "false");
         }
+        Ok(command)
+    }
+
+    pub(super) async fn run_hookless(
+        &self,
+        dir: &Path,
+        command: Command,
+        op: &'static str,
+        input: &[u8],
+    ) -> Result<Done, GitError> {
+        let command = self.without_hooks(dir, command).await?;
         exec(command, op, input, LIMITS).await
     }
 }

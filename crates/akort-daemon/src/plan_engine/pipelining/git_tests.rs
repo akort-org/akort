@@ -186,7 +186,8 @@ async fn a_clean_merge_is_built_on_objects_then_moved() {
         format!("{mine} {theirs}|akortd|akortd@localhost|akort: reconcile")
     );
 
-    let moved = git.fast_forward(&lane, &merged).await.expect("move");
+    let at = git.at(&lane).await;
+    let moved = git.fast_forward(&lane, &at, &merged).await.expect("move");
     assert_eq!(moved, FastForward::Moved);
     assert_eq!(moved.refusal(), None);
     assert_eq!(repo.tip("lane"), merged);
@@ -306,7 +307,11 @@ async fn revisions_and_ancestry_separate_no_from_failure() {
         assert!(git.commit(rev).await.is_err());
         assert!(git.contains(rev, &l1).await.is_err());
         assert!(git.merge_tree(&l1, &l1, rev).await.is_err());
-        assert!(git.fast_forward(&left, rev).await.is_err());
+        assert!(
+            git.fast_forward(&left, &git.at(&left).await, rev)
+                .await
+                .is_err()
+        );
     }
 }
 
