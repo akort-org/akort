@@ -151,7 +151,7 @@ impl Inner {
     fn stop_flusher(&self, has_failed: bool) -> bool {
         let mut state = self.state.lock();
         // Read under the state lock: a store reopened after this finds the flusher stopped and restarts it.
-        let is_closed = self.link.lock().closed;
+        let is_closed = self.uplink.lock().closed;
         let stops = state.cursors.is_empty() || (has_failed && is_closed);
         state.cursors.is_flusher_running = !stops;
         stops

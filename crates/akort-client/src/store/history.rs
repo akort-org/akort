@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::state_cell::StateGuard;
 use super::{AkortStore, Inner, State};
 use crate::client::Rpc;
 use crate::transcripts::{LoadOlder, PageToken, ThreadWindow};
@@ -186,7 +187,7 @@ impl OlderLoad {
         }))
     }
 
-    fn supersede(&mut self, state: &mut State, reason: &str) -> Step {
+    fn supersede(&mut self, state: &mut StateGuard<'_>, reason: &str) -> Step {
         tracing::debug!(thread_id = %self.thread_id, reason, "older page dropped");
         self.end(state, |_| {});
         Step::Done(LoadOlder::Superseded)
@@ -210,7 +211,7 @@ impl OlderLoad {
     }
 
     /// Clears `loading` and publishes, unless the window is no longer this load's.
-    fn end(&mut self, state: &mut State, change: impl FnOnce(&mut crate::OlderState)) {
+    fn end(&mut self, state: &mut StateGuard<'_>, change: impl FnOnce(&mut crate::OlderState)) {
         if std::mem::replace(&mut self.is_finished, true) || self.window(state).is_none() {
             return;
         }

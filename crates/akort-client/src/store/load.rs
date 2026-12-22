@@ -108,22 +108,18 @@ impl Inner {
             Ok(loaded) => loaded,
             Err(error) => {
                 drop(read_guard);
-                let frame = {
-                    let mut state = self.state.lock();
-                    // A superseded load must not restart the one that replaced it.
-                    if !state.table.is_current(&interest_id, generation) {
-                        return;
-                    }
-                    state.table.rebase(&interest_id)
-                };
                 tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
-                if let Some(frame) = frame {
-                    self.send(frame);
+                let mut state = self.state.lock();
+                // A superseded load must not restart the one that replaced it.
+                if state.table.is_current(&interest_id, generation)
+                    && let Some(frame) = state.table.rebase(&interest_id)
+                {
+                    state.send(frame);
                 }
                 return;
             }
         };
-        let resume = {
+        {
             let mut state = self.state.lock();
             if let Some(guard) = read_guard.as_mut() {
                 guard.finish(&mut state);
@@ -395,12 +391,10 @@ impl Inner {
                     .advance_cursor(scope, cursor);
             }
             self.note_applied(&mut state, &interest_id, generation, cursor);
-            let resume = state.table.resume_after_overflow(&interest_id, generation);
+            if let Some(frame) = state.table.resume_after_overflow(&interest_id, generation) {
+                state.send(frame);
+            }
             self.publish(&mut state);
-            resume
-        };
-        if let Some(frame) = resume {
-            self.send(frame);
         }
     }
 }

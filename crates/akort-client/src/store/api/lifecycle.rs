@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, watch};
 
 use crate::client::{AkortClient, Rpc};
@@ -10,8 +9,9 @@ use crate::outbox::{DeviceScope, DeviceStorage, MemoryDeviceStorage};
 use crate::store::cursor_flush::CursorLedger;
 use crate::store::listing::ShortLists;
 use crate::store::scheduled::ScheduledTasksWatermark;
-use crate::store::stream::supervise;
-use crate::store::{AkortStore, ConnectionState, Inner, Link, State, StoreSnapshot};
+use crate::store::state_cell::{Operation, StateCell};
+use crate::store::stream::{Uplink, supervise};
+use crate::store::{AkortStore, ConnectionState, Inner, State, StoreSnapshot};
 use crate::sync::{Collection, InterestSpec, InterestTable};
 use crate::{ClientError, v1};
 
@@ -29,38 +29,31 @@ impl AkortStore {
             environment_id: scope.environment_id.clone(),
             ..Default::default()
         };
-        let (revision, _) = watch::channel(0);
+        let state = State {
+            table: InterestTable::new(scope.environment_id.clone()),
+            view,
+            commands: BTreeMap::new(),
+            unrecorded: BTreeMap::new(),
+            cursors: CursorLedger::default(),
+            seen: BTreeSet::new(),
+            seen_order: VecDeque::new(),
+            refresh_requests: 0,
+            refresh_applied: BTreeMap::new(),
+            refresh_scoped_latest: BTreeMap::new(),
+            global_guide_invalidated_gen: 0,
+            scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
+            project_sync: crate::project_sync::ProjectSyncState::default(),
+            in_flight_project_reads: 0,
+            short_lists: ShortLists::default(),
+        };
+        let uplink = Arc::new(Uplink::default());
         Self {
             inner: Arc::new(Inner {
                 client,
                 storage,
-                state: Mutex::new(State {
-                    table: InterestTable::new(scope.environment_id.clone()),
-                    view: view.clone(),
-                    commands: BTreeMap::new(),
-                    unrecorded: BTreeMap::new(),
-                    cursors: CursorLedger::default(),
-                    seen: BTreeSet::new(),
-                    seen_order: VecDeque::new(),
-                    refresh_requests: 0,
-                    refresh_applied: BTreeMap::new(),
-                    refresh_scoped_latest: BTreeMap::new(),
-                    global_guide_invalidated_gen: 0,
-                    scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
-                    project_sync: crate::project_sync::ProjectSyncState::default(),
-                    in_flight_project_reads: 0,
-                    short_lists: ShortLists::default(),
-                }),
+                state: StateCell::new(state, uplink.clone()),
                 scope,
-                published: RwLock::new(Arc::new(view)),
-                revision,
-                link: Mutex::new(Link {
-                    session: 0,
-                    outbound: None,
-                    closed: false,
-                    supervising: false,
-                }),
-                wake: Notify::new(),
+                uplink,
                 cursor_write: tokio::sync::Mutex::new(()),
                 flush_cursors_now: Arc::new(Notify::new()),
                 pinned_threads: Arc::default(),
@@ -76,14 +69,14 @@ impl AkortStore {
         &self.inner.scope
     }
 
-    /// The latest complete projection; cheap to clone and safe to hold across frames.
+    /// The latest complete projection, including the caller's own calls; cheap to clone and safe to hold across frames.
     pub fn snapshot(&self) -> Arc<StoreSnapshot> {
-        self.inner.published.read().clone()
+        self.inner.state.snapshot()
     }
 
     /// Revision notifications for GPUI `Entity<AkortStore>` or UniFFI observers; no polling or idle repaint.
     pub fn changes(&self) -> watch::Receiver<u64> {
-        self.inner.revision.subscribe()
+        self.inner.state.revisions()
     }
 
     /// Resolves with the first snapshot satisfying `pred`, waiting on change notifications only.
@@ -93,9 +86,9 @@ impl AkortStore {
     ) -> Rpc<Arc<StoreSnapshot>> {
         let inner = self.inner.clone();
         Box::pin(async move {
-            let mut rx = inner.revision.subscribe();
+            let mut rx = inner.state.revisions();
             loop {
-                let snapshot = inner.published.read().clone();
+                let snapshot = inner.state.snapshot();
                 if pred(&snapshot) {
                     return Ok(snapshot);
                 }
@@ -107,7 +100,7 @@ impl AkortStore {
     /// Starts the per-environment transport supervisor; reconnects with jittered capped backoff.
     pub fn start(&self) {
         let is_supervised = {
-            let mut link = self.inner.link.lock();
+            let mut link = self.inner.uplink.lock();
             link.closed = false;
             std::mem::replace(&mut link.supervising, true)
         };
@@ -119,19 +112,19 @@ impl AkortStore {
         tokio::spawn(async move {
             supervise(weak.clone()).await;
             if let Some(inner) = weak.upgrade() {
-                inner.link.lock().supervising = false;
+                inner.uplink.lock().supervising = false;
             }
         });
     }
 
     /// Closes the environment stream. Agents keep running on their host.
     pub fn close(&self) {
-        let mut link = self.inner.link.lock();
+        let mut link = self.inner.uplink.lock();
         link.closed = true;
         link.outbound = None;
         drop(link);
         self.inner.set_connection(ConnectionState::Closed);
-        self.inner.wake.notify_one();
+        self.inner.uplink.wake.notify_one();
         self.inner.hurry_cursors();
     }
 
@@ -143,34 +136,18 @@ impl AkortStore {
 
     /// Explicit Retry, network-up or foreground: drop the current stream and reconnect immediately.
     pub fn reconnect_now(&self) {
-        self.inner.link.lock().outbound = None;
-        self.inner.wake.notify_one();
+        self.inner.uplink.lock().outbound = None;
+        self.inner.uplink.wake.notify_one();
     }
 
     /// Registers (or replaces) an interest; its snapshot loads at the server's cut and later deltas apply in order.
     pub fn open_interest(&self, spec: InterestSpec) {
-        let frame = {
-            let mut state = self.inner.state.lock();
-            state.cursors.forget(&spec.interest_id);
-            let frame = state.table.subscribe(spec);
-            self.inner.publish(&mut state);
-            frame
-        };
-        self.inner.send(frame);
+        self.inner.state.submit(Operation::OpenInterest(spec));
     }
 
     pub fn close_interest(&self, interest_id: &str) {
-        let frame = {
-            let mut state = self.inner.state.lock();
-            let frame = state.table.close(interest_id);
-            state.forget_lists_of(interest_id);
-            state.cursors.forget(interest_id);
-            self.inner.publish(&mut state);
-            frame
-        };
-        if let Some(frame) = frame {
-            self.inner.send(frame);
-        }
+        let operation = Operation::CloseInterest(interest_id.to_owned());
+        self.inner.state.submit(operation);
     }
 
     /// Opens the environment-wide interest covering missions, waves, requests, plan, PRs, routing, machines and recovery.
@@ -184,15 +161,12 @@ impl AkortStore {
         });
     }
 
+    /// Never waits for the reducer, like opening and closing interests: `snapshot` shows it at once, observers once it is applied.
     pub fn set_draft(&self, thread_id: &str, text: &str) {
-        let mut state = self.inner.state.lock();
-        let drafts = Arc::make_mut(&mut state.view.drafts);
-        if text.is_empty() {
-            drafts.remove(thread_id);
-        } else {
-            drafts.insert(thread_id.to_owned(), text.to_owned());
-        }
-        self.inner.publish(&mut state);
+        self.inner.state.submit(Operation::SetDraft {
+            thread_id: thread_id.to_owned(),
+            text: text.to_owned(),
+        });
     }
 
     /// Hides the banner without authorizing execution; the batch stays accessible.
