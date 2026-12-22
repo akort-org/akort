@@ -32,21 +32,9 @@ const fn copies(bodies: usize, other_threads: usize) -> Copies {
     }
 }
 
-/// Per row count: append, edit newest, edit middle; the budget is `copies(1, 0)` for each.
-const BASE_COPIES: [(usize, [Copies; 3]); 2] = [
-    (
-        1_000,
-        [copies(1_001, 990), copies(1_000, 990), copies(1_000, 990)],
-    ),
-    (
-        100_000,
-        [
-            copies(100_001, 99_000),
-            copies(100_000, 99_000),
-            copies(100_000, 99_000),
-        ],
-    ),
-];
+/// Per row count: append, edit newest, edit middle.
+const COPY_BUDGET: [(usize, [Copies; 3]); 2] =
+    [(1_000, [copies(1, 0); 3]), (100_000, [copies(1, 0); 3])];
 const BASE_DELTA_BURST_REVISIONS: u64 = 200;
 const BASE_CURSOR_BURST_REVISIONS: u64 = 200;
 
@@ -163,7 +151,7 @@ fn one_transcript_delta_copies() {
         "{:>7} | {:<11} | {:>13} | {:>16} | unshared collections",
         "rows", "delta", "bodies copied", "of other threads"
     );
-    for (rows, expected) in BASE_COPIES {
+    for (rows, expected) in COPY_BUDGET {
         let snap = fixture(rows);
         assert_eq!((snap.transcript.len(), snap.agents.len()), (rows, AGENTS));
         let longer = "Message edited: the answer kept streaming and is now a good deal longer.";

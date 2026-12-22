@@ -391,6 +391,17 @@ impl HookedClient {
     }
 
     pub async fn push_delta(&self, interest_id: &str, cursor: u64, change: v1::event::Change) {
+        self.push_event(interest_id, cursor, None, change).await;
+    }
+
+    /// `push_delta` for a change that a request caused.
+    pub async fn push_event(
+        &self,
+        interest_id: &str,
+        cursor: u64,
+        request_id: Option<&str>,
+        change: v1::event::Change,
+    ) {
         let tx = self.stream_tx.lock().clone().expect("stream active");
         let generation = *self
             .gens
@@ -403,7 +414,7 @@ impl HookedClient {
             generation,
             event: Some(v1::Event {
                 event_id: format!("epoch-edge:{cursor}"),
-                client_request_id: None,
+                client_request_id: request_id.map(str::to_owned),
                 change: Some(change),
             }),
         };
