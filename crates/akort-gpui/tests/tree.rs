@@ -435,6 +435,82 @@ fn viewport_culling_margin_and_crossing_edges() {
 }
 
 #[test]
+fn zero_hover_and_selection_layout_shift() {
+    let agents = make_atlas_126_agents();
+    let layout_rect = compute_layout(1440.0, 900.0, false, false);
+    let metrics = metrics_for_layout(&layout_rect);
+
+    let mut cache = TreeCache::default();
+    cache.sync_from_snapshot(
+        "mission-live-courier",
+        "agent-coordinator",
+        &agents,
+        1,
+        None,
+        false,
+        None,
+        layout_rect.mode,
+        metrics,
+    );
+    let camera = auto_fit_camera(cache.layout.world, &layout_rect);
+    let baseline_cards = cache.layout.cards.clone();
+    let baseline_visible = cull(
+        &cache.layout,
+        &camera,
+        layout_rect.panel_body.w,
+        layout_rect.panel_body.h,
+    );
+    let baseline_projected = project_visible_cards(&cache.layout, &baseline_visible, &camera);
+    let baseline_buckets = cache.minimap.buckets.clone();
+    let baseline_counts = (cache.minimap.rebuilds, cache.minimap.recounts);
+
+    for &(idx, card_screen) in &baseline_projected {
+        let hovered_id = cache.layout.cards[idx].id.clone();
+        cache.sync_from_snapshot(
+            "mission-live-courier",
+            "agent-coordinator",
+            &agents,
+            1,
+            None,
+            false,
+            Some(&hovered_id),
+            layout_rect.mode,
+            metrics,
+        );
+        let after_visible = cull(
+            &cache.layout,
+            &camera,
+            layout_rect.panel_body.w,
+            layout_rect.panel_body.h,
+        );
+        let after_projected = project_visible_cards(&cache.layout, &after_visible, &camera);
+        assert_eq!(
+            cache.layout.cards, baseline_cards,
+            "card layout shifted on hover"
+        );
+        assert_eq!(
+            after_projected, baseline_projected,
+            "screen rects shifted on hover"
+        );
+        assert_eq!(cache.minimap.buckets, baseline_buckets);
+        assert_eq!(
+            (cache.minimap.rebuilds, cache.minimap.recounts),
+            baseline_counts
+        );
+
+        if let Some(tray) = tray_geometry(card_screen, layout_rect.panel_body.h, 1.0) {
+            assert_eq!(tray.rect.w, card_screen.w);
+            assert_eq!(tray.rect.h, TRAY_H);
+            if tray.flipped_above {
+                assert!((tray.rect.bottom() - card_screen.y).abs() < 1e-3);
+            } else {
+                assert!((tray.rect.y - card_screen.bottom()).abs() < 1e-3);
+            }
+        }
+    }
+}
+
+#[test]
 fn folded_deck_and_board_metrics_parity() {
     let laptop = compute_layout(1440.0, 900.0, false, false);
     let wide = compute_layout(2560.0, 1440.0, false, false);

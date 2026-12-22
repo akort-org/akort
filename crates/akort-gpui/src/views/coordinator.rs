@@ -5,6 +5,8 @@ mod composer;
 mod demo;
 mod jump_strip;
 mod live;
+mod live_index;
+mod live_scroll;
 mod phase;
 mod queue;
 mod timeline;
@@ -38,7 +40,7 @@ use jump_strip::render_jump_strip;
 use queue::render_queue_section;
 use timeline::{
     CoordinatorTimelineEntry, ordered_coordinator_timeline, render_fallback_handoff,
-    render_latest_handoff_divider,
+    render_latest_handoff_divider, transcript_item,
 };
 use transcript_row::ThreadScope;
 use workers::{render_spawn_card, render_worker_group};
@@ -48,6 +50,8 @@ const EXPANDED_WAVE_LIMIT: usize = 8;
 const READING_PAD: f32 = 16.0;
 /// Worker cards belong to the turn above them.
 const CARDS_AFTER_TURN: f32 = 12.0;
+const COLUMN_PAD_TOP: f32 = 16.0;
+const COLUMN_PAD_BOTTOM: f32 = 20.0;
 const NEEDS_YOU_STRIP_H: f32 = 32.0;
 const NO_ERRORS_COPY: &str = "No errors or handoffs recorded in this thread.";
 
@@ -136,7 +140,6 @@ pub fn coordinator_composer_focus_handle(cx: &mut App) -> FocusHandle {
 
 #[derive(Default)]
 struct CoordinatorTranscriptCache {
-    snapshot_revision: Option<u64>,
     snapshot_transcript: Option<Arc<BTreeMap<String, v1::TranscriptItem>>>,
     threads: HashMap<String, Arc<Vec<String>>>,
     #[cfg(test)]
@@ -145,20 +148,18 @@ struct CoordinatorTranscriptCache {
 
 impl Global for CoordinatorTranscriptCache {}
 
-/// Transcript keys of `thread_id`, cached until the snapshot changes; the timeline orders them.
+/// Transcript keys of `thread_id`, cached until the transcript changes; the timeline orders them.
 fn cached_thread_item_keys(
     snapshot: &StoreSnapshot,
     thread_id: &str,
     cx: &mut App,
 ) -> Arc<Vec<String>> {
     let cache = cx.default_global::<CoordinatorTranscriptCache>();
-    let same_snapshot = cache.snapshot_revision == Some(snapshot.revision)
-        && cache
-            .snapshot_transcript
-            .as_ref()
-            .is_some_and(|t| Arc::ptr_eq(t, &snapshot.transcript));
-    if !same_snapshot {
-        cache.snapshot_revision = Some(snapshot.revision);
+    let same_transcript = cache
+        .snapshot_transcript
+        .as_ref()
+        .is_some_and(|t| Arc::ptr_eq(t, &snapshot.transcript));
+    if !same_transcript {
         cache.snapshot_transcript = Some(Arc::clone(&snapshot.transcript));
         cache.threads.clear();
     }
@@ -532,19 +533,6 @@ fn render_thread_column(
         thread_id,
         bump,
     };
-    let body = if demo::is_demo_thread(session, thread_id) {
-        Ok(demo::render_demo_rows(
-            scope,
-            &item_keys,
-            jump_filter,
-            expanded_waves,
-            ui,
-            cx,
-        ))
-    } else {
-        live::render_live_rows(scope, &item_keys, jump_filter, cx)
-    };
-
     let wrapper = div()
         .relative()
         .flex_1()
@@ -552,10 +540,17 @@ fn render_thread_column(
         .w_full()
         .h_full()
         .overflow_hidden();
-    let rows = match body {
-        Ok(rows) => rows,
-        Err(placeholder) => return wrapper.child(placeholder).into_any_element(),
-    };
+    if !demo::is_demo_thread(session, thread_id) {
+        return wrapper
+            .child(live::render_live_conversation(
+                scope,
+                &item_keys,
+                jump_filter,
+                cx,
+            ))
+            .into_any_element();
+    }
+    let rows = demo::render_demo_rows(scope, &item_keys, jump_filter, expanded_waves, ui, cx);
     let col = div()
         .flex()
         .flex_col()
@@ -564,13 +559,13 @@ fn render_thread_column(
         .overflow_hidden()
         .gap(px(TURN_GAP))
         .px(px(READING_PAD))
-        .pt(px(16.0))
-        .pb(px(20.0))
+        .pt(px(COLUMN_PAD_TOP))
+        .pb(px(COLUMN_PAD_BOTTOM))
         .children(rows);
 
     let scroll_key = format!("coordinator:{thread_id}");
     let (scroll_handle, show_jump_pill, unread_count) =
-        agent_chat::sync_transcript_scroll(&scroll_key, item_keys.len(), cx);
+        agent_chat::sync_transcript_scroll(&scroll_key, item_keys.len(), None, cx);
 
     let scroll_view = div()
         .id("coordinator-thread")
@@ -583,10 +578,16 @@ fn render_thread_column(
 
     wrapper
         .child(scroll_view)
-        .children(
-            show_jump_pill
-                .then(|| agent_chat::render_new_messages_pill(&scroll_key, unread_count, bump, cx)),
-        )
+        .children(show_jump_pill.then(|| {
+            let jump_key = scroll_key.clone();
+            agent_chat::render_new_messages_pill(
+                &scroll_key,
+                unread_count,
+                bump,
+                move |cx| agent_chat::jump_transcript_to_bottom(&jump_key, cx),
+                cx,
+            )
+        }))
         .into_any_element()
 }
 
@@ -707,6 +708,9 @@ mod tests {
             assert_eq!(cx.global::<CoordinatorTranscriptCache>().rebuild_count, 1);
 
             snapshot.revision = 11;
+            let after_keystroke = cached_thread_item_keys(&snapshot, "thread-coord", cx);
+            assert!(Arc::ptr_eq(&first, &after_keystroke));
+
             Arc::make_mut(&mut snapshot.transcript).insert(
                 "ti-2".to_owned(),
                 v1::TranscriptItem {
@@ -818,6 +822,25 @@ mod tests {
         let t_1050 = 1_796_467_800_i64;
 
         let mut snapshot = StoreSnapshot::default();
+        Arc::make_mut(&mut snapshot.missions).insert(
+            "mission-live".to_owned(),
+            v1::Mission {
+                root_id: AGENT_COORDINATOR.to_owned(),
+                ..Default::default()
+            },
+        );
+        for (id, parent) in [
+            (AGENT_COORDINATOR, None),
+            (AGENT_MAP_VIEW, Some(AGENT_COORDINATOR.to_owned())),
+        ] {
+            Arc::make_mut(&mut snapshot.agents).insert(
+                id.to_owned(),
+                v1::Agent {
+                    parent_id: parent,
+                    ..Default::default()
+                },
+            );
+        }
         let mut update_0953 = v1::TranscriptItem {
             r#ref: Some(v1::Ref {
                 id: "ti-update-0953".to_owned(),

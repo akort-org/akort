@@ -2,42 +2,30 @@
 
 use super::*;
 
-pub(super) fn resolve_watcher_target(session: &DesktopSession) -> Option<AgentTarget> {
-    if let Some(selected_id) = session.selected_agent_id.as_deref()
-        && session
-            .snapshot
+/// The active thread's watcher: the selected one, else the first it has. Never another thread's.
+fn resolve_watcher(session: &DesktopSession) -> Option<(AgentTarget, &v1::Agent)> {
+    let snapshot = &session.snapshot;
+    let of_thread = |id: &str, agent: &v1::Agent| {
+        agent.role_key == "watcher"
+            && snapshot.agent_mission(id).as_ref() == Some(&session.active_mission_id)
+    };
+    let selected = session
+        .selected_agent_id
+        .as_deref()
+        .and_then(|id| snapshot.agents.get_key_value(id))
+        .filter(|(id, agent)| of_thread(id, agent));
+    let (id, agent) = selected.or_else(|| {
+        snapshot
             .agents
-            .get(selected_id)
-            .is_some_and(|a| a.role_key == "watcher")
-        && let Some(target) = session.resolve_agent_target(selected_id)
-    {
-        return Some(target);
-    }
-    if let Some(id) = session
-        .snapshot
-        .agents
-        .iter()
-        .find(|(id, a)| {
-            a.role_key == "watcher" && session.mission_id_for_agent(id) == session.active_mission_id
-        })
-        .map(|(id, _)| id.clone())
-        && let Some(target) = session.resolve_agent_target(&id)
-    {
-        return Some(target);
-    }
-    if let Some(id) = session
-        .snapshot
-        .agents
-        .iter()
-        .find(|(_, a)| a.role_key == "watcher")
-        .map(|(id, _)| id.clone())
-        && let Some(target) = session.resolve_agent_target(&id)
-    {
-        return Some(target);
-    }
-    session
-        .composer_target_agent_id()
-        .and_then(|id| session.resolve_agent_target(&id))
+            .iter()
+            .find(|(id, agent)| of_thread(id, agent))
+    })?;
+    let target = AgentTarget {
+        mission_id: session.active_mission_id.clone(),
+        agent_id: id.clone(),
+        thread_id: agent.thread_id.clone(),
+    };
+    Some((target, agent))
 }
 
 pub(super) fn render_watcher(
@@ -45,24 +33,18 @@ pub(super) fn render_watcher(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let watcher_target = resolve_watcher_target(session);
-    let watcher_agent = watcher_target
-        .as_ref()
-        .and_then(|target| session.snapshot.agents.get(&target.agent_id));
-    let live = !session.is_shadow();
-    if live && watcher_agent.is_none_or(|agent| agent.role_key != "watcher") {
+    let Some((watcher_target, watcher_agent)) = resolve_watcher(session) else {
         return components::empty_state(
             "radar",
             "No watcher yet",
             "This thread has no watcher agent reporting.",
         )
         .into_any_element();
-    }
-    let watcher_paused = watcher_target
-        .as_ref()
-        .is_some_and(|target| session.is_watcher_agent_paused(&target.agent_id))
-        || watcher_agent.is_some_and(is_watcher_paused);
-    let wire_state = watcher_agent.and_then(|agent| AgentState::from_wire(agent.state));
+    };
+    let live = !session.is_shadow();
+    let watcher_paused = session.is_watcher_agent_paused(&watcher_target.agent_id)
+        || is_watcher_paused(watcher_agent);
+    let wire_state = AgentState::from_wire(watcher_agent.state);
     let watcher_state = if watcher_paused {
         wire_state
             .filter(|state| matches!(state, AgentState::Queued | AgentState::Stopped))
@@ -72,11 +54,11 @@ pub(super) fn render_watcher(
     } else {
         wire_state.or(Some(AgentState::Waiting))
     };
-    let heading = match watcher_agent {
-        Some(agent) if live => agent.title.clone(),
-        _ => "Pull request watch · every 30 min".to_owned(),
+    let heading = if live {
+        watcher_agent.title.clone()
+    } else {
+        "Pull request watch · every 30 min".to_owned()
     };
-    let toggle_target = watcher_target.clone();
     let toggle_icon = if watcher_paused { "play" } else { "pause" };
     let toggle_label = if watcher_paused {
         "Resume watcher"
@@ -108,11 +90,7 @@ pub(super) fn render_watcher(
                     .child(components::icon(toggle_icon, 12.0, theme::MUTED))
                     .child(toggle_label)
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        if let Some(target) = toggle_target.clone() {
-                            s.set_watcher_enabled(&target, next_enabled, cx);
-                        } else {
-                            set_error(s, "No watcher target available", cx);
-                        }
+                        s.set_watcher_enabled(&watcher_target, next_enabled, cx);
                     })),
             ),
     );

@@ -24,14 +24,14 @@ fn toggle_handoff_disclosure(key: &str, default_open: bool, cx: &mut App) {
         .insert(key.to_owned(), !current);
 }
 
-pub(crate) fn handoff_reason_label(reason: Option<i32>) -> &'static str {
-    match reason.and_then(|raw| v1::HandoffReason::try_from(raw).ok()) {
-        Some(v1::HandoffReason::Manual) => "Manual",
-        Some(v1::HandoffReason::Quota) => "Auto · quota",
-        Some(v1::HandoffReason::Outage) => "Auto · outage",
-        Some(v1::HandoffReason::Failback) => "Switch back",
-        None => "Manual",
-    }
+/// `None` when the notice records no reason.
+pub(crate) fn handoff_reason_label(reason: Option<i32>) -> Option<&'static str> {
+    Some(match v1::HandoffReason::try_from(reason?).ok()? {
+        v1::HandoffReason::Manual => "Manual",
+        v1::HandoffReason::Quota => "Auto · quota",
+        v1::HandoffReason::Outage => "Auto · outage",
+        v1::HandoffReason::Failback => "Switch back",
+    })
 }
 
 pub(crate) fn handoff_cache_impact_label(impact: Option<i32>) -> &'static str {
@@ -173,12 +173,32 @@ pub(crate) fn format_handoff_route_detail(
         &notice.from_account_key,
     );
     let to = format_handoff_endpoint(snapshot, notice.to_route.as_ref(), &notice.to_account_key);
-    let reason = handoff_reason_label(notice.reason);
-    if time.is_empty() {
-        format!("{from} → {to} · {reason}")
-    } else {
-        format!("{from} → {to} · {reason} · {time}")
+    let mut detail = format!("{from} → {to}");
+    for part in handoff_reason_label(notice.reason)
+        .into_iter()
+        .chain((!time.is_empty()).then_some(time))
+    {
+        detail.push_str(" · ");
+        detail.push_str(part);
     }
+    detail
+}
+
+/// Disclosure rows for what the notice records; an unset policy or cache impact gets no row.
+fn handoff_detail_rows(
+    snapshot: &StoreSnapshot,
+    notice: &v1::HandoffNotice,
+    time: &str,
+    concise: bool,
+) -> Vec<(&'static str, String)> {
+    let route = concise.then(|| ("Route", format_handoff_route_detail(snapshot, notice, time)));
+    let carried = notice
+        .context_policy
+        .map(|_| ("Carried", format_handoff_carried_line(notice)));
+    let cache = notice
+        .cache_impact
+        .map(|impact| ("Cache", handoff_cache_impact_label(Some(impact)).to_owned()));
+    [route, carried, cache].into_iter().flatten().collect()
 }
 
 pub(crate) fn format_handoff_headline(
@@ -265,6 +285,7 @@ fn render_handoff_divider_inner(
     } else {
         format_handoff_headline(&session.snapshot, notice, time)
     };
+    let details = handoff_detail_rows(&session.snapshot, notice, time, concise);
     let default_open = session.route_picker_open;
     let expanded = handoff_disclosure_expanded(item_key, default_open, cx);
     let route_view = resolve_agent_route_view(&session.snapshot, agent_id);
@@ -295,7 +316,7 @@ fn render_handoff_divider_inner(
                 .pl(px(4.0))
                 .truncate(),
         )
-        .child(
+        .children((!details.is_empty()).then(|| {
             action(format!("handoff-details-{item_key}"), "Details")
                 .gap(px(4.0))
                 .child(components::icon(
@@ -310,8 +331,8 @@ fn render_handoff_divider_inner(
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     toggle_handoff_disclosure(&toggle_key, default_open, cx);
                     cx.notify();
-                })),
-        );
+                }))
+        }));
 
     if show_switch_back {
         row = row.child(
@@ -323,7 +344,7 @@ fn render_handoff_divider_inner(
         );
     }
 
-    if !expanded {
+    if !expanded || details.is_empty() {
         return inset(row);
     }
 
@@ -345,12 +366,6 @@ fn render_handoff_divider_inner(
                     .min_w_0(),
             )
     };
-    let route = concise.then(|| {
-        detail(
-            "Route",
-            format_handoff_route_detail(&session.snapshot, notice, time),
-        )
-    });
     inset(
         div()
             .flex()
@@ -365,12 +380,46 @@ fn render_handoff_divider_inner(
                     .gap(px(6.0))
                     .px(px(12.0))
                     .py(px(10.0))
-                    .children(route)
-                    .child(detail("Carried", format_handoff_carried_line(notice)))
-                    .child(detail(
-                        "Cache",
-                        handoff_cache_impact_label(notice.cache_impact).to_owned(),
-                    )),
+                    .children(
+                        details
+                            .into_iter()
+                            .map(|(label, value)| detail(label, value)),
+                    ),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn details_show_only_what_the_notice_records() {
+        let snapshot = StoreSnapshot::default();
+        let bare = v1::HandoffNotice {
+            from_account_key: "studio".to_owned(),
+            to_account_key: "north".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            handoff_detail_rows(&snapshot, &bare, "10:42", true),
+            [("Route", "studio → north · 10:42".to_owned())]
+        );
+        assert!(handoff_detail_rows(&snapshot, &bare, "10:42", false).is_empty());
+
+        let recorded = v1::HandoffNotice {
+            reason: Some(v1::HandoffReason::Manual as i32),
+            context_policy: Some(v1::ContextPolicy::Keep as i32),
+            cache_impact: Some(v1::CacheImpact::Warm as i32),
+            ..bare
+        };
+        assert_eq!(
+            handoff_detail_rows(&snapshot, &recorded, "", true),
+            [
+                ("Route", "studio → north · Manual".to_owned()),
+                ("Carried", "Full context requested".to_owned()),
+                ("Cache", "Warm cache preserved".to_owned()),
+            ]
+        );
+    }
 }
