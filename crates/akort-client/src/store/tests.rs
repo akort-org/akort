@@ -5,6 +5,7 @@ mod feeds;
 mod generations;
 mod helpers;
 mod hot_tail;
+mod late_pages;
 mod older_pages;
 mod pins;
 mod prefetched_pages;

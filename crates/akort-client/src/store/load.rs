@@ -89,7 +89,7 @@ impl Inner {
             (
                 state.table.epoch().map(str::to_owned),
                 state.begin_refresh(),
-                whole_thread(&spec).map(|id| PageRead::begin(&self, &mut state, id)),
+                whole_thread(&spec).map(|id| PageRead::for_interest(&self, &mut state, id)),
             )
         };
         let unscoped = spec.is_unscoped();

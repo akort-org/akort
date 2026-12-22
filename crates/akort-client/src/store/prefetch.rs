@@ -86,17 +86,23 @@ impl Prefetch {
         self.in_flight.remove(&read);
     }
 
-    /// Ends the reads in flight and puts their threads back, for when the connection is there again.
-    pub(super) fn stop(&mut self) {
-        self.was_stopped = true;
+    /// Puts back the threads in flight, for when the connection is there again, and returns their reads.
+    fn stop(&mut self) -> Vec<(String, ReadId)> {
+        let in_flight = std::mem::take(&mut self.in_flight);
+        self.was_stopped |= !in_flight.is_empty();
         self.wake();
-        for wanted in std::mem::take(&mut self.in_flight).into_values() {
+        let named = in_flight
+            .iter()
+            .map(|(read, wanted)| (wanted.thread_id.clone(), *read));
+        let reads = named.collect();
+        for wanted in in_flight.into_values() {
             if wanted.by_hand {
                 self.hover(&wanted.thread_id);
             } else if self.round_asked.remove(&wanted.thread_id) {
                 self.round_left += 1;
             }
         }
+        reads
     }
 
     fn is_in_flight(&self, thread_id: &str) -> bool {
@@ -106,6 +112,12 @@ impl Prefetch {
 }
 
 impl State {
+    pub(super) fn stop_prefetch(&mut self) {
+        for (thread_id, read) in self.prefetch.stop() {
+            self.page_reads.end(&thread_id, read);
+        }
+    }
+
     fn can_prefetch(&self) -> bool {
         self.view.connection == ConnectionState::Live
             && self.table.live().any(|spec| spec.follows_everything())
@@ -173,8 +185,7 @@ impl State {
         response: v1::ListTranscriptResponse,
     ) -> bool {
         let thread_id = read.thread_id();
-        if self.is_foreign_page(response.at.as_ref()) {
-            tracing::debug!(%thread_id, "prefetched page of another stream epoch dropped");
+        if !self.takes_page(thread_id, read.id(), response.at.as_ref()) {
             return false;
         }
         let is_broken = self.is_broken_read(thread_id, read.id());
@@ -219,6 +230,7 @@ impl TailRead {
 
     fn end(self, response: Result<v1::ListTranscriptResponse, ClientError>) {
         let mut state = self.inner.state.lock();
+        let has_followed = state.follow_epoch();
         // Held until the page is out, so that a thread pinned meanwhile shows it already or keeps its rows.
         let pins = self.inner.pinned_threads.lock();
         let is_installed = match response {
@@ -231,7 +243,7 @@ impl TailRead {
             }
         };
         self.read.finish(&mut state);
-        if is_installed {
+        if is_installed || has_followed {
             state.publish_with(pins);
         }
     }
@@ -244,7 +256,7 @@ impl Inner {
         let mut reads = Vec::new();
         if !state.can_prefetch() {
             if !state.prefetch.in_flight.is_empty() {
-                state.prefetch.stop();
+                state.stop_prefetch();
             }
             return (std::mem::take(&mut state.prefetch.was_stopped), reads);
         }
@@ -297,3 +309,6 @@ pub(super) async fn run(store: Weak<Inner>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

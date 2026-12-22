@@ -3,7 +3,7 @@
 //! A page shows its thread as it was when the host read it. Live changes that arrive before the page does
 //! are kept here, so that installing it brings back no deleted row and no older revision.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::bounded::{rid, rrev};
@@ -25,10 +25,16 @@ pub(super) enum Missed {
 pub(super) type ThreadChanges = BTreeMap<String, Missed>;
 
 #[derive(Debug, Default)]
+struct Read {
+    /// An interest asked, and its generation decides whether the page may still land.
+    is_of_interest: bool,
+    /// Changes were lost since it began.
+    is_broken: bool,
+}
+
+#[derive(Debug, Default)]
 struct ThreadReads {
-    in_flight: BTreeSet<ReadId>,
-    /// Those of `in_flight` during which changes were lost.
-    broken: BTreeSet<ReadId>,
+    in_flight: BTreeMap<ReadId, Read>,
     changes: ThreadChanges,
 }
 
@@ -38,15 +44,22 @@ pub(super) struct PageReads(BTreeMap<String, ThreadReads>);
 
 impl PageReads {
     pub(super) fn begin(&mut self, thread_id: &str, read: ReadId) {
+        self.insert(thread_id, read, false);
+    }
+
+    fn insert(&mut self, thread_id: &str, read: ReadId, is_of_interest: bool) {
         let thread = self.0.entry(thread_id.to_owned()).or_default();
-        thread.in_flight.insert(read);
+        let entry = Read {
+            is_of_interest,
+            is_broken: false,
+        };
+        thread.in_flight.insert(read, entry);
     }
 
     /// Ends a read; the changes of a thread go with its last one. Ending a read twice does nothing.
     pub(super) fn end(&mut self, thread_id: &str, read: ReadId) {
         if let Some(thread) = self.0.get_mut(thread_id) {
             thread.in_flight.remove(&read);
-            thread.broken.remove(&read);
             if thread.in_flight.is_empty() {
                 self.0.remove(thread_id);
             }
@@ -60,13 +73,30 @@ impl PageReads {
     /// From here on `changes` may lack some of what happened to a thread during the reads in flight.
     pub(super) fn break_all(&mut self) {
         for thread in self.0.values_mut() {
-            thread.broken.clone_from(&thread.in_flight);
+            for read in thread.in_flight.values_mut() {
+                read.is_broken = true;
+            }
         }
     }
 
     pub(super) fn is_broken(&self, thread_id: &str, read: ReadId) -> bool {
-        let thread = self.0.get(thread_id);
-        thread.is_some_and(|thread| thread.broken.contains(&read))
+        self.read(thread_id, read)
+            .is_some_and(|read| read.is_broken)
+    }
+
+    fn read(&self, thread_id: &str, read: ReadId) -> Option<&Read> {
+        self.0.get(thread_id)?.in_flight.get(&read)
+    }
+
+    /// The reads in flight that no interest guards, by thread.
+    fn unguarded(&self) -> Vec<(String, ReadId)> {
+        let of_thread = |(thread_id, thread): (&String, &ThreadReads)| {
+            let reads = thread.in_flight.iter();
+            let unguarded = reads.filter(|(_, read)| !read.is_of_interest);
+            let named = unguarded.map(|(id, _)| (thread_id.clone(), *id));
+            named.collect::<Vec<_>>()
+        };
+        self.0.iter().flat_map(of_thread).collect()
     }
 
     /// Revisions of another stream epoch say nothing about its pages.
@@ -120,6 +150,33 @@ impl State {
         Ok(())
     }
 
+    /// Ends every read that no interest guards; call it in the reduction that shows why their pages come too late.
+    ///
+    /// Older messages stop loading but keep their place, and prefetched threads wait for the next chance.
+    pub(super) fn end_reads(&mut self) {
+        self.stop_prefetch();
+        for (thread_id, read) in self.page_reads.unguarded() {
+            self.end_older(&thread_id, read);
+        }
+    }
+
+    /// The one check of a page that arrives: its read was not ended, and the host read it in the epoch the store follows.
+    pub(super) fn takes_page(
+        &self,
+        thread_id: &str,
+        read: ReadId,
+        at: Option<&v1::Cursor>,
+    ) -> bool {
+        let is_ended = self.page_reads.read(thread_id, read).is_none();
+        let epoch = at.map_or("", |at| &at.stream_epoch);
+        let is_foreign =
+            !epoch.is_empty() && self.table.epoch().is_some_and(|known| known != epoch);
+        if is_ended || is_foreign {
+            tracing::debug!(%thread_id, is_ended, is_foreign, "page of messages came too late; dropped");
+        }
+        !is_ended && !is_foreign
+    }
+
     /// Call it before the row leaves its window.
     pub(super) fn note_deleted_row(&mut self, deleted: &v1::Ref) {
         if self.page_reads.0.is_empty()
@@ -144,8 +201,16 @@ pub(super) struct PageRead {
 
 impl PageRead {
     pub(super) fn begin(inner: &Arc<Inner>, state: &mut State, thread_id: &str) -> Self {
+        Self::start(inner, state, thread_id, false)
+    }
+
+    pub(super) fn for_interest(inner: &Arc<Inner>, state: &mut State, thread_id: &str) -> Self {
+        Self::start(inner, state, thread_id, true)
+    }
+
+    fn start(inner: &Arc<Inner>, state: &mut State, thread_id: &str, is_of_interest: bool) -> Self {
         let read = ReadId::next();
-        state.page_reads.begin(thread_id, read);
+        state.page_reads.insert(thread_id, read, is_of_interest);
         Self {
             inner: Arc::clone(inner),
             thread_id: thread_id.to_owned(),

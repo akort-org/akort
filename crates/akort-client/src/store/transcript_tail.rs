@@ -131,12 +131,6 @@ impl State {
         self.page_reads.is_broken(thread_id, read) && !self.feeds.follows_thread(thread_id)
     }
 
-    /// Whether the host read the page in another stream epoch than the one the store follows.
-    pub(super) fn is_foreign_page(&self, at: Option<&v1::Cursor>) -> bool {
-        let epoch = at.map_or("", |at| &at.stream_epoch);
-        !epoch.is_empty() && self.table.epoch().is_some_and(|known| known != epoch)
-    }
-
     /// Returns how many rows came in before those loaded; all of them when the page replaced the window.
     pub(super) fn install_newest_page(
         &mut self,

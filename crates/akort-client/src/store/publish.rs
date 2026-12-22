@@ -44,8 +44,11 @@ impl Inner {
     pub(super) fn set_connection(&self, connection: ConnectionState) {
         let mut state = self.state.lock();
         if state.view.connection != connection {
+            let was_live = state.view.connection == ConnectionState::Live;
             state.view.connection = connection;
-            state.prefetch.stop();
+            if was_live || connection == ConnectionState::Closed {
+                state.end_reads();
+            }
             self.publish(&mut state);
         }
     }

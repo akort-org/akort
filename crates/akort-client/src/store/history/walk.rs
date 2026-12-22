@@ -103,9 +103,12 @@ impl State {
         response: v1::ListTranscriptResponse,
         ask: &Ask,
     ) -> Result<Step, ClientError> {
-        let is_foreign = self.is_foreign_page(response.at.as_ref());
-        if is_foreign || !self.view.is_loading_older(thread_id, load) {
-            tracing::debug!(%thread_id, is_foreign, "older page dropped: the window or the stream epoch is another one");
+        let is_taken = self.takes_page(thread_id, load, response.at.as_ref());
+        let is_awaited = self.view.is_loading_older(thread_id, load);
+        if is_taken && !is_awaited {
+            tracing::debug!(%thread_id, "older page dropped: the window is another one");
+        }
+        if !is_taken || !is_awaited {
             self.end_older(thread_id, load);
             return Ok(Step::Done(LoadOlder::Superseded));
         }

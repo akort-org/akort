@@ -129,6 +129,7 @@ impl State {
         };
         let dropped = request_rows.rows.len();
         request_rows.rows.clear();
+        self.end_reads();
         self.page_reads.forget_changes();
         let generation = self.begin_refresh();
         let windows = self.view.outdate_windows(&ended, generation);
