@@ -114,6 +114,14 @@ async fn an_old_landing_never_merges_another_pr_and_holds_back_compaction() {
     assert_eq!(world.upstream(N, P), None, "nothing is owed any more");
     world.drain_forge(&forge).await;
     assert_eq!(forge.merges(), []);
+
+    for stage in 0..3 {
+        world.retry_stage(N, 2, &c2, stage).await;
+    }
+    world.drain_forge(&forge).await;
+    assert_eq!(forge.merges(), [], "a retry is not a landing of PR 1");
+    assert_eq!(queue_state(&world, 1), v1::MergeQueueState::NotQueued);
+    assert_eq!(world.landing(2, &c2), [Stage::Failed; 3]);
 }
 
 /// The forge queued the old merge; it stops waiting on any final answer, and the owner can withdraw an unsent one.

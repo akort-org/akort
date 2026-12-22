@@ -1839,15 +1839,16 @@ fn landing_blockers(tx: &Tx, landing: &Landing) -> Result<Vec<v1::Blocker>, Reje
     .map_err(|_| issue(IssueCode::Unsupported))
 }
 
-/// The PR a landing acts on, at the landing head: with obligations the one its key names, otherwise the lane's PR.
+/// The PR the landing key names, at the landing head; without obligations it must still be the lane's PR as well.
 fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
+    let named = |pr: &&v1::PullRequest| {
+        pr.lane_id == landing.lane_id
+            && landing.key == format!("land:{}:{}:{}", pr.repo_id, pr.number, landing.head)
+    };
     let pr = if gate::has_obligations(tx.state(), &landing.lane_id) {
-        tx.rows::<v1::PullRequest>().values().find(|pr| {
-            pr.lane_id == landing.lane_id
-                && landing.key == format!("land:{}:{}:{}", pr.repo_id, pr.number, landing.head)
-        })
+        tx.rows::<v1::PullRequest>().values().find(named)
     } else {
-        lane_pr(tx.state(), &landing.lane_id)
+        lane_pr(tx.state(), &landing.lane_id).filter(named)
     };
     pr.filter(|pr| {
         !landing.head.is_empty()
