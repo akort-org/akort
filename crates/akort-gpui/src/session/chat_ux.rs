@@ -155,8 +155,11 @@ impl DesktopSession {
         self.push_info_toast(title, Some(detail.into()), cx);
     }
 
+    /// Runs for every new snapshot; it notifies itself, because observers of the store do not see this change.
     pub(super) fn reconcile_delivery_selections(&self, cx: &mut Context<Self>) {
-        delivery::reconcile_selections(cx, |thread_id| self.turn_state(thread_id));
+        if delivery::reconcile_selections(cx, |thread_id| self.turn_state(thread_id)) {
+            cx.notify();
+        }
     }
 
     pub fn send_message_with_ux(

@@ -148,21 +148,24 @@ pub(crate) fn consume_selection(thread_id: &str, used: &DeliverySelection, cx: &
     }
 }
 
-/// Drops selections whose turn is over; one that cannot be compared yet stays, without effect.
-pub(crate) fn reconcile_selections(cx: &mut App, turn_state: impl Fn(&str) -> TurnState) {
+/// Drops selections whose turn is over, and says whether any was; one that cannot be compared yet stays, without effect.
+pub(crate) fn reconcile_selections(cx: &mut App, turn_state: impl Fn(&str) -> TurnState) -> bool {
     if !cx.has_global::<ComposerDeliveryState>() {
-        return;
+        return false;
     }
     let state = cx.global_mut::<ComposerDeliveryState>();
+    let mut is_changed = false;
     for (thread_id, entry) in &mut state.by_thread {
-        entry
+        let dropped = entry
             .selection
             .take_if(|selection| match turn_state(thread_id) {
                 TurnState::Idle => true,
                 TurnState::Loading => false,
                 TurnState::Running(now) => selection.turn != now,
             });
+        is_changed |= dropped.is_some();
     }
+    is_changed
 }
 
 /// Records what `surface` now shows and drops the selection made for the thread it left.
