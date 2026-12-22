@@ -24,7 +24,7 @@ use super::{OverlayUiStore, ROUTE_PICKER_H, ROUTE_PICKER_W, route_picker_rect};
 const COMPOSER_CARD_H: f32 = 104.0;
 const HEADER_H: f32 = 42.0;
 const SEARCH_H: f32 = 36.0;
-const FOOTER_H: f32 = 90.0;
+const FOOTER_H: f32 = 112.0;
 const LIST_PAD: f32 = 8.0;
 const LABEL_H: f32 = 26.0;
 const ROW_H: f32 = 33.0;

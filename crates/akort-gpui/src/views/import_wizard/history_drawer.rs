@@ -197,7 +197,7 @@ fn render_manifest_rows(
         return rows.child(components::text(
             theme::size::CHROME_SMALL + bump,
             TEXT_MUTED,
-            "No import manifests recorded yet.",
+            "No imports yet.",
         ));
     }
     for manifest in manifests {
@@ -349,7 +349,10 @@ pub(super) fn render_history_drawer(
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     TEXT_MUTED,
-                    format!("{} manifests", manifests.len()),
+                    match manifests.len() {
+                        1 => "1 import".to_owned(),
+                        n => format!("{n} imports"),
+                    },
                 )),
         )
         .child(components::text(
