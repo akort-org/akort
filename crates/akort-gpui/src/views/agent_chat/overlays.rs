@@ -444,11 +444,7 @@ fn capture_viewport(window_id: Option<WindowId>, window: &gpui::Window, cx: &mut
     );
 }
 
-fn viewport_tracker(
-    window_id: Option<WindowId>,
-    render_view_id: gpui::EntityId,
-    focus_handle: FocusHandle,
-) -> AnyElement {
+fn viewport_tracker(window_id: Option<WindowId>, focus_handle: FocusHandle) -> AnyElement {
     gpui::canvas(
         move |_bounds: Bounds<Pixels>, window, cx| {
             let size = window.viewport_size();
@@ -468,7 +464,9 @@ fn viewport_tracker(
                 }
             }
             if changed {
-                cx.notify(render_view_id);
+                // A notify during draw schedules no frame, so it waits until the draw is over.
+                let view = window.current_view();
+                cx.defer(move |cx| cx.notify(view));
             }
         },
         |_, _, _, _| {},
@@ -595,7 +593,6 @@ fn render_lightbox(
     view_w: f32,
     view_h: f32,
     bump: f32,
-    render_view_id: gpui::EntityId,
     focus_handle: FocusHandle,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -844,7 +841,7 @@ fn render_lightbox(
         .border_color(theme::LIP)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(viewport_tracker(window_id, render_view_id, focus_handle))
+        .child(viewport_tracker(window_id, focus_handle))
         .child(header)
         .child(stage)
         .child(footer);
@@ -881,7 +878,6 @@ fn render_swipe_diff(
     view_w: f32,
     view_h: f32,
     bump: f32,
-    render_view_id: gpui::EntityId,
     focus_handle: FocusHandle,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -1192,7 +1188,7 @@ fn render_swipe_diff(
         .border_color(theme::LIP)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(viewport_tracker(window_id, render_view_id, focus_handle))
+        .child(viewport_tracker(window_id, focus_handle))
         .child(header)
         .child(stage)
         .child(footer);
@@ -1279,7 +1275,6 @@ pub fn render_active_media_overlay_for_window(
         (lightbox, swipe_diff, handle)
     };
     let (view_w, view_h) = fallback_viewport(window_id, cx);
-    let entity_id = cx.entity_id();
     let (content, key_context) = if let Some(lightbox) = lightbox.as_ref() {
         (
             render_lightbox(
@@ -1288,7 +1283,6 @@ pub fn render_active_media_overlay_for_window(
                 view_w,
                 view_h,
                 bump,
-                entity_id,
                 focus_handle.clone(),
                 cx,
             ),
@@ -1303,7 +1297,6 @@ pub fn render_active_media_overlay_for_window(
                 view_w,
                 view_h,
                 bump,
-                entity_id,
                 focus_handle.clone(),
                 cx,
             ),

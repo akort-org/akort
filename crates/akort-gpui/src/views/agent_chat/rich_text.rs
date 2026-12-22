@@ -1931,6 +1931,7 @@ fn render_inline_svg_block(
                         el.cursor_pointer().on_click(cx.listener(
                             move |_, _: &ClickEvent, _, cx| {
                                 overlays::open_lightbox_for_window(window_id, preview.clone(), cx);
+                                cx.notify();
                             },
                         ))
                     })

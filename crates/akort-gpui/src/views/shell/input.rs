@@ -188,7 +188,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         if agent_chat::quote_active_assistant_selection(window, cx) {
-            cx.notify();
+            self.session.update(cx, |_, cx| cx.notify());
         }
     }
 

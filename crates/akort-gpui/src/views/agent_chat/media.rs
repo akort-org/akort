@@ -756,6 +756,7 @@ fn render_image_ready_card(
             .cursor_pointer()
             .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
                 overlays::open_lightbox_in_window(window_id, lightbox_item.clone(), window, cx);
+                cx.notify();
             }))
             .child(
                 img(ImageSource::from(image))
@@ -855,6 +856,7 @@ fn render_image_ready_card(
                                 window,
                                 cx,
                             );
+                            cx.notify();
                         })),
                 ),
         )
@@ -1274,6 +1276,7 @@ pub fn render_item_attachments_for_window(
                     window,
                     cx,
                 );
+                cx.notify();
             }));
         cards.push(compare_button.into_any_element());
     }
