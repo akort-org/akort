@@ -13,6 +13,7 @@ use crate::components::Tone;
 use crate::session::{AgentTarget, DesktopSession};
 use crate::theme::{self, radius};
 use crate::v1::{self, Attachment, TranscriptItem};
+use crate::views::chat_view::late;
 use crate::views::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSource};
 use crate::views::details;
 
@@ -199,6 +200,11 @@ fn render_card_shell(
     mut shell: CardShell<'_>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    match shell.status {
+        AkDesignCardStatus::Loading { generation: 0 } => late::waits_for_slot(cx),
+        AkDesignCardStatus::Loading { .. } => late::waits_for(&shell.cache_key, cx),
+        _ => {}
+    }
     let bump = shell.bump;
     let view_mode = shell.raw_source.map_or(AkDesignCardViewMode::Preview, |_| {
         card_view_mode(&shell.card_key, cx)

@@ -91,6 +91,11 @@ impl Groups {
         is_changed
     }
 
+    /// Whether a list of errors has any row; a handoff is an error, and without one the switch shows.
+    pub(super) fn has_errors(&self) -> bool {
+        !self.mentions.errors.is_empty() || self.switch.is_some()
+    }
+
     /// `origin` is the key of the first message.
     pub(super) fn rows(&self, window: &ThreadWindow, of: &CoordinatorModel, origin: i64) -> Sparse {
         let messages = window.len();

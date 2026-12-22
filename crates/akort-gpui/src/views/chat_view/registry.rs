@@ -18,7 +18,8 @@ pub(crate) enum Surface {
     Popout,
 }
 
-type Slot = (Surface, WindowId);
+/// Every window of the app has an ID; only a chat rendered by itself in a test does not.
+type Slot = (Surface, Option<WindowId>);
 
 struct Entry {
     slot: Slot,
@@ -57,20 +58,21 @@ impl ChatViews {
     }
 
     fn drop_closed_windows(&mut self, open: &HashSet<WindowId>) {
-        self.entries.retain(|entry| open.contains(&entry.slot.1));
-        self.shown.retain(|(_, window), _| open.contains(window));
+        let is_open = |slot: &Slot| slot.1.is_none_or(|window| open.contains(&window));
+        self.entries.retain(|entry| is_open(&entry.slot));
+        self.shown.retain(|slot, _| is_open(slot));
     }
 }
 
 /// The view of `thread_id` on this surface, which now shows it instead of any other thread.
 pub(crate) fn open(
     surface: Surface,
-    window_id: WindowId,
+    window_id: impl Into<Option<WindowId>>,
     thread_id: &str,
     gap: RowGap,
     cx: &mut App,
 ) -> Entity<ChatView> {
-    let slot = (surface, window_id);
+    let slot = (surface, window_id.into());
     let views = cx.default_global::<ChatViews>();
     if let Some(first) = views.entries.first()
         && first.slot == slot
@@ -81,14 +83,23 @@ pub(crate) fn open(
     }
     let entry = match views.position(slot, thread_id) {
         Some(position) => views.entries.remove(position),
-        None => Entry {
-            slot,
-            thread_id: SharedString::from(thread_id.to_owned()),
-            view: cx.new(|_| ChatView::new(surface, gap)),
-        },
+        None => {
+            if slot.1.is_none() {
+                tracing::warn!(
+                    ?surface,
+                    thread = thread_id,
+                    "conversation without a window; another one of this thread would share its scroll and selection"
+                );
+            }
+            Entry {
+                slot,
+                thread_id: SharedString::from(thread_id.to_owned()),
+                view: cx.new(|_| ChatView::new(surface, gap)),
+            }
+        }
     };
     let mut open: HashSet<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
-    open.insert(window_id);
+    open.extend(slot.1);
     let view = entry.view.clone();
     let views = cx.default_global::<ChatViews>();
     views.drop_closed_windows(&open);
@@ -99,10 +110,18 @@ pub(crate) fn open(
 }
 
 /// The surface shows no conversation now; the last one stays among the recent ones.
-pub(crate) fn close(surface: Surface, window_id: WindowId, cx: &mut App) {
+pub(crate) fn close(surface: Surface, window_id: impl Into<Option<WindowId>>, cx: &mut App) {
     let views = cx.default_global::<ChatViews>();
-    views.shown.remove(&(surface, window_id));
-    views.evict();
+    if views.shown.remove(&(surface, window_id.into())).is_some() {
+        views.evict();
+    }
+}
+
+/// Every conversation kept, on screen or not.
+pub(super) fn views(cx: &App) -> Vec<Entity<ChatView>> {
+    let entries = cx.try_global::<ChatViews>().map(|views| &views.entries);
+    let entries = entries.into_iter().flatten();
+    entries.map(|entry| entry.view.clone()).collect()
 }
 
 /// Every open view of a thread, on any surface.

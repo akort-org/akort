@@ -6,7 +6,7 @@ use akort_client::{ThreadWindow, WindowDiff};
 
 use super::mentions::read;
 
-type Timestamp = (i64, i32);
+pub(crate) type Timestamp = (i64, i32);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Anchor {
@@ -43,6 +43,11 @@ fn last_not_after(window: &ThreadWindow, range: Range<usize>, at: Timestamp) -> 
 fn first_dated(window: &ThreadWindow, mut range: Range<usize>) -> Option<Anchor> {
     let index = range.find(|index| date(window, *index).is_some())?;
     id(window, index).map(Anchor::Before)
+}
+
+/// Index of the message a route switch at this time goes before; the length of the window puts it last.
+pub(crate) fn switch_index(window: &ThreadWindow, at: Option<Timestamp>) -> usize {
+    SwitchPlace::find(window, at).index(window)
 }
 
 impl SwitchPlace {

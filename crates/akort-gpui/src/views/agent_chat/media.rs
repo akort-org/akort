@@ -13,6 +13,7 @@ use crate::components;
 use crate::session::{AgentTarget, DesktopSession};
 use crate::theme;
 use crate::v1;
+use crate::views::chat_view::late;
 
 use super::decode::{
     self, DecodeError, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
@@ -340,6 +341,7 @@ fn fail_immediately(
     cx: &mut Context<DesktopSession>,
 ) -> MediaLoadState {
     let returned = state.clone();
+    late::ended(&key, cx);
     cx.default_global::<MediaArtifactCache>()
         .insert_rendered(key, state);
     returned
@@ -371,12 +373,15 @@ pub fn ensure_inline_svg_decoded(
             return Some(state);
         }
         if cache.is_in_flight(&key) {
+            late::waits_for(&key, cx);
             return Some(MediaLoadState::Loading);
         }
         if !cache.has_capacity_for_load() {
+            late::waits_for_slot(cx);
             return Some(MediaLoadState::Loading);
         }
         cache.begin(&key);
+        late::waits_for(&key, cx);
     }
 
     let svg_renderer = cx.svg_renderer();
@@ -406,6 +411,7 @@ pub fn ensure_inline_svg_decoded(
         let _ = this.update(cx, |_, cx| {
             let cache = cx.default_global::<MediaArtifactCache>();
             cache.insert(cache_key_owned.clone(), state);
+            late::ended(&cache_key_owned, cx);
             cx.notify();
         });
     })
@@ -449,6 +455,7 @@ pub fn ensure_attachment_loaded(
             return state;
         }
         if cache.is_in_flight(&key) {
+            late::waits_for(&key, cx);
             return MediaLoadState::Loading;
         }
     }
@@ -515,9 +522,11 @@ pub fn ensure_attachment_loaded(
     {
         let cache = cx.default_global::<MediaArtifactCache>();
         if !cache.has_capacity_for_load() {
+            late::waits_for_slot(cx);
             return MediaLoadState::Loading;
         }
         cache.begin(&key);
+        late::waits_for(&key, cx);
     }
     let artifact_target = build_transcript_attachment_target(session, target, item, attachment);
     let expected_sha = attachment.sha256.clone();
@@ -582,6 +591,7 @@ pub fn ensure_attachment_loaded(
         let _ = this.update(cx, |_, cx| {
             let cache = cx.default_global::<MediaArtifactCache>();
             cache.insert(key_for_task.clone(), final_state);
+            late::ended(&key_for_task, cx);
             cx.notify();
         });
     })

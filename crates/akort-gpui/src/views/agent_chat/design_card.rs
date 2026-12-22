@@ -12,6 +12,7 @@ use crate::session::{AgentTarget, DesktopSession};
 use crate::v1::{
     self, Attachment, RenderDesignPreviewRequest, RenderDesignPreviewResponse, TranscriptItem,
 };
+use crate::views::chat_view::late;
 use crate::views::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSource};
 use crate::views::design_inspector::state::canonical_expected_sha256;
 use crate::views::design_inspector::steer::collect_artifact_bytes;
@@ -530,13 +531,15 @@ impl PreviewJob {
     ) {
         let _ = this.update(cx, |_, cx| {
             let c = cx.default_global::<AkDesignCardCache>();
-            if c.commit_load(
+            let is_shown = c.commit_load(
                 &self.key,
                 self.generation,
                 status,
                 decoded_bytes,
                 resolved_source,
-            ) {
+            );
+            late::ended(&self.key, cx);
+            if is_shown {
                 cx.notify();
             }
         });

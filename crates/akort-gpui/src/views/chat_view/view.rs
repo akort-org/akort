@@ -13,12 +13,14 @@ use gpui::{
 
 use super::groups::Groups;
 use super::hold::HoldSlot;
+use super::late::LateRows;
 use super::model::{ChatModel, ChatStyle};
 use super::registry::Surface;
 use super::rows::{ChatRows, Row, RowId, RowMap};
 use super::splice::{Alignment, hunks};
 use super::state::{CodeBlock, ReaderState};
 use crate::views::agent_chat::selectable_text::ActiveAssistantSelection;
+use crate::views::coordinator::JumpFilter;
 
 /// Rows this far outside the viewport are measured ahead of scrolling.
 const OVERDRAW: f32 = 400.0;
@@ -51,6 +53,7 @@ pub(crate) struct ChatView {
     rows: ChatRows,
     groups: Option<Groups>,
     hold: HoldSlot,
+    late: LateRows,
     /// The newest message when the reader was last at the end.
     last_seen: Option<String>,
     reader: ReaderState,
@@ -68,13 +71,32 @@ impl ChatView {
             rows: ChatRows::default(),
             groups: None,
             hold: HoldSlot::default(),
+            late: LateRows::default(),
             last_seen: None,
             reader: ReaderState::default(),
         }
     }
 
     /// Brings the list up to date. Call it in the frame that draws the rows, before `render_rows`.
+    ///
+    /// Without errors to list it keeps the rows of the filter before, so that the reader keeps the place in them.
     pub(crate) fn sync(&mut self, model: &ChatModel) -> Tail {
+        let held = self.filter();
+        if model.filter() == JumpFilter::Errors && held != JumpFilter::Errors {
+            let tail = self.sync_rows(&model.filtered(held));
+            if !self.groups.as_ref().is_some_and(Groups::has_errors) {
+                return tail;
+            }
+        }
+        self.sync_rows(model)
+    }
+
+    /// Which rows the list holds.
+    pub(crate) fn filter(&self) -> JumpFilter {
+        self.model.filter()
+    }
+
+    fn sync_rows(&mut self, model: &ChatModel) -> Tail {
         let is_new = |id: &SharedString| !self.model.outgoing.contains(id);
         let is_sent_now = model.shows_tail() && model.outgoing.iter().any(is_new);
         let is_at_end = is_sent_now || self.is_at_end();
@@ -111,7 +133,7 @@ impl ChatView {
         render_row: impl Fn(RowScope, &mut Window, &mut App) -> Option<AnyElement> + 'static,
     ) -> List {
         self.hold.settle(&self.list);
-        let (rows, hold) = (self.rows.clone(), self.hold.clone());
+        let (rows, hold, late) = (self.rows.clone(), self.hold.clone(), self.late.clone());
         let (gap, style) = (self.gap, self.model.style);
         let surface = self.surface;
         list(self.list.clone(), move |position, window, cx| {
@@ -132,8 +154,10 @@ impl ChatView {
                 position,
                 row,
             };
-            let element = match render_row(scope, window, cx) {
+            let element = late.build(&id, cx, |cx| render_row(scope, window, cx));
+            let element = match element {
                 Some(element) => div()
+                    .id(id.element_id())
                     .w_full()
                     .min_w_0()
                     .pt(px(gap(&rows, position, style)))
@@ -207,7 +231,14 @@ impl ChatView {
         true
     }
 
-    /// The row's height changed for a reason the model does not show, such as an image that loaded.
+    /// Measures the rows that waited for this load again.
+    pub(super) fn load_ended(&self, key: &str) {
+        for row in self.late.take(key) {
+            self.remeasure_row(&row);
+        }
+    }
+
+    /// The row's height changed for a reason that neither the model nor `late` shows.
     pub(crate) fn remeasure_row(&self, id: &RowId) {
         if let Some(position) = self.rows.position_of(id) {
             self.list.remeasure_items(position..position + 1);
@@ -233,6 +264,11 @@ impl ChatView {
     /// The sideways scroll of a code block, for `track_scroll`; it outlives the row's element.
     pub(crate) fn code_scroll(&mut self, block: CodeBlock) -> ScrollHandle {
         self.reader.code_scroll(block)
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_rows(&self) -> usize {
+        self.late.len()
     }
 
     #[cfg(test)]
@@ -323,6 +359,7 @@ impl ChatView {
         if loses_rows(&diff) {
             self.reader.retain_loaded(&rows.window);
         }
+        self.late.retain(|row| rows.position_of(row).is_some());
         self.rows = rows;
     }
 

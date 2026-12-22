@@ -213,6 +213,14 @@ impl Fixture {
 
 fn check(view: &mut ChatView, fixture: &Fixture, filter: JumpFilter, step: &str) {
     view.sync(&fixture.model(filter));
+    let expected = fixture.expected(filter);
+    if view.filter() != filter {
+        assert!(
+            filter == JumpFilter::Errors && expected.is_empty(),
+            "{step}"
+        );
+        return;
+    }
     let rows = view.rows();
     let shown: Vec<_> = (0..rows.len())
         .filter_map(|position| rows.row(position))
@@ -221,7 +229,7 @@ fn check(view: &mut ChatView, fixture: &Fixture, filter: JumpFilter, step: &str)
             (row.id, item, row.hidden_workers)
         })
         .collect();
-    assert_eq!(shown, fixture.expected(filter), "{filter:?}, {step}");
+    assert_eq!(shown, expected, "{filter:?}, {step}");
 }
 
 #[test]

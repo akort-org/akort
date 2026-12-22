@@ -21,6 +21,16 @@ fn assert_still(before: &[(String, Pixels)], screen: &mut Screen, case: &str) {
     }
 }
 
+fn coordinator(filter: JumpFilter) -> CoordinatorModel {
+    CoordinatorModel {
+        root_id: "root".into(),
+        filter,
+        agents: Arc::default(),
+        waves: Arc::default(),
+        route_switch: None,
+    }
+}
+
 fn load_older(screen: &mut Screen, count: usize, has_more: bool) {
     screen
         .thread
@@ -359,13 +369,7 @@ fn the_error_list_starts_at_the_message_that_was_on_top(cx: &mut TestAppContext)
     });
     let show = |screen: &mut Screen, filter| {
         let mut model = screen.model();
-        model.coordinator = Some(CoordinatorModel {
-            root_id: "root".into(),
-            filter,
-            agents: Arc::default(),
-            waves: Arc::default(),
-            route_switch: None,
-        });
+        model.coordinator = Some(coordinator(filter));
         screen.show_model(model)
     };
     show(&mut screen, JumpFilter::Latest);
@@ -445,4 +449,32 @@ fn reads_count_for_the_surface_that_makes_them(cx: &mut TestAppContext) {
     let counts = scale_counters::take();
     assert!(counts.rows(Counted::AgentChat).visited > 0);
     assert_eq!(counts.rows(Counted::Coordinator).visited, 0);
+}
+
+#[gpui::test]
+fn an_empty_error_list_leaves_the_reader_at_the_same_place(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(200, Surface::Coordinator, cx);
+    let show = |screen: &mut Screen, filter| {
+        let mut model = screen.model();
+        model.coordinator = Some(coordinator(filter));
+        screen.show_model(model);
+        screen.view.read_with(&screen.vcx, |view, _| view.filter())
+    };
+    show(&mut screen, JumpFilter::Latest);
+    screen.scroll(2_345.0);
+    let before = screen.visible();
+    assert_eq!(show(&mut screen, JumpFilter::Errors), JumpFilter::Latest);
+    assert_eq!(show(&mut screen, JumpFilter::Latest), JumpFilter::Latest);
+    assert_still(&before, &mut screen, "back from no errors");
+
+    let mut failed = tool(40);
+    if let Some(Body::Tool(tool)) = &mut failed.body {
+        tool.outcome = Some(v1::ToolOutcome::Failed as i32);
+    }
+    screen.thread.append(1, |_| failed.clone());
+    assert_eq!(show(&mut screen, JumpFilter::Errors), JumpFilter::Errors);
+    let rows = screen
+        .view
+        .read_with(&screen.vcx, |view, _| view.rows().len());
+    assert_eq!(rows, 1);
 }

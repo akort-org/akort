@@ -6,6 +6,7 @@ mod budget_tests;
 mod counters;
 mod groups;
 mod hold;
+pub(crate) mod late;
 mod mentions;
 mod model;
 pub(crate) mod registry;
@@ -20,6 +21,7 @@ pub(in crate::views) mod test_rows;
 mod view;
 
 pub(crate) use model::{ChatModel, ChatStyle, CoordinatorModel, RouteSwitch};
+pub(crate) use route_switch::switch_index;
 pub(crate) use rows::{ChatRows, Row, RowId};
 pub(crate) use state::CodeBlock;
 pub(crate) use view::{ChatView, RowGap, RowScope, Tail};

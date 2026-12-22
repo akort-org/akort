@@ -74,6 +74,15 @@ impl ChatModel {
             }
     }
 
+    /// The same conversation under another filter.
+    pub(super) fn filtered(&self, filter: JumpFilter) -> Self {
+        let mut model = self.clone();
+        if let Some(coordinator) = &mut model.coordinator {
+            coordinator.filter = filter;
+        }
+        model
+    }
+
     pub(super) fn filter(&self) -> JumpFilter {
         self.coordinator
             .as_ref()
