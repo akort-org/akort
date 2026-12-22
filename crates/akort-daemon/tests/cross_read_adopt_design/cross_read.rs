@@ -1284,9 +1284,7 @@ async fn list_thread_read_grants_scopes_by_actor_and_paginates() {
 #[tokio::test]
 async fn writer_backed_resumed_attempt_and_system_notices_redact_accurately() {
     use akort_daemon::harness::pool::TurnAttempt;
-    use akort_daemon::harness::transcript::{
-        Cursor as TranscriptCursor, Ordinals, Output, write_in_tx,
-    };
+    use akort_daemon::harness::transcript::{Cursor as TranscriptCursor, Output, write_in_tx};
     use v1::transcript_item::Body;
 
     let dir = TestDir::new("cross-read-f438-writer");
@@ -1298,10 +1296,8 @@ async fn writer_backed_resumed_attempt_and_system_notices_redact_accurately() {
     };
     daemon
         .host(move |tx| {
-            let mut ordinals = Ordinals::default();
             let (cursor, _) = write_in_tx(
                 tx,
-                &mut ordinals,
                 ids::AGENT_EVENTS,
                 &attempt,
                 TranscriptCursor::default(),
@@ -1345,13 +1341,11 @@ async fn writer_backed_resumed_attempt_and_system_notices_redact_accurately() {
                 })),
                 ..Default::default()
             });
-            // Tick 2 resumes the same attempt with a fresh Ordinals scan (as each tick does) so
+            // Tick 2 resumes the same attempt so
             // the intervening system notices close tick 1's segment and tick 2 opens a new segment
             // for the bearer tail, then emits a tool and post-tool text.
-            let mut ordinals_tick2 = Ordinals::default();
             let _ = write_in_tx(
                 tx,
-                &mut ordinals_tick2,
                 ids::AGENT_EVENTS,
                 &attempt,
                 cursor,

@@ -21,6 +21,7 @@ use crate::mcp::advisories::{
     ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge, SampleSession, UsageSample,
 };
 use crate::mcp::preamble::{MAX_DELTA_PREAMBLE_TOKENS, estimate_tokens};
+use crate::mission::citations::next_ordinal;
 use crate::mission::{RestartRotation, restart_in_tx};
 use crate::plan_engine::review_gates::{context_window_for, family_of};
 use crate::state::{
@@ -566,16 +567,6 @@ fn write_rotation_advisory(
         citations: Vec::new(),
     });
     true
-}
-
-fn next_ordinal(tx: &Tx, thread_id: &str) -> u64 {
-    tx.rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .map(|item| item.ordinal)
-        .max()
-        .unwrap_or(0)
-        + 1
 }
 
 /// Stores `intent` and its seed record from the already validated live `source` session; a refresh rewrites the

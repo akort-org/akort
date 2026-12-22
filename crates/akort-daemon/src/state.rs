@@ -10,6 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::DaemonError;
 
+pub mod transcript_index;
+
+use transcript_index::IndexedTranscriptTable;
+
 /// Capability matrix row: one effective capability for a (harness, model) pair.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CapabilityRow {
@@ -425,7 +429,7 @@ tables! {
     missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
     waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
     queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;
-    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem, admit admit_transcript_item;
+    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem, admit admit_transcript_item, indexed IndexedTranscriptTable;
     requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
     projects: v1::Project => "projects", |v| ref_id(&v.r#ref), change Project, admit admit_project;

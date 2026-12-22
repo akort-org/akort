@@ -77,13 +77,7 @@ pub fn decode_queued_attachments(raw: &[Vec<u8>]) -> Vec<v1::Attachment> {
 }
 
 pub(super) fn next_ordinal(tx: &Tx, thread_id: &str) -> u64 {
-    tx.rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|i| i.thread_id == thread_id)
-        .map(|i| i.ordinal)
-        .max()
-        .unwrap_or(0)
-        + 1
+    tx.state().tables.transcript.max_ordinal(thread_id) + 1
 }
 
 fn read_sealed_for_targets(

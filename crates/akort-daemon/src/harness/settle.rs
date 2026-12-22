@@ -10,7 +10,7 @@ use tokio::sync::{Notify, oneshot};
 
 use super::ProviderSignal;
 use super::pool::{QuotaWindowSample, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
-use super::transcript::{Cursor, Ordinals, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
+use super::transcript::{Cursor, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::Io;
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection};
@@ -777,7 +777,6 @@ fn abandon(error: DaemonError) -> Rejection {
 /// The attempt's slice and, once it drains, its usage, watermark, settle and rotation arming; all or nothing in its savepoint.
 fn write_slice(
     tx: &mut Tx,
-    ordinals: &mut Ordinals,
     plan: &Plan,
     slice: &Slice,
     outage: Option<&OutageTerminal>,
@@ -842,7 +841,6 @@ fn write_slice(
     }
     let (cursor, writes) = write_in_tx(
         tx,
-        ordinals,
         &plan.agent_id,
         &plan.attempt,
         slice.cursor.clone(),
@@ -891,19 +889,12 @@ fn run_tick(
     plans: &[Plan],
     outage: Option<&OutageTerminal>,
 ) -> Result<Vec<Outcome>, Rejection> {
-    let writers = || {
-        plans
-            .iter()
-            .filter(|plan| plan.slice.as_ref().is_some_and(|s| !s.rows.is_empty()))
-            .map(|plan| plan.agent_id.as_str())
-    };
-    let mut ordinals = Ordinals::scan(tx, writers());
     let mut outcomes = Vec::with_capacity(plans.len());
     for plan in plans {
         let failed = match &plan.slice {
             Some(slice) => {
                 match tx
-                    .savepoint(|tx| write_slice(tx, &mut ordinals, plan, slice, outage))
+                    .savepoint(|tx| write_slice(tx, plan, slice, outage))
                     .map_err(abandon)?
                 {
                     Ok(wrote) => {
@@ -912,8 +903,6 @@ fn run_tick(
                     }
                     Err(fault) => {
                         tracing::warn!(key = %plan.key, %fault, "attempt savepoint rolled back; struck");
-                        // The rolled-back rows may have advanced a thread's cached ordinal.
-                        ordinals = Ordinals::scan(tx, writers());
                         true
                     }
                 }

@@ -1,6 +1,6 @@
 //! Streamed agent output as canonical transcript rows: text segments rewritten in place up to [`SEGMENT_BYTES`], one `ToolSummary` per call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use akort_proto::v1;
@@ -61,46 +61,6 @@ pub struct RowWrites {
     pub tools: usize,
 }
 
-/// Highest ordinal of every thread a tick writes to, from one O(R) pass per tick.
-#[derive(Default)]
-pub struct Ordinals(HashMap<String, u64>);
-
-impl Ordinals {
-    /// Scans the transcript once for the threads of `agents`.
-    pub fn scan<'a>(tx: &Tx, agents: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut max: HashMap<String, u64> = agents
-            .into_iter()
-            .filter_map(|agent| tx.get::<v1::Agent>(agent))
-            .map(|agent| (agent.thread_id.clone(), 0))
-            .collect();
-        if !max.is_empty() {
-            for item in tx.rows::<v1::TranscriptItem>().values() {
-                if let Some(ordinal) = max.get_mut(&item.thread_id) {
-                    *ordinal = (*ordinal).max(item.ordinal);
-                }
-            }
-        }
-        Self(max)
-    }
-
-    fn max(&mut self, tx: &Tx, thread_id: &str) -> &mut u64 {
-        self.0.entry(thread_id.to_owned()).or_insert_with(|| {
-            tx.rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == thread_id)
-                .map(|item| item.ordinal)
-                .max()
-                .unwrap_or(0)
-        })
-    }
-
-    fn next(&mut self, tx: &Tx, thread_id: &str) -> u64 {
-        let max = self.max(tx, thread_id);
-        *max += 1;
-        *max
-    }
-}
-
 /// Highest numeric suffix among persisted `transcript-{intent_key}-<n>` rows, or `0` when none exist.
 pub fn max_persisted_row(items: &BTreeMap<String, v1::TranscriptItem>, intent_key: &str) -> u64 {
     let prefix = format!("transcript-{intent_key}-");
@@ -120,7 +80,6 @@ pub fn max_persisted_row(items: &BTreeMap<String, v1::TranscriptItem>, intent_ke
 /// Writes `rows` for `agent_id`'s attempt, one put per touched segment and per tool call; returns the segment left open.
 pub fn write_in_tx(
     tx: &mut Tx,
-    ordinals: &mut Ordinals,
     agent_id: &str,
     attempt: &TurnAttempt,
     cursor: Cursor,
@@ -143,7 +102,7 @@ pub fn write_in_tx(
         cursor.rows
     };
     let latest = match (&cursor.open, rows.is_empty()) {
-        (Some(_), false) => *ordinals.max(tx, &agent.thread_id),
+        (Some(_), false) => tx.state().tables.transcript.max_ordinal(&agent.thread_id),
         _ => 0,
     };
     // An owner, system or other agent row after the open segment closes it, so later text keeps transcript order.
@@ -154,7 +113,7 @@ pub fn write_in_tx(
             let item = tx.get::<v1::TranscriptItem>(&open.item_id)?.clone();
             matches!(item.body, Some(v1::transcript_item::Body::Text(_))).then_some((item, false))
         });
-    let new_row = |tx: &mut Tx, ordinals: &mut Ordinals, made: &mut u64, body| {
+    let new_row = |tx: &mut Tx, made: &mut u64, body| {
         *made += 1;
         let id = format!("transcript-{}-{made}", attempt.intent_key);
         v1::TranscriptItem {
@@ -162,7 +121,7 @@ pub fn write_in_tx(
             thread_id: agent.thread_id.clone(),
             turn_id: attempt.turn_id.clone(),
             wave_id: agent.wave_id.clone().unwrap_or_default(),
-            ordinal: ordinals.next(tx, &agent.thread_id),
+            ordinal: tx.state().tables.transcript.max_ordinal(&agent.thread_id) + 1,
             occurred_at: Some(ts(tx.now)),
             body: Some(body),
             attachments: Vec::new(),
@@ -189,7 +148,7 @@ pub fn write_in_tx(
                             ),
                             author_label: Some(agent.title.clone()),
                         });
-                        current = Some((new_row(tx, ordinals, &mut made, body), true));
+                        current = Some((new_row(tx, &mut made, body), true));
                         continue;
                     }
                     if let Some((item, dirty)) = current.as_mut()
@@ -210,7 +169,7 @@ pub fn write_in_tx(
                     outcome: Some(v1::ToolOutcome::Pending as i32),
                     detail_ref: None,
                 });
-                let item = new_row(tx, ordinals, &mut made, body);
+                let item = new_row(tx, &mut made, body);
                 tx.put(item);
                 writes.tools += 1;
             }

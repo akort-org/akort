@@ -2329,7 +2329,7 @@ fn list_thread_read_grants_with_stats(
 mod tests {
     use super::*;
     use crate::harness::pool::TurnAttempt;
-    use crate::harness::transcript::{Cursor as TranscriptCursor, Ordinals, Output, write_in_tx};
+    use crate::harness::transcript::{Cursor as TranscriptCursor, Output, write_in_tx};
 
     #[test]
     fn read_transcript_min_budget_fits_every_fully_shrunk_kind() {
@@ -2690,10 +2690,8 @@ mod tests {
             turn_generation: 1,
         };
         crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-            let mut ordinals = Ordinals::default();
             let (cursor, _) = write_in_tx(
                 tx,
-                &mut ordinals,
                 "agent-w",
                 &attempt,
                 TranscriptCursor::default(),
@@ -2723,13 +2721,11 @@ mod tests {
                 })),
                 ..Default::default()
             });
-            // Tick 2 resumes the same output attempt with a fresh Ordinals scan (as each tick does)
+            // Tick 2 resumes the same output attempt
             // so `open.ordinal != latest` closes tick 1's segment and writes a new segment for the
             // bearer tail, then emits an Output::Tool and independent post-tool text.
-            let mut ordinals_tick2 = Ordinals::default();
             let (_cursor2, _) = write_in_tx(
                 tx,
-                &mut ordinals_tick2,
                 "agent-w",
                 &attempt,
                 cursor,

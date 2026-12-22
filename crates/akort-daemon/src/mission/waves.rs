@@ -398,14 +398,7 @@ pub fn enqueue_system_wake(
     if inbox_holds(tx, agent_id, key) {
         return Ok(());
     }
-    let ordinal = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == agent.thread_id)
-        .map(|item| item.ordinal)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let ordinal = super::citations::next_ordinal(tx, &agent.thread_id);
     let id = tx.next_id("transcript");
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),

@@ -441,13 +441,7 @@ pub(crate) fn emit_handoff_transcript(
         ContextPolicy::Keep if same_account => CacheImpact::Warm,
         _ => CacheImpact::Partial,
     };
-    let max_ordinal = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == agent.thread_id)
-        .map(|item| item.ordinal)
-        .max()
-        .unwrap_or(0);
+    let max_ordinal = tx.state().tables.transcript.max_ordinal(&agent.thread_id);
     let turn_id = tx
         .internal_ref()
         .agents

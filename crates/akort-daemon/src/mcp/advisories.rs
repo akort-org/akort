@@ -517,23 +517,17 @@ async fn write_advisory(
                 return Ok(None);
             };
             let marker_id = trigger.marker_id();
-            let mut last_ordinal = 0;
-            let mut already_emitted = false;
-            for item in tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == parent.thread_id)
-            {
-                last_ordinal = last_ordinal.max(item.ordinal);
-                already_emitted |= matches!(
+            let transcript = &tx.state().tables.transcript;
+            let already_emitted = transcript.thread_rows(&parent.thread_id).any(|item| {
+                matches!(
                     &item.body,
                     Some(v1::transcript_item::Body::Marker(m)) if m.marker_id == marker_id
-                );
-            }
+                )
+            });
             if already_emitted {
                 return Ok(Some(crate::state::ref_id(&parent.r#ref)));
             }
-            let ordinal = last_ordinal + 1;
+            let ordinal = transcript.max_ordinal(&parent.thread_id) + 1;
             let turn_id = tx
                 .internal_ref()
                 .agents

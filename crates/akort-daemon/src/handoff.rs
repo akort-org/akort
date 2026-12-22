@@ -340,13 +340,7 @@ pub fn commit(
         .ok_or_else(unsupported)?;
     let key = Route::of_pin(to).session_key(agent_id);
     let target = load_handle(tx, &key)?;
-    let committed = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .map(|item| ordinal(item.ordinal))
-        .max()
-        .unwrap_or(0);
+    let committed = ordinal(tx.state().tables.transcript.max_ordinal(&thread_id));
     let internal_wm = tx
         .internal_ref()
         .agents

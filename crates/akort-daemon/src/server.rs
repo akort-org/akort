@@ -25,6 +25,8 @@ use crate::mesh::{self, ConnCtx};
 use crate::state::{DaemonState, Entity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
+mod transcript_page;
+
 pub const ACTOR_HEADER: &str = "x-akort-actor";
 pub const DEVICE_HEADER: &str = "x-akort-device";
 pub const CREDENTIAL_HEADER: &str = "x-akort-credential";
@@ -637,15 +639,7 @@ service! {
             let auth_scope = ReadScope::Thread { thread_id: window_target(&r.window).thread_id };
             let cut_for_read = cut.clone();
             let (rows, page) = self.daemon.read_visible(&actor, auth_scope, move |s, actor| {
-                let target = window_target(&r.window);
-                let thread = target.thread_id.unwrap_or_default();
-                let project_id = target.project_id.unwrap_or_default();
-                let scope = with_project_scope(format!("transcript:{thread}"), &project_id);
-                let rows = sorted(s.rows::<v1::TranscriptItem>().values()
-                    .filter(|item| (thread.is_empty() || item.thread_id == thread) && thread_in_project(s, &item.thread_id, &project_id) && authz::agent_can_see_thread(s, actor, &item.thread_id))
-                    .map(|item| (format!("{}/{:012}/{}", item.thread_id, item.ordinal, ref_id(&item.r#ref)), item))
-                    .collect());
-                paging::page(&cut_for_read, r.window.as_ref(), &scope, rows)
+                transcript_page::list(s, actor, &cut_for_read, r.window.as_ref())
             }).await??;
             Ok(Response::new(v1::ListTranscriptResponse { rows, page: Some(page), at: Some(cut.cursor()), next_after_ordinal: None }))
         }

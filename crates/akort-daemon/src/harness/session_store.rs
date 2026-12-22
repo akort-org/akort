@@ -2345,13 +2345,7 @@ fn write_handoff_packet(
 ) -> Result<String, StoreError> {
     let key = &handle.key;
     let thread_id = agent_thread(tx, &key.agent_id)?;
-    let covered_to = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .map(|item| ordinal(item.ordinal))
-        .max()
-        .unwrap_or_default();
+    let covered_to = ordinal(tx.state().tables.transcript.max_ordinal(&thread_id));
     let packet_id = format!("{}{from_gen}", handoff::packet_prefix(key));
     tx.sql.execute(
         "INSERT OR IGNORE INTO handoff_packets (packet_id, thread_id, from_generation, to_generation, covered_from, covered_to, artifact_ref)
