@@ -21,11 +21,11 @@ pub(crate) fn render_composer(
     let bump = layout.type_bump;
     let compact = layout.panel.h < 500.0;
     let roomy = layout.panel.w >= ROOMY_PANEL_W;
-    let steer_armed = steer_is_armed(session, target, presentation);
+    let mode = session.delivery_mode(&target.thread_id, cx);
     let overlay_owns_focus =
         presentation == AgentPresentation::Inline && session.main_window_overlay_open();
 
-    let placeholder = if steer_armed {
+    let placeholder = if mode == session.steer_delivery_mode() {
         format!("Steer {agent_title} on the current turn…")
     } else {
         format!("Message {agent_title}…")
@@ -47,11 +47,8 @@ pub(crate) fn render_composer(
     let has_staged = !staged.is_empty();
     let any_uploading = staged.iter().any(StagedComposerAttachment::is_uploading);
     let any_failed = staged.iter().any(StagedComposerAttachment::is_failed);
-    let is_submitting = cx
-        .try_global::<ComposerAttachmentsState>()
-        .is_some_and(|state| state.submitting_threads.contains(&target.thread_id));
-    let steer_blocks_staged = has_staged
-        && selected_delivery_mode(session, target, presentation, cx) == v1::SendDeliveryMode::Steer;
+    let is_submitting = session.is_submitting(&target.thread_id, cx);
+    let steer_blocks_staged = has_staged && mode == v1::SendDeliveryMode::Steer;
     let can_send = (!draft_is_blank || has_staged)
         && !any_uploading
         && !any_failed
@@ -59,7 +56,7 @@ pub(crate) fn render_composer(
         && !steer_blocks_staged;
 
     let send_tooltip = if is_submitting {
-        "Sending message with attachments…"
+        "Sending message…"
     } else if any_uploading {
         "Uploading attachments…"
     } else if any_failed {
@@ -84,7 +81,7 @@ pub(crate) fn render_composer(
     )
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         let text = draft_quotes::full_draft(s, &send_target.thread_id, send_input.read(cx).text());
-        StagedComposerAttachment::submit_for_target(s, &send_target, &text, presentation, cx);
+        StagedComposerAttachment::submit_for_target(s, &send_target, &text, cx);
     }));
 
     let stop_spec = composer_stop_spec(session, &target.agent_id);
@@ -121,7 +118,7 @@ pub(crate) fn render_composer(
             .flatten()
             .map(IntoElement::into_any_element),
         stop,
-        modes: composer::mode_control(session, target, presentation, cx),
+        modes: composer::mode_control(session, target, cx),
         send: send.into_any_element(),
     };
 
@@ -158,7 +155,7 @@ pub(crate) fn render_composer(
                     );
                     delivery::set_slash_popup_dismissed(&tid, false, cx);
                     slash_session.update(cx, |s, cx| {
-                        s.clear_context_for_thread_with_draft(tid.clone(), Some(current), cx);
+                        s.clear_context_from_composer(&tid, current, cx);
                     });
                 }
                 window.refresh();

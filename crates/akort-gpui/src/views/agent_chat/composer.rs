@@ -210,30 +210,23 @@ pub(crate) fn stop_button(id: &'static str, spec: StopButtonSpec, bump: f32) -> 
         .child(spec.label)
 }
 
-/// The mode control for a running turn; picking a mode also disarms a pending "steer this agent" request.
+/// The mode control for a running turn; Send performs the mode it shows.
 pub(crate) fn mode_control(
     session: &DesktopSession,
     target: &AgentTarget,
-    presentation: AgentPresentation,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let armed = input::steer_is_armed(session, target, presentation);
-    let active = input::selected_delivery_mode(session, target, presentation, cx);
     let thread_id = target.thread_id.clone();
     let entity = cx.entity();
     delivery::render_delivery_mode_pills(
         &target.thread_id,
         session.is_thread_running(&target.thread_id),
-        active,
+        session.delivery_mode(&target.thread_id, cx),
         session.composer_steer_native,
         move |mode, _, cx| {
-            delivery::set_delivery_mode(&thread_id, mode, cx);
-            if armed {
-                entity.update(cx, |s, cx| {
-                    s.inline_steer_armed = false;
-                    cx.notify();
-                });
-            }
+            entity.update(cx, |s, cx| {
+                s.select_delivery_mode(&thread_id, mode, cx);
+            });
         },
     )
     .map(IntoElement::into_any_element)

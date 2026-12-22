@@ -28,7 +28,9 @@ pub use input::{
     remove_staged_attachment, stage_clipboard_item, stage_dropped_paths, stage_pasted_image,
     staged_attachments,
 };
-pub(crate) use input::{clear_composer_inputs_if_unchanged, render_staged_handoff_pill};
+pub(crate) use input::{
+    clear_composer_inputs, discard_sent_attachments, render_staged_handoff_pill,
+};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -46,7 +48,7 @@ use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{
     AgentAction, AgentPresentation, AgentTarget, DesktopSession, OperationalStopKind, PanelTab,
-    ToastUndoAction, operational_stop_kind, resolve_agent_route_view,
+    operational_stop_kind, resolve_agent_route_view,
 };
 use crate::theme::{self, AgentState};
 use crate::v1;
@@ -454,7 +456,7 @@ pub fn render_agent_chat_for_window(
     }
 
     let queue_strip = (!queue_entries.is_empty())
-        .then(|| render_queue_strip(session, target, &queue_entries, compact, bump, cx));
+        .then(|| render_queue_strip(target, &queue_entries, compact, bump, cx));
     footer_inner = footer_inner.child(input::render_composer(
         session,
         target,

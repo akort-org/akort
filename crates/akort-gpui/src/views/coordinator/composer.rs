@@ -55,6 +55,11 @@ fn ensure_coordinator_input(
     if !standalone_popout {
         let handle = input.focus_handle(cx);
         cx.default_global::<CoordinatorComposerState>().focus_handle = Some(handle);
+        agent_chat::delivery::retarget(
+            agent_chat::delivery::ComposerSurface::Coordinator,
+            &target.thread_id,
+            cx,
+        );
     }
 
     let ext_draft = session.thread_draft(&target.thread_id);
@@ -76,11 +81,6 @@ fn ensure_coordinator_input(
         .and_then(|s| s.subscriptions.get(&draft_key))
         .is_none_or(|(id, thread_id, _)| *id != entity_id || *thread_id != target.thread_id);
 
-    let presentation = if standalone_popout {
-        AgentPresentation::Detached
-    } else {
-        AgentPresentation::Inline
-    };
     if needs_sub {
         let sub_target = target.clone();
         let sub_key = draft_key.clone();
@@ -125,7 +125,6 @@ fn ensure_coordinator_input(
                         s,
                         &sub_target,
                         &current,
-                        presentation,
                         cx,
                     );
                 }
@@ -207,11 +206,7 @@ pub(super) fn render_composer(
     let input_text = input_entity.read(cx).text().to_owned();
     let draft_text = agent_chat::draft_quotes::full_draft(session, &target.thread_id, &input_text);
     let draft_is_blank = draft_text.trim().is_empty();
-    let presentation = if standalone_popout {
-        AgentPresentation::Detached
-    } else {
-        AgentPresentation::Inline
-    };
+    let is_submitting = session.is_submitting(&target.thread_id, cx);
     let is_running = session.is_thread_running(&target.thread_id);
     let quote_chips =
         agent_chat::draft_quotes::render_quote_chips(session, &target.thread_id, bump, cx);
@@ -250,7 +245,7 @@ pub(super) fn render_composer(
                     );
                     agent_chat::delivery::set_slash_popup_dismissed(&tid, false, cx);
                     slash_session.update(cx, |s, cx| {
-                        s.clear_context_for_thread_with_draft(tid.clone(), Some(current), cx);
+                        s.clear_context_from_composer(&tid, current, cx);
                     });
                 }
                 window.refresh();
@@ -263,10 +258,11 @@ pub(super) fn render_composer(
     let send_input = input_entity.clone();
     let send = chrome::send_button(
         "composer-queue",
-        !draft_is_blank && blocked.is_none(),
+        !draft_is_blank && !is_submitting && blocked.is_none(),
         coordinator_queue_is_primary(session, standalone_popout),
         match blocked {
             Some(reason) => reason,
+            None if is_submitting => "Sending message…",
             None if draft_is_blank => "Type a message to send",
             None => "Send message",
         },
@@ -282,13 +278,7 @@ pub(super) fn render_composer(
             &send_target.thread_id,
             send_input.read(cx).text(),
         );
-        agent_chat::StagedComposerAttachment::submit_for_target(
-            s,
-            &send_target,
-            &text,
-            presentation,
-            cx,
-        );
+        agent_chat::StagedComposerAttachment::submit_for_target(s, &send_target, &text, cx);
     }));
 
     let stop_spec = agent_chat::StopButtonSpec {
@@ -334,7 +324,7 @@ pub(super) fn render_composer(
         context: chrome::context_pill(&session.snapshot, &target.agent_id, bump)
             .map(IntoElement::into_any_element),
         stop,
-        modes: chrome::mode_control(session, target, presentation, cx),
+        modes: chrome::mode_control(session, target, cx),
         send: send.into_any_element(),
     };
 

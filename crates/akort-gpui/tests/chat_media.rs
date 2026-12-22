@@ -2145,13 +2145,7 @@ fn composer_upload_and_send_with_attachments_dispatches_real_rpcs_and_clears_chi
     });
 
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "  review these two  ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "  review these two  ", cx);
     });
     drain_async(&rt, cx);
 
@@ -2234,13 +2228,7 @@ fn composer_upload_and_send_failures_preserve_staged_chips_and_surface_errors(
 
     // Submitting while a chip is failed must NOT send or wipe chips.
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "keep this draft",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "keep this draft", cx);
     });
     drain_async(&rt, cx);
     assert!(intercept.sends().is_empty());
@@ -2264,13 +2252,7 @@ fn composer_upload_and_send_failures_preserve_staged_chips_and_surface_errors(
     // Send rejection preserves staged chip + draft and surfaces error.
     intercept.queue_send(SendOutcome::Rejected);
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "keep this draft",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "keep this draft", cx);
     });
     drain_async(&rt, cx);
     assert_eq!(intercept.sends().len(), 1);
@@ -2361,13 +2343,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
     });
     rt.block_on(tokio::task::yield_now());
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "   ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "   ", cx);
     });
     assert_eq!(
         cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
@@ -2395,13 +2371,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
         "daemon offline".to_owned(),
     )));
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "  ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "  ", cx);
     });
     drain_async(&rt, cx);
     assert_eq!(
@@ -2413,13 +2383,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
     // 4. Blank Enter when daemon accepts attachment-only SendWithAttachments dispatches real RPC and clears on receipt.
     intercept.queue_send(SendOutcome::Accepted);
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "   ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "   ", cx);
     });
     drain_async(&rt, cx);
     let sends = intercept.sends();

@@ -1,99 +1,27 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+//! Chat UX flows through the real window: quotes, delivery modes, `/clear`, titles and attachments.
 
-use akort_client::shadow::atlas::{
-    AGENT_COORDINATOR, AGENT_EVENTS, AGENT_PR_WATCH, ENV_LOCAL, MISSION_LIVE, THREAD_COORDINATOR,
-};
-use akort_client::{AkortStore, BackendMode, DeviceScope, SendOptions, connect};
-use akort_gpui::RootView;
-use akort_gpui::session::{AgentPresentation, AgentTarget, DesktopSession, bootstrap_store};
+#[path = "chat_ux_trio/harness.rs"]
+#[allow(dead_code)]
+mod harness;
+
+use std::sync::Arc;
+
+use akort_client::SendOptions;
+use akort_client::shadow::atlas::{AGENT_EVENTS, AGENT_PR_WATCH, MISSION_LIVE, THREAD_COORDINATOR};
+use akort_gpui::session::DesktopSession;
 use akort_gpui::v1;
 use akort_gpui::v1::SendDeliveryMode as Mode;
 use akort_gpui::views::agent_chat::{
-    StagedComposerAttachment as Composer, citations, delivery, rich_text, selectable_text,
-    stage_pasted_image,
+    citations, delivery, rich_text, selectable_text, stage_pasted_image,
 };
 use akort_gpui::views::overlays::{PaletteAction, activate_palette_action, build_palette_sections};
-use akort_gpui::views::shortcuts::{QuoteSelection, register_keybindings};
+use akort_gpui::views::shortcuts::QuoteSelection;
 use gpui::{
-    AppContext as _, Context as GpuiContext, ElementId, Entity, Image, ImageFormat, IntoElement,
-    MouseButton, ParentElement, Render, Styled, StyledText, TestAppContext, VisualTestContext,
-    Window, div, point, px, size,
+    Context as GpuiContext, ElementId, Entity, Image, ImageFormat, IntoElement, MouseButton,
+    ParentElement, Render, Styled, StyledText, TestAppContext, Window, div, point, px, size,
 };
 
-const PNG_1X1: &[u8] = &[
-    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
-    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0,
-    5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-];
-
-struct Harness {
-    rt: Arc<tokio::runtime::Runtime>,
-    session: Entity<DesktopSession>,
-    _root: Entity<RootView>,
-    vcx: VisualTestContext,
-}
-
-fn open_harness(cx: &mut TestAppContext) -> Harness {
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.into(),
-            principal_id: "owner-test".into(),
-            device_id: "desktop-local".into(),
-        };
-        let store = AkortStore::new(connected.client.clone(), scope);
-        let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-        (store, connected.shadow, mission_id)
-    });
-    cx.update(register_keybindings);
-    let session = cx
-        .new(|cx| DesktopSession::new(rt.clone(), store, shadow, "shadow", mission_id, false, cx));
-    let (root, vcx) = cx.add_window_view(|w, cx| RootView::new(session.clone(), w, cx));
-    let vcx = vcx.clone();
-    vcx.simulate_resize(size(px(1440.0), px(900.0)));
-    vcx.run_until_parked();
-    Harness {
-        rt,
-        session,
-        _root: root,
-        vcx,
-    }
-}
-
-fn pump_until(h: &mut Harness, mut pred: impl FnMut(&DesktopSession) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        h.vcx.run_until_parked();
-        if h.session.read_with(&h.vcx, |s, _| pred(s)) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for shadow");
-        h.rt.block_on(async {
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        });
-    }
-}
-
-fn find_text_item<'a>(
-    s: &'a DesktopSession,
-    tid: &str,
-    text: &str,
-) -> Option<&'a v1::TranscriptItem> {
-    s.snapshot.transcript.values().find(|i| {
-        i.thread_id == tid
-            && matches!(i.body.as_ref(), Some(v1::transcript_item::Body::Text(seg)) if seg.text == text)
-    })
-}
+use harness::*;
 
 fn count_markers(s: &DesktopSession, tid: &str) -> usize {
     s.snapshot
@@ -106,58 +34,15 @@ fn count_markers(s: &DesktopSession, tid: &str) -> usize {
         .count()
 }
 
-fn pump_text(h: &mut Harness, tid: &str, text: &str) -> v1::TranscriptItem {
-    pump_until(h, |s| find_text_item(s, tid, text).is_some());
-    h.session.read_with(&h.vcx, |s, _| {
-        find_text_item(s, tid, text).cloned().unwrap()
-    })
-}
-
 fn markers(h: &Harness, tid: &str) -> usize {
     h.session.read_with(&h.vcx, |s, _| count_markers(s, tid))
 }
 
-fn set_mode(h: &mut Harness, tid: &str, mode: Mode, running: bool) -> Mode {
-    h.vcx.update(|_, cx| {
-        delivery::set_delivery_mode(tid, mode, cx);
-        delivery::effective_delivery_mode(tid, running, cx)
-    })
-}
-
-fn send_inline(h: &mut Harness, target: &AgentTarget, text: &str, steer: bool) {
+fn set_mode(h: &mut Harness, tid: &str, mode: Mode) -> Mode {
     h.session.update(&mut h.vcx, |s, cx| {
-        if steer {
-            Composer::steer_for_target(s, target, text, cx);
-        } else {
-            Composer::submit_for_target(s, target, text, AgentPresentation::Inline, cx);
-        }
-    });
-}
-
-fn coord_target() -> AgentTarget {
-    AgentTarget {
-        mission_id: MISSION_LIVE.into(),
-        agent_id: AGENT_COORDINATOR.into(),
-        thread_id: THREAD_COORDINATOR.into(),
-    }
-}
-
-fn open_inline(h: &mut Harness, agent_id: &str) -> AgentTarget {
-    let target = h.session.update(&mut h.vcx, |s, cx| {
-        assert!(s.open_agent_inline_by_id(agent_id, cx));
-        s.inline_agent.clone().expect("inline agent target")
-    });
-    h.vcx.run_until_parked();
-    target
-}
-
-fn set_draft(h: &mut Harness, tid: &str, text: &str) {
-    h.session
-        .update(&mut h.vcx, |s, cx| s.set_thread_draft(tid, text.into(), cx));
-}
-
-fn draft(h: &Harness, tid: &str) -> String {
-    h.session.read_with(&h.vcx, |s, _| s.thread_draft(tid))
+        s.select_delivery_mode(tid, mode, cx);
+        s.delivery_mode(tid, cx)
+    })
 }
 
 fn attach_quote(h: &mut Harness, tid: &str, src: &str, quoted: &str) {
@@ -354,11 +239,10 @@ fn running_turn_delivery_mode_pills_dispatch_and_clear_steer_rejection(cx: &mut 
         h.session
             .read_with(&h.vcx, |s, _| s.is_thread_running(&target.thread_id))
     );
-    h.vcx.update(|_, cx| {
-        assert_eq!(
-            delivery::effective_delivery_mode(&target.thread_id, true, cx),
-            v1::SendDeliveryMode::Queue
-        );
+    h.session.read_with(&h.vcx, |s, cx| {
+        assert_eq!(s.delivery_mode(&target.thread_id, cx), Mode::Queue);
+    });
+    h.vcx.update(|_, _| {
         let pills = |running| {
             delivery::render_delivery_mode_pills(
                 &target.thread_id,
@@ -371,7 +255,7 @@ fn running_turn_delivery_mode_pills_dispatch_and_clear_steer_rejection(cx: &mut 
         assert!(pills(true).is_some() && pills(false).is_none());
     });
     assert_eq!(
-        set_mode(&mut h, &target.thread_id, Mode::Steer, true),
+        set_mode(&mut h, &target.thread_id, Mode::Steer),
         Mode::Steer
     );
 
@@ -393,7 +277,7 @@ fn running_turn_delivery_mode_pills_dispatch_and_clear_steer_rejection(cx: &mut 
     pump_text(&mut h, &target.thread_id, "Steer toward replay coverage");
 
     assert_eq!(
-        set_mode(&mut h, &target.thread_id, Mode::Queue, true),
+        set_mode(&mut h, &target.thread_id, Mode::Queue),
         Mode::Queue
     );
     let q0 = h.session.read_with(&h.vcx, |s, _| {
@@ -405,7 +289,7 @@ fn running_turn_delivery_mode_pills_dispatch_and_clear_steer_rejection(cx: &mut 
     });
 
     assert_eq!(
-        set_mode(&mut h, &target.thread_id, Mode::Restart, true),
+        set_mode(&mut h, &target.thread_id, Mode::Restart),
         Mode::Restart
     );
     send_inline(&mut h, &target, "/clear Restart with clean context", false);
@@ -556,7 +440,7 @@ fn idle_auto_delivery_and_atomic_draft_citation_clearing(cx: &mut TestAppContext
             .read_with(&h.vcx, |s, _| s.is_thread_running(&idle.thread_id))
     );
     for mode in [Mode::Queue, Mode::Steer, Mode::Restart] {
-        assert_eq!(set_mode(&mut h, &idle.thread_id, mode, false), Mode::Auto);
+        assert_eq!(set_mode(&mut h, &idle.thread_id, mode), Mode::Auto);
     }
 
     attach_quote(&mut h, &idle.thread_id, "m-idle", "idle quote");
@@ -567,7 +451,7 @@ fn idle_auto_delivery_and_atomic_draft_citation_clearing(cx: &mut TestAppContext
     assert_eq!(quote_texts(&mut h, &idle.thread_id), ["idle quote"]);
 
     let running = open_inline(&mut h, AGENT_EVENTS);
-    set_mode(&mut h, &running.thread_id, Mode::Queue, true);
+    set_mode(&mut h, &running.thread_id, Mode::Queue);
     attach_quote(&mut h, &running.thread_id, "m-run", "running quote");
     h.session.update(&mut h.vcx, |s, _| s.last_error = None);
     set_draft(&mut h, &running.thread_id, "/clear");
@@ -652,11 +536,7 @@ fn selectable_text_links_rich_blocks_coordinator_and_steer_citations(cx: &mut Te
     let q0 = h.session.read_with(&h.vcx, |s, _| {
         s.snapshot.queue_view(THREAD_COORDINATOR).len()
     });
-    h.vcx.update(|w, cx| {
-        akort_gpui::views::coordinator::coordinator_composer_focus_handle(cx).focus(w, cx);
-        w.refresh();
-    });
-    h.vcx.run_until_parked();
+    focus_coordinator(&mut h);
     h.vcx.simulate_input("Coordinator msg with quote");
     h.vcx.simulate_keystrokes("enter");
     pump_until(&mut h, |s| {
@@ -728,7 +608,7 @@ fn in_flight_attachment_and_comment_edits_preserve_citations(cx: &mut TestAppCon
     assert!(sent.citations.len() == 1 && sent.citations[0].quoted_text == "before upload");
     assert_eq!(quote_texts(&mut h, tid), ["added during upload"]);
 
-    set_mode(&mut h, tid, Mode::Restart, true);
+    set_mode(&mut h, tid, Mode::Restart);
     h.vcx.update(|_, cx| {
         assert!(citations::render_composer_citation_strip_for_app(tid, cx).is_some())
     });
@@ -752,29 +632,6 @@ fn in_flight_attachment_and_comment_edits_preserve_citations(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn armed_steer_makes_send_steer_the_running_turn(cx: &mut TestAppContext) {
-    let mut h = open_harness(cx);
-    let target = open_inline(&mut h, AGENT_EVENTS);
-    let tid = &target.thread_id;
-    send_inline(&mut h, &target, "First steer", true);
-    let turn = pump_text(&mut h, tid, "First steer").turn_id;
-
-    h.session
-        .update(&mut h.vcx, |s, _| s.inline_steer_armed = true);
-    send_inline(&mut h, &target, "Armed send", false);
-    assert_eq!(pump_text(&mut h, tid, "Armed send").turn_id, turn);
-    assert!(!h.session.read_with(&h.vcx, |s, _| s.inline_steer_armed));
-
-    let queued = |h: &Harness| {
-        h.session
-            .read_with(&h.vcx, |s, _| s.snapshot.queue_view(tid).len())
-    };
-    let before = queued(&h);
-    send_inline(&mut h, &target, "Queued by default", false);
-    pump_until(&mut h, |s| s.snapshot.queue_view(tid).len() > before);
-}
-
-#[gpui::test]
 fn steer_mode_refuses_attachments_from_send_and_shortcut(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
     let target = open_inline(&mut h, AGENT_EVENTS);
@@ -782,17 +639,30 @@ fn steer_mode_refuses_attachments_from_send_and_shortcut(cx: &mut TestAppContext
         let png = Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec());
         stage_pasted_image(&target.thread_id, &png, cx).expect("stage png");
     });
-    set_mode(&mut h, &target.thread_id, Mode::Steer, true);
-    send_inline(&mut h, &target, "Steer with image", false);
-    h.vcx.run_until_parked();
-    h.session.read_with(&h.vcx, |s, _| {
-        assert!(
+    let tid = &target.thread_id;
+    let refusals = |h: &Harness| {
+        h.session.read_with(&h.vcx, |s, _| {
+            assert!(find_text_item(s, tid, "Steer with image").is_none());
             s.toasts
                 .iter()
-                .any(|t| t.title.contains("Steer doesn't support attachments"))
-        );
-        assert!(find_text_item(s, &target.thread_id, "Steer with image").is_none());
-    });
+                .filter(|t| t.title.contains("Steer doesn't support attachments"))
+                .count()
+        })
+    };
+    focus_inline(&mut h, tid);
+    h.vcx.simulate_input("Steer with image");
+    h.vcx.simulate_keystrokes(STEER_KEY);
+    assert_eq!(refusals(&h), 1, "shortcut steers in Queue mode too");
+    set_mode(&mut h, tid, Mode::Steer);
+    h.vcx.simulate_keystrokes("enter");
+    assert_eq!(refusals(&h), 2);
+    assert_eq!(draft(&h, tid), "Steer with image");
+
+    h.vcx
+        .update(|_, cx| akort_gpui::views::agent_chat::clear_staged_attachments(tid, cx));
+    set_mode(&mut h, tid, Mode::Queue);
+    h.vcx.simulate_keystrokes(STEER_KEY);
+    pump_text(&mut h, tid, "Steer with image");
 }
 
 #[gpui::test]
@@ -801,11 +671,7 @@ fn code_quote_markers_leave_the_input_but_are_sent(cx: &mut TestAppContext) {
     let marker = "[quote src/tx.rs:84-112 @ deadbeef]";
     set_draft(&mut h, THREAD_COORDINATOR, marker);
     h.vcx.run_until_parked();
-    h.vcx.update(|w, cx| {
-        akort_gpui::views::coordinator::coordinator_composer_focus_handle(cx).focus(w, cx);
-        w.refresh();
-    });
-    h.vcx.run_until_parked();
+    focus_coordinator(&mut h);
     h.vcx.simulate_input("Check this");
     let full = format!("Check this {marker}");
     assert_eq!(draft(&h, THREAD_COORDINATOR), full);
