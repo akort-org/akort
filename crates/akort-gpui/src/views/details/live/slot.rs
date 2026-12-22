@@ -10,7 +10,7 @@ pub(super) const REFETCH_GAP: Duration = Duration::from_secs(2);
 
 /// The last known outcome. A background refetch leaves it alone, so an error stays up until a fetch succeeds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::views::details) enum Load {
+pub(in crate::views) enum Load {
     #[default]
     NotLoaded,
     Loading,
@@ -19,23 +19,25 @@ pub(in crate::views::details) enum Load {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Due {
+pub(in crate::views) enum Due {
     Fetch,
     /// A change is waiting for the gap to pass.
     After(Duration),
     Nothing,
 }
 
-pub(in crate::views::details) struct Slot<T> {
-    pub(super) mission_id: String,
-    pub(super) load: Load,
+pub(in crate::views) struct Slot<T> {
+    pub(in crate::views) mission_id: String,
+    pub(in crate::views) load: Load,
     /// Rows of the last successful fetch for `mission_id`.
-    pub(super) rows: Option<Arc<T>>,
+    pub(in crate::views) rows: Option<Arc<T>>,
     /// The action in flight, by its caller-chosen key.
-    pub(super) busy: Option<String>,
-    pub(super) action_error: Option<String>,
+    pub(in crate::views) busy: Option<String>,
+    pub(in crate::views) action_error: Option<String>,
     /// One wake-up timer at a time.
-    pub(super) waking: bool,
+    pub(in crate::views) waking: bool,
+    /// Refetch every gap even without a change, while the host works on something it emits no event for.
+    pub(in crate::views) polling: bool,
     revision: u64,
     seq: u64,
     in_flight: bool,
@@ -53,6 +55,7 @@ impl<T> Default for Slot<T> {
             busy: None,
             action_error: None,
             waking: false,
+            polling: false,
             revision: 0,
             seq: 0,
             in_flight: false,
@@ -65,7 +68,7 @@ impl<T> Default for Slot<T> {
 
 impl<T> Slot<T> {
     /// Moves to `mission_id`, dropping the previous mission's rows and its fetch.
-    pub(super) fn show(&mut self, mission_id: &str) {
+    pub(in crate::views) fn show(&mut self, mission_id: &str) {
         if self.mission_id == mission_id {
             return;
         }
@@ -76,18 +79,19 @@ impl<T> Slot<T> {
         self.load = Load::NotLoaded;
         self.rows = None;
         self.action_error = None;
+        self.polling = false;
         self.in_flight = false;
         self.seq += 1;
     }
 
-    pub(super) fn due(&self, revision: u64, now: Instant) -> Due {
+    pub(in crate::views) fn due(&self, revision: u64, now: Instant) -> Due {
         if self.in_flight {
             return Due::Nothing;
         }
         if self.forced || self.load == Load::NotLoaded {
             return Due::Fetch;
         }
-        if revision == self.revision {
+        if revision == self.revision && !self.polling {
             return Due::Nothing;
         }
         let waited = self
@@ -100,7 +104,7 @@ impl<T> Slot<T> {
     }
 
     /// Marks a fetch started and returns the ticket its result must carry.
-    pub(super) fn begin(&mut self, revision: u64) -> u64 {
+    pub(in crate::views) fn begin(&mut self, revision: u64) -> u64 {
         self.seq += 1;
         self.revision = revision;
         self.forced = false;
@@ -111,12 +115,17 @@ impl<T> Slot<T> {
         self.seq
     }
 
-    pub(super) fn running(&mut self, abort: AbortHandle) {
+    pub(in crate::views) fn running(&mut self, abort: AbortHandle) {
         self.abort = Some(abort);
     }
 
     /// Records a result; false when its ticket is from a mission no longer shown.
-    pub(super) fn settle(&mut self, ticket: u64, result: Result<T, String>, now: Instant) -> bool {
+    pub(in crate::views) fn settle(
+        &mut self,
+        ticket: u64,
+        result: Result<T, String>,
+        now: Instant,
+    ) -> bool {
         if ticket != self.seq {
             return false;
         }
@@ -134,7 +143,7 @@ impl<T> Slot<T> {
     }
 
     /// Makes the next look fetch at once, or right after the fetch in flight, which may predate the change.
-    pub(super) fn force(&mut self) {
+    pub(in crate::views) fn force(&mut self) {
         self.forced = true;
     }
 }
@@ -210,5 +219,16 @@ mod tests {
         assert_eq!(slot.due(2, t0), Due::Fetch);
         slot.begin(2);
         assert_eq!(slot.due(2, t0), Due::Nothing);
+    }
+
+    #[test]
+    fn polling_refetches_every_gap_until_it_is_turned_off() {
+        let t0 = Instant::now();
+        let mut slot = loaded(1, t0);
+        slot.polling = true;
+        assert_eq!(slot.due(1, t0), Due::After(REFETCH_GAP));
+        assert_eq!(slot.due(1, t0 + REFETCH_GAP), Due::Fetch);
+        slot.polling = false;
+        assert_eq!(slot.due(1, t0 + REFETCH_GAP), Due::Nothing);
     }
 }

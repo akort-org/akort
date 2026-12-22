@@ -12,6 +12,8 @@ use crate::v1;
 #[derive(Default)]
 pub(super) struct PlanUiState {
     pub(super) selected_lane_id: Option<String>,
+    /// The selected node whose pipelining panel the user closed.
+    pub(super) closed_panel: Option<String>,
     pub(super) selected_finding_id: Option<String>,
     pub(super) assigned_lanes: HashSet<String>,
     fetched_gates: HashMap<String, u64>,
@@ -19,6 +21,14 @@ pub(super) struct PlanUiState {
     pr_checks_fetching: HashSet<(String, u64)>,
     milestones_cache: HashMap<String, (u64, Vec<v1::MilestoneSummary>)>,
     milestones_fetching: HashSet<(String, u64)>,
+}
+
+impl PlanUiState {
+    /// Selects a node by a click on it, which also reopens its pipelining panel.
+    pub(super) fn select_node(&mut self, node_id: &str) {
+        self.selected_lane_id = Some(node_id.to_owned());
+        self.closed_panel = None;
+    }
 }
 
 pub(super) fn plan_ui_state() -> &'static Mutex<PlanUiState> {

@@ -10,6 +10,7 @@ use super::card::{node_notes, node_status};
 use super::dag::PlanDagLayout;
 use super::labels::{plan_kind_label, plan_node_title, plan_node_title_by_id};
 use super::page::{page_body, page_scroll};
+use super::pipelining;
 use super::summary::PlanSummaryStrip;
 use super::ui_state::{
     cached_milestones_for_session, ensure_milestones_fetched, next_compaction_milestone_id,
@@ -239,7 +240,7 @@ fn list_row(
         .hover(|s| s.bg(theme::RAISED))
         .cursor_pointer()
         .on_click(cx.listener(move |session, _, _, cx| {
-            plan_ui_state().lock().selected_lane_id = Some(row_node_id.clone());
+            plan_ui_state().lock().select_node(&row_node_id);
             session.open_agent_inline_by_id(&owner_id, cx);
         }))
         .child(
@@ -268,5 +269,6 @@ fn list_row(
         )
         .child(components::text(small, theme::MUTED, owner_name).flex_none())
         .children(adopt_btn)
+        .children(pipelining::list_badges(&node.id, bump, cx))
         .child(node_status(session, node).pill(bump).flex_none())
 }

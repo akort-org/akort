@@ -10,7 +10,7 @@ use gpui::{
 };
 
 mod feeds;
-mod slot;
+pub(in crate::views) mod slot;
 
 pub(super) use feeds::{Contracts, Leases, Ownership, Source, Stages, Watchers};
 pub(super) use slot::Load;

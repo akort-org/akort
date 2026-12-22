@@ -16,6 +16,10 @@ pub enum PlanBadgeKind {
     Evidence,
     ExclusiveResource,
     ReviewRound,
+    CodeReady,
+    Rebased,
+    NeedsReconcile,
+    Reconciling,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

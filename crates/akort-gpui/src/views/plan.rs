@@ -15,6 +15,7 @@ mod list;
 pub(in crate::views) mod locks;
 mod ownership;
 mod page;
+mod pipelining;
 mod readiness;
 mod summary;
 mod toolbar;
@@ -62,9 +63,16 @@ pub fn render_plan(
     let (vp_w, vp_h, _) = plan_canvas_viewport(layout);
     dag.spread_rows(vp_w, vp_h - PLAN_FIT_BOTTOM);
     let summary = compute_plan_summary_with_dag(&session.snapshot, &dag);
+    pipelining::watch(session, cx);
     let body = match session.plan_sub_view {
-        PlanSubView::Canvas => render_canvas(session, layout, &dag, &summary, bump, cx),
-        PlanSubView::List => render_list(session, &dag, &summary, bump, cx),
+        PlanSubView::Canvas => {
+            let canvas = render_canvas(session, layout, &dag, &summary, bump, cx);
+            pipelining::over_canvas(session, layout, canvas, cx)
+        }
+        PlanSubView::List => {
+            let list = render_list(session, &dag, &summary, bump, cx);
+            pipelining::beside_list(session, layout, list, cx)
+        }
         PlanSubView::Findings => render_findings_view(session, bump, cx),
         PlanSubView::LandLane => render_land_lane_view(session, bump, cx),
         PlanSubView::Ownership => render_ownership_view(session, bump, cx),

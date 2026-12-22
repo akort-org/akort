@@ -10,6 +10,7 @@ use super::PLAN_CARD_W;
 use super::badges::node_wave4_badges;
 use super::labels::{plan_kind_label, plan_node_title};
 use super::locks::node_has_file_conflict;
+use super::pipelining;
 use super::readiness::lane_untriaged_count;
 use super::ui_state::plan_ui_state;
 use crate::perf::Lod;
@@ -151,13 +152,16 @@ pub(super) fn render_dag_card(
             dag_card_border_color(status.state, is_conflict, has_design_block),
         )
     };
+    let marks = pipelining::card_marks(&node.id, lod, bump, cx);
+    let selector = format!("plan-node-card-{}", node.id);
     let owner_id = node.owner.clone();
     let click_node_id = node.id.clone();
     let radius = (theme::radius::CARD * card_w / PLAN_CARD_W)
         .clamp(theme::radius::CHIP, theme::radius::CARD);
 
     let base = components::card()
-        .id(SharedString::from(format!("plan-node-card-{}", node.id)))
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
         .w(px(card_w))
         .h(px(card_h))
         .rounded(px(radius))
@@ -172,7 +176,7 @@ pub(super) fn render_dag_card(
             cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
         )
         .on_click(cx.listener(move |session, _, _, cx| {
-            plan_ui_state().lock().selected_lane_id = Some(click_node_id.clone());
+            plan_ui_state().lock().select_node(&click_node_id);
             session.open_agent_inline_by_id(&owner_id, cx);
         }));
 
@@ -190,7 +194,8 @@ pub(super) fn render_dag_card(
                     .flex_1()
                     .min_w_0()
                     .truncate(),
-            ),
+            )
+            .children(marks.badge),
         Lod::Compact => div()
             .flex_1()
             .flex()
@@ -199,10 +204,32 @@ pub(super) fn render_dag_card(
             .px(px(10.0))
             .gap(px(6.0))
             .child(components::title(theme::size::CHROME + bump, title).truncate())
-            .child(div().flex().overflow_hidden().child(status.pill(bump))),
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .children(marks.badge)
+                    .child(match marks.reconcile {
+                        Some(button) => button,
+                        None => status.pill(bump).into_any_element(),
+                    }),
+            ),
         Lod::Full => {
             let owner = session.agent(&node.owner).map(|a| a.title.clone());
-            let owner = owner.filter(|name| !name.is_empty() && *name != title);
+            let owner =
+                owner.filter(|name| !name.is_empty() && *name != title && marks.badge.is_none());
+            let notes = marks.reconcile.is_none().then(|| {
+                components::text(
+                    theme::size::TRAY_LABEL + bump,
+                    theme::TERTIARY,
+                    node_notes(session, node),
+                )
+                .flex_1()
+                .min_w_0()
+                .truncate()
+            });
             div()
                 .flex_1()
                 .flex()
@@ -229,7 +256,8 @@ pub(super) fn render_dag_card(
                             components::text(theme::size::TRAY_LABEL + bump, theme::TERTIARY, name)
                                 .min_w_0()
                                 .truncate()
-                        })),
+                        }))
+                        .children(marks.badge),
                 )
                 .child(components::title(theme::size::NODE_TITLE + bump, title).truncate())
                 .child(
@@ -239,17 +267,19 @@ pub(super) fn render_dag_card(
                         .items_center()
                         .gap(px(8.0))
                         .min_w_0()
-                        .child(status.pill(bump))
-                        .child(
-                            components::text(
-                                theme::size::TRAY_LABEL + bump,
-                                theme::TERTIARY,
-                                node_notes(session, node),
-                            )
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                        ),
+                        .map(|row| match marks.reconcile {
+                            Some(button) => row
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(status.pill(bump)),
+                                )
+                                .child(button),
+                            None => row.child(status.pill(bump)).children(notes),
+                        }),
                 )
         }
     };

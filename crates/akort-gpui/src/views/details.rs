@@ -11,7 +11,7 @@ use gpui::{
 mod chrome;
 mod contracts;
 mod leases;
-mod live;
+pub(in crate::views) mod live;
 mod log;
 mod ownership;
 mod resources;
