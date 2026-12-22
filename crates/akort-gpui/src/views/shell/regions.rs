@@ -3,8 +3,6 @@
 mod bodies;
 mod frame;
 mod keys;
-#[cfg(test)]
-mod tests;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
@@ -174,3 +172,6 @@ impl Regions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
