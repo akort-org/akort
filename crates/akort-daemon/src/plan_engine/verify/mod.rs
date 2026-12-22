@@ -305,6 +305,11 @@ impl AttemptBinding {
     }
 }
 
+/// The only baseline `plan_verify_lane` accepts for the lane; `None` unless its adoption is live.
+pub(crate) fn enforced_baseline(tx: &Tx, lane_id: &str) -> Result<Option<String>, Rejection> {
+    Ok(AttemptBinding::current(tx, lane_id)?.adopted_at_sha)
+}
+
 /// The baseline the reconciler stored once an upstream of the lane settled.
 fn reconciled_baseline<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a ReconcileBaseline> {
     state.internal.pipelining.baselines.get(lane_id)
@@ -426,9 +431,9 @@ pub(crate) fn current_attempt(
     Ok((attestation, row))
 }
 
-/// False when the lane links a PR whose head is a different commit; decide and every recheck share it.
+/// False when a linked PR with a different head binds the lane; decide and every recheck share it.
 fn pr_head_matches(state: &DaemonState, lane_id: &str, head_sha: &str) -> bool {
-    crate::plan_engine::review_gates::lane_pr(state, lane_id)
+    crate::plan_engine::review_gates::bound_pr(state, lane_id)
         .map(|pr| pr.head_sha.as_str())
         .filter(|head| !head.is_empty())
         .is_none_or(|head| head == head_sha)

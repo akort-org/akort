@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use akort_proto::v1::IssueCode;
 
 use super::*;
+
+#[path = "gate_tip_tests.rs"]
+mod tip;
 use crate::plan_engine::review_gates::{
     land_lane, mark_done, mark_done_admitted, mark_done_blockers,
 };
@@ -77,6 +80,32 @@ async fn follow_up_pr_wins_over_a_merged_one_only_with_obligations() {
     .await;
 }
 
+#[tokio::test]
+async fn a_follow_up_pr_stays_selected_after_its_own_merge() {
+    in_tx(|tx| {
+        landable(tx, true);
+        tx.remove::<v1::PullRequest>("pr-a");
+        for (old, next) in [("pr-248", "pr-249"), ("pr-249", "pr-248")] {
+            put_pr(tx, old, &other(), MergeQueueState::Merged);
+            put_pr(tx, next, &head(), MergeQueueState::Queued);
+            assert_eq!(pr_id(tx).as_deref(), Some(next));
+            put_pr(tx, next, &head(), MergeQueueState::Merged);
+            assert_eq!(pr_id(tx).as_deref(), Some(next), "merged");
+            let open = mark_done_blockers(tx.state(), tx.sql, tx.env, LANE).expect("blockers");
+            assert!(open.is_empty(), "{open:?}");
+        }
+        put_pr(tx, "pr-1000", &other(), MergeQueueState::Merged);
+        assert_eq!(pr_id(tx).as_deref(), Some("pr-248"), "the evidence decides");
+        edit_node(tx, LANE, |node| node.reviewed_sha = None);
+        assert_eq!(pr_id(tx).as_deref(), Some("pr-1000"), "then the number");
+        put_upstream(tx, LANE, UPSTREAM, Upstream::AfterDone).expect("upstream");
+        assert_eq!(pr_id(tx).as_deref(), Some("pr-1000"), "today's first PR");
+        tx.remove::<v1::PullRequest>("pr-1000");
+        assert_eq!(pr_id(tx).as_deref(), Some("pr-248"), "today's first PR");
+    })
+    .await;
+}
+
 fn repo() -> RepoBinding {
     RepoBinding {
         project_id: "project".to_owned(),
@@ -89,6 +118,47 @@ fn admitted(tip: &str) -> TipAdmission {
         repo: repo(),
         locator: Locator::Branch("lane".to_owned()),
         tip: tip.to_owned(),
+    }
+}
+
+/// `link_pr` leaves the head empty until the forge sync first observes the PR.
+#[tokio::test]
+async fn a_pr_not_observed_yet_has_no_head_to_judge_or_finish_on() {
+    in_tx(|tx| {
+        landable(tx, true);
+        put_pr(tx, "pr-a", "", MergeQueueState::NotQueued);
+        assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), None);
+        let f1 = completion_head(tx, &node(tx, LANE), &TipAdmission::NotNeeded);
+        assert_eq!(f1.expect("no head"), None);
+        assert!(land_lane(tx, &land_request()).is_err());
+        let mut unnamed = land_request();
+        unnamed.head_sha = String::new();
+        assert!(land_lane(tx, &unnamed).is_err());
+
+        // Even evidence that names no commit either must not match it.
+        attest(tx, LANE, "");
+        approve(tx, LANE, "");
+        edit_dep(tx, |dep| {
+            dep.proof.as_mut().expect("proof").tip = String::new()
+        });
+        for queue in [MergeQueueState::NotQueued, MergeQueueState::Merged] {
+            put_pr(tx, "pr-a", "", queue);
+            assert!(reasons(tx, LANE).contains(&LINEAGE_UNPROVEN.to_owned()));
+            assert!(mark_done(tx, &mark_done_request(LANE)).is_err());
+        }
+        put_pr(tx, "pr-7", &other(), MergeQueueState::Merged);
+        assert_eq!(pr_id(tx).as_deref(), Some("pr-7"), "covered by nothing");
+        assert!(tx.rows::<v1::LandingStage>().is_empty() && !is_done(tx, LANE));
+    })
+    .await;
+}
+
+/// A read that failed after it was given `repo` and `locator`.
+fn failed_read(repo: Option<RepoBinding>, locator: Option<Locator>) -> TipAdmission {
+    TipAdmission::Unresolved {
+        repo,
+        locator,
+        needs: needs(),
     }
 }
 
@@ -133,11 +203,6 @@ fn admitted_tip_binds_only_where_the_lane_lives_and_at_the_evidence() {
             Err(Unbound::Stale)
         );
     }
-    let unresolved = TipAdmission::Unresolved(needs());
-    assert_eq!(
-        bind(&unresolved, Some(&current), Some(&locator), Some(&evidence)),
-        Err(Unbound::Blocked(LOCAL_TIP_UNRESOLVED))
-    );
     let later = admitted(&other());
     for (tip, head) in [(&later, Some(evidence.as_str())), (&tip, None)] {
         assert_eq!(
@@ -194,8 +259,11 @@ async fn pr_less_lane_is_not_done_without_a_bound_tip() {
         assert_eq!(foreign.code(), Some(IssueCode::RevisionConflict));
         let unread = mark_done(tx, &request).expect_err("no tip was read");
         assert_eq!(unread.code(), Some(IssueCode::RevisionConflict));
-        let unresolved = mark_done_admitted(tx, &request, TipAdmission::Unresolved(needs()))
-            .expect_err("unresolved");
+        let elsewhere = mark_done_admitted(tx, &request, failed_read(Some(repo()), None))
+            .expect_err("rebound since the read");
+        assert_eq!(elsewhere.code(), Some(IssueCode::RevisionConflict));
+        let unresolved =
+            mark_done_admitted(tx, &request, failed_read(None, None)).expect_err("unresolved");
         assert_eq!(unresolved.code(), Some(IssueCode::GateBlocked));
         assert_eq!(blocking_kind(&unresolved), Some(LOCAL_TIP_UNRESOLVED));
         assert!(!is_done(tx, LANE));

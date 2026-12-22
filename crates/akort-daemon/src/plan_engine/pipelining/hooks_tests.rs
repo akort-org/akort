@@ -433,3 +433,6 @@ async fn an_explicit_request_travels_in_its_intent() {
 
 #[path = "hooks_evidence_tests.rs"]
 mod evidence;
+
+#[path = "hooks_baseline_tests.rs"]
+mod baseline;

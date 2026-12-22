@@ -24,7 +24,7 @@ use crate::error::{Rejection, issue, not_found};
 use crate::mesh::SecretVault;
 use crate::mission::bump;
 use crate::plan_engine::pipelining::{gate, hooks};
-use crate::plan_engine::review_gates::{lane_blockers, lane_pr};
+use crate::plan_engine::review_gates::{is_merged, lane_blockers_on, lane_pr};
 use crate::state::ref_id;
 use crate::storage::Tx;
 
@@ -1814,12 +1814,17 @@ fn cleanup_landing(tx: &mut Tx, landing: &Landing) -> Result<(), Rejection> {
     Ok(())
 }
 
-fn landing_blockers(tx: &Tx, landing: &Landing) -> Result<Vec<v1::Blocker>, Rejection> {
-    lane_blockers(
+fn landing_blockers(
+    tx: &Tx,
+    landing: &Landing,
+    pr: Option<&v1::PullRequest>,
+) -> Result<Vec<v1::Blocker>, Rejection> {
+    lane_blockers_on(
         tx.state(),
         tx.sql,
         tx.env,
         &landing.lane_id,
+        pr,
         Some(&landing.head),
     )
     .map_err(|_| issue(IssueCode::Unsupported))
@@ -1836,15 +1841,21 @@ fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
         lane_pr(tx.state(), &landing.lane_id)
     };
     pr.filter(|pr| {
-        pr.head_sha == landing.head && pr.queue_state != Some(v1::MergeQueueState::Withdrawn as i32)
+        !landing.head.is_empty()
+            && pr.head_sha == landing.head
+            && pr.queue_state != Some(v1::MergeQueueState::Withdrawn as i32)
     })
     .cloned()
 }
 
-/// Whether a lane with obligations now lands through another PR than `pr_id`.
-fn superseded(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
+/// Whether a lane with obligations now lands through another PR; two PRs merged at one head land the same commit.
+fn superseded(tx: &Tx, landing: &Landing, pr: &v1::PullRequest) -> bool {
+    let same = |selected: &v1::PullRequest| {
+        ref_id(&selected.r#ref) == ref_id(&pr.r#ref)
+            || (is_merged(selected) && is_merged(pr) && selected.head_sha == pr.head_sha)
+    };
     gate::has_obligations(tx.state(), &landing.lane_id)
-        && lane_pr(tx.state(), &landing.lane_id).is_none_or(|pr| ref_id(&pr.r#ref) != pr_id)
+        && !lane_pr(tx.state(), &landing.lane_id).is_some_and(same)
 }
 
 fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
@@ -1858,8 +1869,9 @@ fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
 /// Finishes a merged landing. A lane with obligations must still land through this PR and pass its full gate, else it stays open.
 fn finish_landing(tx: &mut Tx, landing: &Landing, pr_id: &str) -> Result<Step, Rejection> {
     if gate::has_obligations(tx.state(), &landing.lane_id) {
-        let blockers = landing_blockers(tx, landing)?;
-        let superseded = superseded(tx, landing, pr_id);
+        let pr = tx.get::<v1::PullRequest>(pr_id);
+        let blockers = landing_blockers(tx, landing, pr)?;
+        let superseded = pr.is_none_or(|pr| superseded(tx, landing, pr));
         if superseded || !blockers.is_empty() {
             tracing::warn!(
                 lane = %landing.lane_id, landing = %landing.key, superseded, blockers = blockers.len(),
@@ -1888,7 +1900,7 @@ struct MergeJob {
 
 /// Whether an unresolved review thread, failing check or other lane blocker at the landing head forbids merging.
 fn landing_blocked(tx: &Tx, landing: &Landing, pr: &v1::PullRequest) -> Result<bool, Rejection> {
-    Ok(pr.unresolved_count > 0 || !landing_blockers(tx, landing)?.is_empty())
+    Ok(pr.unresolved_count > 0 || !landing_blockers(tx, landing, Some(pr))?.is_empty())
 }
 
 /// Claims a landing row and advances it as far as it can go without the forge: verify, idempotent merge, cleanup.
@@ -1916,8 +1928,8 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
         return Ok(Prep::Done(Step::Failed));
     };
     let pr_id = ref_id(&pr.r#ref);
-    let merged = pr.queue_state == Some(v1::MergeQueueState::Merged as i32);
-    if superseded(tx, &landing, &pr_id) {
+    let merged = is_merged(&pr);
+    if superseded(tx, &landing, &pr) {
         tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane now lands through another PR; this landing never finishes it");
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
@@ -2310,6 +2322,8 @@ pub fn spawn(
 
 #[cfg(test)]
 mod tests {
+    mod follow_up;
+
     use super::*;
     use crate::DaemonConfig;
     use crate::error::DaemonError;
@@ -3424,74 +3438,6 @@ mod tests {
                 Some("done")
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_superseded_landing_records_its_merge_and_only_the_new_pr_lands_the_lane() {
-        const NEXT: &str = "pr-100";
-        let next_key = format!("land:{SLUG}:249:{HEAD}");
-        let (_s, daemon, vault) = seeded("land-superseded").await;
-        stage(&daemon, HEAD, [P, P, P]).await;
-        edit(&daemon, |tx| {
-            oblige(tx, HEAD);
-            let mut next = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
-            next.r#ref = Some(tx.make_ref("prs", NEXT, 1));
-            next.number = 249;
-            next.queue_state = Some(v1::MergeQueueState::NotQueued as i32);
-            tx.put(next);
-            observe_check(tx, NEXT, "build", HEAD, CheckStatus::Success).unwrap();
-            set_queue(tx, PR, v1::MergeQueueState::Merged);
-        })
-        .await;
-        let forge = Recorder::default();
-        drain(&daemon, &forge, &vault).await;
-        let recorded = vec![Some(FAILED), Some(OK), Some(FAILED)];
-        assert_eq!(stage_states(&daemon, HEAD), recorded);
-        retry_stage(&daemon, format!("{}:2", landing_key(HEAD))).await;
-        drain(&daemon, &forge, &vault).await;
-        assert_eq!(
-            stage_states(&daemon, HEAD),
-            recorded,
-            "a retry changes nothing"
-        );
-        assert!(!lane_done(&daemon));
-        assert!(forge.merges.lock().unwrap().is_empty());
-
-        let key = next_key.clone();
-        edit(&daemon, move |tx| {
-            for ordinal in 0..3 {
-                let mut stage = tx
-                    .get::<v1::LandingStage>(&format!("{}:{ordinal}", landing_key(HEAD)))
-                    .cloned()
-                    .unwrap();
-                stage.r#ref = Some(tx.make_ref("landing_stages", &format!("{key}:{ordinal}"), 1));
-                stage.state = Some(P as i32);
-                tx.put(stage);
-            }
-            tx.enqueue(
-                key,
-                OUTBOX_KIND_LAND_LANE,
-                ("plan_nodes", LANE),
-                HEAD.as_bytes().to_vec(),
-            );
-        })
-        .await;
-        forge
-            .merge_answers
-            .lock()
-            .unwrap()
-            .push(Ok(ForgeMergeOutcome::Merged));
-        drain(&daemon, &forge, &vault).await;
-        assert_eq!(
-            *forge.merges.lock().unwrap(),
-            vec![(SLUG.to_owned(), 249, HEAD.to_owned())]
-        );
-        assert!(lane_done(&daemon));
-        assert_eq!(
-            outbox_state(&daemon, &next_key).await.as_deref(),
-            Some("done")
-        );
-        assert_eq!(stage_states(&daemon, HEAD), recorded);
     }
 
     #[tokio::test]

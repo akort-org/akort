@@ -367,6 +367,34 @@ async fn facts_read_through_another_binding_or_locator_are_not_used() {
 }
 
 #[tokio::test]
+async fn a_failed_read_names_what_it_tried_and_conflicts_once_that_changed() {
+    let fx = Fixture::new().await;
+    fx.speculate(&fx.repo.tip("main"), "gone").await;
+    let failed = read_tip(&fx.daemon, N).await;
+    let TipAdmission::Unresolved { repo, locator, .. } = &failed else {
+        panic!("the branch does not exist: {failed:?}");
+    };
+    assert_eq!(repo.as_ref().expect("repo").repo_root, fx.repo.main());
+    assert_eq!(locator, &Some(Locator::Branch("gone".to_owned())));
+
+    let other = Repo::new();
+    let request = fx.reconcile();
+    let (again, retried) = (request.clone(), failed.clone());
+    let accepted = fx
+        .run(move |tx| decide_reconcile(tx, &again, retried).map(|_| ()))
+        .await;
+    assert_eq!(accepted, (), "an unread tip still queues a run");
+    fx.bind(other.main()).await;
+    let conflict = fx
+        .run(move |tx| {
+            let refused = decide_reconcile(tx, &request, failed);
+            Ok(refused.expect_err("rebound").code())
+        })
+        .await;
+    assert_eq!(conflict, Some(v1::IssueCode::RevisionConflict));
+}
+
+#[tokio::test]
 async fn reconcile_completes_at_once_for_a_lane_that_owes_nothing() {
     let fx = Fixture::new().await;
     let receipt = fx.submit(fx.reconcile()).await;

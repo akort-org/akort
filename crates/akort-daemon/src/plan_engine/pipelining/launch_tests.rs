@@ -224,6 +224,74 @@ async fn launch_after_done_owes_nothing() {
     }
 }
 
+type Edit = fn(&mut Tx) -> Result<(), Rejection>;
+
+/// Every sign that `n` was worked on before `run_ready`.
+const WORK: [Edit; 8] = [
+    |tx| attested(tx, Some(true)),
+    |tx| attested(tx, Some(false)),
+    |tx| attested(tx, None),
+    |tx| edit_n(tx, |node| node.verdict = Some(v1::Verdict::Approve as i32)),
+    |tx| edit_n(tx, |node| node.reviewed_sha = Some(sha('3'))),
+    |tx| edit_n(tx, |node| node.review_count = 1),
+    |tx| {
+        let own = CodeReady {
+            code_ready: true,
+            sha: sha('3'),
+            branch: None,
+            final_sha: None,
+        };
+        store::put_mark(tx, "n", own)
+    },
+    |tx| {
+        tx.put(v1::PullRequest {
+            r#ref: Some(tx.make_ref("prs", "pr-7", 1)),
+            number: 7,
+            lane_id: "n".into(),
+            ..Default::default()
+        });
+        Ok(())
+    },
+];
+
+fn attested(tx: &mut Tx, passed: Option<bool>) -> Result<(), Rejection> {
+    let attestation = Attestation {
+        head_sha: sha('3'),
+        passed,
+        ..Default::default()
+    };
+    let nodes = &mut tx.internal().nodes;
+    nodes.modify("n", |meta| meta.attestation = Some(attestation));
+    Ok(())
+}
+
+fn edit_n(tx: &mut Tx, edit: impl FnOnce(&mut v1::PlanNode)) -> Result<(), Rejection> {
+    let mut node = tx.get::<v1::PlanNode>("n").cloned().expect("node");
+    edit(&mut node);
+    tx.put(node);
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_ready_on_a_lane_with_work_keeps_its_obligation() {
+    for (index, show) in WORK.into_iter().enumerate() {
+        let fixture = Fixture::new();
+        let body = move |tx: &mut Tx| {
+            pair(tx, UnlockOn::CodeReady, API)?;
+            publish(tx, 3);
+            show(tx)?;
+            mark(tx, Some(sha('2')))?;
+            finish(tx, "p");
+            run_ready(tx)?;
+            assert!(tx.internal_ref().nodes["n"].running);
+            let owed = speculative(&[("api", 1)], Some(sha('2')));
+            assert_eq!(row(tx), owed, "sign {index}");
+            Ok(())
+        };
+        fixture.run(body).await.expect("decide");
+    }
+}
+
 /// `(marked, done, expected row)` for a lane recorded late on an edge that needs api v1 while v3 is out.
 #[tokio::test]
 async fn late_recording_follows_the_prerequisite_and_takes_the_minimum_version() {
@@ -267,37 +335,6 @@ async fn absent_prerequisite_needs_no_row_and_a_missing_final_sha_is_refused() {
             record(tx, "n", kind)?;
             assert_eq!(row(tx), None);
         }
-        Ok(())
-    };
-    fixture.run(body).await.expect("decide");
-}
-
-#[tokio::test]
-async fn adoption_records_the_obligation() {
-    let fixture = Fixture::new();
-    let body = |tx: &mut Tx| {
-        pair(tx, UnlockOn::CodeReady, "")?;
-        mark(tx, None)?;
-        let agent_id = seeded::AGENT_QUALITY;
-        let evidence = AdoptEvidence {
-            head_sha: sha('4'),
-            dirty_paths: Vec::new(),
-            workspace_id: crate::harness::workspace::agent_workspace_id(tx.state(), agent_id),
-            workspace_path: None,
-            git_dir: None,
-            snapshot_fingerprint: None,
-            tree_fingerprint: None,
-            observed_node_revision: None,
-            observed_agent_stamp: None,
-            fence_required: false,
-        };
-        let request = AdoptRequest {
-            agent_id,
-            node_id: "n",
-            mission_id: seeded::MISSION_LIVE,
-        };
-        plan_engine::adopt_agent(tx, &Actor::owner(), &request, &evidence)?;
-        assert_eq!(row(tx), speculative(&[], None));
         Ok(())
     };
     fixture.run(body).await.expect("decide");
@@ -435,3 +472,6 @@ async fn stale_evidence_and_explicit_grants_are_not_carried() {
     };
     assert!(!attestation_is_current_after(false, grant).await);
 }
+
+#[path = "adoption_tests.rs"]
+mod adoption;

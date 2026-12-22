@@ -106,7 +106,7 @@ impl Command for ReconcileUpstreamRequest {
     }
 }
 
-/// The lane's branch tip read off-lock, with the binding and locator it was read through.
+/// The lane's branch tip read off-lock, with the binding and locator it was read, or failed to be read, through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TipAdmission {
     NotNeeded,
@@ -115,7 +115,30 @@ pub(crate) enum TipAdmission {
         locator: Locator,
         tip: String,
     },
-    Unresolved(NeedsReconcile),
+    Unresolved {
+        repo: Option<RepoBinding>,
+        locator: Option<Locator>,
+        needs: NeedsReconcile,
+    },
+}
+
+impl TipAdmission {
+    /// Whether the read, even a failed one, went through the binding and locator in force now.
+    pub(super) fn is_current(
+        &self,
+        repo_now: Option<&RepoBinding>,
+        locator_now: Option<&Locator>,
+    ) -> bool {
+        match self {
+            Self::NotNeeded => false,
+            Self::Tip { repo, locator, .. } => {
+                Some(repo) == repo_now && Some(locator) == locator_now
+            }
+            Self::Unresolved { repo, locator, .. } => {
+                repo.as_ref() == repo_now && locator.as_ref() == locator_now
+            }
+        }
+    }
 }
 
 /// Why a commit cannot be marked; `kind` is the kind of the rejection's blocker ref.
@@ -350,15 +373,16 @@ fn decide_reconcile(
     admission: TipAdmission,
 ) -> Decision {
     let (node_id, node) = open_node(tx, &request.meta)?;
+    if admission == TipAdmission::NotNeeded {
+        return Err(unsupported());
+    }
+    let repo = RepoBinding::current(tx, &node_id)?;
+    if !admission.is_current(repo.as_ref(), locator(tx.state(), &node).as_ref()) {
+        return Err(revision_conflict(node.revision));
+    }
     let tip = match admission {
-        TipAdmission::Tip { repo, locator, tip } => {
-            let same_repo = RepoBinding::current(tx, &node_id)?.as_ref() == Some(&repo);
-            if !same_repo || self::locator(tx.state(), &node).as_ref() != Some(&locator) {
-                return Err(revision_conflict(node.revision));
-            }
-            Some(tip)
-        }
-        TipAdmission::Unresolved(needs) => {
+        TipAdmission::Tip { tip, .. } => Some(tip),
+        TipAdmission::Unresolved { needs, .. } => {
             tracing::warn!(node = %node_id, reason = ?needs.reason, detail = %needs.detail,
                 "reconcile_upstream could not read the lane's tip");
             None
@@ -378,27 +402,41 @@ fn decide_reconcile(
 
 /// Shared by `mark_done` and `reconcile_upstream`.
 pub(crate) async fn read_tip(daemon: &AkortDaemon, node_id: &str) -> TipAdmission {
-    match lane_tip(daemon, node_id).await {
+    let Inputs { repo, locator, .. } = match inputs(daemon, node_id).await {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            tracing::warn!(node = %node_id, %error, "cannot read the repository binding");
+            let detail = format!("cannot read the repository binding: {error}");
+            return TipAdmission::Unresolved {
+                repo: None,
+                locator: None,
+                needs: unresolved(&detail),
+            };
+        }
+    };
+    match lane_tip(repo.as_ref(), locator.as_ref()).await {
         Ok((repo, locator, tip)) => TipAdmission::Tip { repo, locator, tip },
-        Err(needs) => TipAdmission::Unresolved(needs),
+        Err(needs) => TipAdmission::Unresolved {
+            repo,
+            locator,
+            needs,
+        },
     }
 }
 
+fn unresolved(detail: &str) -> NeedsReconcile {
+    needs(ReconcileReason::WorktreeUnresolved, detail, Vec::new())
+}
+
 async fn lane_tip(
-    daemon: &AkortDaemon,
-    node_id: &str,
+    repo: Option<&RepoBinding>,
+    locator: Option<&Locator>,
 ) -> Result<(RepoBinding, Locator, String), NeedsReconcile> {
-    let unresolved = |detail: &str| needs(ReconcileReason::WorktreeUnresolved, detail, Vec::new());
-    let inputs = inputs(daemon, node_id)
-        .await
-        .map_err(|error| unresolved(&format!("cannot read the repository binding: {error}")))?;
-    let repo = inputs.repo.ok_or_else(|| unresolved(NOT_BOUND))?;
+    let repo = repo.ok_or_else(|| unresolved(NOT_BOUND))?;
     let git = RepoGit::open(&repo.repo_root).await?;
-    let lane = resolve(&git, inputs.locator.as_ref()).await?;
-    let locator = inputs
-        .locator
-        .ok_or_else(|| unresolved("the lane has no locator"))?;
-    Ok((repo, locator, lane.tip))
+    let lane = resolve(&git, locator).await?;
+    let locator = locator.ok_or_else(|| unresolved("the lane has no locator"))?;
+    Ok((repo.clone(), locator.clone(), lane.tip))
 }
 
 pub(crate) async fn admit_mark_done(

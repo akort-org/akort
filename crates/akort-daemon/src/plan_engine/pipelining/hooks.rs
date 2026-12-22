@@ -31,7 +31,7 @@ fn attestation<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a Attestat
     state.internal.nodes.get(node_id)?.attestation.as_ref()
 }
 
-/// Records F1 once and settles every dependent proven to contain an unchanged C1; the others wait for a run.
+/// Records F1 once and settles every dependent proven to contain an unchanged C1 whose baseline it cannot change; the others wait for a run.
 pub(crate) fn on_done(
     tx: &mut Tx,
     node_id: &str,
@@ -70,7 +70,8 @@ pub(crate) fn on_done(
             .proof
             .as_ref()
             .is_some_and(|proof| proof.upstream_sha == dep.base_sha);
-        let clean = unchanged && proven;
+        let adopted = verify::enforced_baseline(tx, &dependent)?.is_some();
+        let clean = unchanged && proven && !adopted;
         dep.final_sha = Some(f1.clone());
         dep.state = if clean {
             ReconcileState::Clean
@@ -81,30 +82,83 @@ pub(crate) fn on_done(
         // An unchanged upstream is proven by the lane's own next attestation, so only a lane that already has one needs a run.
         let started = attestation(tx.state(), &dependent).is_some()
             || tx.internal_ref().pipelining.mark(&dependent).is_some();
-        if !clean && (!unchanged || started) {
+        if !clean && (!unchanged || started || adopted) {
             enqueue(tx, &dependent, None);
         }
     }
     Ok(())
 }
 
-/// Call after a passing attestation is stored: a dep not yet proven at its head needs a run.
+/// Call after a passing attestation is stored: a dep not yet proven at its head, or final but unsettled, needs a run.
 pub(crate) fn on_attested(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
     launch::record(tx, node_id, LaunchKind::Late)?;
     let state = tx.state();
-    let unproven = attestation(state, node_id)
+    let owes_a_run = attestation(state, node_id)
         .filter(|attestation| attestation.passed == Some(true))
         .is_some_and(|attestation| {
             state.internal.pipelining.deps_of(node_id).any(|(_, dep)| {
-                dep.proof
+                let unproven = dep
+                    .proof
                     .as_ref()
-                    .is_none_or(|proof| proof.tip != attestation.head_sha)
+                    .is_none_or(|proof| proof.tip != attestation.head_sha);
+                unproven || (dep.final_sha.is_some() && !dep.state.settled())
             })
         });
-    if unproven {
+    if owes_a_run {
         enqueue(tx, node_id, None);
     }
     Ok(())
+}
+
+/// Call after the adoption is stored: every finished upstream must settle again, into the baseline it enforces.
+pub(crate) fn on_adopted(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
+    let finished: Vec<(String, SpeculativeDep)> = tx
+        .internal_ref()
+        .pipelining
+        .deps_of(node_id)
+        .filter(|(_, dep)| dep.final_sha.is_some())
+        .map(|(id, dep)| (id.to_owned(), dep.clone()))
+        .collect();
+    launch::record(tx, node_id, LaunchKind::Late)?;
+    drop_foreign_baseline(tx, node_id)?;
+    if finished.is_empty() {
+        return Ok(());
+    }
+    for (prerequisite_id, dep) in finished {
+        if !dep.state.settled() {
+            continue;
+        }
+        let state = ReconcileState::None;
+        let open = Upstream::Speculative(SpeculativeDep { state, ..dep });
+        store::put_upstream(tx, node_id, &prerequisite_id, open)?;
+    }
+    enqueue(tx, node_id, None);
+    Ok(())
+}
+
+/// Call once the adoption is cleared: evidence measured under its baseline is not evidence for the ordinary lane.
+pub(crate) fn on_adoption_ended(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
+    let state = tx.state();
+    if gate::has_obligations(state, node_id) && attestation(state, node_id).is_some() {
+        drop_attestation(tx, node_id)?;
+    }
+    Ok(())
+}
+
+/// Retires evidence, settled or in flight, of a lane with deps that names another baseline than the enforced one.
+pub(crate) fn drop_foreign_baseline(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
+    let state = tx.state();
+    if state.internal.pipelining.deps_of(node_id).next().is_none() {
+        return Ok(());
+    }
+    let Some(measured) = attestation(state, node_id).map(|a| a.baseline_id.clone()) else {
+        return Ok(());
+    };
+    let Some(enforced) = verify::enforced_baseline(tx, node_id)?.filter(|b| *b != measured) else {
+        return Ok(());
+    };
+    tracing::info!(node = %node_id, %measured, %enforced, "the enforced baseline changed; retiring the lane's evidence");
+    drop_attestation(tx, node_id)
 }
 
 /// Call after the contract row is stored: every unfinished lane working from a lower version needs a run.

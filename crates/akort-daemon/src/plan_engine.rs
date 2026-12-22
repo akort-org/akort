@@ -231,11 +231,16 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
         node.structural_revision += 1;
     }
     let owner_or_worktree_changed = node.owner != before.0 || node.worktree_ref != before.2;
+    let ends_adoption =
+        owner_or_worktree_changed && verify::enforced_baseline(tx, &node_id)?.is_some();
     if owner_or_worktree_changed {
         clear_adoption_baseline(tx, &node_id)?;
     }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
+    if ends_adoption {
+        pipelining::hooks::on_adoption_ended(tx, &node_id)?;
+    }
     Ok(Accepted::completed(rev, result))
 }
 
@@ -865,13 +870,13 @@ pub fn adopt_agent_fenced(
     record.adopted_at_sha = Some(evidence.head_sha.clone());
     record.adopted_by = Some(request.agent_id.to_owned());
     record.dirty_snapshot = dirty_snapshot.clone();
-    pipelining::launch::record(tx, &node_id, LaunchKind::Late)?;
     tx.sql
         .execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![adopt_epoch_key(&node_id), owner_stamp],
         )
         .map_err(|_| unsupported())?;
+    pipelining::hooks::on_adopted(tx, &node_id)?;
     // Final O(1) non-blocking inotify re-check right before COMMIT so no mutation during the tx callback can slip in.
     if let Some(edit_fence) = fence {
         edit_fence

@@ -7,12 +7,13 @@ use akort_proto::v1;
 use super::{ReconcileState, SpeculativeDep, UnlockOn, Upstream, hooks, store};
 use crate::error::{Rejection, gate_blocked};
 use crate::plan_engine::contracts::{contract_id, parse_requirement};
+use crate::plan_engine::{current_adoption, lane_pr};
 use crate::state::{DaemonState, ref_id};
 use crate::storage::Tx;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaunchKind {
-    /// `run_ready` checked every prerequisite and contract in this transaction.
+    /// `run_ready` checked every prerequisite and contract in this transaction; a lane with earlier work still records as `Late`.
     Launch,
     /// The lane was worked on without that check.
     Late,
@@ -28,6 +29,23 @@ fn is_done(state: &DaemonState, node_id: &str) -> bool {
         .nodes
         .get(node_id)
         .is_some_and(|meta| meta.done)
+}
+
+/// Whether the lane was worked on already, so nothing says that work contains an upstream finished since.
+fn shows_work(state: &DaemonState, node_id: &str) -> bool {
+    let attested = state
+        .internal
+        .nodes
+        .get(node_id)
+        .is_some_and(|meta| meta.attestation.is_some());
+    let reviewed = state.get::<v1::PlanNode>(node_id).is_some_and(|node| {
+        node.verdict.is_some() || node.reviewed_sha.is_some() || node.review_count > 0
+    });
+    attested
+        || reviewed
+        || state.internal.pipelining.mark(node_id).is_some()
+        || current_adoption(state, node_id).is_some()
+        || lane_pr(state, node_id).is_some()
 }
 
 /// Whether `edge` lets its dependent launch; the contract half is `contracts::required_outputs_met`.
@@ -106,8 +124,17 @@ fn consumed_contracts(
 
 /// Records a disposition for every `code_ready` prerequisite of `node_id` without one; existing rows stay as they are.
 pub(crate) fn record(tx: &mut Tx, node_id: &str, kind: LaunchKind) -> Result<(), Rejection> {
+    let missing = unrecorded(tx.state(), node_id);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let kind = if shows_work(tx.state(), node_id) {
+        LaunchKind::Late
+    } else {
+        kind
+    };
     let mut finished_upstream = false;
-    for (prerequisite_id, outputs) in unrecorded(tx.state(), node_id) {
+    for (prerequisite_id, outputs) in missing {
         let done = is_done(tx.state(), &prerequisite_id);
         let mark = tx.internal_ref().pipelining.mark(&prerequisite_id).cloned();
         let row = match (done, mark) {
@@ -137,7 +164,7 @@ pub(crate) fn record(tx: &mut Tx, node_id: &str, kind: LaunchKind) -> Result<(),
     if finished_upstream {
         hooks::enqueue(tx, node_id, None);
     }
-    Ok(())
+    hooks::drop_foreign_baseline(tx, node_id)
 }
 
 /// How many unfinished dependents still need a node in `ids` as their upstream.

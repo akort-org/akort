@@ -1,5 +1,7 @@
 //! Review verdicts, finding triage, lane blockers and the triage/landing gates.
 
+use std::cmp::Reverse;
+
 use akort_proto::v1;
 use akort_proto::v1::{CheckStatus, CodeKind, IssueCode, PlanNodeKind, TriageDisposition, Verdict};
 use prost::Message;
@@ -706,17 +708,47 @@ pub fn requires_pr(node: &v1::PlanNode) -> bool {
     })
 }
 
-fn is_merged(pr: &v1::PullRequest) -> bool {
+pub(crate) fn is_merged(pr: &v1::PullRequest) -> bool {
     pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
 }
 
-/// The lane's first PR; with speculative obligations an unmerged follow-up wins over a merged one, which cannot be unlinked.
+/// The commit at which the lane is both attested and reviewed.
+fn covered_head<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a str> {
+    let reviewed = state
+        .get::<v1::PlanNode>(lane_id)?
+        .reviewed_sha
+        .as_deref()?;
+    let attestation = state.internal.nodes.get(lane_id)?.attestation.as_ref()?;
+    let covered = attestation.passed == Some(true) && attestation.head_sha == reviewed;
+    (covered && !reviewed.is_empty()).then_some(reviewed)
+}
+
+/// The lane's first PR; with speculative obligations an unmerged one, else the merged one its evidence covers, else the newest merged one.
 pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
     let mut linked = state.tables.prs.values().filter(|pr| pr.lane_id == lane_id);
-    if gate::has_obligations(state, lane_id) {
-        linked.min_by_key(|pr| is_merged(pr))
+    if !gate::has_obligations(state, lane_id) {
+        return linked.next();
+    }
+    let covered = covered_head(state, lane_id);
+    linked.min_by_key(|pr| {
+        let merged = is_merged(pr);
+        (
+            merged,
+            merged && covered != Some(pr.head_sha.as_str()),
+            merged.then_some(Reverse(pr.number)),
+        )
+    })
+}
+
+/// The linked PR whose head the node's evidence must name; `None` for a node judged at its local tip.
+pub(crate) fn bound_pr<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a v1::PullRequest> {
+    let at_local_tip = state
+        .get::<v1::PlanNode>(node_id)
+        .is_some_and(|node| gate::needs_local_tip(state, node));
+    if at_local_tip {
+        None
     } else {
-        linked.next()
+        lane_pr(state, node_id)
     }
 }
 
@@ -737,11 +769,12 @@ fn pr_blockers(
     state: &DaemonState,
     env: &str,
     lane_id: &str,
+    pr: Option<&v1::PullRequest>,
     head_sha: Option<&str>,
 ) -> Vec<v1::Blocker> {
     let mut out = Vec::new();
     let lane_ref = node_ref(env, lane_id);
-    let Some(pr) = lane_pr(state, lane_id) else {
+    let Some(pr) = pr else {
         out.push(blocker(env, lane_id, lane_ref, "no_linked_pr"));
         return out;
     };
@@ -808,9 +841,21 @@ pub fn lane_blockers(
     lane_id: &str,
     head_sha: Option<&str>,
 ) -> Result<Vec<v1::Blocker>, DaemonError> {
+    lane_blockers_on(state, sql, env, lane_id, lane_pr(state, lane_id), head_sha)
+}
+
+/// `lane_blockers` judged on the CI of `pr`, which a landing names itself.
+pub(crate) fn lane_blockers_on(
+    state: &DaemonState,
+    sql: &Connection,
+    env: &str,
+    lane_id: &str,
+    pr: Option<&v1::PullRequest>,
+    head_sha: Option<&str>,
+) -> Result<Vec<v1::Blocker>, DaemonError> {
     let mut out = compute_review_and_finding_blockers(state, sql, env, lane_id)?;
     if state.get::<v1::PlanNode>(lane_id).is_some_and(requires_pr) {
-        out.extend(pr_blockers(state, env, lane_id, head_sha));
+        out.extend(pr_blockers(state, env, lane_id, pr, head_sha));
     }
     Ok(out)
 }
@@ -936,9 +981,12 @@ pub fn lane_gate_with_blockers(
         return Ok(None);
     };
     let blockers = lane_blockers(state, sql, env, lane_id, None)?;
-    let head = lane_pr(state, lane_id)
-        .map(|pr| pr.head_sha.clone())
-        .unwrap_or_default();
+    let head = if gate::needs_local_tip(state, node) {
+        gate::evidence_head(state, node)
+    } else {
+        lane_pr(state, lane_id).map(|pr| pr.head_sha.as_str())
+    };
+    let head = head.unwrap_or_default().to_owned();
     let gate = v1::LaneGate {
         target: Some(target.clone()),
         eligible: blockers.is_empty(),
@@ -1012,14 +1060,14 @@ fn witnessed_evidence(
     Ok(Some((attestation, record)))
 }
 
-/// The green run must be the attested completion head, and a linked PR's current head when one exists.
+/// The green run must be the attested completion head, and the current head of the PR that binds the node, if any.
 fn evidence_binds_to_head(
     state: &DaemonState,
     node_id: &str,
     attestation: &v1::LaneAttestation,
     record: &v1::RedBeforeGreen,
 ) -> Result<(), Rejection> {
-    let on_pr_head = lane_pr(state, node_id).is_none_or(|pr| pr.head_sha == attestation.head_sha);
+    let on_pr_head = bound_pr(state, node_id).is_none_or(|pr| pr.head_sha == attestation.head_sha);
     if record.green_at_sha == attestation.head_sha && on_pr_head {
         Ok(())
     } else {
@@ -1094,6 +1142,11 @@ pub(crate) fn mark_done_admitted(
     }
     let final_sha = gate::completion_head(tx, &node, &tip)?;
     if let Some((attestation, record)) = evidence {
+        if let Some(f1) = final_sha.as_ref().filter(|f1| **f1 != attestation.head_sha) {
+            tracing::warn!(node = %node_id, final_sha = %f1, witness = %attestation.head_sha,
+                "completion refused: the witness does not name the final sha");
+            return Err(invalid());
+        }
         record_witness(tx, &node_id, attestation, record)?;
     }
     {

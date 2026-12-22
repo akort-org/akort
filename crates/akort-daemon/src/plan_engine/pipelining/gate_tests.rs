@@ -38,12 +38,27 @@ fn other() -> String {
 
 /// Runs `body` in one host transaction of a fresh daemon.
 async fn in_tx<R: Send + 'static>(body: impl FnOnce(&mut Tx) -> R + Send + 'static) -> R {
+    in_txs(|_| {}, body).await
+}
+
+/// Runs `first` and `body` in two consecutive host transactions of a fresh daemon.
+async fn in_txs<R: Send + 'static>(
+    first: impl FnOnce(&mut Tx) + Send + 'static,
+    body: impl FnOnce(&mut Tx) -> R + Send + 'static,
+) -> R {
     let dir = std::env::temp_dir().join(format!("akort-gate-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
+    let began = daemon
+        .host(move |tx| {
+            first(tx);
+            Ok(())
+        })
+        .await;
     let result = daemon.host(move |tx| Ok(body(tx))).await;
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+    began.expect("host").expect("first");
     result.expect("host").expect("decide")
 }
 
@@ -93,6 +108,11 @@ fn put_pr(tx: &mut Tx, id: &str, head_sha: &str, queue: MergeQueueState) {
     tx.put(v1::PullRequest {
         r#ref,
         repo_id: "repo".to_owned(),
+        number: id
+            .rsplit('-')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default(),
         lane_id: LANE.to_owned(),
         head_sha: head_sha.to_owned(),
         queue_state: Some(queue as i32),

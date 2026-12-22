@@ -66,10 +66,12 @@ pub(crate) fn needs_local_tip(state: &DaemonState, node: &v1::PlanNode) -> bool 
         && (state.internal.pipelining.mark(&node.id).is_some() || has_obligations(state, &node.id))
 }
 
-/// H: the linked PR's head for a PR node, else the head of the passing attestation.
+/// H: the linked PR's head for a PR node, `None` until the forge sync observes it; else the head of the passing attestation.
 pub(crate) fn evidence_head<'a>(state: &'a DaemonState, node: &v1::PlanNode) -> Option<&'a str> {
     if requires_pr(node) {
-        return lane_pr(state, &node.id).map(|pr| pr.head_sha.as_str());
+        return lane_pr(state, &node.id)
+            .map(|pr| pr.head_sha.as_str())
+            .filter(|head| !head.is_empty());
     }
     state
         .internal
@@ -219,18 +221,16 @@ fn bind_tip<'t>(
     current_locator: Option<&Locator>,
     head: Option<&str>,
 ) -> Result<&'t str, Unbound> {
+    if !admission.is_current(current_repo, current_locator) {
+        return Err(Unbound::Stale);
+    }
     match admission {
         TipAdmission::NotNeeded => Err(Unbound::Stale),
-        TipAdmission::Unresolved(_) => Err(Unbound::Blocked(LOCAL_TIP_UNRESOLVED)),
-        TipAdmission::Tip { repo, locator, tip } => {
-            if Some(repo) != current_repo || Some(locator) != current_locator {
-                Err(Unbound::Stale)
-            } else if Some(tip.as_str()) != head {
-                Err(Unbound::Blocked(LOCAL_TIP_MOVED))
-            } else {
-                Ok(tip)
-            }
+        TipAdmission::Unresolved { .. } => Err(Unbound::Blocked(LOCAL_TIP_UNRESOLVED)),
+        TipAdmission::Tip { tip, .. } if Some(tip.as_str()) != head => {
+            Err(Unbound::Blocked(LOCAL_TIP_MOVED))
         }
+        TipAdmission::Tip { tip, .. } => Ok(tip),
     }
 }
 
