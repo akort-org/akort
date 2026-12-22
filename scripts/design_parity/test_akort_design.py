@@ -116,7 +116,7 @@ if root is not None:
     rec["staged_files"] = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
     if (root / entry).is_file():
         rec["entry_text"] = (root / entry).read_text(encoding="utf-8")
-    sib = root / "design/screens/main.akdesign"
+    sib = root / "screens/main.akdesign"
     if sib.is_file():
         rec["sibling_text"] = sib.read_text(encoding="utf-8")
     if theme is not None:
@@ -229,7 +229,7 @@ class AkortDesignManifestTests(unittest.TestCase):
         self.assertEqual(loaded.defaults.engine, "akort-design")
         for screen in loaded.screens:
             self.assertEqual(screen.engine, "akort-design")
-            self.assertFalse(screen.enabled)
+            self.assertEqual(Path(screen.source).suffix, ".akdesign")
 
     def test_engine_source_design_mode_and_theme_parsing(self) -> None:
         mpath = self._write_manifest(
@@ -372,8 +372,8 @@ enabled = true
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 1)
         argv = calls[0]["argv"]
-        self.assertEqual(argv[:9], ["--root", str(self.tmp.resolve()), "render", "design/screens/main.akdesign", "-f", "png", "-s", "2", "-o"])
-        self.assertEqual(argv[10:], ["--node", "12:34", "--viewport", "320x320", "--mode", "Theme=Dark", "--theme", "design/themes/dark.json"])
+        self.assertEqual(argv[:10], ["--root", str(self.tmp.resolve()), "render", "design/screens/main.akdesign", "--direct", "-f", "png", "-s", "2", "-o"])
+        self.assertEqual(argv[11:], ["--node", "12:34", "--viewport", "320x320", "--mode", "Theme=Dark", "--theme", "design/themes/dark.json"])
         self.assertTrue(calls[0]["theme_exists"])
 
         _write_png(self.out_dir / "main.app.png", 320, 320)
@@ -703,7 +703,7 @@ enabled = true
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 1)
         argv = calls[0]["argv"]
-        self.assertEqual(argv[:5], ["--root", str(self.tmp.resolve()), "render", "design/screens/main.akd", "-f"])
+        self.assertEqual(argv[:5], ["--root", str(self.tmp.resolve()), "render", "design/screens/main.akd", "--direct"])
         self.assertEqual(argv[argv.index("--theme") + 1], "design/tokens/oled.akd")
         self.assertTrue(calls[0]["theme_exists"])
 
@@ -730,16 +730,16 @@ enabled = true
         self.assertTrue((self.out_dir / "main.ref.png").is_file())
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0]["argv"][:4], ["--root", str(self.tmp.resolve()), "render", "design/screens/main.akd"])
+        self.assertEqual(calls[0]["argv"][:4], ["--root", str(self.tmp.resolve() / "design"), "render", "screens/main.akd"])
         retry_argv = calls[1]["argv"]
-        self.assertNotEqual(retry_argv[1], str(self.tmp.resolve()))
-        self.assertEqual(retry_argv[3], "design/screens/main-akd-compat-1.akdesign")
-        self.assertEqual(retry_argv[retry_argv.index("--theme") + 1], "design/tokens/akort-oled.akdesign")
+        self.assertNotEqual(retry_argv[1], str(self.tmp.resolve() / "design"))
+        self.assertEqual(retry_argv[3], "screens/main-akd-compat-1.akdesign")
+        self.assertEqual(retry_argv[retry_argv.index("--theme") + 1], "tokens/akort-oled.akdesign")
         self.assertTrue(calls[1]["entry_exists"])
         self.assertTrue(calls[1]["theme_exists"])
         self.assertEqual(calls[1]["sibling_text"], "REAL_SIBLING\n")
         self.assertIn('use "../tokens/akort-oled.akdesign"', calls[1]["entry_text"])
-        self.assertIn("design/akdesign.toml", calls[1]["staged_files"])
+        self.assertIn("akdesign.toml", calls[1]["staged_files"])
         self.assertFalse(any("escape" in name for name in calls[1]["staged_files"]))
         self.assertFalse(Path(retry_argv[1]).exists())
         repo_after = sorted(p.relative_to(self.tmp).as_posix() for p in (self.tmp / "design").rglob("*"))

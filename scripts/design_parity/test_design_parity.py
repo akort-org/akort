@@ -573,14 +573,17 @@ class ManifestTests(unittest.TestCase):
         loaded = manifest.load_manifest(_REPO_ROOT / "design" / "parity.toml")
         self.assertEqual(loaded.repo_root, _REPO_ROOT.resolve())
         ids = [screen.id for screen in loaded.screens]
-        self.assertEqual(ids, ["dashboard", "onboarding-connect", "imports"])
+        app_screens = ["home-triage", "home-zero", "thread-tree", "thread-focus", "thread-chat", "needs-you", "plan"]
+        self.assertEqual(ids, [*app_screens, "onboarding-connect", "onboarding-project"])
         for screen in loaded.screens:
-            self.assertFalse(screen.enabled)
-        self.assertEqual(manifest.select_screens(loaded), [])
+            self.assertTrue(screen.source_path(loaded.repo_root).is_file(), screen.id)
+            self.assertEqual(str(screen.size), "1512x960")
+            self.assertEqual((screen.max_diff_pct, screen.color_threshold, screen.min_ssim), (2.0, 0.10, 0.95))
+        self.assertEqual([screen.id for screen in manifest.select_screens(loaded)], app_screens)
         by_id = loaded.by_id()
-        self.assertEqual(by_id["dashboard"].mode, "dense")
+        self.assertEqual(by_id["home-triage"].mode, "dense")
         self.assertEqual(by_id["onboarding-connect"].mode, "guided")
-        self.assertEqual(by_id["imports"].view, "imports")
+        self.assertEqual(by_id["thread-tree"].view, "101-focused")
 
     def test_defaults_inheritance_and_per_screen_overrides(self) -> None:
         path = self._write_manifest(
@@ -1655,8 +1658,8 @@ enabled = true
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("dashboard", proc.stdout)
-        self.assertIn("imports", proc.stdout)
+        self.assertIn("home-triage", proc.stdout)
+        self.assertIn("onboarding-project", proc.stdout)
 
     def test_compare_exit_codes_and_json_output(self) -> None:
         ref_arr = _solid_rgba(64, 48, (20, 20, 20, 255))

@@ -1,0 +1,85 @@
+use "components/chrome.akdesign" as chrome
+use "components/home.akdesign" as home
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Home Zero" id="home-zero.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="home-zero.rail" w=232 h=960 {
+    slot "home-row" {
+      instance "chrome::NavHomeActive" id="home-zero.rail.home" w=215 h=34
+    }
+    slot "needs-row" {
+      instance "chrome::NavNeedsZero" id="home-zero.rail.needs" w=215 h=34
+    }
+  }
+  frame "Main" id="home-zero.main" w=1280 h=960 layout=column {
+    instance "chrome::PageHeader" id="home-zero.header" w=1280 h=40
+    frame "Page" id="home-zero.page" w=1280 h=886 layout=column items=center gap=24 py=24 {
+      instance "home::HomeTopRow" id="home-zero.top" w=1080 h=24
+      instance "home::LaunchComposer" id="home-zero.launch" w=1080 h=58
+      frame "Caught Up" id="home-zero.caught-up" w=1080 h=45 layout=row justify=center items=center gap=8 {
+        icon "circle-check" id="home-zero.caught-up.icon" size=16 color=$tok.state.running
+        text "You're all caught up" id="home-zero.caught-up.label" w=123 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-title
+      }
+      frame "Active" id="home-zero.active" w=1080 h=hug layout=column gap=16 {
+        instance "home::SectionActive" id="home-zero.active.label" w=1080 h=24 {
+          override "home.section.active.count/prim.count-pill.neutral.label" text="4"
+        }
+        frame "Atlas" id="home-zero.atlas" clip=true w=1080 h=hug layout=column p=1 fill=$tok.bg.card radius=14 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.card
+          bind padding = $tok.space.line
+          bind stroke = $tok.border.card
+          instance "home::ProjectHead" id="home-zero.atlas.head" w=1078 h=44 {
+            override "home.project-head.name" text="Atlas"
+            override "home.project-head.count" text="3 threads"
+            override "home.project-head.tile/prim.tile.project.label" text="A"
+          }
+          instance "home::HomeThreadRow" id="home-zero.live" w=1078 h=59 {
+            override "home.thread-row.title" text="Live courier tracking"
+            override "home.thread-row.summary" text="18 agents working, 7 waiting, 1 queued"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="home-zero.live.state" w=hug h=20
+            }
+          }
+          instance "home::HomeThreadRow" id="home-zero.search" w=1078 h=59 {
+            override "home.thread-row.title" text="Search ranking"
+            override "home.thread-row.summary" text="4 agents working, 1 waiting"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="home-zero.search.state" w=hug h=20
+            }
+          }
+          instance "home::HomeThreadRow" id="home-zero.address" w=1078 h=59 {
+            override "home.thread-row.title" text="Address import"
+            override "home.thread-row.summary" text="3 agents waiting"
+            override "home.thread-row.dot" fill=$tok.state.waiting
+            slot "state" {
+              instance "prim::StateWaiting" id="home-zero.address.state" w=hug h=20
+            }
+          }
+        }
+        frame "Beacon" id="home-zero.beacon" clip=true w=1080 h=hug layout=column p=1 fill=$tok.bg.card radius=14 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.card
+          bind padding = $tok.space.line
+          bind stroke = $tok.border.card
+          instance "home::ProjectHead" id="home-zero.beacon.head" w=1078 h=44 {
+            override "home.project-head.name" text="Beacon"
+            override "home.project-head.count" text="1 thread"
+            override "home.project-head.tile/prim.tile.project.label" text="B"
+          }
+          instance "home::HomeThreadRow" id="home-zero.usage" w=1078 h=59 {
+            override "home.thread-row.title" text="Usage export"
+            override "home.thread-row.summary" text="2 agents working"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="home-zero.usage.state" w=hug h=20
+            }
+          }
+        }
+      }
+    }
+    instance "chrome::StatusBar" id="home-zero.status" w=1280 h=34
+  }
+}

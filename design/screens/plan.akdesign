@@ -1,0 +1,218 @@
+use "components/chrome.akdesign" as chrome
+use "components/conversation.akdesign" as conv
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+use "components/workspace.akdesign" as work
+artboard "Plan" id="plan.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="plan.rail" w=232 h=960 {
+    slot "live-row" {
+      instance "chrome::ThreadSelected" id="plan.rail.live" w=215 h=32 {
+        override "chrome.thread-row.selected.count" text="26"
+        override "chrome.thread-row.selected.dot" fill=$tok.state.needs-you
+      }
+    }
+  }
+  frame "Main" id="plan.main" w=1280 h=960 layout=column {
+    instance "chrome::ThreadHeader" id="plan.header" w=1280 h=40 {
+      slot "tabs" {
+        instance "chrome::TabsPlan" id="plan.tabs" w=hug h=30
+      }
+    }
+    frame "Work" id="plan.work" w=1280 h=886 layout=row {
+      instance "conv::CoordinatorPane" id="plan.coordinator" w=497 h=886
+      frame "Pane" id="plan.pane" w=783 h=886 layout=column {
+        frame "Pane Toolbar" id="plan.pane.toolbar" w=783 h=36 layout=row justify=between items=center px=11 {
+          bind padding.left = $tok.space.card-y
+          bind padding.right = $tok.space.card-y
+          frame "Pane View" id="plan.pane.view" w=hug h=28 layout=row items=center gap=2 p=2 strokes-in-layout=true fill=$tok.bg.sidebar radius=10 {
+            stroke $tok.border.card
+            bind corner_radii = $tok.radius.input
+            bind gap = $tok.space.hair
+            bind padding = $tok.space.hair
+            bind stroke = $tok.border.card
+            instance "prim::SegmentSmallActive" id="plan.pane.view.canvas" w=63 h=22 {
+              override "prim.segment.small-active.label" text="Canvas"
+            }
+            instance "prim::SegmentSmallIdle" id="plan.pane.view.list" w=40 h=22 {
+              override "prim.segment.small-idle.label" text="List"
+            }
+            instance "prim::SegmentSmallIdle" id="plan.pane.view.findings" w=69 h=22 {
+              override "prim.segment.small-idle.label" text="Findings"
+            }
+            instance "prim::SegmentSmallIdle" id="plan.pane.view.land" w=48 h=22 {
+              override "prim.segment.small-idle.label" text="Land"
+            }
+          }
+          frame "Pane Actions" id="plan.pane.actions" w=hug h=hug layout=row items=center gap=2 {
+            bind gap = $tok.space.hair
+            frame "Pane Changes" id="plan.pane.changes" w=hug h=24 layout=row items=center px=9 {
+              bind padding.left = $tok.space.quiet
+              bind padding.right = $tok.space.quiet
+              text "Review changes" id="plan.pane.changes.label" w=93 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+            }
+            frame "Pane Verified" id="plan.pane.verified" w=hug h=24 layout=row items=center px=9 {
+              bind padding.left = $tok.space.quiet
+              bind padding.right = $tok.space.quiet
+              text "3 verified" id="plan.pane.verified.label" w=54 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+            }
+          }
+        }
+        frame "Pane Summary" id="plan.pane.summary" w=783 h=28 layout=row justify=between items=center padding=[0, 20, 1, 13] strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
+          stroke $tok.border.hairline
+          bind padding.bottom = $tok.space.line
+          bind padding.left = $tok.space.card-x
+          bind stroke = $tok.border.hairline
+          frame "Pane Progress" id="plan.pane.progress" w=hug h=hug layout=row items=center gap=10 {
+            bind gap = $tok.space.compact
+            text "3 of 7 done" id="plan.pane.progress.label" w=65 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+            frame "Pane Progress Track" id="plan.pane.progress.track" w=96 h=2 layout=row items=center fill=$tok.border.line radius=999 {
+              bind corner_radii = $tok.radius.pill
+              rect "Pane Progress Fill" id="plan.pane.progress.fill" w=41 h=2 fill=$tok.state.running radius=999 {
+                bind corner_radii = $tok.radius.pill
+              }
+            }
+          }
+          text "2 follow-ups" id="plan.pane.follow-ups" w=71 h=hug fill=$tok.state.needs-you font="Inter" color=$tok.state.needs-you auto-resize=height text-style=@tok.app-meta
+        }
+        frame "Pane Canvas" id="plan.pane.canvas" w=783 h=778 layout=none {
+          text "Phase 1 · Lanes" id="plan.pane.phase-1" x=23 y=185 w=80 h=hug position=absolute fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-section
+          text "Phase 2 · Lanes" id="plan.pane.phase-2" x=290 y=185 w=83 h=hug position=absolute fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-section
+          text "Phase 3 · Review" id="plan.pane.phase-3" x=558 y=77 w=89 h=hug position=absolute fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-section
+          instance "work::PlanNormal" id="plan.pane.seam" x=23 y=207 w=201 h=103 position=absolute {
+            override "work.plan-card.normal.kind" text="Seam"
+            override "work.plan-card.normal.title" text="Position event"
+            override "work.plan-card.normal.owner" text="Events"
+            override "work.plan-card.normal.note" text="9f1c2e0"
+            slot "state" {
+              instance "prim::StateRunning" id="plan.pane.seam.state" w=hug h=20 {
+                override "prim.state-pill.running.label" text="Verified"
+              }
+            }
+          }
+          instance "work::PlanAttention" id="plan.pane.decision" x=23 y=424 w=201 h=103 position=absolute {
+            override "work.plan-card.attention.kind" text="Decision"
+            override "work.plan-card.attention.title" text="Refresh interval"
+            override "work.plan-card.attention.owner" text="Location stream"
+            override "work.plan-card.attention.note" visible=false
+            slot "state" {
+              instance "prim::StateNeedsYou" id="plan.pane.decision.state" w=hug h=20
+            }
+          }
+          instance "work::PlanNormal" id="plan.pane.map" x=290 y=207 w=201 h=103 position=absolute {
+            override "work.plan-card.normal.kind" text="Lane"
+            override "work.plan-card.normal.title" text="Map view"
+            override "work.plan-card.normal.owner" visible=false
+            override "work.plan-card.normal.note" text="2 follow-ups ·…"
+            slot "state" {
+              instance "prim::StateRunning" id="plan.pane.map.state" w=hug h=20 {
+                override "prim.state-pill.running.label" text="Approved"
+              }
+            }
+          }
+          instance "work::PlanAttention" id="plan.pane.location" x=290 y=424 w=201 h=103 position=absolute {
+            override "work.plan-card.attention.kind" text="Lane"
+            override "work.plan-card.attention.title" text="Location stream"
+            override "work.plan-card.attention.owner" visible=false
+            override "work.plan-card.attention.note" visible=false
+            slot "state" {
+              instance "prim::StateNeedsYou" id="plan.pane.location.state" w=hug h=20
+            }
+          }
+          instance "work::PlanNormal" id="plan.pane.build" x=558 y=99 w=201 h=103 position=absolute {
+            override "work.plan-card.normal.kind" text="Build"
+            override "work.plan-card.normal.title" text="Mobile bundle"
+            override "work.plan-card.normal.owner" text="Quality"
+            override "work.plan-card.normal.note" text="Exclusive · ios…"
+            slot "state" {
+              instance "prim::StateRunning" id="plan.pane.build.state" w=hug h=20
+            }
+          }
+          instance "work::PlanNormal" id="plan.pane.review" x=558 y=316 w=201 h=103 position=absolute {
+            override "work.plan-card.normal.kind" text="Review"
+            override "work.plan-card.normal.title" text="Route replay"
+            override "work.plan-card.normal.owner" visible=false
+            override "work.plan-card.normal.note" text="b21a4dc"
+            slot "state" {
+              instance "prim::StateRunning" id="plan.pane.review.state" w=hug h=20 {
+                override "prim.state-pill.running.label" text="Passed"
+              }
+            }
+          }
+          instance "work::PlanNormal" id="plan.pane.hotfix" x=558 y=533 w=201 h=103 position=absolute {
+            override "work.plan-card.normal.kind" text="Hotfix"
+            override "work.plan-card.normal.title" text="Fallback marker"
+            override "work.plan-card.normal.owner" text="Client"
+            override "work.plan-card.normal.note" visible=false
+            slot "state" {
+              instance "prim::StateWaiting" id="plan.pane.hotfix.state" w=hug h=20 {
+                override "prim.state-pill.waiting.label" text="In review"
+              }
+            }
+          }
+          vector "Pane Edge Satisfied" id="plan.pane.edge-satisfied" paths=["M0 0.5H66", "M0 0.5C33 0.5 33 217 66 217"] x=224 y=258 w=66 h=217 position=absolute {
+            stroke $tok.border.path weight=1.5 align=center
+            bind stroke = $tok.border.path
+          }
+          vector "Pane Edge Waiting" id="plan.pane.edge-waiting" path="M0 0.5H66" x=224 y=475 w=66 h=1 position=absolute {
+            stroke $tok.border.edge weight=1.5 align=center
+            bind stroke = $tok.border.edge
+          }
+          vector "Pane Edge Live" id="plan.pane.edge-live" paths=["M0 108.5C33.5 108.5 33.5 0.5 67 0.5", "M0 108.5C33.5 108.5 33.5 217 67 217"] x=491 y=150 w=67 h=217 position=absolute {
+            stroke $tok.state.running weight=1.5 align=center
+            bind stroke = $tok.state.running
+          }
+          vector "Pane Edge Hotfix" id="plan.pane.edge-hotfix" path="M0 0.5C33.5 0.5 33.5 109 67 109" x=491 y=475 w=67 h=109 position=absolute {
+            stroke $tok.border.edge weight=1.5 align=center
+            bind stroke = $tok.border.edge
+          }
+          frame "Pane Legend" id="plan.pane.legend" x=15 y=740 w=hug h=hug position=absolute layout=row items=center gap=12 {
+            frame "Pane Legend Satisfied" id="plan.pane.legend.satisfied" w=hug h=hug layout=row items=center gap=5 {
+              bind gap = $tok.space.pill
+              rect "Pane Legend Satisfied Line" id="plan.pane.legend.satisfied.line" w=12 h=2 fill=$tok.border.path
+              text "Satisfied" id="plan.pane.legend.satisfied.label" w=48 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+            }
+            frame "Pane Legend Live" id="plan.pane.legend.live" w=hug h=hug layout=row items=center gap=5 {
+              bind gap = $tok.space.pill
+              rect "Pane Legend Live Line" id="plan.pane.legend.live.line" w=12 h=2 fill=$tok.state.running
+              text "Live" id="plan.pane.legend.live.label" w=23 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+            }
+            frame "Pane Legend Waiting" id="plan.pane.legend.waiting" w=hug h=hug layout=row items=center gap=5 {
+              bind gap = $tok.space.pill
+              rect "Pane Legend Waiting Line" id="plan.pane.legend.waiting.line" w=12 h=2 fill=$tok.border.edge
+              text "Waiting" id="plan.pane.legend.waiting.label" w=41 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+            }
+          }
+          frame "Pane Camera" id="plan.pane.camera" x=631 y=736 w=136 h=28 position=absolute layout=row items=center gap=6 {
+            bind gap = $tok.space.snug
+            frame "Pane Camera Fit" id="plan.pane.camera.fit" w=28 h=28 layout=row justify=center items=center fill=$tok.bg.sidebar radius=8 {
+              stroke $tok.border.card
+              bind corner_radii = $tok.radius.btn
+              bind stroke = $tok.border.card
+              icon "scan" id="plan.pane.camera.fit.icon" size=14 color=$tok.text.muted
+            }
+            instance "work::ZoomGroup" id="plan.pane.camera.zoom" w=102 h=28 {
+              override "work.zoom.level.label" text="92%"
+            }
+          }
+        }
+        frame "Pane Footer" id="plan.pane.footer" w=783 h=44 layout=row justify=between items=center padding=[0, 14, 1, 13] strokes-in-layout=true fill=$tok.bg.sidebar stroke-weights=[1, 0, 0, 0] {
+          stroke $tok.border.hairline
+          bind padding.bottom = $tok.space.line
+          bind padding.left = $tok.space.card-x
+          bind padding.right = $tok.space.inset
+          bind stroke = $tok.border.hairline
+          text "7 nodes · 3 verified · 2 file locks" id="plan.pane.footer.label" w=188 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-chrome
+          frame "Pane Footer Actions" id="plan.pane.footer.actions" w=hug h=hug layout=row items=center gap=8 {
+            instance "prim::BtnSecondary" id="plan.pane.locks" w=hug h=28 {
+              override "prim.action-btn.secondary.label" text="File locks"
+            }
+            instance "prim::BtnPrimary" id="plan.pane.run" w=hug h=28 {
+              override "prim.action-btn.primary.label" text="Run ready"
+            }
+          }
+        }
+      }
+    }
+    instance "chrome::StatusBar" id="plan.status" w=1280 h=34
+  }
+}

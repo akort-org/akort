@@ -1,5 +1,4 @@
 use "pages/components.akdesign" as comp
 use "pages/onboarding-providers-parts.akdesign" as obpp_page
 use "screens/onboarding-providers.akdesign" as screen
-
 page "Onboarding Providers" id="page.onboarding-providers" {}

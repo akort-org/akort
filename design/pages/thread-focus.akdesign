@@ -1,0 +1,3 @@
+use "pages/components.akdesign" as components
+use "screens/thread-focus.akdesign" as screen
+page "Thread Focus" id="page.thread-focus" {}

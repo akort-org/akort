@@ -1,275 +1,85 @@
-use "tokens/akort.akdesign" as tok
-use "components/primitives.akdesign" as prim
 use "components/chrome.akdesign" as chrome
-
-artboard "Home Triage" id="home.artboard" w=1512 h=960 layout=row gap=0 p=0 fill=$tok.bg.canvas {
-  instance "chrome::SidebarShell" id="home.sidebar" w=264 h=960 {
-    slot "needs-you-row" {
-      instance "chrome::NeedsYouActive" id="home.sidebar.needs-you-active" w=fill h=32
+use "components/home.akdesign" as home
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Home Triage" id="home.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="triage.rail" w=232 h=960 {
+    slot "home-row" {
+      instance "chrome::NavHomeActive" id="triage.rail.home" w=215 h=34
     }
   }
-  rect "Sidebar Divider" id="home.sidebar-divider" w=1 h=960 fill=$tok.border.hairline
-  frame "Main Column" id="home.main-col" w=1247 h=960 layout=column gap=0 p=0 fill=$tok.bg.canvas {
-    frame "Top Bar" id="home.top-bar" w=1247 h=48 px=20 layout=row justify=between items=center fill=$tok.bg.sidebar {
-      frame "Top Bar Left" id="home.top-bar.left" w=hug h=32 layout=row items=center gap=12 {
-        text "Home" id="home.top-bar.title" @tok.title-lg color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-        rect "Top Bar Title Divider" id="home.top-bar.divider" w=1 h=16 fill=$tok.border.line
-        frame "Project Filter Pills" id="home.top-bar.filters" w=hug h=26 layout=row items=center gap=4 {
-          instance "prim::FilterActive" id="home.top-bar.filter-all" w=hug h=26
-          instance "prim::FilterIdle" id="home.top-bar.filter-akort" w=hug h=26
-          instance "prim::FilterIdle" id="home.top-bar.filter-sunrise" w=hug h=26 {
-            override "prim.filter-pill.idle.label" text="sunrise"
-          }
-          instance "prim::FilterIdle" id="home.top-bar.filter-vortex" w=hug h=26 {
-            override "prim.filter-pill.idle.label" text="vortex-web"
-          }
+  frame "Main" id="triage.main" w=1280 h=960 layout=column {
+    instance "chrome::PageHeader" id="triage.header" w=1280 h=40
+    frame "Page" id="triage.page" w=1280 h=886 layout=column items=center gap=24 py=24 {
+      instance "home::HomeTopRow" id="triage.top" w=1080 h=24
+      instance "home::LaunchComposer" id="triage.launch" w=1080 h=58
+      frame "Needs" id="triage.needs" w=1080 h=hug layout=column gap=16 {
+        instance "home::SectionNeedsYou" id="triage.needs.label" w=1080 h=24
+        frame "Needs Cards" id="triage.needs.cards" w=hug h=hug layout=row items=center gap=16 {
+          instance "home::TriageBlocking" id="triage.needs.refresh" w=532 h=139
+          instance "home::TriageApproval" id="triage.needs.snapshots" w=532 h=139
         }
       }
-      frame "Quota Host Pulse Pill" id="home.top-bar.pulse" w=hug h=28 px=12 layout=row items=center gap=8 fill=$tok.bg.elevated stroke=$tok.border.line stroke-width=1 radius=999 radius=$tok.radius.pill {
-        text "Antigravity 78%" id="home.top-bar.pulse.antigravity" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
-        text "·" id="home.top-bar.pulse.sep-1" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-        text "Codex 94%" id="home.top-bar.pulse.codex" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
-        text "·" id="home.top-bar.pulse.sep-2" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-        text "Claude 62%" id="home.top-bar.pulse.claude" @tok.mono-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
-        text "·" id="home.top-bar.pulse.sep-3" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-        frame "Host Local Indicator" id="home.top-bar.pulse.host" w=hug h=16 layout=row items=center gap=4 {
-          ellipse "Host Local Dot" id="home.top-bar.pulse.dot" w=6 h=6 fill=$tok.state.running
-          text "Local" id="home.top-bar.pulse.local" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+      frame "Active" id="triage.active" w=1080 h=hug layout=column gap=16 {
+        instance "home::SectionActive" id="triage.active.label" w=1080 h=24 {
+          override "home.section.active.count/prim.count-pill.neutral.label" text="4"
         }
-      }
-    }
-    rect "Top Bar Hairline" id="home.top-hairline" w=1247 h=1 fill=$tok.border.hairline
-    frame "Main Canvas" id="home.canvas" w=1247 h=876 px=20 py=20 layout=column gap=16 fill=$tok.bg.canvas {
-      instance "chrome::QuickLaunchBar" id="home.quick-launch" w=1207 h=54
-      instance "prim::HeaderAmber" id="home.needs-you-header" w=1207 h=24
-      frame "Needs You Triage Grid" id="home.needs-you-grid" w=1207 h=132 layout=row gap=16 {
-        frame "Triage Card A" id="home.triage-a" w=595 h=132 pl=22 pr=16 py=14 layout=column justify=between fill=$tok.bg.card stroke=$tok.border.amber stroke-width=1 radius=14 radius=$tok.radius.card clip=true {
-          rect "Triage Card A Amber Bar" id="home.triage-a.stripe" position=absolute x=10 y=16 w=3 h=100 fill=$tok.state.needs-you radius=999 radius=$tok.radius.pill
-          frame "Triage Card A Header" id="home.triage-a.header" w=fill h=24 layout=row justify=between items=center {
-            frame "Triage Card A Identity" id="home.triage-a.identity" w=hug h=24 layout=row items=center gap=8 {
-              instance "prim::BadgeAkort" id="home.triage-a.badge" w=20 h=20
-              text "akort" id="home.triage-a.project" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-              text "Scheduled Tasks Lead" id="home.triage-a.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-            }
-            instance "prim::PillNeedsYou" id="home.triage-a.pill" w=hug h=24 {
-              override "prim.status-pill.needs-you.label" text="Blocking"
+        frame "Atlas" id="triage.atlas" clip=true w=1080 h=hug layout=column p=1 fill=$tok.bg.card radius=14 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.card
+          bind padding = $tok.space.line
+          bind stroke = $tok.border.card
+          instance "home::ProjectHead" id="triage.atlas.head" w=1078 h=44 {
+            override "home.project-head.name" text="Atlas"
+            override "home.project-head.count" text="3 threads"
+            override "home.project-head.tile/prim.tile.project.label" text="A"
+          }
+          instance "home::HomeThreadRow" id="triage.live" w=1078 h=59 {
+            override "home.thread-row.title" text="Live courier tracking"
+            override "home.thread-row.summary" text="18 agents working, 6 waiting, 1 queued, 1 waiting for you"
+            override "home.thread-row.dot" fill=$tok.state.needs-you
+            slot "state" {
+              instance "prim::StateNeedsYou" id="triage.live.state" w=hug h=20
             }
           }
-          text "Renumber migration 0016 -> 0017 before merging?" id="home.triage-a.message" @tok.body-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
-          frame "Triage Card A Footer" id="home.triage-a.footer" w=fill h=30 layout=row justify=between items=center {
-            frame "Triage Card A Actions" id="home.triage-a.actions" w=hug h=30 layout=row items=center gap=8 {
-              instance "prim::BtnPrimary" id="home.triage-a.act-approve" w=hug h=30 {
-                override "prim.action-btn.primary.label" text="Approve 0017"
-              }
-              instance "prim::BtnSecondary" id="home.triage-a.act-reply" w=hug h=30 {
-                override "prim.action-btn.secondary.label" text="Reply…"
-              }
-              instance "prim::BtnGhost" id="home.triage-a.act-open" w=hug h=30 {
-                override "prim.action-btn.ghost.label" text="Open"
-              }
-            }
-            text "2m ago" id="home.triage-a.age" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-          }
-        }
-        frame "Triage Card B" id="home.triage-b" w=596 h=132 pl=22 pr=16 py=14 layout=column justify=between fill=$tok.bg.card stroke=$tok.border.amber stroke-width=1 radius=14 radius=$tok.radius.card clip=true {
-          rect "Triage Card B Amber Bar" id="home.triage-b.stripe" position=absolute x=10 y=16 w=3 h=100 fill=$tok.state.needs-you radius=999 radius=$tok.radius.pill
-          frame "Triage Card B Header" id="home.triage-b.header" w=fill h=24 layout=row justify=between items=center {
-            frame "Triage Card B Identity" id="home.triage-b.identity" w=hug h=24 layout=row items=center gap=8 {
-              instance "prim::BadgeAkortDesign" id="home.triage-b.badge" w=20 h=20
-              text "akort-design" id="home.triage-b.project" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-              text "Hardening Pass" id="home.triage-b.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-            }
-            instance "prim::PillNeedsYou" id="home.triage-b.pill" w=hug h=24 {
-              override "prim.status-pill.needs-you.label" text="Quota"
+          instance "home::HomeThreadRow" id="triage.search" w=1078 h=59 {
+            override "home.thread-row.title" text="Search ranking"
+            override "home.thread-row.summary" text="4 agents working, 1 waiting"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="triage.search.state" w=hug h=20
             }
           }
-          text "Antigravity quota resets in 12m — 1 worker paused on Wave 2" id="home.triage-b.message" @tok.body-md color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
-          frame "Triage Card B Footer" id="home.triage-b.footer" w=fill h=30 layout=row justify=between items=center {
-            frame "Triage Card B Actions" id="home.triage-b.actions" w=hug h=30 layout=row items=center gap=8 {
-              instance "prim::BtnAmber" id="home.triage-b.act-resume" w=hug h=30 {
-                override "prim.action-btn.amber.label" text="Resume now"
-              }
-              instance "prim::BtnSecondary" id="home.triage-b.act-route" w=hug h=30 {
-                override "prim.action-btn.secondary.label" text="Switch route"
-              }
-              instance "prim::BtnGhost" id="home.triage-b.act-inspect" w=hug h=30 {
-                override "prim.action-btn.ghost.label" text="Inspect"
-              }
-            }
-            text "12m ago" id="home.triage-b.age" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-          }
-        }
-      }
-      instance "prim::HeaderNeutral" id="home.active-header" w=1207 h=24 {
-        override "prim.section-header.neutral.icon" icon="layers"
-        override "prim.section-header.neutral.title" text="ACTIVE THREADS"
-        override "prim.section-header.neutral.count" text="7"
-        override "prim.section-header.neutral.meta" text="3 projects · 9 active workers"
-      }
-      frame "Project Group Akort" id="home.group-akort" w=1207 h=238 layout=column gap=0 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card clip=true {
-        frame "Akort Group Header" id="home.group-akort.header" w=1207 h=42 px=16 layout=row justify=between items=center fill=$tok.bg.elevated {
-          frame "Akort Group Identity" id="home.group-akort.left" w=hug h=24 layout=row items=center gap=8 {
-            instance "prim::BadgeAkort" id="home.group-akort.badge" w=20 h=20
-            text "akort" id="home.group-akort.name" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-            frame "Akort Group Local Pill" id="home.group-akort.env" w=hug h=20 px=8 layout=row justify=center items=center fill=$tok.bg.tonal radius=4 radius=$tok.radius.xs {
-              text "Local" id="home.group-akort.env-text" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-            }
-            text "feat/oneshot-dag" id="home.group-akort.branch" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-          }
-          text "3 active threads · 7 workers" id="home.group-akort.meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-        }
-        rect "Akort Divider Header" id="home.group-akort.div-0" w=1207 h=1 fill=$tok.border.hairline
-        frame "Akort Thread Row 1" id="home.group-akort.row-1" w=1207 h=64 px=16 layout=row justify=between items=center fill=$tok.bg.card {
-          frame "Akort Row 1 Left" id="home.group-akort.row-1.left" w=hug h=hug layout=row items=center gap=12 {
-            ellipse "Akort Row 1 Dot" id="home.group-akort.row-1.dot" w=8 h=8 fill=$tok.state.running
-            frame "Akort Row 1 Copy" id="home.group-akort.row-1.copy" w=hug h=hug layout=column gap=4 {
-              text "One-shot atomic DAGs" id="home.group-akort.row-1.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-              text "Verification passed · 142/142 tests" id="home.group-akort.row-1.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-            }
-          }
-          frame "Akort Row 1 Right" id="home.group-akort.row-1.right" w=hug h=30 layout=row items=center gap=12 {
-            frame "Akort Row 1 Status Slot" id="home.group-akort.row-1.status-slot" w=104 h=24 layout=row justify=end items=center {
-              instance "prim::PillRunning" id="home.group-akort.row-1.pill" w=hug h=24
-            }
-            frame "Akort Row 1 Meta Slot" id="home.group-akort.row-1.meta-slot" w=116 h=20 layout=row justify=end items=center {
-              text "3 workers · 4m" id="home.group-akort.row-1.meta" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-            }
-            instance "prim::BtnSecondary" id="home.group-akort.row-1.open" w=hug h=30 {
-              override "prim.action-btn.secondary.label" text="Open →"
+          instance "home::HomeThreadRow" id="triage.address" w=1078 h=59 {
+            override "home.thread-row.title" text="Address import"
+            override "home.thread-row.summary" text="3 agents waiting"
+            override "home.thread-row.dot" fill=$tok.state.waiting
+            slot "state" {
+              instance "prim::StateWaiting" id="triage.address.state" w=hug h=20
             }
           }
         }
-        rect "Akort Divider Row 1" id="home.group-akort.div-1" w=1207 h=1 fill=$tok.border.hairline
-        frame "Akort Thread Row 2" id="home.group-akort.row-2" w=1207 h=64 px=16 layout=row justify=between items=center fill=$tok.bg.card {
-          frame "Akort Row 2 Left" id="home.group-akort.row-2.left" w=hug h=hug layout=row items=center gap=12 {
-            ellipse "Akort Row 2 Dot" id="home.group-akort.row-2.dot" w=8 h=8 fill=$tok.state.needs-you
-            frame "Akort Row 2 Copy" id="home.group-akort.row-2.copy" w=hug h=hug layout=column gap=4 {
-              text "Scheduled Tasks Lead" id="home.group-akort.row-2.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-              text "Waiting on migration 0017 decision" id="home.group-akort.row-2.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-            }
+        frame "Beacon" id="triage.beacon" clip=true w=1080 h=hug layout=column p=1 fill=$tok.bg.card radius=14 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.card
+          bind padding = $tok.space.line
+          bind stroke = $tok.border.card
+          instance "home::ProjectHead" id="triage.beacon.head" w=1078 h=44 {
+            override "home.project-head.name" text="Beacon"
+            override "home.project-head.count" text="1 thread"
+            override "home.project-head.tile/prim.tile.project.label" text="B"
           }
-          frame "Akort Row 2 Right" id="home.group-akort.row-2.right" w=hug h=30 layout=row items=center gap=12 {
-            frame "Akort Row 2 Status Slot" id="home.group-akort.row-2.status-slot" w=104 h=24 layout=row justify=end items=center {
-              instance "prim::PillNeedsYou" id="home.group-akort.row-2.pill" w=hug h=24 {
-                override "prim.status-pill.needs-you.label" text="Waiting"
-              }
-            }
-            frame "Akort Row 2 Meta Slot" id="home.group-akort.row-2.meta-slot" w=116 h=20 layout=row justify=end items=center {
-              text "2 workers · 12m" id="home.group-akort.row-2.meta" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-            }
-            instance "prim::BtnSecondary" id="home.group-akort.row-2.open" w=hug h=30 {
-              override "prim.action-btn.secondary.label" text="Open →"
-            }
-          }
-        }
-        rect "Akort Divider Row 2" id="home.group-akort.div-2" w=1207 h=1 fill=$tok.border.hairline
-        frame "Akort Thread Row 3" id="home.group-akort.row-3" w=1207 h=65 px=16 layout=row justify=between items=center fill=$tok.bg.card {
-          frame "Akort Row 3 Left" id="home.group-akort.row-3.left" w=hug h=hug layout=row items=center gap=12 {
-            ellipse "Akort Row 3 Dot" id="home.group-akort.row-3.dot" w=8 h=8 fill=$tok.state.waiting
-            frame "Akort Row 3 Copy" id="home.group-akort.row-3.copy" w=hug h=hug layout=column gap=4 {
-              text "GPUI Inspector Bridge" id="home.group-akort.row-3.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-              text "Cross-family Codex review on live viewport capture" id="home.group-akort.row-3.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-            }
-          }
-          frame "Akort Row 3 Right" id="home.group-akort.row-3.right" w=hug h=30 layout=row items=center gap=12 {
-            frame "Akort Row 3 Status Slot" id="home.group-akort.row-3.status-slot" w=104 h=24 layout=row justify=end items=center {
-              instance "prim::PillWaiting" id="home.group-akort.row-3.pill" w=hug h=24
-            }
-            frame "Akort Row 3 Meta Slot" id="home.group-akort.row-3.meta-slot" w=116 h=20 layout=row justify=end items=center {
-              text "2 workers · 6m" id="home.group-akort.row-3.meta" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
-            }
-            instance "prim::BtnSecondary" id="home.group-akort.row-3.open" w=hug h=30 {
-              override "prim.action-btn.secondary.label" text="Open →"
-            }
-          }
-        }
-      }
-      frame "Secondary Project Groups Row" id="home.secondary-groups" w=1207 h=218 layout=row gap=16 {
-        frame "Project Group Sunrise" id="home.group-sunrise" w=595 h=218 layout=column gap=0 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card clip=true {
-          frame "Sunrise Group Header" id="home.group-sunrise.header" w=595 h=42 px=16 layout=row justify=between items=center fill=$tok.bg.elevated {
-            frame "Sunrise Group Identity" id="home.group-sunrise.left" w=hug h=24 layout=row items=center gap=8 {
-              instance "prim::BadgeSunrise" id="home.group-sunrise.badge" w=20 h=20
-              text "sunrise" id="home.group-sunrise.name" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-            }
-            text "1 running · 1 ready" id="home.group-sunrise.meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-          }
-          rect "Sunrise Divider Header" id="home.group-sunrise.div-0" w=595 h=1 fill=$tok.border.hairline
-          frame "Sunrise Thread Row 1" id="home.group-sunrise.row-1" w=595 h=87 px=16 layout=column justify=center gap=8 fill=$tok.bg.card {
-            frame "Sunrise Row 1 Top" id="home.group-sunrise.row-1.top" w=fill h=24 layout=row justify=between items=center {
-              frame "Sunrise Row 1 Title Group" id="home.group-sunrise.row-1.title-group" w=hug h=24 layout=row items=center gap=8 {
-                ellipse "Sunrise Row 1 Dot" id="home.group-sunrise.row-1.dot" w=8 h=8 fill=$tok.state.running
-                text "Sync Engine Delta" id="home.group-sunrise.row-1.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-              }
-              instance "prim::PillRunning" id="home.group-sunrise.row-1.pill" w=hug h=24
-            }
-            frame "Sunrise Row 1 Bottom" id="home.group-sunrise.row-1.bottom" w=fill h=30 layout=row justify=between items=center {
-              text "Backfilling incremental delta checkpoints" id="home.group-sunrise.row-1.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-              instance "prim::BtnSecondary" id="home.group-sunrise.row-1.open" w=hug h=30 {
-                override "prim.action-btn.secondary.label" text="Open →"
-              }
-            }
-          }
-          rect "Sunrise Divider Row 1" id="home.group-sunrise.div-1" w=595 h=1 fill=$tok.border.hairline
-          frame "Sunrise Thread Row 2" id="home.group-sunrise.row-2" w=595 h=87 px=16 layout=column justify=center gap=8 fill=$tok.bg.card {
-            frame "Sunrise Row 2 Top" id="home.group-sunrise.row-2.top" w=fill h=24 layout=row justify=between items=center {
-              frame "Sunrise Row 2 Title Group" id="home.group-sunrise.row-2.title-group" w=hug h=24 layout=row items=center gap=8 {
-                icon "git-branch" id="home.group-sunrise.row-2.icon" size=14 color=$tok.brand.accent
-                text "Auth Token Rotation" id="home.group-sunrise.row-2.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-              }
-              instance "prim::PillApprove" id="home.group-sunrise.row-2.pill" w=hug h=24
-            }
-            frame "Sunrise Row 2 Bottom" id="home.group-sunrise.row-2.bottom" w=fill h=30 layout=row justify=between items=center {
-              text "214/214 tests passing · Ready to ship" id="home.group-sunrise.row-2.sub" @tok.body-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
-              instance "prim::BtnPositive" id="home.group-sunrise.row-2.merge" w=hug h=30 {
-                override "prim.action-btn.positive.label" text="Merge"
-              }
-            }
-          }
-        }
-        frame "Project Group Vortex" id="home.group-vortex" w=596 h=218 layout=column gap=0 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card clip=true {
-          frame "Vortex Group Header" id="home.group-vortex.header" w=596 h=42 px=16 layout=row justify=between items=center fill=$tok.bg.elevated {
-            frame "Vortex Group Identity" id="home.group-vortex.left" w=hug h=24 layout=row items=center gap=8 {
-              instance "prim::BadgeVortex" id="home.group-vortex.badge" w=20 h=20
-              text "vortex-web" id="home.group-vortex.name" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-            }
-            text "1 running · 1 ready" id="home.group-vortex.meta" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-          }
-          rect "Vortex Divider Header" id="home.group-vortex.div-0" w=596 h=1 fill=$tok.border.hairline
-          frame "Vortex Thread Row 1" id="home.group-vortex.row-1" w=596 h=87 px=16 layout=column justify=center gap=8 fill=$tok.bg.card {
-            frame "Vortex Row 1 Top" id="home.group-vortex.row-1.top" w=fill h=24 layout=row justify=between items=center {
-              frame "Vortex Row 1 Title Group" id="home.group-vortex.row-1.title-group" w=hug h=24 layout=row items=center gap=8 {
-                ellipse "Vortex Row 1 Dot" id="home.group-vortex.row-1.dot" w=8 h=8 fill=$tok.state.running
-                text "Catalogue Hero Cards" id="home.group-vortex.row-1.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-              }
-              instance "prim::PillRunning" id="home.group-vortex.row-1.pill" w=hug h=24
-            }
-            frame "Vortex Row 1 Bottom" id="home.group-vortex.row-1.bottom" w=fill h=30 layout=row justify=between items=center {
-              text "Rendering responsive product grid variants" id="home.group-vortex.row-1.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-              instance "prim::BtnSecondary" id="home.group-vortex.row-1.open" w=hug h=30 {
-                override "prim.action-btn.secondary.label" text="Open →"
-              }
-            }
-          }
-          rect "Vortex Divider Row 1" id="home.group-vortex.div-1" w=596 h=1 fill=$tok.border.hairline
-          frame "Vortex Thread Row 2" id="home.group-vortex.row-2" w=596 h=87 px=16 layout=column justify=center gap=8 fill=$tok.bg.card {
-            frame "Vortex Row 2 Top" id="home.group-vortex.row-2.top" w=fill h=24 layout=row justify=between items=center {
-              frame "Vortex Row 2 Title Group" id="home.group-vortex.row-2.title-group" w=hug h=24 layout=row items=center gap=8 {
-                icon "git-branch" id="home.group-vortex.row-2.icon" size=14 color=$tok.brand.accent
-                text "Checkout Retry Guard" id="home.group-vortex.row-2.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-              }
-              instance "prim::PillApprove" id="home.group-vortex.row-2.pill" w=hug h=24
-            }
-            frame "Vortex Row 2 Bottom" id="home.group-vortex.row-2.bottom" w=fill h=30 layout=row justify=between items=center {
-              text "Idempotency checks green · Ready to ship" id="home.group-vortex.row-2.sub" @tok.body-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
-              instance "prim::BtnPositive" id="home.group-vortex.row-2.merge" w=hug h=30 {
-                override "prim.action-btn.positive.label" text="Merge"
-              }
+          instance "home::HomeThreadRow" id="triage.usage" w=1078 h=59 {
+            override "home.thread-row.title" text="Usage export"
+            override "home.thread-row.summary" text="2 agents working"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="triage.usage.state" w=hug h=20
             }
           }
         }
       }
     }
-    rect "Bottom Status Hairline" id="home.bottom-hairline" w=1247 h=1 fill=$tok.border.hairline
-    instance "chrome::StatusStrip" id="home.status-strip" w=1247 h=34
+    instance "chrome::StatusBar" id="triage.status" w=1280 h=34
   }
 }

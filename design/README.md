@@ -5,8 +5,20 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 ## Directory Layout
 
 - `design/parity.toml` — manifest defining defaults and screens to verify.
-- `design/screens/<id>.akd`, `<id>.akdesign` (legacy alias), or `<id>.fig` — checked-in design source files (currently empty with `.gitkeep`; screens stay `enabled = false` until their source file is added).
+- `design/akdesign.toml` — workspace manifest; `use` paths in every source are relative to `design/`.
+- `design/tokens/` — `akort.akdesign` (tokens and text styles the sources use) and `akort-oled.akdesign` (mirrors `theme.rs`, checked by `design_token_parity`).
+- `design/components/` — shared parts: `primitives`, `chrome` (rail, headers, status bar), `home`, `conversation` (turns, worker cards, composer, coordinator pane), `workspace` (request, tree and plan cards, outline row) and the onboarding parts. Change these, not a screen's copy.
+- `design/screens/<id>.akdesign` — one artboard per file, 1512x960: `home-triage`, `home-zero`, `thread-tree`, `thread-focus`, `thread-chat`, `needs-you`, `plan`, `onboarding-providers`, `onboarding-import`. `.akd` and `.fig` sources also work.
+- `design/pages/` — page wrappers used to build a `.fig`.
 - `design/.parity-out/` — default output directory for generated PNGs and JSON reports (gitignored).
+
+### Authoring notes
+
+- Content follows the Atlas fixture that the headless captures render, so the design and the app can be compared directly.
+- `app-*` text styles use weight 400 because the app bundles one Inter face and GPUI draws every weight with it.
+- Labels with a fixed `w` use the text width rounded up, as GPUI lays them out. After editing such a label, re-measure it or remove `w`.
+- The faint dot grid behind the tree and plan canvases is left out. The disabled Send label and the Start thread keycap are more contrasty than the app so that they meet WCAG AA.
+- Check changes with `akort-design --root design check akdesign.toml`, `lint` and `fmt --check`.
 
 ## Manifest Schema (`design/parity.toml`)
 
@@ -34,19 +46,20 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 | `min_ssim` | both | `0.95` | Minimum allowed luminance SSIM score (`0.0..=1.0`), or `false` to disable SSIM gating. |
 | `ignore_aa` | both | `true` | Exclude anti-aliased edge pixels from diff counts. |
 | `font_policy` | both | `"warn"` | How font mismatches or missing fonts are handled by the OpenPencil fallback (`"warn"`, `"strict"`, or `"allow"`). |
-| `enabled` | both | `true` | Whether the screen is included in parity runs (set `false` on each screen until its source file exists). |
+| `enabled` | both | `true` | Whether the screen is included in parity runs (set `false`, with a one-line reason, on a screen that does not pass yet). |
 
 ### Reference Export Engines & Binary Resolution
 
 - **`akort-design` (default)**:
-  - `.akd` (primary) and `.akdesign` (legacy alias) sources run `akort-design --root <repo> render <source> -f png -s <scale> -o <out>` (plus `--node`, `--viewport`, `--mode`, `--theme` when configured).
+  - `.akd` (primary) and `.akdesign` (legacy alias) sources run `akort-design --root <workspace> render <source> --direct -f png -s <scale> -o <out>` (plus `--node`, `--viewport`, `--mode`, `--theme` when configured). `<workspace>` is the nearest ancestor of the source that holds `akdesign.toml`, never above the repo root, or the repo root when there is none. Source and theme are passed relative to it.
+  - Parity uses direct rendering, so it does not validate the `.fig` round trip. A binary without `render --direct` fails; the harness never falls back to compile-first rendering.
   - When paired with an older `.akdesign`-only `akort-design` binary that rejects `.akd` paths (or `.akd` `theme` paths), the harness transparently stages a bounded, symlink-jailed copy in a private temp directory with non-colliding `.akdesign` aliases and retries without modifying the repository.
   - `.fig` sources run a 2-step headless flow in a private temp dir: `akort-design import <fig> -o <tmp>/source.akdesign` followed by `akort-design --root <tmp> render source.akdesign ...`.
   - Page-by-name (`page`) is not supported by `akort-design render`; use `node` / `page_id` or pass `--engine openpencil`.
   - Binary precedence: `--akort-design-bin` → `AKORT_DESIGN_BIN` → `akort-design` on `PATH` → `/projects/akort-design/target/release/akort-design` → `/projects/akort-design/target/debug/akort-design`.
 - **`openpencil` (fallback via `--engine openpencil` or `engine = "openpencil"`)**:
   - `.fig` sources run `openpencil export <fig> -f png -s <scale> --font-policy <policy> -o <out>`.
-  - `.akd` and legacy `.akdesign` sources compile in a private temp dir via `akort-design --root <repo> build <source> -o <tmp>/source.fig` (forwarding `--viewport`, `--mode`, `--theme`, with the same transparent `.akdesign` staging fallback for legacy binaries), then invoke `openpencil export`.
+  - `.akd` and legacy `.akdesign` sources compile in a private temp dir via `akort-design --root <workspace> build <source> -o <tmp>/source.fig` (forwarding `--viewport`, `--mode`, `--theme`, with the same transparent `.akdesign` staging fallback for legacy binaries), then invoke `openpencil export`.
   - Binary precedence: `--openpencil-bin` → `OPENPENCIL_BIN` → `openpencil` on `PATH` → `~/.local/bin/openpencil`.
 
 ### Backend & Seeding

@@ -1,0 +1,386 @@
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+component-set "RequestCard" id="work.request" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
+  component "RequestDecision" id="work.request.decision" w=744 h=298 layout=column gap=12 p=16 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.focus
+    bind corner_radii = $tok.radius.card
+    bind stroke = $tok.border.focus
+    frame "Request Decision Head" id="work.request.decision.head" w=fill h=24 layout=row justify=between items=center {
+      frame "Request Decision Source" id="work.request.decision.source" w=hug h=24 layout=row items=center gap=6 {
+        bind gap = $tok.space.snug
+        icon "flag" id="work.request.decision.glyph" size=14 color=$tok.text.muted
+        text "Location stream" id="work.request.decision.agent" w=92 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-meta
+        text "· Live courier tracking" id="work.request.decision.thread" w=123 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+        icon "chevron-right" id="work.request.decision.open" size=12 color=$tok.text.tertiary
+      }
+      instance "prim::StateNeedsYou" id="work.request.decision.kind" w=hug h=20 {
+        override "prim.state-pill.needs-you.label" text="Blocking decision"
+      }
+    }
+    text "How often should we refresh the map?" id="work.request.decision.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-question
+    text "Dependent work is paused until you answer." id="work.request.decision.note" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-note
+    frame "Request Decision Options" id="work.request.decision.options" w=fill h=hug layout=column gap=4 {
+      frame "Request Decision Option 1" id="work.request.decision.option-1" w=fill h=36 layout=row items=center gap=10 px=12 fill=$tok.bg.elevated radius=8 {
+        bind corner_radii = $tok.radius.btn
+        bind gap = $tok.space.compact
+        frame "Decision Option 1 Mark" id="work.request.decision.option-1.mark" w=16 h=16 layout=row justify=center items=center radius=999 {
+          stroke $tok.brand.accent
+          bind corner_radii = $tok.radius.pill
+          bind stroke = $tok.brand.accent
+          ellipse "Option 1 Mark Dot" id="work.request.decision.option-1.mark.dot" w=6 h=6 fill=$tok.brand.accent
+        }
+        instance "prim::Keycap" id="work.request.decision.option-1.key" w=18 h=18 {
+          override "prim.keycap.label" text="1"
+        }
+        text "Every 5s" id="work.request.decision.option-1.label" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+        frame "Decision Option 1 Recommended" id="work.request.decision.option-1.recommended" w=hug h=20 layout=row items=center px=8 strokes-in-layout=true radius=999 {
+          stroke $tok.border.hover
+          bind corner_radii = $tok.radius.pill
+          bind stroke = $tok.border.hover
+          text "Recommended" id="work.request.decision.option-1.recommended.label" w=82 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+        }
+      }
+      frame "Request Decision Option 2" id="work.request.decision.option-2" w=fill h=36 layout=row items=center gap=10 px=12 radius=8 {
+        bind corner_radii = $tok.radius.btn
+        bind gap = $tok.space.compact
+        frame "Decision Option 2 Mark" id="work.request.decision.option-2.mark" w=16 h=16 layout=row justify=center items=center radius=999 {
+          stroke $tok.border.idle
+          bind corner_radii = $tok.radius.pill
+          bind stroke = $tok.border.idle
+        }
+        instance "prim::Keycap" id="work.request.decision.option-2.key" w=18 h=18 {
+          override "prim.keycap.label" text="2"
+        }
+        text "Every 15s" id="work.request.decision.option-2.label" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-title
+      }
+    }
+    frame "Request Decision Answer" id="work.request.decision.answer" w=fill h=36 layout=row items=center px=12 strokes-in-layout=true fill=$tok.bg.sidebar radius=10 {
+      stroke $tok.border.card
+      bind corner_radii = $tok.radius.input
+      bind stroke = $tok.border.card
+      text "Type a custom answer…" id="work.request.decision.answer.placeholder" w=155 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-question
+    }
+    frame "Request Decision Actions" id="work.request.decision.actions" w=fill h=28 layout=row justify=end items=center gap=8 {
+      instance "prim::BtnPrimary" id="work.request.decision.send" w=hug h=28 {
+        override "prim.action-btn.primary.label" text="Send answer"
+      }
+    }
+  }
+  component "RequestApproval" id="work.request.approval" w=744 h=130 layout=column gap=12 p=16 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind stroke = $tok.border.card
+    frame "Request Approval Head" id="work.request.approval.head" w=fill h=24 layout=row justify=between items=center {
+      frame "Request Approval Source" id="work.request.approval.source" w=hug h=24 layout=row items=center gap=6 {
+        bind gap = $tok.space.snug
+        icon "flag" id="work.request.approval.glyph" size=14 color=$tok.text.muted
+        text "Replay tests" id="work.request.approval.agent" w=69 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-meta
+        text "· Live courier tracking" id="work.request.approval.thread" w=123 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+        icon "chevron-right" id="work.request.approval.open" size=12 color=$tok.text.tertiary
+      }
+      instance "prim::StateNeutral" id="work.request.approval.kind" w=hug h=20 {
+        override "prim.state-pill.neutral.label" text="Tool approval"
+      }
+    }
+    text "Allow map snapshots?" id="work.request.approval.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-question
+    frame "Request Approval Actions" id="work.request.approval.actions" w=fill h=28 layout=row justify=end items=center gap=8 {
+      instance "prim::BtnGhost" id="work.request.approval.review" w=hug h=28 {
+        override "prim.action-btn.ghost.label" text="Review command"
+      }
+      instance "prim::BtnSecondary" id="work.request.approval.reject" w=hug h=28 {
+        override "prim.action-btn.secondary.label" text="Reject"
+      }
+      instance "prim::BtnSecondary" id="work.request.approval.allow" w=hug h=28 {
+        override "prim.action-btn.secondary.label" text="Allow"
+      }
+    }
+  }
+  component "RequestFallback" id="work.request.fallback" w=744 h=162 layout=column gap=12 p=16 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind stroke = $tok.border.card
+    frame "Request Fallback Head" id="work.request.fallback.head" w=fill h=24 layout=row justify=between items=center {
+      frame "Request Fallback Source" id="work.request.fallback.source" w=hug h=24 layout=row items=center gap=6 {
+        bind gap = $tok.space.snug
+        icon "flag" id="work.request.fallback.glyph" size=14 color=$tok.text.muted
+        text "Map view" id="work.request.fallback.agent" w=55 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-meta
+        text "· Live courier tracking" id="work.request.fallback.thread" w=123 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+        icon "chevron-right" id="work.request.fallback.open" size=12 color=$tok.text.tertiary
+      }
+      instance "prim::StateNeutral" id="work.request.fallback.kind" w=hug h=20 {
+        override "prim.state-pill.neutral.label" text="Fallback route"
+      }
+    }
+    text "Running on fallback route (GPT-5 · North)" id="work.request.fallback.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-question
+    text "The primary route is available again. Switch back when ready." id="work.request.fallback.note" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-note
+    frame "Request Fallback Actions" id="work.request.fallback.actions" w=fill h=28 layout=row justify=end items=center gap=8 {
+      instance "prim::BtnSecondary" id="work.request.fallback.switch" w=hug h=28 {
+        override "prim.action-btn.secondary.label" text="Switch back"
+      }
+    }
+  }
+}
+component-set "TreeCard" id="work.tree-card" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
+  component "TreeNeedsYou" id="work.tree-card.needs-you" w=168 h=108 layout=column justify=between p=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.amber
+    bind corner_radii = $tok.radius.card
+    bind padding.bottom = $tok.space.card-y
+    bind padding.left = $tok.space.card-y
+    bind padding.right = $tok.space.card-y
+    bind padding.top = $tok.space.card-y
+    bind stroke = $tok.border.amber
+    frame "Card Needs You Head" id="work.tree-card.needs-you.head" w=fill h=21 layout=row items=center gap=6 {
+      bind gap = $tok.space.snug
+      icon "flag" id="work.tree-card.needs-you.role" size=13 color=$tok.text.tertiary
+      text "Map view" id="work.tree-card.needs-you.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    }
+    text "26 agents · 3 running" id="work.tree-card.needs-you.summary" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+    frame "Card Needs You Foot" id="work.tree-card.needs-you.foot" w=fill h=20 layout=row justify=between items=center {
+      slot "state" {
+        instance "prim::StateNeedsYou" id="work.tree-card.needs-you.state" w=hug h=20
+      }
+      frame "Card Needs You Folded" id="work.tree-card.needs-you.folded" w=hug h=18 min-w=18 layout=row justify=center items=center px=6 fill=$tok.bg.tray radius=999 {
+        bind corner_radii = $tok.radius.pill
+        bind padding.left = $tok.space.snug
+        bind padding.right = $tok.space.snug
+        text "+13" id="work.tree-card.needs-you.folded.label" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+      }
+      text "240k" id="work.tree-card.needs-you.tokens" w=27 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-counter
+    }
+    frame "Card Needs You Progress" id="work.tree-card.needs-you.progress" w=fill h=2 layout=row items=center fill=$tok.border.line radius=999 {
+      bind corner_radii = $tok.radius.pill
+      rect "Needs You Progress Fill" id="work.tree-card.needs-you.progress.fill" w=112 h=2 fill=$tok.state.needs-you radius=999 {
+        bind corner_radii = $tok.radius.pill
+      }
+    }
+  }
+  component "TreeRunning" id="work.tree-card.running" w=168 h=108 layout=column justify=between p=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind padding.bottom = $tok.space.card-y
+    bind padding.left = $tok.space.card-y
+    bind padding.right = $tok.space.card-y
+    bind padding.top = $tok.space.card-y
+    bind stroke = $tok.border.card
+    frame "Tree Card Running Head" id="work.tree-card.running.head" w=fill h=21 layout=row items=center gap=6 {
+      bind gap = $tok.space.snug
+      icon "flag" id="work.tree-card.running.role" size=13 color=$tok.text.tertiary
+      text "Map view" id="work.tree-card.running.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    }
+    text "26 agents · 3 running" id="work.tree-card.running.summary" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+    frame "Tree Card Running Foot" id="work.tree-card.running.foot" w=fill h=20 layout=row justify=between items=center {
+      slot "state" {
+        instance "prim::StateRunning" id="work.tree-card.running.state" w=hug h=20
+      }
+      frame "Tree Card Running Folded" id="work.tree-card.running.folded" w=hug h=18 min-w=18 layout=row justify=center items=center px=6 fill=$tok.bg.tray radius=999 {
+        bind corner_radii = $tok.radius.pill
+        bind padding.left = $tok.space.snug
+        bind padding.right = $tok.space.snug
+        text "+13" id="work.tree-card.running.folded.label" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+      }
+      text "240k" id="work.tree-card.running.tokens" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    frame "Tree Card Running Progress" id="work.tree-card.running.progress" w=fill h=2 layout=row items=center fill=$tok.border.line radius=999 {
+      bind corner_radii = $tok.radius.pill
+      rect "Card Running Progress Fill" id="work.tree-card.running.progress.fill" w=122 h=2 fill=$tok.state.running radius=999 {
+        bind corner_radii = $tok.radius.pill
+      }
+    }
+  }
+  component "TreeWaiting" id="work.tree-card.waiting" w=168 h=108 layout=column justify=between p=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind padding.bottom = $tok.space.card-y
+    bind padding.left = $tok.space.card-y
+    bind padding.right = $tok.space.card-y
+    bind padding.top = $tok.space.card-y
+    bind stroke = $tok.border.card
+    frame "Tree Card Waiting Head" id="work.tree-card.waiting.head" w=fill h=21 layout=row items=center gap=6 {
+      bind gap = $tok.space.snug
+      icon "flag" id="work.tree-card.waiting.role" size=13 color=$tok.text.tertiary
+      text "Map view" id="work.tree-card.waiting.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    }
+    text "26 agents · 3 running" id="work.tree-card.waiting.summary" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+    frame "Tree Card Waiting Foot" id="work.tree-card.waiting.foot" w=fill h=20 layout=row justify=between items=center {
+      slot "state" {
+        instance "prim::StateWaiting" id="work.tree-card.waiting.state" w=hug h=20
+      }
+      frame "Tree Card Waiting Folded" id="work.tree-card.waiting.folded" w=hug h=18 min-w=18 layout=row justify=center items=center px=6 fill=$tok.bg.tray radius=999 {
+        bind corner_radii = $tok.radius.pill
+        bind padding.left = $tok.space.snug
+        bind padding.right = $tok.space.snug
+        text "+13" id="work.tree-card.waiting.folded.label" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+      }
+      text "240k" id="work.tree-card.waiting.tokens" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    frame "Tree Card Waiting Progress" id="work.tree-card.waiting.progress" w=fill h=2 layout=row items=center fill=$tok.border.line radius=999 {
+      bind corner_radii = $tok.radius.pill
+      rect "Card Waiting Progress Fill" id="work.tree-card.waiting.progress.fill" w=119 h=2 fill=$tok.state.waiting radius=999 {
+        bind corner_radii = $tok.radius.pill
+      }
+    }
+  }
+  component "TreeDone" id="work.tree-card.done" w=168 h=108 layout=column justify=between p=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind padding.bottom = $tok.space.card-y
+    bind padding.left = $tok.space.card-y
+    bind padding.right = $tok.space.card-y
+    bind padding.top = $tok.space.card-y
+    bind stroke = $tok.border.card
+    frame "Tree Card Done Head" id="work.tree-card.done.head" w=fill h=21 layout=row items=center gap=6 {
+      bind gap = $tok.space.snug
+      icon "flag" id="work.tree-card.done.role" size=13 color=$tok.text.tertiary
+      text "Map view" id="work.tree-card.done.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    }
+    text "26 agents · 3 running" id="work.tree-card.done.summary" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+    frame "Tree Card Done Foot" id="work.tree-card.done.foot" w=fill h=20 layout=row justify=between items=center {
+      slot "state" {
+        instance "prim::StateDone" id="work.tree-card.done.state" w=hug h=20
+      }
+      frame "Tree Card Done Folded" id="work.tree-card.done.folded" w=hug h=18 min-w=18 layout=row justify=center items=center px=6 fill=$tok.bg.tray radius=999 {
+        bind corner_radii = $tok.radius.pill
+        bind padding.left = $tok.space.snug
+        bind padding.right = $tok.space.snug
+        text "+13" id="work.tree-card.done.folded.label" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+      }
+      text "240k" id="work.tree-card.done.tokens" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    frame "Tree Card Done Progress" id="work.tree-card.done.progress" w=fill h=2 layout=row items=center fill=$tok.border.line radius=999 {
+      bind corner_radii = $tok.radius.pill
+      rect "Card Done Progress Fill" id="work.tree-card.done.progress.fill" w=120 h=2 fill=$tok.state.done radius=999 {
+        bind corner_radii = $tok.radius.pill
+      }
+    }
+  }
+  component "TreeLeaf" id="work.tree-card.leaf" w=168 h=108 layout=column justify=between p=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind padding.bottom = $tok.space.card-y
+    bind padding.left = $tok.space.card-y
+    bind padding.right = $tok.space.card-y
+    bind padding.top = $tok.space.card-y
+    bind stroke = $tok.border.card
+    frame "Tree Card Leaf Head" id="work.tree-card.leaf.head" w=fill h=21 layout=row items=center gap=6 {
+      bind gap = $tok.space.snug
+      icon "flag" id="work.tree-card.leaf.role" size=13 color=$tok.text.tertiary
+      text "Map view" id="work.tree-card.leaf.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    }
+    text "26 agents · 3 running" id="work.tree-card.leaf.summary" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+    frame "Tree Card Leaf Foot" id="work.tree-card.leaf.foot" w=fill h=20 layout=row justify=between items=center {
+      slot "state" {
+        instance "prim::StateWaiting" id="work.tree-card.leaf.state" w=hug h=20
+      }
+    }
+  }
+}
+component "TreeDeck" id="work.tree-deck" w=176 h=117 layout=none {
+  slot "card" {
+    instance "work.tree-card.running" id="work.tree-deck.card" w=168 h=108
+  }
+  frame "Tree Deck Right" id="work.tree-deck.right" clip=true x=168 w=8 h=117 layout=none {
+    frame "Tree Deck Right Back" id="work.tree-deck.right.back" clip=true x=-160 y=9 w=168 h=108 layout=none fill=$tok.bg.sidebar radius=14 {
+      stroke $tok.border.card
+      bind corner_radii = $tok.radius.card
+      bind stroke = $tok.border.card
+      frame "Tree Deck Right Front" id="work.tree-deck.right.front" x=-4 y=-5 w=168 h=108 fill=$tok.bg.sidebar radius=14 {
+        stroke $tok.border.card
+        bind corner_radii = $tok.radius.card
+        bind stroke = $tok.border.card
+      }
+    }
+  }
+  frame "Tree Deck Bottom" id="work.tree-deck.bottom" clip=true y=108 w=168 h=9 layout=none {
+    frame "Tree Deck Bottom Back" id="work.tree-deck.bottom.back" clip=true x=8 y=-99 w=168 h=108 layout=none fill=$tok.bg.sidebar radius=14 {
+      stroke $tok.border.card
+      bind corner_radii = $tok.radius.card
+      bind stroke = $tok.border.card
+      frame "Tree Deck Bottom Front" id="work.tree-deck.bottom.front" x=-4 y=-5 w=168 h=108 fill=$tok.bg.sidebar radius=14 {
+        stroke $tok.border.card
+        bind corner_radii = $tok.radius.card
+        bind stroke = $tok.border.card
+      }
+    }
+  }
+}
+component "OutlineRow" id="work.outline-row" w=728 h=hug layout=column gap=5 px=14 py=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+  stroke $tok.border.card
+  bind corner_radii = $tok.radius.card
+  bind gap = $tok.space.pill
+  bind padding.bottom = $tok.space.card-y
+  bind padding.left = $tok.space.inset
+  bind padding.right = $tok.space.inset
+  bind padding.top = $tok.space.card-y
+  bind stroke = $tok.border.card
+  frame "Outline Row Head" id="work.outline-row.head" w=fill h=21 layout=row items=center gap=8 {
+    icon "flag" id="work.outline-row.role" size=13 color=$tok.text.tertiary
+    text "Map view" id="work.outline-row.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    instance "prim::StateRunning" id="work.outline-row.state" w=hug h=20
+  }
+  text "26 agents · 3 running" id="work.outline-row.summary" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-chrome
+  text "GPT-5 · 240k" id="work.outline-row.meta" w=fill h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-counter
+  frame "Outline Row Progress" id="work.outline-row.progress" w=fill h=2 layout=row items=center fill=$tok.border.line radius=999 {
+    bind corner_radii = $tok.radius.pill
+    rect "Outline Row Progress Fill" id="work.outline-row.progress.fill" w=520 h=2 fill=$tok.state.running radius=999 {
+      bind corner_radii = $tok.radius.pill
+    }
+  }
+}
+component "ZoomGroup" id="work.zoom" w=102 h=28 layout=row items=center strokes-in-layout=true fill=$tok.bg.sidebar radius=8 {
+  stroke $tok.border.card
+  bind corner_radii = $tok.radius.btn
+  bind stroke = $tok.border.card
+  frame "Zoom Out" id="work.zoom.out" w=28 h=26 layout=row justify=center items=center {
+    icon "minus" id="work.zoom.out.icon" size=12 color=$tok.text.body
+  }
+  frame "Zoom Level" id="work.zoom.level" w=44 h=26 layout=row justify=center items=center stroke-weights=[0, 1, 0, 1] {
+    stroke $tok.border.hairline
+    bind stroke = $tok.border.hairline
+    text "108%" id="work.zoom.level.label" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+  }
+  frame "Zoom In" id="work.zoom.in" w=28 h=26 layout=row justify=center items=center {
+    icon "plus" id="work.zoom.in.icon" size=12 color=$tok.text.body
+  }
+}
+component-set "PlanCard" id="work.plan-card" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
+  component "PlanNormal" id="work.plan-card.normal" w=201 h=103 layout=column justify=between px=13 py=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind padding.bottom = $tok.space.card-y
+    bind padding.left = $tok.space.card-x
+    bind padding.right = $tok.space.card-x
+    bind padding.top = $tok.space.card-y
+    bind stroke = $tok.border.card
+    frame "Plan Card Normal Head" id="work.plan-card.normal.head" w=fill h=19 layout=row justify=between items=center {
+      text "Lane" id="work.plan-card.normal.kind" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+      text "Events" id="work.plan-card.normal.owner" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+    }
+    text "Map view" id="work.plan-card.normal.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    frame "Plan Card Normal Foot" id="work.plan-card.normal.foot" w=fill h=20 layout=row items=center gap=8 {
+      slot "state" {
+        instance "prim::StateRunning" id="work.plan-card.normal.state" w=hug h=20
+      }
+      text "9f1c2e0" id="work.plan-card.normal.note" w=fill h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-tray
+    }
+  }
+  component "PlanAttention" id="work.plan-card.attention" w=201 h=103 layout=column justify=between px=13 py=11 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.amber
+    bind corner_radii = $tok.radius.card
+    bind padding.bottom = $tok.space.card-y
+    bind padding.left = $tok.space.card-x
+    bind padding.right = $tok.space.card-x
+    bind padding.top = $tok.space.card-y
+    bind stroke = $tok.border.amber
+    frame "Plan Card Attention Head" id="work.plan-card.attention.head" w=fill h=19 layout=row justify=between items=center {
+      text "Lane" id="work.plan-card.attention.kind" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+      text "Events" id="work.plan-card.attention.owner" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+    }
+    text "Map view" id="work.plan-card.attention.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    frame "Plan Card Attention Foot" id="work.plan-card.attention.foot" w=fill h=20 layout=row items=center gap=8 {
+      slot "state" {
+        instance "prim::StateNeedsYou" id="work.plan-card.attention.state" w=hug h=20
+      }
+      text "9f1c2e0" id="work.plan-card.attention.note" w=fill h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-tray
+    }
+  }
+}

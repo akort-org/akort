@@ -1,0 +1,3 @@
+use "pages/components.akdesign" as components
+use "screens/plan.akdesign" as screen
+page "Plan" id="page.plan" {}

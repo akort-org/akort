@@ -1,20 +1,22 @@
-use "tokens/akort.akdesign" as tok
-use "components/primitives.akdesign" as prim
 use "components/chrome.akdesign" as chrome
 use "components/onboarding-providers-parts.akdesign" as obpp
-
-artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 fill=$tok.bg.canvas layout=column gap=0 {
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 layout=column fill=$tok.bg.canvas {
   instance "chrome::OnboardingTopBar" id="obp.top-bar" w=1512 h=56 {
     override "chrome.onboarding-top-bar.step-text" text="Step 01 / 04"
     override "chrome.onboarding-top-bar.skip-label" text="Skip setup"
   }
   frame "Onboarding Center Stage" id="obp.stage" w=1512 h=904 layout=column justify=center items=center fill=$tok.bg.canvas {
-    frame "Onboarding Shell Card" id="obp.shell" w=1120 h=780 fill=$tok.bg.card stroke=$tok.border.card stroke-width=1 radius=14 radius=$tok.radius.card layout=row gap=0 clip=true {
-      frame "Setup Step Rail" id="obp.rail" w=276 h=780 fill=$tok.bg.sidebar p=24 layout=column justify=between {
+    frame "Onboarding Shell Card" id="obp.shell" clip=true w=1120 h=780 layout=row fill=$tok.bg.card radius=14 {
+      stroke $tok.border.card
+      bind corner_radii = $tok.radius.card
+      bind stroke = $tok.border.card
+      frame "Setup Step Rail" id="obp.rail" w=276 h=780 layout=column justify=between p=24 fill=$tok.bg.sidebar {
         frame "Setup Rail Top" id="obp.rail.top" w=fill h=hug layout=column gap=16 {
           frame "Setup Rail Header" id="obp.rail.header" w=fill h=hug layout=column gap=4 {
-            text "SETUP" id="obp.rail.eyebrow" @tok.section-cap color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
-            text "Set up Akort" id="obp.rail.title" @tok.title-lg color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+            text "SETUP" id="obp.rail.eyebrow" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.section-cap
+            text "Set up Akort" id="obp.rail.title" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-lg
           }
           frame "Setup Steps List" id="obp.rail.steps" w=fill h=hug layout=column gap=8 {
             instance "chrome::StepActive" id="obp.step.providers" w=228 h=58 {
@@ -39,62 +41,111 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 fi
             }
           }
         }
-        frame "Isolated Credentials Card" id="obp.rail.security" w=fill h=hug p=14 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=10 radius=$tok.radius.input layout=column gap=6 {
+        frame "Isolated Credentials Card" id="obp.rail.security" w=fill h=hug layout=column gap=6 p=14 fill=$tok.bg.card radius=10 {
+          stroke $tok.border.line
+          bind corner_radii = $tok.radius.input
+          bind gap = $tok.space.snug
+          bind padding = $tok.space.inset
+          bind stroke = $tok.border.line
           frame "Isolated Credentials Heading" id="obp.rail.security.row" w=fill h=hug layout=row items=center gap=8 {
             icon "shield-check" id="obp.rail.security.icon" size=14 color=$tok.state.running
-            text "Isolated in ~/.akort/" id="obp.rail.security.title" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+            text "Isolated in ~/.akort/" id="obp.rail.security.title" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-sm
           }
-          text "Each sub lives at ~/.akort/accounts/<provider>/<name>." id="obp.rail.security.sub" w=200 @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=height
+          text "Each sub lives at ~/.akort/accounts/<provider>/<name>." id="obp.rail.security.sub" w=200 fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.body-sm
         }
       }
       rect "Shell Vertical Hairline" id="obp.shell.divider" w=1 h=780 fill=$tok.border.hairline
-      frame "Providers Content Area" id="obp.content" w=843 h=780 px=36 py=24 layout=column justify=between fill=$tok.bg.card {
+      frame "Providers Content Area" id="obp.content" w=843 h=780 layout=column justify=between px=36 py=24 fill=$tok.bg.card {
         frame "Providers Header Block" id="obp.header" w=771 h=54 layout=column justify=between gap=6 {
+          bind gap = $tok.space.snug
           frame "Providers Header Top Row" id="obp.header.top" w=771 h=28 layout=row justify=between items=center {
-            text "Connect your AI harnesses" id="obp.header.title" @tok.display-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-            frame "Named Summary Pill" id="obp.header.summary-pill" w=hug h=26 px=12 layout=row items=center gap=8 fill=$tok.status.positive stroke=$tok.border.positive stroke-width=1 radius=999 radius=$tok.radius.pill {
+            text "Connect your AI harnesses" id="obp.header.title" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.display-sm
+            frame "Named Summary Pill" id="obp.header.summary-pill" w=hug h=26 layout=row items=center gap=8 px=12 fill=$tok.status.positive radius=999 {
+              stroke $tok.border.positive
+              bind corner_radii = $tok.radius.pill
+              bind stroke = $tok.border.positive
               ellipse "Named Summary Dot" id="obp.header.summary-dot" w=6 h=6 fill=$tok.state.running
-              text "6 named · 5 providers" id="obp.header.summary-text" @tok.mono-sm color=$tok.state.running fill=$tok.state.running auto-resize=width-and-height
+              text "6 named · 5 providers" id="obp.header.summary-text" fill=$tok.state.running font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.mono-sm
             }
           }
-          text "Import detected logins or add multiple named subscriptions — each lives in ~/.akort/accounts/<provider>/<name>." id="obp.header.subtitle" @tok.body-md color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+          text "Import detected logins or add multiple named subscriptions — each lives in ~/.akort/accounts/<provider>/<name>." id="obp.header.subtitle" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.body-md
         }
-        frame "Bounded Providers Panel" id="obp.panel" w=771 h=546 fill=$tok.bg.sidebar stroke=$tok.border.card stroke-width=1 radius=10 radius=$tok.radius.input layout=column gap=0 clip=true {
-          frame "Providers Toolbar Header" id="obp.panel.toolbar" w=771 h=76 px=14 py=8 fill=$tok.bg.elevated layout=column justify=between gap=6 {
+        frame "Bounded Providers Panel" id="obp.panel" clip=true w=771 h=546 layout=column fill=$tok.bg.sidebar radius=10 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.input
+          bind stroke = $tok.border.card
+          frame "Providers Toolbar Header" id="obp.panel.toolbar" w=771 h=76 layout=column justify=between gap=6 px=14 py=8 fill=$tok.bg.elevated {
+            bind gap = $tok.space.snug
+            bind padding.left = $tok.space.inset
+            bind padding.right = $tok.space.inset
             frame "Providers Toolbar Row One" id="obp.panel.toolbar.row1" w=743 h=28 layout=row justify=between items=center {
-              frame "Providers Search Input" id="obp.panel.search" w=300 h=28 px=10 fill=$tok.bg.sidebar stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row items=center gap=8 {
+              frame "Providers Search Input" id="obp.panel.search" w=300 h=28 layout=row items=center gap=8 px=10 fill=$tok.bg.sidebar radius=8 {
+                stroke $tok.border.line
+                bind corner_radii = $tok.radius.btn
+                bind padding.left = $tok.space.compact
+                bind padding.right = $tok.space.compact
+                bind stroke = $tok.border.line
                 icon "search" id="obp.panel.search.icon" size=13 color=$tok.text.tertiary
-                text "Filter 14 providers…" id="obp.panel.search.placeholder" @tok.body-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+                text "Filter 14 providers…" id="obp.panel.search.placeholder" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.body-sm
               }
-              frame "Add Custom Endpoint Button" id="obp.panel.add-custom" w=hug h=28 px=10 fill=$tok.bg.card stroke=$tok.border.subtle stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
-                text "+ Custom /v1" id="obp.panel.add-custom.label" @tok.label-sm color=$tok.text.body fill=$tok.text.body auto-resize=width-and-height
+              frame "Add Custom Endpoint Button" id="obp.panel.add-custom" w=hug h=28 layout=row justify=center items=center px=10 fill=$tok.bg.card radius=8 {
+                stroke $tok.border.subtle
+                bind corner_radii = $tok.radius.btn
+                bind padding.left = $tok.space.compact
+                bind padding.right = $tok.space.compact
+                bind stroke = $tok.border.subtle
+                text "+ Custom /v1" id="obp.panel.add-custom.label" fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.label-sm
               }
             }
             frame "Providers Toolbar Row Two" id="obp.panel.toolbar.row2" w=743 h=26 layout=row justify=between items=center {
               frame "Providers Filter Tabs" id="obp.panel.tabs" w=hug h=26 layout=row items=center gap=6 {
-                frame "Filter Tab All" id="obp.panel.tab.all" w=hug h=26 px=10 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
-                  text "All (14)" id="obp.panel.tab.all.label" @tok.label-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
+                bind gap = $tok.space.snug
+                frame "Filter Tab All" id="obp.panel.tab.all" w=hug h=26 layout=row justify=center items=center px=10 fill=$tok.bg.selected-tint radius=8 {
+                  stroke $tok.border.primary
+                  bind corner_radii = $tok.radius.btn
+                  bind padding.left = $tok.space.compact
+                  bind padding.right = $tok.space.compact
+                  bind stroke = $tok.border.primary
+                  text "All (14)" id="obp.panel.tab.all.label" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-sm
                 }
-                frame "Filter Tab Detected" id="obp.panel.tab.detected" w=hug h=26 px=10 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
-                  text "Detected (6)" id="obp.panel.tab.detected.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                frame "Filter Tab Detected" id="obp.panel.tab.detected" w=hug h=26 layout=row justify=center items=center px=10 fill=$tok.bg.card radius=8 {
+                  stroke $tok.border.line
+                  bind corner_radii = $tok.radius.btn
+                  bind padding.left = $tok.space.compact
+                  bind padding.right = $tok.space.compact
+                  bind stroke = $tok.border.line
+                  text "Detected (6)" id="obp.panel.tab.detected.label" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.label-sm
                 }
-                frame "Filter Tab Other" id="obp.panel.tab.other" w=hug h=26 px=10 fill=$tok.bg.card stroke=$tok.border.line stroke-width=1 radius=8 radius=$tok.radius.btn layout=row justify=center items=center {
-                  text "Other (8)" id="obp.panel.tab.other.label" @tok.label-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                frame "Filter Tab Other" id="obp.panel.tab.other" w=hug h=26 layout=row justify=center items=center px=10 fill=$tok.bg.card radius=8 {
+                  stroke $tok.border.line
+                  bind corner_radii = $tok.radius.btn
+                  bind padding.left = $tok.space.compact
+                  bind padding.right = $tok.space.compact
+                  bind stroke = $tok.border.line
+                  text "Other (8)" id="obp.panel.tab.other.label" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.label-sm
                 }
               }
-              text "Showing 6 of 14" id="obp.panel.showing" @tok.mono-sm color=$tok.text.tertiary fill=$tok.text.tertiary auto-resize=width-and-height
+              text "Showing 6 of 14" id="obp.panel.showing" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.mono-sm
             }
           }
           rect "Providers Toolbar Hairline" id="obp.panel.div1" w=771 h=1 fill=$tok.border.hairline
-          frame "Providers Scroll Viewport" id="obp.panel.viewport" w=771 h=432 layout=row gap=0 {
-            frame "Providers List Column" id="obp.panel.list" w=757 h=432 px=10 py=8 layout=column gap=7 {
-              frame "Claude Code Named Subs Card" id="obp.provider.claude" w=737 h=92 px=12 py=8 fill=$tok.bg.selected-tint stroke=$tok.border.primary stroke-width=1 radius=10 radius=$tok.radius.input layout=column justify=between gap=6 {
+          frame "Providers Scroll Viewport" id="obp.panel.viewport" w=771 h=432 layout=row {
+            frame "Providers List Column" id="obp.panel.list" w=757 h=432 layout=column gap=7 px=10 py=8 {
+              bind gap = $tok.space.link
+              bind padding.left = $tok.space.compact
+              bind padding.right = $tok.space.compact
+              frame "Claude Code Named Subs Card" id="obp.provider.claude" w=737 h=92 layout=column justify=between gap=6 px=12 py=8 fill=$tok.bg.selected-tint radius=10 {
+                stroke $tok.border.primary
+                bind corner_radii = $tok.radius.input
+                bind gap = $tok.space.snug
+                bind stroke = $tok.border.primary
                 frame "Claude Code Header Row" id="obp.provider.claude.top" w=fill h=30 layout=row justify=between items=center {
                   frame "Claude Code Identity" id="obp.provider.claude.left" w=hug h=30 layout=row items=center gap=10 {
+                    bind gap = $tok.space.compact
                     instance "prim::CheckOn" id="obp.provider.claude.check" w=18 h=18
                     instance "prim::GlyphClaude" id="obp.provider.claude.glyph" w=28 h=28
-                    text "Claude Code" id="obp.provider.claude.title" @tok.title-sm color=$tok.text.ink fill=$tok.text.ink auto-resize=width-and-height
-                    text "~/.akort/accounts/claude/{personal,work}" id="obp.provider.claude.sub" @tok.body-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+                    text "Claude Code" id="obp.provider.claude.title" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-sm
+                    text "~/.akort/accounts/claude/{personal,work}" id="obp.provider.claude.sub" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.body-sm
                   }
                   frame "Claude Code Actions" id="obp.provider.claude.right" w=hug h=30 layout=row items=center gap=8 {
                     instance "prim::PillDetected" id="obp.provider.claude.status" w=hug h=24 {
@@ -117,12 +168,12 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 fi
                 }
               }
               instance "obpp::DetectedCredRow" id="obp.provider.antigravity" w=737 h=56 {
-                slot "glyph" {
-                  instance "prim::GlyphAntigravity" id="obp.provider.antigravity.glyph" w=28 h=28
-                }
                 override "obpp.detected-row.title" text="Antigravity"
                 override "obpp.detected-row.path" text="~/.akort/accounts/antigravity/primary"
                 override "obpp.detected-row.name-label" text="name: primary"
+                slot "glyph" {
+                  instance "prim::GlyphAntigravity" id="obp.provider.antigravity.glyph" w=28 h=28
+                }
                 slot "extra" {
                   instance "obpp::AddNamedSubBtn" id="obp.provider.antigravity.add" w=hug h=26
                 }
@@ -136,33 +187,33 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 fi
                 }
               }
               instance "obpp::DetectedCredRow" id="obp.provider.opencode" w=737 h=56 {
-                slot "glyph" {
-                  instance "prim::GlyphOpenCode" id="obp.provider.opencode.glyph" w=28 h=28
-                }
                 override "obpp.detected-row.title" text="OpenCode"
                 override "obpp.detected-row.path" text="~/.akort/accounts/opencode/default-cli"
                 override "obpp.detected-row.name-label" text="name: default-cli"
+                slot "glyph" {
+                  instance "prim::GlyphOpenCode" id="obp.provider.opencode.glyph" w=28 h=28
+                }
                 slot "extra" {
                   instance "obpp::AddSubShortBtn" id="obp.provider.opencode.add" w=hug h=26
                 }
               }
               instance "obpp::DetectedCredRow" id="obp.provider.ollama" w=737 h=56 {
-                slot "glyph" {
-                  instance "prim::GlyphOllama" id="obp.provider.ollama.glyph" w=28 h=28
-                }
                 override "obpp.detected-row.title" text="Ollama · Local"
                 override "obpp.detected-row.path" text="localhost:11434 · ~/.akort/accounts/ollama/local-gpu"
                 override "obpp.detected-row.name-label" text="name: local-gpu"
+                slot "glyph" {
+                  instance "prim::GlyphOllama" id="obp.provider.ollama.glyph" w=28 h=28
+                }
               }
               instance "obpp::DetectedCredRow" id="obp.provider.cursor" w=737 h=56 {
+                override "obpp.detected-row.title" text="Cursor"
+                override "obpp.detected-row.path" text="Found session in ~/.cursor"
                 slot "checkbox" {
                   instance "prim::CheckOff" id="obp.provider.cursor.check" w=18 h=18
                 }
                 slot "glyph" {
                   instance "obpp::GlyphCursor" id="obp.provider.cursor.glyph" w=28 h=28
                 }
-                override "obpp.detected-row.title" text="Cursor"
-                override "obpp.detected-row.path" text="Found session in ~/.cursor"
                 slot "pill" {
                   instance "prim::PillDone" id="obp.provider.cursor.pill" w=hug h=24 {
                     override "prim.status-pill.done.label" text="Skip"
@@ -170,8 +221,12 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 fi
                 }
               }
             }
-            frame "Providers Scrollbar Track" id="obp.panel.scrollbar" w=14 h=432 fill=$tok.bg.sidebar py=10 px=4 layout=column items=center {
-              rect "Providers Scrollbar Thumb" id="obp.panel.scrollbar.thumb" w=5 h=124 fill=$tok.border.subtle radius=999 radius=$tok.radius.pill
+            frame "Providers Scrollbar Track" id="obp.panel.scrollbar" w=14 h=432 layout=column items=center px=4 py=10 fill=$tok.bg.sidebar {
+              bind padding.bottom = $tok.space.compact
+              bind padding.top = $tok.space.compact
+              rect "Providers Scrollbar Thumb" id="obp.panel.scrollbar.thumb" w=5 h=124 fill=$tok.border.subtle radius=999 {
+                bind corner_radii = $tok.radius.pill
+              }
             }
           }
           rect "Providers Overflow Hairline" id="obp.panel.div2" w=771 h=1 fill=$tok.border.hairline
@@ -181,9 +236,10 @@ artboard "Onboarding Providers" id="screen.onboarding-providers" w=1512 h=960 fi
           }
         }
         frame "Providers Footer Area" id="obp.footer" w=771 h=50 layout=column justify=between gap=13 {
+          bind gap = $tok.space.card-x
           rect "Footer Hairline Divider" id="obp.footer.divider" w=771 h=1 fill=$tok.border.hairline
           frame "Footer Action Bar" id="obp.footer.bar" w=771 h=36 layout=row justify=between items=center {
-            text "6 named accounts ready for ~/.akort/accounts/" id="obp.footer.ready" @tok.mono-sm color=$tok.text.muted fill=$tok.text.muted auto-resize=width-and-height
+            text "6 named accounts ready for ~/.akort/accounts/" id="obp.footer.ready" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
             instance "chrome::OnboardingFooterActions" id="obp.footer.actions" w=hug h=36 {
               override "chrome.onboarding-footer-actions.continue-label" text="Import & Continue (6 named accounts) →"
             }
