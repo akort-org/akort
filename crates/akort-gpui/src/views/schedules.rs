@@ -4,6 +4,7 @@ mod detail;
 mod form;
 mod list;
 mod model;
+mod validate;
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
@@ -13,7 +14,8 @@ use gpui::{
 };
 
 use crate::components::{
-    Tone, any, count_pill, empty_state, icon, primary_button, segment, segmented, state_pill, text,
+    Tone, any, count_pill, empty_state, icon, primary_button, secondary_button, segment, segmented,
+    state_pill, text,
 };
 use crate::layout::LayoutRects;
 use crate::session::DesktopSession;
@@ -25,10 +27,11 @@ pub use form::{
 };
 use model::non_empty;
 pub use model::{
-    ScheduleField, ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, build_upsert_request,
-    count_active_schedules, form_errors, format_run_count, format_timestamp_ms,
-    format_trigger_summary, is_finished, schedule_status,
+    ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, count_active_schedules, format_run_count,
+    format_timestamp_ms, format_trigger_summary, is_finished, resume_blocked, run_blocked,
+    schedule_status,
 };
+pub use validate::{ScheduleField, build_upsert_request, form_errors};
 
 type Cx<'a> = Context<'a, DesktopSession>;
 type Labels = HashMap<String, String>;
@@ -143,9 +146,20 @@ fn enabled_switch(
     task: &ScheduledTask,
     cx: &mut Cx,
 ) -> AnyElement {
-    let base = switch(task.enabled).id(id.into());
+    let id = id.into();
+    let selector = id.clone();
+    let base = switch(task.enabled)
+        .id(id)
+        .debug_selector(move || selector.to_string());
     if s.schedule_busy_ids.contains(&task.id) {
         return any(base.opacity(0.5).cursor_not_allowed());
+    }
+    let blocked = resume_blocked(task, chrono::Utc::now().timestamp_millis());
+    if let Some(reason) = blocked.filter(|_| !task.enabled) {
+        return any(base
+            .opacity(0.5)
+            .cursor_not_allowed()
+            .tooltip(crate::components::text_tooltip(reason)));
     }
     let hint = if task.enabled { "Pause" } else { "Resume" };
     let task = task.clone();
@@ -209,13 +223,7 @@ pub fn render_schedules(s: &DesktopSession, layout: &LayoutRects, cx: &mut Cx) -
     if tasks.is_empty() {
         return any(page.child(if s.schedule_form_open {
             form::render_form(s, &projects, bump, cx)
-        } else if !s.scheduled_tasks_live_synced() {
-            any(empty_state(
-                "clock",
-                "Loading schedules",
-                "They appear here as soon as this computer answers.",
-            ))
-        } else {
+        } else if s.scheduled_tasks_live_synced() {
             any(empty_state(
                 "clock",
                 "Put routine work on a schedule",
@@ -225,6 +233,22 @@ pub fn render_schedules(s: &DesktopSession, layout: &LayoutRects, cx: &mut Cx) -
                 div()
                     .pt(px(8.0))
                     .child(new_button("schedules-empty-create", cx)),
+            ))
+        } else if let Some(reason) = &s.schedules_ui.list_error {
+            let retry = secondary_button("schedules-retry", "Retry")
+                .debug_selector(|| "schedules-retry".to_owned());
+            any(
+                empty_state("circle-x", "Schedules could not be loaded", reason.clone()).child(
+                    div().pt(px(8.0)).child(click(retry, cx, |s, cx| {
+                        s.refresh_scheduled_tasks(None, cx)
+                    })),
+                ),
+            )
+        } else {
+            any(empty_state(
+                "clock",
+                "Loading schedules",
+                "They appear here as soon as this computer answers.",
             ))
         }));
     }

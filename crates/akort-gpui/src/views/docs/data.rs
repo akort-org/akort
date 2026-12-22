@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use gpui::{Context, Entity, EntityId};
 use parking_lot::Mutex;
 
-use super::model::path_query;
+use super::model::parse_file_paths;
 use crate::session::DesktopSession;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
@@ -48,6 +48,8 @@ pub(super) struct ProjectDocsCache {
 #[derive(Default)]
 pub(super) struct DocsUiState {
     pub(super) filter_stale: bool,
+    /// The search box looks up docs by file path instead of searching their text.
+    pub(super) find_by_path: bool,
     pub(super) repo_form_open: bool,
     pub(super) selected_guide: Option<String>,
     pub(super) search_input: String,
@@ -115,10 +117,29 @@ pub(super) fn submit_search(
     let Some(pid) = active_docs_project_id(session) else {
         return;
     };
-    match path_query(query) {
-        Some(paths) => run_docs_for_files(session, &pid, paths, cx),
-        None => run_docs_search(session, &pid, query, cx),
+    let by_path = docs_ui_state().lock().find_by_path;
+    if by_path {
+        run_docs_for_files(session, &pid, parse_file_paths(query), cx);
+    } else {
+        run_docs_search(session, &pid, query, cx);
     }
+}
+
+/// Switches what the search box looks up and repeats the current query that way.
+pub(super) fn set_find_by_path(
+    session: &mut DesktopSession,
+    by_path: bool,
+    cx: &mut Context<DesktopSession>,
+) {
+    let query = {
+        let mut state = docs_ui_state().lock();
+        state.find_by_path = by_path;
+        let query = state.search_input.clone();
+        state.edit_search(query.clone());
+        query
+    };
+    submit_search(session, &query, cx);
+    cx.notify();
 }
 
 pub(super) fn close_reader(session: &DesktopSession, project_id: &str) {

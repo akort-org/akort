@@ -1,9 +1,7 @@
 //! One schedule: when it runs, what it does, and its actions.
 
 use super::*;
-use crate::components::{
-    card, danger_button, disabled_cta, heading, secondary_button, section_label,
-};
+use crate::components::{card, danger_button, disabled_cta, heading, section_label, title};
 use crate::v1::ScheduledTaskRunStatus as Run;
 
 fn last_run(task: &ScheduledTask) -> String {
@@ -43,17 +41,61 @@ fn render_actions(s: &DesktopSession, task: &ScheduledTask, cx: &mut Cx) -> Div 
             .child(busy("schedule-delete-busy", "Delete"));
     }
     let (run_id, delete_id) = (task.id.clone(), task.id.clone());
-    actions
-        .child(click(
-            secondary_button("schedule-run-btn", "Run now"),
+    let run = match run_blocked(task) {
+        Some(reason) => any(disabled_cta("schedule-run-blocked", "Run now", reason)
+            .debug_selector(|| "schedule-run-blocked".to_owned())),
+        None => click(
+            secondary_button("schedule-run-btn", "Run now")
+                .debug_selector(|| "schedule-run-btn".to_owned()),
             cx,
             move |s, cx| s.run_scheduled_task_now(run_id.clone(), cx),
-        ))
-        .child(click(
-            danger_button("schedule-delete-btn", "Delete"),
-            cx,
-            move |s, cx| s.delete_scheduled_task(delete_id.clone(), cx),
-        ))
+        ),
+    };
+    actions.child(run).child(click(
+        danger_button("schedule-delete-btn", "Delete")
+            .debug_selector(|| "schedule-delete-btn".to_owned()),
+        cx,
+        move |s, cx| {
+            s.schedules_ui.delete_confirm = Some(delete_id.clone());
+            cx.notify();
+        },
+    ))
+}
+
+fn render_delete_confirm(task: &ScheduledTask, bump: f32, cx: &mut Cx) -> Div {
+    let id = task.id.clone();
+    let keep = secondary_button("schedule-delete-keep", "Keep")
+        .debug_selector(|| "schedule-delete-keep".to_owned());
+    let delete = danger_button("schedule-delete-confirm", "Delete schedule")
+        .debug_selector(|| "schedule-delete-confirm".to_owned());
+    card().border_color(theme::BORDER_AMBER).p(px(16.0)).child(
+        row(16.0)
+            .justify_between()
+            .child(
+                col(2.0)
+                    .flex_1()
+                    .child(
+                        title(size::NODE_TITLE + bump, format!("Delete “{}”?", task.title))
+                            .truncate(),
+                    )
+                    .child(text(
+                        size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        "It will not run again. Threads it already started are kept.",
+                    )),
+            )
+            .child(
+                row(8.0)
+                    .flex_none()
+                    .child(click(keep, cx, |s, cx| {
+                        s.schedules_ui.delete_confirm = None;
+                        cx.notify();
+                    }))
+                    .child(click(delete, cx, move |s, cx| {
+                        s.delete_scheduled_task(id.clone(), cx)
+                    })),
+            ),
+    )
 }
 
 pub(super) fn render_detail(
@@ -123,6 +165,9 @@ pub(super) fn render_detail(
     }
 
     let mut content = col(16.0).child(head);
+    if s.schedules_ui.delete_confirm.as_deref() == Some(task.id.as_str()) {
+        content = content.child(render_delete_confirm(task, bump, cx));
+    }
     if let Some(err) = task.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
         content = content.child(error_note("schedule-detail-error", bump, err));
     }

@@ -121,7 +121,7 @@ const TABS: [TabCase; 8] = [
         tab: "design-tab-Design",
         demo_text: &[],
         local_buttons: &[],
-        live_text: "No design gates yet",
+        live_text: "No designs to review yet",
     },
 ];
 
@@ -343,5 +343,23 @@ fn live_backend_keeps_real_state_and_rpc_buttons() {
     });
     assert!(h.shown("No watcher yet"));
     assert!(!h.has("watcher-toggle-pause"));
+    h.close();
+}
+
+#[test]
+fn every_tab_stays_inside_a_narrow_panel() {
+    let mut h = Harness::open(true);
+    for width in [360.0, 520.0, 700.0] {
+        h.vcx.simulate_resize(size(px(width), px(800.0)));
+        h.vcx.run_until_parked();
+        for case in &TABS {
+            let tab = h.vcx.debug_bounds(case.tab).expect(case.tab);
+            assert!(
+                tab.left() >= px(0.0) && tab.right() <= px(width),
+                "{} is clipped at {width}: {tab:?}",
+                case.tab
+            );
+        }
+    }
     h.close();
 }

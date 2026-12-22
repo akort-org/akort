@@ -2,11 +2,10 @@
 
 use gpui::{Entity, FontWeight};
 
-use super::model::{ScheduleField as F, WEEKDAYS, build_trigger};
+use super::model::WEEKDAYS;
+use super::validate::{ScheduleField as F, build_trigger};
 use super::*;
-use crate::components::{
-    card, disabled_cta, heading, input_shell, pill_chip, secondary_button, title,
-};
+use crate::components::{card, disabled_cta, heading, input_shell, pill_chip, title};
 use crate::session::SCHEDULE_CREATE_BUSY_KEY;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 
@@ -104,14 +103,36 @@ fn fallback_project_id<'a>(
         .or_else(|| projects.first().map(|(id, _)| id.as_str()))
 }
 
+/// The daemon only binds a schedule to a thread of the schedule's own project.
+fn thread_conflict(s: &DesktopSession, projects: &[(String, String)]) -> Option<String> {
+    let d = &s.schedule_form_draft;
+    let mission = s.active_mission().filter(|_| d.bind_current_thread)?;
+    let project = non_empty(
+        &d.project_id,
+        fallback_project_id(s, projects).unwrap_or(""),
+    );
+    (mission.project_id != project).then(|| {
+        format!(
+            "{} belongs to another project. Choose that project, or start a new thread for each run.",
+            mission.title
+        )
+    })
+}
+
 pub fn submit_schedule_form(s: &mut DesktopSession, cx: &mut Cx) {
     let (projects, _) = project_catalog(s);
+    s.schedules_ui.form_submitted = true;
+    s.schedule_form_error = None;
+    if thread_conflict(s, &projects).is_some() {
+        cx.notify();
+        return;
+    }
     let fbp = fallback_project_id(s, &projects).map(str::to_owned);
     let bound = s.active_mission().map(|_| s.active_mission_id.clone());
     match build_upsert_request(&s.schedule_form_draft, fbp.as_deref(), bound.as_deref()) {
         Ok(req) => s.upsert_scheduled_task(req, "Schedule created", true, cx),
-        Err(err) => {
-            s.schedule_form_error = Some(err);
+        Err(reason) => {
+            tracing::debug!(%reason, "schedule form is incomplete");
             cx.notify();
         }
     }
@@ -125,7 +146,7 @@ struct Form<'a> {
 }
 
 impl Form<'_> {
-    /// Untouched required fields stay quiet until the first submit.
+    /// Empty fields stay quiet until the first submit.
     fn error(&self, field: F) -> Option<String> {
         let shown = self.submitted || !field.value(self.draft).trim().is_empty();
         self.errors
@@ -155,7 +176,10 @@ impl Form<'_> {
             .flex_1()
             .child(self.label(label))
             .child(shell)
-            .children(error.map(|e| text(size::CHROME_SMALL + self.bump, theme::DANGER, e)))
+            .children(error.map(|e| {
+                text(size::CHROME_SMALL + self.bump, theme::DANGER, e)
+                    .debug_selector(move || format!("schedule-error-{field:?}"))
+            }))
     }
 
     fn switch_row(
@@ -212,7 +236,7 @@ pub(super) fn render_form(
     let form = Form {
         draft: &s.schedule_form_draft,
         errors: form_errors(&s.schedule_form_draft),
-        submitted: s.schedule_form_error.is_some(),
+        submitted: s.schedules_ui.form_submitted,
         bump,
     };
     let d = form.draft;
@@ -290,12 +314,10 @@ pub(super) fn render_form(
         .child(what)
         .child(render_when(&form, cx))
         .child(options);
-    if let Some(err) = s
-        .schedule_form_error
-        .as_deref()
-        .filter(|_| form.errors.is_empty())
-    {
-        content = content.child(error_note("schedule-form-error", bump, err));
+    let conflict = thread_conflict(s, projects).filter(|_| form.submitted);
+    let rejected = s.schedule_form_error.clone();
+    if let Some(err) = conflict.or(rejected.filter(|_| form.errors.is_empty())) {
+        content = content.child(error_note("schedule-form-error", bump, &err));
     }
     pane(
         "schedules-create-form",

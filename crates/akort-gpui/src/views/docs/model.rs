@@ -198,30 +198,57 @@ pub fn stale_reaudit_targets(model: &DocsViewModel) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(super) fn resolve_verification_commit(
-    session: &DesktopSession,
-    entry: &DocSubsystemEntry,
-) -> Option<String> {
-    if let Some(sha) = session
-        .snapshot
+/// A commit "Mark as checked" may record, with the pull request it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct VerificationCommit {
+    pub(super) sha: String,
+    pub(super) source: String,
+}
+
+/// `workspace_ref.kind` of a project whose workspace is the repository its docs live in.
+const REPO_BINDING_KIND: &str = "repo_binding";
+
+/// The commit to record for this project's docs, or why none is known to be from their repository.
+pub(super) fn verification_commit(
+    snapshot: &akort_client::StoreSnapshot,
+    project: Option<&v1::Project>,
+    selected_pr_id: &str,
+) -> Result<VerificationCommit, &'static str> {
+    let bound = project.and_then(|project| {
+        let workspace = project.workspace_ref.as_ref()?;
+        let root = std::path::Path::new(workspace.id.trim());
+        let name = root.file_name()?.to_str()?;
+        (workspace.kind == REPO_BINDING_KIND).then_some((project.r#ref.as_ref()?.id.as_str(), name))
+    });
+    let Some((project_id, repo_name)) = bound else {
+        return Err("Akort cannot tell which commit this doc's repository is at");
+    };
+    let in_docs_repo = |pr: &v1::PullRequest| {
+        let owner = snapshot.plan_nodes.get(&pr.lane_id).map(|n| &n.owner);
+        let mission = owner.and_then(|agent| snapshot.agent_mission(agent));
+        !pr.head_sha.trim().is_empty()
+            && pr.repo_id.rsplit('/').next() == Some(repo_name)
+            && mission
+                .and_then(|id| snapshot.missions.get(&id))
+                .is_some_and(|m| m.project_id == project_id)
+    };
+    let commit = |pr: &v1::PullRequest| VerificationCommit {
+        sha: pr.head_sha.trim().to_owned(),
+        source: format!("#{} {}", pr.number, pr.branch),
+    };
+    if let Some(pr) = snapshot
         .prs
-        .get(&session.selected_pr_id)
-        .map(|pr| pr.head_sha.trim())
-        .filter(|sha| !sha.is_empty())
+        .get(selected_pr_id)
+        .filter(|pr| in_docs_repo(pr))
     {
-        return Some(sha.to_owned());
+        return Ok(commit(pr));
     }
-    if let Some(sha) = session
-        .snapshot
-        .prs
-        .values()
-        .map(|pr| pr.head_sha.trim())
-        .find(|sha| !sha.is_empty())
-    {
-        return Some(sha.to_owned());
+    let mut candidates = snapshot.prs.values().filter(|pr| in_docs_repo(pr));
+    match (candidates.next(), candidates.next()) {
+        (None, _) => Err("No pull request from this doc's repository to take a commit from"),
+        (Some(only), None) => Ok(commit(only)),
+        (Some(_), Some(_)) => Err("Several pull requests match. Select the one you checked in PRs"),
     }
-    let verified = entry.last_verified_commit.trim();
-    (!verified.is_empty()).then(|| verified.to_owned())
 }
 
 pub(super) fn starter_overview_markdown(project_id: &str) -> Vec<u8> {
@@ -231,22 +258,11 @@ pub(super) fn starter_overview_markdown(project_id: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Comma-separated paths; spaces belong to the path.
 pub(super) fn parse_file_paths(raw: &str) -> Vec<String> {
-    raw.split([',', '\n', ' '])
+    raw.split([',', '\n'])
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_owned)
         .collect()
-}
-
-/// The query as file paths when every word looks like one, so one box covers both lookups.
-pub(super) fn path_query(raw: &str) -> Option<Vec<String>> {
-    let paths = parse_file_paths(raw);
-    let looks_like_path = |p: &String| {
-        p.contains('/')
-            || p.rsplit_once('.').is_some_and(|(stem, ext)| {
-                !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.is_ascii()
-            })
-    };
-    (!paths.is_empty() && paths.iter().all(looks_like_path)).then_some(paths)
 }

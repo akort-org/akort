@@ -9,9 +9,10 @@ pub(super) fn step_count(n: usize) -> String {
     }
 }
 
-fn update_button(guide: &PrGuideSummaryRow, cx: &mut Cx) -> AnyElement {
+fn generate_button(guide: &PrGuideSummaryRow, cx: &mut Cx) -> AnyElement {
     let id = SharedString::from(format!("docs-pr-reaudit-{}", guide.pr_id));
-    let label = if guide.entry_count == 0 {
+    let writing = guide.entry_count == 0;
+    let label = if writing {
         "Write guide"
     } else {
         "Update guide"
@@ -21,8 +22,8 @@ fn update_button(guide: &PrGuideSummaryRow, cx: &mut Cx) -> AnyElement {
             .into_any_element();
     }
     let (pr_id, head) = (guide.pr_id.clone(), guide.head_sha.clone());
-    let button = if guide.entry_count == 0 {
-        components::primary_button(id, label)
+    let button = if writing {
+        components::primary_button(id, label).debug_selector(|| "docs-guide-write".to_owned())
     } else {
         components::secondary_button(id, label)
     };
@@ -31,6 +32,48 @@ fn update_button(guide: &PrGuideSummaryRow, cx: &mut Cx) -> AnyElement {
             session.generate_pr_guide(&pr_id, &head, cx);
         }))
         .into_any_element()
+}
+
+fn read_again(guide: &PrGuideSummaryRow, label: &'static str, cx: &mut Cx) -> Stateful<Div> {
+    let pr_id = guide.pr_id.clone();
+    components::secondary_button(
+        SharedString::from(format!("docs-pr-retry-{}", guide.pr_id)),
+        label,
+    )
+    .debug_selector(|| "docs-guide-retry".to_owned())
+    .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+        session.refresh_pr_guide(&pr_id, cx);
+    }))
+}
+
+/// What the pane says while there are no steps to show; only a finished read proves the guide is missing.
+fn render_no_steps(guide: &PrGuideSummaryRow, load: Option<&GuideLoad>, cx: &mut Cx) -> Div {
+    let action = |button: AnyElement| div().pt(px(8.0)).child(button);
+    match load {
+        Some(GuideLoad::Loading) => components::empty_state(
+            "git-pull-request",
+            "Loading guide",
+            "It appears here as soon as this computer answers.",
+        ),
+        Some(GuideLoad::Failed(reason)) => {
+            components::empty_state("circle-x", "The guide could not be loaded", reason.clone())
+                .child(action(read_again(guide, "Retry", cx).into_any_element()))
+        }
+        None => components::empty_state(
+            "git-pull-request",
+            "This guide may have changed",
+            "Load it again to see the current steps.",
+        )
+        .child(action(
+            read_again(guide, "Load guide", cx).into_any_element(),
+        )),
+        Some(GuideLoad::Loaded) => components::empty_state(
+            "git-pull-request",
+            "No guide for this pull request",
+            "A guide walks a reviewer through the change, one step at a time.",
+        )
+        .child(action(generate_button(guide, cx))),
+    }
 }
 
 fn render_step(entry: &v1::GuideEntry, number: usize, bump: f32) -> Div {
@@ -79,15 +122,17 @@ pub(super) fn render_guide(
     bump: f32,
     cx: &mut Cx,
 ) -> AnyElement {
-    let refresh_pr = guide.pr_id.clone();
-    let refresh = components::ghost_button(
-        SharedString::from(format!("docs-pr-refresh-{}", guide.pr_id)),
-        "Refresh",
-    )
-    .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-        session.refresh_pr_guide(&refresh_pr, cx);
-    }));
+    let load = session.pr_guide_load(&guide.pr_id);
     let has_steps = guide.entry_count > 0;
+    let refresh_id = SharedString::from(format!("docs-pr-refresh-{}", guide.pr_id));
+    let refresh = if load == Some(&GuideLoad::Loading) {
+        components::disabled_cta(refresh_id, "Refreshing…", "Reading the guide")
+    } else {
+        let refresh_pr = guide.pr_id.clone();
+        components::ghost_button(refresh_id, "Refresh").on_click(cx.listener(
+            move |session, _: &ClickEvent, _, cx| session.refresh_pr_guide(&refresh_pr, cx),
+        ))
+    };
     let mut meta = row(8.0).when(has_steps, |el| {
         el.child(components::text(
             size::CHROME_SMALL + bump,
@@ -117,22 +162,17 @@ pub(super) fn render_guide(
         .child(
             row(4.0)
                 .flex_none()
-                .child(refresh)
-                .when(has_steps, |el| el.child(update_button(guide, cx))),
+                .when(has_steps || load == Some(&GuideLoad::Loaded), |el| {
+                    el.child(refresh)
+                })
+                .when(has_steps, |el| el.child(generate_button(guide, cx))),
         );
     if !has_steps {
         return col(0.0)
             .size_full()
             .p(px(PAD))
             .child(head)
-            .child(
-                components::empty_state(
-                    "git-pull-request",
-                    "No guide for this pull request",
-                    "A guide walks a reviewer through the change, one step at a time.",
-                )
-                .child(div().pt(px(8.0)).child(update_button(guide, cx))),
-            )
+            .child(render_no_steps(guide, load, cx))
             .into_any_element();
     }
     let steps: Vec<_> = session
@@ -144,6 +184,15 @@ pub(super) fn render_guide(
         .collect();
     reading_pane(
         "docs-guide-scroll",
-        col(12.0).child(head.pb(px(8.0))).children(steps),
+        col(12.0)
+            .child(head.pb(px(8.0)))
+            .children(match load {
+                Some(GuideLoad::Failed(reason)) => Some(problem(
+                    format!("These steps may be out of date. Refresh failed: {reason}"),
+                    bump,
+                )),
+                _ => None,
+            })
+            .children(steps),
     )
 }

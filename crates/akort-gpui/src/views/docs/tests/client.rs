@@ -21,6 +21,11 @@ pub(super) struct LiveDocsTestState {
     pub(super) repo_bindings: Vec<(String, String)>,
     pub(super) index_calls: usize,
     pub(super) index_gate: Option<Arc<tokio::sync::Notify>>,
+    pub(super) searches: Vec<String>,
+    pub(super) file_lookups: Vec<Vec<String>>,
+    pub(super) guide_calls: usize,
+    pub(super) guide_gate: Option<Arc<tokio::sync::Notify>>,
+    pub(super) guide_failure: Option<String>,
 }
 
 pub(super) struct LiveDocsTestClient {
@@ -62,6 +67,26 @@ macro_rules! forward_docs_test_client {
                 })
             }
 
+            fn list_review_guide(
+                &self,
+                _request: v1::ListReviewGuideRequest,
+            ) -> Rpc<v1::ListReviewGuideResponse> {
+                let (gate, failure) = {
+                    let mut state = self.state.lock();
+                    state.guide_calls += 1;
+                    (state.guide_gate.clone(), state.guide_failure.clone())
+                };
+                Box::pin(async move {
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    match failure {
+                        Some(reason) => Err(akort_client::ClientError::Transport(reason)),
+                        None => Ok(v1::ListReviewGuideResponse::default()),
+                    }
+                })
+            }
+
             fn docs_list_stale(
                 &self,
                 _request: v1::DocsListStaleRequest,
@@ -86,6 +111,7 @@ macro_rules! forward_docs_test_client {
                 &self,
                 request: v1::DocsForFilesRequest,
             ) -> Rpc<v1::DocsForFilesResponse> {
+                self.state.lock().file_lookups.push(request.paths.clone());
                 let rows = self
                     .state
                     .lock()
@@ -110,6 +136,7 @@ macro_rules! forward_docs_test_client {
                 &self,
                 request: v1::DocsSearchRequest,
             ) -> Rpc<v1::DocsSearchResponse> {
+                self.state.lock().searches.push(request.query.clone());
                 let needle = request.query.to_ascii_lowercase();
                 let rows = self
                     .state
@@ -309,7 +336,6 @@ forward_docs_test_client! {
     waive_design_gate(WaiveDesignGateRequest) -> Receipt;
     list_prs(ListPrsRequest) -> ListPrsResponse;
     list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse;
-    list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
     list_threads(ListThreadsRequest) -> ListThreadsResponse;
     list_changes(ListChangesRequest) -> ListChangesResponse;
     list_hunks(ListHunksRequest) -> ListHunksResponse;

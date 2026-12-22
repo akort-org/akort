@@ -2,13 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDateTime};
+use chrono::DateTime;
 
 use crate::components::Tone;
 use crate::v1::{
-    CronTrigger, FixedTimeTrigger, IntervalTrigger, OnceTrigger, ScheduledTask,
-    ScheduledTaskRunStatus, ScheduledTaskTrigger, UpsertScheduledTaskRequest,
-    scheduled_task_trigger::Kind,
+    ScheduledTask, ScheduledTaskRunStatus, ScheduledTaskTrigger, scheduled_task_trigger::Kind,
 };
 
 pub(super) const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -36,14 +34,28 @@ pub fn count_active_schedules(tasks: &BTreeMap<String, ScheduledTask>) -> usize 
     tasks.values().filter(|t| t.enabled).count()
 }
 
+/// The daemon refuses to run or resume a schedule in this state.
+fn is_exhausted(task: &ScheduledTask) -> bool {
+    let kind = task.trigger.as_ref().and_then(|t| t.kind.as_ref());
+    (matches!(kind, Some(Kind::Once(_))) && task.run_count >= 1)
+        || task.max_iterations.is_some_and(|max| task.run_count >= max)
+}
+
 /// A one-off that ran, or a schedule that used up its runs.
 pub fn is_finished(task: &ScheduledTask) -> bool {
+    !task.enabled && is_exhausted(task)
+}
+
+/// Why "Run now" is unavailable.
+pub fn run_blocked(task: &ScheduledTask) -> Option<&'static str> {
+    is_exhausted(task).then_some("This schedule is complete. Create a new one to run it again")
+}
+
+/// Why a paused schedule cannot be switched back on.
+pub fn resume_blocked(task: &ScheduledTask, now_ms: i64) -> Option<&'static str> {
     let kind = task.trigger.as_ref().and_then(|t| t.kind.as_ref());
-    !task.enabled
-        && ((matches!(kind, Some(Kind::Once(_))) && task.run_count > 0)
-            || task
-                .max_iterations
-                .is_some_and(|m| m > 0 && task.run_count >= m))
+    let missed = matches!(kind, Some(Kind::Once(once)) if once.run_at_ms <= now_ms);
+    run_blocked(task).or_else(|| missed.then_some("Its time has passed. Create a new schedule"))
 }
 
 pub fn schedule_status(task: &ScheduledTask) -> ScheduleStatus {
@@ -67,7 +79,7 @@ pub fn format_timestamp_ms(ms: Option<i64>) -> String {
 
 /// The list-row form of [`format_timestamp_ms`].
 pub(super) fn format_short_ms(ms: i64) -> Option<String> {
-    DateTime::from_timestamp_millis(ms).map(|dt| dt.format("%-d %b, %H:%M").to_string())
+    DateTime::from_timestamp_millis(ms).map(|dt| dt.format("%-d %b, %H:%M UTC").to_string())
 }
 
 pub fn format_run_count(run_count: u32, max_iterations: Option<u32>) -> String {
@@ -238,228 +250,16 @@ impl Default for ScheduleFormDraft {
         }
     }
 }
-fn validate_cron_field(raw: &str, min: u8, max: u8) -> Result<(), String> {
-    let num = |s: &str| {
-        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse::<u8>().ok())
-            .flatten()
-            .ok_or_else(|| "Cron field contains an invalid number".to_owned())
-    };
-    for part in raw.split(',') {
-        if part.is_empty() {
-            return Err("Cron field has an empty list item".into());
-        }
-        let (base, stepped) = match part.split_once('/') {
-            Some((b, s)) if num(s)? >= 1 => (b, true),
-            Some(_) => return Err("Cron step value must be at least 1".into()),
-            None => (part, false),
-        };
-        if base == "*" {
-            continue;
-        }
-        if let Some((a, b)) = base.split_once('-') {
-            let (a, b) = (num(a)?, num(b)?);
-            if a < min || b > max || a > b {
-                return Err(format!("Cron range {a}-{b} is outside {min}-{max}"));
-            }
-        } else if stepped || !(min..=max).contains(&num(base)?) {
-            return Err(format!("Cron value is invalid for {min}-{max}"));
-        }
+
+#[cfg(test)]
+mod tests {
+    use super::format_short_ms;
+
+    #[test]
+    fn list_timestamps_name_their_timezone() {
+        assert_eq!(
+            format_short_ms(1_797_847_200_000).as_deref(),
+            Some("21 Dec, 10:00 UTC")
+        );
     }
-    Ok(())
-}
-
-fn validate_cron_expression(raw: &str) -> Result<String, String> {
-    let bad = raw
-        .bytes()
-        .any(|b| !b.is_ascii() || matches!(b, b'\n' | b'\r' | 0));
-    let fields: Vec<_> = raw.split_ascii_whitespace().collect();
-    if bad || fields.len() != 5 {
-        return Err("Use five fields: minute hour day month weekday".into());
-    }
-    for (f, (lo, hi)) in fields
-        .iter()
-        .zip([(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)])
-    {
-        validate_cron_field(f, lo, hi)?;
-    }
-    Ok(fields.join(" "))
-}
-
-fn trim_opt(o: Option<&str>) -> Option<String> {
-    o.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn build_fixed_time(d: &ScheduleFormDraft, timezone: String) -> Result<Kind, String> {
-    let e = "Use 24-hour time, like 09:00";
-    let (hs, ms) = d.fixed_time.trim().split_once(':').ok_or(e)?;
-    let p = |s: &str, hi: u8| s.parse::<u8>().ok().filter(|&v| s.len() == 2 && v <= hi);
-    let (hh, mm) = (p(hs, 23).ok_or(e)?, p(ms, 59).ok_or(e)?);
-    let weekdays = d
-        .fixed_weekdays
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &o)| o.then_some(i as u32))
-        .collect();
-    Ok(Kind::FixedTime(FixedTimeTrigger {
-        time_of_day: format!("{hh:02}:{mm:02}"),
-        weekdays,
-        timezone,
-    }))
-}
-
-fn build_once(raw: &str) -> Result<Kind, String> {
-    let r = raw.trim();
-    let run_at_ms = NaiveDateTime::parse_from_str(r, "%Y-%m-%d %H:%M")
-        .or_else(|_| NaiveDateTime::parse_from_str(r, "%Y-%m-%dT%H:%M"))
-        .map(|t| t.and_utc().timestamp_millis())
-        .or_else(|_| DateTime::parse_from_rfc3339(r).map(|t| t.timestamp_millis()))
-        .map_err(|_| "Use a date and time like 2026-12-21 10:00 (UTC)")?;
-    Ok(Kind::Once(OnceTrigger { run_at_ms }))
-}
-
-/// Form fields in input order; the index doubles as the text input index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScheduleField {
-    Title,
-    Interval,
-    FixedTime,
-    Timezone,
-    Cron,
-    Once,
-    Prompt,
-    MaxRuns,
-}
-
-impl ScheduleField {
-    pub(super) const ALL: [Self; 8] = [
-        Self::Title,
-        Self::Interval,
-        Self::FixedTime,
-        Self::Timezone,
-        Self::Cron,
-        Self::Once,
-        Self::Prompt,
-        Self::MaxRuns,
-    ];
-
-    pub(super) fn value(self, d: &ScheduleFormDraft) -> &str {
-        match self {
-            Self::Title => &d.title,
-            Self::Interval => &d.interval_minutes,
-            Self::FixedTime => &d.fixed_time,
-            Self::Timezone => &d.timezone,
-            Self::Cron => &d.cron_expression,
-            Self::Once => &d.once_datetime,
-            Self::Prompt => &d.prompt,
-            Self::MaxRuns => &d.max_iterations,
-        }
-    }
-
-    pub(super) fn value_mut(self, d: &mut ScheduleFormDraft) -> &mut String {
-        match self {
-            Self::Title => &mut d.title,
-            Self::Interval => &mut d.interval_minutes,
-            Self::FixedTime => &mut d.fixed_time,
-            Self::Timezone => &mut d.timezone,
-            Self::Cron => &mut d.cron_expression,
-            Self::Once => &mut d.once_datetime,
-            Self::Prompt => &mut d.prompt,
-            Self::MaxRuns => &mut d.max_iterations,
-        }
-    }
-}
-
-type FieldResult<T> = Result<T, (ScheduleField, String)>;
-
-fn required(d: &ScheduleFormDraft, field: ScheduleField, message: &str) -> FieldResult<String> {
-    trim_opt(Some(field.value(d))).ok_or_else(|| (field, message.to_owned()))
-}
-
-pub(super) fn build_trigger(d: &ScheduleFormDraft) -> FieldResult<ScheduledTaskTrigger> {
-    let tz = non_empty(&d.timezone, "UTC").to_owned();
-    let (field, kind) = match d.trigger_kind {
-        TriggerKindChoice::Interval => (
-            ScheduleField::Interval,
-            match d.interval_minutes.trim().parse::<u64>().unwrap_or(0) {
-                0 => Err("Enter a whole number of minutes, 1 or more".into()),
-                m => m
-                    .checked_mul(60_000)
-                    .map(|every_ms| Kind::Interval(IntervalTrigger { every_ms }))
-                    .ok_or_else(|| "Interval is too large".into()),
-            },
-        ),
-        TriggerKindChoice::FixedTime => (ScheduleField::FixedTime, build_fixed_time(d, tz)),
-        TriggerKindChoice::Cron => (
-            ScheduleField::Cron,
-            validate_cron_expression(&d.cron_expression).map(|expression| {
-                Kind::Cron(CronTrigger {
-                    expression,
-                    timezone: tz,
-                })
-            }),
-        ),
-        TriggerKindChoice::Once => (ScheduleField::Once, build_once(&d.once_datetime)),
-    };
-    kind.map(|kind| ScheduledTaskTrigger { kind: Some(kind) })
-        .map_err(|message| (field, message))
-}
-
-fn parse_max_runs(d: &ScheduleFormDraft) -> FieldResult<Option<u32>> {
-    match d.max_iterations.trim() {
-        "" => Ok(None),
-        s => s
-            .parse::<u32>()
-            .ok()
-            .filter(|&v| v >= 1)
-            .map(Some)
-            .ok_or_else(|| {
-                (
-                    ScheduleField::MaxRuns,
-                    "Enter a whole number, 1 or more".to_owned(),
-                )
-            }),
-    }
-}
-
-const TITLE_REQUIRED: &str = "Give the schedule a name";
-const PROMPT_REQUIRED: &str = "Describe what should happen on each run";
-
-/// Every field problem at once, so the form can show each one beside its input.
-pub fn form_errors(d: &ScheduleFormDraft) -> Vec<(ScheduleField, String)> {
-    [
-        required(d, ScheduleField::Title, TITLE_REQUIRED).err(),
-        required(d, ScheduleField::Prompt, PROMPT_REQUIRED).err(),
-        build_trigger(d).err(),
-        parse_max_runs(d).err(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-pub fn build_upsert_request(
-    d: &ScheduleFormDraft,
-    fallback_project_id: Option<&str>,
-    bound_mission_id: Option<&str>,
-) -> Result<UpsertScheduledTaskRequest, String> {
-    let build = || -> FieldResult<UpsertScheduledTaskRequest> {
-        Ok(UpsertScheduledTaskRequest {
-            project_id: trim_opt(Some(&d.project_id)).or_else(|| trim_opt(fallback_project_id)),
-            bound_mission_id: d
-                .bind_current_thread
-                .then(|| trim_opt(bound_mission_id))
-                .flatten(),
-            title: Some(required(d, ScheduleField::Title, TITLE_REQUIRED)?),
-            prompt: Some(required(d, ScheduleField::Prompt, PROMPT_REQUIRED)?),
-            trigger: Some(build_trigger(d)?),
-            enabled: Some(true),
-            fresh_session: Some(d.fresh_session),
-            max_iterations: parse_max_runs(d)?,
-            ..Default::default()
-        })
-    };
-    build().map_err(|(_, message)| message)
 }

@@ -17,7 +17,7 @@ use gpui::{
 
 use crate::components::{self, Tone};
 use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, GuideLoad};
 use crate::theme::{self, radius, size};
 use crate::v1;
 
@@ -27,9 +27,7 @@ pub use model::{
     DocSubsystemEntry, DocsServiceStatus, DocsViewModel, PrGuideSummaryRow, build_docs_view_model,
     doc_kind_label, docs_initialize_disabled_reason, stale_reaudit_targets,
 };
-use model::{
-    build_docs_view_model_from_snapshot, resolve_verification_commit, starter_overview_markdown,
-};
+use model::{build_docs_view_model_from_snapshot, starter_overview_markdown, verification_commit};
 
 const DOCS_SEARCH_INPUT_KEY: &str = "docs-search-query";
 const DOCS_REPO_ROOT_INPUT_KEY: &str = "docs-project-repo-root";
@@ -49,6 +47,7 @@ struct Page<'a> {
     project_name: String,
     query: String,
     filter_stale: bool,
+    find_by_path: bool,
     guide: Option<String>,
 }
 
@@ -121,10 +120,11 @@ pub fn render_docs_with_meta(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let project_id = active_docs_project_id(session);
-    let (filter_stale, query, guide, repo_form_open) = {
+    let (filter_stale, find_by_path, query, guide, repo_form_open) = {
         let st = docs_ui_state().lock();
         (
             st.filter_stale,
+            st.find_by_path,
             st.search_input.clone(),
             st.selected_guide.clone(),
             st.repo_form_open,
@@ -178,6 +178,7 @@ pub fn render_docs_with_meta(
         project_name,
         query,
         filter_stale,
+        find_by_path,
     };
 
     let open = render_open(session, &page, bump, cx);

@@ -1,3 +1,4 @@
+mod actions;
 mod client;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -8,7 +9,7 @@ use akort_client::{
 };
 use parking_lot::Mutex;
 
-use super::model::{build_docs_view_model_from_snapshot, path_query};
+use super::model::build_docs_view_model_from_snapshot;
 use super::*;
 use client::{LiveDocsTestClient, LiveDocsTestState};
 
@@ -139,17 +140,6 @@ fn docs_production_source_contains_no_fixture_names_or_plumbing_banner() {
     }
 }
 
-#[test]
-fn search_box_recognises_file_paths() {
-    assert_eq!(
-        path_query("src/lib.rs, Cargo.toml"),
-        Some(vec!["src/lib.rs".to_owned(), "Cargo.toml".to_owned()])
-    );
-    assert_eq!(path_query("retry policy"), None);
-    assert_eq!(path_query("retry src/lib.rs"), None);
-    assert_eq!(path_query("  "), None);
-}
-
 #[gpui::test]
 fn docs_wires_all_live_docs_service_rpcs_and_has_zero_atlas_fixtures_on_empty_store(
     cx: &mut gpui::TestAppContext,
@@ -213,8 +203,7 @@ fn docs_wires_all_live_docs_service_rpcs_and_has_zero_atlas_fixtures_on_empty_st
         verified: Vec::new(),
         rebuilt: 0,
         repo_bindings: Vec::new(),
-        index_calls: 0,
-        index_gate: None,
+        ..Default::default()
     }));
     let (store, shadow) = rt.block_on(async {
         let connected = connect(BackendMode::Shadow).await.expect("shadow connects");

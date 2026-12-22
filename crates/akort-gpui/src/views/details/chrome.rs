@@ -171,6 +171,7 @@ fn tab(
     components::pill_chip(label, active)
         .id(id)
         .debug_selector(move || selector.to_string())
+        .px(px(6.0))
         .cursor_pointer()
 }
 
@@ -193,9 +194,9 @@ pub(super) fn render_tabs(
         .flex_1()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .flex_wrap()
+        .gap(px(2.0))
         .min_w_0()
-        .overflow_x_scroll()
         .children(SUB_VIEWS.into_iter().map(|(sub, label)| {
             let is_active = !route_active && !design_active && active == sub;
             tab(format!("details-tab-{label}").into(), label, is_active).on_click(cx.listener(
@@ -235,9 +236,10 @@ pub(super) fn render_tabs(
         .flex_row()
         .items_center()
         .flex_none()
-        .gap(px(12.0))
-        .h(px(PANEL_TOOLBAR_H))
+        .gap(px(8.0))
+        .min_h(px(PANEL_TOOLBAR_H))
         .px(px(12.0))
+        .py(px(4.0))
         .bg(theme::BG)
         .child(tabs)
         .child(

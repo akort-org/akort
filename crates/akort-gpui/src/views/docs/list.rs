@@ -193,7 +193,11 @@ fn doc_rows(page: &Page<'_>, bump: f32, cx: &mut Cx) -> Vec<AnyElement> {
         DocsLoadState::Idle | DocsLoadState::Loading => "Loading docs…",
         DocsLoadState::Error(_) => "Docs could not be loaded.",
         DocsLoadState::Ready(_) if !page.query.trim().is_empty() => {
-            "No title matches. Press Enter to search inside docs."
+            if page.find_by_path {
+                "Press Enter to find the docs that cover this file."
+            } else {
+                "No title matches. Press Enter to search inside docs."
+            }
         }
         DocsLoadState::Ready(_) if page.filter_stale => "Every doc is up to date.",
         DocsLoadState::Ready(_) => "No docs yet.",
@@ -244,7 +248,7 @@ fn guide_rows(page: &Page<'_>, bump: f32, cx: &mut Cx) -> Vec<AnyElement> {
 pub(super) fn render_list(page: &Page<'_>, bump: f32, cx: &mut Cx) -> Div {
     let input = bound_docs_input(
         DOCS_SEARCH_INPUT_KEY,
-        "Search docs or paste a file path",
+        "Search docs",
         cx,
         DocsUiState::edit_search,
         submit_search,
@@ -256,6 +260,31 @@ pub(super) fn render_list(page: &Page<'_>, bump: f32, cx: &mut Cx) -> Div {
         .mb(px(4.0))
         .child(components::icon("search", 14.0, theme::MUTED))
         .child(div().flex_1().min_w_0().child(input));
+    let mode = |id: &'static str, label, by_path: bool, cx: &mut Cx| {
+        components::segment(id, label, page.find_by_path == by_path)
+            .debug_selector(move || id.to_owned())
+            .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                set_find_by_path(session, by_path, cx);
+            }))
+    };
+    let modes = row(8.0)
+        .flex_none()
+        .mx(px(16.0))
+        .mt(px(4.0))
+        .child(components::segmented([
+            mode("docs-search-text", "Text", false, cx),
+            mode("docs-search-path", "File path", true, cx),
+        ]))
+        .when(page.find_by_path, |el| {
+            el.child(
+                components::text(
+                    size::CHROME_SMALL + bump,
+                    theme::TERTIARY,
+                    "Separate paths with commas",
+                )
+                .truncate(),
+            )
+        });
     let mut rows = Vec::new();
     if let (Some(cache), Some(pid)) = (page.cache.as_ref(), page.project_id.as_deref()) {
         rows = search_results(cache, pid, bump, cx);
@@ -264,14 +293,20 @@ pub(super) fn render_list(page: &Page<'_>, bump: f32, cx: &mut Cx) -> Div {
         rows = doc_rows(page, bump, cx);
         rows.extend(guide_rows(page, bump, cx));
     }
-    col(0.0).flex_1().min_h_0().w_full().child(search).child(
-        col(2.0)
-            .id("docs-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(8.0))
-            .pb(px(16.0))
-            .children(rows),
-    )
+    col(0.0)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(search)
+        .child(modes)
+        .child(
+            col(2.0)
+                .id("docs-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(8.0))
+                .pb(px(16.0))
+                .children(rows),
+        )
 }
