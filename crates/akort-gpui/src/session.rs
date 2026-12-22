@@ -24,6 +24,7 @@ mod interests;
 mod layers;
 mod lifecycle;
 mod navigation;
+pub(crate) mod older_pages;
 mod palette;
 mod popouts;
 mod popovers;
@@ -140,6 +141,7 @@ pub struct DesktopSession {
     turns: chat_ux::turns::ThreadTurns,
     grid_turns: chat_ux::grid_turns::GridTurns,
     outgoing: chat_ux::outgoing::OutgoingMessages,
+    older: older_pages::OlderPages,
     pub coordination_account: CoordinationAccountState,
     pub remote_connect_mode: RemoteConnectMode,
     pub tree_expanded_decks: HashSet<String>,
