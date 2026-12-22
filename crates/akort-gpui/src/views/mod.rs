@@ -1,6 +1,9 @@
 //! View seam: each surface renders inside `Entity<DesktopSession>::update`, so `cx.listener` mutates the shared session directly.
 
 pub mod agent_chat;
+// Unused until lanes P3 (Coordinator) and P4 (agent chat, pop-outs) wire it; they remove this.
+#[allow(dead_code, unused_imports)]
+pub(crate) mod chat_view;
 pub mod coordinator;
 pub mod design_inspector;
 pub mod details;

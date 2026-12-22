@@ -1,0 +1,25 @@
+//! One conversation as a virtual list: `registry::open` its view, `sync` it in the frame that draws it, then `render_rows`.
+
+#[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
+mod counters;
+mod groups;
+mod hold;
+mod mentions;
+mod model;
+pub(crate) mod registry;
+mod route_switch;
+mod rows;
+mod splice;
+mod state;
+#[cfg(test)]
+mod test_host;
+#[cfg(test)]
+pub(in crate::views) mod test_rows;
+mod view;
+
+pub(crate) use model::{ChatModel, ChatStyle, CoordinatorModel, RouteSwitch};
+pub(crate) use rows::{ChatRows, Row, RowId};
+pub(crate) use state::CodeBlock;
+pub(crate) use view::{ChatView, RowGap, RowScope, Tail};

@@ -1,6 +1,9 @@
 //! Coordinator 24/7 surface: 32px jump strip, cached bounded transcript, and multi-line composer.
 
 mod batches;
+#[cfg(test)]
+#[path = "chat_view/parity_tests.rs"]
+mod chat_view_parity;
 mod composer;
 mod demo;
 mod jump_strip;
