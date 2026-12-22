@@ -53,7 +53,7 @@ fn serve(request: &v1::ListTranscriptRequest, total: u64) -> v1::ListTranscriptR
             } else {
                 String::new()
             },
-            total_count_hint: Some(total),
+            total_count_hint: None,
         }),
         ..Default::default()
     }

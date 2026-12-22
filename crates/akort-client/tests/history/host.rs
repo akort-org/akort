@@ -63,7 +63,7 @@ impl Ask {
                 } else {
                     String::new()
                 },
-                total_count_hint: Some(rows.len() as u64),
+                total_count_hint: None,
             }),
             at: world.epoch.clone().map(|stream_epoch| v1::Cursor {
                 stream_epoch,

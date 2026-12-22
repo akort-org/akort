@@ -43,7 +43,7 @@ fn newest_page(request: &v1::ListTranscriptRequest, total: usize) -> v1::ListTra
         page: Some(v1::PageInfo {
             has_more: first > 0,
             next_page_token: if first > 0 { "older" } else { "" }.into(),
-            total_count_hint: Some(total as u64),
+            total_count_hint: None,
         }),
         ..Default::default()
     }
@@ -84,7 +84,12 @@ async fn a_thread_longer_than_its_page_is_marked_until_a_load_reaches_its_start(
 
 #[tokio::test]
 async fn a_short_page_of_a_fully_loaded_thread_hides_nothing() {
-    let (_hooked, store) = host(&Arc::new(AtomicUsize::new(100)));
+    let (hooked, store) = host(&Arc::new(AtomicUsize::new(100)));
+    hooked.hooks.list_transcript.set(|request| {
+        let mut page = newest_page(&request, 100);
+        page.page.as_mut().expect("page info").total_count_hint = Some(100);
+        Box::pin(async move { Ok(page) })
+    });
     open(&store, "chat", "t-a", 200);
     until(&store, |s| interest_live(s, "chat")).await;
     open(&store, "pane", "t-a", 20);
