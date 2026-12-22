@@ -2,9 +2,9 @@ use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
 component-set "RequestCard" id="work.request" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
   component "RequestDecision" id="work.request.decision" w=744 h=298 layout=column gap=12 p=16 strokes-in-layout=true fill=$tok.bg.card radius=14 {
-    stroke $tok.border.focus
+    stroke $tok.border.amber
     bind corner_radii = $tok.radius.card
-    bind stroke = $tok.border.focus
+    bind stroke = $tok.border.amber
     frame "Request Decision Head" id="work.request.decision.head" w=fill h=24 layout=row justify=between items=center {
       frame "Request Decision Source" id="work.request.decision.source" w=hug h=24 layout=row items=center gap=6 {
         bind gap = $tok.space.snug
@@ -61,8 +61,8 @@ component-set "RequestCard" id="work.request" w=hug h=hug layout=column gap=12 f
       text "Type a custom answer…" id="work.request.decision.answer.placeholder" w=155 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-question
     }
     frame "Request Decision Actions" id="work.request.decision.actions" w=fill h=28 layout=row justify=end items=center gap=8 {
-      instance "prim::BtnPrimary" id="work.request.decision.send" w=hug h=28 {
-        override "prim.action-btn.primary.label" text="Send answer"
+      instance "prim::BtnSecondary" id="work.request.decision.send" w=hug h=28 {
+        override "prim.action-btn.secondary.label" text="Send answer"
       }
     }
   }
