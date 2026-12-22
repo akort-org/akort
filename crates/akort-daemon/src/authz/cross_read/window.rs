@@ -13,7 +13,7 @@ use super::groups::{
 };
 use crate::DaemonError;
 use crate::state::ref_id;
-use crate::transcript::{Order, Transcripts};
+use crate::transcript::{Listed, Order, Transcripts};
 
 pub(super) struct TranscriptWindow {
     pub(super) thread_id: String,
@@ -113,12 +113,18 @@ fn page_rows(
 ) -> Result<Vec<v1::TranscriptItem>, DaemonError> {
     let max_items = bounds.max_items.unwrap_or(MAX_TRANSCRIPT_READ_ITEMS) as usize;
     let mut rows = match bounds.start {
-        None => transcripts.page(thread_id, None, Order::Ascending, max_items)?,
+        None => transcripts.page(Listed::Rows, thread_id, None, Order::Ascending, max_items)?,
         Some(Start::AfterOrdinal(after)) => {
             transcripts.past_ordinal(thread_id, after, max_items)?
         }
         Some(Start::Tail(tail)) => {
-            let mut rows = transcripts.page(thread_id, None, Order::Descending, tail as usize)?;
+            let mut rows = transcripts.page(
+                Listed::Rows,
+                thread_id,
+                None,
+                Order::Descending,
+                tail as usize,
+            )?;
             rows.reverse();
             rows
         }

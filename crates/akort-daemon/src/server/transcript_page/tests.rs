@@ -260,7 +260,7 @@ fn hidden_and_disagreeing_threads_look_like_missing_ones() {
         assert_eq!(total(&fixture, actor), Some(90));
     }
     assert_eq!(total(&fixture, &sub_actor()), Some(30));
-    fixture.0.tables.agents.clear();
+    fixture.0.tables.agents = Default::default();
     assert_eq!(total(&fixture, &sub_actor()), Some(0));
 }
 
