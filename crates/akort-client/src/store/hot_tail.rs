@@ -105,4 +105,12 @@ impl AkortStore {
             thread_id: thread_id.to_owned(),
         }
     }
+
+    /// How many pins hold the thread now, for tests of what pins it; an open interest is not counted.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn thread_pins(&self, thread_id: &str) -> usize {
+        let pins = self.inner.pinned_threads.lock();
+        pins.0.get(thread_id).copied().unwrap_or(0)
+    }
 }
