@@ -22,7 +22,8 @@
 //! | list newest page | 51 / 51 | 0 | 51 / 51 |
 //! | list older page | 51 / 51 | 0 | 51 / 51 |
 //! | markers of one thread | 5 / 5 | 5 / 5 | 5 / 5 |
-//! | cross-read tail (its thread only) | 500 / 50,000 | 0 | 164 / 164 |
+//! | cross-read tail | 52 / 52 | 0 | 51 / 51 |
+//! | cross-read tail behind 1,000 empty rows of its speaker | 1,052 / 1,052 | 0 | 1,051 / 1,051 |
 //! | import scope of one thread | 2 / 2 | 0 | 0 |
 //! | artifact link | 1 / 1 | 0 | 1 / 1 |
 //! | staged gc references | 1 / 1 | 0 | 0 |
@@ -39,7 +40,7 @@ use rusqlite::{Connection, params};
 use tonic::Request;
 use tonic::metadata::MetadataValue;
 
-use crate::authz::cross_read::{MAX_AGENT_BEARER_LEN, TranscriptTarget, read_transcript_page};
+use crate::authz::cross_read::{TranscriptTarget, read_transcript_page};
 use crate::authz::{Viewer, agent_can_see_thread, artifact_readable_by_mission};
 use crate::clock::ManualClock;
 use crate::daemon::{Actor, AkortDaemon, DaemonConfig, PeerTransport};
@@ -69,6 +70,9 @@ const PAGE: u32 = 50;
 const MARKERS: u64 = 5;
 /// Markers sit at hot-thread ordinals 40, 80, .. so both sizes hold the same ones outside the tail.
 const MARKER_STEP: u64 = 40;
+/// Empty rows of one speaker between two of its texts; the one lookaround whose cost is the run itself.
+const SILENT_RUN: u64 = 1_000;
+const SILENT_THREAD: &str = "thread-empty-150";
 const DEADLINE: Duration = Duration::from_secs(600);
 
 fn thread_name(index: u64) -> String {
@@ -133,6 +137,23 @@ fn item(n: u64) -> v1::TranscriptItem {
     }
 }
 
+/// Row `ordinal` of the silent thread: a text, [`SILENT_RUN`] empty rows, then one page of texts.
+fn silent_item(ordinal: u64) -> v1::TranscriptItem {
+    let silent = (2..=SILENT_RUN + 1).contains(&ordinal);
+    v1::TranscriptItem {
+        r#ref: Some(reference("transcript", &format!("silent-{ordinal:06}"))),
+        thread_id: SILENT_THREAD.into(),
+        turn_id: "turn-1".into(),
+        ordinal,
+        body: Some(Body::Text(v1::TextSegment {
+            author_id: "agent-150".into(),
+            text: if silent { "" } else { "some words" }.into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
 fn open(dir: &Path) -> Arc<AkortDaemon> {
     AkortDaemon::open(DaemonConfig::new(dir).with_clock(Arc::new(ManualClock::new(at(10, 0)))))
         .expect("open daemon")
@@ -183,7 +204,11 @@ async fn build(rows: u64) -> Scratch {
 
     let mut sql = Connection::open(dir.0.join(DATABASE_FILE)).expect("open ledger");
     let tx = sql.transaction().expect("begin");
-    (0..rows).map(item).for_each(|item| seed(&tx, item));
+    let silent = (1..=1 + SILENT_RUN + u64::from(PAGE)).map(silent_item);
+    (0..rows)
+        .map(item)
+        .chain(silent)
+        .for_each(|item| seed(&tx, item));
     for batch in [LIVE_BATCH, DEAD_BATCH] {
         tx.execute(
             "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor, sealed_at_ms)
@@ -292,11 +317,23 @@ async fn measure(rows: u64) -> Vec<Row> {
         start: Some(v1::transcript_read_bounds::Start::Tail(PAGE)),
         ..Default::default()
     };
-    let target = TranscriptTarget::Thread(thread_name(0));
-    let (page, work) = on_reader(read_transcript_page(&daemon, &owner, target, bounds)).await;
-    table.push(("cross-read tail", work));
-    let page = page.expect("tail");
-    assert_eq!(page.rows[0].ordinal, hot_rows - u64::from(PAGE) + 1);
+    for (name, thread_id, oldest) in [
+        (
+            "cross-read tail",
+            thread_name(0),
+            hot_rows - u64::from(PAGE) + 1,
+        ),
+        (
+            "cross-read tail behind empty rows",
+            SILENT_THREAD.to_owned(),
+            SILENT_RUN + 2,
+        ),
+    ] {
+        let target = TranscriptTarget::Thread(thread_id);
+        let (page, work) = on_reader(read_transcript_page(&daemon, &owner, target, bounds)).await;
+        table.push((name, work));
+        assert_eq!(page.expect("tail").rows[0].ordinal, oldest);
+    }
 
     let decided = daemon.read_snapshot(
         |state, sql| {
@@ -382,16 +419,19 @@ const fn work(rows_visited: u64, rows_counted: u64, rows_decoded: u64) -> Work {
     }
 }
 
-/// Today's exact work with `rows` stored; only the cross-read tail still grows with the thread.
-fn expected(rows: u64) -> Vec<Row> {
+/// The exact work of every operation, whatever the number of rows stored.
+fn expected() -> Vec<Row> {
     let page = u64::from(PAGE);
-    let lookbehind = MAX_AGENT_BEARER_LEN as u64;
     vec![
         ("boot", work(0, 0, 0)),
         ("list newest page", work(page + 1, 0, page + 1)),
         ("list older page", work(page + 1, 0, page + 1)),
         ("markers of one thread", work(MARKERS, MARKERS, MARKERS)),
-        ("cross-read tail", work(rows / 2, 0, page + lookbehind)),
+        ("cross-read tail", work(page + 2, 0, page + 1)),
+        (
+            "cross-read tail behind empty rows",
+            work(page + 2 + SILENT_RUN, 0, page + 1 + SILENT_RUN),
+        ),
         ("import scope of one thread", work(2, 0, 0)),
         ("artifact link", work(1, 0, 1)),
         ("staged gc references", work(1, 0, 0)),
@@ -412,6 +452,6 @@ fn transcript_work_at_1k_and_100k_rows() {
         }
     }
     for (rows, table) in tables {
-        assert_eq!(table, expected(rows), "{rows} rows stored");
+        assert_eq!(table, expected(), "{rows} rows stored");
     }
 }

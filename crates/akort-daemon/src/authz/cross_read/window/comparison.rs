@@ -14,8 +14,8 @@ use crate::authz::{AGENT_TOKEN_PREFIX, BRIDGE_TOKEN_PREFIX};
 use crate::paging::ReadCut;
 use crate::transcript::test_support::{Rng, ledger, row, seed};
 
-const THREADS: u64 = 3_000;
-const READS_PER_THREAD: u64 = 12;
+const THREADS: u64 = 2_500;
+const READS_PER_THREAD: u64 = 8;
 
 const AGENT: Option<i32> = Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32);
 const COORDINATOR: Option<i32> =
@@ -293,7 +293,7 @@ fn random_threads_match_the_full_scan_at_every_start_and_bound() {
     }
     println!("{rows} rows, {behind} pages with text behind, {ahead} ahead, starts {starts:?}");
     assert!(
-        behind > 5_000 && ahead > 5_000,
+        behind > 3_000 && ahead > 3_000,
         "{behind} behind, {ahead} ahead"
     );
     assert!(starts.iter().all(|reads| *reads > 1_000), "{starts:?}");

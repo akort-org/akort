@@ -420,7 +420,6 @@ pub(super) fn select_by_full_scan(
     let mut stmt = sql.prepare_cached(
         "SELECT id, body FROM transcript_items WHERE thread_id = ?1 ORDER BY ordinal, id",
     )?;
-    stmt.reset_status(rusqlite::StatementStatus::VmStep);
 
     match bounds.start {
         Some(Start::Tail(tail)) => {
@@ -429,7 +428,6 @@ pub(super) fn select_by_full_scan(
             let mut rows = stmt.query([thread_id])?;
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
-                stats.rows_visited += 1;
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
@@ -494,7 +492,6 @@ pub(super) fn select_by_full_scan(
             let mut rows = stmt.query([thread_id])?;
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
-                stats.rows_visited += 1;
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
@@ -571,7 +568,6 @@ pub(super) fn select_by_full_scan(
             let mut rows = stmt.query([thread_id])?;
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
-                stats.rows_visited += 1;
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
@@ -625,7 +621,6 @@ pub(super) fn select_by_full_scan(
             page_blobs.sort_unstable_by_key(|k| k.key);
         }
     }
-    stats.scan_vm_steps = i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep));
     drop(stmt);
 
     let decode_blob =

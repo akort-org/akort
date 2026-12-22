@@ -14,6 +14,7 @@ use crate::import::ImportedThreadScope;
 pub(crate) mod backfill;
 mod derived;
 mod sql;
+pub(crate) mod window;
 mod write;
 
 use derived::{RefRole, author_import_scope, stored_ordinal};

@@ -41,8 +41,8 @@ use {
     crate::harness::pool::is_bearer_char,
     crate::state::ref_id,
     groups::{
-        RowClass, build_redaction_groups, classify_row, collect_adjacent_after,
-        collect_adjacent_before, group_needs_after, group_needs_before, parse_attempt_ref,
+        AdjacentKey, Grouping, Lookaround, RowClass, Side, classify_row, group_needs_after,
+        group_needs_before, group_rows, parse_attempt_ref,
     },
 };
 
@@ -634,6 +634,24 @@ fn redact_stream_ranges(stream: &str, rows: &[Range<usize>]) -> Vec<String> {
         .collect()
 }
 
+/// What a page edge's `anchor` gathers from the rows of `thread` outside `page`.
+#[cfg(test)]
+fn adjacent_text(
+    thread: &[&v1::TranscriptItem],
+    page: &Range<usize>,
+    side: Side,
+    anchor: &AdjacentKey,
+) -> String {
+    let mut around = Lookaround::new(side, anchor);
+    let mut ends =
+        |row: &&v1::TranscriptItem| around.visit(&classify_row(row), body_text(row)).is_break();
+    match side {
+        Side::Before => thread[..page.start].iter().rev().any(&mut ends),
+        Side::After => thread[page.end..].iter().any(&mut ends),
+    };
+    around.into_text()
+}
+
 /// The redacted text of each row in `page`, using provenance grouping so resumed attempt output
 /// segments remain linked across intervening non-attempt events while independent rows (system
 /// notices, owner messages, tools, markers, evidence, other turns/authors) never cross-redact.
@@ -646,17 +664,15 @@ fn redacted_texts(thread: &[&v1::TranscriptItem], page: Range<usize>) -> Vec<Str
         .iter()
         .map(|item| (*item).clone())
         .collect();
-    let before_owned: Vec<v1::TranscriptItem> = thread[..page.start]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let after_owned: Vec<v1::TranscriptItem> = thread[page.end..]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let (mut groups, attempt_groups) =
-        build_redaction_groups(&page_owned, &before_owned, &after_owned);
-    for meta in attempt_groups {
+    let Grouping {
+        mut groups,
+        attempts,
+        edges,
+    } = group_rows(&page_owned);
+    for (side, group, anchor) in &edges {
+        groups[*group].attach(*side, adjacent_text(thread, &page, *side, anchor));
+    }
+    for meta in attempts {
         let group = &mut groups[meta.group_idx];
         if meta.first_seq > 1 && group_needs_before(&page_owned, &group.members) {
             let mut pieces: Vec<&str> = Vec::new();
@@ -753,22 +769,12 @@ fn bearer_stream(
     if page.is_empty() {
         return (String::new(), Vec::new());
     }
-    let before_owned: Vec<v1::TranscriptItem> = thread[..page.start]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let after_owned: Vec<v1::TranscriptItem> = thread[page.end..]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let before = match classify_row(thread[page.start]) {
-        RowClass::Adjacent(ref key) => collect_adjacent_before(&before_owned, key),
+    let edge_text = |side, edge: usize| match classify_row(thread[edge]) {
+        RowClass::Adjacent(ref key) => adjacent_text(thread, &page, side, key),
         _ => String::new(),
     };
-    let after = match classify_row(thread[page.end - 1]) {
-        RowClass::Adjacent(ref key) => collect_adjacent_after(&after_owned, key),
-        _ => String::new(),
-    };
+    let before = edge_text(Side::Before, page.start);
+    let after = edge_text(Side::After, page.end - 1);
     let mut stream = before;
     let slice = &thread[page];
     let mut rows = Vec::with_capacity(slice.len());
@@ -792,7 +798,11 @@ fn bearer_stream(
 
 /// The free-text body of a row.
 fn body_text(item: &v1::TranscriptItem) -> &str {
-    match &item.body {
+    free_text(item.body.as_ref())
+}
+
+fn free_text(body: Option<&Body>) -> &str {
+    match body {
         Some(Body::Text(text)) => &text.text,
         Some(Body::Tool(tool)) => &tool.summary,
         Some(Body::Spawn(spawn)) => &spawn.title,

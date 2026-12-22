@@ -5,7 +5,7 @@ use akort_proto::v1::transcript_read_bounds::Start;
 use super::super::redact_window_groups;
 use super::select_transcript_window_sql_with_stats;
 use crate::harness::pool::TurnAttempt;
-use crate::harness::transcript::{Cursor as TranscriptCursor, Output, write_in_tx};
+use crate::harness::transcript::{Cursor as TranscriptCursor, Output, SEGMENT_BYTES, write_in_tx};
 use crate::state::DaemonState;
 
 fn insert_row(sql: &rusqlite::Connection, item: &v1::TranscriptItem) {
@@ -239,7 +239,6 @@ fn select_transcript_window_sql_bounds_decodes_and_attempt_lookups() {
             stats.attempt_lookups <= 2,
             "attempt lookaround should be O(1) PK lookups: {stats:?}"
         );
-        assert!(stats.scan_vm_steps > 0);
         let redacted = redact_window_groups(&win.rows, &win.groups);
         assert_eq!(redacted, ["[redacted] end"]);
         Ok(())
@@ -346,6 +345,59 @@ fn empty_row_from_different_speaker_separates_text_across_pages() {
         .expect("tail page at ordinal 3");
         let tail_got = redact_window_groups(&tail_win.rows, &tail_win.groups);
         assert_eq!(tail_got, ["independent-word"]);
+        Ok(())
+    })
+    .expect("detached")
+    .expect("ok");
+}
+
+#[test]
+fn the_output_writer_never_stores_an_empty_segment() {
+    let mut state = DaemonState::default();
+    let agent = v1::Agent {
+        r#ref: Some(v1::Ref {
+            id: "agent-w".into(),
+            ..Default::default()
+        }),
+        thread_id: "thread-w".into(),
+        ..Default::default()
+    };
+    state.tables.agents.insert("agent-w".into(), agent);
+    let attempt = TurnAttempt {
+        turn_id: "turn-w1".into(),
+        intent_key: "att-1".into(),
+        turn_generation: 1,
+    };
+    let text = |text: &str| Output::Text(text.into());
+    let tool = || Output::Tool {
+        key: "bash".into(),
+        summary: String::new(),
+    };
+    let full = "x".repeat(SEGMENT_BYTES);
+    let ticks = [
+        vec![text("")],
+        vec![text(""), tool(), text(""), tool()],
+        vec![text("a"), text("")],
+        vec![text(""), tool(), text("")],
+        vec![text(&full), text("")],
+        vec![text(&full), text(&full), tool(), text("")],
+        vec![text(""), text("end")],
+    ];
+    crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+        let mut cursor = TranscriptCursor::default();
+        for tick in &ticks {
+            (cursor, _) = write_in_tx(tx, "agent-w", &attempt, cursor, tick).expect("tick");
+        }
+        let rows = tx.transcripts().thread_range("thread-w", 0..=u64::MAX);
+        let lengths: Vec<Option<usize>> = (rows.expect("rows").iter())
+            .map(|row| match &row.body {
+                Some(Body::Text(segment)) => Some(segment.text.len()),
+                _ => None,
+            })
+            .collect();
+        assert!(!lengths.contains(&Some(0)), "{lengths:?}");
+        let texts = lengths.iter().flatten().count();
+        assert_eq!((lengths.len() - texts, texts), (4, 5), "{lengths:?}");
         Ok(())
     })
     .expect("detached")
