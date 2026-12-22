@@ -165,6 +165,25 @@ fn a_rule_changed_elsewhere_must_be_loaded_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_refused_rule_save_keeps_the_edited_values(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    seed_rules(&mut h);
+    type_keys(&mut h, ROLE, STRICT);
+    h.click("model-policy-refresh");
+    h.drive();
+    h.click("model-policy-require-toggle");
+    assert_eq!(values(&mut h), (false, Some(50)));
+    h.break_host();
+    h.click("model-policy-save");
+    h.drive();
+    let id = h.session.entity_id();
+    let (notice, error) = h.vcx.read(|cx| model_policy_editor_feedback(id, cx));
+    assert_eq!(notice, None);
+    assert!(error.is_some_and(|why| why.contains("was not saved")));
+    assert_eq!(values(&mut h), (false, Some(50)), "the edit is kept");
+}
+
+#[gpui::test]
 fn two_windows_keep_separate_rule_drafts(cx: &mut TestAppContext) {
     let mut first = Harness::open(cx, true);
     let mut second = Harness::open(cx, true);

@@ -168,6 +168,197 @@ fn an_open_draft_keeps_its_provider_when_the_registry_changes(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn edits_made_while_an_account_is_being_added_are_kept(cx: &mut TestAppContext) {
+    use v1::HarnessConnection::Connected;
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, RoutingTab::Pools);
+    register_only(&mut h, &[("claude", Connected)]);
+    h.click("pools-add-source");
+    fill_form(&mut h, "sent");
+    h.click("add-source-submit");
+    let endpoint = h
+        .session
+        .update(&mut h.vcx, |_, cx| add_source::text_input(3, cx));
+    endpoint.update(&mut h.vcx, |input, cx| {
+        input.set_text("https://second.example", cx);
+    });
+    h.drive();
+    assert_eq!(stored_provider(&h, "sent").as_deref(), Some("claude"));
+    assert_eq!(
+        typed(&mut h),
+        ["sent", "Team", "team@example.com", "https://second.example"]
+    );
+}
+
+const ROLE: &str = "implementer";
+
+/// Runs `look` on the open role's draft.
+fn role_draft<R>(h: &Harness, look: impl FnOnce(&PolicyDraft) -> R) -> R {
+    let st = ui_state().lock();
+    look(&st.role_drafts[&(h.session.entity_id(), ROLE.to_owned())])
+}
+
+/// What the host has stored for the role's quota switch.
+fn stored_quota_rule(h: &Harness) -> Option<bool> {
+    find_policy_for_role(&h.store.snapshot(), ROLE)
+        .and_then(|policy| policy.trigger.as_ref())
+        .map(|trigger| trigger.on_macro_quota)
+}
+
+fn revision(h: &Harness) -> Option<u64> {
+    role_policy_base(&h.store.snapshot(), ROLE).map(|(_, revision)| revision)
+}
+
+#[gpui::test]
+fn role_rules_stay_unsaved_until_the_host_accepts_them(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, RoutingTab::Roles);
+    let before = role_draft(&h, |d| d.on_macro_quota);
+    h.click("trig-macro");
+    h.click("chain-save");
+    assert!(role_draft(&h, |d| d.dirty), "sending is not saving");
+    h.drive();
+    assert_eq!(stored_quota_rule(&h), Some(!before));
+    role_draft(&h, |d| {
+        assert!(!d.dirty);
+        assert_eq!(d.on_macro_quota, !before);
+        assert_eq!(d.save, role_save::RoleSave::Idle);
+    });
+
+    h.click("trig-macro");
+    h.click("chain-save");
+    h.click("trig-model-err");
+    let model_error = role_draft(&h, |d| d.on_model_error);
+    h.drive();
+    assert_eq!(stored_quota_rule(&h), Some(before));
+    role_draft(&h, |d| {
+        assert!(d.dirty, "an edit made while saving is still unsaved");
+        assert_eq!(d.on_model_error, model_error);
+    });
+    assert!(!h.shows("chain-reload"), "our own save is not a conflict");
+    let saved = revision(&h);
+    h.click("chain-save");
+    h.drive();
+    assert!(revision(&h) > saved);
+    role_draft(&h, |d| assert!(!d.dirty));
+}
+
+#[gpui::test]
+fn a_refused_role_save_keeps_the_draft_and_shows_why(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, RoutingTab::Roles);
+    h.click("trig-macro");
+    h.click("chain-save");
+    h.drive();
+    let base = role_draft(&h, |d| d.base.clone());
+    assert!(base.is_some(), "the role has rules of its own now");
+
+    h.click("trig-macro");
+    let wanted = role_draft(&h, |d| d.on_macro_quota);
+    let mut elsewhere = find_policy_for_role(&h.store.snapshot(), ROLE)
+        .cloned()
+        .expect("saved rules");
+    if let Some(trigger) = elsewhere.trigger.as_mut() {
+        trigger.on_model_error = !trigger.on_model_error;
+    }
+    h.rt.block_on(h.store.set_fallback_policy(elsewhere, Vec::new()))
+        .expect("another window saves first");
+    h.click("chain-save");
+    assert!(matches!(
+        role_draft(&h, |d| d.save.clone()),
+        role_save::RoleSave::Sending { .. }
+    ));
+    h.drive();
+
+    role_draft(&h, |d| {
+        assert!(
+            matches!(&d.save, role_save::RoleSave::Failed(why) if why.contains("revision conflict")),
+            "{:?}",
+            d.save
+        );
+        assert!(d.dirty);
+        assert_eq!(d.on_macro_quota, wanted);
+        assert_eq!(d.base, base);
+    });
+    assert!(h.shows("role-save-error"));
+    assert!(h.shows("chain-reload"), "the newer rules can be loaded");
+
+    h.click("chain-reload");
+    role_draft(&h, |d| {
+        assert_eq!(d.on_macro_quota, !wanted, "the host's rules are shown");
+        assert!(d.base > base);
+    });
+    h.click("trig-macro");
+    h.click("chain-save");
+    h.drive();
+    assert_eq!(stored_quota_rule(&h), Some(wanted));
+}
+
+#[gpui::test]
+fn an_unanswered_role_save_keeps_the_draft(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, RoutingTab::Roles);
+    h.click("trig-macro");
+    let wanted = role_draft(&h, |d| d.on_macro_quota);
+    h.break_host();
+    h.click("chain-save");
+    h.drive();
+    role_draft(&h, |d| {
+        assert!(
+            matches!(d.save, role_save::RoleSave::Failed(_)),
+            "{:?}",
+            d.save
+        );
+        assert!(d.dirty);
+        assert_eq!(d.on_macro_quota, wanted);
+    });
+    assert!(h.shows("role-save-error"));
+
+    h.restore_host();
+    h.click("chain-save");
+    h.drive();
+    assert_eq!(stored_quota_rule(&h), Some(wanted), "saving again works");
+}
+
+#[test]
+fn a_saved_role_that_could_not_be_read_back_waits_instead_of_reverting() {
+    let old = Some(("policy-role-implementer".to_owned(), 1));
+    let saved = Some(("policy-role-implementer".to_owned(), 2));
+    let accepted = |edits| PolicyDraft {
+        base: old.clone(),
+        dirty: true,
+        edits,
+        save: role_save::RoleSave::Accepted {
+            edits: 1,
+            saved: saved.clone(),
+            unread: true,
+        },
+        ..PolicyDraft::default()
+    };
+    let mut waiting = PolicyDraft {
+        dirty: false,
+        ..accepted(1)
+    };
+    waiting.settle(&old);
+    assert!(waiting.save_wait().is_some());
+    assert!(!waiting.needs_hydrate(&old), "old rules never replace it");
+    waiting.settle(&saved);
+    assert!(waiting.needs_hydrate(&saved));
+
+    let mut edited = accepted(2);
+    edited.settle(&saved);
+    assert_eq!(edited.base, saved, "newer edits continue on our own save");
+    let theirs = Some(("policy-role-implementer".to_owned(), 3));
+    let mut overtaken = accepted(2);
+    overtaken.settle(&theirs);
+    assert!(overtaken.outdated(&theirs));
+}
+
+#[gpui::test]
 fn choosing_another_provider_drops_what_belonged_to_the_first(cx: &mut TestAppContext) {
     use v1::HarnessConnection::Connected;
     let _ui = fresh_ui();

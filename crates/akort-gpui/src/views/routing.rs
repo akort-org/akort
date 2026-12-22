@@ -11,6 +11,7 @@ mod pools;
 mod providers;
 mod registry;
 mod role_chain;
+mod role_save;
 mod roles;
 #[cfg(test)]
 mod safety_tests;
@@ -192,6 +193,9 @@ struct PolicyDraft {
     entries_loaded_revision: Option<u64>,
     dirty: bool,
     chain_dirty: bool,
+    /// Counts edits, so a finished save can tell whether the draft moved on.
+    edits: u64,
+    save: role_save::RoleSave,
     primary_in_chain: bool,
     chain: Vec<ChainDraft>,
     on_macro_quota: bool,
@@ -208,6 +212,8 @@ impl Default for PolicyDraft {
             entries_loaded_revision: None,
             dirty: false,
             chain_dirty: false,
+            edits: 0,
+            save: role_save::RoleSave::Idle,
             primary_in_chain: true,
             chain: Vec::new(),
             on_macro_quota: true,
@@ -1563,12 +1569,12 @@ pub fn submit_add_account_source(
                                         st.add_source_submissions.entry(session_id).or_default();
                                     entry.state = AddSourceSubmissionState::Succeeded {
                                         source_id: source_id.clone(),
-                                        harness_key: harness_key.clone(),
+                                        harness_key,
                                         kind,
                                         message: format!("Added source {source_id}."),
                                     };
                                 }
-                                add_source::clear_sent_draft(&harness_key, &source_id, cx);
+                                add_source::clear_sent_draft(&draft, cx);
                                 session.refresh_account_sources(cx);
                             }
                             ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
@@ -2112,8 +2118,7 @@ fn try_add_fallback_entry(
         return false;
     };
     draft.chain.push(candidate);
-    draft.dirty = true;
-    draft.chain_dirty = true;
+    draft.mark_chain_edited();
     true
 }
 
@@ -2127,8 +2132,7 @@ fn try_move_fallback_up(
         return false;
     }
     draft.chain.swap(idx, idx - 1);
-    draft.dirty = true;
-    draft.chain_dirty = true;
+    draft.mark_chain_edited();
     true
 }
 
@@ -2142,8 +2146,7 @@ fn try_move_fallback_down(
         return false;
     }
     draft.chain.swap(idx, idx + 1);
-    draft.dirty = true;
-    draft.chain_dirty = true;
+    draft.mark_chain_edited();
     true
 }
 
@@ -2160,8 +2163,7 @@ fn try_remove_fallback_entry(
         return false;
     }
     draft.chain.remove(idx);
-    draft.dirty = true;
-    draft.chain_dirty = true;
+    draft.mark_chain_edited();
     true
 }
 

@@ -43,7 +43,7 @@ pub(super) fn render_role_header(
         };
         components::disabled_cta("chain-add-loading", "Add route", reason).into_any_element()
     };
-    let outdated = draft.base != role_policy_base(snapshot, role_key);
+    let outdated = draft.outdated(&role_policy_base(snapshot, role_key));
     let reload = outdated.then(|| {
         let key = role_key.to_owned();
         components::secondary_button("chain-reload", "Discard my changes")
@@ -56,28 +56,13 @@ pub(super) fn render_role_header(
     });
     let save = if outdated {
         components::disabled_cta("chain-save", "Save", ROLE_RULES_CHANGED).into_any_element()
+    } else if let Some(reason) = draft.save_wait() {
+        components::disabled_cta("chain-save", "Save", reason).into_any_element()
     } else if saveable {
         let (name, key) = (role.to_owned(), role_key.to_owned());
         components::primary_button("chain-save", "Save")
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let base = role_policy_base(&s.snapshot, &key);
-                let current = {
-                    let mut st = ui_state().lock();
-                    let d = st
-                        .role_drafts
-                        .entry((cx.entity_id(), key.clone()))
-                        .or_default();
-                    if d.base != base {
-                        cx.notify();
-                        return;
-                    }
-                    let snap = d.clone();
-                    d.dirty = false;
-                    d.chain_dirty = false;
-                    snap
-                };
-                let (policy, entries) = build_fallback_policy_save(&s.snapshot, &name, &current);
-                s.set_fallback_policy(policy, entries, cx);
+                role_save::save_role(s, &name, &key, cx);
             }))
             .into_any_element()
     } else {
@@ -86,6 +71,8 @@ pub(super) fn render_role_header(
     };
     let detail = if outdated {
         ROLE_RULES_CHANGED
+    } else if let Some(waiting) = draft.save_wait() {
+        waiting
     } else if draft.dirty || draft.chain_dirty {
         "Unsaved changes"
     } else if policy.is_some() {

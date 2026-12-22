@@ -36,6 +36,7 @@ pub(super) fn render_roles(
         .child(role_chain::render_role_header(
             session, &role, &role_key, &draft, fetching, bump, cx,
         ))
+        .children(role_save::render_outcome(&draft, &role_key, bump, cx))
         .child(role_chain::render_chain_card(
             session, &role_key, &draft, fetching, bump, cx,
         ))
@@ -90,9 +91,12 @@ fn hydrated_draft(
         .cloned();
     let base = role_policy_base(snapshot, role_key);
     let draft_key = (session_id, role_key.to_owned());
-    let needs_hydrate = match st.role_drafts.get(&draft_key) {
+    let needs_hydrate = match st.role_drafts.get_mut(&draft_key) {
         None => true,
-        Some(d) => !d.dirty && (base.is_none() || d.base != base),
+        Some(d) => {
+            d.settle(&base);
+            d.needs_hydrate(&base)
+        }
     };
     if needs_hydrate {
         st.role_drafts.insert(
@@ -154,7 +158,7 @@ fn on_click_edit(
             .entry((cx.entity_id(), role_key.clone()))
             .or_default();
         edit(draft);
-        draft.dirty = true;
+        draft.mark_edited();
         cx.notify();
     }))
 }
@@ -172,7 +176,7 @@ fn render_triggers(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let quota = on_click_edit(
-        switch("trig-macro", draft.on_macro_quota),
+        switch("trig-macro", draft.on_macro_quota).debug_selector(|| "trig-macro".to_owned()),
         role_key,
         |d| d.on_macro_quota = !d.on_macro_quota,
         cx,
@@ -188,7 +192,8 @@ fn render_triggers(
         cx,
     );
     let model_error = on_click_edit(
-        switch("trig-model-err", draft.on_model_error),
+        switch("trig-model-err", draft.on_model_error)
+            .debug_selector(|| "trig-model-err".to_owned()),
         role_key,
         |d| d.on_model_error = !d.on_model_error,
         cx,
