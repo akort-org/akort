@@ -101,19 +101,19 @@ fn an_account_is_added_to_the_provider_on_screen(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
     show(&mut h, RoutingTab::Pools);
-    register_only(
-        &mut h,
-        &[
-            ("claude", v1::HarnessConnection::Connected),
-            ("opencode", v1::HarnessConnection::Connected),
-        ],
-    );
+    let providers = [
+        ("claude", v1::HarnessConnection::Connected),
+        ("opencode", v1::HarnessConnection::Connected),
+    ];
+    register_only(&mut h, &providers);
     assert_eq!(ui_state().lock().selected_harness, "codex");
     h.click("unified-sources-add-local-cli");
     assert!(matches!(
         local_login_state(h.session.entity_id()),
         LocalLoginUiState::Launching { target_label, .. } if target_label == "claude"
     ));
+    // The login shows as pending at once, which publishes the store's own registry over the edited one.
+    register_only(&mut h, &providers);
     h.click("pools-add-source");
     use_kind(&mut h, v1::AccountSourceKind::Local);
     h.click("add-source-cli-login");
