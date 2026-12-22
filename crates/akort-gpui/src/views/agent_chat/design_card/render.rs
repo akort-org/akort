@@ -9,8 +9,9 @@ use gpui::{
 };
 
 use crate::components;
+use crate::components::Tone;
 use crate::session::{AgentTarget, DesktopSession};
-use crate::theme::{self, AgentState};
+use crate::theme::{self, radius};
 use crate::v1::{self, Attachment, TranscriptItem};
 use crate::views::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSource};
 use crate::views::details;
@@ -22,7 +23,7 @@ use super::{
 };
 
 const MAX_INLINE_SOURCE_PREVIEW_CHARS: usize = 4_000;
-const CARD_MAX_WIDTH: f32 = 520.0;
+const CARD_MAX_WIDTH: f32 = 760.0;
 const PREVIEW_MAX_HEIGHT: f32 = 260.0;
 
 fn hrow(gap: f32) -> Div {
@@ -37,75 +38,61 @@ fn card_button(
     id: String,
     glyph: Option<&'static str>,
     label: &'static str,
-    accent: bool,
     bump: f32,
 ) -> Stateful<Div> {
     let debug_id = id.clone();
-    let (b, hb, tc, ic) = if accent {
-        (
-            theme::ACCENT.alpha(0.45),
-            theme::ACCENT.hsla(),
-            theme::ACCENT,
-            theme::ACCENT,
-        )
-    } else {
-        (
-            theme::LINE.hsla(),
-            theme::ACCENT.alpha(0.5),
-            theme::INK,
-            theme::MUTED,
-        )
-    };
-    hrow(4.0)
+    hrow(5.0)
         .id(SharedString::from(id))
         .debug_selector(move || debug_id.clone())
+        .flex_none()
         .h(px(24.0))
-        .px(px(8.0))
-        .rounded(px(5.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(b)
-        .hover(move |s| s.bg(theme::RAISED).border_color(hb))
+        .px(px(6.0))
+        .rounded(px(radius::BTN))
+        .hover(|s| s.bg(theme::RAISED).text_color(theme::INK))
         .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(tc)
+        .text_color(theme::MUTED)
         .cursor_pointer()
-        .children(glyph.map(|g| components::icon(g, 11.0, ic)))
+        .children(glyph.map(|g| components::icon(g, 12.0, theme::TERTIARY)))
         .child(label)
 }
 
-fn status_badge(status: &AkDesignCardStatus, bump: f32) -> Div {
-    let (wcol, rcol, pcol) = (
-        AgentState::NeedsYou.color(),
-        theme::DANGER,
-        AgentState::Running.color(),
-    );
-    let (label, fill, col) = match status {
-        AkDesignCardStatus::Loading { .. } => (
-            "RENDERING".into(),
-            theme::STATUS_BLUE,
-            AgentState::Waiting.color(),
-        ),
-        AkDesignCardStatus::Unavailable { .. } => ("UNAVAILABLE".into(), theme::STATUS_WARN, wcol),
-        AkDesignCardStatus::Error { .. } => ("ERROR".into(), theme::STATUS_RED, rcol),
+fn counted(count: u32, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn status_label(status: &AkDesignCardStatus) -> (String, Tone) {
+    match status {
+        AkDesignCardStatus::Loading { .. } => ("Rendering".into(), Tone::Info),
+        AkDesignCardStatus::Unavailable { .. } => ("Unavailable".into(), Tone::Warn),
+        AkDesignCardStatus::Error { .. } => ("Failed".into(), Tone::Danger),
         AkDesignCardStatus::Ready { response: r, .. } => {
-            match (r.error_count, r.warning_count, r.check_passed) {
-                (e, _, _) if e > 0 => (format!("{e} ERR"), theme::STATUS_RED, rcol),
-                (_, 0, false) => ("FAIL".into(), theme::STATUS_RED, rcol),
-                (_, w, _) if w > 0 => (format!("{w} WARN"), theme::STATUS_WARN, wcol),
-                _ => ("PASS".into(), theme::STATUS_POSITIVE, pcol),
+            let overlaps = r
+                .diagnostics
+                .iter()
+                .filter(|d| d.rule.contains("overlap"))
+                .count();
+            if r.error_count > 0 {
+                (counted(r.error_count, "error", "errors"), Tone::Danger)
+            } else if r.warning_count > 0 {
+                let label = if overlaps > 0 {
+                    counted(overlaps as u32, "overlap", "overlaps")
+                } else {
+                    counted(r.warning_count, "warning", "warnings")
+                };
+                (label, Tone::Warn)
+            } else if !r.check_passed {
+                ("Check failed".into(), Tone::Danger)
+            } else {
+                ("0 errors".into(), Tone::Positive)
             }
         }
-    };
-    hrow(0.0)
-        .h(px(20.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
-        .bg(fill)
-        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .text_color(col)
-        .font_weight(FontWeight::MEDIUM)
-        .child(label)
+    }
+}
+
+fn status_pill(status: &AkDesignCardStatus) -> Div {
+    let (label, tone) = status_label(status);
+    components::state_pill(label, tone.fg(), tone.fill())
 }
 
 enum RetryAction {
@@ -223,7 +210,7 @@ fn render_card_shell(
         _ => shell.title_fallback.clone(),
     };
 
-    let mut controls = hrow(6.0);
+    let mut controls = hrow(2.0).flex_none();
     if shell.raw_source.is_some() {
         let (k, ent) = (shell.card_key.clone(), session_entity.clone());
         let lbl = if view_mode == AkDesignCardViewMode::Source {
@@ -232,17 +219,12 @@ fn render_card_shell(
             "Source"
         };
         controls = controls.child(
-            card_button(
-                format!("akd-toggle-{k}"),
-                Some("file-text"),
-                lbl,
-                false,
-                bump,
-            )
-            .on_click(move |_: &ClickEvent, _, cx| {
-                toggle_card_view_mode(&k, cx);
-                ent.update(cx, |_, cx| cx.notify());
-            }),
+            card_button(format!("akd-toggle-{k}"), Some("file-text"), lbl, bump).on_click(
+                move |_: &ClickEvent, _, cx| {
+                    toggle_card_view_mode(&k, cx);
+                    ent.update(cx, |_, cx| cx.notify());
+                },
+            ),
         );
     }
     if let Some(refresh_src @ AkDesignSource::WorkspaceFile { .. }) = shell.open_target.as_ref()
@@ -259,7 +241,6 @@ fn render_card_shell(
                 format!("akd-refresh-{}", shell.card_key),
                 Some("rotate-cw"),
                 "Refresh",
-                false,
                 bump,
             )
             .on_click(move |_: &ClickEvent, _, cx| {
@@ -276,49 +257,42 @@ fn render_card_shell(
             format!("akd-open-{}", shell.card_key),
             shell.scoped_target.clone(),
         );
-        controls = controls.child(
-            card_button(
-                id,
-                Some("drafting-compass"),
-                "Open in Design Inspector",
-                true,
-                bump,
-            )
-            .on_click(move |_: &ClickEvent, _, cx| {
+        controls = controls.child(card_button(id, None, "Open canvas", bump).on_click(
+            move |_: &ClickEvent, _, cx| {
                 let src = open_source.clone();
                 let tgt = open_target_scope.clone();
                 ent.update(cx, |s, cx| {
                     details::open_design_inspector_akdesign_with_target(s, src, Some(tgt), cx)
                 });
-            }),
-        );
+            },
+        ));
     }
 
     let pill_id = format!("akd-pill-{}-{}", shell.card_key, shell.pill_label);
     let header = hrow(8.0)
         .w_full()
         .justify_between()
-        .px(px(10.0))
-        .py(px(7.0))
-        .bg(theme::RAISED)
-        .border_b_1()
-        .border_color(theme::LINE)
         .child(
-            hrow(6.0)
+            hrow(8.0)
+                .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(components::icon("layers", 13.0, theme::ACCENT))
+                .child(components::icon("layers", 14.0, theme::MUTED))
                 .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::INK, title)
-                        .font_weight(FontWeight::SEMIBOLD)
+                    components::title(theme::size::NODE_TITLE + bump, title)
+                        .min_w_0()
                         .truncate(),
                 )
                 .child(
-                    components::pill_chip(shell.pill_label, true)
-                        .h(px(20.0))
-                        .debug_selector(move || pill_id.clone()),
+                    components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        shell.pill_label,
+                    )
+                    .flex_none()
+                    .debug_selector(move || pill_id.clone()),
                 )
-                .child(status_badge(&shell.status, bump)),
+                .child(status_pill(&shell.status)),
         )
         .child(controls);
     let card_id = format!("akd-card-{}", shell.card_key);
@@ -334,7 +308,6 @@ fn render_card_shell(
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
-                .bg(theme::NAV)
                 .font_family(theme::FONT_MONO)
                 .text_size(px(12.0 + bump))
                 .line_height(px(18.0 + bump))
@@ -344,16 +317,14 @@ fn render_card_shell(
         }
         _ => render_preview_body(session_entity, shell),
     };
-    vbox()
+    components::card()
         .id(SharedString::from(card_id))
+        .w_full()
         .max_w(px(CARD_MAX_WIDTH))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::LINE)
-        .overflow_hidden()
+        .gap(px(10.0))
+        .p(px(14.0))
         .child(header)
-        .child(body)
+        .child(components::sub_card().w_full().child(body))
         .into_any_element()
 }
 
@@ -369,7 +340,6 @@ fn render_preview_body(
             .w_full()
             .px(px(12.0))
             .py(px(18.0))
-            .bg(theme::NAV)
             .child(components::icon("scan-eye", 13.0, theme::MUTED))
             .child(meta(format!("Rendering {} preview…", shell.pill_label)))
             .into_any_element(),
@@ -383,7 +353,7 @@ fn render_preview_body(
                     .max_w_full()
                     .max_h(px(PREVIEW_MAX_HEIGHT))
                     .object_fit(ObjectFit::Contain)
-                    .rounded(px(4.0));
+                    .rounded(px(radius::CHIP));
                 hrow(0.0).w_full().p(px(10.0)).justify_center().child(pic)
             } else {
                 let fallback = "Rendered without PNG image preview".to_owned();
@@ -395,7 +365,7 @@ fn render_preview_body(
             let diag = if response.diagnostics.is_empty() {
                 String::new()
             } else {
-                format!(" · {} diag", response.diagnostics.len())
+                format!(" · {} notes", response.diagnostics.len())
             };
             let footer = format!("{}×{} px{cached}{diag}", response.width, response.height);
             let foot = div()
@@ -403,14 +373,9 @@ fn render_preview_body(
                 .px(px(10.0))
                 .py(px(5.0))
                 .border_t_1()
-                .border_color(theme::LINE)
-                .bg(theme::PANEL)
+                .border_color(theme::HAIRLINE)
                 .child(meta(footer));
-            vbox()
-                .bg(theme::NAV)
-                .child(main)
-                .child(foot)
-                .into_any_element()
+            vbox().child(main).child(foot).into_any_element()
         }
         AkDesignCardStatus::Unavailable { reason }
         | AkDesignCardStatus::Error { message: reason } => {
@@ -419,10 +384,8 @@ fn render_preview_body(
                 .min_w_0()
                 .child(components::icon("info", 13.0, theme::MUTED))
                 .child(meta(reason.clone()));
-            let btn = card_button(format!("akd-retry-{card_key}"), None, "Retry", false, bump)
-                .h(px(22.0))
-                .rounded(px(4.0))
-                .on_click(move |_: &ClickEvent, _, cx| match &retry {
+            let btn = card_button(format!("akd-retry-{card_key}"), None, "Retry", bump).on_click(
+                move |_: &ClickEvent, _, cx| match &retry {
                     RetryAction::Source(scope, tgt, src) => {
                         let (scope, tgt, src) = (scope.clone(), (**tgt).clone(), src.clone());
                         retry_entity.update(cx, |s, cx| {
@@ -436,13 +399,13 @@ fn render_preview_body(
                             cx.notify();
                         });
                     }
-                });
+                },
+            );
             hrow(8.0)
                 .w_full()
                 .justify_between()
                 .px(px(12.0))
                 .py(px(10.0))
-                .bg(theme::NAV)
                 .child(info)
                 .child(btn)
                 .into_any_element()

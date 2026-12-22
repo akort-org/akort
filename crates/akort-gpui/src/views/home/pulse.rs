@@ -13,7 +13,7 @@ use crate::components;
 use crate::session::{DesktopSession, sorted_account_sources};
 use crate::theme;
 use crate::v1;
-use crate::views::agent_chat::harness_display;
+use crate::views::agent_chat::header::harness_display;
 use crate::views::routing::build_unified_account_row;
 
 use super::row;

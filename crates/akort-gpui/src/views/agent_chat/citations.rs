@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::components;
 use crate::text_input::{TextInput, TextInputConfig, clamp_utf8_boundary};
-use crate::theme::{self, Token};
+use crate::theme::{self, Token, radius};
 use crate::v1;
 
 const HIGHLIGHT_DURATION: Duration = Duration::from_secs(2);
@@ -267,15 +267,6 @@ fn txt(color: Token, s: impl Into<SharedString>) -> Div {
     components::text(theme::size::CHROME_SMALL, color, s)
 }
 
-fn badge(id: &str) -> Div {
-    components::mono(theme::size::MONO_COUNTER, theme::ACCENT, format!("[{id}]"))
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .bg(theme::STATUS_PURPLE)
-        .flex_none()
-}
-
 fn vcol(gap: f32) -> Div {
     div().flex().flex_col().gap(px(gap))
 }
@@ -286,10 +277,10 @@ fn hrow(gap: f32) -> Div {
 
 fn card(left: impl IntoElement, right: impl IntoElement, body: impl IntoElement) -> Div {
     vcol(4.0)
-        .px(px(8.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
-        .bg(theme::RAISED)
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(radius::INPUT))
+        .bg(theme::NAV)
         .border_1()
         .border_color(theme::CARD_EDGE)
         .child(hrow(6.0).justify_between().child(left).child(right))
@@ -344,25 +335,20 @@ pub fn render_composer_citation_strip_for_app(thread_id: &str, cx: &mut App) -> 
         return None;
     }
     let chips: Vec<_> = (0..n).map(|i| ensure_input(thread_id, i, cx)).collect();
-    let mut strip = vcol(6.0)
-        .w_full()
-        .px(px(10.0))
-        .py(px(6.0))
-        .border_b_1()
-        .border_color(theme::HAIRLINE);
+    let mut strip = vcol(6.0).w_full();
     for (cid, quoted, input) in chips {
         let (tid, rm_id) = (thread_id.to_owned(), cid.clone());
         let snip = format!("“{}”", truncate_snippet(&quoted, CHIP_SNIPPET_CHARS));
         let title = hrow(6.0)
             .min_w_0()
             .flex_1()
-            .child(badge(&cid))
+            .child(components::icon("quote", 12.0, theme::WAITING_DOT))
             .child(txt(theme::MUTED, snip).truncate());
         let rm = hrow(0.0)
             .id(eid("citation-rm", thread_id, &cid))
             .justify_center()
             .size(px(18.0))
-            .rounded(px(4.0))
+            .rounded(px(radius::CHIP))
             .cursor_pointer()
             .hover(|s| s.bg(theme::SURFACE_ACTIVE))
             .on_click(move |_, w, cx| {
@@ -377,7 +363,7 @@ pub fn render_composer_citation_strip_for_app(thread_id: &str, cx: &mut App) -> 
             .w_full()
             .px(px(7.0))
             .py(px(3.0))
-            .rounded(px(6.0))
+            .rounded(px(radius::BTN))
             .bg(theme::PANEL)
             .border_1()
             .border_color(theme::LINE)
@@ -422,7 +408,8 @@ pub fn render_message_citations(
                 w.refresh();
             })
             .child(components::icon(chevron, 11.0, theme::TERTIARY))
-            .child(badge(&c.id));
+            .child(components::icon("quote", 12.0, theme::WAITING_DOT))
+            .child(txt(theme::MUTED, "Quote"));
         let jump = components::pill_chip("Jump to source", false)
             .id(eid("citation-jump", item_id, &c.id))
             .h(px(20.0))
@@ -437,11 +424,11 @@ pub fn render_message_citations(
                 schedule_highlight_expiry_refresh(cx);
                 w.refresh();
             })
-            .child(components::icon("arrow-up-right", 11.0, theme::ACCENT));
+            .child(components::icon("arrow-up-right", 11.0, theme::MUTED));
         let quote = div()
             .pl(px(8.0))
             .border_l(px(2.0))
-            .border_color(theme::ACCENT.alpha(0.6))
+            .border_color(theme::HOVER_EDGE)
             .child(txt(theme::MUTED, body));
         let mut el = card(toggle, jump, quote);
         if !c.comment.trim().is_empty() {

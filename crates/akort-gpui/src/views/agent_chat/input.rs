@@ -1,5 +1,13 @@
 //! Editable per-window, per-agent multi-line composer for inline and detached agent chat surfaces.
 
+pub(super) mod staged;
+mod view;
+
+pub(crate) use staged::render_staged_handoff_pill;
+use staged::render_staged_strip;
+pub(super) use view::ROOMY_PANEL_W;
+pub(crate) use view::render_composer;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -7,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EntityId, ExternalPaths,
-    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
+    AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EntityId, ExternalPaths, Global,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
 };
 
@@ -21,12 +29,12 @@ use crate::session::{
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme;
 use crate::v1;
-use crate::views::shortcuts::{self, is_primary_mod};
+use crate::views::shortcuts::is_primary_mod;
 
 use super::decode::{
     self, DecodeError, MAX_IMAGE_BYTES, SupportedImageFormat, max_bytes_for_format,
 };
-use super::{StopButtonSpec, citations, delivery, links, stop_spec_for_session};
+use super::{StopButtonSpec, citations, delivery, draft_quotes, links, stop_spec_for_session};
 
 pub const MAX_STAGED_ATTACHMENTS: usize = 8;
 const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
@@ -218,7 +226,8 @@ impl StagedComposerAttachment {
         presentation: AgentPresentation,
         cx: &mut Context<DesktopSession>,
     ) {
-        Self::submit_for_target_with_mode(session, target, text, presentation, None, cx);
+        let mode = selected_delivery_mode(session, target, presentation, cx);
+        Self::submit_for_target_with_mode(session, target, text, presentation, mode, cx);
     }
 
     fn submit_for_target_with_mode(
@@ -226,7 +235,7 @@ impl StagedComposerAttachment {
         target: &AgentTarget,
         text: &str,
         presentation: AgentPresentation,
-        forced_mode: Option<v1::SendDeliveryMode>,
+        mode: v1::SendDeliveryMode,
         cx: &mut Context<DesktopSession>,
     ) {
         let trimmed = text.trim().to_owned();
@@ -237,9 +246,6 @@ impl StagedComposerAttachment {
         } else {
             text.to_owned()
         };
-        let is_running = session.is_thread_running(&thread_id);
-        let mode = forced_mode
-            .unwrap_or_else(|| delivery::effective_delivery_mode(&thread_id, is_running, cx));
         let (send_body, fresh_context) = match delivery::parse_slash_command(&trimmed) {
             Some(delivery::ComposerSlashCommand::ClearOnly) => {
                 if mode == v1::SendDeliveryMode::Steer {
@@ -268,7 +274,7 @@ impl StagedComposerAttachment {
             None => (trimmed.clone(), false),
         };
         let staged = staged_attachments(&thread_id, cx);
-        if forced_mode == Some(v1::SendDeliveryMode::Steer) && !staged.is_empty() {
+        if mode == v1::SendDeliveryMode::Steer && !staged.is_empty() {
             session.push_info_toast(
                 "Steer doesn't support attachments — use Send or remove staged attachments",
                 None,
@@ -568,10 +574,39 @@ impl StagedComposerAttachment {
             target,
             text,
             AgentPresentation::Inline,
-            Some(mode),
+            mode,
             cx,
         );
     }
+}
+
+/// A context-menu "steer" request aimed at this thread's active turn; idle threads just send.
+pub(super) fn steer_is_armed(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    presentation: AgentPresentation,
+) -> bool {
+    presentation == AgentPresentation::Inline
+        && session.inline_steer_armed
+        && session
+            .inline_agent
+            .as_ref()
+            .is_some_and(|inline| inline.thread_id == target.thread_id)
+        && session.is_thread_running(&target.thread_id)
+}
+
+/// The mode the composer shows and that Send and Enter both perform.
+pub(super) fn selected_delivery_mode(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    presentation: AgentPresentation,
+    cx: &App,
+) -> v1::SendDeliveryMode {
+    if steer_is_armed(session, target, presentation) {
+        return session.steer_delivery_mode();
+    }
+    let is_running = session.is_thread_running(&target.thread_id);
+    delivery::effective_delivery_mode(&target.thread_id, is_running, cx)
 }
 
 enum UploadApplyResult {
@@ -903,187 +938,6 @@ pub fn clear_staged_attachments(thread_id: &str, cx: &mut App) {
         .remove(thread_id);
 }
 
-fn format_staged_byte_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn render_staged_chip(
-    target: &AgentTarget,
-    attachment: &StagedComposerAttachment,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let thread_for_remove = target.thread_id.clone();
-    let id_for_remove = attachment.id.clone();
-    let (tooltip_text, border_color, badge_bg, badge_fg, icon_color) =
-        match &attachment.upload_state {
-            AttachmentUploadState::Pending => (
-                "Queued for upload to daemon".to_owned(),
-                theme::CARD_EDGE.alpha(1.0),
-                theme::PANEL.alpha(1.0),
-                theme::MUTED,
-                theme::MUTED,
-            ),
-            AttachmentUploadState::Uploading => (
-                "Uploading attachment to daemon…".to_owned(),
-                theme::ACCENT.alpha(0.5),
-                theme::STATUS_PURPLE.alpha(1.0),
-                theme::ACCENT,
-                theme::ACCENT,
-            ),
-            AttachmentUploadState::Uploaded { .. } => (
-                "Uploaded — will be attached when you send".to_owned(),
-                theme::CARD_EDGE.alpha(1.0),
-                theme::PANEL.alpha(1.0),
-                theme::ACCENT,
-                theme::ACCENT,
-            ),
-            AttachmentUploadState::Failed(error) => (
-                format!("Upload failed: {error} — click Retry"),
-                theme::DANGER.alpha(0.65),
-                theme::DANGER.alpha(0.18),
-                theme::DANGER,
-                theme::DANGER,
-            ),
-        };
-    let status_badge = {
-        let label = attachment.upload_status_label();
-        let base = div()
-            .id(SharedString::from(format!(
-                "staged-attachment-status-{}",
-                attachment.id
-            )))
-            .flex_none()
-            .h(px(16.0))
-            .px(px(5.0))
-            .flex()
-            .items_center()
-            .rounded(px(4.0))
-            .bg(badge_bg)
-            .child(components::text(
-                theme::size::TRAY_LABEL + bump - 1.0,
-                badge_fg,
-                label,
-            ));
-        if attachment.is_failed() {
-            let retry_target = target.clone();
-            let retry_id = attachment.id.clone();
-            base.cursor_pointer()
-                .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-                    StagedComposerAttachment::retry_failed_upload(
-                        session,
-                        &retry_target,
-                        &retry_id,
-                        cx,
-                    );
-                }))
-                .into_any_element()
-        } else {
-            base.into_any_element()
-        }
-    };
-    div()
-        .id(SharedString::from(format!(
-            "staged-attachment-{}",
-            attachment.id
-        )))
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .max_w(px(280.0))
-        .min_w_0()
-        .h(px(26.0))
-        .pl(px(7.0))
-        .pr(px(4.0))
-        .rounded(px(6.0))
-        .bg(theme::RAISED)
-        .border_1()
-        .border_color(border_color)
-        .tooltip(components::text_tooltip(tooltip_text))
-        .child(components::icon("paperclip", 12.0, icon_color))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    components::text(
-                        theme::size::TRAY_LABEL + bump,
-                        theme::INK,
-                        attachment.name.clone(),
-                    )
-                    .min_w_0()
-                    .truncate(),
-                )
-                .child(
-                    components::mono(
-                        theme::size::MONO_COUNTER + bump - 1.0,
-                        theme::MUTED,
-                        format!(
-                            "{} · {}×{} · {}",
-                            attachment.format.label(),
-                            attachment.width,
-                            attachment.height,
-                            format_staged_byte_size(attachment.byte_size)
-                        ),
-                    )
-                    .min_w_0()
-                    .truncate(),
-                ),
-        )
-        .child(status_badge)
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "staged-attachment-remove-{}",
-                    attachment.id
-                )))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(18.0))
-                .rounded(px(4.0))
-                .hover(|s| s.bg(theme::PANEL))
-                .cursor_pointer()
-                .child(components::icon("x", 11.0, theme::MUTED))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    remove_staged_attachment(&thread_for_remove, &id_for_remove, cx);
-                    cx.notify();
-                })),
-        )
-        .into_any_element()
-}
-
-fn render_staged_strip(
-    target: &AgentTarget,
-    entries: &[StagedComposerAttachment],
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .w_full()
-        .min_w_0();
-    for entry in entries {
-        row = row.child(render_staged_chip(target, entry, bump, cx));
-    }
-    row.into_any_element()
-}
-
 pub(crate) fn composer_stop_spec(session: &DesktopSession, agent_id: &str) -> StopButtonSpec {
     stop_spec_for_session(session, agent_id)
 }
@@ -1164,8 +1018,9 @@ pub(crate) fn clear_composer_inputs_if_unchanged(thread_id: &str, expected: &str
                 .collect()
         })
         .unwrap_or_default();
+    let (_, expected_body) = draft_quotes::split_draft(expected);
     for (draft_key, entity) in targets {
-        if entity.read(cx).text() == expected {
+        if entity.read(cx).text() == expected_body {
             entity.update(cx, |ti, cx| ti.clear(cx));
             cx.default_global::<AgentChatInputState>()
                 .last_synced_drafts
@@ -1227,113 +1082,6 @@ pub fn prune_unmounted_composers(
     }
 }
 
-pub(crate) fn handoff_context_mode_label(mode: HandoffContextMode) -> &'static str {
-    match mode {
-        HandoffContextMode::SmartSummary => "Smart summary",
-        HandoffContextMode::FullContext => "Full context",
-        HandoffContextMode::FreshStart => "Fresh start",
-    }
-}
-
-pub(crate) fn format_staged_handoff_pill_summary(
-    staged: &StagedHandoff,
-    backend_queued: bool,
-) -> String {
-    let mode_label = handoff_context_mode_label(staged.context_mode);
-    if backend_queued {
-        format!(
-            "Queued for next turn → {} · {mode_label}",
-            staged.display_label
-        )
-    } else {
-        format!("Next message → {} · {mode_label}", staged.display_label)
-    }
-}
-
-pub(crate) fn render_staged_handoff_pill(
-    agent_id: &str,
-    staged: &StagedHandoff,
-    backend_queued: bool,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let summary = format_staged_handoff_pill_summary(staged, backend_queued);
-    let mut pill = div()
-        .id(SharedString::from(format!("staged-handoff-{agent_id}")))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(7.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::ACCENT.alpha(0.45))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .overflow_hidden()
-                .child(components::icon("arrow-left-right", 12.0, theme::ACCENT))
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::INK, summary)
-                        .min_w_0()
-                        .truncate(),
-                ),
-        );
-
-    if !backend_queued {
-        let now_agent = agent_id.to_owned();
-        let now_handoff = StagedHandoff {
-            timing: HandoffTiming::Immediate,
-            ..staged.clone()
-        };
-        let undo_agent = agent_id.to_owned();
-        pill = pill.child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    components::secondary_button(
-                        SharedString::from(format!("staged-handoff-now-{agent_id}")),
-                        "Hand off now",
-                    )
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.handoff_agent_route(&now_agent, now_handoff.clone(), cx);
-                    })),
-                )
-                .child(
-                    components::secondary_button(
-                        SharedString::from(format!("staged-handoff-undo-{agent_id}")),
-                        "Undo",
-                    )
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.cancel_staged_handoff(&undo_agent, cx);
-                    })),
-                ),
-        );
-    }
-
-    pill.into_any_element()
-}
-
 fn ensure_agent_composer_input(
     session: &DesktopSession,
     target: &AgentTarget,
@@ -1392,7 +1140,8 @@ fn ensure_agent_composer_input(
         .and_then(|s| s.last_synced_drafts.get(&draft_key))
         .is_none_or(|prev| prev != &ext_draft);
     if needs_sync {
-        input.update(cx, |ti, cx| ti.sync_external(&ext_draft, cx));
+        let (_, body) = draft_quotes::split_draft(&ext_draft);
+        input.update(cx, |ti, cx| ti.sync_external(&body, cx));
         cx.default_global::<AgentChatInputState>()
             .last_synced_drafts
             .insert(draft_key.clone(), ext_draft);
@@ -1412,13 +1161,24 @@ fn ensure_agent_composer_input(
             move |session, entity, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Change(text) => {
                     delivery::set_slash_popup_dismissed(&sub_target.thread_id, false, cx);
-                    cx.default_global::<AgentChatInputState>()
-                        .last_synced_drafts
-                        .insert(sub_key.clone(), text.clone());
-                    session.set_thread_draft(&sub_target.thread_id, text.clone(), cx);
+                    let (draft, resync) =
+                        draft_quotes::edited_draft(session, &sub_target.thread_id, text);
+                    let synced = &mut cx
+                        .default_global::<AgentChatInputState>()
+                        .last_synced_drafts;
+                    if resync {
+                        synced.remove(&sub_key);
+                    } else {
+                        synced.insert(sub_key.clone(), draft.clone());
+                    }
+                    session.set_thread_draft(&sub_target.thread_id, draft, cx);
                 }
                 TextInputEvent::Submit => {
-                    let current = entity.read(cx).text().to_owned();
+                    let current = draft_quotes::full_draft(
+                        session,
+                        &sub_target.thread_id,
+                        entity.read(cx).text(),
+                    );
                     StagedComposerAttachment::submit_for_target(
                         session,
                         &sub_target,
@@ -1428,7 +1188,11 @@ fn ensure_agent_composer_input(
                     );
                 }
                 TextInputEvent::SecondarySubmit => {
-                    let current = entity.read(cx).text().to_owned();
+                    let current = draft_quotes::full_draft(
+                        session,
+                        &sub_target.thread_id,
+                        entity.read(cx).text(),
+                    );
                     StagedComposerAttachment::steer_for_target(session, &sub_target, &current, cx);
                 }
                 TextInputEvent::Tab(false) => {
@@ -1437,6 +1201,8 @@ fn ensure_agent_composer_input(
                     if delivery::should_show_slash_popup(&current, dismissed) {
                         let completed = "/clear ".to_owned();
                         entity.update(cx, |ti, cx| ti.set_text(completed.clone(), cx));
+                        let completed =
+                            draft_quotes::full_draft(session, &sub_target.thread_id, &completed);
                         cx.default_global::<AgentChatInputState>()
                             .last_synced_drafts
                             .insert(sub_key.clone(), completed.clone());
@@ -1501,540 +1267,4 @@ pub(crate) fn tracked_composer_count_for_test(presentation: AgentPresentation, c
             .filter(|k| k.presentation == presentation)
             .count()
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_composer(
-    session: &DesktopSession,
-    target: &AgentTarget,
-    presentation: AgentPresentation,
-    window_id: Option<WindowId>,
-    agent_title: &str,
-    layout: &LayoutRects,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    links::ensure_project_roots_loaded(session, cx);
-    let stop_spec = composer_stop_spec(session, &target.agent_id);
-    let bump = layout.type_bump;
-    let compact = layout.panel.h < 500.0;
-    let steer_armed = presentation == AgentPresentation::Inline && session.inline_steer_armed;
-    let overlay_owns_focus =
-        presentation == AgentPresentation::Inline && session.main_window_overlay_open();
-
-    let placeholder = if steer_armed {
-        format!("Steer {agent_title} on the current turn…")
-    } else {
-        format!("Message {agent_title}…")
-    };
-
-    let (draft_key, input_entity) = ensure_agent_composer_input(
-        session,
-        target,
-        presentation,
-        window_id,
-        placeholder,
-        bump,
-        cx,
-    );
-    let draft_text = input_entity.read(cx).text().to_owned();
-    let staged = staged_attachments(&target.thread_id, cx);
-    let draft_is_blank = draft_text.trim().is_empty();
-    let has_staged = !staged.is_empty();
-    let any_uploading = staged.iter().any(StagedComposerAttachment::is_uploading);
-    let any_failed = staged.iter().any(StagedComposerAttachment::is_failed);
-    let is_submitting = cx
-        .try_global::<ComposerAttachmentsState>()
-        .is_some_and(|state| state.submitting_threads.contains(&target.thread_id));
-    let can_send =
-        (!draft_is_blank || has_staged) && !any_uploading && !any_failed && !is_submitting;
-    let can_steer = !draft_is_blank && !has_staged;
-
-    // Paste capture for media/attachment clipboard entries; plain text falls through to TextInput.
-    let paste_target = target.clone();
-
-    let route_view = resolve_agent_route_view(&session.snapshot, &target.agent_id);
-    let route_agent_id = target.agent_id.clone();
-    let route_picker_active = session.route_picker_open
-        && session.route_picker_target_agent.as_deref() == Some(target.agent_id.as_str());
-
-    let queue_target = target.clone();
-    let queue_input = input_entity.clone();
-    let steer_target = target.clone();
-    let steer_input = input_entity.clone();
-    let stop_target = target.clone();
-
-    let btn_h = if compact { 26.0 } else { 28.0 };
-    let queue_primary = !steer_armed && !overlay_owns_focus && can_send;
-    let steer_primary = steer_armed && !overlay_owns_focus && can_steer;
-
-    let queue_icon_color = if !can_send {
-        theme::DISABLED
-    } else if queue_primary {
-        theme::ON_PRIMARY
-    } else {
-        theme::BODY
-    };
-    let steer_icon_color = if !can_steer {
-        theme::DISABLED
-    } else if steer_primary {
-        theme::ON_PRIMARY
-    } else if steer_armed {
-        theme::ACCENT
-    } else {
-        theme::BODY
-    };
-
-    let queue_btn = {
-        let send_tooltip = if is_submitting {
-            "Sending message with attachments…"
-        } else if any_uploading {
-            "Uploading attachments…"
-        } else if any_failed {
-            "Retry or remove failed attachments before sending"
-        } else if draft_is_blank && has_staged {
-            "Send attachments (Enter)"
-        } else if draft_is_blank {
-            "Type a message to send or queue"
-        } else {
-            "Send or queue message (Enter)"
-        };
-        let base = div()
-            .id("agent-chat-queue")
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .whitespace_nowrap()
-            .gap(px(5.0))
-            .h(px(btn_h))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .font_family(theme::FONT_SANS)
-            .text_size(theme::type_px(theme::size::CHROME, bump))
-            .font_weight(FontWeight::MEDIUM)
-            .child(components::icon("list-plus", 13.0, queue_icon_color))
-            .child("Send")
-            .tooltip(components::text_tooltip(send_tooltip))
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let text = queue_input.read(cx).text().to_owned();
-                StagedComposerAttachment::submit_for_target(
-                    s,
-                    &queue_target,
-                    &text,
-                    presentation,
-                    cx,
-                );
-            }));
-        if !can_send {
-            base.bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .text_color(theme::DISABLED)
-                .cursor_not_allowed()
-        } else if queue_primary {
-            base.bg(theme::PRIMARY)
-                .text_color(theme::ON_PRIMARY)
-                .cursor_pointer()
-        } else {
-            base.bg(theme::RAISED)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .text_color(theme::BODY)
-                .cursor_pointer()
-                .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
-        }
-    };
-
-    let steer_shortcut = shortcuts::chord("↵");
-    let steer_btn = {
-        let mut base = div()
-            .id("agent-chat-steer")
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .whitespace_nowrap()
-            .gap(px(5.0))
-            .h(px(btn_h))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .font_family(theme::FONT_SANS)
-            .text_size(theme::type_px(theme::size::CHROME, bump))
-            .font_weight(FontWeight::MEDIUM)
-            .child(components::icon("zap", 13.0, steer_icon_color))
-            .child("Steer")
-            .tooltip(components::tooltip_with_shortcut(
-                if has_staged {
-                    "Steer doesn't support attachments"
-                } else if session.composer_steer_native {
-                    "Steer current turn now"
-                } else {
-                    "Restart turn with this message"
-                },
-                steer_shortcut.clone(),
-            ))
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let text = steer_input.read(cx).text().to_owned();
-                StagedComposerAttachment::steer_for_target(s, &steer_target, &text, cx);
-            }));
-        if !compact {
-            base = base.child(components::keycap(steer_shortcut));
-        }
-        if !can_steer {
-            base.bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .text_color(theme::DISABLED)
-                .cursor_not_allowed()
-        } else if steer_primary {
-            base.bg(theme::PRIMARY)
-                .text_color(theme::ON_PRIMARY)
-                .cursor_pointer()
-        } else if steer_armed {
-            base.bg(theme::STATUS_PURPLE)
-                .border_1()
-                .border_color(theme::ACCENT)
-                .text_color(theme::INK)
-                .cursor_pointer()
-        } else {
-            base.bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::CARD_EDGE)
-                .text_color(theme::BODY)
-                .cursor_pointer()
-                .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
-        }
-    };
-
-    let stop_btn = {
-        let base = div()
-            .id("agent-chat-stop")
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .whitespace_nowrap()
-            .gap(px(5.0))
-            .h(px(btn_h))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .bg(theme::PANEL)
-            .border_1()
-            .border_color(theme::CARD_EDGE)
-            .font_family(theme::FONT_SANS)
-            .text_size(theme::type_px(theme::size::CHROME, bump))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::BODY)
-            .cursor_pointer()
-            .child(components::icon(stop_spec.icon, 12.0, theme::BODY))
-            .child(stop_spec.label)
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                s.dispatch_agent_action(stop_target.clone(), stop_spec.action, window, cx);
-            }));
-        if stop_spec.is_resume() {
-            base.hover(|s| {
-                s.bg(theme::RAISED)
-                    .border_color(theme::HOVER_EDGE)
-                    .text_color(theme::INK)
-            })
-        } else {
-            base.hover(|s| s.text_color(theme::DANGER).border_color(theme::DANGER))
-        }
-    };
-
-    let route_pill = div()
-        .id("agent-chat-route-pill")
-        .min_w_0()
-        .flex_shrink(1.0)
-        .overflow_hidden()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .h(px(btn_h))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .bg(theme::RAISED)
-        .border_1()
-        .border_color(if route_picker_active {
-            theme::ACCENT
-        } else {
-            theme::LINE
-        })
-        .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
-        .font_family(theme::FONT_SANS)
-        .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-        .text_color(theme::BODY)
-        .cursor_pointer()
-        .tooltip(components::tooltip_with_shortcut(
-            "Switch model / Context handoff",
-            shortcuts::chord("M"),
-        ))
-        .child(div().min_w_0().truncate().child(route_view.display_pill))
-        .child(components::icon("chevron-down", 12.0, theme::TERTIARY))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            s.open_route_picker_for(Some(route_agent_id.clone()), cx);
-        }));
-
-    let is_running = session.is_thread_running(&target.thread_id);
-    let delivery_pills = delivery::render_delivery_mode_pills(&target.thread_id, is_running, cx);
-    let citation_strip = citations::render_composer_citation_strip_for_app(&target.thread_id, cx);
-    let slash_dismissed = delivery::is_slash_popup_dismissed(&target.thread_id, cx);
-    let slash_popup = {
-        let tid = target.thread_id.clone();
-        let slash_input = input_entity.clone();
-        let slash_draft_key = draft_key.clone();
-        let slash_session = cx.entity();
-        delivery::render_slash_command_popup(
-            &draft_text,
-            slash_dismissed,
-            move |_, window, cx| {
-                if is_running {
-                    let completed = "/clear ".to_owned();
-                    slash_input.update(cx, |ti, cx| ti.set_text(completed.clone(), cx));
-                    cx.default_global::<AgentChatInputState>()
-                        .last_synced_drafts
-                        .insert(slash_draft_key.clone(), completed.clone());
-                    slash_session.update(cx, |s, cx| s.set_thread_draft(&tid, completed, cx));
-                    slash_input.update(cx, |ti, cx| ti.focus(window, cx));
-                } else {
-                    let current = slash_input.read(cx).text().to_owned();
-                    delivery::set_slash_popup_dismissed(&tid, false, cx);
-                    slash_session.update(cx, |s, cx| {
-                        s.clear_context_for_thread_with_draft(tid.clone(), Some(current), cx);
-                    });
-                }
-                window.refresh();
-            },
-            cx,
-        )
-    };
-
-    let mut controls_left = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .overflow_hidden()
-        .gap(px(6.0))
-        .child(route_pill)
-        .children(delivery_pills)
-        .child(
-            div()
-                .id("agent-chat-steer-method")
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(px(btn_h))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme::RAISED)
-                .border_1()
-                .border_color(theme::hairline_rgba())
-                .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
-                .font_family(theme::FONT_SANS)
-                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                .text_color(theme::MUTED)
-                .cursor_pointer()
-                .child(if session.composer_steer_native {
-                    "Live steer"
-                } else {
-                    "Restart & steer"
-                })
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.composer_steer_native = !s.composer_steer_native;
-                    cx.notify();
-                })),
-        );
-
-    if steer_armed {
-        controls_left = controls_left.child(
-            div()
-                .id("agent-chat-steer-armed-chip")
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .h(px(btn_h))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme::STATUS_PURPLE)
-                .border_1()
-                .border_color(theme::ACCENT.alpha(0.6))
-                .cursor_pointer()
-                .child(components::icon("zap", 11.0, theme::ACCENT))
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::INK, "Steer armed")
-                        .truncate(),
-                )
-                .child(components::icon("x", 11.0, theme::MUTED))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.inline_steer_armed = false;
-                    cx.notify();
-                })),
-        );
-    }
-
-    let controls_right = div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(stop_btn)
-        .child(steer_btn)
-        .child(queue_btn);
-
-    let esc_input = input_entity.clone();
-    let esc_thread_id = target.thread_id.clone();
-    let box_el = div()
-        .id(SharedString::from(format!(
-            "agent-chat-composer-{draft_key}"
-        )))
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .gap(px(if compact { 6.0 } else { 8.0 }))
-        .px(px(if compact { 10.0 } else { 12.0 }))
-        .py(px(if compact { 7.0 } else { 10.0 }))
-        .rounded(px(if compact { 8.0 } else { 10.0 }))
-        .bg(theme::COMPOSER)
-        .border_1()
-        .border_color(if steer_armed {
-            theme::ACCENT
-        } else {
-            theme::CARD_EDGE
-        })
-        .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, _window, cx| {
-            let ks = &event.keystroke;
-            if ks.key == "escape"
-                && !ks.modifiers.control
-                && !ks.modifiers.platform
-                && !ks.modifiers.alt
-                && !ks.modifiers.shift
-            {
-                let current = esc_input.read(cx).text().to_owned();
-                let dismissed = delivery::is_slash_popup_dismissed(&esc_thread_id, cx);
-                if delivery::should_show_slash_popup(&current, dismissed) {
-                    delivery::set_slash_popup_dismissed(&esc_thread_id, true, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-            }
-            if ks.key != "v" || !is_primary_mod(&ks.modifiers) || ks.modifiers.alt {
-                return;
-            }
-            let Some(item) = cx.read_from_clipboard() else {
-                return;
-            };
-            let has_image_entry = item.entries().iter().any(|entry| match entry {
-                ClipboardEntry::Image(_) => true,
-                ClipboardEntry::ExternalPaths(paths) => paths.paths().iter().any(|path| {
-                    path.extension()
-                        .and_then(|ext| ext.to_str())
-                        .and_then(SupportedImageFormat::from_extension)
-                        .is_some()
-                        && !path.is_dir()
-                }),
-                ClipboardEntry::String(_) => false,
-            });
-            if !has_image_entry {
-                return;
-            }
-            match stage_clipboard_item(&paste_target.thread_id, &item, cx) {
-                Ok(0) => {}
-                Ok(_) => {
-                    StagedComposerAttachment::start_uploads_for_target(s, &paste_target, cx);
-                    cx.stop_propagation();
-                }
-                Err(error) => {
-                    s.push_error_toast("Attachment rejected", Some(error.to_string().into()), cx);
-                    cx.stop_propagation();
-                }
-            }
-        }))
-        .drag_over::<ExternalPaths>(|style, _, _, _| {
-            style
-                .bg(theme::RAISED)
-                .border_color(theme::ACCENT)
-                .border_2()
-        })
-        .on_drop::<ExternalPaths>({
-            let drop_target = target.clone();
-            let drop_session = cx.entity();
-            move |paths: &ExternalPaths, _window, cx: &mut App| match stage_dropped_paths(
-                &drop_target.thread_id,
-                paths.paths(),
-                cx,
-            ) {
-                Ok(0) => {}
-                Ok(_) => {
-                    drop_session.update(cx, |s, cx| {
-                        StagedComposerAttachment::start_uploads_for_target(s, &drop_target, cx);
-                    });
-                }
-                Err(error) => {
-                    drop_session.update(cx, |s, cx| {
-                        s.push_error_toast(
-                            "Dropped attachment rejected",
-                            Some(error.to_string().into()),
-                            cx,
-                        );
-                    });
-                }
-            }
-        })
-        .children(citation_strip)
-        .children(has_staged.then(|| render_staged_strip(target, &staged, bump, cx)))
-        .child(
-            div()
-                .id("agent-chat-input")
-                .w_full()
-                .min_w_0()
-                .min_h(px(if compact { 22.0 } else { 26.0 }))
-                .child(input_entity),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .min_w_0()
-                .gap(px(6.0))
-                .child(controls_left)
-                .child(controls_right),
-        );
-
-    let staged_handoff = session.staged_handoffs.get(&target.agent_id);
-    if slash_popup.is_some() || staged_handoff.is_some() {
-        return div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(px(6.0))
-            .children(slash_popup)
-            .children(staged_handoff.map(|staged| {
-                render_staged_handoff_pill(
-                    &target.agent_id,
-                    staged,
-                    session.is_handoff_backend_queued(&target.agent_id),
-                    bump,
-                    cx,
-                )
-            }))
-            .child(box_el)
-            .into_any_element();
-    }
-
-    box_el.into_any_element()
 }
