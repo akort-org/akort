@@ -205,7 +205,11 @@ impl Drop for TempDir {
 }
 
 pub fn live_env(s: &akort_client::StoreSnapshot) -> bool {
-    s.interest("environment")
+    interest_live(s, "environment")
+}
+
+pub fn interest_live(s: &akort_client::StoreSnapshot, interest_id: &str) -> bool {
+    s.interest(interest_id)
         .is_some_and(|i| i.phase == akort_client::InterestPhase::Live && i.applied_cursor.is_some())
 }
 
@@ -308,8 +312,40 @@ type PauseGate = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+/// Replaces one RPC of a `HookedClient` while set.
+pub struct Hook<Q, R>(parking_lot::Mutex<Option<HookFn<Q, R>>>);
+
+type HookFn<Q, R> = Arc<dyn Fn(Q) -> akort_client::Rpc<R> + Send + Sync>;
+
+impl<Q, R> Default for Hook<Q, R> {
+    fn default() -> Self {
+        Self(parking_lot::Mutex::new(None))
+    }
+}
+
+impl<Q, R> Hook<Q, R> {
+    pub fn set(&self, hook: impl Fn(Q) -> akort_client::Rpc<R> + Send + Sync + 'static) {
+        *self.0.lock() = Some(Arc::new(hook));
+    }
+
+    fn get(&self) -> Option<HookFn<Q, R>> {
+        self.0.lock().clone()
+    }
+}
+
+#[derive(Default)]
+pub struct Hooks {
+    pub list_missions: Hook<v1::ListMissionsRequest, v1::ListMissionsResponse>,
+    pub list_subtree: Hook<v1::ListSubtreeRequest, v1::ListSubtreeResponse>,
+    pub list_transcript: Hook<v1::ListTranscriptRequest, v1::ListTranscriptResponse>,
+    pub stage_batch: Hook<v1::StageBatchRequest, v1::Receipt>,
+    pub send: Hook<v1::SendRequest, v1::Receipt>,
+}
+
 pub struct HookedClient {
     base: Arc<dyn AkortClient>,
+    pub hooks: Hooks,
+    pub acks: Arc<parking_lot::Mutex<Vec<v1::AckFrame>>>,
     pub list_mode: parking_lot::Mutex<ProjectListMode>,
     get_project_gate: parking_lot::Mutex<Option<PauseGate>>,
     stream_tx: parking_lot::Mutex<
@@ -323,6 +359,8 @@ impl HookedClient {
     pub fn wrap(base: Arc<dyn AkortClient>, manual_stream: bool) -> Arc<Self> {
         Arc::new(Self {
             base,
+            hooks: Hooks::default(),
+            acks: Arc::default(),
             list_mode: parking_lot::Mutex::new(ProjectListMode::Forward),
             get_project_gate: parking_lot::Mutex::new(None),
             stream_tx: parking_lot::Mutex::new(None),
@@ -343,6 +381,13 @@ impl HookedClient {
         );
         *self.get_project_gate.lock() = Some((tx1, rx2));
         (rx1, tx2)
+    }
+
+    /// Fails a manual stream the way a dropped connection does.
+    pub async fn drop_stream(&self) {
+        let tx = self.stream_tx.lock().take().expect("stream active");
+        let lost = akort_client::ClientError::Transport("connection lost".into());
+        tx.send(Err(lost)).await.unwrap();
     }
 
     pub async fn push_delta(&self, interest_id: &str, cursor: u64, change: v1::event::Change) {
@@ -376,20 +421,39 @@ macro_rules! fwd_hook {
     };
 }
 
+macro_rules! hookable {
+    ($( $m:ident ( $req:ident ) -> $resp:ident ; )*) => {
+        $( fn $m(&self, r: v1::$req) -> akort_client::Rpc<v1::$resp> {
+            match self.hooks.$m.get() {
+                Some(hook) => hook(r),
+                None => self.base.$m(r),
+            }
+        } )*
+    };
+}
+
 impl AkortClient for HookedClient {
+    hookable! {
+        list_missions(ListMissionsRequest)->ListMissionsResponse;
+        list_subtree(ListSubtreeRequest)->ListSubtreeResponse;
+        list_transcript(ListTranscriptRequest)->ListTranscriptResponse;
+        stage_batch(StageBatchRequest)->Receipt;
+        send(SendRequest)->Receipt;
+    }
+
     fwd_hook! {
         list_projects(ListProjectsRequest)->ListProjectsResponse; list_imports(ListImportsRequest)->ListImportsResponse; list_import_items(ListImportItemsRequest)->ListImportItemsResponse;
-        list_missions(ListMissionsRequest)->ListMissionsResponse; list_waves(ListWavesRequest)->ListWavesResponse; list_transcript(ListTranscriptRequest)->ListTranscriptResponse;
+        list_waves(ListWavesRequest)->ListWavesResponse;
         list_markers(ListMarkersRequest)->ListMarkersResponse; list_queue(ListQueueRequest)->ListQueueResponse; list_stages(ListStagesRequest)->ListStagesResponse;
         list_checks(ListChecksRequest)->ListChecksResponse; list_todos(ListTodosRequest)->ListTodosResponse; list_requests(ListRequestsRequest)->ListRequestsResponse;
         list_blockers(ListBlockersRequest)->ListBlockersResponse; list_artifacts(ListArtifactsRequest)->ListArtifactsResponse; list_chunks(ListChunksRequest)->ListChunksResponse;
-        list_thread_read_grants(ListThreadReadGrantsRequest)->ListThreadReadGrantsResponse; stage_batch(StageBatchRequest)->Receipt; get_receipt(ReceiptQuery)->ReceiptLookup;
+        list_thread_read_grants(ListThreadReadGrantsRequest)->ListThreadReadGrantsResponse; get_receipt(ReceiptQuery)->ReceiptLookup;
         create_project(CreateProjectRequest)->Receipt; preview_import(PreviewImportRequest)->Receipt; stage_import(StageImportRequest)->Receipt; commit_import(CommitImportRequest)->Receipt;
         cancel_import(CancelImportRequest)->Receipt; remove_import(RemoveImportRequest)->Receipt; create_mission(CreateMissionRequest)->Receipt; archive_mission(ArchiveMissionRequest)->Receipt;
-        send(SendRequest)->Receipt; queue(QueueRequest)->Receipt; edit_queue(EditQueueRequest)->Receipt; steer(SteerRequest)->Receipt; answer_request(AnswerRequestRequest)->Receipt;
+        queue(QueueRequest)->Receipt; edit_queue(EditQueueRequest)->Receipt; steer(SteerRequest)->Receipt; answer_request(AnswerRequestRequest)->Receipt;
         update_stage(UpdateStageRequest)->Receipt; update_todo(UpdateTodoRequest)->Receipt; ask_parent(AskParentRequest)->Receipt; escalate(EscalateRequest)->Receipt;
         set_permissions(SetPermissionsRequest)->Receipt; create_thread_read_grant(CreateThreadReadGrantRequest)->Receipt; revoke_thread_read_grant(RevokeThreadReadGrantRequest)->Receipt;
-        list_subtree(ListSubtreeRequest)->ListSubtreeResponse; list_ancestors(ListAncestorsRequest)->ListAncestorsResponse; list_folded_milestones(ListFoldedMilestonesRequest)->ListFoldedMilestonesResponse;
+        list_ancestors(ListAncestorsRequest)->ListAncestorsResponse; list_folded_milestones(ListFoldedMilestonesRequest)->ListFoldedMilestonesResponse;
         list_wave_members(ListWaveMembersRequest)->ListWaveMembersResponse; list_watchers(ListWatchersRequest)->ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest)->ListWatcherRunsResponse;
         list_processes(ListProcessesRequest)->ListProcessesResponse; list_logs(ListLogsRequest)->ListLogsResponse; spawn(SpawnRequest)->Receipt; stop_agent(StopAgentRequest)->Receipt;
         stop_subtree(StopSubtreeRequest)->Receipt; stop_all(StopAllRequest)->Receipt; resume_agent(ResumeAgentRequest)->Receipt; restart_agent(RestartAgentRequest)->Receipt;
@@ -483,10 +547,13 @@ impl AkortClient for HookedClient {
         }
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         *self.stream_tx.lock() = Some(tx.clone());
-        let gens = self.gens.clone();
+        let (gens, acks) = (self.gens.clone(), self.acks.clone());
         Box::pin(async move {
             tokio::spawn(async move {
                 while let Some(frame) = outbound.next().await {
+                    if let Some(v1::client_frame::Frame::Ack(ack)) = &frame.frame {
+                        acks.lock().push(ack.clone());
+                    }
                     if let Some(v1::client_frame::Frame::Subscribe(sub)) = frame.frame {
                         gens.lock().insert(sub.interest_id.clone(), sub.generation);
                         let ready = v1::SubscribeReady {

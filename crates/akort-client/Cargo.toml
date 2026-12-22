@@ -30,6 +30,7 @@ uuid.workspace = true
 chrono.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 zeroize.workspace = true
 rand.workspace = true
 base64.workspace = true
@@ -49,6 +50,7 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 akort-daemon.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 rcgen.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

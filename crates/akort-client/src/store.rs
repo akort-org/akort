@@ -25,6 +25,13 @@ use crate::sync::{Collection, InterestSpec, InterestStatus, InterestTable, SyncA
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
 
+mod listing;
+
+use listing::{
+    ListLoad, ListReport, ListSource, MAX_LIST_PAGES, ShortLists, SplitPage, collect_pages,
+    list_all_pages, with_page,
+};
+
 const OUTBOUND_CAPACITY: usize = 1024;
 const ROUTE_EVENT_RESIDENCY: usize = 1000;
 const SEEN_EVENT_IDS: usize = 4096;
@@ -360,9 +367,7 @@ pub const MAX_SCHEDULED_TASK_ROW_BYTES: usize = akort_proto::MAX_SCHEDULE_TASK_R
 pub const MAX_MODEL_APPROVAL_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES: usize = 4 * 1024;
 pub const MAX_REQUESTS_RESIDENCY: usize = 1024;
-const MAX_LIST_PAGES: usize = 128;
-const DEFAULT_PAGE_SIZE: usize = 50;
-const MAX_USAGE_PAGES: usize = 256;
+const MAX_USAGE_SAMPLES: usize = 12_800;
 
 fn ref_bytes(r: &Option<v1::Ref>) -> usize {
     r.as_ref()
@@ -1307,64 +1312,6 @@ fn admit_rows<T: BoundedRow>(rows: Vec<T>, rejected: &mut u64) -> Vec<T> {
         }
     }
     admitted
-}
-
-/// Sets the continuation token and caps the page size at `page_size`, keeping any smaller size the caller asked for.
-fn with_page(window: Option<v1::Window>, page_token: String, page_size: u32) -> Option<v1::Window> {
-    let mut window = window.unwrap_or_default();
-    let page = window.page.get_or_insert_with(Default::default);
-    page.page_token = page_token;
-    page.page_size = match page.page_size {
-        0 => page_size,
-        asked => asked.min(page_size),
-    };
-    Some(window)
-}
-
-/// Follows continuation tokens from `start_token`, asking for at most the rows still allowed, so `rows.len() <= max_rows` always holds.
-async fn collect_pages<T, Fut>(
-    max_pages: usize,
-    max_rows: usize,
-    start_token: Option<&str>,
-    mut fetch: impl FnMut(String, u32) -> Fut,
-) -> Result<PagedList<T>, ClientError>
-where
-    Fut: std::future::Future<Output = Result<(Vec<T>, Option<v1::PageInfo>), ClientError>>,
-{
-    let mut rows = Vec::new();
-    let mut token = start_token.unwrap_or_default().to_owned();
-    let partial = |rows, token: String| PagedList {
-        rows,
-        complete: false,
-        next_page_token: non_empty(&token).map(str::to_owned),
-    };
-    for _ in 0..max_pages {
-        let remaining = max_rows.saturating_sub(rows.len());
-        if remaining == 0 {
-            return Ok(partial(rows, token));
-        }
-        let page_size = u32::try_from(remaining.min(DEFAULT_PAGE_SIZE)).unwrap_or(u32::MAX);
-        let (mut page_rows, page) = fetch(token.clone(), page_size).await?;
-        if page_rows.len() > remaining {
-            page_rows.truncate(remaining);
-            rows.extend(page_rows);
-            // The peer ignored `page_size`; no token resumes after the dropped rows.
-            return Ok(partial(rows, String::new()));
-        }
-        rows.extend(page_rows);
-        let Some(info) = page.filter(|p| p.has_more) else {
-            return Ok(PagedList {
-                rows,
-                complete: true,
-                next_page_token: None,
-            });
-        };
-        if info.next_page_token.is_empty() || info.next_page_token == token {
-            return Ok(partial(rows, String::new()));
-        }
-        token = info.next_page_token;
-    }
-    Ok(partial(rows, token))
 }
 
 /// An optional Wave 4 read the peer does not serve, or keeps owner-only for this viewer, hydrates nothing.
@@ -3369,6 +3316,8 @@ impl StoreSnapshot {
 #[allow(clippy::large_enum_variant)]
 enum Loaded {
     Change(Change),
+    /// How complete one of the lists of this load is.
+    List(ListReport),
     Projects {
         rows: Vec<v1::Project>,
         complete: bool,
@@ -3425,33 +3374,6 @@ fn dispatch<Req, Resp: Send + 'static>(
         Ok(request) => call(request),
         Err(error) => Box::pin(async move { Err(error) }),
     }
-}
-
-/// One listing response split into its rows, continuation and `at` cursor.
-type SplitPage<T> = (Vec<T>, Option<v1::PageInfo>, Option<v1::Cursor>);
-
-/// Pages one scoped listing, also returning the first page's `at` cursor.
-async fn list_all_pages<T: BoundedRow, Resp>(
-    start_token: Option<&str>,
-    call: impl Fn(String, u32) -> Rpc<Resp>,
-    split: fn(Resp) -> SplitPage<T>,
-) -> Result<(PagedList<T>, Option<v1::Cursor>), ClientError> {
-    let first_at = Mutex::new(None);
-    let listed = collect_pages(MAX_LIST_PAGES, T::MAX_ROWS, start_token, |token, size| {
-        let call = call(token, size);
-        let first_at = &first_at;
-        async move {
-            call.await.map(|response| {
-                let (rows, page, at) = split(response);
-                if let Some(at) = at {
-                    first_at.lock().get_or_insert(at);
-                }
-                (rows, page)
-            })
-        }
-    })
-    .await?;
-    Ok((listed, first_at.into_inner()))
 }
 
 const MAX_SCHEDULED_TASK_WATERMARK_ENTRIES: usize = MAX_SCHEDULED_TASKS * 2;
@@ -3697,6 +3619,7 @@ struct State {
     scheduled_tasks_watermark: ScheduledTasksWatermark,
     project_sync: crate::project_sync::ProjectSyncState,
     in_flight_project_reads: usize,
+    short_lists: ShortLists,
 }
 
 impl State {
@@ -4254,6 +4177,7 @@ impl AkortStore {
                     scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
                     project_sync: crate::project_sync::ProjectSyncState::default(),
                     in_flight_project_reads: 0,
+                    short_lists: ShortLists::default(),
                 }),
                 scope,
                 published: RwLock::new(Arc::new(view)),
@@ -4354,6 +4278,7 @@ impl AkortStore {
         let frame = {
             let mut state = self.inner.state.lock();
             let frame = state.table.close(interest_id);
+            state.forget_lists_of(interest_id);
             self.inner.publish(&mut state);
             frame
         };
@@ -5651,6 +5576,8 @@ impl AkortStore {
                         rrev(&x.r#ref)
                     });
                 }
+                let report = ListReport::new("harnesses", &listed);
+                state.note_list(report, ListSource::refresh(generation));
                 inner.publish(&mut state);
             }
             Ok(listed)
@@ -5819,6 +5746,7 @@ impl AkortStore {
         let inner = self.inner.clone();
         let window = self.list_window();
         Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
             let client = inner.client.clone();
             let listed = collect_pages(MAX_LIST_PAGES, usize::MAX, None, |token, size| {
                 let call = client.list_policies(v1::ListPoliciesRequest {
@@ -5834,6 +5762,8 @@ impl AkortStore {
                     rrev(&x.r#ref)
                 });
             }
+            let report = ListReport::new("policies", &listed);
+            state.note_list(report, ListSource::refresh(generation));
             inner.publish(&mut state);
             Ok(listed)
         })
@@ -7316,15 +7246,17 @@ impl Inner {
             view.projects_hydrated = true;
             rows
         };
-        self.publish(&mut state);
         listed.rows = rows;
+        let report = ListReport::new("projects", &listed);
+        state.note_list(report, ListSource::refresh(generation));
+        self.publish(&mut state);
         listed
     }
 
     /// Installs one listed Wave 4 collection unless a newer refresh of `key` landed; only a complete listing from the first page replaces it.
     fn install_listed<T: BoundedRow>(
         &self,
-        key: &str,
+        key: &'static str,
         generation: u64,
         select: SelectRows<T>,
         mut listed: PagedList<T>,
@@ -7342,8 +7274,12 @@ impl Inner {
             &mut view.rejected_malformed_events,
         );
         install_rows(select(view), rows.clone(), replace);
-        self.publish(&mut state);
         listed.rows = rows;
+        if from_start {
+            let report = ListReport::new(key, &listed);
+            state.note_list(report, ListSource::refresh(generation));
+        }
+        self.publish(&mut state);
         listed
     }
 
@@ -7630,11 +7566,19 @@ impl Inner {
             .all(|scope| scope.is_none());
         let mut read_guard = matches!(spec.collection, Collection::All | Collection::Projects)
             .then(|| ProjectReadGuard::new(self.clone()));
-        let loaded = match self.fetch(&spec, cut, epoch.clone()).await {
+        let loaded = match self.fetch(&spec, generation, cut, epoch.clone()).await {
             Ok(loaded) => loaded,
-            Err(_) => {
+            Err(error) => {
                 drop(read_guard);
-                let frame = self.state.lock().table.rebase(&interest_id);
+                let frame = {
+                    let mut state = self.state.lock();
+                    // A superseded load must not restart the one that replaced it.
+                    if !state.table.is_current(&interest_id, generation) {
+                        return;
+                    }
+                    state.table.rebase(&interest_id)
+                };
+                tracing::warn!(%error, interest = %interest_id, "snapshot load failed; starting over");
                 if let Some(frame) = frame {
                     self.send(frame);
                 }
@@ -7645,6 +7589,9 @@ impl Inner {
             let mut state = self.state.lock();
             if let Some(guard) = read_guard.as_mut() {
                 guard.finish(&mut state);
+            }
+            if !state.table.is_current(&interest_id, generation) {
+                return;
             }
             let (rows, at) = loaded;
             if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
@@ -7662,6 +7609,10 @@ impl Inner {
                     Loaded::Change(change) => {
                         let State { view, seen, .. } = &mut *state;
                         let _ = view.apply_change_with_seen(change, seen);
+                    }
+                    Loaded::List(report) => {
+                        let source = ListSource::interest(&interest_id, unscoped, generation_fetch);
+                        state.note_list(report, source);
                     }
                     Loaded::Projects {
                         rows,
@@ -7911,6 +7862,7 @@ impl Inner {
     async fn fetch(
         &self,
         spec: &InterestSpec,
+        generation: u64,
         cut: u64,
         epoch: Option<String>,
     ) -> Result<(Vec<Loaded>, Option<v1::Cursor>), ClientError> {
@@ -7938,6 +7890,12 @@ impl Inner {
         let fwd = || window(v1::Direction::Forward);
         let project_scope = scope_of(target.project_id.as_deref());
         let client = &self.client;
+        let load = ListLoad {
+            inner: self,
+            interest_id: &spec.interest_id,
+            generation,
+            window: fwd().unwrap_or_default(),
+        };
         let mut rows = Vec::new();
         let mut at = None;
         let collections: Vec<Collection> = match spec.collection {
@@ -7999,6 +7957,7 @@ impl Inner {
                         let first_at = first_at.into_inner();
                         let listing_cut = first_at.as_ref().map_or(cut, |c| c.cursor);
                         at = first_at.or(at);
+                        rows.push(Loaded::List(ListReport::new("projects", &listed)));
                         rows.push(Loaded::Projects {
                             rows: listed.rows,
                             complete: listed.complete,
@@ -8008,20 +7967,23 @@ impl Inner {
                     }
                 }
                 Collection::Missions => {
-                    let r = client
-                        .list_missions(v1::ListMissionsRequest { window: fwd() })
-                        .await?;
-                    at = r.at.or(at);
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .filter(|x| {
-                                project_scope
-                                    .as_deref()
-                                    .is_none_or(|pid| x.project_id == pid)
-                            })
-                            .map(|x| Loaded::Change(Change::Mission(x))),
-                    );
+                    let mut missions = Vec::new();
+                    load.list(
+                        listing::MISSIONS,
+                        |window| client.list_missions(v1::ListMissionsRequest { window }),
+                        |r: v1::ListMissionsResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::Mission(x)),
+                        (&mut missions, &mut at),
+                    )
+                    .await?;
+                    rows.extend(missions.into_iter().filter(|row| {
+                        match row {
+                            Loaded::Change(Change::Mission(m)) => project_scope
+                                .as_deref()
+                                .is_none_or(|pid| m.project_id == pid),
+                            _ => true,
+                        }
+                    }));
                     if project_scope.is_none() {
                         if let Some(listed) = optional(
                             collect_pages(
@@ -8037,6 +7999,7 @@ impl Inner {
                             )
                             .await,
                         )? {
+                            rows.push(Loaded::List(ListReport::new("import_manifests", &listed)));
                             rows.push(Loaded::ImportManifests(listed.rows, listed.complete));
                         }
                         if let Some(listed) = optional(
@@ -8055,29 +8018,38 @@ impl Inner {
                             )
                             .await,
                         )? {
+                            rows.push(Loaded::List(ListReport::new("thread_read_grants", &listed)));
                             rows.push(Loaded::ThreadReadGrants(listed.rows, listed.complete));
                         }
                     }
                 }
                 Collection::Agents => {
-                    let root = target.entity_id.clone().unwrap_or_default();
-                    let r = client
-                        .list_subtree(v1::ListSubtreeRequest {
-                            window: fwd(),
-                            root_id: root,
-                            min_depth: 0,
-                            max_depth: 0,
-                        })
-                        .await?;
-                    at = r.at;
-                    rows.extend(r.rows.into_iter().map(|x| Loaded::Change(Change::Agent(x))));
+                    let root_id = target.entity_id.clone().unwrap_or_default();
+                    load.list(
+                        listing::AGENTS,
+                        |window| {
+                            client.list_subtree(v1::ListSubtreeRequest {
+                                window,
+                                root_id: root_id.clone(),
+                                min_depth: 0,
+                                max_depth: 0,
+                            })
+                        },
+                        |r: v1::ListSubtreeResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::Agent(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                 }
                 Collection::Waves => {
-                    let r = client
-                        .list_waves(v1::ListWavesRequest { window: fwd() })
-                        .await?;
-                    at = r.at;
-                    rows.extend(r.rows.into_iter().map(|x| Loaded::Change(Change::Wave(x))));
+                    load.list(
+                        listing::WAVES,
+                        |window| client.list_waves(v1::ListWavesRequest { window }),
+                        |r: v1::ListWavesResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::Wave(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                 }
                 Collection::Queue => {
                     let r = client
@@ -8105,87 +8077,104 @@ impl Inner {
                     );
                 }
                 Collection::Requests => {
-                    let r = client
-                        .list_requests(v1::ListRequestsRequest { window: fwd() })
-                        .await?;
-                    at = r.at;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::OwnerRequest(x))),
-                    );
+                    load.list(
+                        listing::REQUESTS,
+                        |window| client.list_requests(v1::ListRequestsRequest { window }),
+                        |r: v1::ListRequestsResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::OwnerRequest(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                 }
                 Collection::Plan => {
-                    let r = client
-                        .list_nodes(v1::ListNodesRequest { window: fwd() })
-                        .await?;
-                    at = r.at;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::PlanNode(x))),
-                    );
-                    let r = client
-                        .list_edges(v1::ListEdgesRequest { window: fwd() })
-                        .await?;
-                    rows.extend(r.rows.into_iter().map(|x| Loaded::Change(Change::Edge(x))));
-                    let r = client
-                        .list_findings(v1::ListFindingsRequest { window: fwd() })
-                        .await?;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::Finding(x))),
-                    );
-                    let r = client
-                        .list_file_locks(v1::ListFileLocksRequest {
-                            window: fwd(),
-                            repo_id: String::new(),
-                        })
-                        .await?;
-                    rows.extend(r.rows.into_iter().map(Loaded::FileLock));
+                    load.list(
+                        listing::PLAN_NODES,
+                        |window| client.list_nodes(v1::ListNodesRequest { window }),
+                        |r: v1::ListNodesResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::PlanNode(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
+                    load.list(
+                        listing::PLAN_EDGES,
+                        |window| client.list_edges(v1::ListEdgesRequest { window }),
+                        |r: v1::ListEdgesResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::Edge(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
+                    load.list(
+                        listing::FINDINGS,
+                        |window| client.list_findings(v1::ListFindingsRequest { window }),
+                        |r: v1::ListFindingsResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::Finding(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
+                    load.list(
+                        listing::FILE_LOCKS,
+                        |window| {
+                            client.list_file_locks(v1::ListFileLocksRequest {
+                                window,
+                                repo_id: String::new(),
+                            })
+                        },
+                        |r: v1::ListFileLocksResponse| (r.rows, r.page, r.at),
+                        Loaded::FileLock,
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                 }
                 Collection::Prs => {
-                    let r = client
-                        .list_prs(v1::ListPrsRequest { window: fwd() })
-                        .await?;
-                    at = r.at;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::PullRequest(x))),
-                    );
+                    load.list(
+                        listing::PRS,
+                        |window| client.list_prs(v1::ListPrsRequest { window }),
+                        |r: v1::ListPrsResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::PullRequest(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                 }
                 Collection::Routing => {
                     if project_scope.is_none() {
-                        let r = client
-                            .list_accounts(v1::ListAccountsRequest {
-                                window: fwd(),
-                                harness_key: None,
-                                pool_key: None,
-                            })
-                            .await?;
-                        at = r.at.or(at);
-                        rows.extend(
-                            r.rows
-                                .into_iter()
-                                .map(|x| Loaded::Change(Change::Account(x))),
-                        );
-                    }
-                    let r = client
-                        .list_pins(v1::ListPinsRequest {
-                            window: fwd(),
-                            account_key: None,
-                            agent_id: None,
-                        })
+                        load.list(
+                            listing::ACCOUNTS,
+                            |window| {
+                                client.list_accounts(v1::ListAccountsRequest {
+                                    window,
+                                    harness_key: None,
+                                    pool_key: None,
+                                })
+                            },
+                            |r: v1::ListAccountsResponse| (r.rows, r.page, r.at),
+                            |x| Loaded::Change(Change::Account(x)),
+                            (&mut rows, &mut at),
+                        )
                         .await?;
-                    at = r.at.or(at);
-                    rows.extend(r.rows.into_iter().map(|x| Loaded::Change(Change::Pin(x))));
+                    }
+                    load.list(
+                        listing::PINS,
+                        |window| {
+                            client.list_pins(v1::ListPinsRequest {
+                                window,
+                                account_key: None,
+                                agent_id: None,
+                            })
+                        },
+                        |r: v1::ListPinsResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::Pin(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                     if project_scope.is_none() {
-                        let r = client
-                            .list_policies(v1::ListPoliciesRequest { window: fwd() })
-                            .await?;
-                        rows.extend(r.rows.into_iter().map(Loaded::Policy));
+                        load.list(
+                            listing::POLICIES,
+                            |window| client.list_policies(v1::ListPoliciesRequest { window }),
+                            |r: v1::ListPoliciesResponse| (r.rows, r.page, r.at),
+                            Loaded::Policy,
+                            (&mut rows, &mut at),
+                        )
+                        .await?;
                     }
                     let r = client
                         .list_route_history(v1::ListRouteHistoryRequest {
@@ -8200,44 +8189,67 @@ impl Inner {
                             .map(|x| Loaded::Change(Change::RouteEvent(x))),
                     );
                     if project_scope.is_none() {
-                        let r = client
-                            .list_quotas(v1::ListQuotasRequest {
-                                window: fwd(),
-                                account_key: String::new(),
-                            })
-                            .await?;
-                        rows.extend(
-                            r.rows
-                                .into_iter()
-                                .map(|x| Loaded::Change(Change::QuotaWindow(x))),
-                        );
-                        let r = client
-                            .list_harnesses(v1::ListHarnessesRequest { window: fwd() })
-                            .await?;
-                        rows.extend(r.rows.into_iter().map(Loaded::Harness));
-                        let r = client
-                            .list_models(v1::ListModelsRequest {
-                                window: fwd(),
-                                harness_key: None,
-                            })
-                            .await?;
-                        rows.extend(r.rows.into_iter().map(Loaded::Model));
-                        let r = client
-                            .list_pools(v1::ListPoolsRequest {
-                                window: fwd(),
-                                harness_key: None,
-                            })
-                            .await?;
-                        rows.extend(r.rows.into_iter().map(Loaded::Pool));
-                        let usage =
-                            collect_pages(MAX_USAGE_PAGES, usize::MAX, None, |token, size| {
+                        load.list(
+                            listing::QUOTAS,
+                            |window| {
+                                client.list_quotas(v1::ListQuotasRequest {
+                                    window,
+                                    account_key: String::new(),
+                                })
+                            },
+                            |r: v1::ListQuotasResponse| (r.rows, r.page, r.at),
+                            |x| Loaded::Change(Change::QuotaWindow(x)),
+                            (&mut rows, &mut at),
+                        )
+                        .await?;
+                        load.list(
+                            listing::HARNESSES,
+                            |window| client.list_harnesses(v1::ListHarnessesRequest { window }),
+                            |r: v1::ListHarnessesResponse| (r.rows, r.page, r.at),
+                            Loaded::Harness,
+                            (&mut rows, &mut at),
+                        )
+                        .await?;
+                        load.list(
+                            listing::MODELS,
+                            |window| {
+                                client.list_models(v1::ListModelsRequest {
+                                    window,
+                                    harness_key: None,
+                                })
+                            },
+                            |r: v1::ListModelsResponse| (r.rows, r.page, r.at),
+                            Loaded::Model,
+                            (&mut rows, &mut at),
+                        )
+                        .await?;
+                        load.list(
+                            listing::POOLS,
+                            |window| {
+                                client.list_pools(v1::ListPoolsRequest {
+                                    window,
+                                    harness_key: None,
+                                })
+                            },
+                            |r: v1::ListPoolsResponse| (r.rows, r.page, r.at),
+                            Loaded::Pool,
+                            (&mut rows, &mut at),
+                        )
+                        .await?;
+                        let usage = collect_pages(
+                            MAX_LIST_PAGES,
+                            MAX_USAGE_SAMPLES,
+                            None,
+                            |token, size| {
                                 let call = client.list_usage(v1::ListUsageRequest {
                                     window: with_page(fwd(), token, size),
                                     account_key: None,
                                 });
                                 async move { call.await.map(|r| (r.rows, r.page)) }
-                            })
-                            .await?;
+                            },
+                        )
+                        .await?;
+                        rows.push(Loaded::List(ListReport::new("usage_samples", &usage)));
                         rows.extend(usage.rows.into_iter().map(Loaded::UsageSample));
                         rows.push(Loaded::UsagePagesComplete(usage.complete));
                         if let Some(listed) = optional(
@@ -8255,28 +8267,28 @@ impl Inner {
                             )
                             .await,
                         )? {
+                            rows.push(Loaded::List(ListReport::new("account_sources", &listed)));
                             rows.push(Loaded::AccountSources(listed.rows, listed.complete));
                         }
                     }
                 }
                 Collection::Environments => {
-                    let r = client
-                        .list_environments(v1::ListEnvironmentsRequest { window: fwd() })
-                        .await?;
-                    at = r.at;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::Environment(x))),
-                    );
-                    let r = client
-                        .list_routes(v1::ListRoutesRequest { window: fwd() })
-                        .await?;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::ConnectionRoute(x))),
-                    );
+                    load.list(
+                        listing::ENVIRONMENTS,
+                        |window| client.list_environments(v1::ListEnvironmentsRequest { window }),
+                        |r: v1::ListEnvironmentsResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::Environment(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
+                    load.list(
+                        listing::CONNECTION_ROUTES,
+                        |window| client.list_routes(v1::ListRoutesRequest { window }),
+                        |r: v1::ListRoutesResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::ConnectionRoute(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                     if let Some(status) = optional(
                         client
                             .get_update_status(get_update_status_request(target.clone()))
@@ -8298,19 +8310,21 @@ impl Inner {
                         )
                         .await,
                     )? {
+                        rows.push(Loaded::List(ListReport::new("tab_bindings", &listed)));
                         rows.push(Loaded::TabBindings(listed.rows, listed.complete));
                     }
                 }
                 Collection::Recovery => {
-                    let r = client
-                        .list_recovery_batches(v1::ListRecoveryBatchesRequest { window: fwd() })
-                        .await?;
-                    at = r.at;
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::RecoveryBatch(x))),
-                    );
+                    load.list(
+                        listing::RECOVERY_BATCHES,
+                        |window| {
+                            client.list_recovery_batches(v1::ListRecoveryBatchesRequest { window })
+                        },
+                        |r: v1::ListRecoveryBatchesResponse| (r.rows, r.page, r.at),
+                        |x| Loaded::Change(Change::RecoveryBatch(x)),
+                        (&mut rows, &mut at),
+                    )
+                    .await?;
                 }
                 Collection::PrChecks => {
                     let scope = scope_of(target.entity_id.as_deref());
@@ -8331,6 +8345,7 @@ impl Inner {
                     )
                     .await?;
                     at = first_at.or(at);
+                    rows.push(Loaded::List(ListReport::new("pr_checks", &listed)));
                     rows.push(Loaded::PrChecks(ScopedRows::new(listed, scope)));
                 }
                 Collection::PrThreads => {
@@ -8352,6 +8367,7 @@ impl Inner {
                     )
                     .await?;
                     at = first_at.or(at);
+                    rows.push(Loaded::List(ListReport::new("pr_threads", &listed)));
                     rows.push(Loaded::PrThreads(ScopedRows::new(listed, scope)));
                 }
                 Collection::PrChanges => {
@@ -8373,6 +8389,7 @@ impl Inner {
                     )
                     .await?;
                     at = first_at.or(at);
+                    rows.push(Loaded::List(ListReport::new("pr_changes", &listed)));
                     rows.push(Loaded::PrChanges(ScopedRows::new(listed, scope)));
                 }
                 Collection::PrHunks => {
@@ -8394,6 +8411,7 @@ impl Inner {
                     )
                     .await?;
                     at = first_at.or(at);
+                    rows.push(Loaded::List(ListReport::new("pr_hunks", &listed)));
                     rows.push(Loaded::PrHunks(ScopedRows::new(listed, scope)));
                 }
                 Collection::Markers => {
@@ -8410,6 +8428,7 @@ impl Inner {
                     )
                     .await?;
                     at = first_at.or(at);
+                    rows.push(Loaded::List(ListReport::new("markers", &listed)));
                     rows.push(Loaded::Markers(ScopedRows::new(listed, scope)));
                 }
                 Collection::ScheduledTasks => {
@@ -8432,6 +8451,7 @@ impl Inner {
                         .await,
                     )? {
                         at = first_at.clone().or(at);
+                        rows.push(Loaded::List(ListReport::new("scheduled_tasks", &listed)));
                         rows.push(Loaded::ScheduledTasks(
                             ScopedRows::new(listed, scope),
                             first_at,
@@ -8529,6 +8549,7 @@ mod tests {
             scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
             project_sync: crate::project_sync::ProjectSyncState::default(),
             in_flight_project_reads: 0,
+            short_lists: ShortLists::default(),
         };
         let summary = |cost| v1::MissionRoiSummary {
             observed_cost_micros: cost,
@@ -9711,6 +9732,7 @@ mod tests {
             scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
             project_sync: crate::project_sync::ProjectSyncState::default(),
             in_flight_project_reads: 0,
+            short_lists: ShortLists::default(),
         };
         let older = state.begin_refresh();
         let newer = state.begin_refresh();
@@ -9840,153 +9862,6 @@ mod tests {
         assert!(!view.requests.contains_key("r00000"));
     }
 
-    #[test]
-    fn collect_pages_follows_tokens_and_stops_on_repeats_and_caps() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let page = |rows: Vec<u32>, next: &str, has_more: bool| {
-            Ok((
-                rows,
-                Some(v1::PageInfo {
-                    next_page_token: next.into(),
-                    has_more,
-                    total_count_hint: None,
-                }),
-            ))
-        };
-        let listed = rt
-            .block_on(collect_pages(8, usize::MAX, None, |token, _| {
-                let result = match token.as_str() {
-                    "" => page(vec![1, 2], "a", true),
-                    "a" => page(vec![3], "b", true),
-                    _ => page(vec![4], "", false),
-                };
-                async move { result }
-            }))
-            .unwrap();
-        assert_eq!(
-            listed,
-            PagedList {
-                rows: vec![1, 2, 3, 4],
-                complete: true,
-                next_page_token: None
-            }
-        );
-        let listed = rt
-            .block_on(collect_pages(8, usize::MAX, None, |_, _| {
-                let result = page(vec![1], "a", true);
-                async move { result }
-            }))
-            .unwrap();
-        assert_eq!(
-            (listed.rows.len(), listed.complete, listed.next_page_token),
-            (2, false, None),
-            "a repeated token stops without a resumable token"
-        );
-        let listed = rt
-            .block_on(collect_pages(3, usize::MAX, None, |token, _| {
-                let result = page(vec![1], &format!("{token}x"), true);
-                async move { result }
-            }))
-            .unwrap();
-        assert_eq!((listed.rows.len(), listed.complete), (3, false), "page cap");
-        assert_eq!(listed.next_page_token.as_deref(), Some("xxx"));
-        let listed = rt
-            .block_on(collect_pages(8, 2, None, |token, _| {
-                let result = page(vec![1], &format!("{token}x"), true);
-                async move { result }
-            }))
-            .unwrap();
-        assert_eq!((listed.rows.len(), listed.complete), (2, false), "row cap");
-        assert_eq!(listed.next_page_token.as_deref(), Some("xx"));
-        let error = rt.block_on(collect_pages::<u32, _>(8, 8, None, |_, _| async {
-            Err(ClientError::Transport("down".into()))
-        }));
-        assert!(matches!(error, Err(ClientError::Transport(_))));
-    }
-
-    #[test]
-    fn collect_pages_bounds_page_size_and_never_exceeds_the_row_cap() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let sizes = std::sync::Mutex::new(Vec::new());
-        let listed = rt
-            .block_on(collect_pages(8, 120, None, |token, size| {
-                sizes.lock().unwrap().push(size);
-                let n: u32 = token.parse().unwrap_or(0);
-                let rows: Vec<u32> = (n..n + size).collect();
-                let next = (n + size).to_string();
-                async move {
-                    Ok((
-                        rows,
-                        Some(v1::PageInfo {
-                            next_page_token: next,
-                            has_more: true,
-                            total_count_hint: None,
-                        }),
-                    ))
-                }
-            }))
-            .unwrap();
-        assert_eq!(
-            *sizes.lock().unwrap(),
-            [50, 50, 20],
-            "asks only for what fits"
-        );
-        assert_eq!(listed.rows.len(), 120);
-        assert!(!listed.complete);
-        assert_eq!(listed.next_page_token.as_deref(), Some("120"));
-
-        let starts = std::sync::Mutex::new(Vec::new());
-        let resumed = rt
-            .block_on(collect_pages(8, 120, Some("120"), |token, _| {
-                starts.lock().unwrap().push(token);
-                async move { Ok((vec![7u32], None)) }
-            }))
-            .unwrap();
-        assert_eq!(*starts.lock().unwrap(), ["120"]);
-        assert!(resumed.complete && resumed.next_page_token.is_none());
-
-        let overfull = rt
-            .block_on(collect_pages(8, 3, None, |_, _| async {
-                Ok((
-                    (0..10u32).collect(),
-                    Some(v1::PageInfo {
-                        next_page_token: "n".into(),
-                        has_more: true,
-                        total_count_hint: None,
-                    }),
-                ))
-            }))
-            .unwrap();
-        assert_eq!(
-            overfull.rows,
-            [0, 1, 2],
-            "a peer ignoring page_size is truncated"
-        );
-        assert!(!overfull.complete);
-        assert_eq!(overfull.next_page_token, None);
-
-        let window = with_page(
-            Some(v1::Window {
-                page: Some(v1::PageRequest {
-                    page_size: 10,
-                    page_token: String::new(),
-                }),
-                ..Default::default()
-            }),
-            "t".into(),
-            50,
-        )
-        .unwrap();
-        assert_eq!(
-            window.page.map(|p| (p.page_size, p.page_token)),
-            Some((10, "t".into()))
-        );
-    }
-
     fn test_state() -> State {
         State {
             view: StoreSnapshot::default(),
@@ -10001,6 +9876,7 @@ mod tests {
             scheduled_tasks_watermark: ScheduledTasksWatermark::default(),
             project_sync: crate::project_sync::ProjectSyncState::default(),
             in_flight_project_reads: 0,
+            short_lists: ShortLists::default(),
         }
     }
 

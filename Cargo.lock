@@ -197,6 +197,7 @@ dependencies = [
  "tokio-tungstenite",
  "tonic",
  "tower",
+ "tracing",
  "uuid",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
