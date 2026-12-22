@@ -154,7 +154,13 @@ const VERIFY_READ: &[&str] = &["get_attestation"];
 const VERIFY_FULL: &[&str] = &["verify", "get_attestation"];
 const FINDING_UPDATE: &[&str] = &["update"];
 const FINDING_FULL: &[&str] = &["triage", "update"];
-const LANE_COMPLETE: &[&str] = &["mark_done", "land_lane", "retry_landing"];
+const LANE_COMPLETE: &[&str] = &[
+    "mark_done",
+    "land_lane",
+    "retry_landing",
+    "mark_code_ready",
+    "reconcile_upstream",
+];
 const PR_READ: &[&str] = &["list_prs", "list_checks", "list_threads"];
 const PR_FULL: &[&str] = &[
     "list_prs",
@@ -260,7 +266,8 @@ fn plan_manage(access: Access) -> Value {
                             "required_output": {
                                 "type": "string",
                                 "description": "contract:<slug>@>=1 for lane/seam edges"
-                            }
+                            },
+                            "unlock_on": choice(&["verified", "code_ready"])
                         })
                     )
                 },
@@ -625,6 +632,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "head_sha": {},
                 "attestation_ref": {},
                 "stage_receipt": {},
+                "branch": {},
                 "red_before_green": red_before_green()
             }),
         ),

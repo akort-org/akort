@@ -13,6 +13,7 @@ use rusqlite::OptionalExtension;
 
 #[cfg(test)]
 pub(crate) use super::edge_storage_key as commit_dag_edge_key;
+use super::pipelining::{UnlockOn, hooks, store};
 use super::{allocate_edge_storage_key, bump_structure, contracts, grants, lock_key, put_node};
 use crate::authz::{self, ActorKind, BuiltInTool, CanonicalRole};
 use crate::clock::ts;
@@ -251,6 +252,14 @@ pub fn execute_commit_dag(
         }
     };
 
+    let write_failed = |step: &str, rejection: Rejection| {
+        let code = rejection.code().unwrap_or(IssueCode::Unsupported);
+        let detail = format!("failed to {step}");
+        tracing::error!(mission = %input.mission_id, code = code.as_str_name(), "commit_dag rolled back: {detail}");
+        let rejected = CommitDagRejected::simple(input, code, None, detail);
+        (rejection, Box::new(rejected))
+    };
+
     let existing_live_ids: Vec<String> = tx
         .internal_ref()
         .nodes
@@ -296,7 +305,7 @@ pub fn execute_commit_dag(
     }
 
     let mut pending_edge_keys = std::collections::BTreeSet::new();
-    for edge in &input.edges {
+    for (edge, &policy) in input.edges.iter().zip(&validated.edge_policies) {
         let edge_id = allocate_edge_storage_key(
             &tx.state().tables.edges,
             &pending_edge_keys,
@@ -310,6 +319,10 @@ pub fn execute_commit_dag(
             dependent_id: edge.dependent_id.clone(),
             required_output: edge.required_output.clone(),
         });
+        if policy == UnlockOn::CodeReady {
+            store::put_edge_policy(tx, &edge_id, policy)
+                .map_err(|rejection| write_failed("store the edge unlock policy", rejection))?;
+        }
         bump_structure(tx, &edge.prerequisite_id);
         bump_structure(tx, &edge.dependent_id);
     }
@@ -377,6 +390,8 @@ pub fn execute_commit_dag(
             version: c.version,
             mission_id: input.mission_id.clone(),
         });
+        hooks::on_contract_published(tx, &input.mission_id, &c.name)
+            .map_err(|rejection| write_failed("record the contract publication", rejection))?;
     }
 
     let new_revision = {

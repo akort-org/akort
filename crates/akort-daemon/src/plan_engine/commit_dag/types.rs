@@ -84,6 +84,9 @@ pub struct CommitDagEdgeInput {
     pub dependent_id: String,
     #[serde(default)]
     pub required_output: String,
+    /// Raw so an unknown value becomes a diagnostic; skipped when absent to keep request digests stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_on: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +334,14 @@ fn build_next_step(
             (
                 "contract_requirement_exceeds_bound",
                 "Shorten required_output strings to <= 120 bytes.",
+            ),
+            (
+                "invalid_unlock_on",
+                "Set unlock_on to verified or code_ready, or omit it.",
+            ),
+            (
+                "unlock_on_launched_dependent",
+                "Omit unlock_on for dependents that are already running or done.",
             ),
         ];
         let parts: Vec<&str> = clauses

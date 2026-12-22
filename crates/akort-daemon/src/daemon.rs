@@ -504,7 +504,10 @@ impl LedgerRedact for Option<v1::McpServerConfig> {
     }
 }
 
-fn meta_identity(meta: Option<&v1::CommandMeta>, env: &str) -> Result<CommandIdentity, Status> {
+pub(crate) fn meta_identity(
+    meta: Option<&v1::CommandMeta>,
+    env: &str,
+) -> Result<CommandIdentity, Status> {
     let meta = meta.ok_or_else(|| Status::invalid_argument("meta is required"))?;
     akort_proto::parse_request_id("meta.client_request_id", &meta.client_request_id)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1192,7 +1195,7 @@ commands! {
     UpdateFindingRequest => plan_engine::update_finding, auth |r, _id| CommandAction::UpdateFinding {
         evidence_ref: r.evidence_ref.clone(),
     };
-    MarkDoneRequest => plan_engine::mark_done, auth |_r, _id| CommandAction::LaneComplete, redact attestation;
+    MarkDoneRequest => plan_engine::mark_done, auth |_r, _id| CommandAction::LaneComplete, redact attestation, admit plan_engine::pipelining::command::admit_mark_done => plan_engine::mark_done_admitted;
     LandLaneRequest => plan_engine::land_lane, auth |_r, _id| CommandAction::LaneComplete;
     RetryLandingRequest => plan_engine::retry_landing, auth |r, _id| CommandAction::RetryLanding {
         stage_receipt: r.stage_receipt.clone(),
@@ -3680,10 +3683,16 @@ impl AkortDaemon {
         })
     }
 
-    pub fn shutdown(&self) {
+    /// Tells every worker to stop; the writer and the state lock stay held so that they can finish what they began.
+    pub fn signal_shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
         self.schedule_notify.notify_waiters();
+    }
+
+    /// Closes the writer and lets a successor in; join whatever may still move a worktree first.
+    pub fn shutdown(&self) {
+        self.signal_shutdown();
         if let Some(credentials) = self.mesh.credentials() {
             credentials.drain();
         }

@@ -62,6 +62,7 @@ fn every_instruction_section_is_under_the_hard_byte_limit() {
         owned_files: (0..400)
             .map(|i| format!("crates/x/src/file_{i:03}.rs"))
             .collect(),
+        interaction_mode: None,
         stages: vec![],
     };
     for adapter in ADAPTERS {
@@ -196,6 +197,7 @@ fn turn_one_header_carries_no_doc_bodies() {
         depth: 1,
         worktree_path: Some("/work/lane".into()),
         owned_files: vec!["crates/x/src/a.rs".into()],
+        interaction_mode: None,
         stages: vec![],
     };
     for adapter in ADAPTERS {
@@ -302,6 +304,7 @@ async fn turn_one_launch_prompt_points_at_seeded_docs_without_their_bodies() {
         depth: 1,
         worktree_path: None,
         owned_files: vec!["crates/stream/src/lib.rs".into()],
+        interaction_mode: None,
         stages: vec![],
     };
     for adapter in ADAPTERS {

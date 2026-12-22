@@ -75,6 +75,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         18,
         include_str!("../migrations/0018_commit_dag_outcomes.sql"),
     ),
+    (
+        19,
+        include_str!("../migrations/0019_speculative_pipelining.sql"),
+    ),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.
@@ -2918,6 +2922,8 @@ fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> {
     if let Some(body) = internal {
         state.internal = serde_json::from_str(&body)?;
     }
+    state.internal.pipelining =
+        std::sync::Arc::new(crate::plan_engine::pipelining::store::load(conn)?);
     Ok(state)
 }
 

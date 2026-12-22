@@ -18,6 +18,7 @@ mod commit_dag;
 mod cross_read;
 mod handlers;
 pub(crate) mod next_step;
+mod pipelining;
 mod schedule;
 mod schema;
 pub(crate) mod spawn;

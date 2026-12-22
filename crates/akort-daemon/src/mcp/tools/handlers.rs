@@ -116,6 +116,8 @@ const LANE_COMPLETE_ACTIONS: &[ActionSpec] = &[
     write_action("mark_done"),
     write_action("land_lane"),
     write_action("retry_landing"),
+    write_action("mark_code_ready"),
+    write_action("reconcile_upstream"),
 ];
 const PR_ACTIONS: &[ActionSpec] = &[
     read_action("list_prs"),
@@ -832,6 +834,7 @@ pub(super) async fn dispatch_plan_edit(
     let mission_override = opt_str(args, "mission_id")?;
     let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
     let target = default_target(daemon, actor, mission_override, node_id, None, None, None);
+    let mission_id = target.mission_id.clone();
     let meta = build_meta(request_id, actor, target, expected_revision);
     let receipt = match action {
         "edit_node" => {
@@ -849,15 +852,26 @@ pub(super) async fn dispatch_plan_edit(
         }
         "run_ready" => {
             let selection_ref = opt_ref(args, "selection_ref")?;
-            daemon
+            let receipt = daemon
                 .submit(
                     actor,
                     v1::RunReadyRequest {
                         meta,
-                        selection_ref,
+                        selection_ref: selection_ref.clone(),
                     },
                 )
-                .await?
+                .await?;
+            let (mut payload, is_error) = receipt_to_json(&receipt);
+            if !is_error {
+                super::pipelining::attach_speculative_lanes(
+                    daemon,
+                    actor,
+                    mission_id.as_deref(),
+                    selection_ref.as_ref(),
+                    &mut payload,
+                );
+            }
+            return Ok((payload, is_error));
         }
         "review_delta" => {
             let structural_revision = req_u64(args, "structural_revision")?;
@@ -1289,7 +1303,7 @@ pub(super) async fn dispatch_lane_verify(
         "verify" => {
             let explicit_baseline = opt_ref(args, "baseline_ref")?;
             let explicit_head = opt_str(args, "head_sha")?.map(str::to_owned);
-            let (default_baseline_sha, default_head_sha) =
+            let (default_baseline_sha, default_head_sha, unselectable) =
                 if explicit_baseline.is_none() || explicit_head.is_none() {
                     daemon.read(|state| {
                         let valid_sha = |s: &str| akort_proto::validate_git_sha("sha", s).is_ok();
@@ -1307,24 +1321,33 @@ pub(super) async fn dispatch_lane_verify(
                             .get::<v1::PlanNode>(node_id)
                             .and_then(|node| node.reviewed_sha.as_deref())
                             .filter(|s| valid_sha(s));
-                        let pr_head = plan_engine::lane_pr(state, node_id)
+                        // `plan_verify_lane` refuses an unknown PR itself.
+                        let bound = plan_engine::review_gates::bound_pr(state, node_id);
+                        let pr_head = bound
+                            .unwrap_or_default()
                             .map(|pr| pr.head_sha.as_str())
                             .filter(|s| valid_sha(s));
-                        let base = adopted
-                            .or(att_head)
-                            .or(reviewed)
-                            .or(pr_head)
-                            .map(str::to_owned);
+                        // `plan_verify_lane` picks the baseline of a lane with speculative obligations.
+                        let obliged =
+                            plan_engine::pipelining::gate::has_obligations(state, node_id);
+                        let (base, unselectable) = if obliged {
+                            let picked = super::pipelining::verify_baseline(state, node_id);
+                            (None, picked.is_none())
+                        } else {
+                            let base = adopted.or(att_head).or(reviewed).or(pr_head);
+                            (base.map(str::to_owned), base.is_none())
+                        };
                         let head = pr_head
                             .or(att_head)
                             .or(reviewed)
                             .or(adopted)
                             .map(str::to_owned);
-                        (base, head)
+                        (base, head, unselectable)
                     })
                 } else {
-                    (None, None)
+                    (None, None, false)
                 };
+            let baseline_missing = explicit_baseline.is_none() && unselectable;
             let baseline_ref = explicit_baseline.or_else(|| {
                 default_baseline_sha.map(|id| v1::Ref {
                     kind: "refs".into(),
@@ -1333,6 +1356,7 @@ pub(super) async fn dispatch_lane_verify(
                     ..Default::default()
                 })
             });
+            let head_missing = explicit_head.is_none() && default_head_sha.is_none();
             let head_sha = explicit_head.or(default_head_sha).unwrap_or_default();
             let target = default_target(daemon, actor, None, Some(node_id), None, None, None);
             let receipt = daemon
@@ -1345,12 +1369,37 @@ pub(super) async fn dispatch_lane_verify(
                     },
                 )
                 .await?;
+            // Checked after the submit, which authorizes the caller before anything about the lane is told.
+            let invalid = receipt
+                .issue
+                .as_ref()
+                .is_some_and(|issue| issue.code == Some(v1::IssueCode::InvalidArgument as i32));
+            if invalid && (baseline_missing || head_missing) {
+                return Err(unselected_commits(node_id, baseline_missing, head_missing));
+            }
             Ok(receipt_to_json(&receipt))
         }
         other => Err(McpError::InvalidArgument(format!(
             "unknown lane_verify action {other:?}"
         ))),
     }
+}
+
+/// Names what `lane_verify` could not pick a default for.
+fn unselected_commits(node_id: &str, baseline: bool, head: bool) -> McpError {
+    let mut pass = Vec::new();
+    if baseline {
+        pass.push(
+            "baseline_ref={\"kind\":\"refs\",\"id\":\"<full sha of the commit the lane's own changes start from>\"}",
+        );
+    }
+    if head {
+        pass.push("head_sha=<full sha of the lane's branch tip>");
+    }
+    McpError::InvalidArgument(format!(
+        "no commit can be selected for the omitted arguments of lane {node_id}: pass {}",
+        pass.join(" and ")
+    ))
 }
 
 pub(super) async fn dispatch_finding_triage(
@@ -1446,6 +1495,15 @@ pub(super) async fn dispatch_lane_complete(
     args: &Map<String, Value>,
     request_id: &str,
 ) -> Result<(Value, bool), McpError> {
+    match opt_str(args, "action")? {
+        Some("mark_code_ready") => {
+            return super::pipelining::mark_code_ready(daemon, actor, args, request_id).await;
+        }
+        Some("reconcile_upstream") => {
+            return super::pipelining::reconcile_upstream(daemon, actor, args, request_id).await;
+        }
+        _ => {}
+    }
     reject_unknown_keys(
         args,
         &[

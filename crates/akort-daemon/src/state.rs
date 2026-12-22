@@ -1113,6 +1113,12 @@ pub struct InternalState {
     pub queued_send_meta: BTreeMap<String, QueuedSendMeta>,
     #[serde(default)]
     pub node_specs: BTreeMap<String, NodeSpecMeta>,
+    /// Lane id to its linked PR ids as far as their order is known, last link last; only lanes with several PRs have an entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_pr_order: BTreeMap<String, Vec<String>>,
+    /// Mirror of the 0019 tables, loaded by `load_state`; never part of the JSON snapshot.
+    #[serde(skip)]
+    pub pipelining: std::sync::Arc<crate::plan_engine::pipelining::PipeliningState>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

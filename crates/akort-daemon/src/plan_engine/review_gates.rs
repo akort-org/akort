@@ -5,6 +5,9 @@ use akort_proto::v1::{CheckStatus, CodeKind, IssueCode, PlanNodeKind, TriageDisp
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension};
 
+use super::pipelining::command::TipAdmission;
+use super::pipelining::{gate, hooks, launch};
+use super::pr_order::{self, PrUnknown};
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
 use super::{contracts, scope};
 use crate::error::{
@@ -13,7 +16,7 @@ use crate::error::{
 };
 use crate::mission::{bump, control, enum_field, expect_revision, required, revision, target};
 use crate::staging::read_sealed;
-use crate::state::{DaemonState, ReviewBinding, ref_id};
+use crate::state::{Attestation, DaemonState, ReviewBinding, ref_id};
 use crate::storage::{self, Accepted, Decision, Tx};
 use crate::telemetry;
 
@@ -23,7 +26,11 @@ pub const FIX_NOW_UNRESOLVED: &str = "fix_now_unresolved";
 pub const FIX_NOW_REREVIEW_REQUIRED: &str = "fix_now_rereview_required";
 pub const USE_LAND_LANE: &str = "use_land_lane";
 pub const BLOCKING_FINDING_OPEN: &str = "blocking_finding_open";
+pub const REVIEW_MISSING_OR_STALE: &str = "review_missing_or_stale";
+pub const VERIFICATION_MISSING: &str = "verification_missing";
 pub const CI_EVIDENCE_MISSING: &str = "ci_evidence_missing";
+/// Several PRs were linked before their order was recorded; linking one again makes it current.
+pub const CURRENT_PR_UNKNOWN: &str = "current_pr_unknown";
 pub const WAITING_ON_CROSS_FAMILY_QUOTA: &str = "waiting_on_cross_family_quota";
 pub const REVIEW_ROUND_CAP: &str = "review_round_cap";
 pub const EXCLUSIVE_RESOURCE_LEASE_REQUIRED: &str = "exclusive_resource_lease_required";
@@ -484,7 +491,7 @@ pub(crate) fn triage_finding(tx: &mut Tx, request: &v1::TriageFindingRequest) ->
 }
 
 /// FixNow: the prior verdict no longer covers the node; an APPROVE at the new review generation is required.
-fn invalidate_review(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
+pub(super) fn invalidate_review(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
     let Some(mut node) = tx.get::<v1::PlanNode>(node_id).cloned() else {
         return Ok(());
     };
@@ -540,7 +547,7 @@ pub fn untriaged<'a>(state: &'a DaemonState, node_id: &str) -> Vec<&'a v1::Findi
         .collect()
 }
 
-fn blocker(env: &str, lane_id: &str, blocking: v1::Ref, reason: &str) -> v1::Blocker {
+pub(super) fn blocker(env: &str, lane_id: &str, blocking: v1::Ref, reason: &str) -> v1::Blocker {
     v1::Blocker {
         r#ref: Some(v1::Ref {
             kind: "blockers".to_owned(),
@@ -559,7 +566,7 @@ fn blocker(env: &str, lane_id: &str, blocking: v1::Ref, reason: &str) -> v1::Blo
     }
 }
 
-fn node_ref(env: &str, node_id: &str) -> v1::Ref {
+pub(super) fn node_ref(env: &str, node_id: &str) -> v1::Ref {
     v1::Ref {
         kind: "plan_nodes".to_owned(),
         id: node_id.to_owned(),
@@ -673,6 +680,7 @@ pub fn compute_review_and_finding_blockers(
         ));
     }
     out.extend(contracts::required_outputs_blockers(state, env, node_id));
+    out.extend(gate::blockers(state, env, node_id));
     out.extend(scope::completion_gate(state, sql, env, node_id)?);
     if let Some(node) = state.get::<v1::PlanNode>(node_id) {
         out.extend(control::stage_blockers(state, env, &node.owner));
@@ -701,8 +709,56 @@ pub fn requires_pr(node: &v1::PlanNode) -> bool {
     })
 }
 
+pub(crate) fn is_merged(pr: &v1::PullRequest) -> bool {
+    pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
+}
+
+/// The lane's current PR: with speculative obligations the last one linked, else the first by storage key.
+pub(crate) fn current_pr<'a>(
+    state: &'a DaemonState,
+    lane_id: &str,
+) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
+    if gate::has_obligations(state, lane_id) {
+        return pr_order::current(state, lane_id);
+    }
+    Ok(state.tables.prs.values().find(|pr| pr.lane_id == lane_id))
+}
+
+/// `current_pr` for display and lookups, also `None` when it is unknown; a decision must tell the two apart.
 pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
-    state.tables.prs.values().find(|pr| pr.lane_id == lane_id)
+    current_pr(state, lane_id).ok().flatten()
+}
+
+/// The linked PR whose head the node's evidence must name; `Ok(None)` for a node judged at its local tip or without a PR.
+pub(crate) fn bound_pr<'a>(
+    state: &'a DaemonState,
+    node_id: &str,
+) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
+    let at_local_tip = state
+        .get::<v1::PlanNode>(node_id)
+        .is_some_and(|node| gate::needs_local_tip(state, node));
+    if at_local_tip {
+        Ok(None)
+    } else {
+        current_pr(state, node_id)
+    }
+}
+
+pub(crate) fn current_pr_unknown(tx: &Tx, node_id: &str) -> Rejection {
+    gate_blocked(tx.make_ref(CURRENT_PR_UNKNOWN, node_id, 0), 1)
+}
+
+/// The node's passing attestation, if it was taken at the current `evidence_revision`.
+pub(super) fn current_attestation<'a>(
+    state: &'a DaemonState,
+    node_id: &str,
+) -> Option<&'a Attestation> {
+    let evidence_revision = state
+        .get::<v1::PlanNode>(node_id)
+        .map_or(0, |node| node.evidence_revision);
+    let attestation = state.internal.nodes.get(node_id)?.attestation.as_ref()?;
+    (attestation.passed == Some(true) && attestation.evidence_revision == evidence_revision)
+        .then_some(attestation)
 }
 
 fn pr_blockers(
@@ -713,9 +769,13 @@ fn pr_blockers(
 ) -> Vec<v1::Blocker> {
     let mut out = Vec::new();
     let lane_ref = node_ref(env, lane_id);
-    let Some(pr) = lane_pr(state, lane_id) else {
-        out.push(blocker(env, lane_id, lane_ref, "no_linked_pr"));
-        return out;
+    let pr = match current_pr(state, lane_id) {
+        Ok(Some(pr)) => pr,
+        missing => {
+            let reason = missing.map_or(CURRENT_PR_UNKNOWN, |_| "no_linked_pr");
+            out.push(blocker(env, lane_id, lane_ref, reason));
+            return out;
+        }
     };
     let head = head_sha.unwrap_or(&pr.head_sha);
     if head != pr.head_sha {
@@ -733,7 +793,7 @@ fn pr_blockers(
                 env,
                 lane_id,
                 lane_ref.clone(),
-                "review_missing_or_stale",
+                REVIEW_MISSING_OR_STALE,
             ));
         }
     }
@@ -764,21 +824,10 @@ fn pr_blockers(
             CI_EVIDENCE_MISSING,
         ));
     }
-    let evidence_revision = state
-        .get::<v1::PlanNode>(lane_id)
-        .map_or(0, |node| node.evidence_revision);
-    let attested = state
-        .internal
-        .nodes
-        .get(lane_id)
-        .and_then(|meta| meta.attestation.as_ref())
-        .is_some_and(|attestation| {
-            attestation.head_sha == head
-                && attestation.passed == Some(true)
-                && attestation.evidence_revision == evidence_revision
-        });
+    let attested =
+        current_attestation(state, lane_id).is_some_and(|attestation| attestation.head_sha == head);
     if !attested {
-        out.push(blocker(env, lane_id, lane_ref, "verification_missing"));
+        out.push(blocker(env, lane_id, lane_ref, VERIFICATION_MISSING));
     }
     out
 }
@@ -812,8 +861,7 @@ pub fn mark_done_blockers(
         return compute_review_and_finding_blockers(state, sql, env, node_id);
     }
     let mut out = lane_blockers(state, sql, env, node_id, None)?;
-    let unmerged_pr = lane_pr(state, node_id)
-        .is_some_and(|pr| pr.queue_state != Some(v1::MergeQueueState::Merged as i32));
+    let unmerged_pr = lane_pr(state, node_id).is_some_and(|pr| !is_merged(pr));
     if unmerged_pr {
         out.push(blocker(env, node_id, node_ref(env, node_id), USE_LAND_LANE));
     }
@@ -838,7 +886,9 @@ pub fn blockers_for(
                 )
             })
             .collect(),
-        "lane_blockers" => lane_blockers(state, sql, env, &reference.id, None)?,
+        "lane_blockers" | CURRENT_PR_UNKNOWN => {
+            lane_blockers(state, sql, env, &reference.id, None)?
+        }
         USE_LAND_LANE => mark_done_blockers(state, sql, env, &reference.id)?,
         MISSION_FENCED => mission_fenced_blockers(state, sql, env, &reference.id)?,
         _ => Vec::new(),
@@ -920,9 +970,12 @@ pub fn lane_gate_with_blockers(
         return Ok(None);
     };
     let blockers = lane_blockers(state, sql, env, lane_id, None)?;
-    let head = lane_pr(state, lane_id)
-        .map(|pr| pr.head_sha.clone())
-        .unwrap_or_default();
+    let head = if gate::needs_local_tip(state, node) {
+        gate::evidence_head(state, node)
+    } else {
+        lane_pr(state, lane_id).map(|pr| pr.head_sha.as_str())
+    };
+    let head = head.unwrap_or_default().to_owned();
     let gate = v1::LaneGate {
         target: Some(target.clone()),
         eligible: blockers.is_empty(),
@@ -970,11 +1023,10 @@ fn completion_rejection(
     if blockers.is_empty() {
         return Ok(None);
     }
-    let kind = if blockers.iter().any(|b| b.reason_code == USE_LAND_LANE) {
-        USE_LAND_LANE
-    } else {
-        "lane_blockers"
-    };
+    let kind = [CURRENT_PR_UNKNOWN, USE_LAND_LANE]
+        .into_iter()
+        .find(|kind| blockers.iter().any(|b| b.reason_code == *kind))
+        .unwrap_or("lane_blockers");
     Err(gate_blocked(
         tx.make_ref(kind, &node.id, node.revision),
         blockers.len() as u64,
@@ -996,14 +1048,16 @@ fn witnessed_evidence(
     Ok(Some((attestation, record)))
 }
 
-/// The green run must be the attested completion head, and a linked PR's current head when one exists.
+/// The green run must be the attested completion head, and the current head of the PR that binds the node, if any.
 fn evidence_binds_to_head(
-    state: &DaemonState,
+    tx: &Tx,
     node_id: &str,
     attestation: &v1::LaneAttestation,
     record: &v1::RedBeforeGreen,
 ) -> Result<(), Rejection> {
-    let on_pr_head = lane_pr(state, node_id).is_none_or(|pr| pr.head_sha == attestation.head_sha);
+    let bound = bound_pr(tx.state(), node_id);
+    let bound = bound.map_err(|PrUnknown| current_pr_unknown(tx, node_id))?;
+    let on_pr_head = bound.is_none_or(|pr| pr.head_sha == attestation.head_sha);
     if record.green_at_sha == attestation.head_sha && on_pr_head {
         Ok(())
     } else {
@@ -1055,10 +1109,19 @@ fn record_witness(
 }
 
 pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
+    mark_done_admitted(tx, request, TipAdmission::NotNeeded)
+}
+
+pub(crate) fn mark_done_admitted(
+    tx: &mut Tx,
+    request: &v1::MarkDoneRequest,
+    tip: TipAdmission,
+) -> Decision {
     let evidence = witnessed_evidence(request.attestation.as_ref())?;
     let node_id = node_target(&request.meta)?;
+    launch::record(tx, &node_id, launch::LaunchKind::Late)?;
     if let Some((attestation, record)) = evidence {
-        evidence_binds_to_head(tx.state(), &node_id, attestation, record)?;
+        evidence_binds_to_head(tx, &node_id, attestation, record)?;
     }
     let mut node = live_node(tx, &node_id)?;
     expect_revision(&request.meta, node.revision)?;
@@ -1067,7 +1130,13 @@ pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision 
     if let Some(nudged) = completion_rejection(tx, &node, &blockers)? {
         return Ok(nudged);
     }
+    let final_sha = gate::completion_head(tx, &node, &tip)?;
     if let Some((attestation, record)) = evidence {
+        if let Some(f1) = final_sha.as_ref().filter(|f1| **f1 != attestation.head_sha) {
+            tracing::warn!(node = %node_id, final_sha = %f1, witness = %attestation.head_sha,
+                "completion refused: the witness does not name the final sha");
+            return Err(invalid());
+        }
         record_witness(tx, &node_id, attestation, record)?;
     }
     {
@@ -1080,6 +1149,7 @@ pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision 
     }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
+    hooks::on_done(tx, &node_id, final_sha.as_deref())?;
     Ok(Accepted::completed(rev, result))
 }
 
@@ -1090,6 +1160,7 @@ pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision 
     if request.head_sha.is_empty() || !requires_pr(&node) {
         return Err(invalid());
     }
+    launch::record(tx, &lane_id, launch::LaunchKind::Late)?;
     let blockers = lane_blockers(
         tx.state(),
         tx.sql,
