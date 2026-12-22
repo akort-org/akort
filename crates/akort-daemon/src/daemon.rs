@@ -3682,10 +3682,16 @@ impl AkortDaemon {
         })
     }
 
-    pub fn shutdown(&self) {
+    /// Tells every worker to stop; the writer and the state lock stay held so that they can finish what they began.
+    pub fn signal_shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
         self.schedule_notify.notify_waiters();
+    }
+
+    /// Closes the writer and lets a successor in; join whatever may still move a worktree first.
+    pub fn shutdown(&self) {
+        self.signal_shutdown();
         if let Some(credentials) = self.mesh.credentials() {
             credentials.drain();
         }

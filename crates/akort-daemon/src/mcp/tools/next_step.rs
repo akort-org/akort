@@ -434,7 +434,8 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
         let mine = lane.owner == view.agent_id;
         match attested {
             None if mine || (coordinates && owner_finished(state, lane)) => {
-                return verify_step(view, &lane.id);
+                return reconciled_step(state, view, &lane.id)
+                    .unwrap_or_else(|| verify_step(view, &lane.id));
             }
             None => {}
             Some(att) if !approved_at(lane, &att.head_sha) => {
@@ -497,6 +498,16 @@ fn pipelining_step(state: &DaemonState, view: &RailView<'_>, lane_id: &str) -> O
     }
     let (hint, args) = super::pipelining::lane_step(state, lane_id)?;
     Some(view.step(hint, Some(McpTool::LaneComplete), Some(args)))
+}
+
+/// The verification of a lane the reconciler settled, at the commit it settled on.
+fn reconciled_step(state: &DaemonState, view: &RailView<'_>, lane_id: &str) -> Option<NextStep> {
+    if !view.permits(McpTool::LaneVerify, Some(&json!({ "action": "verify" }))) {
+        return None;
+    }
+    let (hint, args) = super::pipelining::verification_step(state, lane_id)?;
+    let tool = args.is_some().then_some(McpTool::LaneVerify);
+    Some(view.step(hint, tool, args))
 }
 
 fn verify_step(view: &RailView<'_>, lane_id: &str) -> NextStep {

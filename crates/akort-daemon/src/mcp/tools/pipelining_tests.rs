@@ -6,17 +6,17 @@ use super::super::wave3c::scope::tests::live_agent;
 use super::*;
 use crate::fixture::ids;
 use crate::plan_engine::pipelining::store;
-use crate::plan_engine::pipelining::{CodeReady, Move, PipeliningState, Plan, Proof};
+use crate::plan_engine::pipelining::{CodeReady, PipeliningState};
 use crate::state::{Attestation, NodeMeta};
 
-const N: &str = "lane-n";
-const P: &str = "lane-p";
+pub(super) const N: &str = "lane-n";
+pub(super) const P: &str = "lane-p";
 
-fn sha(digit: char) -> String {
+pub(super) fn sha(digit: char) -> String {
     digit.to_string().repeat(40)
 }
 
-fn dep(state: ReconcileState, final_sha: Option<String>) -> SpeculativeDep {
+pub(super) fn dep(state: ReconcileState, final_sha: Option<String>) -> SpeculativeDep {
     SpeculativeDep {
         base_sha: sha('1'),
         consumed_contracts: BTreeMap::from([("api".to_owned(), 1)]),
@@ -27,7 +27,7 @@ fn dep(state: ReconcileState, final_sha: Option<String>) -> SpeculativeDep {
     }
 }
 
-fn needs(reason: ReconcileReason, paths: &[&str]) -> ReconcileState {
+pub(super) fn needs(reason: ReconcileReason, paths: &[&str]) -> ReconcileState {
     ReconcileState::NeedsReconcile(NeedsReconcile {
         reason,
         detail: "detail".into(),
@@ -41,7 +41,7 @@ fn needs(reason: ReconcileReason, paths: &[&str]) -> ReconcileState {
     })
 }
 
-fn state_with(node_id: &str, deps: Vec<(&str, SpeculativeDep)>) -> DaemonState {
+pub(super) fn state_with(node_id: &str, deps: Vec<(&str, SpeculativeDep)>) -> DaemonState {
     let mut state = DaemonState::default();
     let meta = NodeMeta {
         mission_id: "m".into(),
@@ -59,15 +59,8 @@ fn state_with(node_id: &str, deps: Vec<(&str, SpeculativeDep)>) -> DaemonState {
     state
 }
 
-fn pipelining(state: &mut DaemonState) -> &mut PipeliningState {
+pub(super) fn pipelining(state: &mut DaemonState) -> &mut PipeliningState {
     Arc::make_mut(&mut state.internal.pipelining)
-}
-
-fn hint(state: &DaemonState) -> String {
-    let (hint, args) = lane_step(state, N).expect("a step");
-    let rerun = json!({ "action": "reconcile_upstream", "node_id": N });
-    assert_eq!(args, rerun);
-    hint
 }
 
 #[test]
@@ -166,111 +159,6 @@ fn node_json_reports_marks_and_every_upstream() {
     assert_eq!(marked["code_ready"], code_ready);
     assert_eq!(marked["reconcile_state"], "none");
     assert_eq!(marked["upstreams"], json!([]));
-}
-
-#[test]
-fn hints_name_exact_paths_commits_and_versions() {
-    let final_sha = Some(sha('2'));
-    let blocked = |reason, paths: &[&str]| {
-        hint(&state_with(
-            N,
-            vec![(P, dep(needs(reason, paths), final_sha.clone()))],
-        ))
-    };
-    let conflict = blocked(ReconcileReason::Conflict, &["src/a.rs", "d ir/b.rs"]);
-    assert!(conflict.contains(r#"src/a.rs, "d ir/b.rs""#), "{conflict}");
-    assert!(conflict.contains(&format!("git merge {}", sha('2'))));
-    let bumped = blocked(ReconcileReason::ContractBumped, &[]);
-    assert!(bumped.starts_with("contract api v1->v2: adapt lane lane-n"));
-    let unsafe_base = blocked(ReconcileReason::NoSafeBase, &[]);
-    assert!(unsafe_base.contains("silently restore files upstream deleted"));
-    assert!(unsafe_base.contains("git diff 222222222222 HEAD"));
-
-    let pending = state_with(N, vec![(P, dep(ReconcileState::None, final_sha.clone()))]);
-    assert!(hint(&pending).starts_with("lane-p finished at 2222"));
-    let waiting = state_with(N, vec![(P, dep(ReconcileState::None, None))]);
-    assert_eq!(lane_step(&waiting, N), None);
-}
-
-#[test]
-fn a_reconciled_lane_is_sent_to_verification_until_it_has_evidence() {
-    let reconciled_sha = sha('4');
-    let mut settled = dep(
-        ReconcileState::Reconciled { reconciled_sha },
-        Some(sha('2')),
-    );
-    settled.proof = Some(Proof {
-        upstream_sha: sha('2'),
-        tip: sha('5'),
-    });
-    let mut state = state_with(N, vec![(P, settled)]);
-    let need = first_need(&state, N).expect("need");
-    assert!(!need.rerun);
-    assert!(
-        need.hint.contains(&sha('5')) && need.hint.contains("lane_verify"),
-        "{}",
-        need.hint
-    );
-    assert_eq!(lane_step(&state, N), None, "the rail must not loop back");
-    let mut meta = state.internal.nodes.get(N).expect("meta").clone();
-    meta.attestation = Some(Attestation::default());
-    state.internal.nodes.insert(N.into(), meta);
-    assert_eq!(lane_step(&state, N), None);
-
-    let open = Move {
-        repo_root: "/r".into(),
-        worktree_path: "/w".into(),
-        branch: "n".into(),
-        old_tip: sha('4'),
-        new_tip: sha('5'),
-        plan: Plan {
-            updates: Vec::new(),
-            baseline: None,
-        },
-    };
-    pipelining(&mut state).moves.insert(N.into(), open);
-    assert!(hint(&state).contains("unfinished reconcile move"));
-}
-
-#[test]
-fn every_hint_fits_and_never_cuts_a_path() {
-    use ReconcileReason as R;
-    let node_id = "0198c0de-0000-7000-8000-00000000000n";
-    let upstream = "0198c0de-0000-7000-8000-00000000000p";
-    let long = format!("src/{}/end.rs", "deep".repeat(40));
-    let paths = ["src/first.rs", &long, "src/c.rs", "d.rs", "e.rs", "f.rs"];
-    for reason in [
-        R::Conflict,
-        R::ContractBumped,
-        R::UpstreamNotContained,
-        R::NoSafeBase,
-        R::FinalShaUnavailable,
-        R::WorktreeUnresolved,
-        R::WorktreeDirty,
-        R::WorktreeDetached,
-        R::WorktreeCollision,
-        R::MoveInterrupted,
-        R::RemoteWorktree,
-        R::ContentFilter,
-        R::GitUnsupported,
-        R::GitFailed,
-    ] {
-        let state = needs(reason, &paths);
-        let ReconcileState::NeedsReconcile(record) = &state else {
-            unreachable!()
-        };
-        let dep = dep(state.clone(), Some("a".repeat(64)));
-        let hint = needs_hint(node_id, upstream, &dep, record);
-        assert!(
-            hint.len() < MAX_HINT_BYTES,
-            "{reason:?} {}: {hint}",
-            hint.len()
-        );
-        assert!(!hint.contains("deepdeep") || hint.contains(&long), "{hint}");
-    }
-    let names: Vec<String> = (0..9).map(|n| format!("api-{n} v1->v2")).collect();
-    let listed = fit(&names, 9, |names| names.to_owned());
-    assert!(listed.ends_with("api-4 v1->v2 (+4 more)"), "{listed}");
 }
 
 #[test]

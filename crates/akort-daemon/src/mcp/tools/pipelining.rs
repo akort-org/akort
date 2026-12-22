@@ -1,5 +1,7 @@
 //! `lane_complete` actions `mark_code_ready` and `reconcile_upstream`, and the speculative lane payloads.
 
+mod hints;
+
 use std::time::Duration;
 
 use super::*;
@@ -17,9 +19,6 @@ use crate::plan_engine::pipelining::{
 use crate::staging::STAGED_BATCH_KIND;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(20);
-/// The rail cuts hints at this size, so they are built to fit.
-const MAX_HINT_BYTES: usize = 280;
-const MAX_LISTED: usize = 5;
 const LANE_ARGS: [&str; 4] = [
     "action",
     "node_id",
@@ -49,7 +48,7 @@ pub(super) async fn mark_code_ready(
     if let Some(hint) = refused.and_then(|blocker| mark_refusal(&blocker.kind, node_id)) {
         payload["next_step"] = step(hint, None);
     }
-    attach_lane(daemon, node_id, is_error, &mut payload);
+    attach_lane(daemon, node_id, Some(head_sha), is_error, &mut payload);
     Ok((payload, is_error))
 }
 
@@ -79,7 +78,7 @@ async fn reconcile_within(
     let (mut payload, is_error) = receipt_to_json(&receipt);
     let is_intent = |result: &&v1::Ref| result.kind == RECONCILE_RESULT;
     let Some(intent) = receipt.result.as_ref().filter(is_intent) else {
-        attach_lane(daemon, node_id, is_error, &mut payload);
+        attach_lane(daemon, node_id, None, is_error, &mut payload);
         return Ok((payload, is_error));
     };
     let finished = wait_intent(daemon, &intent.id, limit).await;
@@ -89,19 +88,20 @@ async fn reconcile_within(
         payload["wait_error"] = json!(status.message());
     }
     let running = !finished.unwrap_or(false);
-    attach_lane(daemon, node_id, running, &mut payload);
+    attach_lane(daemon, node_id, None, running, &mut payload);
     payload["reconcile"] = if running {
         json!("running")
     } else {
         payload["pipelining"]["reconcile_state"].clone()
     };
     if running {
-        let mut args = rerun_args(node_id);
+        // A replay is recognized by the whole request, so nothing the caller sent may be dropped.
+        let mut args = Value::Object(args.clone());
         args["client_request_id"] = json!(request_id);
         let hint = format!(
             "the reconcile of lane {node_id} is still running: repeat this call with the same client_request_id for its result"
         );
-        payload["next_step"] = step(clip(hint), Some((McpTool::LaneComplete, args)));
+        payload["next_step"] = step(hints::clip(hint), Some((McpTool::LaneComplete, args)));
     }
     Ok((payload, is_error))
 }
@@ -119,21 +119,26 @@ fn lane_meta(
 }
 
 /// Adds the lane's pipelining state and, unless the call is unsettled, what the lane needs next.
-fn attach_lane(daemon: &AkortDaemon, node_id: &str, unsettled: bool, payload: &mut Value) {
+fn attach_lane(
+    daemon: &AkortDaemon,
+    node_id: &str,
+    marked_tip: Option<&str>,
+    unsettled: bool,
+    payload: &mut Value,
+) {
     daemon.read(|state| {
         if let Some(lane) = node_json(state, node_id) {
             payload["pipelining"] = lane;
         }
-        let Some(need) = first_need(state, node_id).filter(|_| !unsettled) else {
+        if unsettled {
             return;
-        };
-        let call = if need.rerun {
-            (McpTool::LaneComplete, rerun_args(node_id))
-        } else {
-            let args = json!({ "action": "verify", "node_id": node_id });
-            (McpTool::LaneVerify, args)
-        };
-        payload["next_step"] = step(need.hint, Some(call));
+        }
+        if let Some((hint, args)) = lane_step(state, node_id) {
+            payload["next_step"] = step(hint, Some((McpTool::LaneComplete, args)));
+        } else if let Some((hint, args)) = hints::verification(state, node_id, marked_tip) {
+            let call = args.map(|args| (McpTool::LaneVerify, args));
+            payload["next_step"] = step(hint, call);
+        }
     });
 }
 
@@ -167,7 +172,7 @@ fn mark_refusal(kind: &str, node_id: &str) -> Option<String> {
         "plan_nodes" => format!("node {node_id} is already done; it needs no code-ready mark"),
         _ => return None,
     };
-    Some(clip(hint))
+    Some(hints::clip(hint))
 }
 
 fn state_label(state: &ReconcileState) -> &'static str {
@@ -184,23 +189,13 @@ fn node_state_label(state: &DaemonState, node_id: &str) -> &'static str {
     projected.map_or("none", state_label)
 }
 
-/// The baseline a lane is verified against when the caller names none; `None` keeps the older defaults.
+/// The baseline the verifier picks for a speculative or adopted lane when the caller names none.
 pub(super) fn verify_baseline(state: &DaemonState, node_id: &str) -> Option<ReconcileBaseline> {
-    let pipelining = &state.internal.pipelining;
-    if let Some(stored) = pipelining.baselines.get(node_id) {
-        return Some(stored.clone());
-    }
-    let adopted = plan_engine::current_adoption(state, node_id)
-        .and_then(|record| record.adopted_at_sha.as_deref())
-        .filter(|sha| akort_proto::validate_git_sha("sha", sha).is_ok());
-    let sha = adopted.or_else(|| {
-        let mut deps = pipelining.deps_of(node_id);
-        let (_, only) = deps.next()?;
-        deps.next().is_none().then_some(only.base_sha.as_str())
-    })?;
+    let stored = state.internal.pipelining.baselines.get(node_id);
+    let sha = plan_engine::verify::default_baseline(state, node_id)?;
     Some(ReconcileBaseline {
-        sha: sha.to_owned(),
-        conflicts: Vec::new(),
+        sha,
+        conflicts: stored.map_or_else(Vec::new, |baseline| baseline.conflicts.clone()),
     })
 }
 
@@ -342,158 +337,22 @@ pub(super) fn attach_speculative_lanes(
     }
 }
 
-struct Need {
-    hint: String,
-    /// Whether rerunning `reconcile_upstream` is what clears it.
-    rerun: bool,
-}
-
 /// `(hint, args)` while rerunning the reconcile is what the lane needs; a settled lane follows the ordinary rail.
 pub(super) fn lane_step(state: &DaemonState, node_id: &str) -> Option<(String, Value)> {
-    first_need(state, node_id)
-        .filter(|need| need.rerun)
-        .map(|need| (need.hint, rerun_args(node_id)))
+    hints::owed(state, node_id).map(|hint| (hint, rerun_args(node_id)))
 }
 
-fn first_need(state: &DaemonState, node_id: &str) -> Option<Need> {
-    let pipelining = &state.internal.pipelining;
-    let deps: Vec<_> = pipelining.deps_of(node_id).collect();
-    let meta = state.internal.nodes.get(node_id)?;
-    if deps.is_empty() || meta.done {
-        return None;
-    }
-    let rerun = |hint| Some(Need { hint, rerun: true });
-    if pipelining.moves.contains_key(node_id) {
-        return rerun(clip(format!(
-            "lane {node_id} has an unfinished reconcile move: rerun to settle it"
-        )));
-    }
-    let blocked = deps.iter().find_map(|(upstream, dep)| {
-        let needs =
-            needs_of(dep).filter(|needs| needs.reason != ReconcileReason::ContractBumped)?;
-        Some(needs_hint(node_id, upstream, dep, needs))
-    });
-    let bumped = deps.iter().find_map(|(_, dep)| {
-        let bumps = bumps_of(state, node_id, dep);
-        let recorded = needs_of(dep).is_some();
-        (recorded || !bumps.is_empty()).then(|| bump_hint(node_id, &bumps))
-    });
-    if let Some(hint) = blocked.or(bumped) {
-        return rerun(hint);
-    }
-    let unsettled = deps
-        .iter()
-        .filter(|(_, dep)| !dep.state.settled())
-        .max_by_key(|(_, dep)| dep.final_sha.is_some());
-    if let Some((upstream, dep)) = unsettled {
-        let final_sha = dep.final_sha.as_ref()?;
-        return rerun(clip(format!(
-            "{upstream} finished at {final_sha}: rerun to reconcile lane {node_id} with it"
-        )));
-    }
-    let reconciled = deps.iter().find_map(|(_, dep)| {
-        let moved_to = reconciled_sha(dep)?;
-        Some(dep.proof.as_ref().map_or(moved_to, |proof| &proof.tip))
-    });
-    let tip = reconciled.filter(|_| meta.attestation.is_none())?;
-    Some(Need {
-        hint: clip(format!(
-            "lane {node_id} reconciled at {tip}: push its branch if it has a PR, then lane_verify, then request_review"
-        )),
-        rerun: false,
-    })
-}
-
-fn bump_hint(node_id: &str, bumps: &[ContractBump]) -> String {
-    let named: Vec<String> = bumps
-        .iter()
-        .map(|bump| format!("{} v{}->v{}", bump.name, bump.consumed, bump.published))
-        .collect();
-    fit(&named, named.len() as u64, |named| {
-        format!(
-            "contract {named}: adapt lane {node_id} and commit (git commit --allow-empty if compatible), then rerun"
-        )
-    })
-}
-
-fn needs_hint(lane: &str, upstream: &str, dep: &SpeculativeDep, needs: &NeedsReconcile) -> String {
-    use ReconcileReason as R;
-    let sha = dep.final_sha.as_deref().unwrap_or(&dep.base_sha);
-    let short = truncate_utf8(sha, 12);
-    let render = |paths: &str| match needs.reason {
-        R::Conflict => format!(
-            "lane {lane} conflicts with {upstream} in {paths}: in its worktree run git merge {sha}, resolve only those paths, commit, then rerun"
-        ),
-        R::UpstreamNotContained => format!(
-            "lane {lane} does not contain {upstream}@{short}: in its worktree run git merge {sha}, commit, then rerun"
-        ),
-        R::ContentFilter => format!(
-            "a git content filter covers {paths}: in lane {lane}'s worktree run git merge {sha}, commit, then rerun"
-        ),
-        R::NoSafeBase => format!(
-            "lane {lane}, {upstream}: no safe merge base. git merge {sha} can silently restore files upstream deleted; check git diff {short} HEAD, commit, rerun"
-        ),
-        R::FinalShaUnavailable => format!(
-            "{upstream}'s final commit is not in the bound repository: run git fetch origin {sha}, then rerun for lane {lane}"
-        ),
-        R::WorktreeDirty => {
-            format!("lane {lane}'s worktree is dirty: commit or move {paths}, then rerun")
-        }
-        R::WorktreeCollision => {
-            format!("untracked or ignored files block lane {lane}: move {paths} away, then rerun")
-        }
-        R::WorktreeUnresolved => format!(
-            "lane {lane} has no usable worktree: edit_node(patch_ref={{kind:\"worktree\", id:\"/absolute/path\"}}), then rerun"
-        ),
-        R::WorktreeDetached => format!(
-            "lane {lane}'s worktree has a detached HEAD: git switch to the lane's branch, then rerun"
-        ),
-        R::RemoteWorktree => {
-            format!("lane {lane} is dispatched to another host: rerun after the dispatch settles")
-        }
-        R::GitUnsupported => format!(
-            "the git on akortd's host is too old to reconcile lane {lane}: upgrade it to 2.40.0 or later, then rerun"
-        ),
-        R::ContractBumped | R::MoveInterrupted | R::GitFailed => format!(
-            "reconciling lane {lane} was interrupted or failed: rerun; if it fails again run git merge {sha} in its worktree, commit, rerun"
-        ),
-    };
-    let named: Vec<String> = needs.paths.iter().map(|path| shown(path)).collect();
-    fit(&named, needs.paths_total, render)
-}
-
-/// Quotes a path that would otherwise be misread in a comma-separated line.
-fn shown(path: &str) -> String {
-    let misread = |c: char| c.is_whitespace() || c.is_control() || c == ',';
-    if path.contains(misread) {
-        format!("{path:?}")
-    } else {
-        path.to_owned()
-    }
-}
-
-/// Renders with as many whole names as fit; a name is never cut.
-fn fit(names: &[String], total: u64, render: impl Fn(&str) -> String) -> String {
-    for count in (1..=names.len().min(MAX_LISTED)).rev() {
-        let mut list = names[..count].join(", ");
-        let more = total.saturating_sub(count as u64);
-        if more > 0 {
-            list.push_str(&format!(" (+{more} more)"));
-        }
-        let hint = render(&list);
-        if hint.len() <= MAX_HINT_BYTES {
-            return hint;
-        }
-    }
-    clip(render(&format!(
-        "the {total} entries listed in pipelining.upstreams"
-    )))
-}
-
-fn clip(hint: String) -> String {
-    truncate_utf8(&hint, MAX_HINT_BYTES).to_owned()
+/// `(hint, args)` for verifying a lane the reconciler settled; `None` without a settled upstream or with evidence.
+pub(super) fn verification_step(
+    state: &DaemonState,
+    node_id: &str,
+) -> Option<(String, Option<Value>)> {
+    hints::verification(state, node_id, None)
 }
 
 #[cfg(test)]
 #[path = "pipelining_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dispatch_tests;

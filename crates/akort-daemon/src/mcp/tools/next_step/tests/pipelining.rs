@@ -203,7 +203,7 @@ async fn a_reconciled_lane_is_sent_to_verification_not_back_to_reconcile() {
             tip: tip.clone(),
         }),
         state: ReconcileState::Reconciled {
-            reconciled_sha: tip,
+            reconciled_sha: tip.clone(),
         },
         ..dep
     });
@@ -212,11 +212,16 @@ async fn a_reconciled_lane_is_sent_to_verification_not_back_to_reconcile() {
         .await
         .expect("host")
         .expect("upstream row");
-    let step = rail_for(&daemon, LEAD, CanonicalRole::Lead, None);
-    assert!(step.hint.contains("no passing verification"), "{step:?}");
-    assert_ne!(
-        step.recommended_tool.as_deref(),
-        Some("akort.lane_complete")
-    );
+    let verify = json!({ "action": "verify", "node_id": LANE, "head_sha": tip });
+    for (agent, role) in [
+        (LEAD, CanonicalRole::Lead),
+        (WORKER, CanonicalRole::Implementer),
+    ] {
+        let step = rail_for(&daemon, agent, role, None);
+        assert!(step.hint.contains(&tip), "{step:?}");
+        let tool = step.recommended_tool.as_deref();
+        assert_eq!(tool, Some("akort.lane_verify"), "{step:?}");
+        assert_eq!(step.recommended_args.as_ref(), Some(&verify), "{step:?}");
+    }
     daemon.shutdown();
 }
