@@ -184,44 +184,51 @@ impl StoreSnapshot {
         Ok(())
     }
 
-    /// Upserts a request and keeps `resolved_request_ids` in step; at the residency cap it evicts resolved rows first.
+    /// Upserts a request and keeps `resolved_request_ids` in step; above the residency cap only resolved rows are evicted.
     fn upsert_request(&mut self, r: v1::OwnerRequest) {
         let (id, rev) = (rid(&r.r#ref).to_owned(), rrev(&r.r#ref));
-        let inserting = !id.is_empty() && !self.requests.contains_key(&id);
-        upsert(&mut self.requests, &id, rev, r, |x| rrev(&x.r#ref));
-        let resolved = self
-            .requests
-            .get(&id)
-            .is_some_and(|req| req.resolution.is_some());
-        self.index_request(&id, resolved);
-        if !inserting || self.requests.len() <= MAX_REQUESTS_RESIDENCY {
+        if id.is_empty() {
+            tracing::warn!(source_id = %r.source_id, "owner request without an id dropped");
             return;
         }
-        let requests = Arc::make_mut(&mut self.requests);
-        let index = Arc::make_mut(&mut self.indexes.resolved_request_ids);
-        let mut held = None;
-        while requests.len() > MAX_REQUESTS_RESIDENCY {
-            let victim = loop {
-                match index.pop_first() {
-                    Some(key) if key == id => held = Some(key),
-                    Some(key) if requests.contains_key(&key) => break Some(key),
-                    Some(_) => {}
-                    None => break None,
-                }
-            };
-            match victim {
-                Some(key) => {
-                    requests.remove(&key);
-                }
-                None => {
-                    if let Some((key, _)) = requests.pop_first() {
-                        index.remove(&key);
-                    }
-                }
-            }
+        if stale_or_unchanged(&self.requests, &id, rev, &r, |x| rrev(&x.r#ref)) {
+            return;
         }
-        if let Some(key) = held.filter(|key| requests.contains_key(key)) {
-            index.insert(key);
+        let unanswered_before = self.unanswered_requests();
+        let resolved = r.resolution.is_some();
+        Arc::make_mut(&mut self.requests).insert(id.clone(), r);
+        self.index_request(&id, resolved);
+        self.evict_resolved_requests(&id);
+        let unanswered = self.unanswered_requests();
+        if unanswered_before <= MAX_REQUESTS_RESIDENCY && unanswered > MAX_REQUESTS_RESIDENCY {
+            tracing::warn!(
+                unanswered,
+                cap = MAX_REQUESTS_RESIDENCY,
+                "unanswered owner requests exceed the residency cap; all are kept"
+            );
+        }
+    }
+
+    fn unanswered_requests(&self) -> usize {
+        self.requests
+            .len()
+            .saturating_sub(self.indexes.resolved_request_ids.len())
+    }
+
+    /// Evicts resolved requests, lowest key first, until the cap holds or only `written` and unanswered rows are left.
+    fn evict_resolved_requests(&mut self, written: &str) {
+        while self.requests.len() > MAX_REQUESTS_RESIDENCY {
+            let mut resolved = self.indexes.resolved_request_ids.iter();
+            let Some(victim) = resolved.find(|id| *id != written).cloned() else {
+                return;
+            };
+            Arc::make_mut(&mut self.indexes.resolved_request_ids).remove(&victim);
+            Arc::make_mut(&mut self.requests).remove(&victim);
+            tracing::debug!(
+                request_id = %victim,
+                cap = MAX_REQUESTS_RESIDENCY,
+                "resolved owner request evicted at the residency cap"
+            );
         }
     }
 

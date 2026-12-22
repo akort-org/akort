@@ -2295,10 +2295,7 @@ fn wave4_delta_isolation_and_noop_mutations_preserve_arcs() {
             ..Default::default()
         }));
         assert_untouched(&before, &arc_fingerprint(&populated), &["requests"]);
-        assert_eq!(
-            populated.requests.len(),
-            (n + 1).min(akort_client::MAX_REQUESTS_RESIDENCY)
-        );
+        assert_eq!(populated.requests.len(), n + 1);
         assert!(populated.requests.contains_key("new-request"));
         let before = arc_fingerprint(&populated);
         populated.apply_change(Change::Agent(v1::Agent {
@@ -3158,8 +3155,8 @@ fn fix_f716_approval_requests_validated_budgeted_and_capped() {
     );
     assert!(capped.requests.contains_key("r00000"));
     capped.apply_change(Change::OwnerRequest(model_request("zz")));
-    assert_eq!(capped.requests.len(), MAX_REQUESTS_RESIDENCY);
-    assert!(!capped.requests.contains_key("r00000"));
+    assert_eq!(capped.requests.len(), MAX_REQUESTS_RESIDENCY + 1);
+    assert!(capped.requests.contains_key("r00000"));
     assert!(capped.requests.contains_key("z"));
     assert!(capped.requests.contains_key("zz"));
 }
