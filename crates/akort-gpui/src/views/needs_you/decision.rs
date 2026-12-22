@@ -7,7 +7,7 @@ use gpui::{
 
 use super::card::{RequestCard, SourceInfo, body_text, confirm_button, row, switch_back_button};
 use super::selection::CardMark;
-use super::{NeedsYouUiState, build_decision_answer, ensure_answer_input, request_id};
+use super::{NeedsYouUiState, confirm_focused_request, ensure_answer_input, request_id};
 use crate::components::{self, Tone};
 use crate::session::DesktopSession;
 use crate::theme;
@@ -129,14 +129,10 @@ pub(super) fn decision_card(
         )
         .into_any_element()
     } else {
-        let submit_id = req_id.clone();
+        let request = req.clone();
         confirm_button(send_id, "Send answer", mark)
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let env_id = s.snapshot.environment_id.clone();
-                if let Some(answer) = build_decision_answer(&chosen_key, &custom_text, &env_id) {
-                    s.answer_request(&submit_id, answer, cx);
-                    input.update(cx, |i, cx| i.clear(cx));
-                }
+                confirm_focused_request(s, &request, cx);
             }))
             .into_any_element()
     };

@@ -33,6 +33,7 @@ pub use model::{
     resolved_model_approvals,
 };
 
+pub(crate) use card::{answer_error, sending_button};
 pub use selection::focused_request_id;
 pub(crate) use selection::reveal_request;
 use selection::{InboxCard, InboxSelection, focus_when_revealed, selectable};
@@ -201,6 +202,23 @@ fn confirm_or_choose(
     }
 }
 
+/// Drops an accepted answer from its form, but nothing the user changed since sending it.
+fn forget_sent_answer(
+    req_id: &str,
+    option: &str,
+    custom: &str,
+    input: &gpui::Entity<text_input::TextInput>,
+    cx: &mut Context<DesktopSession>,
+) {
+    if input.read(cx).text() == custom {
+        input.update(cx, |i, cx| i.clear(cx));
+    }
+    let chosen = &mut cx.default_global::<NeedsYouUiState>().chosen_options;
+    if chosen.get(req_id).is_some_and(|key| key == option) {
+        chosen.remove(req_id);
+    }
+}
+
 pub fn confirm_focused_request(
     session: &mut DesktopSession,
     req: &v1::OwnerRequest,
@@ -229,8 +247,9 @@ pub fn confirm_focused_request(
             let custom = input.read(cx).text().to_owned();
             let env_id = session.snapshot.environment_id.clone();
             if let Some(answer) = build_decision_answer(&chosen, &custom, &env_id) {
-                session.answer_request(&req_id, answer, cx);
-                input.update(cx, |i, cx| i.clear(cx));
+                session.answer_request_then(&req_id.clone(), answer, cx, move |_, cx| {
+                    forget_sent_answer(&req_id, &chosen, &custom, &input, cx);
+                });
             }
         }
         Some(v1::owner_request::Body::Approval(_)) => {

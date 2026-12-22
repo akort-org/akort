@@ -1,5 +1,7 @@
 mod submission;
 
+pub(super) use submission::bounded_receipt;
+
 use akort_client::{QueueEdit, SendOptions};
 use gpui::{App, Context};
 

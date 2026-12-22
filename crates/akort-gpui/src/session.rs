@@ -19,6 +19,7 @@ mod chat_ux;
 mod home;
 mod layers;
 mod projects;
+mod request_answers;
 mod thread_launch;
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
@@ -555,6 +556,7 @@ pub struct DesktopSession {
     pub mission_switch_seq: u64,
     /// Bumped whenever the main window moves to another page, tab, thread or inline chat.
     navigation_gen: u64,
+    request_answers: request_answers::RequestAnswers,
     /// Last failed mutation or window open, shown until the next success.
     pub last_error: Option<String>,
     pub status_notice: Option<String>,
@@ -730,6 +732,7 @@ impl DesktopSession {
             watcher_enabled_overrides: HashMap::new(),
             mission_switch_seq: 0,
             navigation_gen: 0,
+            request_answers: Default::default(),
             last_error: None,
             status_notice: None,
             _store_listener: store_listener,
@@ -3077,16 +3080,6 @@ impl DesktopSession {
         self.run_receipt("pause tree", rpc, cx, |_, _, _| {});
     }
 
-    pub fn answer_request(
-        &mut self,
-        request_id: &str,
-        answer: v1::RequestAnswer,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self.store.answer_request(request_id, answer);
-        self.run_receipt("answer", rpc, cx, |_, _, _| {});
-    }
-
     pub fn triage_follow_up(
         &mut self,
         finding_id: &str,
@@ -3640,33 +3633,6 @@ impl DesktopSession {
         self.run_receipt("model approval policy", rpc, cx, move |s, _, cx| {
             s.refresh_model_approval_policy(&role_key, &model_key, cx)
         });
-    }
-
-    pub fn approve_model(
-        &mut self,
-        request_id: &str,
-        binding: v1::ModelApprovalBinding,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self.store.approve_model(request_id, binding);
-        self.run_receipt("approve model", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn deny_model(&mut self, request_id: &str, cx: &mut Context<Self>) {
-        let rpc = self.store.deny_model(request_id);
-        self.run_receipt("deny model", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn answer_browser_origin_approval(
-        &mut self,
-        request_id: &str,
-        decision: v1::ApprovalDecision,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self
-            .store
-            .answer_browser_origin_approval(request_id, decision);
-        self.run_receipt("browser origin approval", rpc, cx, |_, _, _| {});
     }
 
     pub fn refresh_tab_bindings(&mut self, cx: &mut Context<Self>) {

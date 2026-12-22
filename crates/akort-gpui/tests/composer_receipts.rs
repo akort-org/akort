@@ -382,6 +382,7 @@ fn a_failed_queue_edit_keeps_the_editor_and_its_text(cx: &mut TestAppContext) {
         Arc::new(refusing_client::RefusingClient {
             inner,
             refuse_next_edit: refuse_next_edit.clone(),
+            refuse_next_answer: Default::default(),
         })
     });
     h.session.update(&mut h.vcx, |s, cx| {

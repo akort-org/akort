@@ -1,4 +1,4 @@
-//! Shadow client whose next queue edit can be refused while the item stays queued.
+//! Shadow client whose next queue edit or request answer can be refused.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,18 @@ use tokio_stream::wrappers::ReceiverStream;
 pub struct RefusingClient {
     pub inner: Arc<dyn AkortClient>,
     pub refuse_next_edit: Arc<AtomicBool>,
+    pub refuse_next_answer: Arc<AtomicBool>,
+}
+
+/// The daemon accepts any custom text; the shadow only knows option keys, so send it one.
+fn as_shadow_answer(mut request: v1::AnswerRequestRequest) -> v1::AnswerRequestRequest {
+    use v1::request_answer::Answer;
+    if let Some(answer) = request.answer.as_mut()
+        && matches!(answer.answer, Some(Answer::CustomRef(_)))
+    {
+        answer.answer = Some(Answer::OptionKey("every-5s".to_owned()));
+    }
+    request
 }
 
 macro_rules! delegate_client {
@@ -23,6 +35,12 @@ macro_rules! delegate_client {
                 }
                 self.inner.edit_queue(request)
             }
+            fn answer_request(&self, request: v1::AnswerRequestRequest) -> Rpc<v1::Receipt> {
+                if self.refuse_next_answer.swap(false, Ordering::SeqCst) {
+                    return Box::pin(async { Err(ClientError::InvalidArgument("refused".into())) });
+                }
+                self.inner.answer_request(as_shadow_answer(request))
+            }
         }
     };
 }
@@ -35,7 +53,7 @@ delegate_client! {
     stage_batch(StageBatchRequest) -> Receipt; get_receipt(ReceiptQuery) -> ReceiptLookup; create_project(CreateProjectRequest) -> Receipt; preview_import(PreviewImportRequest) -> Receipt;
     stage_import(StageImportRequest) -> Receipt; commit_import(CommitImportRequest) -> Receipt; cancel_import(CancelImportRequest) -> Receipt; remove_import(RemoveImportRequest) -> Receipt;
     create_mission(CreateMissionRequest) -> Receipt; archive_mission(ArchiveMissionRequest) -> Receipt; send(SendRequest) -> Receipt; queue(QueueRequest) -> Receipt;
-    steer(SteerRequest) -> Receipt; answer_request(AnswerRequestRequest) -> Receipt; update_stage(UpdateStageRequest) -> Receipt;
+    steer(SteerRequest) -> Receipt; update_stage(UpdateStageRequest) -> Receipt;
     update_todo(UpdateTodoRequest) -> Receipt; ask_parent(AskParentRequest) -> Receipt; escalate(EscalateRequest) -> Receipt; set_permissions(SetPermissionsRequest) -> Receipt;
     create_thread_read_grant(CreateThreadReadGrantRequest) -> Receipt; revoke_thread_read_grant(RevokeThreadReadGrantRequest) -> Receipt; list_subtree(ListSubtreeRequest) -> ListSubtreeResponse; list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse;
     list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse; list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse; list_watchers(ListWatchersRequest) -> ListWatchersResponse; list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse;

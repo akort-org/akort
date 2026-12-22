@@ -7,8 +7,8 @@ use gpui::{
 };
 
 use super::card::{
-    RequestCard, SourceInfo, body_text, confirm_button, detail_block, resolve_source_info, row,
-    switch_back_button,
+    RequestCard, SourceInfo, answer_error, body_text, confirm_button, detail_block,
+    resolve_source_info, row, sending_button, switch_back_button,
 };
 use super::model::{approval_preview_lines, failed_ci_display};
 use super::selection::CardMark;
@@ -28,7 +28,7 @@ pub(super) fn render_request(
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     let source = resolve_source_info(session, req);
-    let card = match req.body.as_ref()? {
+    let mut card = match req.body.as_ref()? {
         Body::Decision(body) => decision::decision_card(req, source, body, mark, bump, cx),
         Body::Approval(body) => approval_card(req, source, body, mark, bump, cx),
         Body::FailedCi(body) => failed_ci_card(session, req, source, body, mark, bump, cx),
@@ -39,6 +39,13 @@ pub(super) fn render_request(
         }
         Body::BrowserOrigin(body) => browser_origin_card(req, source, body, mark, bump, cx),
     };
+    let req_id = request_id(req);
+    if session.is_answering(&req_id) {
+        card.actions = vec![sending_button(format!("request-sending-{req_id}")).into_any_element()];
+    }
+    if let Some(reason) = session.answer_error(&req_id) {
+        card.body.push(answer_error(&req_id, reason, bump));
+    }
     Some(card.render(bump, cx))
 }
 
