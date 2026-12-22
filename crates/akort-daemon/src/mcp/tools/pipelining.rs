@@ -14,7 +14,7 @@ use crate::plan_engine::pipelining::command::{
 use crate::plan_engine::pipelining::gate::live_bumps;
 use crate::plan_engine::pipelining::{
     ContractBump, NeedsReconcile, ReconcileBaseline, ReconcileReason, ReconcileState,
-    SpeculativeDep, Upstream, wait_intent,
+    SpeculativeDep, Upstream, intent_note, wait_intent,
 };
 use crate::staging::STAGED_BATCH_KIND;
 
@@ -94,6 +94,9 @@ async fn reconcile_within(
     } else {
         payload["pipelining"]["reconcile_state"].clone()
     };
+    if !running && let Some(note) = intent_note(daemon, &intent.id).await? {
+        payload["note"] = json!(note);
+    }
     if running {
         // A replay is recognized by the whole request, so nothing the caller sent may be dropped.
         let mut args = Value::Object(args.clone());

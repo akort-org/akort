@@ -71,6 +71,38 @@ async fn reconcile_upstream_through_mcp() {
         .expect("the worker ends with the daemon");
 }
 
+/// The background run moves the lane while the call is still queued: the caller learns both.
+#[tokio::test]
+async fn an_overtaken_call_is_answered_with_a_note() {
+    let (world, _) = World::stacked("pipe-mcp-note", seam(N, &[N_FILE])).await;
+    let named = world.commit(N, &[(N_FILE, "n\n")]);
+    let f1 = world.commit(P, &[(P_FILE, "one\nfinal\nthree\n")]);
+    world.finish(P, &f1).await;
+    let queued = world.reconcile_rows("1");
+    let start_worker_once_queued = async {
+        let waiting = async {
+            while world.reconcile_rows("1") == queued {
+                tokio::task::yield_now().await;
+            }
+        };
+        within(waiting).await;
+        spawn_reconcile_worker(world.daemon.clone())
+    };
+    let request_id = rid();
+    let call = reconcile_upstream(&world, &request_id);
+    let (answer, worker) = tokio::join!(call, start_worker_once_queued);
+
+    assert_eq!(answer["reconcile"], "reconciled", "{answer}");
+    let moved_to = world.clean_tip(N);
+    assert_ne!(moved_to, named);
+    let note = answer["note"].as_str().expect("a note");
+    assert!(note.contains(&named) && note.contains(&moved_to), "{note}");
+    world.daemon.shutdown();
+    within(worker)
+        .await
+        .expect("the worker ends with the daemon");
+}
+
 fn property<'a>(tool: &'a Value, name: &str) -> &'a Value {
     &tool["properties"][name]
 }
