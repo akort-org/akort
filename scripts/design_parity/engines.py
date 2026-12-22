@@ -29,7 +29,9 @@ from .manifest import (
 )
 
 DEFAULT_AKORT_DESIGN_DEV_ROOT = Path("/projects/akort-design")
+WORKSPACE_MANIFEST = "akdesign.toml"
 _MAX_OUTPUT_CHARS = 800
+_DIRECT_REJECTED_RE = re.compile(r"(?i)(?:unknown|unrecognized|unexpected|invalid)[^\n]*--direct")
 _STAGING_PNG_PATH_RE = re.compile(r"(?:[^\s'\"()]+/)?\.[A-Za-z0-9._-]+\.tmp\.png")
 _TEMP_PARITY_DIR_RE = re.compile(
     r"(?:[^\s'\"()]+/)?akort-parity-(?:akd|op|state)-[A-Za-z0-9_.-]+"
@@ -204,14 +206,14 @@ def build_akort_design_import_command(
 
 def build_akort_design_build_command(
     akort_design_bin: Path,
-    repo_root: Path,
+    root_dir: Path,
     rel_source: str,
     out_fig: Path,
     screen: ScreenConfig,
     *,
     theme_rel: str | None = None,
 ) -> list[str]:
-    cmd = [str(akort_design_bin), "--root", str(repo_root), "build", rel_source, "-o", str(out_fig)]
+    cmd = [str(akort_design_bin), "--root", str(root_dir), "build", rel_source, "-o", str(out_fig)]
     cmd.extend(_akd_theme_opts(screen, theme_rel))
     return cmd
 
@@ -224,6 +226,7 @@ def build_akort_design_render_command(
     screen: ScreenConfig,
     *,
     theme_rel: str | None = None,
+    direct: bool = False,
 ) -> list[str]:
     _validate_export_targets(screen)
     if screen.page is not None:
@@ -232,7 +235,7 @@ def build_akort_design_render_command(
             f"({screen.page!r}); use 'node' or 'page_id', or pass --engine openpencil"
         )
     cmd = [
-        str(akort_design_bin), "--root", str(root_dir), "render", rel_source,
+        str(akort_design_bin), "--root", str(root_dir), "render", rel_source, *(["--direct"] if direct else []),
         "-f", "png", "-s", screen.scale_arg(), "-o", str(out_png),
     ]
     node_or_page_id = screen.node if screen.node is not None else screen.page_id
@@ -284,6 +287,8 @@ def _run_step(
         clean_detail = scrub_ephemeral_paths(
             raw_detail, staging_paths=staging_paths, temp_dirs=temp_dirs
         )
+        if "--direct" in cmd and _DIRECT_REJECTED_RE.search(raw_detail):
+            clean_detail += "\nthis akort-design binary does not support render --direct; upgrade it (the parity harness never falls back to compile-first rendering)"
         raise RunnerError(
             f"screen '{screen_id}': {label} failed for {source_rel} (exit {proc.returncode}){clean_detail}",
             diagnostic=f"screen '{screen_id}': {label} failed (exit {proc.returncode}): {shlex.join(cmd)}{raw_detail}",
@@ -301,6 +306,26 @@ def _resolve_theme_rel(screen: ScreenConfig, resolved_root: Path) -> tuple[Path 
     if theme_path is None or not theme_path.is_file():
         raise RunnerError(f"screen '{screen.id}': theme file not found: {theme_path}")
     return theme_path, theme_path.relative_to(resolved_root).as_posix()
+
+
+def resolve_akd_workspace(
+    resolved_root: Path, rel_source: str, theme_rel: str | None
+) -> tuple[Path, str, str | None]:
+    """Re-root source and theme on the nearest akdesign.toml ancestor, never above resolved_root."""
+    workspace = resolved_root
+    for parent in (resolved_root / rel_source).parents:
+        # lexists: a symlinked manifest still marks the workspace, so the CLI jail rejects it loudly.
+        if os.path.lexists(parent / WORKSPACE_MANIFEST):
+            workspace = parent
+            break
+        if parent == resolved_root:
+            break
+    prefix = workspace.relative_to(resolved_root)
+    if theme_rel is not None:
+        if not Path(theme_rel).is_relative_to(prefix):
+            raise RunnerError(f"theme {theme_rel!r} is outside the design workspace {prefix.as_posix()!r}")
+        theme_rel = Path(theme_rel).relative_to(prefix).as_posix()
+    return workspace, Path(rel_source).relative_to(prefix).as_posix(), theme_rel
 
 
 def _is_legacy_akdesign_ext_error(exc: RunnerError) -> bool:
@@ -332,8 +357,12 @@ def _run_akd_with_legacy_fallback(
     extra_temp_dirs: Sequence[Path] = (),
 ) -> None:
     try:
+        ws_root, ws_source, ws_theme = resolve_akd_workspace(resolved_root, rel_source, theme_rel)
+    except RunnerError as exc:
+        raise RunnerError(f"screen '{screen_id}': {exc}") from exc
+    try:
         _run_step(
-            build_cmd(resolved_root, rel_source, theme_rel),
+            build_cmd(ws_root, ws_source, ws_theme),
             screen_id=screen_id,
             label=label,
             source_rel=rel_source,
@@ -347,9 +376,9 @@ def _run_akd_with_legacy_fallback(
             raise
         try:
             should_retry = needs_akd_compat(
-                resolved_root,
-                rel_source,
-                theme_rel,
+                ws_root,
+                ws_source,
+                ws_theme,
                 f"{exc}\n{exc.diagnostic}",
                 deadline=deadline,
             )
@@ -363,7 +392,7 @@ def _run_akd_with_legacy_fallback(
             stage_dir = Path(stage_str)
             try:
                 aliased_source, aliased_theme = stage_legacy_akd_workspace(
-                    resolved_root, stage_dir, rel_source, theme_rel, deadline=deadline
+                    ws_root, stage_dir, ws_source, ws_theme, deadline=deadline
                 )
             except AkdStageError as stage_exc:
                 raise _wrap_stage_error(
@@ -420,7 +449,7 @@ def export_with_engine(
         if suffix in AKD_SUFFIXES:
             _run_akd_with_legacy_fallback(
                 build_cmd=lambda root, src, thm: build_akort_design_render_command(
-                    akd_bin, root, src, staging_png, screen, theme_rel=thm
+                    akd_bin, root, src, staging_png, screen, theme_rel=thm, direct=True
                 ),
                 resolved_root=resolved_root,
                 rel_source=rel_source,

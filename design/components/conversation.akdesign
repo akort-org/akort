@@ -1,0 +1,328 @@
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+component-set "Turn" id="conv.turn" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
+  component "TurnOwner" id="conv.turn.owner" w=428 h=hug layout=row gap=12 {
+    instance "prim::AvatarOwner" id="conv.turn.owner.avatar" w=28 h=28
+    frame "Turn Owner Copy" id="conv.turn.owner.copy" w=fill h=hug layout=column gap=4 {
+      frame "Turn Owner Head" id="conv.turn.owner.head" w=hug h=hug layout=row items=center gap=8 {
+        text "You" id="conv.turn.owner.name" w=24 h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+        text "10:23" id="conv.turn.owner.time" w=34 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta
+      }
+      text "Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike." id="conv.turn.owner.body" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-body
+    }
+  }
+  component "TurnCoordinator" id="conv.turn.coordinator" w=428 h=hug layout=row gap=12 {
+    instance "prim::AvatarCoordinator" id="conv.turn.coordinator.avatar" w=28 h=28
+    frame "Turn Coordinator Copy" id="conv.turn.coordinator.copy" w=fill h=hug layout=column gap=4 {
+      frame "Turn Coordinator Head" id="conv.turn.coordinator.head" w=hug h=hug layout=row items=center gap=8 {
+        text "Coordinator" id="conv.turn.coordinator.name" w=73 h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+        text "10:23" id="conv.turn.coordinator.time" w=34 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta
+      }
+      text "Splitting into Batch 3: Location stream, Map view, Client, Events, and Replay tests. I'll wait for all leads to report back and flag any API contract questions." id="conv.turn.coordinator.body" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-body
+    }
+  }
+  component "TurnAgent" id="conv.turn.agent" w=428 h=hug layout=row gap=12 {
+    instance "prim::AgentTile" id="conv.turn.agent.avatar" w=28 h=28
+    frame "Turn Agent Copy" id="conv.turn.agent.copy" w=fill h=hug layout=column gap=4 {
+      frame "Turn Agent Head" id="conv.turn.agent.head" w=hug h=hug layout=row items=center gap=8 {
+        text "Map view" id="conv.turn.agent.name" w=60 h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+        text "10:23" id="conv.turn.agent.time" w=34 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta
+      }
+      text "Inspecting the courier map renderer and stale-stream fallback path before patching marker retention." id="conv.turn.agent.body" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-body
+    }
+  }
+}
+component-set "WorkerCard" id="conv.worker" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
+  component "WorkerIdle" id="conv.worker.idle" w=388 h=64 layout=row items=center gap=12 px=14 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind padding.left = $tok.space.inset
+    bind padding.right = $tok.space.inset
+    bind stroke = $tok.border.card
+    instance "prim::RoleTile" id="conv.worker.idle.role" w=24 h=24
+    frame "Worker Idle Copy" id="conv.worker.idle.copy" w=fill h=hug layout=column gap=2 {
+      bind gap = $tok.space.hair
+      text "Map view" id="conv.worker.idle.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+      text "Lead · GPT-5 · North" id="conv.worker.idle.meta" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+    }
+    slot "badge" {
+      instance "prim::BadgeRunning" id="conv.worker.idle.badge" w=hug h=20
+    }
+    icon "chevron-right" id="conv.worker.idle.chevron" size=14 color=$tok.text.tertiary
+  }
+  component "WorkerSelected" id="conv.worker.selected" w=388 h=64 layout=row items=center gap=12 px=14 strokes-in-layout=true fill=$tok.bg.selected-tint radius=14 {
+    stroke $tok.border.primary
+    bind corner_radii = $tok.radius.card
+    bind padding.left = $tok.space.inset
+    bind padding.right = $tok.space.inset
+    bind stroke = $tok.border.primary
+    instance "prim::RoleTile" id="conv.worker.selected.role" w=24 h=24
+    frame "Worker Selected Copy" id="conv.worker.selected.copy" w=fill h=hug layout=column gap=2 {
+      bind gap = $tok.space.hair
+      text "Map view" id="conv.worker.selected.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+      text "Lead · GPT-5 · North" id="conv.worker.selected.meta" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+    }
+    slot "badge" {
+      instance "prim::BadgeRunning" id="conv.worker.selected.badge" w=hug h=20
+    }
+    icon "chevron-right" id="conv.worker.selected.chevron" size=14 color=$tok.text.tertiary
+  }
+}
+component "HandoffRow" id="conv.handoff" w=388 h=24 layout=row items=center gap=4 fill=$tok.bg.canvas {
+  frame "Handoff Lead" id="conv.handoff.lead" w=17 h=24 layout=row items=center {
+    icon "arrow-left-right" id="conv.handoff.icon" size=13 color=$tok.text.tertiary
+  }
+  text "Context handoff · Studio → North" id="conv.handoff.label" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta-row
+  frame "Handoff Details" id="conv.handoff.details" w=hug h=24 layout=row items=center gap=4 px=7 {
+    bind padding.left = $tok.space.link
+    bind padding.right = $tok.space.link
+    text "Details" id="conv.handoff.details.label" w=39 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta-row
+    icon "chevron-right" id="conv.handoff.details.chevron" size=12 color=$tok.text.tertiary
+  }
+  frame "Handoff Back" id="conv.handoff.back" w=hug h=24 layout=row items=center px=7 {
+    bind padding.left = $tok.space.link
+    bind padding.right = $tok.space.link
+    text "Switch back" id="conv.handoff.back.label" w=70 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta-row
+  }
+}
+component "EvidenceChip" id="conv.evidence" w=hug h=24 layout=row items=center gap=6 px=10 fill=$tok.bg.elevated radius=999 {
+  bind corner_radii = $tok.radius.pill
+  bind gap = $tok.space.snug
+  bind padding.left = $tok.space.compact
+  bind padding.right = $tok.space.compact
+  icon "clipboard-check" id="conv.evidence.icon" size=12 color=$tok.text.muted
+  text "Replay evidence · 8 cases" id="conv.evidence.label" w=148 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-meta-row
+}
+component "JumpStrip" id="conv.jump" w=428 h=31 layout=row justify=between items=center padding=[0, 0, 1, 0] fill=$tok.bg.canvas {
+  bind padding.bottom = $tok.space.line
+  frame "Jump Status" id="conv.jump.status" w=hug h=hug layout=row items=center gap=8 {
+    ellipse "Jump Dot" id="conv.jump.dot" w=6 h=6 fill=$tok.state.waiting
+    text "Coordinator · Waiting" id="conv.jump.label" w=120 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta-row
+  }
+  frame "Jump Filters" id="conv.jump.filters" w=hug h=hug layout=row items=center gap=2 {
+    bind gap = $tok.space.hair
+    frame "Jump Decisions" id="conv.jump.decisions" w=72 h=22 layout=row justify=center items=center radius=8 {
+      bind corner_radii = $tok.radius.btn
+      text "Decisions" id="conv.jump.decisions.label" w=56 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta-row
+    }
+    frame "Jump Errors" id="conv.jump.errors" w=51 h=22 layout=row justify=center items=center radius=8 {
+      bind corner_radii = $tok.radius.btn
+      text "Errors" id="conv.jump.errors.label" w=35 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta-row
+    }
+    frame "Jump Latest" id="conv.jump.latest" w=51 h=22 layout=row justify=center items=center fill=$tok.bg.elevated radius=8 {
+      bind corner_radii = $tok.radius.btn
+      text "Latest" id="conv.jump.latest.label" w=35 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-meta-row
+    }
+  }
+}
+component "QueueStrip" id="conv.queue" w=432 h=33 layout=row items=center gap=8 px=12 strokes-in-layout=true fill=$tok.bg.sidebar radius=[10, 10, 0, 0] stroke-weights=[1, 1, 0, 1] {
+  stroke $tok.border.card
+  bind corner_radius.top_left = $tok.radius.input
+  bind corner_radius.top_right = $tok.radius.input
+  bind stroke = $tok.border.card
+  icon "list-ordered" id="conv.queue.icon" size=13 color=$tok.text.tertiary
+  text "2 queued" id="conv.queue.label" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta-row
+  text "Edit queue" id="conv.queue.edit" w=61 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta-row
+  icon "chevron-right" id="conv.queue.chevron" size=12 color=$tok.text.tertiary
+}
+component-set "Composer" id="conv.composer" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
+  component "ComposerCoordinator" id="conv.composer.coordinator" w=460 h=104 layout=column gap=10 p=12 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind gap = $tok.space.compact
+    bind stroke = $tok.border.card
+    frame "Composer Coordinator Input" id="conv.composer.coordinator.input" w=fill h=40 layout=row px=2 {
+      bind padding.left = $tok.space.hair
+      bind padding.right = $tok.space.hair
+      text "Message Coordinator…" id="conv.composer.coordinator.placeholder" w=149 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-question
+    }
+    frame "Composer Coordinator Footer" id="conv.composer.coordinator.footer" w=fill h=28 layout=row justify=between items=center {
+      frame "Composer Coordinator Lead" id="conv.composer.coordinator.lead" w=hug h=hug layout=row items=center gap=8 {
+        frame "Composer Coordinator Route" id="conv.composer.coordinator.route" w=hug h=28 layout=row items=center gap=6 px=10 strokes-in-layout=true fill=$tok.bg.elevated radius=8 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.btn
+          bind gap = $tok.space.snug
+          bind padding.left = $tok.space.compact
+          bind padding.right = $tok.space.compact
+          bind stroke = $tok.border.card
+          icon "brain-circuit" id="conv.composer.coordinator.route.icon" size=13 color=$tok.text.muted
+          text "Claude Opus" id="conv.composer.coordinator.route.label" w=77 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-chrome
+          icon "chevron-down" id="conv.composer.coordinator.route.chevron" size=12 color=$tok.text.tertiary
+        }
+      }
+      frame "Composer Coordinator Trail" id="conv.composer.coordinator.trail" w=hug h=hug layout=row items=center gap=8 {
+        frame "Composer Coordinator Stop" id="conv.composer.coordinator.stop" w=hug h=28 layout=row items=center px=8 radius=8 {
+          bind corner_radii = $tok.radius.btn
+          text "Stop" id="conv.composer.coordinator.stop.label" w=28 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-chrome
+        }
+        instance "prim::BtnDisabled" id="conv.composer.coordinator.send" w=hug h=28
+      }
+    }
+  }
+  component "ComposerAgent" id="conv.composer.agent" w=748 h=106 layout=column gap=10 p=12 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+    stroke $tok.border.card
+    bind corner_radii = $tok.radius.card
+    bind gap = $tok.space.compact
+    bind stroke = $tok.border.card
+    frame "Composer Agent Input" id="conv.composer.agent.input" w=fill h=40 layout=row px=2 {
+      bind padding.left = $tok.space.hair
+      bind padding.right = $tok.space.hair
+      text "Message Map view…" id="conv.composer.agent.placeholder" w=134 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-question
+    }
+    frame "Composer Agent Footer" id="conv.composer.agent.footer" w=fill h=30 layout=row justify=between items=center {
+      frame "Composer Agent Lead" id="conv.composer.agent.lead" w=hug h=hug layout=row items=center gap=8 {
+        frame "Composer Agent Route" id="conv.composer.agent.route" w=hug h=28 layout=row items=center gap=6 px=10 strokes-in-layout=true fill=$tok.bg.elevated radius=8 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.btn
+          bind gap = $tok.space.snug
+          bind padding.left = $tok.space.compact
+          bind padding.right = $tok.space.compact
+          bind stroke = $tok.border.card
+          icon "brain-circuit" id="conv.composer.agent.route.icon" size=13 color=$tok.text.muted
+          text "GPT-5" id="conv.composer.agent.route.label" w=38 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-chrome
+          icon "chevron-down" id="conv.composer.agent.route.chevron" size=12 color=$tok.text.tertiary
+        }
+        frame "Composer Agent Context" id="conv.composer.agent.context" w=hug h=28 layout=row items=center gap=6 px=10 strokes-in-layout=true radius=8 {
+          stroke $tok.border.hairline
+          bind corner_radii = $tok.radius.btn
+          bind gap = $tok.space.snug
+          bind padding.left = $tok.space.compact
+          bind padding.right = $tok.space.compact
+          bind stroke = $tok.border.hairline
+          icon "git-branch" id="conv.composer.agent.context.icon" size=12 color=$tok.text.tertiary
+          text "feat/live-map" id="conv.composer.agent.context.label" w=86 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-counter
+        }
+      }
+      frame "Composer Agent Trail" id="conv.composer.agent.trail" w=hug h=hug layout=row items=center gap=8 {
+        frame "Composer Agent Stop" id="conv.composer.agent.stop" w=hug h=28 layout=row items=center px=8 radius=8 {
+          bind corner_radii = $tok.radius.btn
+          text "Stop subtree" id="conv.composer.agent.stop.label" w=76 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-chrome
+        }
+        frame "Composer Agent Modes" id="conv.composer.agent.modes" w=hug h=30 layout=row items=center gap=2 p=2 strokes-in-layout=true fill=$tok.bg.sidebar radius=10 {
+          stroke $tok.border.card
+          bind corner_radii = $tok.radius.input
+          bind gap = $tok.space.hair
+          bind padding = $tok.space.hair
+          bind stroke = $tok.border.card
+          instance "prim::SegmentActive" id="conv.composer.agent.queue" w=59 h=24 {
+            override "prim.segment.active.label" text="Queue"
+          }
+          instance "prim::SegmentIdle" id="conv.composer.agent.steer" w=52 h=24 {
+            override "prim.segment.idle.label" text="Steer"
+          }
+          instance "prim::SegmentIdle" id="conv.composer.agent.restart" w=62 h=24 {
+            override "prim.segment.idle.label" text="Restart"
+          }
+        }
+        instance "prim::BtnDisabled" id="conv.composer.agent.send" w=hug h=28
+      }
+    }
+  }
+}
+component-set "ToolRow" id="conv.tool" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
+  component "ToolDone" id="conv.tool.done" w=708 h=38 layout=row items=center gap=8 px=12 strokes-in-layout=true fill=$tok.bg.sidebar radius=10 {
+    stroke $tok.border.hairline
+    bind corner_radii = $tok.radius.input
+    bind stroke = $tok.border.hairline
+    icon "file-code" id="conv.tool.done.icon" size=14 color=$tok.text.tertiary
+    text "read_file" id="conv.tool.done.key" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-log
+    text "Read src/map/renderer.rs (lines 1-180)" id="conv.tool.done.summary" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-note
+    text "10:36" id="conv.tool.done.time" w=32 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary align=right auto-resize=height text-style=@tok.app-meta-row
+    icon "check" id="conv.tool.done.check" size=14 color=$tok.text.tertiary
+  }
+  component "ToolPending" id="conv.tool.pending" w=708 h=38 layout=row items=center gap=8 px=12 strokes-in-layout=true fill=$tok.bg.sidebar radius=10 {
+    stroke $tok.border.hairline
+    bind corner_radii = $tok.radius.input
+    bind stroke = $tok.border.hairline
+    icon "code-xml" id="conv.tool.pending.icon" size=14 color=$tok.text.tertiary
+    text "read_file" id="conv.tool.pending.key" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-log
+    text "Read src/map/renderer.rs (lines 1-180)" id="conv.tool.pending.summary" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-note
+    text "10:36" id="conv.tool.pending.time" w=32 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary align=right auto-resize=height text-style=@tok.app-meta-row
+    instance "prim::StateWaiting" id="conv.tool.pending.state" w=hug h=20 {
+      override "prim.state-pill.waiting.label" text="Pending"
+    }
+  }
+}
+component "VerificationCard" id="conv.verification" w=708 h=87 layout=column gap=12 p=14 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+  stroke $tok.border.card
+  bind corner_radii = $tok.radius.card
+  bind padding = $tok.space.inset
+  bind stroke = $tok.border.card
+  frame "Verification Head" id="conv.verification.head" w=fill h=21 layout=row items=center gap=8 {
+    icon "code-xml" id="conv.verification.icon" size=14 color=$tok.state.waiting
+    text "Verification and diff summary" id="conv.verification.title" w=fill h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    instance "prim::StateRunning" id="conv.verification.verdict" w=hug h=20 {
+      override "prim.state-pill.running.label" text="Approved"
+    }
+  }
+  frame "Verification Detail" id="conv.verification.detail" w=fill h=24 layout=row justify=between items=center {
+    text "#248 feat/live-map" id="conv.verification.branch" w=130 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-log
+    frame "Verification Diff" id="conv.verification.diff" w=hug h=24 layout=row items=center gap=6 px=11 {
+      bind gap = $tok.space.snug
+      bind padding.left = $tok.space.card-y
+      bind padding.right = $tok.space.card-y
+      text "View diff" id="conv.verification.diff.label" w=52 h=hug fill=$tok.state.waiting font="Inter" color=$tok.state.waiting auto-resize=height text-style=@tok.app-chrome
+      icon "arrow-right" id="conv.verification.diff.icon" size=13 color=$tok.state.waiting
+    }
+  }
+}
+component "CoordinatorPane" id="conv.coordinator-pane" w=497 h=886 layout=column fill=$tok.bg.canvas {
+  frame "Coordinator Pane Strip" id="conv.coordinator-pane.strip" w=497 h=32 layout=none stroke-weights=[0, 1, 1, 0] {
+    stroke $tok.border.hairline
+    bind stroke = $tok.border.hairline
+    instance "conv.jump" id="conv.coordinator-pane.jump" x=34 w=428 h=31 position=absolute
+  }
+  frame "Coordinator Pane Log" id="conv.coordinator-pane.log" clip=true w=497 h=854 layout=none stroke-weights=[0, 1, 0, 0] {
+    stroke $tok.border.hairline
+    bind stroke = $tok.border.hairline
+    instance "conv.turn.owner" id="conv.coordinator-pane.owner" x=34 y=-16 w=428 h=hug position=absolute {
+      override "conv.turn.owner.time" text="10:23"
+      override "conv.turn.owner.body" text="Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike."
+    }
+    instance "conv.turn.coordinator" id="conv.coordinator-pane.plan" x=34 y=97 w=428 h=hug position=absolute {
+      override "conv.turn.coordinator.time" text="10:24"
+      override "conv.turn.coordinator.body" text="Splitting into Batch 3: Location stream, Map view, Client, Events, and Replay tests. I'll wait for all leads to report back and flag any API contract questions."
+    }
+    frame "Coordinator Pane Workers" id="conv.coordinator-pane.workers" x=74 y=200 w=388 h=hug position=absolute layout=column gap=8 {
+      instance "conv.worker.idle" id="conv.coordinator-pane.workers.location" w=388 h=64 {
+        override "conv.worker.idle.title" text="Location stream"
+        override "conv.worker.idle.meta" text="Lead · Claude Opus · Team"
+        slot "badge" {
+          instance "prim::BadgeNeedsYou" id="conv.coordinator-pane.workers.location.badge" w=hug h=20
+        }
+      }
+      instance "conv.worker.idle" id="conv.coordinator-pane.workers.events" w=388 h=64 {
+        override "conv.worker.idle.title" text="Events"
+        override "conv.worker.idle.meta" text="Lead · GPT-5 · North"
+        slot "badge" {
+          instance "prim::BadgeRunning" id="conv.coordinator-pane.workers.events.badge" w=hug h=20
+        }
+      }
+      slot "map-card" {
+        instance "conv.worker.idle" id="conv.coordinator-pane.workers.map" w=388 h=64 {
+          override "conv.worker.idle.title" text="Map view"
+          override "conv.worker.idle.meta" text="Lead · GPT-5 · North"
+          slot "badge" {
+            instance "prim::BadgeRunning" id="conv.coordinator-pane.workers.map.badge" w=hug h=20
+          }
+        }
+      }
+      instance "conv.worker.idle" id="conv.coordinator-pane.workers.replay" w=388 h=64 {
+        override "conv.worker.idle.title" text="Route replay"
+        override "conv.worker.idle.meta" text="Reviewer · Unpinned"
+        override "conv.worker.idle.role/prim.tile.role.icon" icon="scan-eye"
+        slot "badge" {
+          instance "prim::BadgeDone" id="conv.coordinator-pane.workers.replay.badge" w=hug h=20
+        }
+      }
+    }
+    instance "conv.handoff" id="conv.coordinator-pane.handoff" x=74 y=502 w=388 h=24 position=absolute
+    instance "conv.turn.coordinator" id="conv.coordinator-pane.wait" x=34 y=548 w=428 h=hug position=absolute {
+      override "conv.turn.coordinator.time" text="10:43"
+      override "conv.turn.coordinator.body" text="Batch 3 · Waiting on 4/6 leads. Map view handed off cleanly to North; Location stream is waiting on the refresh cadence."
+    }
+    instance "conv.evidence" id="conv.coordinator-pane.evidence" x=74 y=649 w=hug h=24 position=absolute
+    instance "conv.queue" id="conv.coordinator-pane.queue" x=32 y=701 w=432 h=33 position=absolute
+    instance "conv.composer.coordinator" id="conv.coordinator-pane.composer" x=18 y=734 w=460 h=104 position=absolute
+  }
+}

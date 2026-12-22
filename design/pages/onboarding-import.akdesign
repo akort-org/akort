@@ -1,5 +1,4 @@
 use "pages/components.akdesign" as comp_page
 use "components/onboarding-import-parts.akdesign" as obi_parts
 use "screens/onboarding-import.akdesign" as onboarding_import
-
 page "Onboarding Import" id="page.onboarding-import" {}
