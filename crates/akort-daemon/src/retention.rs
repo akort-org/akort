@@ -8,16 +8,29 @@ use crate::storage::{PruneLimits, PrunedBatch, Removed};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// What one maintenance tick may delete.
+/// What the log may keep and how fast the rest is deleted.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     pub prune: PruneLimits,
-    /// Batches in one tick; the rest waits for the next.
-    pub tick_batches: u32,
+    /// Batches in one pass, so a pass never holds up other maintenance for long.
+    pub pass_batches: u32,
     /// Left to other writers between two batches.
     pub pause: Duration,
+    /// Until the next pass while events are still due, whatever the maintenance interval.
+    pub follow_up: Duration,
+    /// Until the next pass while the log sits at its size cap.
+    pub at_cap: Duration,
 }
 
+impl Limits {
+    fn pass_bytes(&self) -> i64 {
+        self.prune
+            .batch_bytes
+            .saturating_mul(self.pass_batches.into())
+    }
+}
+
+/// A batch takes about 18 ms, so passes delete over 4 times the SPEC section 3 load of 100 agents x 4 events/s x 4 KiB.
 pub(crate) const LIMITS: Limits = Limits {
     prune: PruneLimits {
         max_age_ms: 7 * DAY_MS,
@@ -25,22 +38,26 @@ pub(crate) const LIMITS: Limits = Limits {
         batch_rows: 256,
         batch_bytes: 1 << 20,
     },
-    tick_batches: 256,
+    pass_batches: 64,
     pause: Duration::from_millis(10),
+    follow_up: Duration::from_secs(5),
+    at_cap: Duration::from_secs(60),
 };
 
 /// A wall clock further ahead of the elapsed time than this was set, not slewed.
 const CLOCK_STEP_MS: i64 = 60_000;
 
-/// What one tick deleted, over all its batches.
+/// What one pass deleted, over all its batches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Pruned {
     pub aged: Removed,
     pub oversize: Removed,
     pub pruned_through: u64,
     pub logged_bytes: i64,
-    /// Events were still due when the tick ended.
+    /// Events were still due when the pass ended.
     pub more: bool,
+    /// A batch was refused; only the next maintenance tick tries again.
+    pub failed: bool,
 }
 
 impl Pruned {
@@ -62,7 +79,7 @@ impl Pruned {
     }
 }
 
-/// The retention state one maintenance loop carries between ticks.
+/// The retention state one maintenance loop carries between passes.
 pub(crate) struct Retention {
     limits: Limits,
     /// The lowest wall-clock time minus boottime seen, so setting the clock forward ages no event.
@@ -101,12 +118,12 @@ impl Retention {
     }
 
     /// Deletes what is due, batch by batch through the writer's queue, and logs it once.
-    pub(crate) async fn tick(&mut self, daemon: &AkortDaemon) -> Pruned {
+    pub(crate) async fn pass(&mut self, daemon: &AkortDaemon) -> Pruned {
         let now_ms = self.now_ms(daemon);
         let limits = self.limits;
         let mut shutdown = daemon.shutdown_receiver();
         let mut pruned = Pruned::default();
-        for _ in 0..limits.tick_batches {
+        for _ in 0..limits.pass_batches {
             if *shutdown.borrow() {
                 break;
             }
@@ -119,7 +136,8 @@ impl Retention {
                 Ok(batch) => pruned.add(batch),
                 Err(DaemonError::WriterStopped) => break,
                 Err(error) => {
-                    tracing::error!(%error, "event log batch not pruned; its events are kept until the next tick");
+                    tracing::error!(%error, "event log batch not pruned; its events are kept until the next maintenance tick");
+                    pruned.failed = true;
                     break;
                 }
             }
@@ -135,18 +153,42 @@ impl Retention {
             pruned.aged.rows + pruned.oversize.rows,
             pruned.aged.bytes + pruned.oversize.bytes,
         );
-        if rows > 0 {
-            tracing::info!(
-                rows,
-                bytes,
-                pruned_through = pruned.pruned_through,
-                reason = pruned.reason(),
-                remaining_bytes = pruned.logged_bytes,
-                more_due = pruned.more,
-                "pruned the event log"
+        let over_bytes = pruned
+            .logged_bytes
+            .saturating_sub(limits.prune.max_logged_bytes);
+        macro_rules! report {
+            ($level:ident, $message:literal) => {
+                tracing::$level!(
+                    rows,
+                    bytes,
+                    pruned_through = pruned.pruned_through,
+                    reason = pruned.reason(),
+                    remaining_bytes = pruned.logged_bytes,
+                    more_due = pruned.more,
+                    $message
+                )
+            };
+        }
+        if over_bytes > limits.pass_bytes() {
+            report!(
+                warn,
+                "pruned the event log, which is still over its size cap by more than one pass"
             );
+        } else if rows > 0 {
+            report!(info, "pruned the event log");
         }
         pruned
+    }
+
+    /// How soon to pass again without waiting for the next maintenance tick.
+    pub(crate) fn next_pass(&self, last: &Pruned) -> Option<Duration> {
+        if last.failed {
+            None
+        } else if last.more {
+            Some(self.limits.follow_up)
+        } else {
+            (last.oversize.rows > 0).then_some(self.limits.at_cap)
+        }
     }
 }
 

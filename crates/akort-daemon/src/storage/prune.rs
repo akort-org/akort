@@ -51,8 +51,7 @@ const RAISE_FLOOR: &str =
      DO UPDATE SET pruned_through = MAX(pruned_through, excluded.pruned_through)";
 
 impl Writer {
-    /// Deletes the oldest events older than `limits.max_age_ms` at `now_ms`, or logged beyond `limits.max_logged_bytes`.
-    /// Leaves the projection unlocked: no row it holds changes, and neither does the head.
+    /// Deletes one batch of the oldest events past a limit; the projection stays unlocked, as neither its rows nor the head change.
     pub(crate) fn prune_events(
         &mut self,
         limits: &PruneLimits,

@@ -20,6 +20,7 @@ mod batches;
 mod clock;
 mod measure;
 mod preamble;
+mod schedule;
 mod stream;
 mod ticks;
 
@@ -246,9 +247,9 @@ impl Rig {
         assert_eq!(self.bounds().pruned_through, through);
     }
 
-    async fn tick(&self, limits: Limits) -> Pruned {
+    async fn prune_pass(&self, limits: Limits) -> Pruned {
         Retention::with_limits(&self.daemon, limits)
-            .tick(&self.daemon)
+            .pass(&self.daemon)
             .await
     }
 }

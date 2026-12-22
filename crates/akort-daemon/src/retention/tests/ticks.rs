@@ -33,19 +33,21 @@ impl tracing::field::Visit for Fields {
     }
 }
 
+/// Two events a batch, three batches a pass.
 fn small_batches(prune: PruneLimits) -> Limits {
     Limits {
         prune: PruneLimits {
             batch_rows: 2,
             ..prune
         },
-        tick_batches: 3,
+        pass_batches: 3,
         pause: Duration::ZERO,
+        ..LIMITS
     }
 }
 
 #[tokio::test]
-async fn a_tick_is_capped_and_logs_one_line_with_what_remains() {
+async fn a_pass_is_capped_and_logs_one_line_with_what_remains() {
     let lines = Lines::default();
     let subscriber = tracing_subscriber::registry().with(lines.clone());
     let _default = tracing::subscriber::set_default(subscriber);
@@ -55,12 +57,12 @@ async fn a_tick_is_capped_and_logs_one_line_with_what_remains() {
 
     let rig = Rig::open(false);
     rig.say(1..12, 10).await;
-    rig.tick(small_batches(KEEP)).await;
+    rig.prune_pass(small_batches(KEEP)).await;
     assert_eq!(taken(), Vec::<Line>::new(), "nothing due, nothing logged");
 
     rig.pass(8 * DAY_MS);
     let before = rig.log();
-    let first = rig.tick(small_batches(LIMITS.prune)).await;
+    let first = rig.prune_pass(small_batches(LIMITS.prune)).await;
     assert_eq!((first.aged.rows, first.more), (6, true));
     let bytes: i64 = before[..6].iter().map(|(_, bytes)| bytes).sum();
     let line = Line::from([
@@ -79,15 +81,27 @@ async fn a_tick_is_capped_and_logs_one_line_with_what_remains() {
         max_logged_bytes: rig.logged_bytes() - 1,
         ..KEEP
     };
-    rig.tick(small_batches(by_size)).await;
+    rig.prune_pass(small_batches(by_size)).await;
     assert_eq!(taken()[0]["reason"], "\"size\"");
 
+    let far_over = PruneLimits {
+        max_logged_bytes: 0,
+        batch_bytes: 1,
+        ..KEEP
+    };
+    rig.prune_pass(small_batches(far_over)).await;
+    let warned = taken();
+    assert_eq!((warned.len(), warned[0]["level"].as_str()), (1, "WARN"));
+    assert_eq!(warned[0]["more_due"], "true");
+
+    rig.say(12..20, 10).await;
+    rig.pass(8 * DAY_MS);
     rig.write_sql(
         "CREATE TRIGGER refuse_prune BEFORE DELETE ON event_log BEGIN SELECT RAISE(ABORT, 'refused'); END",
     )
     .await;
     let kept = rig.log();
-    rig.tick(small_batches(LIMITS.prune)).await;
+    rig.prune_pass(small_batches(LIMITS.prune)).await;
     let logged = taken();
     assert_eq!((logged.len(), logged[0]["level"].as_str()), (1, "ERROR"));
     assert!(logged[0]["error"].contains("refused"), "{logged:?}");
@@ -100,7 +114,7 @@ async fn a_crash_between_batches_continues_where_it_stopped() {
     rig.say(1..12, 10).await;
     rig.pass(8 * DAY_MS);
     let (before, head, tables) = (rig.log(), rig.daemon.head(), rig.other_tables());
-    let first = rig.tick(small_batches(LIMITS.prune)).await;
+    let first = rig.prune_pass(small_batches(LIMITS.prune)).await;
     assert!(first.more);
     assert_eq!(rig.other_tables(), tables);
     rig.reopen();
@@ -110,13 +124,13 @@ async fn a_crash_between_batches_continues_where_it_stopped() {
     assert_eq!((bounds.head, rig.daemon.head()), (head, head));
     assert_eq!(rig.log(), before[6..]);
     assert_eq!(rig.logged_bytes(), first.logged_bytes);
-    while rig.tick(small_batches(LIMITS.prune)).await.more {}
+    while rig.prune_pass(small_batches(LIMITS.prune)).await.more {}
     assert_eq!(rig.log(), before[before.len() - 1..]);
     assert_eq!(rig.other_tables(), tables);
 }
 
 #[tokio::test]
-async fn commands_run_between_batches_and_shutdown_ends_the_tick() {
+async fn commands_run_between_batches_and_shutdown_ends_the_pass() {
     let rig = Rig::open(false);
     rig.say(1..400, 10).await;
     rig.pass(8 * DAY_MS);
@@ -125,23 +139,28 @@ async fn commands_run_between_batches_and_shutdown_ends_the_tick() {
             batch_rows: 1,
             ..LIMITS.prune
         },
-        tick_batches: u32::MAX,
+        pass_batches: u32::MAX,
         pause: Duration::from_millis(20),
+        ..LIMITS
     };
     let daemon = rig.daemon.clone();
-    let tick =
-        tokio::spawn(async move { Retention::with_limits(&daemon, slow).tick(&daemon).await });
+    let pass =
+        tokio::spawn(async move { Retention::with_limits(&daemon, slow).pass(&daemon).await });
     for ordinal in 500..505 {
         rig.say(ordinal..ordinal + 1, 10).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!tick.is_finished(), "five commands ran inside one tick");
+    assert!(!pass.is_finished(), "five commands ran inside one pass");
     rig.daemon.signal_shutdown();
-    let pruned = tokio::time::timeout(Duration::from_secs(10), tick).await;
+    let pruned = tokio::time::timeout(Duration::from_secs(10), pass).await;
     let pruned = pruned.expect("ends promptly").expect("join");
     assert!(pruned.more && pruned.aged.rows > 0, "{pruned:?}");
     assert_eq!(rig.bounds().pruned_through, pruned.pruned_through);
-    assert_eq!(rig.tick(slow).await, Pruned::default(), "no batch after it");
+    assert_eq!(
+        rig.prune_pass(slow).await,
+        Pruned::default(),
+        "no batch after it"
+    );
 }
 
 #[tokio::test]

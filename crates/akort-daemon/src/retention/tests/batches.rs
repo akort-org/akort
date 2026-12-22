@@ -195,9 +195,13 @@ async fn a_failed_batch_changes_nothing() {
     assert!(error.to_string().contains("floor"), "{error}");
     assert_eq!((rig.log(), rig.logged_bytes()), (before.clone(), bytes));
     assert_eq!(rig.bounds().pruned_through, 0);
-    assert_eq!(rig.tick(limits(LIMITS.prune)).await, Pruned::default());
+    let refused = Pruned {
+        failed: true,
+        ..Default::default()
+    };
+    assert_eq!(rig.prune_pass(limits(LIMITS.prune)).await, refused);
     rig.write_sql("DROP TRIGGER refuse_floor").await;
-    let pruned = rig.tick(limits(LIMITS.prune)).await;
+    let pruned = rig.prune_pass(limits(LIMITS.prune)).await;
     assert_eq!(pruned.aged.rows, before.len() as u64 - 1);
 }
 
