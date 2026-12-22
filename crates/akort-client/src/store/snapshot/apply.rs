@@ -69,20 +69,7 @@ impl StoreSnapshot {
                 let (id, rev) = (rid(&q.r#ref).to_owned(), rrev(&q.r#ref));
                 upsert(&mut self.queue, &id, rev, q, |x| rrev(&x.r#ref));
             }
-            Change::TranscriptItem(t) => {
-                if let Err(error) = crate::sync::validate_transcript_attachments(&t.attachments)
-                    .and_then(|()| {
-                        akort_proto::validate_citations(&t.citations).map_err(ClientError::from)
-                    })
-                {
-                    self.rejected_malformed_events =
-                        self.rejected_malformed_events.saturating_add(1);
-                    self.mark_stale("transcript");
-                    return Err(error);
-                }
-                let (id, rev) = (rid(&t.r#ref).to_owned(), rrev(&t.r#ref));
-                upsert(&mut self.transcript, &id, rev, t, |x| rrev(&x.r#ref));
-            }
+            Change::TranscriptItem(t) => self.apply_transcript_item(t)?,
             Change::OwnerRequest(r) => {
                 let checked = check_owner_request(&r);
                 if checked.is_err() {

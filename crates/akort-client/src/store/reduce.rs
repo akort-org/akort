@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::bounded::{guide_pr_id, rid};
 use super::load::ScopedRows;
+use super::request_rows::request_row;
 use super::scoped_rows::ScopedRow;
 use super::{Inner, SEEN_EVENT_IDS, State};
 use crate::v1;
@@ -167,6 +168,10 @@ impl State {
         let project_cursor = crate::project_sync::event_cursor(&event, fallback_cursor);
         let sched_cursor = (fallback_cursor > 0).then_some(fallback_cursor);
         let Some(change) = event.change else { return };
+        if matches!(change, Change::TranscriptItem(_)) {
+            self.sync_transcript_epoch();
+        }
+        let request_row = request_row(event.client_request_id.as_deref(), &change);
         if let Some(id) = event.client_request_id.as_deref()
             && !matches!(change, Change::Receipt(_))
         {
@@ -207,6 +212,9 @@ impl State {
             .apply_change_with_seen(change, &mut self.seen)
             .is_ok()
         {
+            if let Some((request_id, item_id)) = request_row {
+                self.view.note_request_row(&request_id, &item_id);
+            }
             if let Some((is_upsert, id)) = sched_event {
                 let gen_now = self.begin_refresh();
                 if is_upsert {

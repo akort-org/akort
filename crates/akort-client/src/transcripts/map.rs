@@ -32,11 +32,7 @@ impl Transcripts {
     }
 
     pub fn get(&self, id: &str) -> Option<&TranscriptItem> {
-        let hash = hash_id(id);
-        self.windows
-            .values()
-            .find_map(|window| window.entry_hashed(hash, id))
-            .map(|(_, row)| &**row)
+        self.held(id).map(|(_, row)| &**row)
     }
 
     pub fn contains_key(&self, id: &str) -> bool {
@@ -149,6 +145,15 @@ impl Transcripts {
         removed
     }
 
+    /// A loaded row and the thread that holds it.
+    pub(crate) fn held(&self, id: &str) -> Option<(&str, &Arc<TranscriptItem>)> {
+        let hash = hash_id(id);
+        self.windows.iter().find_map(|(thread_id, window)| {
+            let (_, row) = window.entry_hashed(hash, id)?;
+            Some((&**thread_id, row))
+        })
+    }
+
     /// The thread whose window holds the row; the id is hashed once for all windows.
     fn owner(&self, id: &str) -> Option<&Arc<str>> {
         let hash = hash_id(id);
@@ -159,7 +164,6 @@ impl Transcripts {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the store wiring calls these"))]
 impl Transcripts {
     /// Changes the window of a resident thread; `None` when the thread is not resident.
     ///

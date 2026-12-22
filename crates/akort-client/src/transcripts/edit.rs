@@ -165,7 +165,6 @@ impl ThreadWindow {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the store wiring calls these"))]
 impl ThreadWindow {
     /// Merges a page of rows, whose copies win over the held ones; equal rows stay as they are.
     pub(crate) fn install(&mut self, page: impl IntoIterator<Item = IdRow>) {
@@ -205,23 +204,6 @@ impl ThreadWindow {
             }
         }
         self.fill(rows);
-    }
-
-    /// Keeps the newest `rows` rows and returns how many it dropped.
-    ///
-    /// Dropped rows are older messages, so `older` becomes "has more" with no token, load or error.
-    /// An older page in flight is out of date after this: raise the coverage generation with it.
-    pub(crate) fn trim_front_to(&mut self, rows: usize) -> usize {
-        let count = self.len().saturating_sub(rows);
-        self.drop_front(count);
-        count
-    }
-
-    /// Drops the oldest chunk, like `trim_front_to` but without copying a row pointer.
-    pub(crate) fn drop_front_chunk(&mut self) -> usize {
-        let count = self.chunks.first().map_or(0, |chunk| chunk.len());
-        self.drop_front(count);
-        count
     }
 
     pub(crate) fn older_mut(&mut self) -> &mut OlderState {
@@ -266,6 +248,26 @@ impl ThreadWindow {
             self.ordinals
                 .insert(Arc::clone(&row.key.id), row.key.ordinal);
         }
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "the hot tail trims with these"))]
+impl ThreadWindow {
+    /// Keeps the newest `rows` rows and returns how many it dropped.
+    ///
+    /// Dropped rows are older messages, so `older` becomes "has more" with no token, load or error.
+    /// An older page in flight is out of date after this: raise the coverage generation with it.
+    pub(crate) fn trim_front_to(&mut self, rows: usize) -> usize {
+        let count = self.len().saturating_sub(rows);
+        self.drop_front(count);
+        count
+    }
+
+    /// Drops the oldest chunk, like `trim_front_to` but without copying a row pointer.
+    pub(crate) fn drop_front_chunk(&mut self) -> usize {
+        let count = self.chunks.first().map_or(0, |chunk| chunk.len());
+        self.drop_front(count);
+        count
     }
 }
 

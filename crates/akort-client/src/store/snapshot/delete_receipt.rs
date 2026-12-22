@@ -16,7 +16,7 @@ impl StoreSnapshot {
             "mission" | "missions" => remove(&mut self.missions, &r.id),
             "wave" | "waves" => remove(&mut self.waves, &r.id),
             "queue_item" | "queue" => remove(&mut self.queue, &r.id),
-            "transcript_item" | "transcript" => remove(&mut self.transcript, &r.id),
+            "transcript_item" | "transcript" => self.delete_transcript_item(&r.id),
             "owner_request" | "requests" => {
                 remove(&mut self.requests, &r.id);
                 self.index_request(&r.id, false);

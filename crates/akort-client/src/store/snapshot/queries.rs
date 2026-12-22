@@ -78,27 +78,16 @@ impl StoreSnapshot {
     }
 
     pub fn thread_transcript(&self, thread_id: &str) -> Vec<&v1::TranscriptItem> {
-        let mut items: Vec<&v1::TranscriptItem> = self
-            .transcript
-            .values()
-            .filter(|t| t.thread_id == thread_id)
-            .collect();
-        items.sort_by(|a, b| {
-            a.ordinal
-                .cmp(&b.ordinal)
-                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
-        });
-        items
+        let window = self.transcript.thread(thread_id);
+        window.map_or_else(Vec::new, |window| window.rows().map(|row| &**row).collect())
     }
 
     pub fn latest_handoff(&self, thread_id: &str) -> Option<&v1::HandoffNotice> {
-        self.thread_transcript(thread_id)
-            .into_iter()
-            .rev()
-            .find_map(|item| match &item.body {
-                Some(v1::transcript_item::Body::Handoff(notice)) => Some(notice),
-                _ => None,
-            })
+        let (_, item) = self.transcript.thread(thread_id)?.latest_handoff()?;
+        match &item.body {
+            Some(v1::transcript_item::Body::Handoff(notice)) => Some(notice),
+            _ => None,
+        }
     }
 
     pub fn agent_route_state(&self, agent_id: &str) -> AgentRouteState<'_> {

@@ -72,8 +72,7 @@ impl ThreadWindow {
     }
 
     pub fn id(&self, index: usize) -> Option<&String> {
-        let (chunk, at) = self.place(index)?;
-        self.chunks[chunk].keys().get(at).map(|key| &*key.id)
+        self.id_at(index).map(|id| &**id)
     }
 
     /// The index of a loaded row, without reading any row.
@@ -154,8 +153,38 @@ impl ThreadWindow {
         Some(self.at(self.locate_key((ordinal, id))))
     }
 
+    pub(crate) fn get(&self, id: &str) -> Option<&Arc<TranscriptItem>> {
+        let (_, row) = self.at(self.locate(id)?);
+        Some(row)
+    }
+
+    pub(crate) fn oldest_key(&self) -> Option<(u64, &str)> {
+        self.chunks.first()?.keys().first().map(RowKey::sort)
+    }
+
+    pub(crate) fn newest_key(&self) -> Option<(u64, &str)> {
+        self.chunks.last()?.keys().last().map(RowKey::sort)
+    }
+
+    pub(super) fn id_at(&self, index: usize) -> Option<&Arc<String>> {
+        let (chunk, at) = self.place(index)?;
+        self.chunks[chunk].keys().get(at).map(|key| &key.id)
+    }
+
+    /// The index of the row with this key, or the one it would get.
+    pub(super) fn search(&self, sort: (u64, &str)) -> Result<usize, usize> {
+        let chunk = self.chunk_for(sort);
+        let Some(held) = self.chunks.get(chunk) else {
+            return Err(self.len());
+        };
+        let start = self.starts[chunk];
+        held.search(sort)
+            .map(|at| start + at)
+            .map_err(|at| start + at)
+    }
+
     /// Nothing is loaded and nothing is known, so the thread need not stay resident.
-    pub(super) fn is_blank(&self) -> bool {
+    pub(crate) fn is_blank(&self) -> bool {
         self.is_empty()
             && !self.stale
             && self.older == OlderState::default()

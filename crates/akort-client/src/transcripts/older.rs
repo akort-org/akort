@@ -28,6 +28,6 @@ pub enum LoadOlder {
     AlreadyLoading,
     /// The window was replaced, trimmed or closed meanwhile, so the page was dropped.
     Superseded,
-    /// The thread has no window to extend.
+    /// The thread has no window to extend, or no page has confirmed the one it has yet.
     NotResident,
 }

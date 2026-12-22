@@ -54,6 +54,7 @@ impl Inner {
             let actions = state.table.on_frame(frame);
             if let Some(ep) = state.table.epoch().map(str::to_owned) {
                 state.scheduled_tasks_watermark.observe_epoch(&ep);
+                state.sync_transcript_epoch();
             }
             if actions.is_empty() {
                 self.publish(&mut state);

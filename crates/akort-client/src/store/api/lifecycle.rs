@@ -63,6 +63,7 @@ impl AkortStore {
                 wake: Notify::new(),
                 cursor_write: tokio::sync::Mutex::new(()),
                 flush_cursors_now: Arc::new(Notify::new()),
+                pinned_threads: Arc::default(),
             }),
         }
     }

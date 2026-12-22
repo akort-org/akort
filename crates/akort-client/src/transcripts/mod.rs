@@ -8,6 +8,7 @@ mod guard;
 mod line;
 mod map;
 mod older;
+mod page;
 mod summary;
 mod trie;
 mod window;
@@ -19,8 +20,11 @@ pub use diff::WindowDiff;
 pub use guard::TranscriptItemMut;
 pub use line::transcript_line;
 pub use map::Transcripts;
+pub(crate) use older::PageToken;
 pub use older::{LoadOlder, OlderState};
+pub(crate) use page::{Fit, Page};
 pub use summary::{ThreadSummaries, ThreadSummary};
+pub(crate) use window::Coverage;
 pub use window::ThreadWindow;
 
 #[cfg(test)]

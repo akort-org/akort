@@ -64,8 +64,29 @@ impl From<&ThreadWindow> for ThreadSummary {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the store wiring calls these"))]
 impl ThreadSummary {
+    /// The row the latest line comes from.
+    pub(crate) fn line_row(&self) -> Option<&Arc<TranscriptItem>> {
+        self.line.as_ref().map(|(_, row)| row)
+    }
+
+    /// Reads the facts off the thread's window; a fact it lacks stays if it comes from before the window.
+    pub(crate) fn follow(&mut self, window: &ThreadWindow) {
+        let loaded = Self::from(window);
+        let oldest = window.oldest_key();
+        let is_older = |(ordinal, id): &Key| oldest.is_some_and(|at| (*ordinal, id.as_str()) < at);
+        self.latest_at = loaded
+            .latest_at
+            .or(self.latest_at.filter(|_| oldest.is_some()));
+        self.line = loaded
+            .line
+            .or_else(|| self.line.take().filter(|(at, _)| is_older(at)));
+        self.turn = loaded
+            .turn
+            .or_else(|| self.turn.take().filter(|(at, _)| is_older(at)));
+        self.newest = loaded.newest;
+    }
+
     /// Takes in a new or edited row of the thread, loaded or not.
     ///
     /// An edit that empties the latest line or turn clears it: only a window knows the one before.
@@ -134,7 +155,6 @@ impl ThreadSummaries {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the store wiring calls these"))]
 impl ThreadSummaries {
     pub(crate) fn insert(&mut self, thread_id: impl Into<Arc<String>>, summary: ThreadSummary) {
         self.0.insert(thread_id, summary);

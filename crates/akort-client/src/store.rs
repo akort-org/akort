@@ -8,6 +8,7 @@ use crate::client::AkortClient;
 use crate::command::Command;
 use crate::outbox::{DeviceScope, DeviceStorage};
 use crate::sync::{InterestStatus, InterestTable};
+use crate::transcripts::{ThreadSummaries, Transcripts};
 use crate::v1;
 
 mod api;
@@ -15,11 +16,14 @@ mod bounded;
 mod bounded_rows;
 mod cursor_flush;
 mod fetch;
+mod history;
+mod hot_tail;
 mod limits;
 mod listing;
 mod load;
 mod publish;
 mod reduce;
+mod request_rows;
 mod row_bytes;
 mod scheduled;
 mod scoped_rows;
@@ -32,11 +36,14 @@ mod transcript_tail;
 mod types;
 mod validate;
 
+pub use hot_tail::ThreadPin;
 pub use limits::*;
+pub use request_rows::RequestRows;
 pub use row_bytes::*;
 pub use types::*;
 
 use cursor_flush::CursorLedger;
+use hot_tail::PinnedThreads;
 use listing::ShortLists;
 use scheduled::ScheduledTasksWatermark;
 
@@ -62,8 +69,13 @@ pub struct StoreSnapshot {
     pub agents: Arc<BTreeMap<String, v1::Agent>>,
     pub waves: Arc<BTreeMap<String, v1::Wave>>,
     pub queue: Arc<BTreeMap<String, v1::QueueItem>>,
-    pub transcript: Arc<BTreeMap<String, v1::TranscriptItem>>,
-    /// Thread ids whose newest transcript page reported `has_more`: older messages exist but are not loaded.
+    /// Loaded messages, one contiguous window per thread.
+    pub transcript: Arc<Transcripts>,
+    /// The latest time, line and turn of every known thread, loaded or not.
+    pub thread_summaries: Arc<ThreadSummaries>,
+    /// The transcript row of each recent request, published together with the row.
+    pub request_rows: Arc<RequestRows>,
+    /// Threads whose window says that older messages exist but are not loaded.
     pub threads_with_older: Arc<BTreeSet<String>>,
     /// List collections cut off at the client's page ceiling, as wire/list name to rows loaded.
     pub truncated_lists: Arc<BTreeMap<String, usize>>,
@@ -168,6 +180,7 @@ struct Inner {
     /// Held for the whole of a cursor commit, so there is at most one in flight.
     cursor_write: tokio::sync::Mutex<()>,
     flush_cursors_now: Arc<Notify>,
+    pinned_threads: Arc<PinnedThreads>,
 }
 
 /// Reactive snapshot + event-delta reducer over any `AkortClient`; one per paired environment, shared by every window.

@@ -231,13 +231,14 @@ impl Inner {
                         })
                         .await?;
                     at = r.at;
-                    let tail = TranscriptTail::of(spec, r.page.as_ref());
-                    rows.extend(
-                        r.rows
-                            .into_iter()
-                            .map(|x| Loaded::Change(Change::TranscriptItem(x))),
-                    );
-                    rows.extend(tail.map(Loaded::TranscriptTail));
+                    match TranscriptTail::of(spec, r.rows, r.page) {
+                        Ok(tail) => rows.push(Loaded::TranscriptTail(tail)),
+                        Err(listed) => rows.extend(
+                            listed
+                                .into_iter()
+                                .map(|x| Loaded::Change(Change::TranscriptItem(x))),
+                        ),
+                    }
                 }
                 Collection::Requests => {
                     load.list(
