@@ -74,7 +74,7 @@ fn ensure_coordinator_input(
     let needs_sub = cx
         .try_global::<CoordinatorComposerState>()
         .and_then(|s| s.subscriptions.get(&draft_key))
-        .is_none_or(|(id, _)| *id != entity_id);
+        .is_none_or(|(id, thread_id, _)| *id != entity_id || *thread_id != target.thread_id);
 
     let presentation = if standalone_popout {
         AgentPresentation::Detached
@@ -87,6 +87,16 @@ fn ensure_coordinator_input(
         let sub = cx.subscribe(
             &input,
             move |s, entity, event: &TextInputEvent, cx| match event {
+                _ if sub_target.thread_id.is_empty() => {
+                    if matches!(
+                        event,
+                        TextInputEvent::Submit | TextInputEvent::SecondarySubmit
+                    ) && let Some(reason) =
+                        phase::composer_block(s, &sub_target, standalone_popout)
+                    {
+                        s.push_error_toast(reason, None, cx);
+                    }
+                }
                 TextInputEvent::Change(text) => {
                     agent_chat::delivery::set_slash_popup_dismissed(
                         &sub_target.thread_id,
@@ -158,7 +168,10 @@ fn ensure_coordinator_input(
         );
         cx.default_global::<CoordinatorComposerState>()
             .subscriptions
-            .insert(draft_key.clone(), (entity_id, sub));
+            .insert(
+                draft_key.clone(),
+                (entity_id, target.thread_id.clone(), sub),
+            );
     }
 
     cx.default_global::<CoordinatorComposerState>()
@@ -186,7 +199,8 @@ pub(super) fn render_composer(
     } else {
         "Coordinator".to_owned()
     };
-    let placeholder = format!("Message {target_name}…");
+    let blocked = phase::composer_block(session, target, standalone_popout);
+    let placeholder = blocked.map_or_else(|| format!("Message {target_name}…"), str::to_owned);
 
     let (draft_key, input_entity) =
         ensure_coordinator_input(session, target, standalone_popout, placeholder, bump, cx);
@@ -204,7 +218,9 @@ pub(super) fn render_composer(
     let citation_strip =
         agent_chat::citations::render_composer_citation_strip_for_app(&target.thread_id, cx);
     let slash_dismissed = agent_chat::delivery::is_slash_popup_dismissed(&target.thread_id, cx);
-    let slash_popup = {
+    let slash_popup = if blocked.is_some() {
+        None
+    } else {
         let tid = target.thread_id.clone();
         let slash_input = input_entity.clone();
         let slash_draft_key = draft_key.clone();
@@ -247,16 +263,20 @@ pub(super) fn render_composer(
     let send_input = input_entity.clone();
     let send = chrome::send_button(
         "composer-queue",
-        !draft_is_blank,
+        !draft_is_blank && blocked.is_none(),
         coordinator_queue_is_primary(session, standalone_popout),
-        if draft_is_blank {
-            "Type a message to send"
-        } else {
-            "Send message"
+        match blocked {
+            Some(reason) => reason,
+            None if draft_is_blank => "Type a message to send",
+            None => "Send message",
         },
         bump,
     )
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        if let Some(reason) = blocked {
+            s.push_error_toast(reason, None, cx);
+            return;
+        }
         let text = agent_chat::draft_quotes::full_draft(
             s,
             &send_target.thread_id,
@@ -306,7 +326,11 @@ pub(super) fn render_composer(
     }));
 
     let footer = chrome::ComposerFooter {
-        route: route.into_any_element(),
+        route: if blocked.is_some() {
+            div().into_any_element()
+        } else {
+            route.into_any_element()
+        },
         context: chrome::context_pill(&session.snapshot, &target.agent_id, bump)
             .map(IntoElement::into_any_element),
         stop,

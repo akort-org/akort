@@ -2,19 +2,19 @@
 
 mod batches;
 mod composer;
+mod demo;
 mod jump_strip;
+mod live;
+mod phase;
 mod queue;
 mod timeline;
+mod transcript_row;
 mod workers;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
-use akort_client::shadow::atlas::{
-    AGENT_COORDINATOR, AGENT_EVENTS, AGENT_LOCATION_STREAM, AGENT_MAP_VIEW, AGENT_ROUTE_REPLAY,
-    WAVE_01, WAVE_02, WAVE_03,
-};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable as _,
     FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
@@ -39,9 +39,11 @@ use composer::render_composer;
 use jump_strip::render_jump_strip;
 use queue::render_queue_section;
 use timeline::{
-    CoordinatorTimelineEntry, ordered_coordinator_timeline, render_latest_handoff_divider,
+    CoordinatorTimelineEntry, ordered_coordinator_timeline, render_fallback_handoff,
+    render_latest_handoff_divider,
 };
-use workers::{render_spawn_card, timeline_spawn_agent_ids};
+use transcript_row::ThreadScope;
+use workers::{render_spawn_card, render_worker_group};
 
 const EXPANDED_WAVE_LIMIT: usize = 8;
 /// Inner side padding of the reading column.
@@ -49,6 +51,7 @@ const READING_PAD: f32 = 16.0;
 /// Worker cards belong to the turn above them.
 const CARDS_AFTER_TURN: f32 = 12.0;
 const NEEDS_YOU_STRIP_H: f32 = 32.0;
+const NO_ERRORS_COPY: &str = "No errors or handoffs recorded in this thread.";
 
 #[cfg(test)]
 fn left_wave_gutter_width(_mode: LayoutMode) -> f32 {
@@ -83,7 +86,7 @@ impl CoordinatorUiState {
 struct CoordinatorComposerState {
     focus_handle: Option<FocusHandle>,
     inputs: HashMap<String, (String, Entity<TextInput>)>,
-    subscriptions: HashMap<String, (EntityId, Subscription)>,
+    subscriptions: HashMap<String, (EntityId, String, Subscription)>,
     last_synced_drafts: HashMap<String, String>,
     queue_edit_subs: HashMap<String, (EntityId, Subscription)>,
     editing_queue_fallback: Option<String>,
@@ -132,104 +135,60 @@ pub fn coordinator_composer_focus_handle(cx: &mut App) -> FocusHandle {
     handle
 }
 
-#[derive(Clone, Default)]
-struct CachedThreadSummary {
-    wave3_item_keys: Arc<Vec<String>>,
-    spawn_agent_ids: Arc<Vec<String>>,
-    total_count: usize,
-}
-
 #[derive(Default)]
 struct CoordinatorTranscriptCache {
     snapshot_revision: Option<u64>,
     snapshot_transcript: Option<Arc<BTreeMap<String, v1::TranscriptItem>>>,
-    threads: HashMap<String, CachedThreadSummary>,
+    threads: HashMap<String, Arc<Vec<String>>>,
     #[cfg(test)]
     rebuild_count: usize,
 }
 
 impl Global for CoordinatorTranscriptCache {}
 
-fn cached_coordinator_summary(
+/// Transcript keys of `thread_id`, cached until the snapshot changes; the timeline orders them.
+fn cached_thread_item_keys(
     snapshot: &StoreSnapshot,
     thread_id: &str,
     cx: &mut App,
-) -> CachedThreadSummary {
-    if let Some(cache) = cx.try_global::<CoordinatorTranscriptCache>()
-        && cache.snapshot_revision == Some(snapshot.revision)
-        && cache
-            .snapshot_transcript
-            .as_ref()
-            .is_some_and(|t| Arc::ptr_eq(t, &snapshot.transcript))
-        && let Some(entry) = cache.threads.get(thread_id)
-    {
-        return entry.clone();
-    }
-
-    let mut wave3_entries: Vec<(&String, &v1::TranscriptItem)> = snapshot
-        .transcript
-        .iter()
-        .filter(|(_, item)| {
-            item.thread_id == thread_id && item.wave_id != WAVE_01 && item.wave_id != WAVE_02
-        })
-        .collect();
-    wave3_entries.sort_by(|(_, a), (_, b)| {
-        let ts_of = |item: &v1::TranscriptItem| {
-            item.occurred_at
-                .as_ref()
-                .map_or((i64::MAX, 0i32), |t| (t.seconds, t.nanos))
-        };
-        let a_id = a.r#ref.as_ref().map_or("", |r| r.id.as_str());
-        let b_id = b.r#ref.as_ref().map_or("", |r| r.id.as_str());
-        ts_of(a)
-            .cmp(&ts_of(b))
-            .then_with(|| a.ordinal.cmp(&b.ordinal))
-            .then_with(|| a_id.cmp(b_id))
-    });
-    let total_count = snapshot
-        .transcript
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .count();
-    let wave3_item_keys: Vec<String> = wave3_entries.into_iter().map(|(k, _)| k.clone()).collect();
-    let spawn_agent_ids = timeline_spawn_agent_ids(snapshot, thread_id);
-
-    let summary = CachedThreadSummary {
-        wave3_item_keys: Arc::new(wave3_item_keys),
-        spawn_agent_ids: Arc::new(spawn_agent_ids),
-        total_count,
-    };
-
+) -> Arc<Vec<String>> {
     let cache = cx.default_global::<CoordinatorTranscriptCache>();
-    let same_snap = cache.snapshot_revision == Some(snapshot.revision)
+    let same_snapshot = cache.snapshot_revision == Some(snapshot.revision)
         && cache
             .snapshot_transcript
             .as_ref()
             .is_some_and(|t| Arc::ptr_eq(t, &snapshot.transcript));
-    if !same_snap {
+    if !same_snapshot {
         cache.snapshot_revision = Some(snapshot.revision);
         cache.snapshot_transcript = Some(Arc::clone(&snapshot.transcript));
         cache.threads.clear();
     }
-    cache.threads.insert(thread_id.to_owned(), summary.clone());
+    if let Some(keys) = cache.threads.get(thread_id) {
+        return Arc::clone(keys);
+    }
+    let keys: Arc<Vec<String>> = Arc::new(
+        snapshot
+            .transcript
+            .iter()
+            .filter(|(_, item)| item.thread_id == thread_id)
+            .map(|(key, _)| key.clone())
+            .collect(),
+    );
+    cache
+        .threads
+        .insert(thread_id.to_owned(), Arc::clone(&keys));
     #[cfg(test)]
     {
         cache.rebuild_count += 1;
     }
-    summary
+    keys
 }
 
 pub fn resolve_composer_target(session: &DesktopSession, root_id: &str) -> AgentTarget {
     let target_agent_id = session
         .coordinator_agent_id()
         .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| {
-            if root_id.is_empty() {
-                AGENT_COORDINATOR.to_owned()
-            } else {
-                root_id.to_owned()
-            }
-        });
+        .unwrap_or_else(|| root_id.to_owned());
     session
         .resolve_agent_target(&target_agent_id)
         .unwrap_or_else(|| AgentTarget {
@@ -270,9 +229,7 @@ pub fn render_coordinator_with_state(
     let queue_editor_open =
         session.queue_editor_open || ui.is_some_and(|u| u.read(cx).queue_editor_open);
 
-    let root_id = session
-        .coordinator_agent_id()
-        .unwrap_or_else(|| AGENT_COORDINATOR.to_owned());
+    let root_id = session.coordinator_agent_id().unwrap_or_default();
     let root_agent = session.agent(&root_id);
     let thread_id = session.coordinator_thread_id().unwrap_or_default();
     let composer_target = resolve_composer_target(session, &root_id);
@@ -569,13 +526,39 @@ fn render_thread_column(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let summary = cached_coordinator_summary(&session.snapshot, thread_id, cx);
-    let root_id = session
-        .coordinator_agent_id()
-        .unwrap_or_else(|| AGENT_COORDINATOR.to_owned());
-    let coord_target = resolve_composer_target(session, &root_id);
+    let item_keys = cached_thread_item_keys(&session.snapshot, thread_id, cx);
+    let root_id = session.coordinator_agent_id().unwrap_or_default();
+    let scope = ThreadScope {
+        session,
+        root_id: &root_id,
+        thread_id,
+        bump,
+    };
+    let body = if demo::is_demo_thread(session, thread_id) {
+        Ok(demo::render_demo_rows(
+            scope,
+            &item_keys,
+            jump_filter,
+            expanded_waves,
+            ui,
+            cx,
+        ))
+    } else {
+        live::render_live_rows(scope, &item_keys, jump_filter, cx)
+    };
 
-    let mut col = div()
+    let wrapper = div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .w_full()
+        .h_full()
+        .overflow_hidden();
+    let rows = match body {
+        Ok(rows) => rows,
+        Err(placeholder) => return wrapper.child(placeholder).into_any_element(),
+    };
+    let col = div()
         .flex()
         .flex_col()
         .w_full()
@@ -584,258 +567,12 @@ fn render_thread_column(
         .gap(px(TURN_GAP))
         .px(px(READING_PAD))
         .pt(px(16.0))
-        .pb(px(20.0));
-
-    if jump_filter != JumpFilter::Errors {
-        let mut folded = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(px(GROUP_GAP));
-        for (wave_id, title, status) in [
-            (WAVE_01, "Batch 1 · Location events · 38 turns", "3/3 done"),
-            (WAVE_02, "Batch 2 · Map prototype · 62 turns", "4/4 done"),
-        ] {
-            folded = folded.child(render_folded_wave(
-                session,
-                thread_id,
-                wave_id,
-                title,
-                status,
-                expanded_waves.contains(wave_id),
-                ui,
-                bump,
-                cx,
-            ));
-        }
-        col = col.child(folded);
-    }
-
-    let (w3_done, w3_req) = session
-        .snapshot
-        .waves
-        .get(WAVE_03)
-        .map_or((4, 6), |w| (w.finished_count, w.required_count));
-    col = col.child(render_batch_divider(
-        "Batch 3 · Live updates",
-        batch_progress_label(w3_done, w3_req),
-        bump,
-    ));
-
-    if jump_filter == JumpFilter::Errors {
-        if let Some(divider) = render_latest_handoff_divider(session, &root_id, thread_id, bump, cx)
-        {
-            col = col.child(divider);
-        } else {
-            col = col.child(components::metadata(
-                theme::size::CHROME + bump,
-                "No errors or handoffs recorded in this thread.",
-            ));
-        }
-    } else {
-        col = col
-            .child(message::render_plain_turn(
-                &AuthorIdentity::Owner,
-                "10:23",
-                "Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike.",
-
-                None,
-                bump,
-            ))
-            .child(message::render_plain_turn(
-                &AuthorIdentity::Coordinator("Coordinator"),
-                "10:24",
-                "Splitting into Batch 3: Location stream, Map view, Client, Events, and Replay tests. I'll wait for all leads to report back and flag any API contract questions.",
-                None,
-                bump,
-            ));
-
-        if jump_filter != JumpFilter::Decisions {
-            let cards: Vec<AnyElement> = summary
-                .spawn_agent_ids
-                .iter()
-                .filter_map(|agent_id| render_spawn_card(session, agent_id, bump, cx))
-                .collect();
-            if !cards.is_empty() {
-                col = col.child(message::inset(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .mt(px(CARDS_AFTER_TURN - TURN_GAP))
-                        .gap(px(GROUP_GAP))
-                        .children(cards),
-                ));
-            }
-        }
-
-        let pending_jump = if cx.has_global::<agent_chat::citations::TranscriptCitationUiState>() {
-            cx.global_mut::<agent_chat::citations::TranscriptCitationUiState>()
-                .take_pending_jump(thread_id)
-        } else {
-            None
-        };
-        let mut resolved_highlight_id: Option<String> = None;
-
-        let timeline = ordered_coordinator_timeline(
-            &session.snapshot,
-            &root_id,
-            &summary.wave3_item_keys,
-            jump_filter != JumpFilter::Decisions,
-        );
-        for (idx, entry) in timeline.iter().enumerate() {
-            match entry {
-                CoordinatorTimelineEntry::Transcript { key, .. } => {
-                    let Some(item) = session.snapshot.transcript.get(key) else {
-                        continue;
-                    };
-                    let time = agent_chat::format_timestamp(
-                        item.occurred_at.as_ref().map(|t| (t.seconds, t.nanos)),
-                    );
-                    let item_key = item
-                        .r#ref
-                        .as_ref()
-                        .map(|r| r.id.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(key.as_str());
-                    let body_element: Option<AnyElement> = match item.body.as_ref() {
-                        Some(v1::transcript_item::Body::Text(seg)) => {
-                            if seg.text.starts_with("Wave 03 · Live updates") {
-                                let clean_body = format!(
-                                    "Batch 3 · {}. Map view handed off cleanly to North; Location stream is waiting on the refresh cadence.",
-                                    batch_progress_label(w3_done, w3_req)
-                                );
-                                let evidence = div()
-                                    .flex()
-                                    .pt(px(6.0))
-                                    .child(rows::evidence_chip("Replay evidence · 8 cases", bump));
-                                Some(message::render_plain_turn(
-                                    &AuthorIdentity::Coordinator("Coordinator"),
-                                    if time.is_empty() { "10:47" } else { &time },
-                                    &clean_body,
-                                    Some(evidence.into_any_element()),
-                                    bump,
-                                ))
-                            } else {
-                                Some(message::render_text_turn(
-                                    session,
-                                    TurnScope {
-                                        target: None,
-                                        agent: None,
-                                        thread_id,
-                                        window_id: session.main_window_id,
-                                    },
-                                    seg,
-                                    &item.citations,
-                                    item_key,
-                                    &time,
-                                    bump,
-                                    cx,
-                                ))
-                            }
-                        }
-                        Some(v1::transcript_item::Body::Handoff(notice)) => {
-                            Some(agent_chat::render_handoff_divider_concise(
-                                session, &root_id, item_key, notice, &time, bump, cx,
-                            ))
-                        }
-                        Some(v1::transcript_item::Body::Tool(tool)) => {
-                            Some(rows::render_tool_item(tool, &time, bump))
-                        }
-                        Some(v1::transcript_item::Body::Approval(notice)) => Some(
-                            rows::render_approval_item(session, notice, &time, idx, bump, cx),
-                        ),
-                        Some(v1::transcript_item::Body::Marker(notice)) => {
-                            Some(rows::render_marker_item(notice, bump))
-                        }
-                        Some(v1::transcript_item::Body::Evidence(ev)) => {
-                            Some(rows::render_evidence_item(ev, &time, bump))
-                        }
-                        Some(v1::transcript_item::Body::Spawn(_)) | None => None,
-                    };
-                    let attachments = if item.attachments.is_empty() {
-                        None
-                    } else {
-                        agent_chat::media::render_item_attachments_for_window(
-                            session,
-                            &coord_target,
-                            item,
-                            item_key,
-                            bump,
-                            session.main_window_id,
-                            cx,
-                        )
-                    };
-                    let is_jump_target = pending_jump
-                        .as_deref()
-                        .is_some_and(|src| src == item_key || src == key);
-                    if is_jump_target {
-                        resolved_highlight_id = Some(item_key.to_owned());
-                    }
-                    let highlighted = is_jump_target
-                        || cx
-                            .try_global::<agent_chat::citations::TranscriptCitationUiState>()
-                            .is_some_and(|s| s.is_highlighted(thread_id, item_key));
-                    let item_el = match (body_element, attachments) {
-                        (Some(body), Some(attachments)) => Some(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .w_full()
-                                .min_w_0()
-                                .gap(px(6.0))
-                                .child(body)
-                                .child(attachments)
-                                .into_any_element(),
-                        ),
-                        (Some(body), None) => Some(body),
-                        (None, Some(attachments)) => Some(attachments),
-                        (None, None) => None,
-                    };
-                    if let Some(el) = item_el {
-                        if highlighted {
-                            col = col.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .rounded(px(theme::radius::INPUT))
-                                    .bg(theme::ACCENT.alpha(0.10))
-                                    .border_1()
-                                    .border_color(theme::ACCENT)
-                                    .p(px(6.0))
-                                    .child(el),
-                            );
-                        } else {
-                            col = col.child(el);
-                        }
-                    }
-                }
-                CoordinatorTimelineEntry::FallbackHandoff {
-                    agent_id,
-                    key,
-                    notice,
-                    occurred_at,
-                    ..
-                } => {
-                    let time = agent_chat::format_timestamp(*occurred_at);
-                    col = col.child(agent_chat::render_handoff_divider_concise(
-                        session, agent_id, key, notice, &time, bump, cx,
-                    ));
-                }
-            }
-        }
-        if let Some(item_id) = resolved_highlight_id {
-            cx.default_global::<agent_chat::citations::TranscriptCitationUiState>()
-                .mark_highlighted(thread_id, &item_id);
-            agent_chat::citations::schedule_highlight_expiry_refresh(cx);
-        }
-    }
+        .pb(px(20.0))
+        .children(rows);
 
     let scroll_key = format!("coordinator:{thread_id}");
     let (scroll_handle, show_jump_pill, unread_count) =
-        agent_chat::sync_transcript_scroll(&scroll_key, summary.total_count, cx);
+        agent_chat::sync_transcript_scroll(&scroll_key, item_keys.len(), cx);
 
     let scroll_view = div()
         .id("coordinator-thread")
@@ -846,31 +583,20 @@ fn render_thread_column(
         .track_scroll(&scroll_handle)
         .child(col);
 
-    let mut wrapper = div()
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .w_full()
-        .h_full()
-        .overflow_hidden()
-        .child(scroll_view);
-
-    if show_jump_pill {
-        wrapper = wrapper.child(agent_chat::render_new_messages_pill(
-            &scroll_key,
-            unread_count,
-            bump,
-            cx,
-        ));
-    }
-
-    wrapper.into_any_element()
+    wrapper
+        .child(scroll_view)
+        .children(
+            show_jump_pill
+                .then(|| agent_chat::render_new_messages_pill(&scroll_key, unread_count, bump, cx)),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::composer::coordinator_queue_is_primary_for;
     use super::*;
+    use akort_client::shadow::atlas::{AGENT_COORDINATOR, AGENT_MAP_VIEW, WAVE_03};
     use gpui::AssetSource;
 
     #[test]
@@ -891,58 +617,6 @@ mod tests {
         assert_eq!(batch_progress_label(4, 6), "Waiting on 4/6 leads");
         assert_eq!(batch_progress_label(6, 6), "All 6 leads done");
         assert_eq!(batch_progress_label(0, 3), "Waiting on 0/3 leads");
-    }
-
-    #[test]
-    fn spawn_cards_render_once_in_timeline_order_with_no_leading_strip() {
-        let mut snapshot = StoreSnapshot::default();
-        let agents = std::sync::Arc::make_mut(&mut snapshot.agents);
-        for (id, title) in [
-            (AGENT_LOCATION_STREAM, "Location stream"),
-            (AGENT_MAP_VIEW, "Map view"),
-            (AGENT_EVENTS, "Events"),
-        ] {
-            agents.insert(
-                id.to_owned(),
-                v1::Agent {
-                    title: title.to_owned(),
-                    ..Default::default()
-                },
-            );
-        }
-
-        let transcript = std::sync::Arc::make_mut(&mut snapshot.transcript);
-        let spawns = [
-            ("item-3", 30_u64, AGENT_EVENTS),
-            ("item-1", 10_u64, AGENT_LOCATION_STREAM),
-            ("item-2", 20_u64, AGENT_MAP_VIEW),
-            ("item-dup", 25_u64, AGENT_MAP_VIEW),
-        ];
-        for (item_id, ordinal, child_id) in spawns {
-            transcript.insert(
-                item_id.to_owned(),
-                v1::TranscriptItem {
-                    thread_id: "thread-coord".to_owned(),
-                    wave_id: WAVE_03.to_owned(),
-                    ordinal,
-                    body: Some(v1::transcript_item::Body::Spawn(v1::SpawnNotice {
-                        child_agent_id: child_id.to_owned(),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                },
-            );
-        }
-
-        let ordered = timeline_spawn_agent_ids(&snapshot, "thread-coord");
-        assert_eq!(
-            ordered,
-            vec![
-                AGENT_LOCATION_STREAM.to_owned(),
-                AGENT_MAP_VIEW.to_owned(),
-                AGENT_EVENTS.to_owned(),
-            ]
-        );
     }
 
     #[test]
@@ -1026,13 +700,12 @@ mod tests {
         };
 
         cx.update(|cx| {
-            let first = cached_coordinator_summary(&snapshot, "thread-coord", cx);
-            assert_eq!(first.total_count, 1);
-            assert_eq!(first.wave3_item_keys.as_slice(), ["ti-1"]);
+            let first = cached_thread_item_keys(&snapshot, "thread-coord", cx);
+            assert_eq!(first.as_slice(), ["ti-1"]);
             assert_eq!(cx.global::<CoordinatorTranscriptCache>().rebuild_count, 1);
 
-            let second = cached_coordinator_summary(&snapshot, "thread-coord", cx);
-            assert!(Arc::ptr_eq(&first.wave3_item_keys, &second.wave3_item_keys));
+            let second = cached_thread_item_keys(&snapshot, "thread-coord", cx);
+            assert!(Arc::ptr_eq(&first, &second));
             assert_eq!(cx.global::<CoordinatorTranscriptCache>().rebuild_count, 1);
 
             snapshot.revision = 11;
@@ -1045,8 +718,8 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let third = cached_coordinator_summary(&snapshot, "thread-coord", cx);
-            assert_eq!(third.total_count, 2);
+            let third = cached_thread_item_keys(&snapshot, "thread-coord", cx);
+            assert_eq!(third.len(), 2);
             assert_eq!(cx.global::<CoordinatorTranscriptCache>().rebuild_count, 2);
         });
     }

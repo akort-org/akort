@@ -10,7 +10,11 @@ pub(crate) fn batch_progress_label(done: u64, required: u64) -> String {
     }
 }
 
-pub(super) fn render_batch_divider(title: &'static str, status: String, bump: f32) -> AnyElement {
+pub(super) fn render_batch_divider(
+    title: impl Into<SharedString>,
+    status: Option<String>,
+    bump: f32,
+) -> AnyElement {
     let label = |text: SharedString| {
         components::text(theme::size::CHROME_SMALL + bump, theme::TERTIARY, text)
     };
@@ -23,7 +27,7 @@ pub(super) fn render_batch_divider(title: &'static str, status: String, bump: f3
         .gap(px(12.0))
         .child(label(title.into()).flex_none())
         .child(components::hairline_h().flex_1())
-        .child(label(status.into()).min_w_0().truncate())
+        .children(status.map(|status| label(status.into()).min_w_0().truncate()))
         .into_any_element()
 }
 
@@ -37,8 +41,12 @@ pub(super) fn render_needs_you_strip(
     let request = open.into_iter().next()?;
     let source = session
         .agent(&request.source_id)
-        .map_or("Location stream", |a| a.title.as_str());
-    let summary = format!("{count} Needs you · {source}");
+        .map(|a| a.title.as_str())
+        .filter(|title| !title.is_empty());
+    let summary = match source {
+        Some(source) => format!("{count} Needs you · {source}"),
+        None => format!("{count} Needs you"),
+    };
     let amber = AgentState::NeedsYou.color();
 
     Some(
