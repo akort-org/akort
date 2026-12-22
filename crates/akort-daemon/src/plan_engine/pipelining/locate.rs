@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
 use rusqlite::{OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
 
-use super::git::{RepoGit, WorktreeEntry, needs, short_branch};
+use super::git::{Head, RepoGit, WorktreeEntry, needs, short_branch};
 use super::{NeedsReconcile, ReconcileReason};
 use crate::error::{Rejection, issue};
 use crate::plan_engine::lane_pr;
@@ -52,7 +53,7 @@ impl RepoBinding {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Locator {
     Worktree(PathBuf),
     Branch(String),
@@ -112,10 +113,20 @@ async fn is_present(entry: &WorktreeEntry) -> bool {
     )
 }
 
-async fn entry_at<'a>(
-    entries: &'a [WorktreeEntry],
+/// A path of the lane's worktree that another repository has taken over.
+pub(super) fn foreign(path: &Path) -> NeedsReconcile {
+    unresolved(&format!(
+        "{} now holds a checkout of another repository, not of the bound one; put the lane's worktree back or correct it with {SET_WORKTREE}, then rerun reconcile_upstream",
+        path.display()
+    ))
+}
+
+/// What the registered worktree at `path` has checked out.
+async fn head_at(
+    git: &RepoGit,
+    entries: &[WorktreeEntry],
     path: &Path,
-) -> Result<&'a WorktreeEntry, NeedsReconcile> {
+) -> Result<Head, NeedsReconcile> {
     let shown = path.display();
     let wanted = tokio::fs::canonicalize(path).await.map_err(|error| {
         unresolved(&format!(
@@ -125,7 +136,7 @@ async fn entry_at<'a>(
     for entry in entries {
         let listed = tokio::fs::canonicalize(&entry.path).await;
         if listed.is_ok_and(|listed| listed == wanted) && is_present(entry).await {
-            return Ok(entry);
+            return git.head(&wanted).await?.ok_or_else(|| foreign(path));
         }
     }
     Err(unresolved(&format!(
@@ -143,24 +154,32 @@ pub(super) async fn resolve(
         )));
     };
     let entries = git.worktrees().await?;
-    let branch = match locator {
+    let (branch, tip) = match locator {
         Locator::Worktree(path) => {
-            let entry = entry_at(&entries, path).await?;
-            entry.branch.clone().ok_or_else(|| {
+            let head = head_at(git, &entries, path).await?;
+            let Some(branch) = head.branch else {
                 let detail = format!(
                     "HEAD of {} is detached at {}; check out the lane's branch there",
-                    entry.path.display(),
-                    entry.head
+                    path.display(),
+                    head.tip.as_deref().unwrap_or("no commit")
                 );
-                needs(ReconcileReason::WorktreeDetached, &detail, Vec::new())
-            })?
+                return Err(needs(
+                    ReconcileReason::WorktreeDetached,
+                    &detail,
+                    Vec::new(),
+                ));
+            };
+            (branch, head.tip)
         }
-        Locator::Branch(name) => short_branch(name).to_owned(),
-    };
-    let tip = if is_branch_name(&branch) {
-        git.commit(&format!("refs/heads/{branch}")).await?
-    } else {
-        None
+        Locator::Branch(name) => {
+            let branch = short_branch(name).to_owned();
+            let tip = if is_branch_name(&branch) {
+                git.commit(&format!("refs/heads/{branch}")).await?
+            } else {
+                None
+            };
+            (branch, tip)
+        }
     };
     let Some(tip) = tip else {
         return Err(unresolved(&format!(
@@ -169,8 +188,13 @@ pub(super) async fn resolve(
     };
     let mut holders = Vec::new();
     for entry in &entries {
-        if entry.branch.as_deref() == Some(branch.as_str()) && is_present(entry).await {
+        if entry.branch.as_deref() != Some(branch.as_str()) || !is_present(entry).await {
+            continue;
+        }
+        if git.owns(&entry.path).await? {
             holders.push(entry.path.clone());
+        } else {
+            tracing::warn!(branch, path = %entry.path.display(), "a registered worktree now holds another repository; ignoring it");
         }
     }
     if holders.len() > 1 {
@@ -310,6 +334,64 @@ mod tests {
         std::os::unix::fs::symlink(&lane, &alias).expect("symlink");
         let found = resolve(&git, Some(&Locator::Worktree(alias))).await;
         assert_eq!(found, Ok(expected));
+    }
+
+    #[tokio::test]
+    async fn a_clone_at_a_registered_path_is_not_the_lane() {
+        let repo = Repo::new();
+        let lane = repo.worktree("lane");
+        let tip = repo.commit(&lane, &[("l.txt", "lane\n")]);
+        std::fs::rename(&lane, repo.dir().join("away")).expect("move away");
+        let shown = lane.to_str().expect("utf8");
+        repo.git(repo.main(), &["clone", "-q", "-b", "lane", ".", shown]);
+        repo.commit(&lane, &[("l.txt", "elsewhere\n")]);
+        let git = repo.open().await;
+        let record = refused(&git, Some(Locator::Worktree(lane.clone()))).await;
+        assert_eq!(record.reason, ReconcileReason::WorktreeUnresolved);
+        assert!(record.detail.contains("edit_node("), "{}", record.detail);
+        let found = resolve(&git, branch("lane").as_ref()).await.expect("lane");
+        assert_eq!((found.tip, found.worktree), (tip, None));
+    }
+
+    #[tokio::test]
+    async fn moved_and_submodule_worktrees_are_still_the_lane() {
+        let repo = Repo::new();
+        let (lane, moved) = (repo.worktree("lane"), repo.dir().join("moved lane"));
+        let args = ["worktree", "move", lane.to_str().expect("utf8")];
+        let to = moved.to_str().expect("utf8");
+        repo.git(repo.main(), &[&args[..], &[to]].concat());
+        let git = repo.open().await;
+        let found = resolve(&git, Some(&Locator::Worktree(moved.clone()))).await;
+        assert_eq!(found.expect("moved").worktree, Some(moved));
+        refused(&git, Some(Locator::Worktree(lane))).await;
+
+        let outer = Repo::new();
+        let source = repo.main().to_str().expect("utf8");
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            source,
+            "sub",
+        ];
+        outer.git(outer.main(), &add);
+        let (inner, linked) = (outer.main().join("sub"), outer.dir().join("sub lane"));
+        let shown = linked.to_str().expect("utf8");
+        outer.git(&inner, &["worktree", "add", "-q", "-b", "sub-lane", shown]);
+        let git = RepoGit::open(&inner).await.expect("submodule");
+        let found = resolve(&git, Some(&Locator::Worktree(linked.clone()))).await;
+        let found = found.expect("submodule lane");
+        assert_eq!(
+            (found.branch.as_str(), found.worktree),
+            ("sub-lane", Some(linked))
+        );
+        let other = Some(Locator::Worktree(outer.main().to_owned()));
+        assert_eq!(
+            refused(&git, other).await.reason,
+            ReconcileReason::WorktreeUnresolved
+        );
     }
 
     #[tokio::test]

@@ -1,10 +1,10 @@
-//! Contract bumps across a run. The stored half runs here; what `live_bumps` must see waits for lane L3.
+//! Contract bumps across a run: what is recorded, and which acknowledgements are stored.
 
-use super::super::super::{BumpObservation, ContractBump, DepUpdate, Plan};
+use super::super::super::{Basis, BumpObservation, ContractBump, DepUpdate, Plan};
 use super::*;
 use crate::plan_engine::contracts::contract_id;
 
-fn bump(consumed: u64, published: u64) -> Vec<ContractBump> {
+pub(super) fn bump(consumed: u64, published: u64) -> Vec<ContractBump> {
     vec![ContractBump {
         name: "api".to_owned(),
         consumed,
@@ -12,7 +12,7 @@ fn bump(consumed: u64, published: u64) -> Vec<ContractBump> {
     }]
 }
 
-fn publish(tx: &mut Tx, version: u64) {
+pub(super) fn publish(tx: &mut Tx, version: u64) {
     let id = contract_id(MISSION, "api");
     tx.put(v1::Contract {
         r#ref: Some(tx.make_ref("contracts", &id, version)),
@@ -38,7 +38,7 @@ async fn bumped(version: u64) -> Lane {
     lane
 }
 
-fn request(tip: &str, bumps: Vec<ContractBump>) -> Option<ExplicitRequest> {
+pub(super) fn request(tip: &str, bumps: Vec<ContractBump>) -> Option<ExplicitRequest> {
     Some(ExplicitRequest {
         tip: Some(tip.to_owned()),
         bumps: BTreeMap::from([(P.to_owned(), bumps)]),
@@ -55,19 +55,27 @@ async fn an_acknowledgement_is_stored_and_drops_evidence_elsewhere_in_every_stat
         bumped_contracts: Vec::new(),
     });
     for state in [ReconcileState::None, refused] {
-        let lane = bumped(1).await;
+        let lane = bumped(2).await;
         let mut dep = lane.dep(P);
-        dep.bump = Some(BumpObservation {
-            bumps: bump(0, 1),
+        let answered = BumpObservation {
+            bumps: bump(1, 2),
             observed_tip: lane.c1.clone(),
-        });
+        };
+        dep.bump = Some(answered.clone());
         let tip = lane.repo.commit(&lane.tree, &[]);
-        let versions = BTreeMap::from([("api".to_owned(), 1)]);
+        let versions = BTreeMap::from([("api".to_owned(), 2)]);
         let update = DepUpdate {
             prerequisite_id: P.to_owned(),
+            basis: Basis {
+                locator: None,
+                base_sha: lane.c1.clone(),
+                final_sha: None,
+                adopted_at: None,
+                baseline: None,
+            },
             state: state.clone(),
             proof: proof(&lane.c1, &tip),
-            acknowledged: Some(versions.clone()),
+            acknowledged: Some(answered),
         };
         let at = tip.clone();
         lane.tx(move |tx| {
@@ -186,4 +194,79 @@ async fn an_acknowledgement_overtaken_while_planning_keeps_the_newer_bump() {
         assert_eq!(lane.dep(P).consumed_contracts["api"], 1);
         assert_eq!(lane.merges(), 0);
     }
+}
+
+/// The bump to v2 was observed at C2, and the lane then committed its adaptation.
+async fn adapted() -> (Lane, String) {
+    let lane = bumped(2).await;
+    lane.ask(None).await;
+    lane.drain().await;
+    let adapted = lane.repo.commit(&lane.tree, &[]);
+    (lane, adapted)
+}
+
+#[tokio::test]
+async fn an_acknowledgement_overtaken_after_the_journal_is_not_applied() {
+    for crash in [false, true] {
+        let (mut lane, adapted) = adapted().await;
+        lane.ask(request(&adapted, bump(1, 2))).await;
+        let claim = claimed(&lane).await;
+        let draft = within(plan::draft(&lane.daemon, &claim.seen.facts)).await;
+        let next = draft.expect("draft").confirm(&lane.daemon, &claim).await;
+        let Next::Move { git, record } = next else {
+            panic!("expected a move");
+        };
+        let run = moves::run(&lane.daemon, &claim, &git, record.clone(), StopAt::RefMoved);
+        within(run).await.expect("moved");
+        lane.tx(|tx| {
+            publish(tx, 3);
+            Ok(())
+        })
+        .await;
+        if crash {
+            lane.restart();
+            lane.recover().await;
+        } else {
+            let closed = moves::land_and_close(&lane.daemon, &claim, &git, record, None);
+            within(closed).await.expect("closed");
+        }
+        let tip = lane.clean_tip();
+        for drained in [false, true] {
+            if drained {
+                lane.drain().await;
+            }
+            let dep = lane.dep(P);
+            assert_eq!(dep.consumed_contracts["api"], 1, "crash: {crash}");
+            let observed = BumpObservation {
+                bumps: bump(1, 3),
+                observed_tip: tip.clone(),
+            };
+            assert_eq!(dep.bump, Some(observed));
+            assert_eq!(lane.refusal().bumped_contracts, bump(1, 3));
+            assert_eq!((lane.merges(), lane.attested()), (1, None));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_that_gets_dirty_after_planning_acknowledges_nothing() {
+    let (lane, _) = adapted().await;
+    lane.git(&["merge", "-q", "--no-edit", &lane.f1]);
+    let tip = lane.clean_tip();
+    lane.ask(request(&tip, bump(1, 2))).await;
+    let claim = claimed(&lane).await;
+    let draft = within(plan::draft(&lane.daemon, &claim.seen.facts)).await;
+    std::fs::write(lane.tree.join("stray.txt"), "x\n").expect("write");
+    let carried = carry_out(&lane.daemon, &claim, draft.expect("draft"), StopAt::Settled);
+    within(carried).await.expect("carried out");
+    assert_eq!(lane.dep(P).consumed_contracts["api"], 1);
+    lane.drain().await;
+    assert_eq!(lane.refusal().paths, ["stray.txt"]);
+    assert_eq!(lane.dep(P).consumed_contracts["api"], 1);
+
+    std::fs::remove_file(lane.tree.join("stray.txt")).expect("remove");
+    lane.ask(request(&tip, bump(1, 2))).await;
+    lane.drain().await;
+    assert_eq!(lane.dep(P).consumed_contracts["api"], 2);
+    lane.assert_settled_at(&tip);
 }

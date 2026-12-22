@@ -79,7 +79,11 @@ impl Repo {
         self.worktree_at(branch, "main")
     }
 
-    fn worktree_at(&self, branch: &str, start: &str) -> PathBuf {
+    pub(in crate::plan_engine::pipelining) fn worktree_at(
+        &self,
+        branch: &str,
+        start: &str,
+    ) -> PathBuf {
         let path = self.dir.join(format!("wt {branch}"));
         let shown = path.to_str().expect("utf8");
         let args = ["worktree", "add", "-q", "-b", branch, shown, start];
@@ -164,10 +168,10 @@ async fn a_clean_merge_is_built_on_objects_then_moved() {
     let (lane, upstream) = (repo.worktree("lane"), repo.worktree("upstream"));
     let mine = repo.commit(&lane, &[("mine.txt", "mine\n")]);
     let theirs = repo.commit(&upstream, &[(ODD_PATH, "theirs\n")]);
-    let git = repo.open().await;
+    let (git, base) = (repo.open().await, repo.tip("main"));
     let before = (repo.snapshot(&lane), repo.snapshot(repo.main()));
 
-    let tree = clean_tree(git.merge_tree(None, &mine, &theirs).await.expect("merge"));
+    let tree = clean_tree(git.merge_tree(&base, &mine, &theirs).await.expect("merge"));
     let merged = git
         .commit_tree(&tree, &[&mine, &theirs], "akort: reconcile", false)
         .await
@@ -203,28 +207,40 @@ async fn a_same_line_conflict_names_the_exact_path() {
     let theirs = repo.commit(&upstream, &[(ODD_PATH, "theirs\n"), ("c.txt", "c\n")]);
     let git = repo.open().await;
     let before = repo.snapshot(&lane);
-    for base in [None, Some(base.as_str())] {
-        let merge = git.merge_tree(base, &mine, &theirs).await.expect("merge");
-        assert_eq!(conflict_paths(merge), [ODD_PATH]);
-    }
+    let merge = git.merge_tree(&base, &mine, &theirs).await.expect("merge");
+    assert!(matches!(
+        &merge,
+        Merge::Conflict {
+            generated: false,
+            ..
+        }
+    ));
+    assert_eq!(conflict_paths(merge), [ODD_PATH]);
     assert_eq!(before, repo.snapshot(&lane));
 }
 
 #[tokio::test]
 async fn a_file_directory_conflict_names_the_real_path() {
     let repo = Repo::new();
-    repo.commit(repo.main(), &[("d/x", "x\n")]);
+    let base = repo.commit(repo.main(), &[("d/x", "x\n")]);
     let (lane, upstream) = (repo.worktree("lane"), repo.worktree("upstream"));
     repo.git(&lane, &["rm", "-qr", "d"]);
     let mine = repo.commit(&lane, &[("d", "a file\n")]);
     let theirs = repo.commit(&upstream, &[("d/x", "edited\n"), ("d/y", "y\n")]);
     let git = repo.open().await;
     for (a, b) in [(&mine, &theirs), (&theirs, &mine)] {
-        let merge = git.merge_tree(None, a, b).await.expect("merge");
+        let merge = git.merge_tree(&base, a, b).await.expect("merge");
+        assert!(matches!(
+            &merge,
+            Merge::Conflict {
+                generated: true,
+                ..
+            }
+        ));
         assert_eq!(conflict_paths(merge), ["d", "d/x"]);
     }
-    assert_eq!(conflict_path("d~s_2".into(), ["r", "s"]), "d");
-    assert_eq!(conflict_path("d~sx".into(), ["r", "s"]), "d~sx");
+    assert_eq!(conflict_path("d~s_2", ["r", "s"]), "d");
+    assert_eq!(conflict_path("d~sx", ["r", "s"]), "d~sx");
 }
 
 #[tokio::test]
@@ -248,9 +264,12 @@ async fn an_amended_upstream_drops_its_hunk_only_with_the_old_base() {
     let natural = git.merge_bases(&f1, &mine).await.expect("bases");
     assert_eq!(natural, [repo.tip("main")]);
     let names = |tree: String| repo.git(repo.main(), &["ls-tree", "--name-only", &tree]);
-    let with_c1 = git.merge_tree(Some(&c1), &mine, &f1).await.expect("merge");
+    let with_c1 = git.merge_tree(&c1, &mine, &f1).await.expect("merge");
     assert_eq!(names(clean_tree(with_c1)), "a.txt\napi.txt\nmine.txt");
-    let with_natural = git.merge_tree(None, &mine, &f1).await.expect("merge");
+    let with_natural = git
+        .merge_tree(&natural[0], &mine, &f1)
+        .await
+        .expect("merge");
     assert!(names(clean_tree(with_natural)).contains("debug.txt"));
 }
 
@@ -286,7 +305,7 @@ async fn revisions_and_ancestry_separate_no_from_failure() {
     for rev in ["", "--all"] {
         assert!(git.commit(rev).await.is_err());
         assert!(git.contains(rev, &l1).await.is_err());
-        assert!(git.merge_tree(None, &l1, rev).await.is_err());
+        assert!(git.merge_tree(&l1, &l1, rev).await.is_err());
         assert!(git.fast_forward(&left, rev).await.is_err());
     }
 }

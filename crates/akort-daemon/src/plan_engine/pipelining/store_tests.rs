@@ -5,7 +5,8 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use super::super::{
-    BumpObservation, ContractBump, DepUpdate, NeedsReconcile, Plan, ReconcileReason,
+    BaselineChange, Basis, BumpObservation, ContractBump, DepUpdate, Locator, NeedsReconcile, Plan,
+    ReconcileReason,
 };
 use super::*;
 use crate::AkortDaemon;
@@ -108,13 +109,23 @@ fn a_move() -> Move {
         plan: Plan {
             updates: vec![DepUpdate {
                 prerequisite_id: "p1".to_owned(),
+                basis: Basis {
+                    locator: Some(Locator::Branch("lane".to_owned())),
+                    base_sha: sha('1'),
+                    final_sha: Some(sha('4')),
+                    adopted_at: Some(sha('6')),
+                    baseline: Some(baseline()),
+                },
                 state: ReconcileState::Reconciled {
                     reconciled_sha: sha('3'),
                 },
                 proof: None,
-                acknowledged: Some(BTreeMap::from([("api".to_owned(), 2)])),
+                acknowledged: Some(BumpObservation {
+                    bumps: bumps(),
+                    observed_tip: sha('2'),
+                }),
             }],
-            baseline: Some(baseline()),
+            baseline: Some(BaselineChange::Set(baseline())),
         },
     }
 }

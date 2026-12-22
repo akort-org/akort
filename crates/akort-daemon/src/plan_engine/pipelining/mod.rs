@@ -173,14 +173,31 @@ pub struct Intent {
     pub explicit: Option<ExplicitRequest>,
 }
 
+/// What a `DepUpdate` was judged on; once any of it changes, the whole plan is void.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Basis {
+    pub(crate) locator: Option<Locator>,
+    pub base_sha: String,
+    pub final_sha: Option<String>,
+    pub adopted_at: Option<String>,
+    pub baseline: Option<ReconcileBaseline>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepUpdate {
     pub prerequisite_id: String,
+    pub basis: Basis,
     pub state: ReconcileState,
     pub proof: Option<Proof>,
-    /// Versions an explicit run acknowledged.
-    #[serde(default)]
-    pub acknowledged: Option<BTreeMap<String, u64>>,
+    /// The stored observation an explicit run answered; it is consumed only while it is still stored and live.
+    pub acknowledged: Option<BumpObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BaselineChange {
+    Set(ReconcileBaseline),
+    /// None can be computed any more, so an older one must not stay in force.
+    Drop,
 }
 
 /// Everything a settle writes; journaled whole before a move so recovery applies the same result.
@@ -188,7 +205,7 @@ pub struct DepUpdate {
 pub struct Plan {
     pub updates: Vec<DepUpdate>,
     /// Set only when it changes.
-    pub baseline: Option<ReconcileBaseline>,
+    pub baseline: Option<BaselineChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +260,14 @@ impl PipeliningState {
                 Upstream::Speculative(dep) => Some((id.as_str(), dep)),
                 Upstream::AfterDone => None,
             })
+    }
+
+    /// C1 of a lane's only upstream, its baseline until that upstream settles at another commit.
+    pub fn launch_baseline(&self, node_id: &str) -> Option<&str> {
+        let mut deps = self.deps_of(node_id);
+        let (_, only) = deps.next()?;
+        let moved_on = matches!(only.state, ReconcileState::Reconciled { .. });
+        (deps.next().is_none() && !moved_on).then_some(only.base_sha.as_str())
     }
 
     /// `(dependent id, dep)` for every speculative dep on `prerequisite_id`.

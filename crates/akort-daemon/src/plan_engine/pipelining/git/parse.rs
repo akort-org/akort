@@ -17,6 +17,8 @@ pub(super) const DETACHED: &str = "akortd: HEAD is detached";
 pub(super) const DIRTY: &str = "akortd: the worktree has uncommitted or untracked files";
 pub(super) const COLLISION: &str = "akortd: untracked or ignored files are in the way";
 
+pub(super) const FOREIGN: &str = "akortd: the worktree belongs to another repository";
+
 /// Builds the record with `detail` and `paths` cut to their limits and an exact `paths_total`.
 pub(in crate::plan_engine::pipelining) fn needs(
     reason: ReconcileReason,
@@ -68,6 +70,8 @@ impl FastForward {
             ReconcileReason::WorktreeDirty
         } else if says(&[DETACHED]) {
             ReconcileReason::WorktreeDetached
+        } else if says(&[FOREIGN]) {
+            ReconcileReason::WorktreeUnresolved
         } else {
             ReconcileReason::GitFailed
         };
@@ -131,7 +135,7 @@ pub(super) fn require_minimum(version: &str) -> Result<(), GitError> {
 }
 
 /// On a file/directory conflict git lists the file as `<path>~<side>`; this returns the real path.
-pub(super) fn conflict_path(listed: String, sides: [&str; 2]) -> String {
+pub(super) fn conflict_path<'a>(listed: &'a str, sides: [&str; 2]) -> &'a str {
     let is_counter = |rest: &str| {
         rest.strip_prefix('_')
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|digit| digit.is_ascii_digit()))
@@ -140,7 +144,7 @@ pub(super) fn conflict_path(listed: String, sides: [&str; 2]) -> String {
         if let Some((path, rest)) = listed.rsplit_once(&format!("~{side}"))
             && (rest.is_empty() || is_counter(rest))
         {
-            return path.to_owned();
+            return path;
         }
     }
     listed

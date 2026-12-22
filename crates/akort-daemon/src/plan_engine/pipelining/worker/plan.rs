@@ -7,8 +7,9 @@ use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
 use super::super::git::{GitError, RepoGit, needs};
+use super::super::locate::{self, Lane};
 use super::super::reconcile::{self, Facts, Outcome};
-use super::super::{Move, NeedsReconcile, ReconcileReason, locate};
+use super::super::{BaselineChange, Move, NeedsReconcile, ReconcileReason};
 use super::claim::Claim;
 use super::settle::Settlement;
 use crate::daemon::AkortDaemon;
@@ -19,28 +20,49 @@ const BASELINE_REFS: &str = "refs/akort/baseline/";
 pub(super) struct Draft {
     /// `None` when the run ended before a repository was opened.
     git: Option<RepoGit>,
-    /// The lane's branch tip read before planning; `None` when it could not be read.
-    tip: Option<String>,
     outcome: Outcome,
     observations: BTreeMap<String, super::super::BumpObservation>,
 }
 
 pub(super) enum Next {
-    Replan(&'static str),
+    Replan(String),
     Settle(Settlement),
     Move { git: RepoGit, record: Move },
 }
 
-async fn branch_tip(git: &RepoGit, facts: &Facts) -> Option<String> {
-    let lane = locate::resolve(git, facts.locator.as_ref()).await;
-    lane.ok().map(|lane| lane.tip)
+/// Why the lane, as found right before the plan is carried out, is not the one it was made for.
+fn moved_on(planned: Option<&String>, now: &Result<Lane, NeedsReconcile>) -> Option<String> {
+    match (planned, now) {
+        (Some(planned), Ok(lane)) if *planned == lane.tip => None,
+        // Unreadable before and after: the plan is about that.
+        (None, Err(_)) => None,
+        (_, Ok(lane)) => Some(format!(
+            "the lane's branch moved to {} while it was being planned",
+            lane.tip
+        )),
+        (Some(_), Err(lost)) => Some(format!(
+            "the lane's branch could not be read again: {}",
+            lost.detail
+        )),
+    }
+}
+
+/// Why an acknowledgement may not be stored: it speaks for a commit, not for later edits.
+async fn edited_since(git: &RepoGit, now: &Result<Lane, NeedsReconcile>) -> Option<String> {
+    let worktree = now.as_ref().ok()?.worktree.as_ref()?;
+    match git.dirty(worktree).await {
+        Ok(paths) if paths.is_empty() => None,
+        Ok(_) => {
+            Some("the lane's worktree was edited before its acknowledgement was stored".into())
+        }
+        Err(error) => Some(NeedsReconcile::from(error).detail),
+    }
 }
 
 /// A run that ended before anything was read from the lane.
 fn ended(outcome: Outcome) -> Draft {
     Draft {
         git: None,
-        tip: None,
         outcome,
         observations: BTreeMap::new(),
     }
@@ -66,18 +88,10 @@ async fn plan(facts: &Facts) -> Draft {
         Ok(git) => git,
         Err(error) => return ended(reconcile::refuse(facts, &error.into())),
     };
-    let tip = branch_tip(&git, facts).await;
-    if let Some(request) = &facts.explicit
-        && request.tip != tip
-    {
-        tracing::warn!(node_id = %facts.node_id, asked_at = ?request.tip, found = ?tip,
-            "the lane moved after reconcile_upstream was called; judging it where it is now");
-    }
     let outcome = reconcile::reconcile(facts, &git).await;
     match reconcile::new_observations(facts, &outcome, &git).await {
         Ok(observations) => Draft {
             git: Some(git),
-            tip,
             outcome,
             observations,
         },
@@ -144,25 +158,26 @@ impl Draft {
         let facts = &claim.seen.facts;
         let Self {
             git,
-            tip,
             mut outcome,
             mut observations,
         } = self;
         if let Some(git) = git {
-            if let Some(baseline) = &outcome.plan.baseline
+            let planned = outcome.branch_tip.clone();
+            if let Some(BaselineChange::Set(baseline)) = &outcome.plan.baseline
                 && let Err(error) = keep_baseline(daemon, &git, &facts.node_id, &baseline.sha).await
             {
                 outcome = reconcile::refuse(facts, &error.into());
                 observations.clear();
             }
-            let now = branch_tip(&git, facts).await;
-            let planned_at = outcome.move_from.as_ref().map(|from| &from.tip);
-            let planned_at = planned_at.or(outcome.tip.as_ref());
-            let elsewhere = planned_at.is_some_and(|at| {
-                Some(at) != now.as_ref() && Some(at) != facts.evidence_head.as_ref()
-            });
-            if now != tip || elsewhere {
-                return Next::Replan("the lane's branch moved while it was being planned");
+            let now = locate::resolve(&git, facts.locator.as_ref()).await;
+            if let Some(why) = moved_on(planned.as_ref(), &now) {
+                return Next::Replan(why);
+            }
+            let mut updates = outcome.plan.updates.iter();
+            if updates.any(|update| update.acknowledged.is_some())
+                && let Some(why) = edited_since(&git, &now).await
+            {
+                return Next::Replan(why);
             }
             if outcome.move_from.is_some() {
                 match journal_entry(facts, outcome) {

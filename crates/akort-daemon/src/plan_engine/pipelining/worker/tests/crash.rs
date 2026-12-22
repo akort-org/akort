@@ -208,7 +208,10 @@ async fn an_upstream_that_finishes_before_the_settle_is_not_lost() {
     let c1 = lane.c1.clone();
     lane.tx(move |tx| hooks::on_done(tx, "q", Some(&c1))).await;
     assert_eq!(lane.dep("q").state, ReconcileState::Clean);
+    let finished = lane.dep("q");
     lane.recover().await;
+    assert_eq!(lane.dep("q"), finished, "recovery overwrote a newer state");
+    assert_eq!((lane.open_move(), lane.attested()), (None, None));
     lane.drain().await;
     let tip = lane.assert_merged_once();
     assert_eq!(lane.dep("q").state, ReconcileState::Clean);

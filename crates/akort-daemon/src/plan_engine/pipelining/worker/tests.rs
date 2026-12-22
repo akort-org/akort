@@ -11,17 +11,20 @@ use super::super::{
 use super::*;
 use crate::daemon::DaemonConfig;
 use crate::plan_engine::live_node;
-use crate::state::Attestation;
+use crate::state::{Attestation, NodeDesignAdoption};
 
 mod bumps;
 mod crash;
 mod evidence;
+mod foreign;
+mod histories;
 mod ledger;
 mod overtaken;
 
 const MISSION: &str = "mission-1";
 const P: &str = "p";
 const N: &str = "n";
+const ADOPTER: &str = "adopter";
 /// Bounds every wait; it only ever elapses when a test is about to fail.
 const LIMIT: Duration = Duration::from_secs(90);
 
@@ -93,6 +96,38 @@ fn approve(tx: &mut Tx, head: &str) -> Result<(), Rejection> {
     node.reviewed_sha = Some(head.to_owned());
     tx.put(node);
     Ok(())
+}
+
+/// A live adoption of the lane at `sha`, as `AdoptAgent` records it.
+fn adopt(tx: &mut Tx, sha: &str) -> Result<(), Rejection> {
+    let mut own = live_node(tx, N)?;
+    own.owner = ADOPTER.to_owned();
+    tx.put(own);
+    let record = NodeDesignAdoption {
+        adopted_at_sha: Some(sha.to_owned()),
+        adopted_by: Some(ADOPTER.to_owned()),
+        ..Default::default()
+    };
+    let adoptions = &mut tx.internal().node_design_adoption;
+    adoptions.insert(N.to_owned(), record);
+    let stamp = "INSERT INTO meta (key, value) VALUES ('adopt.owner_epoch.n', '0:')";
+    tx.sql().execute(stamp, []).expect("stamp");
+    Ok(())
+}
+
+async fn claimed(lane: &Lane) -> Arc<Claim> {
+    Arc::new(lane.tx(claim::next).await.expect("claimed"))
+}
+
+/// Claims and plans a move, and returns what is needed to carry it out.
+async fn planned(lane: &Lane) -> (String, Arc<Claim>, RepoGit, Move) {
+    let key = lane.ask(None).await;
+    let claim = claimed(lane).await;
+    let draft = within(plan::draft(&lane.daemon, &claim.seen.facts)).await;
+    match draft.expect("draft").confirm(&lane.daemon, &claim).await {
+        Next::Move { git, record } => (key, claim, git, record),
+        _ => panic!("expected a move"),
+    }
 }
 
 impl Lane {
@@ -177,8 +212,9 @@ impl Lane {
         within(run_one(&self.daemon, stop)).await.expect("run")
     }
 
+    /// Runs until nothing is pending; the limit covers all runs together.
     async fn drain(&self) {
-        while self.run(StopAt::Settled).await.is_some() {}
+        within(async { while self.run(StopAt::Settled).await.is_some() {} }).await;
     }
 
     /// Ends the daemon process and starts the next one, without its boot pass.
@@ -246,9 +282,16 @@ impl Lane {
 
     /// The lane's branch tip, which must be a clean checkout on branch `n`.
     fn clean_tip(&self) -> String {
-        assert_eq!(self.git(&["status", "--porcelain"]), "");
-        assert_eq!(self.git(&["symbolic-ref", "--short", "HEAD"]), N);
+        assert_eq!(self.clean_tip_of(&self.tree), self.repo.tip(N));
         self.repo.tip(N)
+    }
+
+    /// HEAD of `checkout`, which must be a clean checkout on branch `n`.
+    fn clean_tip_of(&self, checkout: &Path) -> String {
+        let git = |args: &[&str]| self.repo.git(checkout, args);
+        assert_eq!(git(&["status", "--porcelain"]), "");
+        assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]), N);
+        git(&["rev-parse", "HEAD"])
     }
 
     fn merges(&self) -> usize {

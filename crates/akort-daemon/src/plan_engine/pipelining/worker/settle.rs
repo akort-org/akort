@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use super::super::git::needs;
 use super::super::reconcile::{self, Facts};
 use super::super::{
-    BumpObservation, ContractBump, NeedsReconcile, Plan, ReconcileReason, ReconcileState, Upstream,
-    gate, hooks, store,
+    BaselineChange, BumpObservation, ContractBump, NeedsReconcile, Plan, ReconcileReason,
+    ReconcileState, Upstream, gate, hooks, store,
 };
 use super::claim;
 use crate::error::Rejection;
@@ -25,6 +25,19 @@ pub(super) struct Settlement {
 }
 
 impl Settlement {
+    /// The lane moved to `tip`; nothing else is known about it.
+    pub(super) fn evidence_only(tip: String) -> Self {
+        Self {
+            tip: Some(tip),
+            moved: true,
+            plan: Plan {
+                updates: Vec::new(),
+                baseline: None,
+            },
+            observations: BTreeMap::new(),
+        }
+    }
+
     /// Records `record` on every dep.
     pub(super) fn refusal(facts: &Facts, record: &NeedsReconcile) -> Self {
         Self {
@@ -83,10 +96,17 @@ pub(super) fn apply(
         let mut dep = before.clone();
         dep.proof = update.proof;
         dep.state = update.state;
-        if let Some(versions) = update.acknowledged {
-            dep.consumed_contracts = versions;
-            dep.bump = None;
-            renewed = true;
+        if let Some(answered) = update.acknowledged {
+            let live = gate::live_bumps(tx.state(), node_id, &before);
+            if live == answered.bumps && before.bump.as_ref() == Some(&answered) {
+                let taken = answered.bumps.into_iter();
+                dep.consumed_contracts
+                    .extend(taken.map(|bump| (bump.name, bump.published)));
+                dep.bump = None;
+                renewed = true;
+            } else {
+                tracing::warn!(%node_id, prerequisite_id = id, ?answered, ?live, "an acknowledgement was overtaken before it was stored; it is dropped");
+            }
         }
         let live = gate::live_bumps(tx.state(), node_id, &dep);
         surface_bumps(&mut dep.state, &live, tip);
@@ -109,7 +129,10 @@ pub(super) fn apply(
     if let (true, Some(tip)) = (renewed, tip) {
         hooks::drop_stale_evidence(tx, node_id, tip, settlement.moved)?;
     }
-    if let Some(baseline) = settlement.plan.baseline {
+    if let Some(BaselineChange::Drop) = settlement.plan.baseline {
+        store::drop_baseline(tx, node_id)?;
+    }
+    if let Some(BaselineChange::Set(baseline)) = settlement.plan.baseline {
         let old = tx.internal_ref().pipelining.baselines.get(node_id);
         let checked = |path: &String| old.is_some_and(|old| old.conflicts.contains(path));
         let unchecked = !baseline.conflicts.iter().all(checked);

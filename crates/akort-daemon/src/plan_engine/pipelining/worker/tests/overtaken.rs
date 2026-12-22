@@ -4,10 +4,6 @@ use super::*;
 use crate::mesh::DispatchState;
 use crate::state::MissionMeta;
 
-async fn claimed(lane: &Lane) -> Arc<Claim> {
-    Arc::new(lane.tx(claim::next).await.expect("claimed"))
-}
-
 /// Plans a run, lets `change` happen, then carries the plan out.
 async fn overtake<F: Future<Output = ()>>(lane: &Lane, change: impl FnOnce() -> F) -> String {
     let key = lane.ask(None).await;
@@ -130,17 +126,6 @@ async fn a_lane_on_another_host_is_refused_without_git() {
     assert_eq!(lane.clean_tip(), lane.c2);
 }
 
-/// Claims and plans a move, and returns what is needed to carry it out.
-async fn planned(lane: &Lane) -> (String, Arc<Claim>, RepoGit, Move) {
-    let key = lane.ask(None).await;
-    let claim = claimed(lane).await;
-    let draft = within(plan::draft(&lane.daemon, &claim.seen.facts)).await;
-    match draft.expect("draft").confirm(&lane.daemon, &claim).await {
-        Next::Move { git, record } => (key, claim, git, record),
-        _ => panic!("expected a move"),
-    }
-}
-
 #[tokio::test]
 async fn a_lane_that_changes_right_before_the_move_is_not_fast_forwarded() {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -233,4 +218,47 @@ async fn a_lane_that_never_holds_still_is_given_up_loudly() {
     lane.ask(None).await;
     lane.drain().await;
     lane.assert_settled_at(&lane.clean_tip());
+}
+
+#[tokio::test]
+async fn an_explicit_call_settles_nothing_at_a_tip_it_did_not_name() {
+    let lane = Lane::disjoint().await;
+    lane.git(&["merge", "-q", "-m", "by hand", &lane.f1]);
+    let (merged, before) = (lane.clean_tip(), lane.dep(P));
+    let named = |tip: &str| {
+        Some(ExplicitRequest {
+            tip: Some(tip.to_owned()),
+            bumps: BTreeMap::new(),
+        })
+    };
+    lane.ask(named(&lane.c2)).await;
+    lane.drain().await;
+    let refusal = lane.refusal();
+    for sha in [&lane.c2, &merged] {
+        assert!(refusal.detail.contains(sha), "{}", refusal.detail);
+    }
+    assert_eq!((lane.dep(P).proof, lane.baseline()), (before.proof, None));
+    assert_eq!(lane.attested(), Some(lane.c2.clone()));
+
+    lane.ask(named(&merged)).await;
+    lane.drain().await;
+    lane.assert_settled_at(&merged);
+}
+
+#[tokio::test]
+async fn a_failed_recheck_reports_the_git_operation() {
+    let lane = Lane::disjoint().await;
+    lane.ask(None).await;
+    let claim = claimed(&lane).await;
+    let draft = within(plan::draft(&lane.daemon, &claim.seen.facts)).await;
+    let (main, away) = (lane.repo.main().to_owned(), lane.repo.dir().join("away"));
+    std::fs::rename(&main, &away).expect("rename");
+    let next = draft.expect("draft").confirm(&lane.daemon, &claim).await;
+    std::fs::rename(&away, &main).expect("rename back");
+    let why = match next {
+        Next::Replan(why) => why.to_string(),
+        Next::Settle(settlement) => format!("{:?}", settlement.plan),
+        Next::Move { .. } => panic!("the repository was gone"),
+    };
+    assert!(why.contains("git ") && why.contains("failed"), "{why}");
 }

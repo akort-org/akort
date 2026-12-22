@@ -1,7 +1,6 @@
 //! Which evidence a settle in place keeps, and the baseline it leaves behind.
 
 use super::*;
-use crate::state::NodeDesignAdoption;
 
 /// The lane merges F1 by hand and is verified and approved at the merge.
 async fn merged_by_hand(adopted: bool) -> (Lane, String) {
@@ -12,16 +11,7 @@ async fn merged_by_hand(adopted: bool) -> (Lane, String) {
     lane.tx(move |tx| {
         approve(tx, &at)?;
         if adopted {
-            let owner = live_node(tx, N)?.owner;
-            let record = NodeDesignAdoption {
-                adopted_at_sha: Some(c1),
-                adopted_by: Some(owner),
-                ..Default::default()
-            };
-            let adoptions = &mut tx.internal().node_design_adoption;
-            adoptions.insert(N.to_owned(), record);
-            let stamp = "INSERT INTO meta (key, value) VALUES ('adopt.owner_epoch.n', '0:')";
-            tx.sql().execute(stamp, []).expect("stamp");
+            adopt(tx, &c1)?;
         }
         Ok(())
     })
@@ -99,7 +89,7 @@ async fn new_conflict_paths_in_the_baseline_retire_the_attestation() {
                     moved: false,
                     plan: super::super::super::Plan {
                         updates: Vec::new(),
-                        baseline: Some(next),
+                        baseline: Some(super::super::super::BaselineChange::Set(next)),
                     },
                     observations: BTreeMap::new(),
                 };

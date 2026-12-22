@@ -11,8 +11,8 @@ use crate::plan_engine::parse_adopt_status;
 use crate::plan_engine::verify::TempHome;
 use exec::{LIMITS, exec, fail};
 use parse::{
-    COLLISION, DETACHED, DIRTY, check_own_ref, check_revs, conflict_path, fields, require_minimum,
-    text, worktree_entries,
+    COLLISION, DETACHED, DIRTY, FOREIGN, check_own_ref, check_revs, conflict_path, fields,
+    require_minimum, text, worktree_entries,
 };
 pub(super) use parse::{needs, short_branch};
 
@@ -36,10 +36,12 @@ pub(super) enum Merge {
     Clean {
         tree: String,
     },
-    /// `paths` lists every conflicting path.
+    /// `paths` lists every conflicting path by its real name.
     Conflict {
         tree: String,
         paths: Vec<String>,
+        /// Git made up a file name in `tree`, as it does when a file meets a directory.
+        generated: bool,
     },
 }
 
@@ -55,6 +57,13 @@ pub(super) struct WorktreeEntry {
     pub path: PathBuf,
     pub head: String,
     pub branch: Option<String>,
+}
+
+/// What a worktree has checked out; `branch` is the short name, `None` when HEAD is detached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Head {
+    pub branch: Option<String>,
+    pub tip: Option<String>,
 }
 
 impl RepoGit {
@@ -113,30 +122,39 @@ impl RepoGit {
     }
 
     /// Merges on objects only; `a` and `b` must be full commit ids so conflict paths can be mapped back.
-    pub(super) async fn merge_tree(
-        &self,
-        base: Option<&str>,
-        a: &str,
-        b: &str,
-    ) -> Result<Merge, GitError> {
+    pub(super) async fn merge_tree(&self, base: &str, a: &str, b: &str) -> Result<Merge, GitError> {
         const OP: &str = "merge-tree";
-        check_revs(OP, &[a, b])?;
-        let base = base.map(|base| format!("--merge-base={base}"));
-        let mut args = vec![OP, "--write-tree"];
-        args.extend(base.as_deref());
-        args.extend(["-z", "--name-only", "--no-messages", a, b]);
+        check_revs(OP, &[base, a, b])?;
+        let base = format!("--merge-base={base}");
+        let args = [
+            OP,
+            "--write-tree",
+            &base,
+            "-z",
+            "--name-only",
+            "--no-messages",
+            a,
+            b,
+        ];
         let done = self.run(OP, &args).await?;
         if !matches!(done.code, 0 | 1) {
             return Err(done.error(OP));
         }
         let mut listed = fields(OP, &done.stdout)?.into_iter();
         let tree = listed.next();
-        let paths: BTreeSet<String> = listed.map(|path| conflict_path(path, [a, b])).collect();
+        let mut generated = false;
+        let mut paths = BTreeSet::new();
+        for listed in listed {
+            let path = conflict_path(&listed, [a, b]);
+            generated |= path != listed;
+            paths.insert(path.to_owned());
+        }
         match (done.code, tree) {
             (0, Some(tree)) => Ok(Merge::Clean { tree }),
             (1, Some(tree)) if !paths.is_empty() => Ok(Merge::Conflict {
                 tree,
                 paths: paths.into_iter().collect(),
+                generated,
             }),
             _ => Err(done.error(OP)),
         }
@@ -175,6 +193,39 @@ impl RepoGit {
         const OP: &str = "worktree list";
         let args = ["worktree", "list", "--porcelain", "-z"];
         worktree_entries(OP, &self.run(OP, &args).await?.success(OP)?)
+    }
+
+    /// The object store and refs `dir` works on, which all worktrees of one repository share.
+    async fn common_dir(&self, dir: &Path) -> Result<PathBuf, GitError> {
+        const OP: &str = "rev-parse --git-common-dir";
+        let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let found = text(OP, &self.run_in(dir, OP, &args).await?.success(OP)?)?;
+        let found = found.strip_suffix('\n').unwrap_or(&found);
+        tokio::fs::canonicalize(found)
+            .await
+            .map_err(|error| fail(OP, None, format!("{found}: {error}")))
+    }
+
+    /// Whether `worktree` is a checkout of the bound repository and not of a clone that took its path.
+    pub(super) async fn owns(&self, worktree: &Path) -> Result<bool, GitError> {
+        Ok(self.common_dir(worktree).await? == self.common_dir(&self.repo_root).await?)
+    }
+
+    /// Read in `worktree` itself; `None` when it belongs to another repository.
+    pub(super) async fn head(&self, worktree: &Path) -> Result<Option<Head>, GitError> {
+        const OP: &str = "rev-parse";
+        if !self.owns(worktree).await? {
+            return Ok(None);
+        }
+        let args = [OP, "--verify", "--quiet", "HEAD^{commit}"];
+        let done = self.run_in(worktree, OP, &args).await?;
+        let tip = match done.code {
+            0 => Some(text(OP, done.stdout.trim_ascii())?),
+            1 => None,
+            _ => return Err(done.error(OP)),
+        };
+        let branch = self.head_branch(worktree).await?;
+        Ok(Some(Head { branch, tip }))
     }
 
     /// The short name of the checked-out branch; `None` when HEAD is detached.
@@ -341,6 +392,12 @@ impl RepoGit {
             return Ok(FastForward::Refused {
                 paths,
                 stderr: why.to_owned(),
+            });
+        }
+        if !self.owns(worktree).await? {
+            return Ok(FastForward::Refused {
+                paths: Vec::new(),
+                stderr: FOREIGN.to_owned(),
             });
         }
         let args = [

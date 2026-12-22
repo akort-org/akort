@@ -7,14 +7,14 @@ mod upstream;
 use super::git::{RepoGit, needs};
 use super::locate::{self, Lane};
 use super::{
-    ContractBump, DepUpdate, ExplicitRequest, Locator, NeedsReconcile, Plan, Proof,
+    Basis, ContractBump, DepUpdate, ExplicitRequest, Locator, NeedsReconcile, Plan, Proof,
     ReconcileBaseline, ReconcileReason, ReconcileState, RepoBinding, SpeculativeDep,
 };
 #[cfg(test)]
-pub(super) use baseline::absorb;
+pub(super) use baseline::{Unbuilt, absorb};
 use bumps::Bump;
 pub(super) use bumps::new_observations;
-use upstream::{Standing, held_upstream, judge};
+use upstream::{Standing, held_upstream, judge, rewind_record};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DepFacts {
@@ -40,9 +40,31 @@ pub(super) struct Facts {
     pub deps: Vec<DepFacts>,
 }
 
+impl Facts {
+    fn basis(&self, dep: &DepFacts) -> Basis {
+        Basis {
+            locator: self.locator.clone(),
+            base_sha: dep.dep.base_sha.clone(),
+            final_sha: dep.dep.final_sha.clone(),
+            adopted_at: self.adopted_at.clone(),
+            baseline: self.baseline.clone(),
+        }
+    }
+
+    /// Whether `plan` was made on these inputs; marks and bumps are not among them.
+    pub(super) fn still_support(&self, plan: &Plan) -> bool {
+        plan.updates.len() == self.deps.len()
+            && self.deps.iter().zip(&plan.updates).all(|(dep, update)| {
+                update.prerequisite_id == dep.prerequisite_id && update.basis == self.basis(dep)
+            })
+    }
+}
+
 /// `tip` is where the lane ends up; `move_from` is set when git still has to move it there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Outcome {
+    /// The lane's branch tip this was planned on; `None` when it could not be read.
+    pub branch_tip: Option<String>,
     pub tip: Option<String>,
     pub move_from: Option<Lane>,
     pub plan: Plan,
@@ -70,6 +92,7 @@ pub(super) fn preflight(facts: &Facts) -> Option<Outcome> {
 pub(super) fn refuse(facts: &Facts, record: &NeedsReconcile) -> Outcome {
     let updates = facts.deps.iter().map(|dep| DepUpdate {
         prerequisite_id: dep.prerequisite_id.clone(),
+        basis: facts.basis(dep),
         state: ReconcileState::NeedsReconcile(NeedsReconcile {
             bumped_contracts: dep.bumps.clone(),
             ..record.clone()
@@ -78,6 +101,7 @@ pub(super) fn refuse(facts: &Facts, record: &NeedsReconcile) -> Outcome {
         acknowledged: None,
     });
     Outcome {
+        branch_tip: None,
         tip: None,
         move_from: None,
         plan: Plan {
@@ -156,22 +180,59 @@ async fn check_movable(
     Ok(())
 }
 
+/// Set when an explicit call named another tip than the branch has now; it then settles nothing.
+fn overtaken(facts: &Facts, branch_tip: Option<&String>) -> Option<NeedsReconcile> {
+    let request = facts.explicit.as_ref()?;
+    if request.tip.as_ref() == branch_tip {
+        return None;
+    }
+    let shown = |tip: Option<&String>| tip.map_or("an unreadable tip", String::as_str).to_owned();
+    let (named, found) = (shown(request.tip.as_ref()), shown(branch_tip));
+    tracing::warn!(node_id = %facts.node_id, named, found, "the lane moved after reconcile_upstream was called; nothing is settled");
+    let detail = format!(
+        "the call was overtaken and settled nothing: it saw the lane at {named}, now it is at {found}; check the lane, then rerun reconcile_upstream"
+    );
+    Some(needs(ReconcileReason::MoveInterrupted, &detail, Vec::new()))
+}
+
 /// Every failure becomes a `NeedsReconcile`.
 pub(super) async fn reconcile(facts: &Facts, git: &RepoGit) -> Outcome {
     if let Some(refused) = preflight(facts) {
         return refused;
     }
     let lane = locate::resolve(git, facts.locator.as_ref()).await;
+    let branch_tip = lane.as_ref().ok().map(|lane| lane.tip.clone());
     let start = match start_tip(facts, &lane, git).await {
         Ok(start) => start,
-        Err(record) => return refuse(facts, &record),
+        Err(record) => {
+            return Outcome {
+                branch_tip,
+                ..refuse(facts, &record)
+            };
+        }
     };
+    let overtaken = overtaken(facts, branch_tip.as_ref());
     let mut merged = start.clone();
     let (mut bumps, mut standings) = (Vec::new(), Vec::new());
     for dep in &facts.deps {
         bumps.push(bumps::check(facts, dep, &lane, git).await);
-        let standing = judge(git, &facts.node_id, dep, &start, &mut merged).await;
+        // A bumped dep reports the same mismatch together with its bumps.
+        let standing = match &overtaken {
+            Some(record) if dep.bumps.is_empty() => Err(record.clone()),
+            _ => judge(git, &facts.node_id, dep, &start, &mut merged).await,
+        };
         standings.push(standing.unwrap_or_else(Standing::Blocked));
+    }
+    if merged != start {
+        for (dep, standing) in facts.deps.iter().zip(&mut standings) {
+            if let (Standing::Holds(_), Some(final_sha)) = (&*standing, &dep.dep.final_sha) {
+                match held_upstream(git, dep, &merged).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => *standing = Standing::Blocked(rewind_record(dep, final_sha)),
+                    Err(error) => *standing = Standing::Blocked(error.into()),
+                }
+            }
+        }
     }
     let bumped = bumps.iter().any(|bump| matches!(bump, Bump::Open(_)));
     let free = |standings: &[Standing]| {
@@ -221,9 +282,13 @@ pub(super) async fn reconcile(facts: &Facts, git: &RepoGit) -> Outcome {
         .zip(standings)
         .zip(bumps)
         .zip(settled)
-        .map(|(((dep, standing), bump), settled)| update(dep, standing, bump, settled, moves, &tip))
+        .map(|(((dep, standing), bump), settled)| {
+            let basis = facts.basis(dep);
+            update(dep, basis, standing, bump, settled, moves, &tip)
+        })
         .collect();
     Outcome {
+        branch_tip,
         move_from: lane.ok().filter(|_| moves),
         plan: Plan { updates, baseline },
         tip: Some(tip),
@@ -232,6 +297,7 @@ pub(super) async fn reconcile(facts: &Facts, git: &RepoGit) -> Outcome {
 
 fn update(
     dep: &DepFacts,
+    basis: Basis,
     standing: Standing,
     bump: Bump,
     settled: bool,
@@ -259,7 +325,7 @@ fn update(
     };
     let (acknowledged, open) = match bump {
         Bump::Clear => (None, None),
-        Bump::Acknowledged(versions) => (Some(versions), None),
+        Bump::Acknowledged(observation) => (Some(observation), None),
         Bump::Open(record) => (None, Some(record)),
     };
     let state = match (open, standing) {
@@ -277,6 +343,7 @@ fn update(
     };
     DepUpdate {
         prerequisite_id: dep.prerequisite_id.clone(),
+        basis,
         state,
         proof,
         acknowledged,

@@ -1,13 +1,12 @@
-//! The lane's verification baseline with every settled upstream change merged in.
+//! The lane's verification baseline with every settled upstream change merged in, for the supported histories only.
 
 use std::collections::BTreeSet;
 
 use super::super::git::{GitError, Merge, RepoGit, needs};
-use super::super::{NeedsReconcile, ReconcileBaseline, ReconcileReason};
+use super::super::{BaselineChange, NeedsReconcile, ReconcileBaseline, ReconcileReason};
 use super::Facts;
-use super::upstream::{holds, later_base};
+use super::upstream::{base_from, holds, holds_final, rewound};
 
-const NO_SAFE_BASE: &str = "baseline merge base";
 /// Constant, like the identity and date, so equal inputs give an equal commit.
 const MESSAGE: &str = "akort: verification baseline";
 
@@ -17,27 +16,42 @@ pub(super) struct Failure {
     pub record: NeedsReconcile,
 }
 
-impl Failure {
-    fn new(dep: Option<usize>, error: GitError) -> Self {
-        let record = if error.op == NO_SAFE_BASE {
-            needs(ReconcileReason::NoSafeBase, &error.stderr, Vec::new())
-        } else {
-            error.into()
-        };
-        Self { dep, record }
+/// Why there is no computed baseline.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::plan_engine::pipelining) enum Unbuilt {
+    /// The history is none of the supported ones; running again does not change that.
+    Unsupported(String),
+    Git(GitError),
+}
+
+impl From<GitError> for Unbuilt {
+    fn from(error: GitError) -> Self {
+        Self::Git(error)
     }
+}
+
+fn unsupported<T>(why: String) -> Result<T, Unbuilt> {
+    Err(Unbuilt::Unsupported(why))
 }
 
 /// Merges `other` into `old`; a conflicting path keeps git's marked tree and is recorded.
 async fn combine(
     git: &RepoGit,
     old: ReconcileBaseline,
-    base: Option<&str>,
+    base: &str,
     other: &str,
-) -> Result<ReconcileBaseline, GitError> {
+) -> Result<ReconcileBaseline, Unbuilt> {
     let (tree, paths) = match git.merge_tree(base, &old.sha, other).await? {
         Merge::Clean { tree } => (tree, Vec::new()),
-        Merge::Conflict { tree, paths } => (tree, paths),
+        Merge::Conflict {
+            generated: true, ..
+        } => {
+            return unsupported(format!(
+                "a file and a directory have the same name in {} and {other}",
+                old.sha
+            ));
+        }
+        Merge::Conflict { tree, paths, .. } => (tree, paths),
     };
     let conflicts: BTreeSet<String> = old.conflicts.into_iter().chain(paths).collect();
     Ok(ReconcileBaseline {
@@ -48,51 +62,60 @@ async fn combine(
     })
 }
 
+async fn require(git: &RepoGit, shas: &[&str]) -> Result<(), Unbuilt> {
+    for sha in shas {
+        if git.commit(sha).await?.is_none() {
+            return unsupported(format!("the bound repository lacks {sha}"));
+        }
+    }
+    Ok(())
+}
+
+/// The one natural merge base of `a` and `b`.
+async fn only_base(git: &RepoGit, a: &str, b: &str) -> Result<String, Unbuilt> {
+    let mut bases = git.merge_bases(a, b).await?;
+    match (bases.pop(), bases.len()) {
+        (Some(only), 0) => Ok(only),
+        (None, _) => unsupported(format!("{a} and {b} share no history")),
+        (Some(_), more) => unsupported(format!("{a} and {b} have {} merge bases", more + 1)),
+    }
+}
+
 /// Applies one settled upstream's C1 -> F1 change to `old`.
 pub(in crate::plan_engine::pipelining) async fn absorb(
     git: &RepoGit,
     old: ReconcileBaseline,
     base_sha: &str,
     final_sha: &str,
-) -> Result<ReconcileBaseline, GitError> {
-    let at_final = |old: ReconcileBaseline| ReconcileBaseline {
-        sha: final_sha.to_owned(),
-        conflicts: old.conflicts,
-    };
-    let started_at_base = old.sha == base_sha;
-    if started_at_base && git.commit(base_sha).await?.is_none() {
-        return Ok(at_final(old));
-    }
-    if git.contains(final_sha, &old.sha).await? {
+) -> Result<ReconcileBaseline, Unbuilt> {
+    require(git, &[&old.sha, base_sha, final_sha]).await?;
+    if holds_final(git, base_sha, final_sha, &old.sha).await? {
         return Ok(old);
     }
-    if started_at_base || git.contains(&old.sha, final_sha).await? {
-        return Ok(at_final(old));
+    if rewound(git, base_sha, final_sha).await? {
+        return unsupported(format!("{final_sha} is older than the mark {base_sha}"));
     }
-    let bases = git.merge_bases(&old.sha, final_sha).await?;
-    // Looser than the branch merge: a merge in the lane never changes `old`, so refusing C1 here would block for good.
-    let base = if let Some(later) = later_base(git, &bases, base_sha).await? {
-        later
-    } else if holds(git, base_sha, &old.sha).await? {
-        base_sha
-    } else if let [only] = bases.as_slice() {
-        only
+    let natural = only_base(git, &old.sha, final_sha).await?;
+    let base = if !holds(git, base_sha, &old.sha).await? {
+        Some(natural)
     } else {
-        return Err(GitError {
-            op: NO_SAFE_BASE,
-            code: None,
-            stderr: format!(
-                "the lane's verification baseline {} cannot absorb {final_sha}: it lacks {base_sha} and shares {} merge bases with that commit instead of one; adopt the lane again at a commit that contains {final_sha}, then rerun reconcile_upstream",
-                old.sha,
-                bases.len()
-            ),
-        });
+        base_from(git, natural, base_sha).await?
     };
-    combine(git, old, Some(base), final_sha).await
+    match base {
+        None => unsupported(format!(
+            "{} and {final_sha} share no base comparable with {base_sha}",
+            old.sha
+        )),
+        Some(base) if base == old.sha => Ok(ReconcileBaseline {
+            sha: final_sha.to_owned(),
+            conflicts: old.conflicts,
+        }),
+        Some(base) => combine(git, old, &base, final_sha).await,
+    }
 }
 
 /// The baseline in force before this run; for a plain lane the merge of its C1s, on which it was launched.
-async fn in_force(facts: &Facts, git: &RepoGit) -> Result<Option<ReconcileBaseline>, GitError> {
+async fn in_force(facts: &Facts, git: &RepoGit) -> Result<Option<ReconcileBaseline>, Unbuilt> {
     if let Some(stored) = &facts.baseline {
         return Ok(Some(stored.clone()));
     }
@@ -107,29 +130,32 @@ async fn in_force(facts: &Facts, git: &RepoGit) -> Result<Option<ReconcileBaseli
     for base_sha in facts.deps.iter().map(|dep| &dep.dep.base_sha) {
         launch = Some(match launch {
             None => at(base_sha),
-            Some(old) if git.contains(base_sha, &old.sha).await? => old,
-            Some(old) if git.contains(&old.sha, base_sha).await? => ReconcileBaseline {
-                sha: base_sha.clone(),
-                ..old
-            },
-            Some(old) => combine(git, old, None, base_sha).await?,
+            Some(old) => {
+                require(git, &[&old.sha, base_sha]).await?;
+                let base = only_base(git, &old.sha, base_sha).await?;
+                if base == *base_sha {
+                    old
+                } else if base == old.sha {
+                    ReconcileBaseline {
+                        sha: base_sha.clone(),
+                        ..old
+                    }
+                } else {
+                    combine(git, old, &base, base_sha).await?
+                }
+            }
         });
     }
     Ok(launch)
 }
 
-/// Absorbs every settled dep in order; `None` when that changes nothing.
-pub(super) async fn follow(
+/// The baseline in force and the one with every settled dep absorbed; an error names the dep it stopped at.
+async fn advance(
     facts: &Facts,
     settled: &[bool],
     git: &RepoGit,
-) -> Result<Option<ReconcileBaseline>, Failure> {
-    if !settled.contains(&true) {
-        return Ok(None);
-    }
-    let before = in_force(facts, git)
-        .await
-        .map_err(|error| Failure::new(None, error))?;
+) -> Result<Option<BaselineChange>, (Option<usize>, Unbuilt)> {
+    let before = in_force(facts, git).await.map_err(|error| (None, error))?;
     let Some(before) = before else {
         return Ok(None);
     };
@@ -138,8 +164,42 @@ pub(super) async fn follow(
         if let (true, Some(final_sha)) = (settled[index], &dep.dep.final_sha) {
             baseline = absorb(git, baseline, &dep.dep.base_sha, final_sha)
                 .await
-                .map_err(|error| Failure::new(Some(index), error))?;
+                .map_err(|error| (Some(index), error))?;
         }
     }
-    Ok((baseline != before).then_some(baseline))
+    Ok((baseline != before).then_some(BaselineChange::Set(baseline)))
+}
+
+/// What the settled deps make of the lane's baseline; `None` when nothing changes.
+pub(super) async fn follow(
+    facts: &Facts,
+    settled: &[bool],
+    git: &RepoGit,
+) -> Result<Option<BaselineChange>, Failure> {
+    if !settled.contains(&true) {
+        return Ok(None);
+    }
+    let (dep, why) = match advance(facts, settled, git).await {
+        Ok(change) => return Ok(change),
+        Err((dep, Unbuilt::Git(error))) => {
+            let record = error.into();
+            return Err(Failure { dep, record });
+        }
+        Err((dep, Unbuilt::Unsupported(why))) => (dep, why),
+    };
+    if facts.adopted_at.is_none() {
+        tracing::warn!(
+            node_id = %facts.node_id,
+            why,
+            "lane settles without a computed verification baseline; lane_verify needs an explicit baseline_ref"
+        );
+        return Ok(facts.baseline.is_some().then_some(BaselineChange::Drop));
+    }
+    let named = dep.and_then(|dep| facts.deps[dep].dep.final_sha.as_deref());
+    let detail = format!(
+        r#"no verification baseline can be computed: {why}. The lane's adoption enforces one, so end it with plan_manage edit_node(patch_ref={{kind:"owner", id:"<another agent>"}}) (it may be changed back), rerun reconcile_upstream, then lane_verify with baseline_ref {}"#,
+        named.unwrap_or("naming the upstream's final commit")
+    );
+    let record = needs(ReconcileReason::NoSafeBase, &detail, Vec::new());
+    Err(Failure { dep, record })
 }

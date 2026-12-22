@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tonic::Status;
 
 use super::super::git::{GitError, RepoGit, needs};
-use super::super::{Move, NeedsReconcile, ReconcileReason, store};
+use super::super::{Move, NeedsReconcile, ReconcileReason, locate, store};
 use super::claim::{self, Claim};
 use super::settle::{self, Settlement};
 use super::{StopAt, write};
@@ -39,19 +39,25 @@ async fn branch_tip(git: &RepoGit, record: &Move) -> Result<Option<String>, GitE
     git.commit(&format!("refs/heads/{}", record.branch)).await
 }
 
-async fn dirty(git: &RepoGit, record: &Move) -> Result<Option<NeedsReconcile>, GitError> {
-    let paths = git.dirty(Path::new(&record.worktree_path)).await?;
+/// What in the journaled worktree forbids the move, if it still is a worktree of the bound repository at all.
+async fn obstacle(git: &RepoGit, record: &Move) -> Result<Option<NeedsReconcile>, GitError> {
+    let worktree = Path::new(&record.worktree_path);
+    if !git.owns(worktree).await? {
+        return Ok(Some(locate::foreign(worktree)));
+    }
+    let paths = git.dirty(worktree).await?;
     Ok((!paths.is_empty()).then(|| needs(ReconcileReason::WorktreeDirty, DIRTY, paths)))
 }
 
 async fn ready(git: &RepoGit, record: &Move) -> Result<Ready, GitError> {
-    let head = git.head_branch(Path::new(&record.worktree_path)).await?;
-    let on_branch = head.as_ref() == Some(&record.branch);
     // A reset to an older ancestor would still fast-forward, so only the exact old tip may move.
-    if !on_branch || branch_tip(git, record).await?.as_ref() != Some(&record.old_tip) {
+    if let Some(head) = git.head(Path::new(&record.worktree_path)).await?
+        && (head.branch.as_ref(), head.tip.as_ref())
+            != (Some(&record.branch), Some(&record.old_tip))
+    {
         return Ok(Ready::Not(None));
     }
-    Ok(match dirty(git, record).await? {
+    Ok(match obstacle(git, record).await? {
         None => Ready::Go,
         refusal => Ready::Not(refusal),
     })
@@ -120,8 +126,23 @@ fn close(
     let explicit = claim.and_then(|claim| claim.seen.facts.explicit.clone());
     let now = claim::gather(tx, node_id, explicit)?;
     let facts = &now.facts;
+    let same_repo = facts
+        .repo
+        .as_ref()
+        .is_some_and(|repo| repo.repo_root == Path::new(&record.repo_root));
     let mut again = None;
     let settlement = match landing {
+        // Only what git did to the old checkout still counts, not what was planned for it.
+        landing if !same_repo || !facts.still_support(&record.plan) => {
+            tracing::warn!(%node_id, same_repo, ?landing, "the journaled plan no longer fits the lane; planning again");
+            again = Some("the lane's recorded state changed during the move");
+            let tip = match landing {
+                Landing::Moved => Some(record.new_tip),
+                Landing::Interrupted { found, .. } => Some(found.unwrap_or(record.new_tip)),
+                Landing::Unmoved(_) => None,
+            };
+            tip.map(Settlement::evidence_only)
+        }
         Landing::Moved => {
             if claim.is_some_and(|claim| claim.seen != now) {
                 again = Some("the lane's recorded state changed during the move");
@@ -209,7 +230,7 @@ pub(super) async fn resolve_open(
 ) -> Result<(), Status> {
     let landing = match RepoGit::open(Path::new(&record.repo_root)).await {
         Ok(git) => {
-            let refusal = dirty(&git, &record).await.unwrap_or_else(|error| {
+            let refusal = obstacle(&git, &record).await.unwrap_or_else(|error| {
                 tracing::warn!(%node_id, detail = %error.stderr, "worktree of an interrupted move not readable");
                 None
             });

@@ -22,14 +22,12 @@ async fn an_ancestor_or_descendant_needs_no_merge() {
     let later = repo.commit(&upstream, &[("p.txt", "p3\n")]);
     repo.git(&upstream, &["reset", "-q", "--hard", &start]);
     let amended = repo.commit(&upstream, &[("q.txt", "q\n")]);
-    let missing = "4".repeat(40);
     for (old, base, final_sha, expected) in [
         (&f1, &c1, &f1, &f1),
         (&later, &c1, &f1, &later),
         (&c1, &c1, &f1, &f1),
         (&start, &c1, &f1, &f1),
         (&c1, &c1, &amended, &amended),
-        (&missing, &missing, &f1, &f1),
     ] {
         let found = absorbed(&repo, old, base, final_sha).await;
         assert_eq!(found, plain(expected));
@@ -91,8 +89,8 @@ async fn adopted(with_c1: bool) {
     facts.adopted_at = Some(adopted_at.clone());
 
     let outcome = run(&repo, &facts).await;
-    let tip = outcome.tip.expect("tip");
-    let baseline = outcome.plan.baseline.expect("baseline");
+    let tip = outcome.tip.clone().expect("tip");
+    let baseline = built(&outcome);
     assert_eq!(baseline.conflicts, Vec::<String>::new());
     assert_eq!(parents(&repo, &baseline.sha), format!("{adopted_at} {f1}"));
     let expected = files(&[A, ("before.txt", "b"), ("p.txt", "p2"), ("same.txt", "s")]);
@@ -124,7 +122,7 @@ async fn a_stored_baseline_is_the_one_that_grows() {
         sha: stored.clone(),
         conflicts: vec!["earlier.txt".into()],
     });
-    let baseline = run(&repo, &facts).await.plan.baseline.expect("baseline");
+    let baseline = built(&run(&repo, &facts).await);
     assert_eq!(parents(&repo, &baseline.sha), format!("{stored} {f1}"));
     assert_eq!(baseline.conflicts, ["earlier.txt"]);
 }
@@ -156,18 +154,63 @@ async fn conflicting_finals_list_every_path_the_lane_must_own() {
     let ours = ["merge", "-q", "--no-edit", "-X", "ours", &qf];
     repo.git(&lane, &ours);
     let outcome = run(&repo, &facts).await;
-    let tip = outcome.tip.expect("tip");
+    let tip = outcome.tip.clone().expect("tip");
     for update in &outcome.plan.updates {
         assert_eq!(update.state, reconciled(&tip));
     }
-    let baseline = outcome.plan.baseline.expect("baseline");
+    let baseline = built(&outcome);
     assert_eq!(baseline.conflicts, ["logo.bin", "text.txt"]);
     // The diff alone hides the binary, which is why the paths are stored.
     assert_eq!(changed(&repo, &baseline.sha, &tip), ["text.txt"]);
 }
 
+/// Why `old` cannot absorb the change from `c1` to `f1`.
+async fn unsupported(repo: &Repo, old: &str, c1: &str, f1: &str) -> String {
+    let git = repo.open().await;
+    match absorb(&git, plain(old), c1, f1).await {
+        Err(Unbuilt::Unsupported(why)) => why,
+        other => panic!("expected an unsupported history, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn a_baseline_without_a_safe_base_blocks_the_move() {
+async fn every_other_history_is_refused_by_name() {
+    let repo = Repo::new();
+    let upstream = repo.worktree("p");
+    let first = repo.commit(&upstream, &[("p.txt", "p\n")]);
+    let c1 = repo.commit(&upstream, &[("late.txt", "l\n")]);
+    let old = repo.commit(&lane_at(&repo, "n", &c1), &[("n.txt", "n\n")]);
+    let start = repo.tip("main");
+
+    // Rewound, whether or not the old baseline holds the mark; one that never did but holds F1 is right as it is.
+    for held in [&old, &c1, &start] {
+        let why = unsupported(&repo, held, &c1, &first).await;
+        assert!(why.contains("older than the mark"), "{why}");
+    }
+    assert_eq!(absorbed(&repo, &first, &c1, &first).await, plain(&first));
+
+    // Two bases, once with C1 in the old baseline and once without.
+    let (left, right) = (lane_at(&repo, "l", &c1), lane_at(&repo, "r", &c1));
+    let l1 = repo.commit(&left, &[("l", "l\n")]);
+    let r1 = repo.commit(&right, &[("r", "r\n")]);
+    repo.git(&left, &["merge", "-q", "--no-edit", &r1]);
+    repo.git(&right, &["merge", "-q", "--no-edit", &l1]);
+    let (l2, r2) = (repo.tip("l"), repo.tip("r"));
+    let elsewhere = repo.commit(&repo.worktree("e"), &[("e", "e\n")]);
+    for mark in [&c1, &elsewhere] {
+        let why = unsupported(&repo, &l2, mark, &r2).await;
+        assert!(why.contains("have 2 merge bases"), "{why}");
+    }
+
+    let missing = "4".repeat(40);
+    for (old, mark) in [(&missing, &c1), (&c1, &missing)] {
+        let why = unsupported(&repo, old, mark, &l1).await;
+        assert!(why.contains(&format!("lacks {missing}")), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn only_an_adopted_lane_is_blocked_by_a_missing_baseline() {
     let repo = Repo::new();
     let orphan = repo.worktree("orphan");
     repo.git(&orphan, &["checkout", "-q", "--orphan", "alone"]);
@@ -178,78 +221,42 @@ async fn a_baseline_without_a_safe_base_blocks_the_move() {
     let c2 = repo.commit(&lane, &[("n.txt", "n\n")]);
     let f1 = repo.commit(&upstream, &[("p.txt", "p2\n")]);
     let mut facts = facts(&repo, "n", vec![dep("p", &c1, Some(&f1))]);
-    facts.adopted_at = Some(unrelated.clone());
 
-    let outcome = run(&repo, &facts).await;
-    assert_unmoved(&outcome, &c2);
-    let record = refusal(&outcome, 0);
-    assert_eq!(record.reason, ReconcileReason::NoSafeBase);
-    assert!(record.detail.contains(&unrelated), "{}", record.detail);
-    assert_eq!(outcome.plan.baseline, None);
+    for old in [unrelated, "5".repeat(40)] {
+        facts.adopted_at = Some(old.clone());
+        let outcome = run(&repo, &facts).await;
+        assert_unmoved(&outcome, &c2);
+        let record = refusal(&outcome, 0);
+        assert_eq!(record.reason, ReconcileReason::NoSafeBase);
+        for part in [&*old, "edit_node(", "reconcile_upstream"] {
+            assert!(record.detail.contains(part), "{}", record.detail);
+        }
+        let end = format!("baseline_ref {f1}");
+        assert!(record.detail.ends_with(&end), "{}", record.detail);
+        assert_eq!(outcome.plan.baseline, None);
 
-    // A baseline that cannot even be read blocks as well, instead of being skipped.
-    facts.adopted_at = Some("5".repeat(40));
-    let outcome = run(&repo, &facts).await;
-    assert_unmoved(&outcome, &c2);
-    assert_eq!(refusal(&outcome, 0).reason, ReconcileReason::GitFailed);
+        facts.adopted_at = None;
+        facts.baseline = Some(plain(&old));
+        let outcome = run(&repo, &facts).await;
+        assert!(outcome.move_from.is_some());
+        assert_eq!(outcome.plan.baseline, Some(BaselineChange::Drop));
+        facts.baseline = None;
+    }
 }
 
 #[tokio::test]
-async fn a_diamond_settles_after_a_manual_merge_and_hides_nothing() {
+async fn a_merge_that_brings_a_withdrawn_mark_back_is_not_made() {
     let repo = Repo::new();
-    let a = repo.worktree("a");
-    let a1 = repo.commit(&a, &[("lib.txt", "v1\n")]);
-    let b = lane_at(&repo, "b", &a1);
-    let b1 = repo.commit(&b, &[("b.txt", "b\n"), ("old.txt", "old\n")]);
-    let lane = lane_at(&repo, "n", &b1);
-    repo.commit(&lane, &[("n.txt", "n\n")]);
-    let af = repo.commit(&a, &[("lib.txt", "v2\n")]);
-
-    let deps = vec![dep("a", &a1, Some(&af)), dep("b", &b1, None)];
-    let mut facts = facts(&repo, "n", deps);
-    let outcome = run(&repo, &facts).await;
-    apply(&repo, &lane, &mut facts, &outcome);
-    let old = facts.baseline.clone().expect("baseline").sha;
-    let expected = [A, ("b.txt", "b"), ("lib.txt", "v2"), ("old.txt", "old")];
-    assert_eq!(tree(&repo, &old), files(&expected));
-
-    repo.git(&b, &["merge", "-q", "--no-edit", &af]);
-    repo.git(&b, &["rm", "-q", "old.txt"]);
-    let bf = repo.commit(&b, &[("b.txt", "b2\n"), ("new.txt", "new\n")]);
-    facts.deps[1].dep.final_sha = Some(bf.clone());
-    let git = repo.open().await;
-    for other in [&old, &repo.tip("n")] {
-        let bases = git.merge_bases(other, &bf).await.expect("bases");
-        assert_eq!(bases.len(), 2, "not a diamond");
-    }
-    let tip = repo.tip("n");
-    let outcome = run(&repo, &facts).await;
+    let (start, upstream) = (repo.tip("main"), repo.worktree("p"));
+    let p1 = repo.commit(&upstream, &[("p.txt", "p\n")]);
+    let q1 = repo.commit(&repo.worktree("q"), &[("q.txt", "q\n")]);
+    let lane = lane_at(&repo, "n", &q1);
+    let tip = repo.commit(&lane, &[("n.txt", "n\n")]);
+    repo.git(&repo.dir().join("wt q"), &["merge", "-q", "--no-edit", &p1]);
+    let qf = repo.tip("q");
+    let deps = vec![dep("p", &p1, Some(&start)), dep("q", &q1, Some(&qf))];
+    let outcome = run(&repo, &facts(&repo, "n", deps)).await;
     assert_unmoved(&outcome, &tip);
-    assert_eq!(outcome.plan.updates[0].state, reconciled(&tip));
-    assert_eq!(refusal(&outcome, 1).reason, ReconcileReason::NoSafeBase);
-
-    repo.git(&lane, &["merge", "-q", "--no-edit", &bf]);
-    let head = repo.tip("n");
-    let outcome = run(&repo, &facts).await;
-    assert_unmoved(&outcome, &head);
-    for update in &outcome.plan.updates {
-        assert_eq!(update.state, reconciled(&head));
-    }
-    let baseline = outcome.plan.baseline.expect("baseline");
-    assert_eq!(baseline.conflicts, Vec::<String>::new());
-    assert_eq!(parents(&repo, &baseline.sha), format!("{old} {bf}"));
-    // The old baseline plus exactly what B changed since its mark.
-    let expected = [A, ("b.txt", "b2"), ("lib.txt", "v2"), ("new.txt", "new")];
-    assert_eq!(tree(&repo, &baseline.sha), files(&expected));
-    let since_mark = ["b.txt", "new.txt", "old.txt"];
-    assert_eq!(changed(&repo, &old, &baseline.sha), since_mark);
-    assert_eq!(changed(&repo, &baseline.sha, &head), ["n.txt"]);
-
-    // Undoing upstream's work in the lane stays visible against this baseline.
-    repo.git(&lane, &["rm", "-q", "new.txt"]);
-    let undone = [("b.txt", "b\n"), ("lib.txt", "v1\n"), ("old.txt", "old\n")];
-    let reverted = repo.commit(&lane, &undone);
-    let shown = changed(&repo, &baseline.sha, &reverted);
-    let all = ["b.txt", "lib.txt", "n.txt", "new.txt", "old.txt"];
-    assert_eq!(shown, all);
+    assert!(refusal(&outcome, 0).detail.contains("git rebase --onto"));
+    assert_eq!(outcome.plan.updates[1].state, ReconcileState::None);
 }

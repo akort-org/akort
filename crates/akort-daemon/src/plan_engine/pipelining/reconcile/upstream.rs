@@ -30,17 +30,62 @@ pub(super) async fn holds(git: &RepoGit, ancestor: &str, tip: &str) -> Result<bo
     }
 }
 
+/// Whether upstream finished at a commit older than its mark, so that holding F1 proves nothing about C1's changes.
+pub(super) async fn rewound(
+    git: &RepoGit,
+    base_sha: &str,
+    final_sha: &str,
+) -> Result<bool, GitError> {
+    Ok(final_sha != base_sha
+        && git.commit(base_sha).await?.is_some()
+        && holds(git, final_sha, base_sha).await?)
+}
+
+/// Whether `tip` holds upstream as it finished: F1, and after a rewind no longer C1.
+pub(super) async fn holds_final(
+    git: &RepoGit,
+    base_sha: &str,
+    final_sha: &str,
+    tip: &str,
+) -> Result<bool, GitError> {
+    Ok(holds(git, final_sha, tip).await?
+        && !(rewound(git, base_sha, final_sha).await? && holds(git, base_sha, tip).await?))
+}
+
+/// Whether `old` holds the mark of a rewound upstream that `tip` has dropped, so `tip` can never descend from `old`.
+pub(super) async fn dropped_since(
+    git: &RepoGit,
+    deps: &[DepFacts],
+    old: &str,
+    tip: &str,
+) -> Result<bool, GitError> {
+    for dep in deps.iter().map(|dep| &dep.dep) {
+        if let Some(final_sha) = &dep.final_sha
+            && rewound(git, &dep.base_sha, final_sha).await?
+            && holds(git, &dep.base_sha, old).await?
+            && !holds(git, &dep.base_sha, tip).await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The commit of `dep` that `tip` must contain and does.
 pub(super) async fn held_upstream<'a>(
     git: &RepoGit,
     dep: &'a DepFacts,
     tip: &str,
 ) -> Result<Option<&'a str>, GitError> {
-    let accepted = match &dep.dep.final_sha {
-        Some(final_sha) => [Some(final_sha), None],
-        None => [Some(&dep.dep.base_sha), dep.current_mark.as_ref()],
-    };
-    for upstream in accepted.into_iter().flatten() {
+    let base_sha = &dep.dep.base_sha;
+    if let Some(final_sha) = &dep.dep.final_sha {
+        let held = holds_final(git, base_sha, final_sha, tip).await?;
+        return Ok(held.then_some(final_sha));
+    }
+    for upstream in [Some(base_sha), dep.current_mark.as_ref()]
+        .into_iter()
+        .flatten()
+    {
         if holds(git, upstream, tip).await? {
             return Ok(Some(upstream));
         }
@@ -48,34 +93,42 @@ pub(super) async fn held_upstream<'a>(
     Ok(None)
 }
 
-/// The one merge base, when it is C1 or a descendant of C1.
-pub(super) async fn later_base<'a>(
+/// The base for merging F1 into a commit that holds C1, given their one natural base: that base if it is C1 or later, C1 if upstream was amended.
+pub(super) async fn base_from(
     git: &RepoGit,
-    bases: &'a [String],
+    natural: String,
     base_sha: &str,
-) -> Result<Option<&'a str>, GitError> {
-    match bases {
-        [only] if only == base_sha || holds(git, base_sha, only).await? => Ok(Some(only)),
-        _ => Ok(None),
+) -> Result<Option<String>, GitError> {
+    if holds(git, base_sha, &natural).await? {
+        return Ok(Some(natural));
     }
+    let amended = holds(git, &natural, base_sha).await?;
+    Ok(amended.then(|| base_sha.to_owned()))
 }
 
-/// The base that is proven safe for merging F1 into the lane, if there is one.
+/// The base for merging F1 into the lane, if their history is supported.
 async fn branch_base(
     git: &RepoGit,
     base_sha: &str,
     final_sha: &str,
     lane: &str,
 ) -> Result<Option<String>, GitError> {
-    let bases = git.merge_bases(final_sha, lane).await?;
-    if let Some(later) = later_base(git, &bases, base_sha).await? {
-        return Ok(Some(later.to_owned()));
+    let mut bases = git.merge_bases(final_sha, lane).await?;
+    match (bases.pop(), bases.len()) {
+        (Some(only), 0) if holds(git, base_sha, lane).await? => {
+            base_from(git, only, base_sha).await
+        }
+        _ => Ok(None),
     }
-    let [only] = bases.as_slice() else {
-        return Ok(None);
-    };
-    let safe = holds(git, base_sha, lane).await? && git.contains(only, base_sha).await?;
-    Ok(safe.then(|| base_sha.to_owned()))
+}
+
+/// The way out of a rewind; a merge of F1 would change nothing.
+pub(super) fn rewind_record(dep: &DepFacts, final_sha: &str) -> NeedsReconcile {
+    let (upstream_id, base_sha) = (&dep.prerequisite_id, &dep.dep.base_sha);
+    let detail = format!(
+        "{upstream_id} finished at {final_sha}, before its mark {base_sha}, so the lane must drop what came after: in its worktree run git rebase --onto {final_sha} {base_sha} (git merge {final_sha} changes nothing), then rerun reconcile_upstream"
+    );
+    needs(ReconcileReason::NoSafeBase, &detail, Vec::new())
 }
 
 /// Judges `dep` at `start`; a clean merge advances `merged`, the tip all planned merges build on.
@@ -104,6 +157,9 @@ pub(super) async fn judge(
         );
         return blocked(ReconcileReason::FinalShaUnavailable, detail, Vec::new());
     }
+    if rewound(git, base_sha, final_sha).await? {
+        return Err(rewind_record(dep, final_sha));
+    }
     if merged != start && git.contains(final_sha, merged).await? {
         return Ok(Standing::Merged);
     }
@@ -113,7 +169,7 @@ pub(super) async fn judge(
         );
         return blocked(ReconcileReason::NoSafeBase, detail, Vec::new());
     };
-    match git.merge_tree(Some(&base), merged, final_sha).await? {
+    match git.merge_tree(&base, merged, final_sha).await? {
         Merge::Conflict { paths, .. } => {
             let detail = format!(
                 "the lane conflicts with {final_sha}, the final commit of {upstream_id}; in its worktree run git merge {final_sha}, resolve only the conflicting paths, commit, then rerun reconcile_upstream"

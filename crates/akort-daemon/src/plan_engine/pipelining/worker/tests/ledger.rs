@@ -51,6 +51,27 @@ async fn a_done_or_archived_lane_is_left_alone() {
 }
 
 #[tokio::test]
+async fn retiring_the_last_row_wakes_its_waiter() {
+    let lane = Lane::disjoint().await;
+    let key = lane.ask(None).await;
+    lane.tx(|tx| {
+        tx.internal().nodes.modify(N, |meta| meta.done = true);
+        Ok(())
+    })
+    .await;
+    let retire = async {
+        // Lets the waiter subscribe first; it reads the row once and then only wakes on a notice.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        lane.run(StopAt::Settled).await
+    };
+    let both = async { tokio::join!(wait_intent(&lane.daemon, &key, LIMIT), retire) };
+    let soon = tokio::time::timeout(LIMIT / 3, both).await;
+    let (waited, ran) = soon.expect("the waiter is told, not timed out");
+    assert!(waited.expect("wait"));
+    assert_eq!(ran, None);
+}
+
+#[tokio::test]
 async fn an_undecodable_intent_runs_as_a_background_trigger() {
     let lane = Lane::disjoint().await;
     let key = lane.ask(None).await;

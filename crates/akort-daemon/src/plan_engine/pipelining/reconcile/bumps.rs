@@ -7,14 +7,15 @@ use super::super::locate::Lane;
 use super::super::{
     BumpObservation, ContractBump, NeedsReconcile, ReconcileReason, ReconcileState,
 };
+use super::upstream::dropped_since;
 use super::{DepFacts, Facts, Outcome};
 
 const SHOWN: usize = 3;
 
 pub(super) enum Bump {
     Clear,
-    /// The dep's whole new `consumed_contracts`.
-    Acknowledged(BTreeMap<String, u64>),
+    /// The stored observation this run answers.
+    Acknowledged(BumpObservation),
     /// Forbids any move of the lane.
     Open(NeedsReconcile),
 }
@@ -37,20 +38,22 @@ fn show(bumps: &[ContractBump]) -> String {
 /// The stored observation of these exact bumps, or a new one at `tip`.
 async fn observation(
     git: &RepoGit,
+    facts: &Facts,
     dep: &DepFacts,
     tip: &str,
 ) -> Result<BumpObservation, GitError> {
     if let Some(stored) = &dep.dep.bump
         && stored.bumps == dep.bumps
     {
-        if git.commit(&stored.observed_tip).await?.is_some() {
+        let old = &stored.observed_tip;
+        if git.commit(old).await?.is_some() && !dropped_since(git, &facts.deps, old, tip).await? {
             return Ok(stored.clone());
         }
         tracing::warn!(
             prerequisite_id = %dep.prerequisite_id,
             observed_tip = %stored.observed_tip,
             tip,
-            "the tip at which a contract bump was first seen is gone; observing it again"
+            "the lane can no longer descend from the tip at which a contract bump was first seen; observing it again"
         );
     }
     Ok(BumpObservation {
@@ -59,19 +62,20 @@ async fn observation(
     })
 }
 
-/// Why the live bumps of `dep` are not acknowledged; `None` when this run acknowledges them.
-async fn objection(
+/// The observation this run acknowledges, or why the live bumps of `dep` stay open.
+async fn answer(
     facts: &Facts,
     dep: &DepFacts,
     lane: &Lane,
     git: &RepoGit,
-) -> Result<Option<NeedsReconcile>, GitError> {
+) -> Result<Result<BumpObservation, NeedsReconcile>, GitError> {
     let open = |detail: String, paths| {
         let record = needs(ReconcileReason::ContractBumped, &detail, paths);
-        Ok(Some(record))
+        Ok(Err(record))
     };
     let (live, tip) = (show(&dep.bumps), &lane.tip);
-    let observed = observation(git, dep, tip).await?.observed_tip;
+    let observation = observation(git, facts, dep, tip).await?;
+    let observed = &observation.observed_tip;
     let adapt = format!(
         "contract {live}: adapt the lane and commit on top of {observed} (git commit --allow-empty if it is compatible), then rerun reconcile_upstream"
     );
@@ -99,10 +103,10 @@ async fn objection(
         );
         return open(detail, Vec::new());
     }
-    if observed == *tip {
+    if observed == tip {
         return open(adapt, Vec::new());
     }
-    if !git.contains(&observed, tip).await? {
+    if !git.contains(observed, tip).await? {
         let detail = format!(
             "contract {live}: lane commit {tip} does not descend from {observed}, where the bump was first seen; git merge -s ours {observed} restores that, then rerun reconcile_upstream"
         );
@@ -117,7 +121,7 @@ async fn objection(
             return open(detail, dirty);
         }
     }
-    Ok(None)
+    Ok(Ok(observation))
 }
 
 pub(super) async fn check(
@@ -129,21 +133,16 @@ pub(super) async fn check(
     if dep.bumps.is_empty() {
         return Bump::Clear;
     }
-    let objection = match lane {
-        Ok(lane) => objection(facts, dep, lane, git).await,
-        Err(lost) => Ok(Some(lost.clone())),
+    let answer = match lane {
+        Ok(lane) => answer(facts, dep, lane, git).await,
+        Err(lost) => Ok(Err(lost.clone())),
     };
-    match objection.unwrap_or_else(|error| Some(error.into())) {
-        Some(record) => Bump::Open(NeedsReconcile {
+    match answer.unwrap_or_else(|error| Err(error.into())) {
+        Err(record) => Bump::Open(NeedsReconcile {
             bumped_contracts: dep.bumps.clone(),
             ..record
         }),
-        None => {
-            let mut versions = dep.dep.consumed_contracts.clone();
-            let taken = dep.bumps.iter().map(|b| (b.name.clone(), b.published));
-            versions.extend(taken);
-            Bump::Acknowledged(versions)
-        }
+        Ok(observation) => Bump::Acknowledged(observation),
     }
 }
 
@@ -179,7 +178,7 @@ pub(in crate::plan_engine::pipelining) async fn new_observations(
         {
             continue;
         }
-        let seen = observation(git, dep, tip).await?;
+        let seen = observation(git, facts, dep, tip).await?;
         if dep.dep.bump.as_ref() != Some(&seen) {
             changed.insert(dep.prerequisite_id.clone(), seen);
         }

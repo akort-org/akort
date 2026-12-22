@@ -54,7 +54,10 @@ async fn write<R: Send + 'static>(
 /// Runs the oldest pending intent once and returns its key; an overtaken run leaves the row pending again.
 pub async fn run_one(daemon: &AkortDaemon, stop: StopAt) -> Result<Option<String>, Status> {
     let _engine = ENGINE.lock().await;
-    let Some(claim) = write(daemon, claim::next).await?.map(Arc::new) else {
+    let claim = write(daemon, claim::next).await?.map(Arc::new);
+    // The claim may have retired rows that someone waits for.
+    SETTLED.notify_waiters();
+    let Some(claim) = claim else {
         return Ok(None);
     };
     let node_id = claim.node_id();
@@ -76,19 +79,15 @@ async fn carry_out(
     stop: StopAt,
 ) -> Result<(), Status> {
     match draft.confirm(daemon, claim).await {
-        Next::Replan(why) => release(daemon, claim, why).await,
+        Next::Replan(why) => release(daemon, claim, &why).await,
         Next::Settle(settlement) => settle_unmoved(daemon, claim, settlement).await,
         Next::Move { git, record } => moves::run(daemon, claim, &git, record, stop).await,
     }
 }
 
-async fn release(
-    daemon: &AkortDaemon,
-    claim: &Arc<Claim>,
-    why: &'static str,
-) -> Result<(), Status> {
-    let claim = claim.clone();
-    write(daemon, move |tx| claim::release(tx, &claim, why)).await
+async fn release(daemon: &AkortDaemon, claim: &Arc<Claim>, why: &str) -> Result<(), Status> {
+    let (claim, why) = (claim.clone(), why.to_owned());
+    write(daemon, move |tx| claim::release(tx, &claim, &why)).await
 }
 
 /// Settles a plan that moves nothing, unless what it was based on changed.

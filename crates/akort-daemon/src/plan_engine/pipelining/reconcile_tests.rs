@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::super::BaselineChange;
 use super::super::git::tests::Repo;
 use super::*;
 
@@ -91,14 +92,27 @@ fn apply(repo: &Repo, lane: &Path, facts: &mut Facts, outcome: &Outcome) {
     for (dep, update) in facts.deps.iter_mut().zip(&outcome.plan.updates) {
         dep.dep.state = update.state.clone();
         dep.dep.proof = update.proof.clone();
-        if let Some(versions) = &update.acknowledged {
-            dep.dep.consumed_contracts = versions.clone();
+        if let Some(answered) = &update.acknowledged {
+            let taken = answered.bumps.iter().cloned();
+            dep.dep
+                .consumed_contracts
+                .extend(taken.map(|bump| (bump.name, bump.published)));
             dep.dep.bump = None;
             dep.bumps.clear();
         }
     }
-    if let Some(baseline) = &outcome.plan.baseline {
-        facts.baseline = Some(baseline.clone());
+    match &outcome.plan.baseline {
+        Some(BaselineChange::Set(baseline)) => facts.baseline = Some(baseline.clone()),
+        Some(BaselineChange::Drop) => facts.baseline = None,
+        None => {}
+    }
+}
+
+/// The baseline `outcome` computes.
+fn built(outcome: &Outcome) -> ReconcileBaseline {
+    match &outcome.plan.baseline {
+        Some(BaselineChange::Set(baseline)) => baseline.clone(),
+        other => panic!("no baseline was computed: {other:?}"),
     }
 }
 
@@ -202,7 +216,7 @@ async fn a_disjoint_final_is_merged_once_even_after_an_interrupted_run() {
     assert_eq!(subject, format!("akort: reconcile n onto p@{f1}"));
     assert_eq!(outcome.plan.updates[0].state, reconciled(&tip));
     assert_eq!(outcome.plan.updates[0].proof, proof(&f1, &tip));
-    let baseline = outcome.plan.baseline.as_ref().expect("baseline");
+    let baseline = built(&outcome);
     assert_eq!((&baseline.sha, baseline.conflicts.len()), (&f1, 0));
 
     // The ref moved but nothing was settled: the next run finds F1 contained.
@@ -253,13 +267,13 @@ async fn an_amended_upstream_does_not_resurrect_what_it_dropped() {
     let f1 = repo.commit(&upstream, &[("p.txt", "p\n")]);
 
     let outcome = run(&repo, &facts(&repo, "n", vec![dep("p", &c1, Some(&f1))])).await;
-    let tip = outcome.tip.expect("tip");
+    let tip = outcome.tip.clone().expect("tip");
     assert_eq!(parents(&repo, &tip), format!("{c2} {f1}"));
     assert_eq!(
         tree(&repo, &tip),
         files(&[A, ("n.txt", "n"), ("p.txt", "p")])
     );
-    assert_eq!(outcome.plan.baseline.expect("baseline").sha, f1);
+    assert_eq!(built(&outcome).sha, f1);
 }
 
 #[tokio::test]
@@ -344,7 +358,7 @@ async fn two_upstreams_settle_together_or_not_at_all() {
         assert_eq!(update.state, reconciled(&tip));
         assert_eq!(update.proof, proof(upstream, &tip));
     }
-    let baseline = outcome.plan.baseline.expect("baseline").sha;
+    let baseline = built(&outcome).sha;
     assert_eq!(changed(&repo, &baseline, &tip), ["n.txt"]);
 
     // Q conflicts: P merges cleanly but must wait.
@@ -363,7 +377,7 @@ async fn two_upstreams_settle_together_or_not_at_all() {
     assert_unmoved(&outcome, &head);
     assert_eq!(outcome.plan.updates[0].state, reconciled(&head));
     assert_eq!(refusal(&outcome, 1).reason, ReconcileReason::Conflict);
-    let baseline = outcome.plan.baseline.expect("baseline").sha;
+    let baseline = built(&outcome).sha;
     assert_eq!(
         tree(&repo, &baseline),
         files(&[A, ("p.txt", "p2"), ("q.txt", "q")])
@@ -393,10 +407,10 @@ async fn a_chain_of_three_settles_edge_by_edge() {
     assert_eq!(waiting.plan.updates[0].proof, proof(&c2, &c3));
 
     let outcome = run(&repo, &facts(&repo, "w3", vec![dep("w2", &c2, Some(&f2))])).await;
-    let tip = outcome.tip.expect("tip");
+    let tip = outcome.tip.clone().expect("tip");
     assert_eq!(parents(&repo, &tip), format!("{c3} {f2}"));
     let merged = files(&[A, ("1.txt", "one"), ("2.txt", "two"), ("3.txt", "3")]);
     assert_eq!(tree(&repo, &tip), merged);
     repo.git(repo.main(), &["merge-base", "--is-ancestor", &f1, &tip]);
-    assert_eq!(outcome.plan.baseline.expect("baseline").sha, f2);
+    assert_eq!(built(&outcome).sha, f2);
 }

@@ -310,6 +310,20 @@ pub(crate) fn put_baseline(
     Ok(())
 }
 
+/// Dropping the baseline of a node that has none is a no-op.
+pub(crate) fn drop_baseline(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
+    if !current(tx).baselines.contains_key(node_id) {
+        return Ok(());
+    }
+    execute(
+        tx,
+        "DELETE FROM node_reconcile_baselines WHERE node_id = ?1",
+        [node_id],
+    )?;
+    mirror(tx).baselines.remove(node_id);
+    Ok(())
+}
+
 /// Refuses a second open move of the same node.
 pub(crate) fn open_move(tx: &mut Tx, node_id: &str, record: Move) -> Result<(), Rejection> {
     if current(tx).moves.contains_key(node_id) {
@@ -411,12 +425,7 @@ pub(crate) fn remove_nodes(tx: &mut Tx, node_ids: &BTreeSet<String>) -> Result<(
         }
     }
     for id in baselines {
-        execute(
-            tx,
-            "DELETE FROM node_reconcile_baselines WHERE node_id = ?1",
-            [id],
-        )?;
-        mirror(tx).baselines.remove(id);
+        drop_baseline(tx, id)?;
     }
     for id in moves {
         close_move(tx, id)?;

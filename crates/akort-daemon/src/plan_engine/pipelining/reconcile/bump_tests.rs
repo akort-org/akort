@@ -112,8 +112,11 @@ async fn an_explicit_call_on_a_descending_commit_acknowledges() {
     let update = &outcome.plan.updates[0];
     assert_eq!(update.state, ReconcileState::None);
     assert_eq!(update.proof, proof(&case.c1, &adapted));
-    let versions = [("api".to_owned(), 2), ("other".to_owned(), 4)];
-    assert_eq!(update.acknowledged, Some(versions.into()));
+    let answered = BumpObservation {
+        bumps: api(2),
+        observed_tip: first,
+    };
+    assert_eq!(update.acknowledged, Some(answered));
 }
 
 #[tokio::test]
@@ -152,8 +155,8 @@ async fn an_overtaken_call_acknowledges_nothing_and_names_both_sides() {
     case.assert_open(&outcome);
     case.repo.commit(&case.lane, &[]);
     let outcome = case.call(api(3)).await;
-    let versions = outcome.plan.updates[0].acknowledged.as_ref();
-    assert_eq!(versions.expect("acknowledged")["api"], 3);
+    let answered = outcome.plan.updates[0].acknowledged.as_ref();
+    assert_eq!(answered.expect("acknowledged").bumps, api(3));
 }
 
 #[tokio::test]

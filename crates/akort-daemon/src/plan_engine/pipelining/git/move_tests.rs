@@ -177,6 +177,21 @@ async fn a_worktree_without_its_git_file_never_moves_the_repository_around_it() 
 }
 
 #[tokio::test]
+async fn a_clone_that_took_the_path_of_a_worktree_is_not_moved() {
+    let repo = Repo::new();
+    let (lane, to) = ahead(&repo, &[("u.txt", "u\n")]);
+    fs::rename(&lane, repo.dir().join("away")).expect("move away");
+    let shown = lane.to_str().expect("utf8");
+    repo.git(repo.main(), &["clone", "-q", "-b", "lane", ".", shown]);
+    let git = repo.open().await;
+    assert_eq!(git.head(&lane).await, Ok(None));
+    let before = repo.tip("lane");
+    let record = refused(&repo, &lane, &to).await;
+    assert_eq!(record.reason, ReconcileReason::WorktreeUnresolved);
+    assert_eq!(repo.tip("lane"), before);
+}
+
+#[tokio::test]
 async fn a_very_dirty_tree_is_listed_exactly() {
     let repo = Repo::new();
     let mut names: Vec<String> = (0..5000).map(|n| format!("n/{n:04}")).collect();
