@@ -10,8 +10,9 @@ use super::events::change_identity;
 use super::flush::{flush, persist_snapshot};
 use super::staged::{Flushed, Staged};
 use crate::error::DaemonError;
-use crate::state::{DaemonState, Entity, InternalState, Tables};
+use crate::state::{DaemonState, Entity, InternalState, TableEntity, Tables};
 use crate::stream::{EventScope, event_scope};
+use crate::transcript::Transcripts;
 
 /// The environment of every Tx that reached the S8 interlock in a writer.
 #[cfg(test)]
@@ -102,12 +103,17 @@ impl<'a> Tx<'a> {
         self.state
     }
 
-    pub fn get<T: Entity>(&self, key: &str) -> Option<&T> {
+    pub fn get<T: TableEntity>(&self, key: &str) -> Option<&T> {
         T::table(&self.state.tables).get(key)
     }
 
-    pub fn rows<T: Entity>(&self) -> &std::collections::BTreeMap<String, T> {
+    pub fn rows<T: TableEntity>(&self) -> &std::collections::BTreeMap<String, T> {
         T::table(&self.state.tables)
+    }
+
+    /// The transcript as this transaction sees it, its own rows included.
+    pub fn transcripts(&self) -> Transcripts<'_> {
+        Transcripts::new(self.state, self.sql)
     }
 
     pub fn put<T: Entity>(&mut self, value: T) {
@@ -128,14 +134,55 @@ impl<'a> Tx<'a> {
                 environment_id: self.env.to_owned(),
             })
         });
+        value.store(self, key);
+        let scope = event_scope(self.state, &event);
+        self.events.push((event, scope));
+    }
+
+    /// Removes a row; its deletion event keeps the scope of the row's last value.
+    pub fn remove<T: Entity>(&mut self, key: &str) -> Option<T> {
+        if self.fatal.is_some() {
+            return None;
+        }
+        let previous = T::stored(self, key)?;
+        let deleted = Change::Deleted(v1::Ref {
+            kind: T::KIND.to_owned(),
+            id: key.to_owned(),
+            revision: 0,
+            environment_id: self.env.to_owned(),
+        });
+        let last = previous.change();
+        let scope = event_scope(self.state, last.as_ref().unwrap_or(&deleted));
+        T::erase(self, key);
+        self.events.push((deleted, scope));
+        Some(previous)
+    }
+
+    /// Writes a row to the projection now and to `entities` at the commit; undone in memory on rollback.
+    pub(crate) fn store_in_table<T: TableEntity>(&mut self, key: String, value: T) {
         let body = value.encode_to_vec();
         let previous = T::table_mut(&mut self.state.tables).insert(key.clone(), value);
+        self.staged_write::<T>(key, Some(body), previous);
+    }
+
+    /// The removing counterpart of [`Self::store_in_table`].
+    pub(crate) fn erase_from_table<T: TableEntity>(&mut self, key: &str) {
+        if let Some(previous) = T::table_mut(&mut self.state.tables).remove(key) {
+            self.staged_write::<T>(key.to_owned(), None, Some(previous));
+        }
+    }
+
+    fn staged_write<T: TableEntity>(
+        &mut self,
+        key: String,
+        body: Option<Vec<u8>>,
+        previous: Option<T>,
+    ) {
         if T::KIND == v1::FileLock::KIND {
             self.file_lock_before
                 .entry(key.clone())
                 .or_insert_with(|| previous.as_ref().map(Message::encode_to_vec));
         }
-        let scope = event_scope(self.state, &event);
         let undo_key = key.clone();
         self.undo.push(Box::new(move |tables| {
             let table = T::table_mut(tables);
@@ -151,42 +198,8 @@ impl<'a> Tx<'a> {
         self.writes.push(RowWrite {
             kind: T::KIND,
             key,
-            body: Some(body),
+            body,
         });
-        self.events.push((event, scope));
-    }
-
-    /// Removes a row; its deletion event keeps the scope of the row's last value.
-    pub fn remove<T: Entity>(&mut self, key: &str) -> Option<T> {
-        if self.fatal.is_some() {
-            return None;
-        }
-        let deleted = Change::Deleted(v1::Ref {
-            kind: T::KIND.to_owned(),
-            id: key.to_owned(),
-            revision: 0,
-            environment_id: self.env.to_owned(),
-        });
-        let last = T::table(&self.state.tables).get(key)?.change();
-        let scope = event_scope(self.state, last.as_ref().unwrap_or(&deleted));
-        let previous = T::table_mut(&mut self.state.tables).remove(key)?;
-        if T::KIND == v1::FileLock::KIND {
-            self.file_lock_before
-                .entry(key.to_owned())
-                .or_insert_with(|| Some(previous.encode_to_vec()));
-        }
-        let restore = previous.clone();
-        let undo_key = key.to_owned();
-        self.undo.push(Box::new(move |tables| {
-            T::table_mut(tables).insert(undo_key, restore);
-        }));
-        self.writes.push(RowWrite {
-            kind: T::KIND,
-            key: key.to_owned(),
-            body: None,
-        });
-        self.events.push((deleted, scope));
-        Some(previous)
     }
 
     pub fn internal(&mut self) -> &mut InternalState {

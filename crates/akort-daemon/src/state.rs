@@ -9,6 +9,7 @@ use akort_proto::v1::event::Change;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::DaemonError;
+use crate::storage::Tx;
 
 pub mod transcript_index;
 
@@ -333,8 +334,6 @@ impl<T> TableMut<'_, T> {
 pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
     const KIND: &'static str;
     fn key(&self) -> String;
-    fn table(tables: &Tables) -> &BTreeMap<String, Self>;
-    fn table_mut(tables: &mut Tables) -> TableMut<'_, Self>;
     fn change(&self) -> Option<Change> {
         None
     }
@@ -342,6 +341,16 @@ pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
     fn admit(&self) -> Result<(), String> {
         Ok(())
     }
+    /// The row `tx` would replace or remove.
+    fn stored(tx: &mut Tx<'_>, key: &str) -> Option<Self>;
+    fn store(self, tx: &mut Tx<'_>, key: String);
+    fn erase(tx: &mut Tx<'_>, key: &str);
+}
+
+/// An [`Entity`] whose rows are served from a table of the in-memory projection.
+pub trait TableEntity: Entity {
+    fn table(tables: &Tables) -> &BTreeMap<String, Self>;
+    fn table_mut(tables: &mut Tables) -> TableMut<'_, Self>;
 }
 
 pub fn ref_id(value: &Option<v1::Ref>) -> String {
@@ -384,11 +393,14 @@ macro_rules! tables {
                     let $v = self;
                     $key
                 }
-                fn table(tables: &Tables) -> &BTreeMap<String, Self> {
-                    &tables.$field
+                fn stored(tx: &mut Tx<'_>, key: &str) -> Option<Self> {
+                    tx.get::<Self>(key).cloned()
                 }
-                fn table_mut(tables: &mut Tables) -> TableMut<'_, Self> {
-                    table_mut_expr!(tables, $field $(, $store)?)
+                fn store(self, tx: &mut Tx<'_>, key: String) {
+                    tx.store_in_table(key, self);
+                }
+                fn erase(tx: &mut Tx<'_>, key: &str) {
+                    tx.erase_from_table::<Self>(key);
                 }
                 $(fn change(&self) -> Option<Change> {
                     Some(Change::$variant(self.clone()))
@@ -396,6 +408,15 @@ macro_rules! tables {
                 $(fn admit(&self) -> Result<(), String> {
                     $admit(self)
                 })?
+            }
+
+            impl TableEntity for $ty {
+                fn table(tables: &Tables) -> &BTreeMap<String, Self> {
+                    &tables.$field
+                }
+                fn table_mut(tables: &mut Tables) -> TableMut<'_, Self> {
+                    table_mut_expr!(tables, $field $(, $store)?)
+                }
             }
         )*
 
@@ -1227,11 +1248,11 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    pub fn get<T: Entity>(&self, key: &str) -> Option<&T> {
+    pub fn get<T: TableEntity>(&self, key: &str) -> Option<&T> {
         T::table(&self.tables).get(key)
     }
 
-    pub fn rows<T: Entity>(&self) -> &BTreeMap<String, T> {
+    pub fn rows<T: TableEntity>(&self) -> &BTreeMap<String, T> {
         T::table(&self.tables)
     }
 

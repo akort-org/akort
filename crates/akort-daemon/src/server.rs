@@ -22,7 +22,7 @@ use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
 use crate::mesh::policy::{self, Rpc, Verdict};
 use crate::mesh::transport::MeshConnectInfo;
 use crate::mesh::{self, ConnCtx};
-use crate::state::{DaemonState, Entity, ref_id};
+use crate::state::{DaemonState, TableEntity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
 mod transcript_page;
@@ -161,7 +161,7 @@ impl AkortService {
     }
 }
 
-fn all<T: Entity>(state: &DaemonState) -> Vec<(String, &T)> {
+fn all<T: TableEntity>(state: &DaemonState) -> Vec<(String, &T)> {
     state
         .rows::<T>()
         .iter()
@@ -169,7 +169,7 @@ fn all<T: Entity>(state: &DaemonState) -> Vec<(String, &T)> {
         .collect()
 }
 
-fn by<T: Entity>(state: &DaemonState, keep: impl Fn(&T) -> bool) -> Vec<(String, &T)> {
+fn by<T: TableEntity>(state: &DaemonState, keep: impl Fn(&T) -> bool) -> Vec<(String, &T)> {
     state
         .rows::<T>()
         .iter()

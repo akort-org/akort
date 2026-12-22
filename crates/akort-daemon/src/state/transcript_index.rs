@@ -5,8 +5,7 @@ use std::ops::{Bound, Deref};
 
 use akort_proto::v1;
 
-/// `(ordinal, id)`: a row's position within its thread.
-pub type ThreadKey = (u64, String);
+pub use crate::transcript::ThreadKey;
 
 /// Transcript rows with an eagerly maintained per-thread order; reads go through `Deref`, writes only through `insert` and `remove`.
 #[derive(Debug, Default, Clone)]
@@ -66,6 +65,14 @@ impl IndexedTranscriptTable {
 
     pub fn thread_len(&self, thread_id: &str) -> usize {
         self.by_thread.get(thread_id).map_or(0, BTreeSet::len)
+    }
+
+    pub(crate) fn threads(&self) -> &BTreeMap<String, BTreeSet<ThreadKey>> {
+        &self.by_thread
+    }
+
+    pub(crate) fn thread_keys(&self, thread_id: &str) -> Option<&BTreeSet<ThreadKey>> {
+        self.by_thread.get(thread_id)
     }
 
     /// The thread's rows in `(ordinal, id)` order.

@@ -32,6 +32,7 @@ pub mod state;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
+pub mod transcript;
 #[cfg(test)]
 mod transcript_scale_tests;
 mod transcript_work;

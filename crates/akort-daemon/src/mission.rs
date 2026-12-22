@@ -5104,7 +5104,7 @@ fn unarchived_key(archive_id: &str, key: &str) -> Option<String> {
     key.strip_prefix(&prefix).map(str::to_owned)
 }
 
-fn rekey_rows<T: crate::state::Entity>(
+fn rekey_rows<T: crate::state::TableEntity>(
     tx: &mut Tx,
     from: &str,
     to: &str,
