@@ -414,7 +414,6 @@ fn hand_off(tx: &mut Tx) -> Result<(), Rejection> {
 }
 
 #[tokio::test]
-#[ignore = "needs hooks::carry_attestation from lane L4; remove at fan-in"]
 async fn daemon_handoff_carries_current_evidence_forward() {
     assert!(attestation_is_current_after(false, hand_off).await);
 }
