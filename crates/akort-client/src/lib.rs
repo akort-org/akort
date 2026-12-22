@@ -15,6 +15,7 @@ pub mod shadow;
 pub mod staging;
 mod store;
 mod sync;
+pub mod transcripts;
 mod transport;
 
 #[cfg(feature = "test-support")]
@@ -63,5 +64,9 @@ pub use sync::{
     MAX_TRANSCRIPT_ATTACHMENTS_BYTES, SyncAction, decode_attachment_proto,
     decode_transcript_attachments, estimate_attachment_bytes, subscribe_request_digest,
     subscribe_scope_digest, validate_transcript_attachments,
+};
+pub use transcripts::{
+    LoadOlder, OlderState, ThreadSummaries, ThreadSummary, ThreadWindow, TranscriptChunk,
+    Transcripts, WindowDiff,
 };
 pub use transport::{BackendMode, ConnectedClient, RelayTls, connect, connect_with_auth};
