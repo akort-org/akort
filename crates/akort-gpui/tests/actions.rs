@@ -400,7 +400,7 @@ fn agent_menu_has_ten_actions_with_switch_model_and_destructive_ones_isolated_la
 fn akort_assets_load_all_icons_and_reject_unknown_paths() {
     let assets = AkortAssets;
     let listed = assets.list("icons/").expect("list icons");
-    assert_eq!(listed.len(), 106);
+    assert_eq!(listed.len(), 107);
     for path in &listed {
         let bytes = assets
             .load(path)
