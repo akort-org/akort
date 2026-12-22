@@ -84,11 +84,23 @@ impl Inner {
             cursor,
         };
         state.cursors.note(interest_id, mark);
+        self.ensure_flusher(state);
+    }
+
+    fn ensure_flusher(self: &Arc<Self>, state: &mut State) {
         if !std::mem::replace(&mut state.cursors.is_flusher_running, true) {
             tokio::spawn(run_flusher(
                 Arc::downgrade(self),
                 self.flush_cursors_now.clone(),
             ));
+        }
+    }
+
+    /// Takes up the marks a closed store could not save; call after the link is marked open again.
+    pub(super) fn resume_cursors(self: &Arc<Self>) {
+        let mut state = self.state.lock();
+        if !state.cursors.is_empty() {
+            self.ensure_flusher(&mut state);
         }
     }
 
@@ -137,8 +149,9 @@ impl Inner {
 
     /// Ends the flusher once nothing waits, or when a closed store cannot save what does.
     fn stop_flusher(&self, has_failed: bool) -> bool {
-        let is_closed = self.link.lock().closed;
         let mut state = self.state.lock();
+        // Read under the state lock: a store reopened after this finds the flusher stopped and restarts it.
+        let is_closed = self.link.lock().closed;
         let stops = state.cursors.is_empty() || (has_failed && is_closed);
         state.cursors.is_flusher_running = !stops;
         stops

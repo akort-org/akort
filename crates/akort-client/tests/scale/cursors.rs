@@ -192,6 +192,25 @@ async fn a_lost_connection_and_a_close_save_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_cursor_a_closed_store_could_not_save_is_saved_after_it_reopens() {
+    let storage = TestStorage::new();
+    let (hooked, store) = settled(&storage).await;
+    storage.refuse_next(Write::Cursors);
+    apply(&hooked, &store, 1..=3).await;
+    store.close();
+    storage
+        .wait_for(|steps| steps.contains(&Step::Refused(Write::Cursors)))
+        .await;
+    tokio::time::sleep(WINDOW * 4).await;
+    assert_eq!(storage.state().cursors["environment"].cursor, 0);
+    store.start();
+    storage
+        .wait_for(|steps| steps.contains(&Step::Saved(saved(3))))
+        .await;
+    store.close();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cursor_saved_after_its_generation_ended_is_not_acknowledged() {
     let storage = TestStorage::new();
     let (hooked, store) = settled(&storage).await;

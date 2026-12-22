@@ -494,6 +494,8 @@ pub struct InterestTable {
     epoch: Option<String>,
     budget: usize,
     interests: BTreeMap<String, Interest>,
+    /// Highest generation any closed interest had; a reopened one starts above it, so late work never matches.
+    closed_generation: u64,
     dropped_retired: u64,
 }
 
@@ -504,6 +506,7 @@ impl InterestTable {
             epoch: None,
             budget: DEFAULT_BUFFER_BUDGET,
             interests: BTreeMap::new(),
+            closed_generation: 0,
             dropped_retired: 0,
         }
     }
@@ -577,7 +580,8 @@ impl InterestTable {
         let generation = self
             .interests
             .get(&spec.interest_id)
-            .map_or(1, |i| i.generation + 1);
+            .map_or(self.closed_generation, |i| i.generation)
+            + 1;
         let interest = Interest {
             spec,
             generation,
@@ -594,10 +598,12 @@ impl InterestTable {
     }
 
     pub fn close(&mut self, interest_id: &str) -> Option<v1::ClientFrame> {
-        self.interests.remove(interest_id).map(|i| v1::ClientFrame {
+        let closed = self.interests.remove(interest_id)?;
+        self.closed_generation = self.closed_generation.max(closed.generation);
+        Some(v1::ClientFrame {
             frame: Some(ClientFrameKind::Close(v1::Close {
-                interest_id: i.spec.interest_id,
-                generation: i.generation,
+                interest_id: closed.spec.interest_id,
+                generation: closed.generation,
             })),
         })
     }
@@ -1082,6 +1088,24 @@ mod tests {
                 environment_id: "env-a".into(),
             }),
         }
+    }
+
+    #[test]
+    fn a_reopened_interest_never_reuses_the_generation_of_the_closed_one() {
+        let spec = InterestSpec {
+            interest_id: "A".into(),
+            collection: Collection::All,
+            target: v1::Target::default(),
+            filter: String::new(),
+            page_size: 0,
+        };
+        let mut t = InterestTable::new("env-a");
+        t.subscribe(spec.clone());
+        let retired = t.generation("A").unwrap();
+        t.close("A");
+        t.subscribe(spec);
+        assert!(!t.is_current("A", retired));
+        assert!(t.generation("A").unwrap() > retired);
     }
 
     #[test]

@@ -4247,12 +4247,14 @@ impl AkortStore {
 
     /// Starts the per-environment transport supervisor; reconnects with jittered capped backoff.
     pub fn start(&self) {
-        {
+        let is_supervised = {
             let mut link = self.inner.link.lock();
             link.closed = false;
-            if std::mem::replace(&mut link.supervising, true) {
-                return;
-            }
+            std::mem::replace(&mut link.supervising, true)
+        };
+        self.inner.resume_cursors();
+        if is_supervised {
+            return;
         }
         let weak = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
