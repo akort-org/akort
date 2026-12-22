@@ -33,11 +33,11 @@ impl Page {
         }
     }
 
-    fn first(&self) -> Option<Key> {
+    pub(crate) fn first(&self) -> Option<Key> {
         self.rows.first().map(key)
     }
 
-    fn last(&self) -> Option<Key> {
+    pub(crate) fn last(&self) -> Option<Key> {
         self.rows.last().map(key)
     }
 }
@@ -46,13 +46,13 @@ fn key((id, item): &IdRow) -> Key {
     (item.ordinal, Arc::clone(id))
 }
 
-/// What taking in the newest page did to a window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NewestMerge {
-    /// Rows the page no longer has.
+/// What taking in a page did to a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Merged {
+    /// Rows in the page's range that the host no longer has.
     pub(crate) removed: usize,
-    /// The window starts at another row than before, or is known to start at the first message.
-    pub(crate) edge_moved: bool,
+    /// Rows that now stand before the row that was the oldest.
+    pub(crate) added_before: usize,
 }
 
 /// Where a row that is not loaded belongs.
@@ -100,44 +100,72 @@ impl ThreadWindow {
 
     /// Takes in the newest page: it decides which rows exist in its range, and later rows stay.
     ///
-    /// The page must meet the window or start at the first message.
-    pub(crate) fn merge_newest(&mut self, page: Page) -> NewestMerge {
-        let (first, last) = (page.first(), page.last());
-        let edge = self.oldest();
+    /// The page must meet the window or start at the first message. An older page in flight goes on
+    /// unless this one reaches further back than the window did.
+    pub(crate) fn merge_newest(&mut self, page: Page) -> Merged {
+        let last = page.last();
         let was_provisional = self.is_provisional();
-        let gone = self.missing_from(&page);
-        if !gone.is_empty() {
-            self.remove_all(gone.iter().map(|id| id.as_str()));
-        }
-        self.install(page.rows);
+        let (merged, reaches_edge) = self.merge_rows(&page);
 
-        let page_is_edge = match (&first, self.oldest_key()) {
-            (Some((ordinal, id)), Some(oldest)) => (*ordinal, id.as_str()) <= oldest,
-            _ => true,
-        };
         let loaded = last.map_or(self.len(), |(ordinal, id)| {
             self.search((ordinal, &id))
                 .map_or_else(|at| at, |at| at + 1)
         });
         let all_loaded = page.total.is_some_and(|total| loaded as u64 >= total);
-        let is_known_short = page_is_edge || was_provisional || page.total.is_some();
+        let is_known_short = reaches_edge || was_provisional || page.total.is_some();
         let has_more = page.has_more && !all_loaded && (is_known_short || self.older.has_more);
-        let held = std::mem::take(&mut self.older);
-        let is_same_edge = has_more && edge == self.oldest();
-        let page_token = if page_is_edge {
-            page.token
-        } else {
-            held.page_token.or(page.token)
-        };
-        self.older = OlderState {
-            has_more,
-            loading: held.loading && is_same_edge,
-            error: held.error.filter(|_| is_same_edge),
-            page_token: page_token.filter(|_| has_more),
-        };
-        NewestMerge {
+        if merged.added_before > 0 || !has_more {
+            self.older = OlderState::default();
+        }
+        self.older.has_more = has_more;
+        if has_more && reaches_edge {
+            // A page asked for with another scope brings no token; the held one still names this row.
+            let held = self.older.page_token.take();
+            self.older.page_token = page.token.or(held);
+        }
+        merged
+    }
+
+    /// Takes in a page of older rows; one that only covers loaded rows checks them against the host.
+    pub(crate) fn merge_older(&mut self, page: Page) -> Merged {
+        let (merged, reaches_edge) = self.merge_rows(&page);
+        if reaches_edge || !page.has_more {
+            self.older.has_more = page.has_more;
+            self.older.page_token = page.token;
+        }
+        merged
+    }
+
+    /// Makes the page's range equal to the page; also tells whether the window now starts with the page.
+    fn merge_rows(&mut self, page: &Page) -> (Merged, bool) {
+        let edge = self.oldest();
+        let gone = self.missing_from(page);
+        if !gone.is_empty() {
+            self.remove_all(gone.iter().map(|id| id.as_str()));
+        }
+        self.install(page.rows.iter().cloned());
+        let merged = Merged {
             removed: gone.len(),
-            edge_moved: !is_same_edge,
+            added_before: edge.map_or(self.len(), |(ordinal, id)| self.rows_before((ordinal, &id))),
+        };
+        // A page without a usable row says nothing about where loaded rows start.
+        let reaches_edge = match page.first() {
+            Some(first) => self.oldest() == Some(first),
+            None => self.is_empty(),
+        };
+        (merged, reaches_edge)
+    }
+
+    /// How many rows stand before this place in the window.
+    pub(crate) fn rows_before(&self, place: (u64, &str)) -> usize {
+        self.search(place).unwrap_or_else(|at| at)
+    }
+
+    /// Makes this another run than the one an older page in flight was asked for, which ends that load.
+    pub(crate) fn supersede(&mut self, generation: u64) {
+        self.older.end_load();
+        if !self.is_provisional() {
+            self.coverage.generation = generation;
         }
     }
 
@@ -149,30 +177,6 @@ impl ThreadWindow {
             page_token: page.token,
             ..OlderState::default()
         };
-    }
-
-    /// Puts the page's older rows in front and returns how many; rows already covered stay as they are.
-    pub(crate) fn merge_older(&mut self, page: Page) -> usize {
-        let edge = self.oldest();
-        let page_is_edge = match (page.first(), &edge) {
-            (Some(first), Some(edge)) => first <= *edge,
-            _ => true,
-        };
-        let older: Vec<IdRow> = page
-            .rows
-            .into_iter()
-            .filter(|row| edge.as_ref().is_none_or(|edge| key(row) < *edge))
-            .filter(|(id, _)| self.get(id).is_none())
-            .collect();
-        let added = older.len();
-        if added > 0 {
-            self.install(older);
-        }
-        if page_is_edge || !page.has_more {
-            self.older.has_more = page.has_more;
-            self.older.page_token = page.token;
-        }
-        added
     }
 
     fn oldest(&self) -> Option<Key> {

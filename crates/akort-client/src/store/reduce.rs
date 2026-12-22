@@ -207,11 +207,16 @@ impl State {
             return;
         }
         // A refused row is counted and marked stale on the view; the stream keeps applying.
-        if self
-            .view
-            .apply_change_with_seen(change, &mut self.seen)
-            .is_ok()
-        {
+        let applied = match change {
+            Change::TranscriptItem(item) => self.apply_transcript_row(item),
+            change => {
+                if let Change::Deleted(r) = &change {
+                    self.note_deleted_row(r);
+                }
+                self.view.apply_change_with_seen(change, &mut self.seen)
+            }
+        };
+        if applied.is_ok() {
             if let Some((request_id, item_id)) = request_row {
                 self.view.note_request_row(&request_id, &item_id);
             }

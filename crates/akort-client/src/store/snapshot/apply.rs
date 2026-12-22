@@ -69,7 +69,9 @@ impl StoreSnapshot {
                 let (id, rev) = (rid(&q.r#ref).to_owned(), rrev(&q.r#ref));
                 upsert(&mut self.queue, &id, rev, q, |x| rrev(&x.r#ref));
             }
-            Change::TranscriptItem(t) => self.apply_transcript_item(t)?,
+            Change::TranscriptItem(t) => {
+                self.apply_transcript_item(t)?;
+            }
             Change::OwnerRequest(r) => {
                 let checked = check_owner_request(&r);
                 if checked.is_err() {

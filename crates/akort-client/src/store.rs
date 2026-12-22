@@ -20,6 +20,7 @@ mod hot_tail;
 mod limits;
 mod listing;
 mod load;
+mod page_reads;
 mod publish;
 mod reduce;
 mod request_rows;
@@ -45,6 +46,7 @@ pub use types::*;
 use cursor_flush::CursorLedger;
 use hot_tail::PinnedThreads;
 use listing::ShortLists;
+use page_reads::PageReads;
 use scheduled::ScheduledTasksWatermark;
 use state_cell::StateCell;
 use stream::Uplink;
@@ -163,6 +165,7 @@ struct State {
     project_sync: crate::project_sync::ProjectSyncState,
     in_flight_project_reads: usize,
     short_lists: ShortLists,
+    page_reads: PageReads,
 }
 
 struct Inner {

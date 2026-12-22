@@ -153,11 +153,6 @@ impl ThreadWindow {
         Some(self.at(self.locate_key((ordinal, id))))
     }
 
-    pub(crate) fn get(&self, id: &str) -> Option<&Arc<TranscriptItem>> {
-        let (_, row) = self.at(self.locate(id)?);
-        Some(row)
-    }
-
     pub(crate) fn oldest_key(&self) -> Option<(u64, &str)> {
         self.chunks.first()?.keys().first().map(RowKey::sort)
     }

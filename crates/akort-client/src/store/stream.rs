@@ -112,7 +112,7 @@ impl Inner {
             let mut has_events = false;
             if let Some(epoch) = state.table.epoch().map(str::to_owned) {
                 state.scheduled_tasks_watermark.observe_epoch(&epoch);
-                state.sync_transcript_epoch();
+                has_events |= state.follow_epoch();
             }
             for frame in frames {
                 for action in state.table.on_frame(frame) {

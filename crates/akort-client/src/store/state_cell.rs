@@ -15,9 +15,12 @@ use std::sync::Arc;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use tokio::sync::watch;
 
+use super::history::OlderCall;
 use super::stream::Uplink;
+use super::transcript_tail::whole_thread;
 use super::{State, StoreSnapshot};
 use crate::sync::{InterestPhase, InterestSpec, InterestStatus};
+use crate::transcripts::ReadId;
 use crate::v1;
 
 #[cfg(test)]
@@ -29,26 +32,40 @@ pub(super) enum Operation {
     OpenInterest(InterestSpec),
     CloseInterest(String),
     SetDraft { thread_id: String, text: String },
+    BeginOlder(OlderCall),
+    EndOlder { thread_id: String, load: ReadId },
+}
+
+/// What applying an operation did.
+struct Applied {
+    frame: Option<v1::ClientFrame>,
+    /// `false` when a snapshot would show nothing new, so that a refused call wakes no observer.
+    is_visible: bool,
 }
 
 impl Operation {
-    fn apply(&self, state: &mut State) -> Option<v1::ClientFrame> {
+    fn apply(&self, state: &mut State) -> Applied {
+        let mut frame = None;
+        let mut is_visible = true;
         match self {
             Self::OpenInterest(spec) => {
+                let left = shown_thread(state, &spec.interest_id);
                 state.cursors.forget(&spec.interest_id);
-                Some(state.table.subscribe(spec.clone()))
+                frame = Some(state.table.subscribe(spec.clone()));
+                left.into_iter().for_each(|id| state.leave_thread(&id));
             }
             Self::CloseInterest(id) => {
-                let frame = state.table.close(id);
+                let left = shown_thread(state, id);
+                frame = state.table.close(id);
                 state.forget_lists_of(id);
                 state.cursors.forget(id);
-                frame
+                left.into_iter().for_each(|id| state.leave_thread(&id));
             }
-            Self::SetDraft { thread_id, text } => {
-                set_draft(&mut state.view, thread_id, text);
-                None
-            }
+            Self::SetDraft { thread_id, text } => set_draft(&mut state.view, thread_id, text),
+            Self::BeginOlder(call) => is_visible = call.begin(state),
+            Self::EndOlder { thread_id, load } => is_visible = state.end_older(thread_id, *load),
         }
+        Applied { frame, is_visible }
     }
 
     /// Shows this operation in a copy of the published view, with the lowest generation it can get.
@@ -83,8 +100,20 @@ impl Operation {
                 }
             }
             Self::SetDraft { thread_id, text } => set_draft(view, thread_id, text),
+            Self::BeginOlder(call) => {
+                let begun = view.begin_older(&call.thread_id, call.load);
+                tracing::trace!(thread_id = %call.thread_id, ?begun, "load of older messages waits for the state");
+            }
+            Self::EndOlder { thread_id, load } => {
+                view.end_older(thread_id, *load);
+            }
         }
     }
+}
+
+fn shown_thread(state: &State, interest_id: &str) -> Option<String> {
+    let spec = state.table.spec(interest_id)?;
+    whole_thread(spec).map(str::to_owned)
 }
 
 fn set_draft(view: &mut StoreSnapshot, thread_id: &str, text: &str) {
@@ -173,17 +202,24 @@ impl StateCell {
             if operations.is_empty() {
                 continue;
             }
+            let mut is_visible = false;
             for operation in &operations {
                 if let Operation::CloseInterest(id) = &**operation {
                     let closed = held.state.table.generation(id).unwrap_or(0);
                     let mut intake = self.intake.lock();
                     intake.closed_generation = intake.closed_generation.max(closed);
                 }
-                if let Some(frame) = operation.apply(&mut held.state) {
+                let applied = operation.apply(&mut held.state);
+                is_visible |= applied.is_visible;
+                if let Some(frame) = applied.frame {
                     self.uplink.queue(frame);
                 }
             }
-            self.publish(&mut held, operations.len());
+            if is_visible {
+                self.publish(&mut held, operations.len());
+            } else {
+                self.intake.lock().waiting.drain(..operations.len());
+            }
             drop(held);
             self.uplink.flush();
         }

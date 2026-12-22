@@ -35,6 +35,15 @@ fn serve(request: &v1::ListTranscriptRequest, total: u64) -> v1::ListTranscriptR
     let page = window.page.unwrap_or_default();
     let end = page.page_token.parse().unwrap_or(total + 1);
     let first = end.saturating_sub(page.page_size.into()).max(1);
+    let thread_id = window.target.and_then(|t| t.thread_id).unwrap_or_default();
+    let row = |ordinal| {
+        let mut row = row(ordinal);
+        if thread_id != THREAD {
+            row.thread_id = thread_id.clone();
+            row.r#ref.as_mut().expect("named").id = format!("{thread_id}-{ordinal}");
+        }
+        row
+    };
     v1::ListTranscriptResponse {
         rows: (first..end).rev().map(row).collect(),
         page: Some(v1::PageInfo {
@@ -218,7 +227,7 @@ async fn a_page_for_a_replaced_window_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_live_window_has_nothing_to_extend_until_a_page_confirms_it() {
+async fn a_live_window_pages_older_and_is_confirmed_by_it() {
     let (hooked, store) = opened(120, 40).await;
     let mut live = row(7);
     live.thread_id = "t-live".into();
@@ -228,8 +237,11 @@ async fn a_live_window_has_nothing_to_extend_until_a_page_confirms_it() {
     until(&store, |s| s.transcript.thread("t-live").is_some()).await;
     assert_eq!(
         within(store.load_older("t-live")).await,
-        Ok(LoadOlder::NotResident)
+        Ok(LoadOlder::Loaded { rows: 51 })
     );
+    let snapshot = store.snapshot();
+    let window = snapshot.transcript.thread("t-live").expect("resident");
+    assert!(!window.is_stale() && window.older().has_more);
     store.close();
 }
 

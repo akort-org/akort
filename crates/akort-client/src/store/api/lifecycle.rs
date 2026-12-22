@@ -8,6 +8,7 @@ use crate::command::Command;
 use crate::outbox::{DeviceScope, DeviceStorage, MemoryDeviceStorage};
 use crate::store::cursor_flush::CursorLedger;
 use crate::store::listing::ShortLists;
+use crate::store::page_reads::PageReads;
 use crate::store::scheduled::ScheduledTasksWatermark;
 use crate::store::state_cell::{Operation, StateCell};
 use crate::store::stream::{Uplink, supervise};
@@ -45,6 +46,7 @@ impl AkortStore {
             project_sync: crate::project_sync::ProjectSyncState::default(),
             in_flight_project_reads: 0,
             short_lists: ShortLists::default(),
+            page_reads: PageReads::default(),
         };
         let uplink = Arc::new(Uplink::default());
         Self {

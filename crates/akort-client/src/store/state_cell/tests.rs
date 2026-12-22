@@ -122,6 +122,45 @@ fn calls_return_while_the_state_is_held_and_apply_in_order_afterwards() {
 }
 
 #[test]
+fn a_load_of_older_messages_shows_and_ends_while_the_state_is_held() {
+    let store = shadow_store();
+    let is_loading = |store: &AkortStore| {
+        let snapshot = store.snapshot();
+        let window = snapshot.transcript.thread("thread").expect("resident");
+        window.older().loading
+    };
+    {
+        let mut state = store.inner.state.lock();
+        let older = v1::PageInfo {
+            has_more: true,
+            next_page_token: "before".into(),
+            ..Default::default()
+        };
+        state.install_newest_page("thread", Vec::new(), Some(older));
+        store.inner.publish(&mut state);
+    }
+    let before = *store.changes().borrow();
+    let held = store.inner.state.lock();
+    let (done, load) = std_mpsc::channel();
+    returns(&store, move |store| {
+        done.send(store.load_older("thread")).ok();
+    });
+    assert!(is_loading(&store));
+    returns(&store, |store| drop(store.load_older("thread")));
+    assert!(is_loading(&store), "a refused call ends no load");
+    drop(held);
+    assert_eq!(*store.changes().borrow(), before + 1);
+    assert!(is_loading(&store));
+
+    let held = store.inner.state.lock();
+    returns(&store, move |_| drop(load.recv()));
+    assert!(!is_loading(&store));
+    drop(held);
+    assert!(!is_loading(&store));
+    assert_eq!(*store.changes().borrow(), before + 2);
+}
+
+#[test]
 fn a_reopened_interest_reads_as_reopened_before_it_is_applied() {
     let store = shadow_store();
     for _ in 0..3 {

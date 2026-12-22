@@ -97,6 +97,7 @@ fn trimming_forgets_the_older_page_it_cut_off() {
         loading: true,
         error: Some("offline".to_owned()),
         page_token: Some(PageToken("next".to_owned())),
+        ..OlderState::default()
     };
     assert_eq!(window.trim_front_to(100), 0);
     assert!(window.older().loading, "nothing was cut");

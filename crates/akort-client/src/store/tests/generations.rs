@@ -30,6 +30,7 @@ fn an_older_roi_response_never_overwrites_a_newer_one() {
         project_sync: crate::project_sync::ProjectSyncState::default(),
         in_flight_project_reads: 0,
         short_lists: ShortLists::default(),
+        page_reads: Default::default(),
     };
     let summary = |cost| v1::MissionRoiSummary {
         observed_cost_micros: cost,
@@ -67,6 +68,7 @@ fn refresh_generations_drop_older_responses_per_key() {
         project_sync: crate::project_sync::ProjectSyncState::default(),
         in_flight_project_reads: 0,
         short_lists: ShortLists::default(),
+        page_reads: Default::default(),
     };
     let older = state.begin_refresh();
     let newer = state.begin_refresh();

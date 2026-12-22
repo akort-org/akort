@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use super::bounded::{admit_rows, rid, rrev, upsert};
 use super::listing::{ListReport, ListSource};
+use super::page_reads::PageRead;
 use super::reduce::ProjectReadGuard;
 use super::scheduled::{ScheduledTasksFilter, covers_scheduled_tasks};
-use super::transcript_tail::TranscriptTail;
+use super::transcript_tail::{TranscriptTail, whole_thread};
 use super::{Inner, PagedList, State};
 use crate::sync::{Collection, SyncAction};
 use crate::v1::event::Change;
@@ -83,11 +84,12 @@ impl Inner {
         let Some(spec) = self.state.lock().table.spec(&interest_id).cloned() else {
             return;
         };
-        let (epoch, generation_fetch) = {
+        let (epoch, generation_fetch, page_read) = {
             let mut state = self.state.lock();
             (
                 state.table.epoch().map(str::to_owned),
                 state.begin_refresh(),
+                whole_thread(&spec).map(|id| PageRead::begin(&self, &mut state, id)),
             )
         };
         let t = &spec.target;
@@ -128,11 +130,23 @@ impl Inner {
                 return;
             }
             let (rows, at) = loaded;
+            if let Some(ended) = epoch.as_deref()
+                && page_read.is_some()
+                && at.as_ref().is_some_and(|at| at.stream_epoch == ended)
+                && state.table.epoch() != Some(ended)
+            {
+                tracing::warn!(interest = %interest_id, %ended, "newest page is from an ended stream epoch; loading again");
+                if let Some(frame) = state.table.rebase(&interest_id) {
+                    state.send(frame);
+                }
+                return;
+            }
             if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
                 state.table.observe_epoch(&ep);
                 state.scheduled_tasks_watermark.observe_epoch(&ep);
                 state.project_sync.observe_epoch(&ep);
             }
+            state.follow_epoch();
             let Some(SyncAction::Apply { cursor, events, .. }) =
                 state.table.snapshot_installed(&interest_id, generation)
             else {
@@ -384,6 +398,9 @@ impl Inner {
             }
             for event in events {
                 state.apply_event_at(event, cursor);
+            }
+            if let Some(read) = page_read {
+                read.finish(&mut state);
             }
             if let Some(scope) = covers_scheduled_tasks(&spec) {
                 state
