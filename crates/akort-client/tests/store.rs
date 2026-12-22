@@ -677,6 +677,7 @@ mod wave4 {
     #[derive(Default)]
     struct MockResponses {
         list_account_sources: Option<Result<v1::ListAccountSourcesResponse, ClientError>>,
+        list_policies: Option<Result<v1::ListPoliciesResponse, ClientError>>,
         list_imports: Option<Result<v1::ListImportsResponse, ClientError>>,
         list_import_items: Option<Result<v1::ListImportItemsResponse, ClientError>>,
         list_review_guide: Option<Result<v1::ListReviewGuideResponse, ClientError>>,
@@ -1205,7 +1206,7 @@ mod wave4 {
             watch_pr(WatchPrRequest) -> Receipt; reply(ReplyRequest) -> Receipt; resolve_thread(ResolveThreadRequest) -> Receipt; approve_pr(ApprovePrRequest) -> Receipt;
             withdraw_merge(WithdrawMergeRequest) -> Receipt; list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse; list_models(ListModelsRequest) -> ListModelsResponse; list_pools(ListPoolsRequest) -> ListPoolsResponse;
             list_accounts(ListAccountsRequest) -> ListAccountsResponse; list_pins(ListPinsRequest) -> ListPinsResponse; list_quotas(ListQuotasRequest) -> ListQuotasResponse; list_usage(ListUsageRequest) -> ListUsageResponse;
-            get_mission_roi_summary(Target) -> MissionRoiSummary; list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse; list_policies(ListPoliciesRequest) -> ListPoliciesResponse; list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;
+            get_mission_roi_summary(Target) -> MissionRoiSummary; list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse; list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;
             list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse; list_roles(ListRolesRequest) -> ListRolesResponse; list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse; register_harness(RegisterHarnessRequest) -> Receipt;
             discover_models(DiscoverModelsRequest) -> Receipt; connect_account(ConnectAccountRequest) -> Receipt; set_fallback_policy(SetFallbackPolicyRequest) -> Receipt; failback(FailbackRequest) -> Receipt;
             update_role(UpdateRoleRequest) -> Receipt; set_mcp_server(SetMcpServerRequest) -> Receipt; set_account_status(SetAccountStatusRequest) -> Receipt; set_agent_route(SetAgentRouteRequest) -> Receipt;
@@ -1265,6 +1266,7 @@ mod wave4 {
 
         mock_paged_methods! {
             list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+            list_policies(ListPoliciesRequest) -> ListPoliciesResponse;
             list_imports(ListImportsRequest) -> ListImportsResponse;
             list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
             list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
@@ -3149,6 +3151,56 @@ mod wave4 {
         for method in ["list_account_sources", "list_imports", "list_tab_bindings"] {
             assert_eq!(state.call_count(method), 6, "{method} refresh pages");
         }
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn a_policy_refresh_reads_every_page_and_never_goes_back_a_revision() {
+        let policy = |id: usize, revision: u64| v1::FallbackPolicy {
+            r#ref: Some(v1::Ref {
+                kind: "policy".into(),
+                id: format!("policy-{id}"),
+                revision,
+                ..Default::default()
+            }),
+            scope: Some(v1::fallback_policy::Scope::RoleKey(format!("role-{id}"))),
+            ..Default::default()
+        };
+        let listed = |revision: u64| {
+            Some(Ok(v1::ListPoliciesResponse {
+                rows: (0..5).map(|id| policy(id, revision)).collect(),
+                ..Default::default()
+            }))
+        };
+        let (client, state) = mock_with_state();
+        state.page_size.store(2, Ordering::SeqCst);
+        let store = AkortStore::new(client, scope());
+
+        state.responses.lock().list_policies = listed(1);
+        let release = state.hold_read("list_policies");
+        let older = tokio::spawn({
+            let store = store.clone();
+            async move { store.refresh_policies().await }
+        });
+        state.wait_for_calls("list_policies", 1).await;
+
+        state.responses.lock().list_policies = listed(2);
+        let newer = store.refresh_policies().await.unwrap();
+        assert_eq!((newer.rows.len(), newer.complete), (5, true));
+        assert_eq!(store.snapshot().policies["policy-4"], policy(4, 2));
+
+        state.responses.lock().list_policies = listed(1);
+        release.send(()).unwrap();
+        older.await.unwrap().unwrap();
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.policies.len(), 5);
+        assert!(
+            snapshot
+                .policies
+                .values()
+                .all(|p| p.r#ref.as_ref().is_some_and(|r| r.revision == 2)),
+            "a late older reply is ignored"
+        );
         store.close();
     }
 
