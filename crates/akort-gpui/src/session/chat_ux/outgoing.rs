@@ -3,10 +3,10 @@
 use akort_client::{StoreSnapshot, v1::MessageCitation};
 use gpui::{App, Context};
 
-use super::super::DesktopSession;
+use super::super::{DesktopSession, drafts::join_drafts};
 use super::settlement::is_accepted;
 use super::submission::{ComposerSubmission, is_awaiting_reply};
-use super::turns::LiveInterest;
+use super::turns::{LiveInterest, ThreadTurns, is_stale};
 use crate::v1;
 use crate::views::agent_chat::{self, StagedComposerAttachment, citations};
 use crate::views::coordinator;
@@ -231,10 +231,7 @@ impl DesktopSession {
                 message.stage = Stage::Accepted(Accepted::new(receipt.clone(), snapshot));
                 is_changed = true;
             }
-            let is_kept = is_waiting_for_its_row(snapshot, message, |accepted| {
-                let live = turns.live_interests(snapshot, &message.thread_id);
-                live.iter().any(|interest| accepted.is_covered_by(interest))
-            });
+            let is_kept = is_waiting_for_its_row(snapshot, message, turns);
             is_changed |= !is_kept;
             is_kept
         });
@@ -309,10 +306,8 @@ impl DesktopSession {
         let current = self.thread_draft(thread_id);
         let text = if current.trim().is_empty() {
             message.draft
-        } else if message.body.is_empty() {
-            current
         } else {
-            format!("{}\n\n{}", current.trim_end(), message.body)
+            join_drafts(current, message.body)
         };
         self.set_thread_draft(thread_id, text, cx);
         restore_citations(thread_id, message.citations, cx);
@@ -324,7 +319,7 @@ impl DesktopSession {
 fn is_waiting_for_its_row(
     snapshot: &StoreSnapshot,
     message: &OutgoingMessage,
-    is_covered: impl FnOnce(&Accepted) -> bool,
+    turns: &ThreadTurns,
 ) -> bool {
     let Some(row) = host_row_for(snapshot, message) else {
         return true;
@@ -332,11 +327,18 @@ fn is_waiting_for_its_row(
     if row.is_loaded(snapshot) {
         return false;
     }
+    let thread_id = &message.thread_id;
+    let is_covered = |live: Vec<LiveInterest>| {
+        matches!(&message.stage, Stage::Accepted(accepted)
+            if live.iter().any(|interest| accepted.is_covered_by(interest)))
+    };
+    // Waits end: stale at the thread's refresh or eviction; `Transcript` and `Queue` once that stream passes the receipt, even if the item is already gone; with no such interest open, when the next chat on the thread has loaded.
     let is_missing = match row {
-        HostRow::Seen(_) | HostRow::Unshown(_) => true,
-        HostRow::Transcript(_) | HostRow::Queue(_) => {
-            matches!(&message.stage, Stage::Accepted(accepted) if is_covered(accepted))
-        }
+        HostRow::Unshown(_) => true,
+        _ if is_stale(snapshot, thread_id) => false,
+        HostRow::Seen(_) => true,
+        HostRow::Transcript(_) => is_covered(turns.live_transcripts(snapshot, thread_id)),
+        HostRow::Queue(_) => is_covered(turns.live_queues(snapshot, thread_id)),
     };
     if is_missing {
         tracing::warn!(

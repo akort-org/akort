@@ -4,8 +4,9 @@ use gpui::Context;
 
 use super::{
     AgentTarget, COORDINATOR_TRANSCRIPT, DesktopSession, ManagementView, PanelTab, SettingsTab,
-    close_coordinator_thread_interests, close_inline_interest_pair,
-    open_coordinator_thread_interests, open_inline_interest_pair, open_mission_tree_interest,
+    close_coordinator_thread_interests, close_inline_interest_pair, drafts::join_drafts,
+    interests::COORDINATOR_QUEUE, open_coordinator_thread_interests, open_inline_interest_pair,
+    open_mission_tree_interest,
 };
 
 /// What a mission switch still waits for a snapshot to name.
@@ -53,7 +54,7 @@ impl DesktopSession {
             && self.inline_queue_interest.is_some();
         if !same_target {
             let left = self.inline_transcript_interest.clone();
-            let (transcript_id, _) = open_inline_interest_pair(
+            let (transcript_id, queue_id) = open_inline_interest_pair(
                 &self.store,
                 &mut self.inline_interest_gen,
                 &mut self.inline_transcript_interest,
@@ -62,7 +63,7 @@ impl DesktopSession {
                 &target.thread_id,
             );
             self.turns
-                .cover(&self.store, &transcript_id, &target.thread_id);
+                .cover_chat(&self.store, &transcript_id, &queue_id, &target.thread_id);
             if let Some(left) = left {
                 self.turns.uncover(&left);
             }
@@ -201,6 +202,8 @@ impl DesktopSession {
         self.note_navigation();
         self.mission_switch_seq += 1;
         self.release_inline_agent();
+        let is_reselected =
+            self.unfinished_switch.is_some() && self.active_mission_id == mission_id;
         self.active_mission_id = mission_id;
         self.threadless_tab_open = false;
         self.active_management = None;
@@ -225,7 +228,10 @@ impl DesktopSession {
         self.tree_zoom = 1.0;
         self.tree_camera_custom = false;
 
-        self.composer_draft.clear();
+        // Text written while this mission still loads has no thread to be saved under yet.
+        if !is_reselected {
+            self.composer_draft.clear();
+        }
         self.unfinished_switch = Some(UnfinishedSwitch::Mission);
         self.advance_mission_switch();
         if self.unfinished_switch.is_some() {
@@ -251,14 +257,20 @@ impl DesktopSession {
         };
         self.unfinished_switch = None;
         open_coordinator_thread_interests(&self.store, &thread_id);
-        self.turns
-            .cover(&self.store, COORDINATOR_TRANSCRIPT, &thread_id);
-        self.composer_draft = self
-            .snapshot
-            .drafts
-            .get(&thread_id)
-            .cloned()
-            .unwrap_or_default();
+        self.turns.cover_chat(
+            &self.store,
+            COORDINATOR_TRANSCRIPT,
+            COORDINATOR_QUEUE,
+            &thread_id,
+        );
+        let latest = self.store.snapshot();
+        let saved = latest.drafts.get(&thread_id).cloned().unwrap_or_default();
+        let typed = std::mem::take(&mut self.composer_draft);
+        let has_typed = !typed.is_empty();
+        self.composer_draft = join_drafts(saved, typed);
+        if has_typed {
+            self.store.set_draft(&thread_id, &self.composer_draft);
+        }
         true
     }
 

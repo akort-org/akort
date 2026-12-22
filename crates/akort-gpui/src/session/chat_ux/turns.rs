@@ -32,7 +32,7 @@ fn latest_turn<'a>(snapshot: &'a StoreSnapshot, thread_id: &str) -> Option<&'a s
 }
 
 /// Rows kept from an earlier load can name a turn that is over by now.
-fn is_stale(snapshot: &StoreSnapshot, thread_id: &str) -> bool {
+pub(super) fn is_stale(snapshot: &StoreSnapshot, thread_id: &str) -> bool {
     let window = snapshot.transcript.thread(thread_id);
     window.is_some_and(|window| window.is_stale())
 }
@@ -41,6 +41,8 @@ fn is_stale(snapshot: &StoreSnapshot, thread_id: &str) -> bool {
 struct Coverage {
     thread_id: String,
     generation: u64,
+    /// ID and generation of the queue interest a chat opens beside its transcript; a grid pane has none.
+    queue: Option<(String, u64)>,
 }
 
 /// Transcript interests by ID; one ID can move to another thread, which raises its generation.
@@ -64,7 +66,7 @@ impl Interests {
     }
 }
 
-/// One live interest that keeps a thread's transcript current.
+/// One live interest in a thread's transcript or queue.
 pub(super) struct LiveInterest {
     pub(super) id: String,
     pub(super) generation: u64,
@@ -98,6 +100,11 @@ impl TurnFence {
     }
 }
 
+fn opened_generation(store: &AkortStore, interest_id: &str) -> u64 {
+    let opened = store.snapshot();
+    opened.interest(interest_id).map_or(0, |i| i.generation)
+}
+
 #[derive(Default)]
 pub(in crate::session) struct ThreadTurns {
     interests: Interests,
@@ -116,24 +123,38 @@ impl ThreadTurns {
 
     /// Records that `interest_id`, just opened on `store`, follows `thread_id`, and pins that thread.
     pub(in crate::session) fn cover(&self, store: &AkortStore, interest_id: &str, thread_id: &str) {
-        let opened = store.snapshot();
-        let generation = opened.interest(interest_id).map_or(0, |i| i.generation);
-        self.cover_from(store, interest_id, thread_id, generation);
+        let generation = opened_generation(store, interest_id);
+        self.cover_from(store, interest_id, thread_id, generation, None);
     }
 
-    /// `cover` for an interest whose `generation` is known.
+    /// `cover` for a chat, which opened `queue_id` for the thread as well.
+    pub(in crate::session) fn cover_chat(
+        &self,
+        store: &AkortStore,
+        transcript_id: &str,
+        queue_id: &str,
+        thread_id: &str,
+    ) {
+        let generation = opened_generation(store, transcript_id);
+        let queue = (queue_id.to_owned(), opened_generation(store, queue_id));
+        self.cover_from(store, transcript_id, thread_id, generation, Some(queue));
+    }
+
+    /// `cover` for interests whose generations are known.
     pub(super) fn cover_from(
         &self,
         store: &AkortStore,
         interest_id: &str,
         thread_id: &str,
         generation: u64,
+        queue: Option<(String, u64)>,
     ) {
         let pin = store.pin_thread(thread_id);
         let replaced = self.pins.borrow_mut().insert(interest_id.to_owned(), pin);
         let coverage = Coverage {
             thread_id: thread_id.to_owned(),
             generation,
+            queue,
         };
         self.interests
             .with(|interests| interests.insert(interest_id.to_owned(), coverage));
@@ -150,17 +171,42 @@ impl ThreadTurns {
         self.interests.follow(snapshot, thread_id)
     }
 
-    pub(super) fn live_interests(
+    /// The live interests in the queue of `thread_id`.
+    pub(super) fn live_queues(
         &self,
         snapshot: &StoreSnapshot,
         thread_id: &str,
+    ) -> Vec<LiveInterest> {
+        self.live(snapshot, thread_id, |_, coverage| {
+            let (id, generation) = coverage.queue.as_ref()?;
+            Some((id, *generation))
+        })
+    }
+
+    /// The live interests in the transcript of `thread_id`.
+    pub(super) fn live_transcripts(
+        &self,
+        snapshot: &StoreSnapshot,
+        thread_id: &str,
+    ) -> Vec<LiveInterest> {
+        self.live(snapshot, thread_id, |id, coverage| {
+            Some((id, coverage.generation))
+        })
+    }
+
+    fn live(
+        &self,
+        snapshot: &StoreSnapshot,
+        thread_id: &str,
+        pick: impl for<'a> Fn(&'a String, &'a Coverage) -> Option<(&'a String, u64)>,
     ) -> Vec<LiveInterest> {
         self.interests.with(|interests| {
             let covering = interests
                 .iter()
                 .filter(|(_, coverage)| coverage.thread_id == thread_id);
             covering
-                .filter(|(id, c)| interest_live_at_least(snapshot, id, c.generation))
+                .filter_map(|(id, coverage)| pick(id, coverage))
+                .filter(|(id, generation)| interest_live_at_least(snapshot, id, *generation))
                 .filter_map(|(id, _)| {
                     let status = snapshot.interest(id)?;
                     Some(LiveInterest {
