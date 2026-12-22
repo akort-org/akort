@@ -49,7 +49,7 @@ async fn upgrade_0018_to_0019_adds_pipelining_tables() {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 19, "{pass}: 1..=19 are applied once");
+        assert_eq!(after.len(), 20, "{pass}: 1..=20 are applied once");
         assert_eq!(
             &after[..18],
             checksums.as_slice(),

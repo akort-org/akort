@@ -81,7 +81,7 @@ pub fn validate_transcript_bounds(bounds: &v1::TranscriptReadBounds) -> Result<(
 ///
 /// The shared `DaemonState` read lock is held ONLY to pin the SQLite WAL snapshot (`read_cut_from_sql`)
 /// and authorize the caller (`authorize_cross_mission_read`), then released immediately before any
-/// transcript row is read from SQLite `entities`. Redaction, JSON rendering, token budgeting, and
+/// transcript row is read from SQLite `transcript_items`. Redaction, JSON rendering, token budgeting, and
 /// truncation run after both the read lock and SQLite transaction are released.
 ///
 /// `bounds.max_tokens` (from [`MIN_TRANSCRIPT_READ_TOKENS`] up to `MAX_TRANSCRIPT_READ_TOKENS`)
@@ -233,7 +233,7 @@ fn authorize_cross_mission_read_with_work(
         ..
     } = &actor.kind
     else {
-        if let Some(result) = imported_read(state, &Viewer::resolve(state, conn, actor), target) {
+        if let Some(result) = imported_read(state, &Viewer::resolve(conn, actor), target) {
             return (result, work);
         }
         let found = resolve_target_counted(state, target, &mut work);
@@ -242,7 +242,7 @@ fn authorize_cross_mission_read_with_work(
             work,
         );
     };
-    let viewer = Viewer::resolve(state, conn, actor);
+    let viewer = Viewer::resolve(conn, actor);
     // Caller-only fence verification (thread_id: None never invokes canonical_thread_agent).
     if authorize_read(state, &viewer, &ReadScope::Thread { thread_id: None }).is_err() {
         return (Err(denied()), work);
@@ -519,7 +519,7 @@ struct RedactionGroup {
 
 #[derive(Debug, Clone, Default)]
 struct SelectStats {
-    entities_visited: usize,
+    rows_visited: usize,
     rows_decoded: usize,
     attempt_lookups: usize,
     scan_vm_steps: i64,
@@ -804,7 +804,7 @@ fn build_redaction_groups(
 }
 
 /// Selects at most `max_items` page rows and bounded edge lookaround from the pinned SQLite WAL
-/// snapshot (after `state.read()` is already released), in ONE scan over `entities WHERE kind = 'transcript'`
+/// snapshot (after `state.read()` is already released), in ONE scan over the thread's `transcript_items`
 /// using zero-allocation header peeking + bounded heaps, plus O(log N) PK point lookups for
 /// `harness::transcript` attempt continuations.
 fn select_transcript_window_sql(
@@ -954,7 +954,7 @@ fn select_transcript_window_sql_with_stats(
     };
 
     let mut stmt = sql.prepare_cached(
-        "SELECT id, body FROM entities WHERE kind = 'transcript' ORDER BY id ASC",
+        "SELECT id, body FROM transcript_items WHERE thread_id = ?1 ORDER BY ordinal, id",
     )?;
     stmt.reset_status(rusqlite::StatementStatus::VmStep);
 
@@ -962,16 +962,17 @@ fn select_transcript_window_sql_with_stats(
         Some(Start::Tail(tail)) => {
             let tail_len = tail as usize;
             let mut tail_heap: BinaryHeap<Reverse<KeyedBlob>> = BinaryHeap::with_capacity(tail_len);
-            let mut rows = stmt.query([])?;
+            let mut rows = stmt.query([thread_id])?;
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
-                stats.entities_visited += 1;
+                stats.rows_visited += 1;
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
-                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
-                    DaemonError::Invalid("transcript entity body must be BLOB".into())
-                })?;
+                let blob = row
+                    .get_ref(1)?
+                    .as_bytes()
+                    .map_err(|_| DaemonError::Invalid("transcript body must be BLOB".into()))?;
                 let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
                     continue;
                 };
@@ -1026,16 +1027,17 @@ fn select_transcript_window_sql_with_stats(
         }
         Some(Start::AfterOrdinal(after)) => {
             let mut page_heap: BinaryHeap<KeyedBlob> = BinaryHeap::with_capacity(max_items);
-            let mut rows = stmt.query([])?;
+            let mut rows = stmt.query([thread_id])?;
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
-                stats.entities_visited += 1;
+                stats.rows_visited += 1;
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
-                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
-                    DaemonError::Invalid("transcript entity body must be BLOB".into())
-                })?;
+                let blob = row
+                    .get_ref(1)?
+                    .as_bytes()
+                    .map_err(|_| DaemonError::Invalid("transcript body must be BLOB".into()))?;
                 let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
                     continue;
                 };
@@ -1102,16 +1104,17 @@ fn select_transcript_window_sql_with_stats(
         }
         None => {
             let mut page_heap: BinaryHeap<KeyedBlob> = BinaryHeap::with_capacity(max_items);
-            let mut rows = stmt.query([])?;
+            let mut rows = stmt.query([thread_id])?;
             let mut idx = 0usize;
             while let Some(row) = rows.next()? {
-                stats.entities_visited += 1;
+                stats.rows_visited += 1;
                 crate::transcript_work::visited();
                 let cur_idx = idx;
                 idx += 1;
-                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
-                    DaemonError::Invalid("transcript entity body must be BLOB".into())
-                })?;
+                let blob = row
+                    .get_ref(1)?
+                    .as_bytes()
+                    .map_err(|_| DaemonError::Invalid("transcript body must be BLOB".into()))?;
                 let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
                     continue;
                 };
@@ -1235,7 +1238,7 @@ fn select_transcript_window_sql_with_stats(
 
     if !attempt_groups.is_empty() {
         let mut point_stmt =
-            sql.prepare_cached("SELECT body FROM entities WHERE kind = 'transcript' AND id = ?1")?;
+            sql.prepare_cached("SELECT body FROM transcript_items WHERE id = ?1")?;
         for meta in attempt_groups {
             let group = &mut groups[meta.group_idx];
             if meta.first_seq > 1 && group_needs_before(&rows, &group.members) {
@@ -2407,14 +2410,8 @@ mod tests {
             .collect()
     }
 
-    fn insert_entity(sql: &rusqlite::Connection, item: &v1::TranscriptItem) {
-        let id = ref_id(&item.r#ref);
-        let bytes = item.encode_to_vec();
-        sql.execute(
-            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('transcript', ?1, ?2, 1)",
-            rusqlite::params![id, bytes],
-        )
-        .expect("insert transcript entity");
+    fn insert_row(sql: &rusqlite::Connection, item: &v1::TranscriptItem) {
+        crate::transcript::test_support::seed(sql, item.clone());
     }
 
     #[test]
@@ -2747,9 +2744,6 @@ mod tests {
                 5,
                 "tick1, sys, tick2-text, tick2-tool, tick2-post"
             );
-            for item in &written {
-                insert_entity(tx.sql, item);
-            }
             // Full page via SQL selector.
             let (full_win, _) = select_transcript_window_sql_with_stats(
                 tx.sql,
@@ -2844,7 +2838,7 @@ mod tests {
         crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
             // Seed 500 rows on thread-other (must skip without full decode!)
             for ordinal in 1..=500_u64 {
-                insert_entity(
+                insert_row(
                     tx.sql,
                     &v1::TranscriptItem {
                         r#ref: Some(v1::Ref {
@@ -2864,7 +2858,7 @@ mod tests {
                 );
             }
             // Seed an attempt segment 1, then 500 intervening Evidence rows, then segment 2.
-            insert_entity(
+            insert_row(
                 tx.sql,
                 &v1::TranscriptItem {
                     r#ref: Some(v1::Ref {
@@ -2886,7 +2880,7 @@ mod tests {
                 },
             );
             for ordinal in 2..=501_u64 {
-                insert_entity(
+                insert_row(
                     tx.sql,
                     &v1::TranscriptItem {
                         r#ref: Some(v1::Ref {
@@ -2906,7 +2900,7 @@ mod tests {
                     },
                 );
             }
-            insert_entity(
+            insert_row(
                 tx.sql,
                 &v1::TranscriptItem {
                     r#ref: Some(v1::Ref {
@@ -3135,18 +3129,18 @@ mod tests {
             // speaker!); ordinal 3 (agent-a) is independent text; ordinal 4 (agent-a) is EMPTY
             // (same speaker); ordinal 5 (agent-a) carries a split bearer tail from ordinal 3's
             // sibling test below.
-            insert_entity(
+            insert_row(
                 tx.sql,
                 &legacy_text(1, "agent-a", "leak akort-agent:tok-sep:0123"),
             );
-            insert_entity(tx.sql, &legacy_text(2, "agent-b", ""));
-            insert_entity(tx.sql, &legacy_text(3, "agent-a", "independent-word"));
-            insert_entity(
+            insert_row(tx.sql, &legacy_text(2, "agent-b", ""));
+            insert_row(tx.sql, &legacy_text(3, "agent-a", "independent-word"));
+            insert_row(
                 tx.sql,
                 &legacy_text(4, "agent-a", "split akort-agent:tok-same:0123"),
             );
-            insert_entity(tx.sql, &legacy_text(5, "agent-a", ""));
-            insert_entity(tx.sql, &legacy_text(6, "agent-a", "4567 tail"));
+            insert_row(tx.sql, &legacy_text(5, "agent-a", ""));
+            insert_row(tx.sql, &legacy_text(6, "agent-a", "4567 tail"));
 
             let (full_win, _) = select_transcript_window_sql_with_stats(
                 tx.sql,

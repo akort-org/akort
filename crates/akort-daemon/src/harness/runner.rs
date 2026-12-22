@@ -586,7 +586,7 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
             pin_generation: 0,
         },
     };
-    let viewer = crate::authz::Viewer::resolve(tx.state(), tx.sql(), &agent_actor);
+    let viewer = crate::authz::Viewer::resolve(tx.sql(), &agent_actor);
     let stage_ids = crate::mission::control::applicable_stages(tx.state(), &key.agent_id);
     let mut stages: Vec<StageSpecSummary> = stage_ids
         .into_iter()

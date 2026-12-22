@@ -1,3 +1,14 @@
+/// Everything 0020 adds, with its transcript rows back in `entities`; its indexes go with their tables.
+pub(crate) const ROLLBACK_0020: &str = "
+    INSERT INTO entities (kind, id, body, updated_cursor)
+      SELECT 'transcript', id, body, updated_cursor FROM transcript_items;
+    DROP TABLE event_log_floor;
+    DROP TABLE event_log_usage;
+    ALTER TABLE event_log DROP COLUMN committed_at_ms;
+    DROP TABLE transcript_refs;
+    DROP TABLE transcript_items;
+    DELETE FROM schema_migrations WHERE version = 20;";
+
 /// Everything 0019 adds; its index goes with its table.
 pub(crate) const ROLLBACK_0019: &str = "
     DROP TABLE node_reconcile_moves;

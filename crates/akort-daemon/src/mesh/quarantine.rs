@@ -515,7 +515,8 @@ fn is_sha(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn free_bytes(dir: &Path) -> Result<u64, DaemonError> {
+/// Bytes an unprivileged process may still write on `dir`'s filesystem.
+pub(crate) fn free_bytes(dir: &Path) -> Result<u64, DaemonError> {
     #[cfg(unix)]
     {
         let stat = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
@@ -525,7 +526,7 @@ fn free_bytes(dir: &Path) -> Result<u64, DaemonError> {
     {
         let _ = dir;
         Err(DaemonError::Unsupported(
-            "quarantine free-space statvfs check requires Unix".into(),
+            "the free-space statvfs check requires Unix".into(),
         ))
     }
 }

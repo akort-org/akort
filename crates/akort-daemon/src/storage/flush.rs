@@ -2,9 +2,11 @@
 
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
+use chrono::{DateTime, Utc};
 use prost::Message;
 use rusqlite::{Connection, params};
 
+use super::event_usage;
 use super::events::change_identity;
 use super::staged::Staged;
 use super::tx::RowWrite;
@@ -30,6 +32,7 @@ pub(super) fn flush(
     internal: &InternalState,
     receipt: Option<&mut v1::Receipt>,
     request_id: Option<&str>,
+    now: DateTime<Utc>,
 ) -> Result<CommitBatch, DaemonError> {
     let (mut events, head) = match staged.flushed.batch.take() {
         Some(flushed) => (flushed.events, flushed.head),
@@ -60,6 +63,7 @@ pub(super) fn flush(
         });
         changes.push((Change::Receipt(receipt.clone()), receipt_scope(receipt)));
     }
+    let mut logged_bytes = 0;
     for (change, scope) in changes {
         cursor += 1;
         let (kind, id) = change_identity(&change);
@@ -76,8 +80,10 @@ pub(super) fn flush(
             client_request_id: event_request_id,
             change: Some(change),
         };
-        sql.prepare_cached("INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?.execute(params![
+        let (body, encoded_scope) = (event.encode_to_vec(), scope.encode_to_vec());
+        logged_bytes += event_usage::logged_bytes(&body, &encoded_scope);
+        sql.prepare_cached("INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, scope, committed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?.execute(params![
                 env,
                 epoch,
                 cursor as i64,
@@ -85,11 +91,15 @@ pub(super) fn flush(
                 kind,
                 id,
                 event.client_request_id,
-                event.encode_to_vec(),
-                scope.encode_to_vec()
+                body,
+                encoded_scope,
+                now.timestamp_millis(),
             ],
         )?;
         events.push((cursor, event, scope));
+    }
+    if logged_bytes > 0 {
+        event_usage::add(sql, logged_bytes)?;
     }
     for (actor, device_id, cid, body, settled_cursor) in settled_updates {
         sql.prepare_cached("UPDATE receipts SET receipt = ?1, committed_cursor = ?2

@@ -11,10 +11,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::error::DaemonError;
 use crate::storage::Tx;
 
-pub mod transcript_index;
-
-use transcript_index::IndexedTranscriptTable;
-
 /// Capability matrix row: one effective capability for a (harness, model) pair.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CapabilityRow {
@@ -439,6 +435,7 @@ macro_rules! tables {
         pub(crate) fn admit_change(change: &Change) -> Result<(), String> {
             match change {
                 $($(Change::$variant(v) => v.admit(),)?)*
+                Change::TranscriptItem(v) => v.admit(),
                 Change::Receipt(_) | Change::Deleted(_) | Change::Invalidated(_) => Ok(()),
             }
         }
@@ -450,7 +447,6 @@ tables! {
     missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
     waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
     queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;
-    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem, admit admit_transcript_item, indexed IndexedTranscriptTable;
     requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
     projects: v1::Project => "projects", |v| ref_id(&v.r#ref), change Project, admit admit_project;
@@ -498,10 +494,6 @@ tables! {
     contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
     log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
     scheduled_tasks: v1::ScheduledTask => "scheduled_tasks", |v| v.id.clone(), change ScheduledTask;
-}
-
-fn admit_transcript_item(item: &v1::TranscriptItem) -> Result<(), String> {
-    akort_proto::validate_transcript_item(item).map_err(|error| error.to_string())
 }
 
 fn admit_project(project: &v1::Project) -> Result<(), String> {

@@ -38,6 +38,8 @@ mod rollbacks;
 mod rowid_0014;
 #[path = "migration_upgrade/support.rs"]
 mod support;
+#[path = "migration_upgrade/transcript_0020.rs"]
+mod transcript_0020;
 #[path = "migration_upgrade/wave4_0013_cases.rs"]
 mod wave4_0013_cases;
 #[path = "migration_upgrade/wave4_0013_rows.rs"]

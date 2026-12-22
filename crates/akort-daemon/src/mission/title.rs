@@ -114,7 +114,7 @@ pub(crate) async fn admit_regenerate_mission_title(
     let mission_id = mission_id.to_owned();
     let observe = move |state: &DaemonState, sql: &rusqlite::Connection| {
         let (prompts, max_ordinal) =
-            collect_root_prompts(state, Transcripts::new(state, sql), &mission_id)?;
+            collect_root_prompts(state, Transcripts::new(sql), &mission_id)?;
         let observed = state.get::<v1::Mission>(&mission_id).map(|mission| {
             let title_revision = state
                 .internal
@@ -381,7 +381,7 @@ pub(crate) fn send_auto_title_settled(daemon: &AkortDaemon) -> Option<SettledHoo
         let spawner = runtime.clone();
         runtime.spawn(async move {
             let trigger = move |state: &DaemonState, sql: &rusqlite::Connection| {
-                reserved_auto_title_trigger(state, Transcripts::new(state, sql), &result)
+                reserved_auto_title_trigger(state, Transcripts::new(sql), &result)
             };
             match daemon.read_snapshot(trigger, |found, _| found).await {
                 Ok(Some((mission_id, pending))) => {

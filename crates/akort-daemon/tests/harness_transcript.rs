@@ -653,7 +653,7 @@ impl Rig {
     /// `intent`'s transcript rows fail in its savepoint while its usage and hold would not.
     fn fail_rows_of(&self, intent: &str) {
         self.exec(&format!(
-            "CREATE TRIGGER fail_rows BEFORE INSERT ON entities WHEN NEW.kind = 'transcript' AND NEW.id LIKE 'transcript-{intent}-%' BEGIN SELECT RAISE(ABORT, 'rows'); END"
+            "CREATE TRIGGER fail_rows BEFORE INSERT ON transcript_items WHEN NEW.id LIKE 'transcript-{intent}-%' BEGIN SELECT RAISE(ABORT, 'rows'); END"
         ));
     }
 

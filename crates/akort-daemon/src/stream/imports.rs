@@ -32,8 +32,8 @@ pub(super) async fn hidden_imports(
     let subscriber = subscriber.clone();
     let hidden = daemon
         .read_snapshot(
-            move |state, sql| {
-                let viewer = Viewer::resolve(state, sql, &subscriber);
+            move |_, sql| {
+                let viewer = Viewer::resolve(sql, &subscriber);
                 imported
                     .iter()
                     .filter(|(_, item)| !imported_transcript_item_visible_to(&viewer, item))

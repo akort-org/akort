@@ -84,6 +84,10 @@ pub(crate) const MIGRATION_SQLS: &[(i64, &str)] = &[
         19,
         include_str!("../../migrations/0019_speculative_pipelining.sql"),
     ),
+    (
+        20,
+        include_str!("../../migrations/0020_transcript_items_and_retention.sql"),
+    ),
 ];
 
 pub(crate) fn queue_request(

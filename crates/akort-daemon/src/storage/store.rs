@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
 use super::flush::CommitBatch;
-use super::migrations::{configure, migrate};
+use super::migrations::{STATEMENT_CACHE, configure, migrate};
 use super::open::{DATABASE_FILE, OpenOptions, PreflightStore, StoreRuntime, load_state};
 use super::staged::Flushed;
 use super::tx::{RollbackHooks, Tx};
@@ -143,6 +143,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        reader.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
 
         let permits = Arc::new(Semaphore::new(MAILBOX_DEPTH));
         let mailbox = Arc::new(WriterMailbox {
@@ -278,9 +279,10 @@ pub(crate) fn run_detached<R>(
 ) -> Result<Result<R, crate::error::Rejection>, DaemonError> {
     let mut conn = Connection::open_in_memory()?;
     migrate(&mut conn)?;
+    let sql = conn.transaction()?;
     let mut tx = Tx {
         state,
-        sql: &conn,
+        sql: &sql,
         now,
         env,
         actor: "host",
@@ -297,16 +299,17 @@ pub(crate) fn run_detached<R>(
         epoch: "",
         flushed: Flushed::default(),
         fatal: None,
+        failed: None,
         file_lock_before: Default::default(),
         mesh_effects: Vec::new(),
         rollback_hooks: RollbackHooks::default(),
     };
     let result = decide(&mut tx);
-    let fatal = tx.fatal.take();
+    let refusal = tx.refusal();
     let mut staged = tx.into_staged();
-    if let Some(reason) = fatal {
+    if let Some(refusal) = refusal {
         staged.rollback(state);
-        return Err(DaemonError::Invalid(reason));
+        return Err(refusal);
     }
     if result.is_err() {
         staged.rollback(state);

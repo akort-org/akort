@@ -459,7 +459,7 @@ pub(super) fn validate_commit_dag(
         }
     };
 
-    let transcripts = sql.map(|sql| crate::transcript::Transcripts::new(state, sql));
+    let transcripts = sql.map(crate::transcript::Transcripts::new);
     let viewer = agent_auth
         .as_ref()
         .map(|auth| authz::Viewer::new(actor, Some(auth.role), auth.allow.clone(), transcripts));

@@ -7,7 +7,7 @@ use crate::peer_lane_support::{db, fresh_db};
 use crate::released::{CHECKSUMS, all_rows, released};
 use crate::rollbacks::{
     ROLLBACK_0012, ROLLBACK_0013, ROLLBACK_0015, ROLLBACK_0016, ROLLBACK_0017, ROLLBACK_0018,
-    ROLLBACK_0019, SCHEMA,
+    ROLLBACK_0019, ROLLBACK_0020, SCHEMA,
 };
 use crate::rowid_0014::{rollback_0014, shipped_0014};
 use crate::support::{ENV, MIGRATION_SQLS};
@@ -27,6 +27,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
     install_probe_policy(&daemon).await;
     shutdown(daemon);
     let conn = db(&dir);
+    conn.execute_batch(ROLLBACK_0020).expect("0019 shape");
     conn.execute_batch(ROLLBACK_0019).expect("0018 shape");
     conn.execute_batch(ROLLBACK_0018).expect("0017 shape");
     conn.execute_batch(ROLLBACK_0017).expect("0016 shape");
@@ -55,7 +56,7 @@ async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
             released(12).as_slice(),
             "{pass}: released checksums"
         );
-        assert_eq!(after.len(), 19, "{pass}: 0013 to 0019 applied once");
+        assert_eq!(after.len(), 20, "{pass}: 0013 to 0020 applied once");
         assert_eq!(
             after[12],
             vec![13.into(), shipped_0013.clone().into()],

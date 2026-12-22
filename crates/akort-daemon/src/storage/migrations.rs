@@ -5,9 +5,12 @@ use chrono::Utc;
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use super::event_usage;
 use super::receipts::{canonical_legacy_target, encode_owner_epoch_columns, request_owner_epoch};
 use crate::clock::digest_hex;
 use crate::error::DaemonError;
+use crate::mesh::quarantine;
+use crate::transcript::backfill::{self, FreeBytes};
 
 /// Append-only migrations: never rewrite a shipped entry, add a new numbered file instead.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -72,12 +75,20 @@ const MIGRATIONS: &[(i64, &str)] = &[
         19,
         include_str!("../../migrations/0019_speculative_pipelining.sql"),
     ),
+    (
+        20,
+        include_str!("../../migrations/0020_transcript_items_and_retention.sql"),
+    ),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.
 pub const LATEST_SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
+/// Above the distinct statements a connection cycles through, so hot ones are never prepared again.
+pub(super) const STATEMENT_CACHE: usize = 128;
+
 pub(super) fn configure(conn: &Connection) -> Result<(), DaemonError> {
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     let mode: String =
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
@@ -198,6 +209,15 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
 /// Applies the shipped migrations up to `last_version`, so upgrade tests can build a real older database.
 #[doc(hidden)]
 pub fn migrate_through(conn: &mut Connection, last_version: i64) -> Result<(), DaemonError> {
+    migrate_probed(conn, last_version, &quarantine::free_bytes)
+}
+
+/// [`migrate_through`] with the free-space probe the 0020 row move asks.
+pub(crate) fn migrate_probed(
+    conn: &mut Connection,
+    last_version: i64,
+    free_bytes: FreeBytes<'_>,
+) -> Result<(), DaemonError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
     )?;
@@ -237,6 +257,10 @@ pub fn migrate_through(conn: &mut Connection, last_version: i64) -> Result<(), D
                 }
                 if *version == 14 {
                     lift_legacy_negative_rowids(&tx)?;
+                }
+                if *version == 20 {
+                    backfill::run(&tx, free_bytes)?;
+                    event_usage::start(&tx, Utc::now().timestamp_millis())?;
                 }
                 tx.execute(
                     "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",

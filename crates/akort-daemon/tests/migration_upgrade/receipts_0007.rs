@@ -250,7 +250,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         .collect();
     assert_eq!(
         recorded_migrations, expected_migrations,
-        "strict FNV-64 checksums for migrations 1..=19"
+        "strict FNV-64 checksums for migrations 1..=20"
     );
 
     let objects: Vec<(String, String)> = daemon

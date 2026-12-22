@@ -26,7 +26,6 @@ pub(super) fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> 
             let kind: String = row.get(0)?;
             let body: Vec<u8> = row.get(1)?;
             state.tables.load_row(&kind, &body)?;
-            crate::transcript_work::entity_loaded(&kind);
         }
     }
     {

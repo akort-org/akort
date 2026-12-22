@@ -58,7 +58,7 @@ impl AkortDaemon {
         let authorized = move |state: &DaemonState, sql: &Connection| {
             let now_ms = clock.now().timestamp_millis();
             authz::verify_actor_active_at(sql, state, &actor, now_ms, unknown_bridge)?;
-            let viewer = Viewer::resolve(state, sql, &actor);
+            let viewer = Viewer::resolve(sql, &actor);
             authz::authorize_read(state, &viewer, &scope)?;
             under_state(state, &viewer, sql)
         };
@@ -112,16 +112,10 @@ impl AkortDaemon {
         .await
     }
 
-    /// Host-internal, unauthorized: a thread's rows in `(ordinal, id)` order. Never call it inside [`Self::read`], which holds the projection.
+    /// Host-internal, unauthorized: a thread's rows in `(ordinal, id)` order. Never call it inside [`Self::read`]: a pinned read locks its connection first.
     pub fn transcript_rows(&self, thread_id: &str) -> Result<Vec<v1::TranscriptItem>, DaemonError> {
-        self.store.read_sql_blocking(|conn| {
-            in_snapshot(
-                &self.store.state,
-                conn,
-                |state, sql| Transcripts::new(state, sql).thread_range(thread_id, 0..=u64::MAX),
-                |rows, _| rows,
-            )
-        })
+        self.store
+            .read_sql_blocking(|conn| Transcripts::new(conn).thread_range(thread_id, 0..=u64::MAX))
     }
 }
 

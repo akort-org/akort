@@ -7,15 +7,16 @@ use std::cell::Cell;
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Work {
-    pub rows_decoded_at_boot: u64,
     pub rows_visited: u64,
+    /// Index entries a `COUNT(*)` stepped over without returning them.
+    pub rows_counted: u64,
     pub rows_decoded: u64,
 }
 
 #[cfg(test)]
 thread_local! {
     static WORK: Cell<Work> = const {
-        Cell::new(Work { rows_decoded_at_boot: 0, rows_visited: 0, rows_decoded: 0 })
+        Cell::new(Work { rows_visited: 0, rows_counted: 0, rows_decoded: 0 })
     };
 }
 
@@ -37,16 +38,6 @@ pub(crate) fn take() -> Work {
     WORK.take()
 }
 
-/// One `entities` row of `kind` decoded into the boot projection.
-#[inline]
-#[cfg_attr(not(test), allow(unused_variables))]
-pub(crate) fn entity_loaded(kind: &str) {
-    #[cfg(test)]
-    if kind == <akort_proto::v1::TranscriptItem as crate::state::Entity>::KIND {
-        count(|work| work.rows_decoded_at_boot += 1);
-    }
-}
-
 /// One transcript row reached by a table iterator, a scan or a SQL cursor.
 #[inline]
 pub(crate) fn visited() {
@@ -54,7 +45,15 @@ pub(crate) fn visited() {
     count(|work| work.rows_visited += 1);
 }
 
-/// One transcript row decoded from its stored bytes after boot.
+/// `rows` index entries stepped over by one count.
+#[inline]
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(crate) fn counted(rows: u64) {
+    #[cfg(test)]
+    count(|work| work.rows_counted += rows);
+}
+
+/// One transcript row decoded from its stored bytes.
 #[inline]
 pub(crate) fn decoded() {
     #[cfg(test)]

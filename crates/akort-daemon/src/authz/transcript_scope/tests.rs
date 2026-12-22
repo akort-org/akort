@@ -9,13 +9,9 @@ use crate::authz::{
 use crate::daemon::Actor;
 use crate::import::encode_imported_author;
 use crate::state::{AgentMeta, MissionMeta};
-use crate::transcript::test_support::seed;
+use crate::transcript::test_support::{broken_ledger, ledger, seed};
 
 const THREAD: &str = "import-i";
-
-fn sql() -> Connection {
-    Connection::open_in_memory().expect("open")
-}
 
 fn reference(kind: &str, id: &str) -> v1::Ref {
     v1::Ref {
@@ -81,7 +77,7 @@ fn state(sql: &Connection, items: impl IntoIterator<Item = v1::TranscriptItem>) 
         state.internal.missions.insert(mission.into(), meta);
     }
     for item in items {
-        seed(&mut state, sql, item);
+        seed(sql, item);
     }
     state
 }
@@ -118,7 +114,7 @@ fn audience() -> [Actor; 3] {
 
 #[test]
 fn an_agreeing_import_is_shown_to_its_owner_creator_and_mission_only() {
-    let sql = sql();
+    let sql = ledger();
     let state = state(
         &sql,
         [
@@ -126,7 +122,7 @@ fn an_agreeing_import_is_shown_to_its_owner_creator_and_mission_only() {
             item("2", THREAD, text(author("a", true))),
         ],
     );
-    let reader = Some(Transcripts::new(&state, &sql));
+    let reader = Some(Transcripts::new(&sql));
     for actor in audience() {
         assert_eq!(
             shown(&state, &actor, reader),
@@ -153,7 +149,7 @@ fn conflicting_unscrubbed_non_text_and_empty_imports_stay_hidden() {
         ("non-text", marker),
         ("bodyless", None),
     ] {
-        let sql = sql();
+        let sql = ledger();
         let state = state(
             &sql,
             [
@@ -161,7 +157,7 @@ fn conflicting_unscrubbed_non_text_and_empty_imports_stay_hidden() {
                 item("2", THREAD, bad),
             ],
         );
-        let reader = Some(Transcripts::new(&state, &sql));
+        let reader = Some(Transcripts::new(&sql));
         for actor in audience() {
             let owner = actor.kind == ActorKind::Owner;
             assert_eq!(
@@ -171,9 +167,9 @@ fn conflicting_unscrubbed_non_text_and_empty_imports_stay_hidden() {
             );
         }
     }
-    let sql = sql();
+    let sql = ledger();
     let state = state(&sql, []);
-    let reader = Some(Transcripts::new(&state, &sql));
+    let reader = Some(Transcripts::new(&sql));
     for actor in audience() {
         let owner = actor.kind == ActorKind::Owner;
         assert_eq!(
@@ -186,9 +182,10 @@ fn conflicting_unscrubbed_non_text_and_empty_imports_stay_hidden() {
 
 #[test]
 fn a_missing_or_failing_reader_hides_every_import_and_is_not_remembered() {
-    let sql = sql();
+    let sql = ledger();
     let state = state(&sql, [item("1", THREAD, text(author("a", true)))]);
-    for reader in [None, Some(Transcripts::failing(&state, &sql))] {
+    let broken = broken_ledger();
+    for reader in [None, Some(Transcripts::new(&broken))] {
         for actor in audience() {
             let owner = actor.kind == ActorKind::Owner;
             assert_eq!(
@@ -199,9 +196,9 @@ fn a_missing_or_failing_reader_hides_every_import_and_is_not_remembered() {
         }
     }
     let owner = Actor::owner();
-    let mut recovering = viewer(&owner, Some(Transcripts::failing(&state, &sql)));
+    let mut recovering = viewer(&owner, Some(Transcripts::new(&broken)));
     assert!(!agent_can_see_thread(&state, &recovering, THREAD));
-    recovering.transcripts = Some(Transcripts::new(&state, &sql));
+    recovering.transcripts = Some(Transcripts::new(&sql));
     assert!(agent_can_see_thread(&state, &recovering, THREAD));
 }
 
@@ -236,7 +233,7 @@ fn an_unattributed_artifact_needs_links_from_exactly_one_mission() {
         (vec!["thread-gone", "thread-m1"], vec!["m1"]),
     ] {
         let rows = threads.iter().enumerate();
-        let sql = sql();
+        let sql = ledger();
         let mut state = state(&sql, rows.map(|(n, thread)| link(&n.to_string(), thread)));
         for author in ["", "owner", "host"] {
             let artifact = artifact(author);
@@ -246,7 +243,7 @@ fn an_unattributed_artifact_needs_links_from_exactly_one_mission() {
                 .insert("art".into(), artifact.clone());
             for mission in ["m1", "m2"] {
                 let actor = root(mission);
-                let viewer = viewer(&actor, Some(Transcripts::new(&state, &sql)));
+                let viewer = viewer(&actor, Some(Transcripts::new(&sql)));
                 assert_eq!(
                     agent_can_see_artifact(&state, &viewer, &artifact),
                     readers.contains(&mission),
@@ -259,7 +256,7 @@ fn an_unattributed_artifact_needs_links_from_exactly_one_mission() {
 
 #[test]
 fn an_unreadable_transcript_denies_a_linked_artifact_but_not_an_authored_one() {
-    let sql = sql();
+    let sql = ledger();
     let mut state = state(&sql, [link("1", "thread-m1")]);
     state
         .tables
@@ -273,10 +270,11 @@ fn an_unreadable_transcript_denies_a_linked_artifact_but_not_an_authored_one() {
     let decide = |reader: Option<Transcripts<'_>>, artifact: &v1::Artifact| {
         agent_can_see_artifact(&state, &viewer(&actor, reader), artifact)
     };
-    let live = Some(Transcripts::new(&state, &sql));
+    let live = Some(Transcripts::new(&sql));
     assert!(decide(live, &artifact("owner")));
     assert!(authorize_read(&state, &viewer(&actor, live), &scope).is_ok());
-    for reader in [None, Some(Transcripts::failing(&state, &sql))] {
+    let broken = broken_ledger();
+    for reader in [None, Some(Transcripts::new(&broken))] {
         assert!(!decide(reader, &artifact("owner")));
         assert!(authorize_read(&state, &viewer(&actor, reader), &scope).is_err());
         assert!(decide(reader, &artifact("root-m1")), "no transcript needed");
@@ -285,8 +283,7 @@ fn an_unreadable_transcript_denies_a_linked_artifact_but_not_an_authored_one() {
 
 #[test]
 fn a_command_without_a_ledger_cannot_prove_an_artifact_link() {
-    let mut conn = sql();
-    crate::storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
+    let conn = ledger();
     let mut state = state(&conn, [link("1", "thread-m1")]);
     state
         .tables

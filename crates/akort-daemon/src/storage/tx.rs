@@ -28,6 +28,12 @@ pub(super) struct RowWrite {
     pub(super) body: Option<Vec<u8>>,
 }
 
+/// A refused row write; `cause` leaves with the first check that reports it.
+pub(super) struct RowFailure {
+    reason: String,
+    cause: Option<DaemonError>,
+}
+
 pub(super) struct OutboxIntent {
     pub(super) key: String,
     pub(super) kind: String,
@@ -92,6 +98,8 @@ pub struct Tx<'a> {
     pub(super) flushed: Flushed,
     /// A savepoint left the SQL tx unusable; row writes are refused and the writer aborts instead of committing.
     pub(super) fatal: Option<String>,
+    /// A row write SQLite refused; only the savepoint that made it, once rolled back, clears it.
+    pub(super) failed: Option<RowFailure>,
     /// First-touch encoded value of every `file_locks` key this transaction wrote (S8 before-image).
     pub(super) file_lock_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
     pub(super) mesh_effects: Vec<crate::mesh::MeshEffect>,
@@ -113,11 +121,50 @@ impl<'a> Tx<'a> {
 
     /// The transcript as this transaction sees it, its own rows included.
     pub fn transcripts(&self) -> Transcripts<'_> {
-        Transcripts::new(self.state, self.sql)
+        Transcripts::new(self.sql)
+    }
+
+    /// No further row or event is taken once the transaction or its open savepoint can only roll back.
+    fn is_doomed(&self) -> bool {
+        self.fatal.is_some() || self.failed.is_some()
+    }
+
+    /// Why nothing staged may be written or committed any more.
+    pub(super) fn refusal(&mut self) -> Option<DaemonError> {
+        if let Some(reason) = &self.fatal {
+            return Some(DaemonError::Invalid(reason.clone()));
+        }
+        let failed = self.failed.as_mut()?;
+        let reason = || DaemonError::Invalid(failed.reason.clone());
+        Some(failed.cause.take().unwrap_or_else(reason))
+    }
+
+    /// Records a row write or read SQLite refused, so the open savepoint, or else the whole tx, rolls back.
+    pub(crate) fn fail_row(&mut self, kind: &str, id: &str, error: DaemonError) {
+        if self.is_doomed() {
+            return;
+        }
+        tracing::warn!(%kind, %id, %error, "a row write failed; its savepoint or tx rolls back");
+        let reason = format!("{kind} {id}: {error}");
+        if !self.sql.is_autocommit() {
+            let cause = Some(error);
+            self.failed = Some(RowFailure { reason, cause });
+            return;
+        }
+        self.fatal = Some(reason);
+        // SQLite ended the tx; a later raw write must land in one that `fatal` makes roll back.
+        if let Err(error) = self.sql.execute_batch("BEGIN") {
+            tracing::error!(%kind, %id, %error, "no tx could be reopened; later writes of this decision autocommit");
+        }
+    }
+
+    /// The cursor the next emitted event will have; settled receipts only ever follow the events.
+    pub(crate) fn next_event_cursor(&self) -> u64 {
+        self.flushed_head() + self.events.len() as u64 + 1
     }
 
     pub fn put<T: Entity>(&mut self, value: T) {
-        if self.fatal.is_some() {
+        if self.is_doomed() {
             return;
         }
         let key = value.key();
@@ -135,13 +182,16 @@ impl<'a> Tx<'a> {
             })
         });
         value.store(self, key);
+        if self.is_doomed() {
+            return;
+        }
         let scope = event_scope(self.state, &event);
         self.events.push((event, scope));
     }
 
     /// Removes a row; its deletion event keeps the scope of the row's last value.
     pub fn remove<T: Entity>(&mut self, key: &str) -> Option<T> {
-        if self.fatal.is_some() {
+        if self.is_doomed() {
             return None;
         }
         let previous = T::stored(self, key)?;
@@ -154,6 +204,9 @@ impl<'a> Tx<'a> {
         let last = previous.change();
         let scope = event_scope(self.state, last.as_ref().unwrap_or(&deleted));
         T::erase(self, key);
+        if self.is_doomed() {
+            return None;
+        }
         self.events.push((deleted, scope));
         Some(previous)
     }
@@ -248,7 +301,7 @@ impl<'a> Tx<'a> {
     }
 
     pub fn emit(&mut self, change: Change) {
-        if self.fatal.is_some() {
+        if self.is_doomed() {
             return;
         }
         if let Err(reason) = crate::state::admit_change(&change) {
@@ -406,6 +459,7 @@ impl<'a> Tx<'a> {
                 self.flushed.rewind(flushed);
                 self.sql
                     .execute_batch("ROLLBACK TO tx_segment; RELEASE tx_segment")?;
+                self.failed = None;
                 Ok(Err(error))
             }
         }
@@ -422,10 +476,8 @@ impl<'a> Tx<'a> {
     /// Writes every staged row, event, settled receipt and outbox intent now; they publish only after the commit.
     fn flush_staged(&mut self) -> Result<(), DaemonError> {
         // A fatal nested error ended the SQL tx; flushing now would autocommit.
-        if let Some(reason) = &self.fatal {
-            return Err(DaemonError::Invalid(format!(
-                "flush after a fatal savepoint error: {reason}"
-            )));
+        if let Some(refusal) = self.refusal() {
+            return Err(refusal);
         }
         let mut segment = Staged {
             writes: std::mem::take(&mut self.writes),
@@ -450,6 +502,7 @@ impl<'a> Tx<'a> {
             &self.state.internal,
             None,
             self.request_id,
+            self.now,
         )?;
         self.flushed.outbox_kinds.extend(kinds);
         self.flushed.file_lock_writes.extend(file_locks);
@@ -474,8 +527,8 @@ impl<'a> Tx<'a> {
         Staged,
         Result<Result<R, crate::error::Rejection>, DaemonError>,
     ) {
-        if let Some(reason) = self.fatal.take() {
-            return (self.into_staged(), Err(DaemonError::Invalid(reason)));
+        if let Some(refusal) = self.refusal() {
+            return (self.into_staged(), Err(refusal));
         }
         let decision = decision.and_then(|value| self.check_interlock().map(|()| value));
         (self.into_staged(), Ok(decision))

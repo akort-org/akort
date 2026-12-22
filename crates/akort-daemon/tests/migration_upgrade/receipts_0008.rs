@@ -200,7 +200,7 @@ async fn upgrade_0004_to_0008_preserves_old_checksums_and_adds_nullable_columns(
     assert_eq!(
         &recorded[4..],
         installed.as_slice(),
-        "versions 5..=19 must record digest_hex of the shipped sql"
+        "versions 5..=20 must record digest_hex of the shipped sql"
     );
 
     let legacy_nulls = count(

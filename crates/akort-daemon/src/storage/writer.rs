@@ -184,6 +184,7 @@ impl Writer {
             epoch: &self.epoch,
             flushed: Flushed::default(),
             fatal: None,
+            failed: None,
             file_lock_before: Default::default(),
             mesh_effects: Vec::new(),
             rollback_hooks: RollbackHooks::default(),
@@ -248,6 +249,7 @@ impl Writer {
             &state_guard.internal,
             Some(&mut receipt),
             Some(&envelope.request_id),
+            now,
         )
         .and_then(|batch| {
             sql.prepare_cached("INSERT INTO receipts (
@@ -328,6 +330,7 @@ impl Writer {
             epoch: &self.epoch,
             flushed: Flushed::default(),
             fatal: None,
+            failed: None,
             file_lock_before: Default::default(),
             mesh_effects: Vec::new(),
             rollback_hooks: RollbackHooks::default(),
@@ -359,6 +362,7 @@ impl Writer {
             &guard.internal,
             None,
             None,
+            now,
         )
         .and_then(|batch| {
             sql.commit()?;

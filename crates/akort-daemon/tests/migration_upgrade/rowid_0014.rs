@@ -58,7 +58,7 @@ async fn wave4_0014_lifts_a_legacy_top_rowid_below_the_sentinel() {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 19, "{pass}: 1..=19 are applied");
+        assert_eq!(after.len(), 20, "{pass}: 1..=20 are applied");
         assert_eq!(
             &after[..12],
             released(12).as_slice(),

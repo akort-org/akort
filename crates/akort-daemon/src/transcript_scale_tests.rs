@@ -1,6 +1,6 @@
 //! Transcript work per operation at 1k and 100k stored rows, asserted exactly.
 //!
-//! Current table (1k rows / 100k rows):
+//! Base table, transcript rows in RAM (1k rows / 100k rows):
 //!
 //! | operation | decoded at boot | visited | decoded |
 //! |---|---|---|---|
@@ -13,6 +13,20 @@
 //! | artifact link | 0 | 1,000 / 100,000 | 0 |
 //! | staged gc references | 0 | 1,000 / 100,000 | 0 |
 //! | append one row (already bounded) | 0 | 0 / 0 | 0 |
+//!
+//! After 0020, rows in `transcript_items`; `counted` is the index entries a `COUNT(*)` stepped over:
+//!
+//! | operation | visited | counted | decoded |
+//! |---|---|---|---|
+//! | boot | 0 / 0 | 0 | 0 |
+//! | list newest page | 52 / 52 | 500 / 50,000 | 51 / 51 |
+//! | list older page | 52 / 52 | 500 / 50,000 | 51 / 51 |
+//! | markers of one thread | 5 / 5 | 0 | 5 / 5 |
+//! | cross-read tail (its thread only) | 500 / 50,000 | 0 | 164 / 164 |
+//! | import scope of one thread | 2 / 2 | 0 | 0 |
+//! | artifact link | 1 / 1 | 0 | 1 / 1 |
+//! | staged gc references | 1 / 1 | 0 | 0 |
+//! | append one row | 1 / 1 | 0 | 0 |
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +35,6 @@ use std::time::Duration;
 
 use akort_proto::v1::mission_service_server::MissionService;
 use akort_proto::v1::transcript_item::Body;
-use prost::Message;
 use rusqlite::{Connection, params};
 use tonic::Request;
 use tonic::metadata::MetadataValue;
@@ -38,6 +51,7 @@ use crate::staging::{STAGED_BATCH_KIND, gc_staged};
 use crate::state::AgentMeta;
 use crate::storage::{DATABASE_FILE, Store};
 use crate::transcript::Transcripts;
+use crate::transcript::test_support::seed;
 use crate::transcript_work::{self, Work};
 use crate::v1;
 
@@ -119,21 +133,6 @@ fn item(n: u64) -> v1::TranscriptItem {
     }
 }
 
-/// The only place the fixture knows where transcript rows are stored.
-fn insert_transcript_rows(sql: &Connection, items: impl Iterator<Item = v1::TranscriptItem>) {
-    let mut insert = sql
-        .prepare(
-            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('transcript', ?1, ?2, 0)",
-        )
-        .expect("prepare");
-    for item in items {
-        let id = crate::state::ref_id(&item.r#ref);
-        insert
-            .execute(params![id, item.encode_to_vec()])
-            .expect("insert transcript row");
-    }
-}
-
 fn open(dir: &Path) -> Arc<AkortDaemon> {
     AkortDaemon::open(DaemonConfig::new(dir).with_clock(Arc::new(ManualClock::new(at(10, 0)))))
         .expect("open daemon")
@@ -184,7 +183,7 @@ async fn build(rows: u64) -> Scratch {
 
     let mut sql = Connection::open(dir.0.join(DATABASE_FILE)).expect("open ledger");
     let tx = sql.transaction().expect("begin");
-    insert_transcript_rows(&tx, (0..rows).map(item));
+    (0..rows).map(item).for_each(|item| seed(&tx, item));
     for batch in [LIVE_BATCH, DEAD_BATCH] {
         tx.execute(
             "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor, sealed_at_ms)
@@ -302,7 +301,7 @@ async fn measure(rows: u64) -> Vec<Row> {
     let decided = daemon.read_snapshot(
         |state, sql| {
             let owner = Actor::owner();
-            let viewer = Viewer::resolve(state, sql, &owner);
+            let viewer = Viewer::resolve(sql, &owner);
             agent_can_see_thread(state, &viewer, &thread_name(THREADS - 1))
         },
         |visible, _| Ok(visible),
@@ -318,7 +317,7 @@ async fn measure(rows: u64) -> Vec<Row> {
     };
     let decided = daemon.read_snapshot(
         move |state, sql| {
-            let transcripts = Some(Transcripts::new(state, sql));
+            let transcripts = Some(Transcripts::new(sql));
             artifact_readable_by_mission(state, transcripts, MISSION, "", &artifact)
         },
         |linked, _| Ok(linked),
@@ -375,47 +374,44 @@ fn measured(rows: u64) -> Vec<Row> {
     }
 }
 
-const fn work(rows_decoded_at_boot: u64, rows_visited: u64, rows_decoded: u64) -> Work {
+const fn work(rows_visited: u64, rows_counted: u64, rows_decoded: u64) -> Work {
     Work {
-        rows_decoded_at_boot,
         rows_visited,
+        rows_counted,
         rows_decoded,
     }
 }
 
-/// Today's exact work with `rows` stored; a lane that bounds an operation replaces its `rows` here.
-fn base(rows: u64) -> Vec<Row> {
+/// Today's exact work with `rows` stored; only a page's total and the cross-read tail still grow with the thread.
+fn expected(rows: u64) -> Vec<Row> {
     let page = u64::from(PAGE);
     let lookbehind = MAX_AGENT_BEARER_LEN as u64;
     vec![
-        ("boot", work(rows, 0, 0)),
-        ("list newest page", work(0, page + 1, 0)),
-        ("list older page", work(0, page + 1, 0)),
-        ("markers of one thread", work(0, rows / 2, 0)),
-        ("cross-read tail", work(0, rows, page + lookbehind)),
-        (
-            "import scope of one thread",
-            work(0, rows / 2 / (THREADS - 1), 0),
-        ),
-        ("artifact link", work(0, rows, 0)),
-        ("staged gc references", work(0, rows, 0)),
-        ("append one row", work(0, 0, 0)),
+        ("boot", work(0, 0, 0)),
+        ("list newest page", work(page + 2, rows / 2, page + 1)),
+        ("list older page", work(page + 2, rows / 2, page + 1)),
+        ("markers of one thread", work(MARKERS, 0, MARKERS)),
+        ("cross-read tail", work(rows / 2, 0, page + lookbehind)),
+        ("import scope of one thread", work(2, 0, 0)),
+        ("artifact link", work(1, 0, 1)),
+        ("staged gc references", work(1, 0, 0)),
+        ("append one row", work(1, 0, 0)),
     ]
 }
 
 #[test]
 fn transcript_work_at_1k_and_100k_rows() {
-    println!("| operation | rows stored | decoded at boot | visited | decoded |");
+    println!("| operation | rows stored | visited | counted | decoded |");
     let tables = [SMALL, LARGE].map(|rows| (rows, measured(rows)));
     for (rows, table) in &tables {
         for (name, work) in table {
             println!(
                 "| {name} | {rows} | {} | {} | {} |",
-                work.rows_decoded_at_boot, work.rows_visited, work.rows_decoded
+                work.rows_visited, work.rows_counted, work.rows_decoded
             );
         }
     }
     for (rows, table) in tables {
-        assert_eq!(table, base(rows), "{rows} rows stored");
+        assert_eq!(table, expected(rows), "{rows} rows stored");
     }
 }

@@ -37,9 +37,9 @@ async fn upgrade_0014_to_0015_adds_remediation_tables_and_account_label() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 19, "{pass}: schema is at 19");
+        assert_eq!(newest, 20, "{pass}: schema is at 20");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 19, "{pass}: 1..=19 are applied once");
+        assert_eq!(after.len(), 20, "{pass}: 1..=20 are applied once");
         assert_eq!(
             after[14],
             vec![15.into(), shipped_0015.clone().into()],
@@ -239,9 +239,9 @@ async fn upgrade_0015_to_0016_adds_scheduled_tasks_table() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 19, "{pass}: schema is at 19");
+        assert_eq!(newest, 20, "{pass}: schema is at 20");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 19, "{pass}: 1..=19 are applied once");
+        assert_eq!(after.len(), 20, "{pass}: 1..=20 are applied once");
         assert_eq!(
             after[15],
             vec![16.into(), shipped_0016.clone().into()],
@@ -337,9 +337,9 @@ async fn upgrade_0016_to_0017_adds_project_settings_and_multirepo_tables() {
             })
             .expect("newest version");
         assert_eq!(newest, LATEST_SCHEMA_VERSION, "{pass}: newest version");
-        assert_eq!(newest, 19, "{pass}: schema is at 19");
+        assert_eq!(newest, 20, "{pass}: schema is at 20");
         let after = all_rows(&conn, CHECKSUMS);
-        assert_eq!(after.len(), 19, "{pass}: 1..=19 are applied once");
+        assert_eq!(after.len(), 20, "{pass}: 1..=20 are applied once");
         assert_eq!(
             after[16],
             vec![17.into(), shipped_0017.clone().into()],

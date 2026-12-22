@@ -1,24 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
 use akort_proto::v1::transcript_item::Body;
 use rusqlite::Connection;
 
+use super::test_support::{Rng, broken_ledger, ledger, row, seed};
 use super::{ImportScope, Order, RowPosition, Seek, Transcripts};
-use crate::error::{DaemonError, invalid};
+use crate::error::DaemonError;
 use crate::import::{ImportedThreadScope, encode_imported_author};
 use crate::staging::STAGED_BATCH_KIND;
-use crate::state::transcript_index::tests::{Rng, row};
-use crate::state::{DaemonState, ref_id};
-use crate::storage::run_detached;
-
-fn put(state: &mut DaemonState, item: v1::TranscriptItem) {
-    state.tables.transcript.insert(ref_id(&item.r#ref), item);
-}
-
-fn sql() -> Connection {
-    Connection::open_in_memory().expect("open")
-}
+use crate::state::ref_id;
 
 fn text(author_id: &str, continuation: Option<(&str, &str)>) -> Option<Body> {
     Some(Body::Text(v1::TextSegment {
@@ -52,8 +43,8 @@ fn ids(rows: &[v1::TranscriptItem]) -> Vec<String> {
 }
 
 /// Four threads whose names order differently as page keys, with repeated ordinals; every third row is a marker.
-fn crowd() -> DaemonState {
-    let mut state = DaemonState::default();
+fn crowd() -> (BTreeMap<String, v1::TranscriptItem>, Connection) {
+    let (mut model, sql) = (BTreeMap::new(), ledger());
     let mut rng = Rng(11);
     for n in 0..80 {
         let thread = ["t", "t-1", "t-1-a", "u"][rng.below(4) as usize];
@@ -61,15 +52,16 @@ fn crowd() -> DaemonState {
         if n % 3 == 0 {
             item.body = marker(&format!("m-{n}"));
         }
-        put(&mut state, item);
+        model.insert(ref_id(&item.r#ref), item.clone());
+        seed(&sql, item);
     }
-    state
+    (model, sql)
 }
 
 #[test]
 fn seeks_visit_every_visible_row_once_in_either_order_at_any_step() {
-    let (state, sql) = (crowd(), sql());
-    let transcripts = Transcripts::new(&state, &sql);
+    let (model, sql) = crowd();
+    let transcripts = Transcripts::new(&sql);
     let visible = |thread: &str| thread != "t-1";
     let shown = |only: Option<&str>, row: &&v1::TranscriptItem| {
         visible(&row.thread_id) && only.is_none_or(|only| row.thread_id == only)
@@ -78,7 +70,7 @@ fn seeks_visit_every_visible_row_once_in_either_order_at_any_step() {
         for order in [Order::Ascending, Order::Descending] {
             for limit in [1, 7, 500] {
                 for markers in [false, true] {
-                    let mut expected: Vec<_> = (state.tables.transcript.values())
+                    let mut expected: Vec<_> = (model.values())
                         .filter(|row| shown(only, row))
                         .filter(|row| !markers || matches!(row.body, Some(Body::Marker(_))))
                         .map(position)
@@ -118,8 +110,8 @@ fn seeks_visit_every_visible_row_once_in_either_order_at_any_step() {
 
 #[test]
 fn a_position_in_another_thread_bounds_a_single_thread_seek() {
-    let (state, sql) = (crowd(), sql());
-    let transcripts = Transcripts::new(&state, &sql);
+    let (_, sql) = crowd();
+    let transcripts = Transcripts::new(&sql);
     let after = RowPosition {
         thread_id: "t-1".into(),
         ordinal: 4,
@@ -144,25 +136,26 @@ fn a_position_in_another_thread_bounds_a_single_thread_seek() {
 
 #[test]
 fn thread_reads_follow_ordinal_then_id() {
-    let mut state = DaemonState::default();
+    const TOP: u64 = i64::MAX as u64;
+    let sql = ledger();
     for (id, ordinal, turn) in [
         ("d", 1, "one"),
         ("b", 2, "one"),
         ("a", 2, "two"),
         ("c", 5, "two"),
-        ("z", u64::MAX, "three"),
+        ("z", TOP, "three"),
     ] {
         let mut item = row(id, "t", ordinal);
         item.turn_id = turn.into();
-        put(&mut state, item);
+        seed(&sql, item);
     }
-    put(&mut state, row("other", "u", 3));
-    let sql = sql();
-    let transcripts = Transcripts::new(&state, &sql);
+    seed(&sql, row("other", "u", 3));
+    let transcripts = Transcripts::new(&sql);
     let range = |ordinals| ids(&transcripts.thread_range("t", ordinals).expect("range"));
     assert_eq!(range(0..=u64::MAX), ["d", "a", "b", "c", "z"]);
     assert_eq!(range(2..=4), ["a", "b"]);
     assert_eq!(range(6..=u64::MAX), ["z"]);
+    assert!(range(TOP + 1..=u64::MAX).is_empty());
     #[expect(
         clippy::reversed_empty_ranges,
         reason = "an empty range is a legal request"
@@ -181,7 +174,7 @@ fn thread_reads_follow_ordinal_then_id() {
     assert_eq!(page(None, Order::Descending, 2), ["z", "c"]);
     assert_eq!(page(Some((2, "b")), Order::Descending, 9), ["a", "d"]);
 
-    assert_eq!(transcripts.max_ordinal("t").unwrap(), u64::MAX);
+    assert_eq!(transcripts.max_ordinal("t").unwrap(), TOP);
     assert_eq!(transcripts.max_ordinal("missing").unwrap(), 0);
     assert_eq!(ids(&transcripts.turn_rows("t", "two").unwrap()), ["a", "c"]);
     assert_eq!(transcripts.turn_ordinals("t", "one").unwrap(), Some((1, 2)));
@@ -194,11 +187,11 @@ fn thread_reads_follow_ordinal_then_id() {
 
 #[test]
 fn references_keep_staged_batches_apart_from_artifacts() {
-    let mut state = DaemonState::default();
-    let mut add = |id: &str, body: Option<Body>, attachments: Vec<v1::Attachment>| {
+    let sql = ledger();
+    let add = |id: &str, body: Option<Body>, attachments: Vec<v1::Attachment>| {
         let mut item = row(id, "t", 1);
         (item.body, item.attachments) = (body, attachments);
-        put(&mut state, item);
+        seed(&sql, item);
     };
     let artifact = |id: &str| v1::Ref {
         kind: "artifact".into(),
@@ -224,14 +217,13 @@ fn references_keep_staged_batches_apart_from_artifacts() {
     add("bare", None, vec![bare]);
     add("renamed", None, vec![renamed]);
     add("nameless", text("a", Some(("artifact", ""))), vec![]);
-    put(&mut state, {
+    seed(&sql, {
         let mut item = row("marked", "t", 2);
         item.body = marker("m-1");
         item
     });
 
-    let sql = sql();
-    let transcripts = Transcripts::new(&state, &sql);
+    let transcripts = Transcripts::new(&sql);
     let linked = |id| ids(&transcripts.artifact_candidates(id).expect("candidates"));
     assert_eq!(linked("x"), ["bare", "text", "tool"]);
     assert_eq!(linked("y"), ["renamed"]);
@@ -255,14 +247,13 @@ fn an_import_scope_needs_every_row_to_agree() {
     };
     let good = || text(&author("i", "a", true), None);
     let scope = |bodies: Vec<Option<Body>>| {
-        let mut state = DaemonState::default();
+        let sql = ledger();
         for (n, body) in bodies.into_iter().enumerate() {
             let mut item = row(&format!("r-{n}"), "import-i", n as u64);
             item.body = body;
-            put(&mut state, item);
+            seed(&sql, item);
         }
-        let sql = sql();
-        let scope = Transcripts::new(&state, &sql).import_scope("import-i");
+        let scope = Transcripts::new(&sql).import_scope("import-i");
         scope.expect("scope")
     };
     assert_eq!(scope(vec![]), ImportScope::Empty);
@@ -294,26 +285,90 @@ fn an_import_scope_needs_every_row_to_agree() {
 }
 
 #[test]
-fn a_transaction_reads_its_own_rows_and_forgets_a_failed_savepoint() {
-    let mut state = DaemonState::default();
-    run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-        tx.put(row("transcript-k-2", "t", 1));
-        tx.put(row("transcript-k-10", "t", 2));
-        let failed = tx.savepoint::<(), _>(|tx| {
-            tx.put(row("transcript-k-11", "t", 3));
-            tx.remove::<v1::TranscriptItem>("transcript-k-2");
-            assert_eq!(tx.transcripts().max_ordinal("t")?, 3);
-            assert_eq!(tx.transcripts().max_persisted_row("k")?, 11);
-            Err(DaemonError::from(invalid()))
-        });
-        assert!(failed.expect("savepoint").is_err());
-        let transcripts = tx.transcripts();
-        assert_eq!(transcripts.max_ordinal("t").unwrap(), 2);
-        assert_eq!(transcripts.max_persisted_row("k").unwrap(), 10);
-        assert_eq!(transcripts.max_persisted_row("j").unwrap(), 0);
-        assert_eq!(transcripts.thread_len("t").unwrap(), 2);
-        Ok(())
-    })
-    .expect("detached")
-    .expect("accepted");
+fn an_attempt_s_highest_row_ignores_other_attempts_and_other_suffixes() {
+    let sql = ledger();
+    for id in [
+        "transcript-k1-1",
+        "transcript-k1-2",
+        "transcript-k1-10",
+        "transcript-k1-extra-99",
+        "transcript-k1-notnum",
+        "transcript-k1-",
+        "transcript-k1.70",
+        "transcript-k10-80",
+        "transcript-k2-50",
+    ] {
+        seed(&sql, row(id, "t", 1));
+    }
+    let highest = |key| Transcripts::new(&sql).max_persisted_row(key).expect("rows");
+    assert_eq!((highest("k1"), highest("k2")), (10, 50));
+    assert_eq!((highest("missing"), highest("k")), (0, 0));
+}
+
+#[test]
+fn a_damaged_row_is_an_error_naming_it_never_a_skip() {
+    let sql = ledger();
+    let mut linking = row("linking", "t", 1);
+    linking.body = text("a", Some(("artifact", "x")));
+    seed(&sql, linking);
+    let mut staged = row("staging", "t", 2);
+    staged.body = text("a", Some((STAGED_BATCH_KIND, "b")));
+    seed(&sql, staged);
+    let transcripts = Transcripts::new(&sql);
+    let refused = |result: Result<String, DaemonError>, id: &str| {
+        let error = result.expect_err("damaged");
+        assert!(matches!(error, DaemonError::Corrupt(_)), "{error:?}");
+        assert!(error.to_string().contains(id), "{error}");
+        assert_eq!(tonic::Status::from(error).code(), tonic::Code::Internal);
+    };
+    let damage = |statement: &str| assert_eq!(sql.execute(statement, []).expect("damage"), 1);
+
+    damage("UPDATE transcript_items SET body = x'ff' WHERE id = 'linking'");
+    let shown = |rows: Vec<v1::TranscriptItem>| format!("{rows:?}");
+    refused(transcripts.thread_range("t", 0..=9).map(shown), "linking");
+    refused(transcripts.artifact_candidates("x").map(shown), "linking");
+    damage("UPDATE transcript_items SET ordinal = -1 WHERE id = 'staging'");
+    let ordinals = transcripts.turn_ordinals("t", "");
+    refused(ordinals.map(|found| format!("{found:?}")), "-1");
+
+    damage("DELETE FROM transcript_items WHERE id = 'linking'");
+    damage("DELETE FROM transcript_items WHERE id = 'staging'");
+    refused(transcripts.artifact_candidates("x").map(shown), "linking");
+    let batches = transcripts.referenced_batches(&BTreeSet::from(["b"]));
+    refused(batches.map(|found| format!("{found:?}")), "staging");
+}
+
+#[test]
+fn every_read_of_a_broken_ledger_fails() {
+    let sql = broken_ledger();
+    let transcripts = Transcripts::new(&sql);
+    let seek = Seek {
+        thread_id: None,
+        after: None,
+        order: Order::Ascending,
+        limit: 1,
+    };
+    let page = transcripts.page("t", None, Order::Ascending, 1);
+    for failed in [
+        transcripts.get("a").is_err(),
+        transcripts.contains("a").is_err(),
+        transcripts.max_ordinal("t").is_err(),
+        transcripts.thread_len("t").is_err(),
+        transcripts.thread_range("t", 0..=1).is_err(),
+        page.is_err(),
+        transcripts.turn_rows("t", "u").is_err(),
+        transcripts.turn_ordinals("t", "u").is_err(),
+        transcripts.thread_item_ids("t").is_err(),
+        transcripts.positions(&seek, &mut |_| true).is_err(),
+        transcripts.markers(&seek, &mut |_| true).is_err(),
+        transcripts.has_marker("t", "m").is_err(),
+        transcripts.max_persisted_row("k").is_err(),
+        transcripts.import_scope("import-i").is_err(),
+        transcripts.artifact_candidates("x").is_err(),
+        transcripts
+            .referenced_batches(&BTreeSet::from(["b"]))
+            .is_err(),
+    ] {
+        assert!(failed);
+    }
 }

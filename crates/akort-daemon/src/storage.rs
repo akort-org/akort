@@ -1,6 +1,7 @@
 //! SQLite WAL event store: one writer thread per state database, an atomic commit of projection
 //! rows + ordered events + receipt + outbox, and short read transactions on a separate connection.
 
+mod event_usage;
 mod events;
 mod flush;
 mod grants;
@@ -48,6 +49,8 @@ pub use update_resume::{
 pub use writer::{Accepted, CommandEnvelope, Decision};
 
 pub(crate) use flush::blob_payload;
+#[cfg(test)]
+pub(crate) use migrations::migrate_probed;
 pub(crate) use open::OpenOptions;
 pub(crate) use rows::{read_commit_dag_outcome, write_commit_dag_outcome};
 pub(crate) use scrub::{

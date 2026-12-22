@@ -1727,7 +1727,7 @@ fn authorize_agent_artifact_ref(
         .get::<v1::Artifact>(&reference.id)
         .or_else(|| state.get::<v1::Artifact>(base_id))
     {
-        let transcripts = sql.map(|sql| Transcripts::new(state, sql));
+        let transcripts = sql.map(Transcripts::new);
         if !artifact_readable_by_mission(state, transcripts, mission_id, agent_id, artifact) {
             return Err(Status::permission_denied(
                 "referenced artifact is outside caller mission scope",
@@ -3473,11 +3473,7 @@ impl<'a> Viewer<'a> {
     }
 
     /// The viewer for `actor` on one snapshot, an agent's effective role class and allowlist read from `sql`.
-    pub fn resolve(
-        state: &'a DaemonState,
-        sql: &'a rusqlite::Connection,
-        actor: &'a Actor,
-    ) -> Self {
+    pub fn resolve(sql: &'a rusqlite::Connection, actor: &'a Actor) -> Self {
         let (role, allow) = match &actor.kind {
             ActorKind::Agent { role_key, .. } => (
                 effective_role_class(sql, role_key),
@@ -3485,7 +3481,7 @@ impl<'a> Viewer<'a> {
             ),
             ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => (None, None),
         };
-        Self::new(actor, role, allow, Some(Transcripts::new(state, sql)))
+        Self::new(actor, role, allow, Some(Transcripts::new(sql)))
     }
 
     /// Canonical role key, no `UpdateRole` narrowing.
@@ -3900,7 +3896,7 @@ pub fn chunk_readable(state: &DaemonState, viewer: &Viewer<'_>, chunk: &v1::Chun
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::test_support::seed;
+    use crate::transcript::test_support::{ledger, seed};
 
     #[test]
     fn capability_allowed_intersects_role_and_allowlist() {
@@ -5102,9 +5098,9 @@ mod tests {
                 .artifacts
                 .insert(ref_id(&item.r#ref), item.clone());
         }
-        let sql = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = ledger();
         let readable = |state: &DaemonState, mission: &str, agent: &str, a: &v1::Artifact| {
-            let transcripts = Some(Transcripts::new(state, &sql));
+            let transcripts = Some(Transcripts::new(&sql));
             artifact_readable_by_mission(state, transcripts, mission, agent, a)
         };
 
@@ -5125,7 +5121,6 @@ mod tests {
             ..Default::default()
         };
         seed(
-            &mut state,
             &sql,
             v1::TranscriptItem {
                 r#ref: Some(v1::Ref {
@@ -5155,7 +5150,6 @@ mod tests {
             .artifacts
             .insert("art-env".to_owned(), env_artifact.clone());
         seed(
-            &mut state,
             &sql,
             v1::TranscriptItem {
                 r#ref: Some(v1::Ref {
@@ -5185,11 +5179,10 @@ mod tests {
 
     #[test]
     fn imported_thread_visibility_requires_scrubbed_scope_matching_creator_and_mission() {
-        let mut state = spawn_tree(&[]);
-        let sql = rusqlite::Connection::open_in_memory().unwrap();
-        let put_item = |state: &mut DaemonState, id: &str, thread: &str, author: String| {
+        let state = spawn_tree(&[]);
+        let sql = ledger();
+        let put_item = |id: &str, thread: &str, author: String| {
             seed(
-                state,
                 &sql,
                 v1::TranscriptItem {
                     r#ref: Some(v1::Ref {
@@ -5215,15 +5208,10 @@ mod tests {
                 mission_id: Some("m1".into()),
                 scrubbed: true,
             });
-        put_item(&mut state, "tx-1", "import-imp-1", scoped_author);
+        put_item("tx-1", "import-imp-1", scoped_author);
 
         // Legacy unscrubbed import row must fail closed for every caller.
-        put_item(
-            &mut state,
-            "tx-legacy",
-            "import-legacy",
-            "import:legacy".into(),
-        );
+        put_item("tx-legacy", "import-legacy", "import:legacy".into());
 
         let owner = Actor::owner();
         let creator_device = Actor::device("principal-a", "dev-a");
@@ -5235,7 +5223,7 @@ mod tests {
             *mission_id = "m2".into();
         }
 
-        let viewer = |actor| Viewer::canonical(actor).reading(Transcripts::new(&state, &sql));
+        let viewer = |actor| Viewer::canonical(actor).reading(Transcripts::new(&sql));
         assert!(agent_can_see_thread(
             &state,
             &viewer(&owner),
