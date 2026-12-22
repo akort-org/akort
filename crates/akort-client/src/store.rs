@@ -26,6 +26,7 @@ use crate::{ClientError, staging, v1};
 mod cursor_flush;
 mod listing;
 mod submit;
+mod transcript_tail;
 
 use cursor_flush::CursorLedger;
 use listing::{
@@ -33,6 +34,7 @@ use listing::{
     list_all_pages, with_page,
 };
 use submit::ShownCommand;
+use transcript_tail::TranscriptTail;
 
 const OUTBOUND_CAPACITY: usize = 1024;
 const ROUTE_EVENT_RESIDENCY: usize = 1000;
@@ -3320,6 +3322,7 @@ enum Loaded {
     Change(Change),
     /// How complete one of the lists of this load is.
     List(ListReport),
+    TranscriptTail(TranscriptTail),
     Projects {
         rows: Vec<v1::Project>,
         complete: bool,
@@ -7562,6 +7565,9 @@ impl Inner {
                         let source = ListSource::interest(&interest_id, unscoped, generation_fetch);
                         state.note_list(report, source);
                     }
+                    Loaded::TranscriptTail(tail) => {
+                        state.note_transcript_tail(tail, generation_fetch);
+                    }
                     Loaded::Projects {
                         rows,
                         complete,
@@ -8017,11 +8023,13 @@ impl Inner {
                         })
                         .await?;
                     at = r.at;
+                    let tail = TranscriptTail::of(spec, r.page.as_ref());
                     rows.extend(
                         r.rows
                             .into_iter()
                             .map(|x| Loaded::Change(Change::TranscriptItem(x))),
                     );
+                    rows.extend(tail.map(Loaded::TranscriptTail));
                 }
                 Collection::Requests => {
                     load.list(
