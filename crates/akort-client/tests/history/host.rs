@@ -16,6 +16,7 @@ use crate::common::{HookedClient, interest_live, scope, shadow, target, until, w
 
 pub const THREAD: &str = "t-a";
 pub const CHAT: &str = "chat";
+pub const ENVIRONMENT: &str = "environment";
 /// Delivers the live changes of every thread, as the environment's own interest does.
 const FEED: &str = "feed";
 
@@ -33,7 +34,7 @@ pub struct World {
 pub struct Ask {
     pub token: String,
     pub size: u32,
-    thread_id: String,
+    pub thread_id: String,
     world: Arc<Mutex<World>>,
     reply: oneshot::Sender<Reply>,
 }
@@ -72,6 +73,11 @@ impl Ask {
         }
     }
 
+    /// The store has dropped the call.
+    pub fn is_abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
+
     /// Hands over a page read earlier, or a failure.
     pub fn answer(self, reply: Reply) {
         self.reply.send(reply).ok();
@@ -88,6 +94,8 @@ pub struct Host {
     pub client: Arc<HookedClient>,
     pub world: Arc<Mutex<World>>,
     asks: mpsc::UnboundedReceiver<Ask>,
+    /// The interest that delivers the live changes.
+    feed: &'static str,
     cursor: u64,
 }
 
@@ -113,6 +121,38 @@ pub fn row(thread_id: &str, ordinal: u64, revision: u64) -> v1::TranscriptItem {
 impl Host {
     /// A connected store and a host whose thread has the messages `1..=total`.
     pub async fn with(total: u64) -> Self {
+        let host = Self::connected(total, FEED);
+        host.store.open_interest(InterestSpec {
+            interest_id: FEED.into(),
+            collection: Collection::Missions,
+            target: v1::Target::default(),
+            filter: String::new(),
+            page_size: 0,
+        });
+        host.live(FEED).await;
+        host
+    }
+
+    /// `with`, but the environment's own interest delivers the live changes.
+    pub async fn in_environment(total: u64) -> Self {
+        let host = Self::connected(total, ENVIRONMENT);
+        host.open_environment().await;
+        host
+    }
+
+    pub async fn open_environment(&self) {
+        self.store.open_environment_interest();
+        self.live(ENVIRONMENT).await;
+    }
+
+    /// A store that is connected, or about to be, and has no interest open.
+    pub fn connected(total: u64, feed: &'static str) -> Self {
+        let host = Self::offline(total, feed);
+        host.store.start();
+        host
+    }
+
+    pub fn offline(total: u64, feed: &'static str) -> Self {
         let client = HookedClient::wrap(shadow().0, true);
         let world = Arc::<Mutex<World>>::default();
         let (entered, asks) = mpsc::unbounded_channel();
@@ -134,23 +174,15 @@ impl Host {
             Box::pin(async move { answer.await.expect("the test answers every page") })
         });
         let store = AkortStore::new(client.clone(), scope());
-        store.start();
         let host = Self {
             store,
             client,
             world,
             asks,
+            feed,
             cursor: 0,
         };
         host.fill(THREAD, 1..=total);
-        host.store.open_interest(InterestSpec {
-            interest_id: FEED.into(),
-            collection: Collection::Missions,
-            target: v1::Target::default(),
-            filter: String::new(),
-            page_size: 0,
-        });
-        host.live(FEED).await;
         host
     }
 
@@ -173,8 +205,8 @@ impl Host {
         self.open_chat("epoch", "t-epoch", 1).await;
     }
 
-    /// Opens an interest and returns its newest page's request.
-    pub async fn ask_chat(&mut self, interest_id: &str, thread_id: &str, page_size: u32) -> Ask {
+    /// Opens an interest in a thread and waits for nothing.
+    pub fn show(&self, interest_id: &str, thread_id: &str, page_size: u32) {
         self.store.open_interest(InterestSpec {
             interest_id: interest_id.into(),
             collection: Collection::Transcript,
@@ -185,6 +217,11 @@ impl Host {
             filter: String::new(),
             page_size,
         });
+    }
+
+    /// Opens an interest and returns its newest page's request.
+    pub async fn ask_chat(&mut self, interest_id: &str, thread_id: &str, page_size: u32) -> Ask {
+        self.show(interest_id, thread_id, page_size);
         let ask = self.next_ask().await;
         assert_eq!((ask.token.as_str(), ask.size), ("", page_size));
         ask
@@ -207,6 +244,23 @@ impl Host {
 
     pub fn has_no_ask(&mut self) -> bool {
         self.asks.try_recv().is_err()
+    }
+
+    pub fn try_ask(&mut self) -> Option<Ask> {
+        self.asks.try_recv().ok()
+    }
+
+    /// Lets the store do all it can without another answer; every task here runs on one thread.
+    pub async fn settle(&self) {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Whether the store asks for nothing, however long it is given.
+    pub async fn is_quiet(&mut self) -> bool {
+        self.settle().await;
+        self.has_no_ask()
     }
 
     /// Starts a load and returns the request of its first page.
@@ -249,10 +303,11 @@ impl Host {
         self.cursor += 1;
         let cursor = self.cursor;
         self.client
-            .push_event(FEED, cursor, request_id, change)
+            .push_event(self.feed, cursor, request_id, change)
             .await;
+        let feed = self.feed;
         until(&self.store, move |s| {
-            s.interest(FEED)
+            s.interest(feed)
                 .is_some_and(|feed| feed.applied_cursor == Some(cursor))
         })
         .await;
@@ -260,10 +315,14 @@ impl Host {
 
     /// Adds or edits a message at the host and live.
     pub async fn write(&mut self, ordinal: u64, revision: u64) {
-        let row = row(THREAD, ordinal, revision);
+        self.write_in(THREAD, ordinal, revision).await;
+    }
+
+    pub async fn write_in(&mut self, thread_id: &str, ordinal: u64, revision: u64) {
+        let row = row(thread_id, ordinal, revision);
         {
             let mut world = self.world.lock();
-            let rows = world.threads.entry(THREAD.into()).or_default();
+            let rows = world.threads.entry(thread_id.into()).or_default();
             rows.insert(ordinal, row.clone());
         }
         self.deliver(None, Change::TranscriptItem(row)).await;
@@ -286,6 +345,23 @@ impl Host {
         self.deliver(None, Change::Deleted(deleted)).await;
     }
 
+    pub fn is_stale(&self, thread_id: &str) -> bool {
+        is_stale(&self.store.snapshot(), thread_id)
+    }
+
+    pub async fn until_stale(&self, thread_id: &str) {
+        let thread_id = thread_id.to_owned();
+        until(&self.store, move |s| is_stale(s, &thread_id)).await;
+    }
+
+    pub async fn until_fresh(&self, thread_id: &str) {
+        let thread_id = thread_id.to_owned();
+        let is_fresh = move |s: &StoreSnapshot| {
+            s.transcript.thread(&thread_id).is_some() && !is_stale(s, &thread_id)
+        };
+        until(&self.store, is_fresh).await;
+    }
+
     pub fn loaded(&self) -> Vec<u64> {
         loaded(&self.store.snapshot())
     }
@@ -304,6 +380,18 @@ impl Host {
             _ => None,
         }
     }
+}
+
+fn is_stale(snapshot: &StoreSnapshot, thread_id: &str) -> bool {
+    let window = snapshot.transcript.thread(thread_id);
+    window.is_some_and(|window| window.is_stale())
+}
+
+pub fn loaded_in(snapshot: &StoreSnapshot, thread_id: &str) -> Vec<u64> {
+    let window = snapshot.transcript.thread(thread_id);
+    window.map_or_else(Vec::new, |window| {
+        window.rows().map(|row| row.ordinal).collect()
+    })
 }
 
 /// The loaded ordinals in order, after checking what must agree with the window.

@@ -268,7 +268,6 @@ async fn race_4_a_longer_refresh_decides_the_token() {
     host.store.close();
 }
 
-/// Fails once visited threads are evicted or trimmed without a look at the pins.
 #[tokio::test]
 async fn race_5_a_pinned_thread_keeps_its_rows_while_others_come_and_go() {
     let mut host = Host::opened(300, 40).await;
@@ -284,8 +283,11 @@ async fn race_5_a_pinned_thread_keeps_its_rows_while_others_come_and_go() {
         host.fill(&other, 1..=3);
         host.open_chat("visit", &other, 40).await;
     }
+    let snapshot = host.store.snapshot();
+    assert!(snapshot.transcript.thread("other-0").is_none(), "evicted");
     assert_eq!(host.loaded(), run(1..=300));
     drop(kept);
+    assert_eq!(host.loaded(), run(101..=300), "now it is one of them");
     host.store.close();
 }
 

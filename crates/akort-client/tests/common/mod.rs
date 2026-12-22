@@ -402,12 +402,7 @@ impl HookedClient {
         request_id: Option<&str>,
         change: v1::event::Change,
     ) {
-        let tx = self.stream_tx.lock().clone().expect("stream active");
-        let generation = *self
-            .gens
-            .lock()
-            .get(interest_id)
-            .expect("subscribed interest");
+        let generation = self.generation(interest_id);
         let delta = v1::DeltaFrame {
             cursor,
             interest_id: interest_id.into(),
@@ -418,11 +413,29 @@ impl HookedClient {
                 change: Some(change),
             }),
         };
-        tx.send(Ok(v1::ServerFrame {
-            frame: Some(v1::server_frame::Frame::Delta(delta)),
-        }))
-        .await
-        .unwrap();
+        self.push_frame(v1::server_frame::Frame::Delta(delta)).await;
+    }
+
+    /// Tells the store that changes of the interest were lost.
+    pub async fn push_gap(&self, interest_id: &str, reason: &str) {
+        let gap = v1::GapFrame {
+            interest_id: interest_id.into(),
+            generation: self.generation(interest_id),
+            reason: reason.into(),
+            ..Default::default()
+        };
+        self.push_frame(v1::server_frame::Frame::Gap(gap)).await;
+    }
+
+    pub fn generation(&self, interest_id: &str) -> u64 {
+        let gens = self.gens.lock();
+        *gens.get(interest_id).expect("subscribed interest")
+    }
+
+    async fn push_frame(&self, frame: v1::server_frame::Frame) {
+        let tx = self.stream_tx.lock().clone().expect("stream active");
+        let frame = v1::ServerFrame { frame: Some(frame) };
+        tx.send(Ok(frame)).await.unwrap();
     }
 }
 
