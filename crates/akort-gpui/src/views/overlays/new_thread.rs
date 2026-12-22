@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::components;
-use crate::favicon_cache::{FaviconCache, favicon_cache_key};
+use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
 use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
@@ -387,6 +387,8 @@ pub(super) fn render_new_thread_popover(
     let routes = available_starting_routes(session, &env.id);
     let starting_route = &routes[route_idx % routes.len()];
 
+    cx.default_global::<FaviconCache>()
+        .begin_render_pass(FaviconSurface::NewThread);
     let (project_label, project_icon_tile) = if let Some(proj) = project {
         let favicon = if project_wants_favicon(proj.settings.as_ref()) {
             let path = proj
@@ -394,7 +396,7 @@ pub(super) fn render_new_thread_popover(
                 .as_ref()
                 .map_or("", |s| s.favicon_path.as_str());
             let key = favicon_cache_key(proj.revision, path);
-            FaviconCache::ensure_loaded(&proj.id, &key, session, cx)
+            FaviconCache::ensure_loaded(FaviconSurface::NewThread, &proj.id, &key, session, cx)
         } else {
             None
         };

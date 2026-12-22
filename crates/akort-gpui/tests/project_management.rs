@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{AkortStore, BackendMode, DeviceScope, StoreSnapshot, connect, v1};
 use akort_gpui::RootView;
-use akort_gpui::favicon_cache::{FaviconCache, FaviconState, favicon_cache_key};
+use akort_gpui::favicon_cache::{FaviconCache, FaviconState, FaviconSurface, favicon_cache_key};
 use akort_gpui::project_icon::render_project_icon;
 use akort_gpui::project_palette::ProjectColor;
 use akort_gpui::session::{DesktopSession, bootstrap_store};
@@ -141,7 +141,7 @@ impl Harness {
     fn load_and_wait_favicon(&mut self, pid: &str, path: &str) {
         let key = favicon_cache_key(self.rev(pid), path);
         self.session.update(&mut self.vcx, |s, cx| {
-            let _ = FaviconCache::ensure_loaded(pid, &key, s, cx);
+            let _ = FaviconCache::ensure_loaded(FaviconSurface::Rail, pid, &key, s, cx);
         });
         let pid_owned = pid.to_owned();
         let key_owned = key.clone();

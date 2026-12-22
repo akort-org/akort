@@ -6,7 +6,8 @@ use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{AkortStore, BackendMode, DeviceScope, StoreSnapshot, connect, v1};
 use akort_gpui::RootView;
 use akort_gpui::favicon_cache::{
-    FaviconCache, FaviconState, MAX_CACHED_FAVICON_DIM, MAX_CACHED_FAVICONS, favicon_cache_key,
+    FaviconCache, FaviconState, FaviconSurface, MAX_CACHED_FAVICON_DIM, MAX_CACHED_FAVICONS,
+    favicon_cache_key,
 };
 use akort_gpui::project_palette::ProjectColor;
 use akort_gpui::session::{DesktopSession, bootstrap_store};
@@ -273,7 +274,7 @@ fn six_1024_favicons_downsample_and_fit_without_eviction_thrash(cx: &mut TestApp
         .collect();
     for (pid, key) in &keys {
         h.session.update(&mut h.vcx, |s, cx| {
-            let _ = FaviconCache::ensure_loaded(pid, key, s, cx);
+            let _ = FaviconCache::ensure_loaded(FaviconSurface::Rail, pid, key, s, cx);
         });
     }
     h.wait_until("6 cached", |h| {
@@ -485,14 +486,15 @@ fn sidebar_700_projects_settles_without_favicon_refetch_cycle(cx: &mut TestAppCo
     for _pass in 0..64 {
         let before = cx.read(|cx| cx.global::<FaviconCache>().fetch_dispatches());
         session.update(cx, |s, cx| {
-            cx.default_global::<FaviconCache>().begin_render_pass();
+            cx.default_global::<FaviconCache>()
+                .begin_render_pass(FaviconSurface::Rail);
             for group in &groups {
                 let path = group
                     .settings
                     .as_ref()
                     .map_or("", |st| st.favicon_path.as_str());
                 let key = favicon_cache_key(group.revision, path);
-                let _ = FaviconCache::ensure_loaded(&group.id, &key, s, cx);
+                let _ = FaviconCache::ensure_loaded(FaviconSurface::Rail, &group.id, &key, s, cx);
             }
         });
         let started = cx.read(|cx| cx.global::<FaviconCache>().fetch_dispatches() > before);
@@ -580,8 +582,15 @@ fn sidebar_700_projects_settles_without_favicon_refetch_cycle(cx: &mut TestAppCo
     let filtered_key = favicon_cache_key(filtered_group.revision, filtered_path);
     let dispatches_before_filter = vcx.read(|cx| cx.global::<FaviconCache>().fetch_dispatches());
     session.update(&mut vcx.clone(), |s, cx| {
-        cx.default_global::<FaviconCache>().begin_render_pass();
-        let _ = FaviconCache::ensure_loaded(&filtered_group.id, &filtered_key, s, cx);
+        cx.default_global::<FaviconCache>()
+            .begin_render_pass(FaviconSurface::Rail);
+        let _ = FaviconCache::ensure_loaded(
+            FaviconSurface::Rail,
+            &filtered_group.id,
+            &filtered_key,
+            s,
+            cx,
+        );
     });
     vcx.read(|cx| {
         let cache = cx.global::<FaviconCache>();

@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::components;
+use crate::favicon_cache::{FaviconCache, FaviconSurface};
 use crate::layout::{LayoutMode, LayoutRects};
 use crate::session::DesktopSession;
 use crate::theme;
@@ -95,6 +96,8 @@ pub fn render_home(
     let _reader = crate::views::scale_counters::project_list_read_by(
         crate::views::scale_counters::Surface::Home,
     );
+    cx.default_global::<FaviconCache>()
+        .begin_render_pass(FaviconSurface::Page);
     let bump = layout.type_bump;
     let two_column = is_two_column(layout);
     let groups = grouped_projects(session, false).active;

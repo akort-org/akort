@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::components;
-use crate::favicon_cache::{FaviconCache, favicon_cache_key};
+use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
 use crate::layout::LayoutRects;
 pub use crate::project_icon::project_monogram;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
@@ -336,7 +336,28 @@ pub(crate) fn active_thread_project(
     Some((name, icon))
 }
 
+/// The icon in the window header, the only one there.
 pub(crate) fn load_favicon(
+    project_id: &str,
+    settings: Option<&v1::ProjectSettings>,
+    revision: u64,
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Option<Arc<RenderImage>> {
+    cx.default_global::<FaviconCache>()
+        .begin_render_pass(FaviconSurface::Header);
+    load_favicon_for(
+        FaviconSurface::Header,
+        project_id,
+        settings,
+        revision,
+        session,
+        cx,
+    )
+}
+
+fn load_favicon_for(
+    surface: FaviconSurface,
     project_id: &str,
     settings: Option<&v1::ProjectSettings>,
     revision: u64,
@@ -348,15 +369,32 @@ pub(crate) fn load_favicon(
     }
     let path = settings.map_or("", |s| s.favicon_path.as_str());
     let key = favicon_cache_key(revision, path);
-    FaviconCache::ensure_loaded(project_id, &key, session, cx)
+    FaviconCache::ensure_loaded(surface, project_id, &key, session, cx)
 }
 
+/// The icon of a project on Home.
 pub(crate) fn resolve_project_favicon(
     group: &ProjectGroup,
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> Option<Arc<RenderImage>> {
-    load_favicon(
+    load_favicon_for(
+        FaviconSurface::Page,
+        &group.id,
+        group.settings.as_ref(),
+        group.revision,
+        session,
+        cx,
+    )
+}
+
+fn rail_favicon(
+    group: &ProjectGroup,
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> Option<Arc<RenderImage>> {
+    load_favicon_for(
+        FaviconSurface::Rail,
         &group.id,
         group.settings.as_ref(),
         group.revision,
@@ -438,7 +476,7 @@ fn render_project_group(
     #[cfg(test)]
     crate::views::scale_counters::built(crate::views::scale_counters::Surface::Sidebar);
     let collapsed = collapsed_projects.contains(&group.id);
-    let favicon = resolve_project_favicon(&group, session, cx);
+    let favicon = rail_favicon(&group, session, cx);
     let icon_tile = render_project_icon(&group.name, group.settings.as_ref(), favicon, 20.0);
     let (pid, settings_pid, archive_pid) = (group.id.clone(), group.id.clone(), group.id.clone());
     let next_archived = !group.archived;
@@ -626,7 +664,8 @@ pub(crate) fn render_projects_section(
     in_drawer: bool,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    cx.default_global::<FaviconCache>().begin_render_pass();
+    cx.default_global::<FaviconCache>()
+        .begin_render_pass(FaviconSurface::Rail);
     let bump = layout.type_bump;
     let (collapsed, filter_active, archived_expanded) = shell_ui
         .map(|ui| {
@@ -790,7 +829,8 @@ pub(crate) fn render_folded_project_tiles(
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> Vec<AnyElement> {
-    cx.default_global::<FaviconCache>().begin_render_pass();
+    cx.default_global::<FaviconCache>()
+        .begin_render_pass(FaviconSurface::Rail);
     let full_page_open = session.full_page_open();
     let active_project = session
         .active_mission()
@@ -824,7 +864,7 @@ pub(crate) fn render_folded_project_tiles(
         .into_iter()
         .map(|group| {
             let active = active_project == Some(group.id.as_str()) && !full_page_open;
-            let favicon = resolve_project_favicon(&group, session, cx);
+            let favicon = rail_favicon(&group, session, cx);
             let icon_tile =
                 render_project_icon(&group.name, group.settings.as_ref(), favicon, 24.0);
             let first_mission = group.missions.first().map(|(id, _)| id.clone());
