@@ -20,7 +20,7 @@ use crate::clock::ts;
 use crate::error::{
     Rejection, conflict_with, gate_blocked, invalid, issue, not_found, revision_conflict,
 };
-use crate::plan_engine::review_gates::lane_pr;
+use crate::plan_engine::review_gates::bound_pr;
 use crate::state::{DaemonState, ScopedMode, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -99,7 +99,7 @@ fn kind_matches(expected: &str, actual: &str) -> bool {
 }
 
 /// Binds evidence to `(check_id, lane_id, head_sha, expected_kind)`.
-fn bind_evidence(
+pub(crate) fn bind_evidence(
     tx: &Tx,
     check: &v1::StageCheck,
     stage: &v1::Stage,
@@ -138,7 +138,7 @@ fn bind_evidence(
     {
         return Err(issue(IssueCode::StaleTurn));
     }
-    let head = lane_pr(tx.state(), lane_id)
+    let head = bound_pr(tx.state(), lane_id)
         .map_or(attestation.head_sha.as_str(), |pr| pr.head_sha.as_str());
     if head != attestation.head_sha {
         return Err(issue(IssueCode::StaleTurn));

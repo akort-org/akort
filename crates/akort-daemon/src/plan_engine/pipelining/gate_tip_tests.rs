@@ -43,6 +43,21 @@ fn settle(tx: &mut Tx) {
     settle_attempt(tx, LANE, &attempt, true).expect("settles");
 }
 
+/// Whether a stage check of the lane takes its settled attempt as verification evidence.
+fn stage_takes_the_attempt(tx: &Tx) -> Result<(), Rejection> {
+    let check = v1::StageCheck {
+        expected_kind: "verification".to_owned(),
+        ..Default::default()
+    };
+    let stage = v1::Stage {
+        owner: Some(tx.make_ref("plan_nodes", LANE, 1)),
+        ..Default::default()
+    };
+    let attempt = tx.internal_ref().nodes[LANE].attestation.as_ref();
+    let evidence = tx.make_ref("attestations", &attempt.expect("minted").attempt_id, 1);
+    crate::mission::control::bind_evidence(tx, &check, &stage, &evidence)
+}
+
 fn witnessed(at: &str) -> v1::MarkDoneRequest {
     let record = v1::RedBeforeGreen {
         test_command: "cargo test".to_owned(),
@@ -82,6 +97,7 @@ async fn a_linked_pr_does_not_bind_a_node_judged_at_its_local_tip() {
         settle(tx);
         assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), Some(&*head()));
         assert_eq!(gate_head(tx), head());
+        assert!(stage_takes_the_attempt(tx).is_ok());
         let foreign = mark_done_admitted(tx, &witnessed(&other()), admitted(&head()));
         let foreign = foreign.expect_err("the witness names the PR head");
         assert_eq!(foreign.code(), Some(IssueCode::InvalidArgument));
@@ -106,6 +122,11 @@ async fn ordinary_nodes_stay_bound_to_the_linked_pr_head() {
     in_txs(mint, |tx| {
         settle(tx);
         assert_eq!(gate_head(tx), other());
+        assert!(stage_takes_the_attempt(tx).is_ok());
+        put_pr(tx, "pr-248", &head(), MergeQueueState::Merged);
+        let moved = stage_takes_the_attempt(tx).expect_err("the PR head moved on");
+        assert_eq!(moved.code(), Some(IssueCode::StaleTurn));
+        put_pr(tx, "pr-248", &other(), MergeQueueState::Merged);
         let off = mark_done(tx, &witnessed(&head())).expect_err("not the PR head");
         assert_eq!(off.code(), Some(IssueCode::InvalidArgument));
         assert!(mark_done(tx, &witnessed(&other())).is_ok());
