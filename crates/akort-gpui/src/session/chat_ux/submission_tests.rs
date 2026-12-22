@@ -20,7 +20,13 @@ fn shadow_session(
     AkortStore,
     Entity<DesktopSession>,
 ) {
-    let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    // Single-threaded: GPUI's test scheduler rejects wakes from other threads.
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
     let (store, shadow, mission_id) = rt.block_on(async {
         let connected = connect(BackendMode::Shadow).await.unwrap();
         let scope = DeviceScope {

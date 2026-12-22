@@ -71,6 +71,7 @@ fn file_paths_keep_their_spaces() {
 
 #[gpui::test]
 fn path_shaped_queries_search_text_until_path_mode_is_chosen(cx: &mut TestAppContext) {
+    let _serial = super::DOCS_UI.lock();
     let (rt, state, session) = open(cx);
     session.update(cx, |s, cx| {
         Arc::make_mut(&mut s.snapshot).missions = Arc::new(BTreeMap::from([(
@@ -121,6 +122,7 @@ impl Render for GuideHost {
 
 #[gpui::test]
 fn write_guide_waits_for_a_read_that_found_nothing(cx: &mut TestAppContext) {
+    let _serial = super::DOCS_UI.lock();
     let (rt, state, session) = open(cx);
     let (host, vcx) = cx.add_window_view(|_, _| GuideHost(session.clone()));
     let mut vcx = vcx.clone();
