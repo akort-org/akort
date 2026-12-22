@@ -6,6 +6,7 @@ use akort_client::StoreSnapshot;
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 
 use super::OutgoingPhase;
+use crate::session::interests::{COORDINATOR_QUEUE, COORDINATOR_TRANSCRIPT};
 use crate::v1;
 use crate::views::coordinator::coordinator_composer_focus_handle;
 use crate::views::scale_counters::Surface;
@@ -148,6 +149,14 @@ impl Sent {
         });
     }
 
+    fn publish_applied(&mut self, interest_id: &str, cursor: u64) {
+        self.publish_interests(|status| {
+            if status.interest_id == interest_id {
+                status.applied_cursor = Some(cursor);
+            }
+        });
+    }
+
     /// The thread's interests report `edit`ed positions.
     fn publish_interests(&mut self, edit: impl Fn(&mut akort_client::InterestStatus)) {
         self.app.publish(|next| {
@@ -215,6 +224,65 @@ fn a_row_outside_the_loaded_window_settles_its_message(cx: &mut TestAppContext) 
         next.request_rows = Arc::new([row].into_iter().collect());
     });
     assert_eq!((sent.drawn(), sent.phase()), (0, None));
+}
+
+#[gpui::test]
+fn a_transcript_ahead_of_the_queue_does_not_settle_a_queued_message(cx: &mut TestAppContext) {
+    let mut sent = Sent::open(ROWS, cx);
+    sent.publish_receipt("queue", "queue-1");
+    sent.publish_applied(COORDINATOR_TRANSCRIPT, COMMITTED + 1);
+    assert_eq!((sent.drawn(), sent.phase()), (1, Some("Sent".to_owned())));
+    sent.app.publish(|next| {
+        let item = v1::QueueItem {
+            thread_id: thread_id(0),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut next.queue).insert("queue-1".to_owned(), item);
+    });
+    assert_eq!((sent.drawn(), sent.phase()), (0, None));
+}
+
+/// The item came and went between two snapshots, and the transcript stream has nothing to say about it.
+#[gpui::test]
+fn a_queued_message_promoted_unseen_is_settled_by_the_queue_alone(cx: &mut TestAppContext) {
+    let mut sent = Sent::open(ROWS, cx);
+    sent.publish_receipt("queue", "queue-1");
+    sent.publish_applied(COORDINATOR_QUEUE, COMMITTED - 1);
+    assert_eq!(sent.phase(), Some("Sent".to_owned()), "it can still come");
+    sent.publish_row();
+    sent.publish_applied(COORDINATOR_QUEUE, COMMITTED + 1);
+    assert_eq!((sent.drawn(), sent.phase()), (1, None));
+}
+
+#[gpui::test]
+fn a_row_left_to_a_pending_refresh_keeps_its_message(cx: &mut TestAppContext) {
+    let mut sent = Sent::open(ROWS, cx);
+    let (request_id, id) = (sent.request_id.clone(), sent.host_id());
+    sent.app.publish(|next| {
+        next.set_thread_stale(&thread_id(0), true);
+        next.request_rows = Arc::new([(request_id, id)].into_iter().collect());
+    });
+    assert_eq!(sent.drawn(), 1);
+    assert!(sent.phase().is_some());
+    let ordinal = sent.app.scale.visible_rows;
+    sent.app.publish(|next| {
+        put_row(next, 0, ordinal, TEXT.to_owned());
+        next.set_thread_stale(&thread_id(0), false);
+    });
+    assert_eq!((sent.drawn(), sent.phase()), (1, None));
+}
+
+#[gpui::test]
+fn a_refresh_without_the_row_settles_its_message(cx: &mut TestAppContext) {
+    let mut sent = Sent::open(ROWS, cx);
+    sent.publish_receipt("transcript", "never-loaded");
+    sent.app
+        .publish(|next| next.set_thread_stale(&thread_id(0), true));
+    sent.publish_applied(COORDINATOR_TRANSCRIPT, COMMITTED);
+    assert_eq!(sent.phase(), Some("Sent".to_owned()), "refresh pending");
+    sent.app
+        .publish(|next| next.set_thread_stale(&thread_id(0), false));
+    assert_eq!(sent.phase(), None);
 }
 
 /// A send that the host queues and takes in one commit: its row carries the request, its receipt names the queue.

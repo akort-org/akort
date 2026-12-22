@@ -113,10 +113,8 @@ fn a_switch_finishes_when_the_snapshot_names_the_thread(cx: &mut TestAppContext)
     assert!(!has_transcript_interest(&app), "nobody shows thread 0 now");
     app.publish(|snapshot| snapshot.missions = full.missions.clone());
     assert!(!has_transcript_interest(&app));
-    app.publish(|snapshot| {
-        snapshot.agents = full.agents.clone();
-        Arc::make_mut(&mut snapshot.drafts).insert(thread_id(1), "Half a thought".to_owned());
-    });
+    app.act(|session, _| session.store.set_draft(&thread_id(1), "Half a thought"));
+    app.publish(|snapshot| snapshot.agents = full.agents.clone());
     assert!(has_transcript_interest(&app));
     assert!(shows_last_row_of(&mut app, 1));
     app.act(|session, _| {
@@ -127,6 +125,57 @@ fn a_switch_finishes_when_the_snapshot_names_the_thread(cx: &mut TestAppContext)
     app.session.read_with(&app.vcx, |session, _| {
         assert_eq!(session.composer_draft, "Half a thought, longer");
     });
+}
+
+/// The published snapshot never hears of the draft here, as when its listener has not run yet.
+#[gpui::test]
+fn a_draft_survives_a_quick_switch_away_and_back(cx: &mut TestAppContext) {
+    let mut app = ScaleApp::open(scale(ROWS), cx);
+    app.act(|session, cx| {
+        session.set_composer_draft("Half a thought".to_owned(), cx);
+        session.select_mission(mission_id(1), cx);
+        assert_eq!(session.composer_draft, "");
+        session.select_mission(mission_id(0), cx);
+        assert!(session.snapshot.drafts.is_empty(), "the listener lags");
+        assert_eq!(session.composer_draft, "Half a thought");
+    });
+}
+
+/// Types into thread 1 before its agent is loaded; returns the composer and the stored draft afterwards.
+fn type_before_the_agent_loads(saved: &str, cx: &mut TestAppContext) -> [String; 2] {
+    let mut app = ScaleApp::open(scale(ROWS), cx);
+    let full = app.session.read_with(&app.vcx, |s, _| s.snapshot.clone());
+    app.publish(|snapshot| {
+        Arc::make_mut(&mut snapshot.agents).remove(&coordinator_id(1));
+    });
+    app.act(|session, cx| {
+        session.set_composer_draft("For thread 0".to_owned(), cx);
+        session.store.set_draft(&thread_id(1), saved);
+        session.select_mission(mission_id(1), cx);
+        session.set_composer_draft("Typed early".to_owned(), cx);
+        session.select_mission(mission_id(1), cx);
+        assert_eq!(session.composer_draft, "Typed early", "selected again");
+    });
+    app.publish(|snapshot| snapshot.agents = full.agents.clone());
+    app.session.read_with(&app.vcx, |session, _| {
+        let drafts = session.store.snapshot().drafts.clone();
+        assert_eq!(drafts[&thread_id(0)], "For thread 0");
+        [
+            session.composer_draft.clone(),
+            drafts.get(&thread_id(1)).cloned().unwrap_or_default(),
+        ]
+    })
+}
+
+#[gpui::test]
+fn text_typed_before_the_agent_loads_becomes_its_draft(cx: &mut TestAppContext) {
+    assert_eq!(type_before_the_agent_loads("", cx), ["Typed early"; 2]);
+}
+
+#[gpui::test]
+fn text_typed_before_the_agent_loads_goes_below_the_saved_draft(cx: &mut TestAppContext) {
+    let both = "Saved\n\nTyped early";
+    assert_eq!(type_before_the_agent_loads("Saved", cx), [both; 2]);
 }
 
 #[gpui::test]

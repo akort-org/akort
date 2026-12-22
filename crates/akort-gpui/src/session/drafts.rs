@@ -91,6 +91,17 @@ pub(super) fn coordinator_thread_id_in_snapshot(
     snapshot.agents.get(root).map(|a| a.thread_id.clone())
 }
 
+/// `added` below `current`, a blank line apart; a blank side is left out.
+pub(super) fn join_drafts(current: String, added: String) -> String {
+    if current.trim().is_empty() {
+        added
+    } else if added.trim().is_empty() {
+        current
+    } else {
+        format!("{}\n\n{added}", current.trim_end())
+    }
+}
+
 fn append_quote_text(existing: &str, quote: &str) -> String {
     if existing.trim().is_empty() {
         quote.to_owned()

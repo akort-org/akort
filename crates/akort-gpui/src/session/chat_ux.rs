@@ -14,6 +14,8 @@ use akort_client::{ClientError, QueueEdit, Rpc, SendOptions, StoreSnapshot};
 use gpui::{App, Context};
 
 use super::DesktopSession;
+#[cfg(test)]
+use super::interests::COORDINATOR_QUEUE;
 use crate::theme::AgentState;
 use crate::v1;
 use crate::views::agent_chat::delivery::{self, ActiveTurn, TurnState};
@@ -78,11 +80,12 @@ impl DesktopSession {
         self.turns.is_current(&self.snapshot, thread_id)
     }
 
-    /// Takes `interest_id` for `thread_id` as given, without opening it on the store.
+    /// Takes `interest_id` and the Coordinator queue for `thread_id` as given, without opening them on the store.
     #[cfg(test)]
     pub(crate) fn assume_transcript_interest(&self, interest_id: &str, thread_id: &str) {
+        let queue = Some((COORDINATOR_QUEUE.to_owned(), 0));
         self.turns
-            .cover_from(&self.store, interest_id, thread_id, 0);
+            .cover_from(&self.store, interest_id, thread_id, 0, queue);
     }
 
     /// The turn `thread_id` is on, known only while a live interest keeps its transcript current.

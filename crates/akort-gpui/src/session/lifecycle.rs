@@ -12,7 +12,7 @@ use gpui::{App, Context};
 use super::{
     COORDINATOR_TRANSCRIPT, CoordinationAccountState, DesktopSession, DetailsSubView,
     OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, RemoteConnectMode, SchedulesUi,
-    SessionEvent, SettingsTab, WindowSlot, chat_ux, pr_guides,
+    SessionEvent, SettingsTab, WindowSlot, chat_ux, interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
 
@@ -195,13 +195,16 @@ impl DesktopSession {
             _window_closed: window_closed,
         };
         if let Some(thread) = session.coordinator_thread_id() {
-            session
-                .turns
-                .cover(&session.store, COORDINATOR_TRANSCRIPT, &thread);
+            session.turns.cover_chat(
+                &session.store,
+                COORDINATOR_TRANSCRIPT,
+                COORDINATOR_QUEUE,
+                &thread,
+            );
         }
         session.composer_draft = session
             .coordinator_thread_id()
-            .and_then(|thread| session.snapshot.drafts.get(&thread).cloned())
+            .and_then(|thread| session.store.snapshot().drafts.get(&thread).cloned())
             .unwrap_or_default();
         session
     }

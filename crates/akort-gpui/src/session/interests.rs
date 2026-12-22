@@ -44,7 +44,7 @@ pub(super) fn open_mission_tree_interest(store: &AkortStore, mission_id: &str, r
 
 /// Follows the Coordinator thread of whichever mission is open.
 pub(super) const COORDINATOR_TRANSCRIPT: &str = "coordinator-transcript";
-const COORDINATOR_QUEUE: &str = "coordinator-queue";
+pub(super) const COORDINATOR_QUEUE: &str = "coordinator-queue";
 
 pub(super) fn open_coordinator_thread_interests(store: &AkortStore, thread_id: &str) {
     use akort_client::{Collection, InterestSpec};
