@@ -133,11 +133,25 @@ pub const FONT_MONO: &str = "JetBrains Mono";
 
 static INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 static JETBRAINS_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+// GPUI's Linux text system only registers a variable face at its default weight, so the
+// weights the UI uses ship as static instances of the same files.
+static INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+static JETBRAINS_MONO_MEDIUM: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf");
+static JETBRAINS_MONO_SEMIBOLD: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-SemiBold.ttf");
 
 /// Registers the bundled variable faces before first measure; capture fails if this errors.
 pub fn load_bundled_fonts(cx: &App) -> gpui::Result<()> {
-    cx.text_system()
-        .add_fonts(vec![Cow::Borrowed(INTER), Cow::Borrowed(JETBRAINS_MONO)])
+    cx.text_system().add_fonts(vec![
+        Cow::Borrowed(INTER),
+        Cow::Borrowed(INTER_MEDIUM),
+        Cow::Borrowed(INTER_SEMIBOLD),
+        Cow::Borrowed(JETBRAINS_MONO),
+        Cow::Borrowed(JETBRAINS_MONO_MEDIUM),
+        Cow::Borrowed(JETBRAINS_MONO_SEMIBOLD),
+    ])
 }
 
 /// Type sizes in logical pixels at 1×, before the wide-display bump.

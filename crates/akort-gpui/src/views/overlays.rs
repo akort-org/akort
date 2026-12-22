@@ -249,10 +249,6 @@ pub(super) fn overlay_keycap(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-pub(super) fn top_highlight_seam() -> Div {
-    div().w_full().h(px(1.0)).flex_none().bg(theme::HIGHLIGHT)
-}
-
 fn context_menu_visible_in_window(
     menu: &crate::session::ContextMenuState,
     window_id: Option<WindowId>,
