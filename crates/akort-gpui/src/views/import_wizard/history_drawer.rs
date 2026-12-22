@@ -29,7 +29,7 @@ fn render_preview_form(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let detected = cached_detected_sources();
+    let detected = cached_detected_sources(cx);
     let input = source_input(source_kind, cx);
     let selected_items = selected_manifest
         .and_then(|m| m.r#ref.as_ref())
@@ -80,7 +80,7 @@ fn render_preview_form(
                             det.display_path.clone(),
                         ))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            ui_state().lock().source_kind = kind;
+                            ui_state(cx).source_kind = kind;
                             let path = full_path.clone();
                             ti.update(cx, |e, cx| e.set_text(path, cx));
                             cx.notify();
@@ -113,7 +113,7 @@ fn render_preview_form(
                 )))
                 .cursor_pointer()
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    ui_state().lock().source_kind = kind;
+                    ui_state(cx).source_kind = kind;
                     let ti = source_input(kind, cx);
                     if kind.is_snapshot() {
                         maybe_prefill_detected_path(&ti, kind, &det, cx);
@@ -161,7 +161,7 @@ fn render_preview_form(
                     components::primary_button("import-wizard-preview", "Preview import")
                         .flex_shrink_0()
                         .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-                            let kind = ui_state().lock().source_kind;
+                            let kind = ui_state(cx).source_kind;
                             let raw = source_input(kind, cx).read(cx).text().to_owned();
                             let env_id = session.snapshot.environment_id.clone();
                             match build_import_source_ref(kind, &raw, &env_id) {
@@ -274,7 +274,7 @@ fn render_manifest_rows(
                 )
                 .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
                     {
-                        let mut st = ui_state().lock();
+                        let st = ui_state(cx);
                         st.selected_manifest_id = Some(id.clone());
                         st.duplicate_policy = v1::DuplicatePolicy::Skip;
                     }
@@ -295,7 +295,7 @@ pub(super) fn render_history_drawer(
 ) -> AnyElement {
     let manifests = session.import_manifests();
     let (open, source_kind, duplicate_policy, selected_id) = {
-        let st = ui_state().lock();
+        let st = ui_state(cx);
         (
             st.history_drawer_open,
             st.source_kind,
@@ -320,7 +320,7 @@ pub(super) fn render_history_drawer(
         .hover(|s| s.bg(BG_TONAL))
         .cursor_pointer()
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-            let mut st = ui_state().lock();
+            let st = ui_state(cx);
             st.history_drawer_open = !st.history_drawer_open;
             cx.notify();
         }))

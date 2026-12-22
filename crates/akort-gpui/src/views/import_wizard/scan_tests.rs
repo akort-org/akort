@@ -5,8 +5,8 @@ use gpui::{
     Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px, size,
 };
 
-use super::super::state::{invalidate_discovery_caches, test_state_guard};
-use super::super::{render_import_wizard, reset_import_wizard_ui_state};
+use super::super::render_import_wizard;
+use super::super::state::invalidate_discovery_caches;
 use super::*;
 use crate::layout::compute_layout;
 use crate::views::test_support::test_session;
@@ -34,8 +34,8 @@ fn found(name: &str) -> LocalDiscovery {
     }
 }
 
-fn repo_names() -> Vec<String> {
-    cached_local_git_repos()
+fn repo_names(cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(cached_local_git_repos)
         .into_iter()
         .map(|repo| repo.display_name)
         .collect()
@@ -45,8 +45,6 @@ fn repo_names() -> Vec<String> {
 fn the_scan_runs_in_the_background_once_and_never_overwrites_an_invalidation(
     cx: &mut TestAppContext,
 ) {
-    let _guard = test_state_guard();
-    reset_import_wizard_ui_state();
     let session = test_session(cx, true);
     let runs = Arc::new(AtomicUsize::new(0));
     let start = |cx: &mut TestAppContext, name: &'static str| {
@@ -65,51 +63,65 @@ fn the_scan_runs_in_the_background_once_and_never_overwrites_an_invalidation(
     start(cx, "first");
     start(cx, "second");
     assert_eq!(runs.load(Ordering::SeqCst), 0, "nothing runs on the caller");
-    assert!(session.read_with(cx, |s, _| first_scan_pending(s)));
+    assert!(session.update(cx, |s, cx| first_scan_pending(s, cx)));
     cx.run_until_parked();
     assert_eq!(runs.load(Ordering::SeqCst), 1, "one scan in flight");
-    assert_eq!(repo_names(), ["first"]);
-    assert!(!scan_pending());
+    assert_eq!(repo_names(cx), ["first"]);
+    assert!(!cx.update(scan_pending));
 
-    invalidate_discovery_caches(session.entity_id());
+    cx.update(|cx| invalidate_discovery_caches(session.entity_id(), cx));
     assert_eq!(
-        repo_names(),
+        repo_names(cx),
         ["first"],
         "the old result stays while refreshing"
     );
     start(cx, "outdated");
-    invalidate_discovery_caches(session.entity_id());
+    cx.update(|cx| invalidate_discovery_caches(session.entity_id(), cx));
     cx.run_until_parked();
-    assert_eq!(repo_names(), ["first"], "a stale scan is not stored");
-    assert!(scan_pending());
+    assert_eq!(repo_names(cx), ["first"], "a stale scan is not stored");
+    assert!(cx.update(scan_pending));
     start(cx, "fresh");
     cx.run_until_parked();
-    assert_eq!(repo_names(), ["fresh"]);
-    reset_import_wizard_ui_state();
+    assert_eq!(repo_names(cx), ["fresh"]);
 }
 
 #[gpui::test]
 fn the_wizard_says_scanning_until_the_first_result(cx: &mut TestAppContext) {
-    let _guard = test_state_guard();
-    reset_import_wizard_ui_state();
     let session = test_session(cx, true);
-    let running = ui_state().lock().scan.begin().expect("a scan runs");
+    let running = cx
+        .update(|cx| ui_state(cx).scan.begin())
+        .expect("a scan runs");
 
     let (host, vcx) = cx.add_window_view(|_, _| Host(session.clone()));
     let mut vcx = vcx.clone();
     vcx.simulate_resize(size(px(1512.0), px(960.0)));
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("workspace-picker-scanning").is_some());
-    assert!(!ui_state().lock().selection_initialized);
+    assert!(!vcx.update(|_, cx| ui_state(cx).selection_initialized));
 
-    {
-        let mut st = ui_state().lock();
+    vcx.update(|_, cx| {
+        let st = ui_state(cx);
         assert!(st.scan.settle(running));
         st.discovered = Some(found("fresh"));
-    }
+    });
     host.update(&mut vcx, |_, cx| cx.notify());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("workspace-picker-scanning").is_none());
-    assert!(ui_state().lock().selected_paths.contains("/repos/fresh"));
-    reset_import_wizard_ui_state();
+    assert!(vcx.update(|_, cx| ui_state(cx).selected_paths.contains("/repos/fresh")));
+}
+
+/// Tests of one process each run their own app; a scan shared between them changed pictures at random.
+#[gpui::test]
+fn a_scan_in_one_app_is_not_seen_by_another(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let scan = |cx: &mut TestAppContext, name: &'static str| {
+        let session = test_session(cx, true);
+        session.update(cx, |_, cx| ensure_scan_with(move || found(name), cx));
+        cx.run_until_parked();
+    };
+    scan(cx_a, "a");
+    assert_eq!(repo_names(cx_a), ["a"]);
+    assert!(repo_names(cx_b).is_empty());
+    scan(cx_b, "b");
+    assert_eq!(repo_names(cx_b), ["b"]);
+    assert_eq!(repo_names(cx_a), ["a"]);
 }

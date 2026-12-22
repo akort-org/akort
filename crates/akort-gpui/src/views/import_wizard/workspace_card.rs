@@ -133,7 +133,7 @@ pub(super) fn bucket_pill(
                 }),
             )
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                ui_state().lock().active_bucket = bucket;
+                ui_state(cx).active_bucket = bucket;
                 cx.notify();
             })),
     )
@@ -272,7 +272,7 @@ pub(super) fn render_repo_card(
             .hover(|s| s.bg(if selected { BG_SELECTED_TINT } else { BG_TONAL }))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                let mut st = ui_state().lock();
+                let st = ui_state(cx);
                 if !st.selected_paths.remove(&toggle_path) {
                     st.selected_paths.insert(toggle_path.clone());
                 }
@@ -306,7 +306,7 @@ pub(super) fn render_opt_in_row(
             .hover(|s| s.bg(BG_TONAL))
             .cursor_pointer()
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                let mut st = ui_state().lock();
+                let st = ui_state(cx);
                 st.keep_older_history_background = !st.keep_older_history_background;
                 cx.notify();
             }))

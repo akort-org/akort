@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use akort_proto::onboarding::{DiscoveredWorkspace, normalize_workspace_key};
-use gpui::Context;
+use gpui::{App, Context};
 
 use crate::session::{DesktopSession, OnboardingStep, WorkspaceImportOp};
 use crate::v1;
@@ -49,7 +49,10 @@ pub(super) fn unpreviewed_local_sources_from_parts<'a>(
         .collect()
 }
 
-pub(super) fn unpreviewed_local_sources(session: &DesktopSession) -> Vec<DetectedImportSource> {
+pub(super) fn unpreviewed_local_sources(
+    session: &DesktopSession,
+    cx: &mut App,
+) -> Vec<DetectedImportSource> {
     if session.is_shadow() {
         return Vec::new();
     }
@@ -57,7 +60,7 @@ pub(super) fn unpreviewed_local_sources(session: &DesktopSession) -> Vec<Detecte
     unpreviewed_local_sources_from_parts(
         &manifests,
         |id| session.import_items(id),
-        cached_detected_sources(),
+        cached_detected_sources(cx),
     )
 }
 
@@ -73,11 +76,14 @@ fn manifest_label(manifest: &v1::ImportManifest, manifest_id: &str) -> String {
     manifest_id.to_owned()
 }
 
-pub fn build_workspace_import_ops(session: &DesktopSession) -> (Vec<WorkspaceImportOp>, usize) {
-    let workspaces = discover_workspaces_from_session(session);
-    ensure_session_selection(session, &workspaces);
+pub fn build_workspace_import_ops(
+    session: &DesktopSession,
+    cx: &mut App,
+) -> (Vec<WorkspaceImportOp>, usize) {
+    let workspaces = discover_workspaces_from_session(session, cx);
+    ensure_session_selection(session, &workspaces, cx);
     let (selected_paths, keep_older) = {
-        let st = ui_state().lock();
+        let st = ui_state(cx);
         (st.selected_paths.clone(), st.keep_older_history_background)
     };
     let selected: Vec<&DiscoveredWorkspace> = workspaces
@@ -223,7 +229,7 @@ pub fn trigger_workspace_import_with_advance(
     advance_on_success: Option<OnboardingStep>,
     cx: &mut Context<DesktopSession>,
 ) -> usize {
-    let (ops, selected_count) = build_workspace_import_ops(session);
+    let (ops, selected_count) = build_workspace_import_ops(session, cx);
     session.last_error = None;
     session.run_workspace_import_batch(ops, advance_on_success, cx);
     selected_count

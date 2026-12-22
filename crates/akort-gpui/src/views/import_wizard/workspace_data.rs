@@ -4,7 +4,7 @@ use akort_proto::onboarding::{
     DiscoveredWorkspace, RecencyBucket, WorkspaceCandidate, WorkspaceSourceKind,
     merge_and_deduplicate_workspaces, normalize_workspace_key,
 };
-use gpui::Context;
+use gpui::{App, Context};
 
 use crate::session::{DesktopSession, OnboardingBatchPhase};
 use crate::v1;
@@ -252,14 +252,17 @@ pub(super) fn discover_workspaces_from_parts<'a>(
     merge_and_deduplicate_workspaces(candidates, now_ms)
 }
 
-pub fn discover_workspaces_from_session(session: &DesktopSession) -> Vec<DiscoveredWorkspace> {
+pub fn discover_workspaces_from_session(
+    session: &DesktopSession,
+    cx: &mut App,
+) -> Vec<DiscoveredWorkspace> {
     let manifests = session.import_manifests();
     let local_repos = if session.is_shadow() {
         Vec::new()
     } else {
-        cached_local_git_repos()
+        cached_local_git_repos(cx)
     };
-    let manual_folders = ui_state().lock().manual_folders.clone();
+    let manual_folders = ui_state(cx).manual_folders.clone();
     let now_ms = reference_now_ms(session);
     discover_workspaces_from_parts(
         &manifests,
@@ -273,9 +276,10 @@ pub fn discover_workspaces_from_session(session: &DesktopSession) -> Vec<Discove
 pub(super) fn summarize_workspaces(
     session: &DesktopSession,
     workspaces: &[DiscoveredWorkspace],
+    cx: &mut App,
 ) -> WorkspacePickerSummary {
-    let scanning = first_scan_pending(session);
-    let st = ui_state().lock();
+    let scanning = first_scan_pending(session, cx);
+    let st = ui_state(cx);
     let mut summary = WorkspacePickerSummary {
         total_discovered: workspaces.len(),
         keep_older_history_background: st.keep_older_history_background,
@@ -298,10 +302,10 @@ pub(super) fn summarize_workspaces(
     summary
 }
 
-pub fn workspace_picker_summary(session: &DesktopSession) -> WorkspacePickerSummary {
-    let workspaces = discover_workspaces_from_session(session);
-    ensure_session_selection(session, &workspaces);
-    summarize_workspaces(session, &workspaces)
+pub fn workspace_picker_summary(session: &DesktopSession, cx: &mut App) -> WorkspacePickerSummary {
+    let workspaces = discover_workspaces_from_session(session, cx);
+    ensure_session_selection(session, &workspaces, cx);
+    summarize_workspaces(session, &workspaces, cx)
 }
 
 pub fn add_manual_folder_path(
@@ -335,7 +339,7 @@ pub(super) fn try_add_folder_path(
         cx.notify();
         return false;
     };
-    let mut st = ui_state().lock();
+    let st = ui_state(cx);
     if !st.manual_folders.contains(&canonical) {
         st.manual_folders.push(canonical.clone());
     }

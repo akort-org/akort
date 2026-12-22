@@ -124,10 +124,8 @@ fn detect_local_git_repos_in_roots_finds_repos_and_skips_hidden() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn workspace_dedup_and_active_default_selection_work() {
-    let _guard = super::state::test_state_guard();
-    reset_import_wizard_ui_state();
+#[gpui::test]
+fn workspace_dedup_and_active_default_selection_work(cx: &mut gpui::TestAppContext) {
     let now_ms: i64 = 1_800_000_000_000;
     let day_ms: i64 = 86_400_000;
     let mk_ts = |ms: i64| {
@@ -211,12 +209,13 @@ fn workspace_dedup_and_active_default_selection_work() {
     );
     assert_eq!(workspaces[1].bucket, RecencyBucket::Older15To90d);
 
-    ensure_selection_initialized(&workspaces);
-    let selected = ui_state().lock().selected_paths.clone();
+    let selected = cx.update(|cx| {
+        ensure_selection_initialized(&workspaces, cx);
+        ui_state(cx).selected_paths.clone()
+    });
     assert!(selected.contains("/projects/akort"));
     assert!(!selected.contains("/projects/legacy"));
     assert_eq!(shorten_home_path("/non-home/akort"), "/non-home/akort");
-    reset_import_wizard_ui_state();
 }
 
 #[test]

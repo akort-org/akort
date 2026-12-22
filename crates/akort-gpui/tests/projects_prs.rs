@@ -26,8 +26,8 @@ use akort_gpui::views::import_wizard::{
     classify_import_item_group, compute_selected_item_ids, detect_local_sources,
     import_item_disposition_label, import_status_presentation, is_mcp_definition_item,
     item_skip_reason_label, openable_mission_id, parse_skipped_cap_summary, render_import_wizard,
-    reset_import_wizard_ui_state, resolve_selected_manifest_id, should_show_disabled_mcp_notice,
-    step_pill_active, summarize_import_preview,
+    resolve_selected_manifest_id, should_show_disabled_mcp_notice, step_pill_active,
+    summarize_import_preview,
 };
 use akort_gpui::views::onboarding::{
     RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
@@ -1816,7 +1816,6 @@ struct ImportRig {
 
 impl ImportRig {
     fn new(cx: &mut TestAppContext) -> Self {
-        reset_import_wizard_ui_state();
         let (rt, store, shadow, session) = build_shadow_session(cx);
         let (window, vcx) = cx.add_window_view({
             let session = session.clone();
