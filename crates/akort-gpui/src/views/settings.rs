@@ -1,5 +1,6 @@
 //! Settings: state, validation and RPCs behind General, Account & remote, approvals and Keyboard.
 
+mod approval_rule;
 mod approvals;
 mod bridge;
 mod forge;
@@ -7,19 +8,38 @@ mod general;
 mod keyboard;
 pub(in crate::views) mod nav;
 mod remote;
+#[cfg(test)]
+mod safety_tests;
+#[cfg(test)]
+pub(in crate::views) mod test_support;
+mod update_policy;
 mod updates;
 pub(in crate::views) mod widgets;
 
+pub use approval_rule::{
+    ModelPolicyDraft, build_model_approval_policy, model_policy_editor_feedback,
+    reset_model_policy_editor_to_strict, set_model_policy_editor_draft_for_test,
+    strict_default_model_policy,
+};
+pub use bridge::{
+    BridgeOperation, BridgeTokenDisplay, BridgeTokenState, BridgeTokenUi, bridge_token_ui_state,
+    format_bridge_token_response, reset_bridge_token_ui_state, trigger_mint_bridge_token,
+    trigger_revoke_bridge_token,
+};
+pub use update_policy::{
+    UpdatePolicyEdit, UpdatePolicyPatch, build_updated_policy, trigger_update_policy_edit,
+    update_policy_edit,
+};
+
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, Global,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, div, px,
 };
-use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{LayoutRects, PORTRAIT_TOP_FRACTION};
@@ -34,9 +54,6 @@ use crate::views::{routing, shortcuts};
 
 const SETTINGS_COORD_URL_KEY: &str = "settings-coord-url";
 const SETTINGS_FORGE_REF_KEY: &str = "settings-forge-ref";
-const SETTINGS_BRIDGE_PROFILE_KEY: &str = "settings-bridge-profile";
-const SETTINGS_MODEL_ROLE_KEY: &str = "settings-model-role-key";
-const SETTINGS_MODEL_MODEL_KEY: &str = "settings-model-model-key";
 
 const PAGE_W: f32 = 960.0;
 const DEFAULT_DRAIN_GRACE_SECS: u32 = 60;
@@ -49,45 +66,6 @@ const BRIDGE_TTL_PRESETS: [(Option<u32>, &str); 5] = [
     (Some(7 * 86_400), "7 days"),
     (Some(30 * 86_400), "30 days"),
 ];
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UpdatePolicyPatch {
-    pub auto_check: Option<bool>,
-    pub auto_stage: Option<bool>,
-    pub channel: Option<v1::UpdateChannel>,
-    pub drain_grace_secs: Option<u32>,
-}
-
-fn default_update_policy() -> v1::UpdatePolicy {
-    v1::UpdatePolicy {
-        auto_check: true,
-        auto_stage: true,
-        channel: Some(v1::UpdateChannel::Stable as i32),
-        drain_grace_secs: DEFAULT_DRAIN_GRACE_SECS,
-        manifest_url: None,
-    }
-}
-
-pub fn build_updated_policy(
-    current: Option<&v1::UpdatePolicy>,
-    patch: UpdatePolicyPatch,
-) -> v1::UpdatePolicy {
-    let mut policy = current.cloned().unwrap_or_else(default_update_policy);
-    if let Some(auto_check) = patch.auto_check {
-        policy.auto_check = auto_check;
-    }
-    if let Some(auto_stage) = patch.auto_stage {
-        policy.auto_stage = auto_stage;
-    }
-    if let Some(channel) = patch.channel {
-        policy.channel = Some(channel as i32);
-    }
-    if let Some(grace) = patch.drain_grace_secs {
-        policy.drain_grace_secs = grace;
-    }
-    policy.manifest_url = current.and_then(|current| current.manifest_url.clone());
-    policy
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateBannerSummary {
@@ -390,423 +368,22 @@ pub fn forge_ref_cli_command(raw: &str) -> Result<String, String> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelPolicyDraft {
-    pub role_key: String,
-    pub model_key: String,
-    pub require_owner_approval: bool,
-    pub min_remaining_quota_pct: Option<u32>,
-    pub policy_revision: u64,
-}
-
-pub fn build_model_approval_policy(
-    draft: &ModelPolicyDraft,
-) -> Result<v1::ModelApprovalPolicy, String> {
-    let role_key = draft.role_key.trim();
-    let model_key = draft.model_key.trim();
-    if role_key.is_empty() || model_key.is_empty() {
-        return Err("Role key and model key are required".to_owned());
-    }
-    if let Some(pct) = draft.min_remaining_quota_pct
-        && pct > 100
-    {
-        return Err("Minimum remaining quota must be between 0% and 100%".to_owned());
-    }
-    Ok(v1::ModelApprovalPolicy {
-        role_key: role_key.to_owned(),
-        model_key: model_key.to_owned(),
-        require_owner_approval: draft.require_owner_approval,
-        min_remaining_quota_pct: draft.min_remaining_quota_pct,
-        policy_revision: draft.policy_revision,
-    })
-}
-
-pub fn strict_default_model_policy(
-    role_key: &str,
-    model_key: &str,
-    policy_revision: u64,
-) -> v1::ModelApprovalPolicy {
-    v1::ModelApprovalPolicy {
-        role_key: role_key.trim().to_owned(),
-        model_key: model_key.trim().to_owned(),
-        require_owner_approval: true,
-        min_remaining_quota_pct: None,
-        policy_revision,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgeTokenDisplay {
-    pub token_id: String,
-    pub token_path: String,
-    pub expires_at_label: String,
-    pub profile_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum BridgeTokenUiState {
-    #[default]
-    Idle,
-    Minting {
-        request_seq: u64,
-        profile_id: String,
-    },
-    Minted(BridgeTokenDisplay),
-    Revoked {
-        token_id: String,
-    },
-    Error(String),
-}
-
 fn format_utc_timestamp(seconds: i64, nanos: i32) -> String {
     DateTime::from_timestamp(seconds, nanos.max(0) as u32)
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "Unknown".to_owned())
 }
 
-pub fn format_bridge_token_response(
-    profile_id: &str,
-    response: &v1::MintBridgeTokenResponse,
-) -> Result<BridgeTokenDisplay, String> {
-    if let Some(receipt) = response.receipt.as_ref() {
-        match classify_receipt("mint bridge token", receipt) {
-            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {}
-            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                return Err(message);
-            }
-        }
-    }
-    let token_id = response.token_id.trim();
-    let token_path = response.token_path.trim();
-    if token_id.is_empty() || token_path.is_empty() {
-        return Err("mint bridge token: daemon returned incomplete token metadata".to_owned());
-    }
-    let expires_at_label = response
-        .expires_at
-        .as_ref()
-        .map(|ts| format_utc_timestamp(ts.seconds, ts.nanos))
-        .unwrap_or_else(|| "Unknown".to_owned());
-    Ok(BridgeTokenDisplay {
-        token_id: token_id.to_owned(),
-        token_path: token_path.to_owned(),
-        expires_at_label,
-        profile_id: profile_id.trim().to_owned(),
-    })
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct SettingsUiState {
     forge_ref_draft: String,
     forge_command: Option<String>,
     forge_error: Option<String>,
-    bridge_profile_draft: String,
-    bridge_ttl_secs: Option<u32>,
-    bridge_req_seq: u64,
-    bridge_state: BridgeTokenUiState,
-    model_role_draft: String,
-    model_model_draft: String,
-    model_require_approval: bool,
-    model_min_quota_pct: Option<u32>,
-    model_policy_req_seq: u64,
-    model_policy_error: Option<String>,
-    model_policy_notice: Option<String>,
+    subscribed_inputs: HashSet<EntityId>,
     open_details: HashSet<&'static str>,
 }
 
-impl Default for SettingsUiState {
-    fn default() -> Self {
-        Self {
-            forge_ref_draft: String::new(),
-            forge_command: None,
-            forge_error: None,
-            bridge_profile_draft: "default".to_owned(),
-            bridge_ttl_secs: None,
-            bridge_req_seq: 0,
-            bridge_state: BridgeTokenUiState::Idle,
-            model_role_draft: String::new(),
-            model_model_draft: String::new(),
-            model_require_approval: true,
-            model_min_quota_pct: None,
-            model_policy_req_seq: 0,
-            model_policy_error: None,
-            model_policy_notice: None,
-            open_details: HashSet::new(),
-        }
-    }
-}
-
 impl Global for SettingsUiState {}
-
-pub fn bridge_token_ui_state(cx: &App) -> BridgeTokenUiState {
-    cx.try_global::<SettingsUiState>()
-        .map(|ui| ui.bridge_state.clone())
-        .unwrap_or_default()
-}
-
-pub fn reset_bridge_token_ui_state(cx: &mut App) {
-    let ui = cx.default_global::<SettingsUiState>();
-    ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
-    ui.bridge_state = BridgeTokenUiState::Idle;
-    ui.bridge_profile_draft = "default".to_owned();
-    ui.bridge_ttl_secs = None;
-}
-
-pub fn trigger_mint_bridge_token(
-    session: &DesktopSession,
-    profile_id: &str,
-    ttl_secs: Option<u32>,
-    cx: &mut Context<DesktopSession>,
-) {
-    let profile = profile_id.trim().to_owned();
-    let seq = {
-        let ui = cx.default_global::<SettingsUiState>();
-        ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
-        let seq = ui.bridge_req_seq;
-        ui.bridge_state = BridgeTokenUiState::Minting {
-            request_seq: seq,
-            profile_id: profile.clone(),
-        };
-        seq
-    };
-    let rpc = session.mint_bridge_token(&profile, ttl_secs);
-    let handle = session.rt.spawn(rpc);
-    cx.spawn(async move |this, cx| {
-        let outcome = handle.await;
-        this.update(cx, |_, cx| {
-            let ui = cx.default_global::<SettingsUiState>();
-            if ui.bridge_req_seq != seq {
-                return;
-            }
-            match outcome {
-                Ok(Ok(response)) => match format_bridge_token_response(&profile, &response) {
-                    Ok(display) => ui.bridge_state = BridgeTokenUiState::Minted(display),
-                    Err(err) => ui.bridge_state = BridgeTokenUiState::Error(err),
-                },
-                Ok(Err(err)) => {
-                    ui.bridge_state = BridgeTokenUiState::Error(format!("mint bridge token: {err}"))
-                }
-                Err(join) => {
-                    ui.bridge_state =
-                        BridgeTokenUiState::Error(format!("mint bridge token: {join}"))
-                }
-            }
-            cx.notify();
-        })
-        .ok();
-    })
-    .detach();
-    cx.notify();
-}
-
-pub fn trigger_revoke_bridge_token(
-    session: &mut DesktopSession,
-    token_id: &str,
-    cx: &mut Context<DesktopSession>,
-) {
-    let token_id_owned = token_id.trim().to_owned();
-    let seq = {
-        let ui = cx.default_global::<SettingsUiState>();
-        ui.bridge_req_seq = ui.bridge_req_seq.wrapping_add(1);
-        ui.bridge_req_seq
-    };
-    let rpc = session.store.revoke_bridge_token(&token_id_owned);
-    let handle = session.rt.spawn(rpc);
-    cx.spawn(async move |this, cx| {
-        let outcome = handle.await;
-        this.update(cx, |session, cx| {
-            let stale = cx.default_global::<SettingsUiState>().bridge_req_seq != seq;
-            if stale {
-                return;
-            }
-            match outcome {
-                Ok(Ok(receipt)) => match classify_receipt("revoke bridge token", &receipt) {
-                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                        cx.default_global::<SettingsUiState>().bridge_state =
-                            BridgeTokenUiState::Revoked {
-                                token_id: token_id_owned,
-                            };
-                        session.refresh_tab_bindings(cx);
-                    }
-                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        cx.default_global::<SettingsUiState>().bridge_state =
-                            BridgeTokenUiState::Error(message);
-                    }
-                },
-                Ok(Err(err)) => {
-                    cx.default_global::<SettingsUiState>().bridge_state =
-                        BridgeTokenUiState::Error(format!("revoke bridge token: {err}"));
-                }
-                Err(join) => {
-                    cx.default_global::<SettingsUiState>().bridge_state =
-                        BridgeTokenUiState::Error(format!("revoke bridge token: {join}"));
-                }
-            }
-            cx.notify();
-        })
-        .ok();
-    })
-    .detach();
-    cx.notify();
-}
-
-pub fn set_model_policy_editor_draft_for_test(
-    role_key: &str,
-    model_key: &str,
-    require_owner_approval: bool,
-    min_remaining_quota_pct: Option<u32>,
-    cx: &mut App,
-) {
-    let ui = cx.default_global::<SettingsUiState>();
-    ui.model_role_draft = role_key.to_owned();
-    ui.model_model_draft = model_key.to_owned();
-    ui.model_require_approval = require_owner_approval;
-    ui.model_min_quota_pct = min_remaining_quota_pct;
-    ui.model_policy_error = None;
-    ui.model_policy_notice = None;
-}
-
-pub fn model_policy_editor_feedback(cx: &App) -> (Option<String>, Option<String>) {
-    cx.try_global::<SettingsUiState>()
-        .map(|ui| {
-            (
-                ui.model_policy_notice.clone(),
-                ui.model_policy_error.clone(),
-            )
-        })
-        .unwrap_or((None, None))
-}
-
-fn dispatch_model_policy_update(
-    session: &mut DesktopSession,
-    policy: v1::ModelApprovalPolicy,
-    pending_notice: String,
-    success_notice: String,
-    cx: &mut Context<DesktopSession>,
-) {
-    let (role_key, model_key) = (policy.role_key.clone(), policy.model_key.clone());
-    let seq = {
-        let ui = cx.default_global::<SettingsUiState>();
-        ui.model_policy_req_seq = ui.model_policy_req_seq.wrapping_add(1);
-        let seq = ui.model_policy_req_seq;
-        ui.model_policy_error = None;
-        ui.model_policy_notice = Some(pending_notice);
-        seq
-    };
-    let rpc = session.store.set_model_approval_policy(policy);
-    let handle = session.rt.spawn(rpc);
-    cx.spawn(async move |this, cx| {
-        let outcome = handle.await;
-        this.update(cx, |session, cx| {
-            if cx.default_global::<SettingsUiState>().model_policy_req_seq != seq {
-                return;
-            }
-            match outcome {
-                Ok(Ok(receipt)) => match classify_receipt("model approval policy", &receipt) {
-                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                        {
-                            let ui = cx.default_global::<SettingsUiState>();
-                            ui.model_policy_error = None;
-                            ui.model_policy_notice = Some(success_notice);
-                        }
-                        session.last_error = None;
-                        session.refresh_model_approval_policy(&role_key, &model_key, cx);
-                    }
-                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        let ui = cx.default_global::<SettingsUiState>();
-                        ui.model_policy_notice = None;
-                        ui.model_policy_error = Some(message);
-                    }
-                },
-                Ok(Err(error)) => {
-                    let ui = cx.default_global::<SettingsUiState>();
-                    ui.model_policy_notice = None;
-                    ui.model_policy_error = Some(format!("model approval policy: {error}"));
-                }
-                Err(join) => {
-                    let ui = cx.default_global::<SettingsUiState>();
-                    ui.model_policy_notice = None;
-                    ui.model_policy_error = Some(format!("model approval policy: {join}"));
-                }
-            }
-            cx.notify();
-        })
-        .ok();
-    })
-    .detach();
-    cx.notify();
-}
-
-pub fn reset_model_policy_editor_to_strict(
-    session: &mut DesktopSession,
-    cx: &mut Context<DesktopSession>,
-) -> Result<v1::ModelApprovalPolicy, String> {
-    let (role, model) = {
-        let ui = cx.default_global::<SettingsUiState>();
-        ui.model_require_approval = true;
-        ui.model_min_quota_pct = None;
-        (
-            ui.model_role_draft.trim().to_owned(),
-            ui.model_model_draft.trim().to_owned(),
-        )
-    };
-    let loaded = session
-        .model_approval_policy(&role, &model)
-        .map(|p| p.policy_revision)
-        .unwrap_or(0);
-    let draft = ModelPolicyDraft {
-        role_key: role,
-        model_key: model,
-        require_owner_approval: true,
-        min_remaining_quota_pct: None,
-        policy_revision: loaded.max(1),
-    };
-    match build_model_approval_policy(&draft) {
-        Ok(policy) => {
-            let pending = format!(
-                "Resetting {} · {} to strict policy — awaiting daemon confirmation",
-                policy.role_key, policy.model_key
-            );
-            let done = format!(
-                "Reset {} · {} to strict policy",
-                policy.role_key, policy.model_key
-            );
-            dispatch_model_policy_update(session, policy.clone(), pending, done, cx);
-            Ok(policy)
-        }
-        Err(error) => {
-            let ui = cx.default_global::<SettingsUiState>();
-            ui.model_policy_notice = None;
-            ui.model_policy_error = Some(error.clone());
-            cx.notify();
-            Err(error)
-        }
-    }
-}
-
-fn bridge_profile_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
-    let mut cfg = TextInputConfig::single_line("Profile ID (e.g. default)");
-    cfg.monospace = true;
-    cfg.font_size = theme::size::MONO_LOG;
-    cfg.line_height = theme::size::MONO_LOG_LINE;
-    let input = input_for(SETTINGS_BRIDGE_PROFILE_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
-        let initial = cx
-            .try_global::<SettingsUiState>()
-            .map(|ui| ui.bridge_profile_draft.clone())
-            .unwrap_or_else(|| "default".to_owned());
-        input.update(cx, |field, cx| field.sync_external(&initial, cx));
-        cx.subscribe(&input, |_, _entity, event, cx| {
-            if let TextInputEvent::Change(next) = event {
-                cx.default_global::<SettingsUiState>().bridge_profile_draft = next.clone();
-                cx.notify();
-            }
-        })
-        .detach();
-    }
-    input
-}
 
 fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
     let mut cfg = TextInputConfig::single_line("env:GH_TOKEN or file:/abs/path");
@@ -814,9 +391,7 @@ fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
     cfg.font_size = theme::size::MONO_LOG;
     cfg.line_height = theme::size::MONO_LOG_LINE;
     let input = input_for(SETTINGS_FORGE_REF_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
+    if needs_subscription(&input, cx) {
         let initial = cx
             .try_global::<SettingsUiState>()
             .map(|ui| ui.forge_ref_draft.clone())
@@ -833,59 +408,11 @@ fn forge_ref_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
     input
 }
 
-fn model_role_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
-    let mut cfg = TextInputConfig::single_line("Role key (e.g. builder)");
-    cfg.monospace = true;
-    cfg.font_size = theme::size::MONO_LOG;
-    cfg.line_height = theme::size::MONO_LOG_LINE;
-    let input = input_for(SETTINGS_MODEL_ROLE_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
-        let initial = cx
-            .try_global::<SettingsUiState>()
-            .map(|ui| ui.model_role_draft.clone())
-            .unwrap_or_default();
-        input.update(cx, |field, cx| field.sync_external(&initial, cx));
-        cx.subscribe(&input, |_, _entity, event, cx| {
-            if let TextInputEvent::Change(next) = event {
-                cx.default_global::<SettingsUiState>().model_role_draft = next.clone();
-                cx.notify();
-            }
-        })
-        .detach();
-    }
-    input
-}
-
-fn model_key_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
-    let mut cfg = TextInputConfig::single_line("Model key (e.g. gpt-6.3-astra)");
-    cfg.monospace = true;
-    cfg.font_size = theme::size::MONO_LOG;
-    cfg.line_height = theme::size::MONO_LOG_LINE;
-    let input = input_for(SETTINGS_MODEL_MODEL_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
-        let initial = cx
-            .try_global::<SettingsUiState>()
-            .map(|ui| ui.model_model_draft.clone())
-            .unwrap_or_default();
-        input.update(cx, |field, cx| field.sync_external(&initial, cx));
-        cx.subscribe(&input, |_, _entity, event, cx| {
-            if let TextInputEvent::Change(next) = event {
-                cx.default_global::<SettingsUiState>().model_model_draft = next.clone();
-                cx.notify();
-            }
-        })
-        .detach();
-    }
-    input
-}
-
-fn subscribed_inputs() -> &'static Mutex<HashSet<EntityId>> {
-    static IDS: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
+/// True the first time `input` is seen, so its change handler is attached once.
+fn needs_subscription(input: &Entity<TextInput>, cx: &mut App) -> bool {
+    cx.default_global::<SettingsUiState>()
+        .subscribed_inputs
+        .insert(input.entity_id())
 }
 
 fn coord_url_input(
@@ -897,9 +424,7 @@ fn coord_url_input(
     cfg.font_size = theme::size::MONO_LOG;
     cfg.line_height = theme::size::MONO_LOG_LINE;
     let input = input_for(SETTINGS_COORD_URL_KEY, cfg, cx);
-    let id = input.entity_id();
-    let is_new = subscribed_inputs().lock().insert(id);
-    if is_new {
+    if needs_subscription(&input, cx) {
         let initial = session.coordination_account.server_url.clone();
         input.update(cx, |field, cx| field.sync_external(&initial, cx));
         cx.subscribe(&input, |session, _entity, event, cx| {

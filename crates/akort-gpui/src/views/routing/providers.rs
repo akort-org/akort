@@ -65,33 +65,27 @@ pub(super) fn provider_groups(snapshot: &StoreSnapshot) -> ProviderGroups {
     groups
 }
 
-/// The selected provider, or the first connected one when the selection is not registered here.
 pub(super) fn resolve_provider(snapshot: &StoreSnapshot, selected: &str) -> Option<String> {
-    let known = snapshot.harnesses.contains_key(selected)
-        || snapshot
-            .accounts
-            .values()
-            .any(|a| a.harness_key == selected);
-    if known {
-        return Some(selected.to_owned());
-    }
-    provider_groups(snapshot)
-        .connected
-        .into_iter()
-        .next()
-        .map(|entry| entry.key)
+    account_setup::resolve_account_target(snapshot, selected).map(|target| target.harness)
 }
 
 pub(super) fn provider_label(snapshot: &StoreSnapshot, key: &str) -> String {
+    let normalized = normalize_account_harness(key);
     snapshot
         .harnesses
         .get(key)
+        .or_else(|| {
+            snapshot
+                .harnesses
+                .values()
+                .find(|h| normalize_account_harness(&h.harness_key) == normalized)
+        })
         .map(|h| h.label.clone())
         .filter(|label| !label.is_empty())
         .unwrap_or_else(|| key.to_owned())
 }
 
-fn open_registry(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+pub(super) fn open_registry(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     s.open_management(Some(ManagementView::Routing(RoutingTab::Registry)), cx);
 }
 
@@ -138,11 +132,7 @@ pub(super) fn render_provider_list(
             );
         }
         list = list.child(item.on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-            let mut st = ui_state().lock();
-            st.selected_harness = key.clone();
-            st.pools_show_all_pins = false;
-            st.force_migrate_target = None;
-            cx.notify();
+            account_setup::select_provider(&key, cx);
         })));
     }
 
@@ -156,16 +146,22 @@ pub(super) fn render_provider_list(
     };
     for entry in groups.available.iter().take(visible) {
         let key = entry.key.clone();
+        let active = selected == key;
+        let supported = account_setup::supported_provider(&key).is_some();
+        let tip = if supported {
+            format!("Add the first {} account", entry.label)
+        } else {
+            format!("Find {} in the registry", entry.label)
+        };
+        let selector = format!("master-avail-{key}");
         list = list.child(
-            list_row(SharedString::from(format!("master-avail-{key}")), false)
-                .tooltip(components::text_tooltip(format!(
-                    "Find {} in the registry",
-                    entry.label
-                )))
+            list_row(SharedString::from(selector.clone()), active)
+                .debug_selector(move || selector)
+                .tooltip(components::text_tooltip(tip))
                 .child(
                     components::text(
                         theme::size::NODE_TITLE + bump,
-                        theme::MUTED,
+                        if active { theme::INK } else { theme::MUTED },
                         entry.label.clone(),
                     )
                     .flex_1()
@@ -173,7 +169,13 @@ pub(super) fn render_provider_list(
                     .truncate(),
                 )
                 .child(components::icon("plus", 13.0, theme::TERTIARY))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_registry(s, cx))),
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if supported {
+                        account_setup::select_provider(&key, cx);
+                    } else {
+                        open_registry(s, cx);
+                    }
+                })),
         );
     }
     if groups.available.len() > COLLAPSED_AVAILABLE {

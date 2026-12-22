@@ -1,6 +1,12 @@
 //! Default route, handoff behaviour and model approval policies.
 
-use super::widgets::{col, field, notice, row, rows_card, section, setting_row, switch, value_row};
+use super::approval_rule::{
+    edit_listed_rule, edit_rule_values, load_typed_rule, model_key_input, model_role_input,
+    rule_editor, save_rule,
+};
+use super::widgets::{
+    col, field, notice, row, rows_card, section, setting_row, switch, switch_locked, value_row,
+};
 use super::*;
 use crate::components::Tone;
 
@@ -30,7 +36,7 @@ pub(super) fn render_approvals_tab(
             col()
                 .gap(px(12.0))
                 .child(render_policy_list(session, bump, cx))
-                .child(render_editor(bump, cx)),
+                .child(render_editor(session, bump, cx)),
         ))
 }
 
@@ -95,25 +101,12 @@ fn render_policy_row(
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         s.set_model_approval_policy(strict.clone(), cx);
     }));
-    let (edit_role, edit_model) = (role.clone(), model.clone());
+    let listed = policy.clone();
     let edit = components::ghost_button(
         SharedString::from(format!("model-policy-edit-{role}-{model}")),
         "Edit",
     )
-    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-        let ui = cx.default_global::<SettingsUiState>();
-        ui.model_role_draft = edit_role.clone();
-        ui.model_model_draft = edit_model.clone();
-        ui.model_require_approval = require;
-        ui.model_min_quota_pct = quota;
-        ui.model_policy_error = None;
-        ui.model_policy_notice = None;
-        let role_input = model_role_input(cx);
-        role_input.update(cx, |field, cx| field.sync_external(&edit_role, cx));
-        let model_input = model_key_input(cx);
-        model_input.update(cx, |field, cx| field.sync_external(&edit_model, cx));
-        cx.notify();
-    }));
+    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| edit_listed_rule(&listed, cx)));
     let mut detail = quota_label(quota);
     if dev_mode {
         detail = format!("{detail} · rev {}", policy.policy_revision);
@@ -134,10 +127,11 @@ fn render_policy_row(
     )
 }
 
-fn render_editor(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+fn render_editor(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let role_input = model_role_input(cx);
     let model_input = model_key_input(cx);
-    let ui = cx.default_global::<SettingsUiState>().clone();
+    let editor = rule_editor(cx.entity_id(), cx).clone();
+    let blocked = editor.blocked(session);
 
     let quota = components::segmented(QUOTA_PRESETS.into_iter().map(|pct| {
         let wanted = (pct != 0).then_some(pct);
@@ -146,40 +140,67 @@ fn render_editor(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
         } else {
             format!("{pct}%")
         };
-        components::segment(
+        let segment = components::segment(
             SharedString::from(format!("model-policy-quota-{pct}")),
             label,
-            ui.model_min_quota_pct == wanted,
-        )
-        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-            cx.default_global::<SettingsUiState>().model_min_quota_pct = wanted;
-            cx.notify();
-        }))
+            editor.min_quota_pct() == wanted,
+        );
+        match blocked {
+            Some(reason) => segment
+                .text_color(theme::DISABLED)
+                .cursor_not_allowed()
+                .tooltip(components::text_tooltip(reason)),
+            None => segment.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                edit_rule_values(s, None, Some(wanted), cx);
+            })),
+        }
     }));
-    let require = switch("model-policy-require-toggle", ui.model_require_approval).on_click(
-        cx.listener(|_, _: &ClickEvent, _, cx| {
-            let ui = cx.default_global::<SettingsUiState>();
-            ui.model_require_approval = !ui.model_require_approval;
-            cx.notify();
-        }),
-    );
-    let save = components::primary_button("model-policy-save", "Save rule")
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| save_policy_draft(s, cx)));
-    let strict = components::secondary_button("model-policy-reset-form", "Use strict default")
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            let _ = reset_model_policy_editor_to_strict(s, cx);
-        }));
-    let refresh = components::ghost_button("model-policy-refresh", "Load current rule")
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| refresh_policy_draft(s, cx)));
+    let require = editor.require_approval();
+    let require_switch = match blocked {
+        Some(reason) => switch_locked("model-policy-require-toggle", require, reason),
+        None => switch("model-policy-require-toggle", require).on_click(cx.listener(
+            move |s, _: &ClickEvent, _, cx| edit_rule_values(s, Some(!require), None, cx),
+        )),
+    }
+    .debug_selector(|| "model-policy-require-toggle".to_owned());
+    let save = match blocked {
+        Some(reason) => components::disabled_cta("model-policy-save", "Save rule", reason),
+        None => components::primary_button("model-policy-save", "Save rule")
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| save_rule(s, cx))),
+    }
+    .debug_selector(|| "model-policy-save".to_owned());
+    let strict = match editor.strict_blocked(session) {
+        Some(reason) => {
+            components::disabled_cta("model-policy-reset-form", "Use strict default", reason)
+        }
+        None => components::secondary_button("model-policy-reset-form", "Use strict default")
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                let _ = reset_model_policy_editor_to_strict(s, cx);
+            })),
+    };
+    let load = match editor.load_blocked() {
+        Some(reason) => {
+            components::disabled_cta("model-policy-refresh", "Load current rule", reason)
+        }
+        None => components::secondary_button("model-policy-refresh", "Load current rule")
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| load_typed_rule(s, cx))),
+    }
+    .debug_selector(|| "model-policy-refresh".to_owned());
 
     let mut footer = col()
         .gap(px(12.0))
         .p(px(16.0))
-        .child(row().gap(px(8.0)).child(save).child(strict).child(refresh));
-    if let Some(error) = ui.model_policy_error {
+        .child(row().gap(px(8.0)).child(save).child(load).child(strict));
+    if let Some(reason) = blocked {
+        footer = footer.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            reason,
+        ));
+    }
+    if let Some(error) = editor.error {
         footer = footer.child(notice(Tone::Danger, error, bump));
     }
-    if let Some(done) = ui.model_policy_notice {
+    if let Some(done) = editor.notice {
         footer = footer.child(notice(Tone::Positive, done, bump));
     }
     rows_card(
@@ -200,7 +221,7 @@ fn render_editor(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             setting_row(
                 "Ask me first",
                 Some("The agent waits for your approval before it uses this model.".into()),
-                require,
+                require_switch,
                 bump,
             ),
             setting_row("Keep this much quota free", None, quota, bump),
@@ -208,49 +229,4 @@ fn render_editor(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
         ]
         .map(IntoElement::into_any_element),
     )
-}
-
-fn save_policy_draft(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
-    let ui = cx.default_global::<SettingsUiState>().clone();
-    let role = ui.model_role_draft.trim().to_owned();
-    let model = ui.model_model_draft.trim().to_owned();
-    let loaded = s
-        .model_approval_policy(&role, &model)
-        .map_or(0, |p| p.policy_revision);
-    let draft = ModelPolicyDraft {
-        role_key: role,
-        model_key: model,
-        require_owner_approval: ui.model_require_approval,
-        min_remaining_quota_pct: ui.model_min_quota_pct,
-        policy_revision: loaded.max(1),
-    };
-    match build_model_approval_policy(&draft) {
-        Ok(policy) => {
-            let name = format!("{} on {}", policy.role_key, policy.model_key);
-            let pending = format!("Saving the rule for {name}…");
-            let done = format!("Saved the rule for {name}");
-            dispatch_model_policy_update(s, policy, pending, done, cx);
-        }
-        Err(error) => {
-            let ui = cx.default_global::<SettingsUiState>();
-            ui.model_policy_notice = None;
-            ui.model_policy_error = Some(error);
-            cx.notify();
-        }
-    }
-}
-
-fn refresh_policy_draft(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
-    let ui = cx.default_global::<SettingsUiState>();
-    let role = ui.model_role_draft.trim().to_owned();
-    let model = ui.model_model_draft.trim().to_owned();
-    ui.model_policy_notice = None;
-    if role.is_empty() || model.is_empty() {
-        ui.model_policy_error = Some("Enter a role and a model first".to_owned());
-        cx.notify();
-    } else {
-        ui.model_policy_error = None;
-        cx.notify();
-        s.refresh_model_approval_policy(&role, &model, cx);
-    }
 }

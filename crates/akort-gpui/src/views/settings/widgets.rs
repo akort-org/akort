@@ -158,6 +158,26 @@ pub(in crate::views) fn switch_unavailable(
         .tooltip(components::text_tooltip(reason))
 }
 
+/// A switch that cannot change right now but still shows its confirmed value.
+pub(in crate::views) fn switch_locked(
+    id: impl Into<ElementId>,
+    on: bool,
+    reason: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let (track, thumb) = if on {
+        (theme::EDGE, theme::BODY)
+    } else {
+        (theme::NAV, theme::EDGE)
+    };
+    let state = if on { "On" } else { "Off" };
+    switch_track(id, on, track, thumb)
+        .cursor_not_allowed()
+        .tooltip(components::text_tooltip(format!(
+            "{state}. {}",
+            reason.into()
+        )))
+}
+
 pub(in crate::views) fn input_frame(input: Entity<TextInput>) -> Div {
     components::input_shell()
         .w_full()

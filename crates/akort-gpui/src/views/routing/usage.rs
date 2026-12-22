@@ -6,6 +6,37 @@ use crate::views::settings::nav::content_width;
 const FOUR_TILES_MIN: f32 = 880.0;
 const BAR_H: f32 = 10.0;
 
+/// The open agent, else the selected one, else the thread's coordinator, with its title.
+pub(super) fn measured_agent(session: &DesktopSession) -> Option<(String, String)> {
+    let id = session
+        .inline_agent
+        .as_ref()
+        .map(|t| t.agent_id.clone())
+        .or_else(|| session.selected_agent_id.clone())
+        .or_else(|| session.coordinator_agent_id())
+        .filter(|id| !id.is_empty())?;
+    let agent = session.snapshot.agents.get(&id)?;
+    let title = if agent.title.trim().is_empty() {
+        "Untitled agent".to_owned()
+    } else {
+        agent.title.clone()
+    };
+    Some((id, title))
+}
+
+fn empty_scope(
+    content: Div,
+    id: &'static str,
+    title: &'static str,
+    body: impl Into<SharedString>,
+) -> AnyElement {
+    let empty = components::card()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .child(components::empty_state("user-round", title, body));
+    page_scroll("usage-scroll", frame::PAGE_W, content.child(empty)).into_any_element()
+}
+
 pub(super) fn render_usage(
     session: &DesktopSession,
     layout: &LayoutRects,
@@ -25,20 +56,33 @@ pub(super) fn render_usage(
         providers::resolve_provider(snapshot, &selected_harness).unwrap_or(selected_harness);
     let account_key =
         resolve_selected_account_key(snapshot, &selected_harness, selected_account.as_deref());
+    let agent = measured_agent(session);
+    let heading = match scope {
+        UsageScope::Tree => session.active_mission().map(|m| m.title.clone()),
+        UsageScope::Thread => agent.as_ref().map(|(_, title)| title.clone()),
+        UsageScope::Account | UsageScope::Provider => None,
+    };
     let content = col()
         .gap(px(16.0))
-        .child(render_scopes(session, scope, bump, cx));
+        .child(render_scopes(heading, scope, bump, cx));
+
+    if scope == UsageScope::Thread && agent.is_none() {
+        return empty_scope(
+            content,
+            "usage-agent-empty",
+            "No agent selected",
+            "Open an agent to see what it used, or pick another scope above.",
+        );
+    }
 
     if scope == UsageScope::Account && account_key.is_none() {
         let label = providers::provider_label(snapshot, &selected_harness);
-        let empty = components::card()
-            .id("usage-account-empty")
-            .child(components::empty_state(
-                "user-round",
-                "No accounts for this provider",
-                format!("Connect a {label} account, or pick another scope above."),
-            ));
-        return page_scroll("usage-scroll", frame::PAGE_W, content.child(empty)).into_any_element();
+        return empty_scope(
+            content,
+            "usage-account-empty",
+            "No accounts for this provider",
+            format!("Connect a {label} account, or pick another scope above."),
+        );
     }
 
     let mut width = content_width(layout) - 40.0;
@@ -68,16 +112,10 @@ pub(super) fn render_usage(
                 cx,
             ))
     } else {
-        let agent_id = session
-            .inline_agent
-            .as_ref()
-            .map(|t| t.agent_id.clone())
-            .or_else(|| session.selected_agent_id.clone())
-            .or_else(|| session.coordinator_agent_id());
         let eff = scoped_delegation_efficiency(
             snapshot,
             scope,
-            agent_id.as_deref(),
+            agent.as_ref().map(|(id, _)| id.as_str()),
             account_key.as_deref(),
             &selected_harness,
         );
@@ -103,7 +141,7 @@ pub(super) fn render_usage(
 }
 
 fn render_scopes(
-    session: &DesktopSession,
+    heading: Option<String>,
     scope: UsageScope,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -128,11 +166,7 @@ fn render_scopes(
         }),
     );
     let mut line = row().justify_between().gap(px(16.0));
-    let thread = session
-        .active_mission()
-        .map(|m| m.title.clone())
-        .filter(|_| matches!(scope, UsageScope::Tree | UsageScope::Thread));
-    line = line.child(row().flex_1().children(thread.map(|title| {
+    line = line.child(row().flex_1().children(heading.map(|title| {
         components::heading(theme::size::HEADING + bump, title)
             .min_w_0()
             .truncate()

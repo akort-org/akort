@@ -1,22 +1,15 @@
 //! Update status, policy and apply actions.
 
 use super::widgets::{
-    code_row, disclosure, row, rows_card, setting_row, switch, switch_unavailable, title_block,
+    code_row, disclosure, row, rows_card, setting_row, switch, switch_locked, switch_unavailable,
+    title_block,
 };
 use super::*;
 use crate::components::Tone;
 
 const POLICY_UNLOADED: &str = "Refresh the update status before changing this";
 
-/// Applies `patch` on top of the policy held when the control is clicked.
-fn patch_policy(
-    patch: UpdatePolicyPatch,
-) -> impl Fn(&mut DesktopSession, &ClickEvent, &mut gpui::Window, &mut Context<DesktopSession>) {
-    move |s, _, _, cx| {
-        let current = s.update_status().and_then(|st| st.policy.clone());
-        s.set_update_policy(build_updated_policy(current.as_ref(), patch.clone()), cx);
-    }
-}
+const POLICY_SAVING: &str = "Saving your last change";
 
 fn version_of(candidate: Option<&v1::UpdateCandidate>) -> Option<String> {
     candidate
@@ -24,33 +17,53 @@ fn version_of(candidate: Option<&v1::UpdateCandidate>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Why the policy controls are locked; `None` once a confirmed policy is on screen.
+fn policy_locked(loaded: bool, saving: bool) -> Option<&'static str> {
+    if saving {
+        Some(POLICY_SAVING)
+    } else {
+        (!loaded).then_some(POLICY_UNLOADED)
+    }
+}
+
 fn policy_switch(
     id: &'static str,
     value: Option<bool>,
-    patch: UpdatePolicyPatch,
+    locked: Option<&'static str>,
+    patch: impl Fn(bool) -> UpdatePolicyPatch,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    match value {
-        Some(on) => switch(id, on)
-            .on_click(cx.listener(patch_policy(patch)))
-            .into_any_element(),
-        None => switch_unavailable(id, POLICY_UNLOADED).into_any_element(),
-    }
+) -> gpui::Stateful<Div> {
+    let Some(on) = value else {
+        return switch_unavailable(id, locked.unwrap_or(POLICY_UNLOADED));
+    };
+    let control = match locked {
+        Some(reason) => switch_locked(id, on, reason),
+        None => {
+            let patch = patch(!on);
+            switch(id, on).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                trigger_update_policy_edit(s, patch.clone(), cx);
+            }))
+        }
+    };
+    control.debug_selector(move || id.to_owned())
 }
 
 fn policy_segments(
     items: Vec<(String, String, bool, UpdatePolicyPatch)>,
     loaded: bool,
+    locked: Option<&'static str>,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     components::segmented(items.into_iter().map(|(id, label, active, patch)| {
         let seg = components::segment(SharedString::from(id), label, loaded && active);
-        if loaded {
-            seg.on_click(cx.listener(patch_policy(patch)))
-        } else {
-            seg.text_color(theme::DISABLED)
+        match locked {
+            None => seg.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                trigger_update_policy_edit(s, patch.clone(), cx);
+            })),
+            Some(reason) => seg
+                .text_color(theme::DISABLED)
                 .cursor_not_allowed()
-                .tooltip(components::text_tooltip(POLICY_UNLOADED))
+                .tooltip(components::text_tooltip(reason)),
         }
     }))
 }
@@ -63,6 +76,8 @@ pub(super) fn render_updates_card(
     let status = session.update_status();
     let policy = status.and_then(|s| s.policy.as_ref());
     let loaded = policy.is_some();
+    let edit = update_policy_edit(cx.entity_id(), cx);
+    let locked = policy_locked(loaded, edit.pending);
     let channel = policy
         .and_then(|p| p.channel)
         .and_then(|raw| v1::UpdateChannel::try_from(raw).ok())
@@ -80,8 +95,9 @@ pub(super) fn render_updates_card(
         policy_switch(
             "settings-update-auto-check",
             auto_check,
-            UpdatePolicyPatch {
-                auto_check: auto_check.map(|on| !on),
+            locked,
+            |on| UpdatePolicyPatch {
+                auto_check: Some(on),
                 ..Default::default()
             },
             cx,
@@ -94,8 +110,9 @@ pub(super) fn render_updates_card(
         policy_switch(
             "settings-update-auto-stage",
             auto_stage,
-            UpdatePolicyPatch {
-                auto_stage: auto_stage.map(|on| !on),
+            locked,
+            |on| UpdatePolicyPatch {
+                auto_stage: Some(on),
                 ..Default::default()
             },
             cx,
@@ -120,7 +137,7 @@ pub(super) fn render_updates_card(
     let channel_row = setting_row(
         "Release channel",
         None,
-        policy_segments(channels.to_vec(), loaded, cx),
+        policy_segments(channels.to_vec(), loaded, locked, cx),
         bump,
     );
     let advanced = disclosure("settings-update-advanced", "Advanced", bump, cx, |cx| {
@@ -145,14 +162,14 @@ pub(super) fn render_updates_card(
                         Some("How long an update waits for turns to finish.".into()),
                         bump,
                     ))
-                    .child(policy_segments(graces.to_vec(), loaded, cx)),
+                    .child(policy_segments(graces.to_vec(), loaded, locked, cx)),
             )
             .children(source_sha.map(|sha| code_row("Source revision", sha, bump)))
     });
 
     rows_card(
         [
-            render_status(session, drain_grace, bump, cx),
+            render_status(session, drain_grace, &edit, bump, cx),
             check_row,
             stage_row,
             channel_row,
@@ -165,6 +182,7 @@ pub(super) fn render_updates_card(
 fn render_status(
     session: &DesktopSession,
     drain_grace: u32,
+    edit: &UpdatePolicyEdit,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
@@ -207,22 +225,25 @@ fn render_status(
                 .tooltip(components::text_tooltip("Refresh update status"))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.refresh_update_status(cx))),
         )
-        .child(
-            components::secondary_button("settings-update-check", "Check now")
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.check_for_update(None, cx))),
-        );
+        .child(unless_saving(
+            components::secondary_button("settings-update-check", "Check now"),
+            ("settings-update-check", "Check now"),
+            edit.pending,
+            cx.listener(|s, _: &ClickEvent, _, cx| s.check_for_update(None, cx)),
+        ));
     if let Some(version) = available.filter(|v| staged.as_ref() != Some(v)) {
         let label = format!("Download {version}");
         let button = if phase == v1::UpdatePhase::Staged {
-            components::secondary_button("settings-update-stage", label)
+            components::secondary_button("settings-update-stage", label.clone())
         } else {
-            components::primary_button("settings-update-stage", label)
+            components::primary_button("settings-update-stage", label.clone())
         };
-        buttons = buttons.child(
-            button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                s.stage_update(&version, cx);
-            })),
-        );
+        buttons = buttons.child(unless_saving(
+            button,
+            ("settings-update-stage", label),
+            edit.pending,
+            cx.listener(move |s, _: &ClickEvent, _, cx| s.stage_update(&version, cx)),
+        ));
     }
     let mut block = widgets::col()
         .gap(px(12.0))
@@ -271,9 +292,26 @@ fn render_status(
     if let Some(err) = last_error {
         block = block.child(widgets::notice(Tone::Danger, err.to_owned(), bump));
     }
-    match render_apply_actions(phase, applicable, drain_grace, cx) {
+    if let Some(error) = &edit.error {
+        block = block.child(widgets::notice(Tone::Danger, error.clone(), bump));
+    }
+    match render_apply_actions(phase, applicable, drain_grace, edit.pending, cx) {
         Some(actions) => block.child(actions),
         None => block,
+    }
+}
+
+/// `button` with its action, or a disabled copy while a policy edit it depends on is being saved.
+fn unless_saving(
+    button: gpui::Stateful<Div>,
+    (id, label): (&'static str, impl Into<SharedString>),
+    saving: bool,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    if saving {
+        components::disabled_cta(id, label, POLICY_SAVING)
+    } else {
+        button.on_click(on_click)
     }
 }
 
@@ -281,6 +319,7 @@ fn render_apply_actions(
     phase: v1::UpdatePhase,
     version: Option<String>,
     drain_grace: u32,
+    saving: bool,
     cx: &mut Context<DesktopSession>,
 ) -> Option<Div> {
     let cancellable = matches!(
@@ -298,12 +337,14 @@ fn render_apply_actions(
     if let Some(version) = version.clone().filter(|_| phase == v1::UpdatePhase::Staged) {
         let (desktop, daemon, hibernate) = (version.clone(), version.clone(), version);
         actions = actions
-            .child(
+            .child(unless_saving(
                 components::primary_button(
                     "settings-update-apply-desktop",
                     "Restart app to update",
-                )
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                ),
+                ("settings-update-apply-desktop", "Restart app to update"),
+                saving,
+                cx.listener(move |s, _: &ClickEvent, _, cx| {
                     s.apply_update(
                         &desktop,
                         Some(v1::UpdateApplyTarget::DesktopOnly),
@@ -311,14 +352,19 @@ fn render_apply_actions(
                         None,
                         cx,
                     );
-                })),
-            )
-            .child(
+                }),
+            ))
+            .child(unless_saving(
                 components::secondary_button(
                     "settings-update-apply-daemon",
                     "Update host when agents finish",
-                )
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                ),
+                (
+                    "settings-update-apply-daemon",
+                    "Update host when agents finish",
+                ),
+                saving,
+                cx.listener(move |s, _: &ClickEvent, _, cx| {
                     s.apply_update(
                         &daemon,
                         Some(v1::UpdateApplyTarget::Daemon),
@@ -326,14 +372,19 @@ fn render_apply_actions(
                         Some(drain_grace),
                         cx,
                     );
-                })),
-            )
-            .child(
+                }),
+            ))
+            .child(unless_saving(
                 components::secondary_button(
                     "settings-update-apply-hibernate",
                     "Pause agents and update host now",
-                )
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                ),
+                (
+                    "settings-update-apply-hibernate",
+                    "Pause agents and update host now",
+                ),
+                saving,
+                cx.listener(move |s, _: &ClickEvent, _, cx| {
                     s.apply_update(
                         &hibernate,
                         Some(v1::UpdateApplyTarget::Daemon),
@@ -341,8 +392,8 @@ fn render_apply_actions(
                         Some(drain_grace),
                         cx,
                     );
-                })),
-            );
+                }),
+            ));
     }
     Some(actions.child(
         components::danger_button("settings-update-cancel", "Cancel").on_click(
