@@ -65,7 +65,28 @@ pub(crate) fn outcome_label(req: &v1::OwnerRequest, answer: Option<&Answer>) -> 
 }
 
 /// Stands in for a request's actions while its answer may still take effect.
-pub(crate) fn sending_button(session: &DesktopSession, req_id: &str, id: String) -> Stateful<Div> {
+pub(crate) fn answering_actions(
+    session: &DesktopSession,
+    req_id: &str,
+    id: String,
+    cx: &mut Context<DesktopSession>,
+) -> Vec<AnyElement> {
+    let mut actions = Vec::new();
+    if session.can_check_again(req_id) {
+        let id = format!("request-check-again-{req_id}");
+        let req_id = req_id.to_owned();
+        let check = components::secondary_button(SharedString::from(id.clone()), "Check again")
+            .debug_selector(move || id)
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.check_answer_again(&req_id, cx);
+            }));
+        actions.push(check.into_any_element());
+    }
+    actions.push(sending_button(session, req_id, id).into_any_element());
+    actions
+}
+
+fn sending_button(session: &DesktopSession, req_id: &str, id: String) -> Stateful<Div> {
     let label = match session.answer_notice(req_id) {
         Some(AnswerNotice::NoReply) => "Waiting for a reply",
         _ => "Sending…",

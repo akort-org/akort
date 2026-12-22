@@ -218,7 +218,7 @@ fn render_card(
     let mut actions = row().gap(px(8.0));
     if session.is_answering(&req_id) {
         let id = format!("home-sending-{req_id}");
-        actions = actions.child(needs_you::sending_button(session, &req_id, id));
+        actions = actions.children(needs_you::answering_actions(session, &req_id, id, cx));
     } else if session.can_send_again(&req_id) {
         actions = actions.child(needs_you::send_again_button(&req_id, cx));
     } else if let Some(option) = recommended_option(req) {

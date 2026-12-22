@@ -13,8 +13,8 @@ use super::card::{
 use super::model::{approval_preview_lines, failed_ci_display};
 use super::selection::CardMark;
 use super::{
-    NeedsYouUiState, decision, format_browser_origin_card, model_approval, render_answer_notice,
-    request_id, send_again_button, sending_button,
+    NeedsYouUiState, answering_actions, decision, format_browser_origin_card, model_approval,
+    render_answer_notice, request_id, send_again_button,
 };
 use crate::components::{self, Tone};
 use crate::session::{DesktopSession, DetailsSubView, PanelTab, resolve_agent_route_view};
@@ -45,7 +45,7 @@ pub(super) fn render_request(
     let req_id = request_id(req);
     if session.is_answering(&req_id) {
         let id = format!("request-sending-{req_id}");
-        card.actions = vec![sending_button(session, &req_id, id).into_any_element()];
+        card.actions = answering_actions(session, &req_id, id, cx);
     } else if session.can_send_again(&req_id) && !matches!(req.body, Some(Body::Decision(_))) {
         let again = send_again_button(&req_id, cx).into_any_element();
         card.actions.insert(0, again);
