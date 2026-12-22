@@ -1,4 +1,4 @@
-//! One machine: connection, running threads and moving a thread there.
+//! One machine: connection, running threads and why a thread cannot move there yet.
 
 use super::*;
 use crate::components::Tone;
@@ -15,7 +15,7 @@ pub(super) fn render_machine_detail(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let selected = ui_state().lock().selected_env.clone();
+    let selected = ui_state(cx).selected_env.clone();
     let envs = live_environments(session, "");
     let Some(env) = resolve_selected_environment(session, &selected, &envs) else {
         return components::empty_state(
@@ -29,7 +29,7 @@ pub(super) fn render_machine_detail(
         .gap(px(16.0))
         .child(render_heading(session, env, bump))
         .child(render_threads(session, env, bump))
-        .child(render_handoff(session, env, bump, cx))
+        .child(render_handoff(session, bump))
         .child(render_connection(session, env, bump));
     page_scroll("env-detail-scroll", COLUMN_W, content).into_any_element()
 }
@@ -88,7 +88,7 @@ fn render_threads(session: &DesktopSession, env: &v1::Environment, bump: f32) ->
         .filter(|m| thread_environment_id(session, m) == env_id)
         .filter_map(|m| {
             let count = m.counts.map_or(0, |c| c.running);
-            (count > 0).then(|| (thread_display_title(m), count))
+            (count > 0).then(|| (thread_display_title(session, m), count))
         })
         .collect();
     if running.is_empty() {
@@ -210,118 +210,31 @@ fn local_machine_name(session: &DesktopSession) -> String {
         .map_or_else(|| "This machine".to_owned(), |e| e.name.clone())
 }
 
-fn render_handoff(
-    session: &DesktopSession,
-    env: &v1::Environment,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let env_id = env_id_of(env).to_owned();
-    let online = env.stale_since.is_none();
-    let is_current = env_id == session.snapshot.environment_id;
-    let thread = active_thread_title(session);
-    let confirming = ui_state().lock().handoff_confirm_env.as_deref() == Some(env_id.as_str());
-
-    let detail = match (&thread, is_current, online) {
-        (None, _, _) => "Open a thread first to move it.".to_owned(),
-        (Some(title), true, _) => {
-            format!("{title} already runs here. Pick another machine to move it.")
-        }
-        (Some(_), false, false) => "This machine is offline. Try again once it is back.".to_owned(),
-        (Some(title), false, true) => {
-            format!("{title} pauses, then continues on {}.", env.name)
-        }
-    };
-    let asking = confirming && online && !is_current;
-    let button = if asking {
-        div().into_any_element()
-    } else if !online {
-        components::disabled_cta(
-            "env-handoff-offline",
-            "Move thread here",
-            "This machine is offline",
-        )
-        .into_any_element()
-    } else if is_current {
-        components::disabled_cta(
-            "env-handoff-current",
-            "Move thread here",
-            "The open thread already runs on this machine",
-        )
-        .into_any_element()
-    } else {
-        let target = env_id.clone();
-        components::secondary_button("env-handoff-arm", "Move thread here")
-            .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                ui_state().lock().handoff_confirm_env = Some(target.clone());
-                cx.notify();
-            }))
-            .into_any_element()
-    };
-    let mut card = components::card().child(setting_row(
+/// The daemon cannot finish a handoff, so nothing here may pause the thread or dispatch one.
+fn render_handoff(session: &DesktopSession, bump: f32) -> Div {
+    let detail = active_thread_title(session).map_or_else(
+        || format!("{HANDOFF_UNAVAILABLE}."),
+        |title| format!("{HANDOFF_UNAVAILABLE}. {title} keeps running where it is."),
+    );
+    components::card().child(setting_row(
         "Move the open thread",
         Some(detail.into()),
-        button,
+        components::disabled_cta(
+            "env-handoff-unavailable",
+            "Move thread here",
+            HANDOFF_UNAVAILABLE,
+        )
+        .debug_selector(|| "env-handoff-unavailable".to_owned()),
         bump,
-    ));
-    if asking {
-        card = card
-            .child(components::hairline_h())
-            .child(render_handoff_confirm(session, env, &env_id, bump, cx));
-    }
-    card
+    ))
 }
 
-fn render_handoff_confirm(
-    session: &DesktopSession,
-    env: &v1::Environment,
-    env_id: &str,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let paused = session.is_paused();
-    let copy = if paused {
-        "The thread is already paused. It continues on the other machine."
-    } else {
-        "Running agents pause first, then continue on the other machine."
-    };
-    let target = env_id.to_owned();
-    row()
-        .gap(px(16.0))
-        .px(px(16.0))
-        .py(px(12.0))
-        .rounded_b(px(theme::radius::CARD - 1.0))
-        .bg(theme::TINT)
-        .child(title_block(
-            format!("Move to {}?", env.name),
-            Some(copy.into()),
-            bump,
-        ))
-        .child(
-            row()
-                .flex_none()
-                .gap(px(8.0))
-                .child(
-                    components::secondary_button("env-handoff-cancel", "Cancel").on_click(
-                        cx.listener(|_s, _: &ClickEvent, _, cx| {
-                            ui_state().lock().handoff_confirm_env = None;
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    components::secondary_button(
-                        "env-handoff-confirm",
-                        if paused { "Move" } else { "Pause and move" },
-                    )
-                    .border_color(theme::BORDER_PRIMARY)
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        ui_state().lock().handoff_confirm_env = None;
-                        if !s.is_paused() {
-                            s.pause_or_resume_tree(cx);
-                        }
-                        s.handoff_thread_to_environment(&target, cx);
-                    })),
-                ),
-        )
+pub(super) fn render_handoffs(session: &DesktopSession) -> AnyElement {
+    let body = active_thread_title(session).map_or_else(
+        || "Threads stay on the machine where they started.".to_owned(),
+        |title| format!("{title} keeps running on the machine where it started."),
+    );
+    components::empty_state("arrow-left-right", HANDOFF_UNAVAILABLE, body)
+        .debug_selector(|| "env-handoffs-unavailable".to_owned())
+        .into_any_element()
 }

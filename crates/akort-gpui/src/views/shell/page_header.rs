@@ -2,6 +2,9 @@
 
 use crate::session::{DesktopSession, ManagementView};
 
+/// Every page inside the Settings frame; its section nav shows which one is open.
+const SETTINGS_TITLE: &str = "Settings";
+
 pub(super) struct PageExit {
     pub(super) id: &'static str,
     pub(super) icon: &'static str,
@@ -30,7 +33,7 @@ impl PageHeader {
         session.settings_open.then(|| {
             let (icon, label) = page_exit_copy(has_thread);
             Self {
-                title: "Settings",
+                title: SETTINGS_TITLE,
                 exit: Some(PageExit {
                     id: "settings-close",
                     icon,
@@ -44,8 +47,7 @@ impl PageHeader {
 fn management_header_title(view: ManagementView) -> &'static str {
     match view {
         ManagementView::Home => "Home",
-        ManagementView::Routing(_) => "Routing & Accounts",
-        ManagementView::Environments(_) => "Environments",
+        ManagementView::Routing(_) | ManagementView::Environments(_) => SETTINGS_TITLE,
         ManagementView::Onboarding(_) => "Onboarding",
         ManagementView::Docs => "Docs",
         ManagementView::Schedules => "Schedules",
@@ -74,7 +76,20 @@ fn management_exit_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{OnboardingStep, RoutingTab};
+    use crate::session::{EnvTab, OnboardingStep, RoutingTab};
+
+    #[test]
+    fn every_page_in_the_settings_frame_is_titled_settings() {
+        for view in [
+            ManagementView::Routing(RoutingTab::Pools),
+            ManagementView::Environments(EnvTab::Machines),
+            ManagementView::Environments(EnvTab::Connect),
+        ] {
+            assert_eq!(management_header_title(view), SETTINGS_TITLE);
+        }
+        assert_eq!(SETTINGS_TITLE, "Settings");
+        assert_eq!(management_header_title(ManagementView::Home), "Home");
+    }
 
     #[test]
     fn management_exit_copy_matches_context() {

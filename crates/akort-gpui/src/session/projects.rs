@@ -19,6 +19,14 @@ impl DesktopSession {
             .find(|project| project.r#ref.as_ref().is_some_and(|r| r.id == project_id))
     }
 
+    /// The project's stored name, or the readable form of its id while no name is known.
+    pub(crate) fn project_name(&self, project_id: &str) -> String {
+        self.project_by_id(project_id)
+            .map(|project| project.name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| crate::views::overlays::project_display_name(project_id))
+    }
+
     pub(crate) fn clear_project_settings_state(&mut self, cx: &mut Context<Self>) -> bool {
         if self.project_settings_project_id.take().is_some() {
             self.project_settings_session_seq =

@@ -21,15 +21,12 @@ fn status_dot(online: bool) -> Div {
 pub(super) fn open_machine(
     session: &mut DesktopSession,
     env_id: &str,
-    confirm_handoff: bool,
     cx: &mut Context<DesktopSession>,
 ) {
-    let mut st = ui_state().lock();
+    let st = ui_state(cx);
     st.selected_env = env_id.to_owned();
     st.sub_tab = MachinesSubTab::Machines;
     st.portrait_picker_open = false;
-    st.handoff_confirm_env = confirm_handoff.then(|| env_id.to_owned());
-    drop(st);
     session.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
 }
 
@@ -42,7 +39,9 @@ fn machine_row(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let env_id = env_id_of(env).to_owned();
-    list_row(SharedString::from(format!("{id_prefix}-{env_id}")), active)
+    let id = SharedString::from(format!("{id_prefix}-{env_id}"));
+    list_row(id.clone(), active)
+        .debug_selector(move || id.to_string())
         .gap(px(10.0))
         .child(status_dot(env.stale_since.is_none()))
         .child(
@@ -66,7 +65,7 @@ fn machine_row(
                 ),
         )
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            open_machine(s, &env_id, false, cx);
+            open_machine(s, &env_id, cx);
         }))
         .into_any_element()
 }
@@ -77,7 +76,7 @@ pub(super) fn render_machine_list(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let (selected, query) = {
-        let st = ui_state().lock();
+        let st = ui_state(cx);
         (st.selected_env.clone(), st.search_query.clone())
     };
     let envs = live_environments(session, &query);
@@ -137,7 +136,7 @@ pub(super) fn render_portrait_picker(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let (selected, open) = {
-        let st = ui_state().lock();
+        let st = ui_state(cx);
         (st.selected_env.clone(), st.portrait_picker_open)
     };
     let envs = live_environments(session, "");
@@ -155,7 +154,7 @@ pub(super) fn render_portrait_picker(
         .child(div().flex_1())
         .child(components::icon("chevron-down", 13.0, theme::MUTED))
         .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
-            let mut st = ui_state().lock();
+            let st = ui_state(cx);
             st.portrait_picker_open = !st.portrait_picker_open;
             cx.notify();
         }));

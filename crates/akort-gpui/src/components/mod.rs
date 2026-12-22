@@ -13,8 +13,8 @@ pub use badge::{
     status_badge_animated,
 };
 pub use button::{
-    danger_button, disabled_cta, ghost_button, icon_button, primary_button, secondary_button,
-    segment, segmented,
+    danger_button, disabled_cta, ghost_button, icon_button, primary_button, primary_keycap,
+    secondary_button, segment, segmented,
 };
 pub use icon::{icon, icon_path, running_icon};
 pub use layout::{empty_state, hairline_h, hairline_v, page_column, progress_bar};

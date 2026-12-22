@@ -45,6 +45,24 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) 
         .focus(|s| s.border_1().border_color(theme::FOCUS))
 }
 
+/// Shortcut hint inside a [`primary_button`]; the dark wash keeps its label above 4.5:1.
+pub fn primary_keycap(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(18.0))
+        .min_w(px(18.0))
+        .px(px(4.0))
+        .rounded(px(radius::CHIP))
+        .bg(theme::BG.alpha(0.28))
+        .font_family(theme::FONT_MONO)
+        .text_size(px(theme::size::MONO_COUNTER))
+        .text_color(theme::ON_PRIMARY)
+        .child(label.into())
+}
+
 pub fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     button(id, label, theme::PANEL, theme::BODY, Some(theme::CARD_EDGE))
         .hover(|s| {
@@ -194,5 +212,39 @@ pub fn segment(
     } else {
         base.text_color(theme::MUTED)
             .hover(|s| s.text_color(theme::INK))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Fill, Hsla, Rgba};
+
+    use super::*;
+
+    fn luminance(c: Rgba) -> f32 {
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+
+    #[test]
+    fn primary_keycap_text_meets_wcag_aa_over_the_button_fill() {
+        let mut keycap = primary_keycap("↵");
+        let style = keycap.style();
+        let Some(Fill::Color(background)) = style.background.clone() else {
+            panic!("keycap needs a fill");
+        };
+        let wash: Hsla = background.as_solid().expect("solid fill");
+        let text = style.text.color.expect("keycap sets its own text colour");
+        let under = Rgba::from(theme::PRIMARY);
+        let fill = under.blend(Rgba::from(wash));
+        let (text, fill) = (luminance(Rgba::from(text)), luminance(fill));
+        let ratio = (text.max(fill) + 0.05) / (text.min(fill) + 0.05);
+        assert!(ratio >= 4.5, "keycap contrast {ratio:.2}");
     }
 }

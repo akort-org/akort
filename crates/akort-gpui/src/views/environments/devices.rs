@@ -1,44 +1,151 @@
-//! Paired devices, and where the open thread can move.
+//! Devices paired with the connected machine.
 
 use super::*;
 use crate::components::Tone;
-use crate::views::settings::widgets::{rows_card, setting_row, title_block};
+use crate::views::settings::widgets::{notice, rows_card, setting_row, title_block};
 
 const COLUMN_W: f32 = 960.0;
+
+/// Last known devices of one machine; `rows` is `None` until a list has loaded.
+#[derive(Default)]
+pub(super) struct PairedDevices {
+    rows: Option<Vec<v1::Device>>,
+    failed: bool,
+    in_flight: bool,
+    requested_rev: Option<u64>,
+}
+
+/// Fetches once per snapshot revision; a failure keeps the last rows and waits for Retry or a new revision.
+fn ensure_loaded(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let env_id = session.snapshot.environment_id.clone();
+    let rev = session.snapshot.revision;
+    let entry = ui_state(cx)
+        .paired_devices
+        .entry(env_id.clone())
+        .or_default();
+    if entry.in_flight || entry.requested_rev == Some(rev) {
+        return;
+    }
+    entry.in_flight = true;
+    entry.requested_rev = Some(rev);
+    let request = v1::ListDevicesRequest {
+        window: Some(v1::Window {
+            target: Some(v1::Target {
+                environment_id: env_id.clone(),
+                ..Default::default()
+            }),
+            page: Some(v1::PageRequest {
+                page_size: 100,
+                page_token: String::new(),
+            }),
+            ..Default::default()
+        }),
+    };
+    let handle = session
+        .rt
+        .spawn(session.store.client().list_devices(request));
+    cx.spawn(async move |this, cx| {
+        let outcome = match handle.await {
+            Ok(Ok(response)) => Ok(response.rows),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(join) => Err(join.to_string()),
+        };
+        let _ = this.update(cx, |_, cx| {
+            let entry = ui_state(cx).paired_devices.entry(env_id).or_default();
+            entry.in_flight = false;
+            match outcome {
+                Ok(rows) => {
+                    entry.rows = Some(rows);
+                    entry.failed = false;
+                }
+                Err(error) => {
+                    entry.failed = true;
+                    tracing::warn!(%error, "paired devices unavailable");
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn retry_button(cx: &mut Context<DesktopSession>) -> impl IntoElement + use<> {
+    components::secondary_button("env-devices-retry", "Retry")
+        .debug_selector(|| "env-devices-retry".to_owned())
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            let env_id = s.snapshot.environment_id.clone();
+            let entry = ui_state(cx).paired_devices.entry(env_id).or_default();
+            entry.failed = false;
+            entry.requested_rev = None;
+            cx.notify();
+        }))
+}
 
 pub(super) fn render_paired_devices(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    ensure_paired_devices_fetched(session, cx);
-    let devices: Vec<v1::Device> = ui_state()
-        .lock()
-        .paired_devices_cache
-        .get(&session.snapshot.environment_id)
-        .map(|(_, rows)| rows.clone())
-        .unwrap_or_default();
-    if devices.is_empty() {
+    ensure_loaded(session, cx);
+    let entry = ui_state(cx)
+        .paired_devices
+        .entry(session.snapshot.environment_id.clone())
+        .or_default();
+    let (devices, failed) = (entry.rows.clone(), entry.failed);
+    let Some(devices) = devices else {
+        if failed {
+            return components::empty_state(
+                "monitor",
+                "Couldn't load paired devices",
+                "This machine did not return its device list. Your paired devices still have access.",
+            )
+            .debug_selector(|| "env-devices-failed".to_owned())
+            .child(div().mt(px(8.0)).child(retry_button(cx)))
+            .into_any_element();
+        }
         return components::empty_state(
             "monitor",
-            "No paired devices",
-            "Phones and computers you pair with this machine appear here.",
+            "Loading paired devices",
+            "They appear here as soon as this machine answers.",
         )
+        .debug_selector(|| "env-devices-loading".to_owned())
         .into_any_element();
-    }
-    let rows: Vec<AnyElement> = devices
-        .into_iter()
-        .enumerate()
-        .map(|(idx, device)| render_device(idx, &device, bump).into_any_element())
-        .collect();
-    let content = col()
+    };
+    let stale = failed.then(|| {
+        notice(
+            Tone::Danger,
+            "Couldn't refresh this list. It may be out of date.",
+            bump,
+        )
+        .debug_selector(|| "env-devices-stale".to_owned())
+        .child(retry_button(cx))
+    });
+    let mut content = col()
         .gap(px(16.0))
         .child(title_block(
             "Devices that can open this workspace",
             None,
             bump,
         ))
-        .child(rows_card(rows));
+        .children(stale);
+    if devices.is_empty() {
+        let empty = components::empty_state(
+            "monitor",
+            "No paired devices",
+            "Phones and computers you pair with this machine appear here.",
+        )
+        .debug_selector(|| "env-devices-empty".to_owned());
+        if !failed {
+            return empty.into_any_element();
+        }
+        content = content.child(components::card().child(empty));
+    } else {
+        let rows = devices
+            .iter()
+            .enumerate()
+            .map(|(idx, device)| render_device(idx, device, bump).into_any_element());
+        content = content.child(rows_card(rows).debug_selector(|| "env-devices-list".to_owned()));
+    }
     page_scroll("env-paired-scroll", COLUMN_W, content).into_any_element()
 }
 
@@ -83,79 +190,4 @@ fn render_device(idx: usize, device: &v1::Device, bump: f32) -> Div {
         .into_any_element()
     };
     setting_row(label, Some(detail.into()), control, bump)
-}
-
-pub(super) fn render_handoffs(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let Some(thread) = active_thread_title(session) else {
-        return components::empty_state(
-            "arrow-left-right",
-            "No thread open",
-            "Open a thread, then come back to move it to another machine.",
-        )
-        .into_any_element();
-    };
-    let current = &session.snapshot.environment_id;
-    let current_name = session
-        .snapshot
-        .environments
-        .get(current)
-        .map(|e| e.name.clone())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "this machine".to_owned());
-    let targets: Vec<&v1::Environment> = live_environments(session, "")
-        .into_iter()
-        .filter(|env| env_id_of(env) != current)
-        .collect();
-    let mut content = col().gap(px(16.0)).child(title_block(
-        format!("Move {thread}"),
-        Some(
-            format!(
-                "It runs on {current_name} now. Agents pause, then continue on the machine you pick."
-            )
-            .into(),
-        ),
-        bump,
-    ));
-    if targets.is_empty() {
-        content = content.child(components::card().child(components::empty_state(
-            "monitor",
-            "No other machines",
-            "Connect another machine to move this thread there.",
-        )));
-        return page_scroll("env-handoffs-scroll", COLUMN_W, content).into_any_element();
-    }
-    let rows: Vec<AnyElement> = targets
-        .into_iter()
-        .map(|env| {
-            let env_id = env_id_of(env).to_owned();
-            let id = SharedString::from(format!("env-handoff-pick-{env_id}"));
-            let control = if env.stale_since.is_some() {
-                components::disabled_cta(id, "Move here", "This machine is offline")
-                    .into_any_element()
-            } else {
-                components::secondary_button(id, "Move here")
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        machines::open_machine(s, &env_id, true, cx);
-                    }))
-                    .into_any_element()
-            };
-            setting_row(
-                env.name.clone(),
-                Some(env_summary(session, env).into()),
-                control,
-                bump,
-            )
-            .into_any_element()
-        })
-        .collect();
-    page_scroll(
-        "env-handoffs-scroll",
-        COLUMN_W,
-        content.child(rows_card(rows)),
-    )
-    .into_any_element()
 }

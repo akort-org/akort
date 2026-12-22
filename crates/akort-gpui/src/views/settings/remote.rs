@@ -4,7 +4,10 @@ use super::widgets::{
     col, disclosure, field, notice, row, rows_card, section, setting_row, switch, title_block,
 };
 use super::*;
+use gpui::InteractiveElement as _;
+
 use crate::components::Tone;
+use crate::views::environments::SYNC_UNAVAILABLE;
 
 pub(super) fn render_remote_tab(
     session: &DesktopSession,
@@ -60,6 +63,7 @@ fn auth_action(coord: &CoordinationAccountState, cx: &mut Context<DesktopSession
             .into_any_element()
     } else {
         components::primary_button("settings-coord-signin", "Sign in")
+            .debug_selector(|| "settings-coord-signin".to_owned())
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| push_signin_notice(s, cx)))
             .into_any_element()
     }
@@ -71,6 +75,21 @@ fn push_signin_notice(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) 
 }
 
 fn render_sync_card(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    if !session.is_shadow() {
+        let pill = components::state_pill(
+            "Not available yet",
+            Tone::Neutral.fg(),
+            Tone::Neutral.fill(),
+        );
+        let row = setting_row(
+            "Sync across devices",
+            Some(SYNC_UNAVAILABLE.into()),
+            pill,
+            bump,
+        )
+        .debug_selector(|| "settings-coord-unavailable".to_owned());
+        return rows_card([row.into_any_element()]);
+    }
     let coord = &session.coordination_account;
     let url_input = coord_url_input(session, cx);
     let status = if !coord.enabled {
@@ -94,6 +113,7 @@ fn render_sync_card(session: &DesktopSession, bump: f32, cx: &mut Context<Deskto
                     .into(),
             ),
             switch("settings-coord-toggle", coord.enabled)
+                .debug_selector(|| "settings-coord-toggle".to_owned())
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| toggle_sync(s, cx))),
             bump,
         )
@@ -155,6 +175,7 @@ fn render_connect_card(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             )
             .child(
                 components::secondary_button(id, "Set up")
+                    .debug_selector(move || id.to_owned())
                     .flex_none()
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.remote_connect_mode = mode;

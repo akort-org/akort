@@ -899,17 +899,7 @@ pub(super) fn render_new_thread_popover(
         } else {
             components::primary_button("new-thread-submit", primary_label)
                 .gap(px(6.0))
-                .child(
-                    div()
-                        .font_family(theme::FONT_MONO)
-                        .text_size(px(theme::size::MONO_COUNTER))
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(radius::CHIP))
-                        .bg(theme::ON_PRIMARY.alpha(0.18))
-                        .text_color(theme::ON_PRIMARY)
-                        .child("↵"),
-                )
+                .child(components::primary_keycap("↵"))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     let prompt = input_for_submit.read(cx).text().to_owned();

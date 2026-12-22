@@ -2790,6 +2790,7 @@ impl DesktopSession {
         );
     }
 
+    /// Must stay unreachable from the UI until the daemon has a production `confirm_transfer` caller.
     pub fn handoff_thread_to_environment(&mut self, env_id: &str, cx: &mut Context<Self>) {
         let mission_id = self.active_mission_id.clone();
         let checkpoint_ref = self
