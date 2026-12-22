@@ -119,7 +119,7 @@ pub fn render_tracked_folders_section(
             div()
                 .px(px(10.0))
                 .py(px(8.0))
-                .rounded(px(6.0))
+                .rounded(px(theme::radius::BTN))
                 .bg(theme::RAISED)
                 .border_1()
                 .border_color(theme::HAIRLINE)
@@ -144,7 +144,7 @@ pub fn render_tracked_folders_section(
                     .gap(px(8.0))
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(px(theme::radius::BTN))
                     .bg(theme::RAISED)
                     .border_1()
                     .border_color(theme::CARD_EDGE)
@@ -186,7 +186,7 @@ pub fn render_tracked_folders_section(
                             .items_center()
                             .justify_center()
                             .size(px(22.0))
-                            .rounded(px(5.0))
+                            .rounded(px(theme::radius::CHIP))
                             .tooltip(components::text_tooltip("Remove folder"))
                             .child(components::icon("x", 12.0, theme::MUTED));
                         if disabled {
@@ -218,7 +218,7 @@ pub fn render_tracked_folders_section(
             .flex_none()
             .px(px(8.0))
             .py(px(6.0))
-            .rounded(px(6.0))
+            .rounded(px(theme::radius::BTN))
             .bg(theme::NAV)
             .border_1()
             .border_color(theme::INPUT_EDGE)
@@ -240,7 +240,7 @@ pub fn render_tracked_folders_section(
             .min_w_0()
             .px(px(8.0))
             .py(px(6.0))
-            .rounded(px(6.0))
+            .rounded(px(theme::radius::BTN))
             .bg(theme::NAV)
             .border_1()
             .border_color(theme::INPUT_EDGE)
@@ -292,7 +292,7 @@ pub fn render_tracked_folders_section(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(components::section_label("TRACKED FOLDERS (MULTIREPO)"))
+                .child(components::section_label("FOLDERS"))
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     theme::TERTIARY,

@@ -104,7 +104,7 @@ fn input_box(
         .id(id)
         .px(px(10.0))
         .py(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(theme::radius::BTN))
         .bg(theme::NAV)
         .border_1()
         .border_color(theme::INPUT_EDGE)
@@ -121,7 +121,10 @@ fn input_box(
 }
 
 fn tile_btn(id: SharedString) -> Stateful<gpui::Div> {
-    hrow().id(id).justify_center().rounded(px(6.0))
+    hrow()
+        .id(id)
+        .justify_center()
+        .rounded(px(theme::radius::BTN))
 }
 
 fn render_mode_controls(
@@ -325,7 +328,7 @@ pub fn render_icon_picker_section(
     let preview_row = hrow()
         .gap(px(12.0))
         .p(px(10.0))
-        .rounded(px(8.0))
+        .rounded(px(theme::radius::INPUT))
         .bg(theme::RAISED)
         .border_1()
         .border_color(theme::CARD_EDGE)
