@@ -15,6 +15,7 @@ pub mod shadow;
 pub mod staging;
 mod store;
 mod sync;
+pub mod transcripts;
 mod transport;
 
 #[cfg(feature = "test-support")]
@@ -49,12 +50,12 @@ pub use store::{
     MAX_TAB_BINDING_ROW_BYTES, MAX_TAB_BINDINGS, MAX_THREAD_READ_GRANT_ROW_BYTES,
     MAX_THREAD_READ_GRANTS, MAX_UPDATE_STATUS_ROW_BYTES, NeedsYouKind, NeedsYouSource, PagedList,
     PendingCommand, PendingPhase, PendingPreview, QueueEdit, QueueEntry, RecoveryBanner,
-    SendOptions, StoreIndexes, StoreSnapshot, estimate_account_source_row_bytes,
-    estimate_design_artifact_row_bytes, estimate_design_gate_row_bytes,
-    estimate_import_item_row_bytes, estimate_import_manifest_row_bytes,
-    estimate_model_approval_policy_row_bytes, estimate_owner_request_row_bytes,
-    estimate_plan_adoption_row_bytes, estimate_pr_guide_entry_row_bytes,
-    estimate_project_row_bytes, estimate_tab_binding_row_bytes,
+    RequestRows, SendOptions, StoreIndexes, StoreSnapshot, ThreadPin,
+    estimate_account_source_row_bytes, estimate_design_artifact_row_bytes,
+    estimate_design_gate_row_bytes, estimate_import_item_row_bytes,
+    estimate_import_manifest_row_bytes, estimate_model_approval_policy_row_bytes,
+    estimate_owner_request_row_bytes, estimate_plan_adoption_row_bytes,
+    estimate_pr_guide_entry_row_bytes, estimate_project_row_bytes, estimate_tab_binding_row_bytes,
     estimate_thread_read_grant_row_bytes, estimate_update_status_row_bytes,
 };
 pub use sync::{
@@ -63,5 +64,9 @@ pub use sync::{
     MAX_TRANSCRIPT_ATTACHMENTS_BYTES, SyncAction, decode_attachment_proto,
     decode_transcript_attachments, estimate_attachment_bytes, subscribe_request_digest,
     subscribe_scope_digest, validate_transcript_attachments,
+};
+pub use transcripts::{
+    LoadOlder, OlderState, ThreadSummaries, ThreadSummary, ThreadWindow, TranscriptChunk,
+    Transcripts, WindowDiff,
 };
 pub use transport::{BackendMode, ConnectedClient, RelayTls, connect, connect_with_auth};

@@ -27,4 +27,5 @@ uuid.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+akort-client = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

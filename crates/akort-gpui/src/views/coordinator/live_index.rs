@@ -91,7 +91,7 @@ struct IndexInputs {
 }
 
 struct SourceMaps {
-    transcript: Arc<BTreeMap<String, v1::TranscriptItem>>,
+    transcript: Arc<akort_client::Transcripts>,
     agents: Arc<BTreeMap<String, v1::Agent>>,
     waves: Arc<BTreeMap<String, v1::Wave>>,
     missions: Arc<BTreeMap<String, v1::Mission>>,

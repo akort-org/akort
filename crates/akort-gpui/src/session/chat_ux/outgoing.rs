@@ -91,7 +91,7 @@ enum HostRow<'a> {
 impl HostRow<'_> {
     fn is_loaded(&self, snapshot: &StoreSnapshot) -> bool {
         match self {
-            Self::Transcript(id) => snapshot.transcript.contains_key(*id),
+            Self::Transcript(id) => snapshot.transcript.contains_key(id),
             Self::Queue(id) => snapshot.queue.contains_key(*id),
             Self::Unshown(_) => false,
         }

@@ -185,7 +185,7 @@ pub(super) fn render_demo_rows(
             session
                 .snapshot
                 .transcript
-                .get(*key)
+                .get(key)
                 .is_some_and(|item| item.wave_id != WAVE_01 && item.wave_id != WAVE_02)
         })
         .cloned()

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use akort_client::{InterestStatus, StoreSnapshot};
+use akort_client::{InterestStatus, RequestRows, StoreSnapshot, ThreadSummaries, Transcripts};
 
 use crate::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
 use crate::views::shortcuts::DismissTarget;
@@ -37,6 +37,10 @@ impl PartialEq for SnapshotArcs {
             revision: _,
             // Compared by the keys below, for the regions that show it.
             transcript: _,
+            // Changes with a message of any thread; compared by `AllRowsKey`.
+            thread_summaries: _,
+            // Changes with every message the owner sends; compared by `ChatKey`.
+            request_rows: _,
             // Private lookup tables, derived from `requests` and `import_items`.
             indexes: _,
             environment_id,
@@ -144,34 +148,44 @@ fn same_interests(one: &[InterestStatus], two: &[InterestStatus]) -> bool {
         })
 }
 
-/// The rows of every thread.
+/// One published value, compared by address. Holding it keeps the address from being reused.
 #[derive(Clone)]
-pub(crate) struct AllRowsKey(Arc<StoreSnapshot>);
+struct SameArc<T>(Arc<T>);
+
+impl<T> PartialEq for SameArc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The rows of every thread, and the latest line of each.
+#[derive(Clone, PartialEq)]
+pub(crate) struct AllRowsKey {
+    transcript: SameArc<Transcripts>,
+    summaries: SameArc<ThreadSummaries>,
+}
 
 impl AllRowsKey {
-    pub(crate) fn of(snapshot: &Arc<StoreSnapshot>) -> Self {
-        Self(Arc::clone(snapshot))
+    pub(crate) fn of(snapshot: &StoreSnapshot) -> Self {
+        Self {
+            transcript: SameArc(Arc::clone(&snapshot.transcript)),
+            summaries: SameArc(Arc::clone(&snapshot.thread_summaries)),
+        }
     }
 }
 
-impl PartialEq for AllRowsKey {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0.transcript, &other.0.transcript)
-    }
-}
-
-/// The rows of one thread. Until the store keeps threads apart, a row of any thread changes it.
+/// The rows of one thread. A row of any thread changes it until views read one thread's window.
 #[derive(Clone, PartialEq)]
 pub(crate) struct ThreadRowsKey {
     thread_id: String,
-    rows: AllRowsKey,
+    transcript: SameArc<Transcripts>,
 }
 
 impl ThreadRowsKey {
-    pub(crate) fn of(snapshot: &Arc<StoreSnapshot>, thread_id: &str) -> Self {
+    pub(crate) fn of(snapshot: &StoreSnapshot, thread_id: &str) -> Self {
         Self {
             thread_id: thread_id.to_owned(),
-            rows: AllRowsKey::of(snapshot),
+            transcript: SameArc(Arc::clone(&snapshot.transcript)),
         }
     }
 }
@@ -246,6 +260,7 @@ impl Page {
 pub(crate) struct ChatKey {
     snapshot: SnapshotArcs,
     rows: ThreadRowsKey,
+    request_rows: SameArc<RequestRows>,
 }
 
 impl ChatKey {
@@ -254,6 +269,7 @@ impl ChatKey {
         Self {
             snapshot: SnapshotArcs::of(session),
             rows: ThreadRowsKey::of(&session.snapshot, &thread_id),
+            request_rows: SameArc(Arc::clone(&session.snapshot.request_rows)),
         }
     }
 }

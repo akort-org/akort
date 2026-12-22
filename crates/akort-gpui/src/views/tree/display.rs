@@ -21,14 +21,14 @@ struct AgentFacts {
 
 struct FactsCache {
     agents: Arc<BTreeMap<String, v1::Agent>>,
-    transcript: Arc<BTreeMap<String, v1::TranscriptItem>>,
+    transcript: Arc<akort_client::Transcripts>,
     usage: Arc<BTreeMap<String, v1::UsageSample>>,
     facts: Arc<HashMap<String, AgentFacts>>,
 }
 
 fn build_facts(
     agents: &BTreeMap<String, v1::Agent>,
-    transcript: &BTreeMap<String, v1::TranscriptItem>,
+    transcript: &akort_client::Transcripts,
     usage: &BTreeMap<String, v1::UsageSample>,
 ) -> HashMap<String, AgentFacts> {
     #[cfg(test)]
@@ -350,7 +350,7 @@ mod tests {
                 ..Default::default()
             },
         )]);
-        let facts = build_facts(&agents, &BTreeMap::new(), &usage);
+        let facts = build_facts(&agents, &Default::default(), &usage);
         assert_eq!((facts["root"].team_size, facts["root"].team_done), (2, 1));
         assert_eq!(facts["root"].team_running, 1);
         assert_eq!(facts["lead"].tokens, 3_500);

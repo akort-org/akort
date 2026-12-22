@@ -38,7 +38,7 @@ pub(crate) use input::{
 pub(crate) use outgoing_row::show_latest;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use akort_client::{QueueEdit, QueueEntry, StoreSnapshot};
@@ -191,7 +191,7 @@ pub(crate) fn render_new_messages_pill(
 #[derive(Default)]
 struct TranscriptCacheState {
     snapshot_revision: Option<u64>,
-    snapshot_transcript: Option<Arc<BTreeMap<String, v1::TranscriptItem>>>,
+    snapshot_transcript: Option<Arc<akort_client::Transcripts>>,
     threads: HashMap<String, Arc<Vec<String>>>,
     #[cfg(test)]
     rebuild_count: usize,
@@ -941,6 +941,7 @@ pub(crate) fn format_timestamp(ts: Option<(i64, i32)>) -> String {
 #[cfg(test)]
 mod tests {
     use gpui::AssetSource;
+    use std::collections::BTreeMap;
 
     use super::handoff::*;
     use super::header::*;
@@ -1054,7 +1055,7 @@ mod tests {
         );
 
         let snapshot = StoreSnapshot {
-            transcript: Arc::new(map),
+            transcript: Arc::new(map.into()),
             ..StoreSnapshot::default()
         };
 
@@ -1238,7 +1239,7 @@ mod tests {
         );
         let mut snapshot = StoreSnapshot {
             revision: 1,
-            transcript: Arc::new(map),
+            transcript: Arc::new(map.into()),
             ..StoreSnapshot::default()
         };
 
