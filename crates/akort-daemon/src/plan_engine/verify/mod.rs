@@ -24,8 +24,7 @@ mod parser;
 mod worker;
 
 pub use crate::state::DiffCounts;
-#[allow(unused_imports)]
-pub(crate) use git::{TempHome, is_sha_pair, pinned_git};
+pub(crate) use git::{TempHome, pinned_git};
 pub use worker::{AttemptOutcome, AttemptSpec, PathScope, StopAt, run_attempt, run_one};
 
 /// Test seam over the `pub(crate)` parser: `(counts, added bytes, sections)` of one patch stream.

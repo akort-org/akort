@@ -94,7 +94,6 @@ async fn an_acknowledgement_is_stored_and_drops_evidence_elsewhere_in_every_stat
 }
 
 #[tokio::test]
-#[ignore = "needs gate::live_bumps from lane L3"]
 async fn only_an_explicit_run_on_a_new_commit_acknowledges() {
     let lane = bumped(2).await;
     lane.ask(None).await;
@@ -126,7 +125,6 @@ async fn only_an_explicit_run_on_a_new_commit_acknowledges() {
 }
 
 #[tokio::test]
-#[ignore = "needs gate::live_bumps from lane L3"]
 async fn a_bump_published_before_the_settle_is_recorded_with_the_move() {
     for crash in [false, true] {
         let mut lane = bumped(1).await;
@@ -159,7 +157,6 @@ async fn a_bump_published_before_the_settle_is_recorded_with_the_move() {
 }
 
 #[tokio::test]
-#[ignore = "needs gate::live_bumps from lane L3"]
 async fn an_acknowledgement_overtaken_while_planning_keeps_the_newer_bump() {
     for republished in [false, true] {
         let lane = bumped(2).await;

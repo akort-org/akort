@@ -15,7 +15,6 @@ pub(crate) mod store;
 mod worker;
 
 pub(crate) use locate::{Locator, RepoBinding};
-#[allow(unused_imports)]
 pub(crate) use worker::wait_intent;
 pub use worker::{StopAt, recover, run_one, spawn_reconcile_worker};
 

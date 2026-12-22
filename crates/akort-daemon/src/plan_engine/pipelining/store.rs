@@ -1,5 +1,4 @@
 //! The only writer of the 0019 tables: each mutation updates SQL and the in-memory mirror together.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -354,12 +353,18 @@ pub(crate) fn close_move(tx: &mut Tx, node_id: &str) -> Result<(), Rejection> {
 /// The mirror follows each statement, so a failure part-way leaves both sides equal.
 pub(crate) fn remove_nodes(tx: &mut Tx, node_ids: &BTreeSet<String>) -> Result<(), Rejection> {
     let known = current(tx);
-    let prerequisites: BTreeSet<String> = known
-        .upstreams
-        .values()
-        .flat_map(|rows| rows.keys())
-        .filter(|id| node_ids.contains(*id))
-        .cloned()
+    let mut dependents_of: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+    for (dependent, rows) in &known.upstreams {
+        for prerequisite in rows.keys().filter(|id| node_ids.contains(*id)) {
+            dependents_of
+                .entry(prerequisite)
+                .or_default()
+                .push(dependent);
+        }
+    }
+    let dependents_of: Vec<(String, Vec<String>)> = dependents_of
+        .into_iter()
+        .map(|(id, dependents)| (id.clone(), dependents.into_iter().cloned().collect()))
         .collect();
     let marks: Vec<&String> = node_ids
         .iter()
@@ -389,16 +394,21 @@ pub(crate) fn remove_nodes(tx: &mut Tx, node_ids: &BTreeSet<String>) -> Result<(
         )?;
         mirror(tx).upstreams.remove(id);
     }
-    for id in &prerequisites {
+    for (id, dependents) in dependents_of {
         execute(
             tx,
             "DELETE FROM node_upstreams WHERE prerequisite_id = ?1",
-            [id],
+            [&id],
         )?;
-        mirror(tx).upstreams.retain(|_, rows: &mut BTreeMap<_, _>| {
-            rows.remove(id);
-            !rows.is_empty()
-        });
+        let upstreams = &mut mirror(tx).upstreams;
+        for dependent in dependents {
+            if let Some(rows) = upstreams.get_mut(&dependent) {
+                rows.remove(&id);
+                if rows.is_empty() {
+                    upstreams.remove(&dependent);
+                }
+            }
+        }
     }
     for id in baselines {
         execute(

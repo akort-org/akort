@@ -169,7 +169,6 @@ async fn report_unusable_git() {
 }
 
 /// Whether the intent was finished within `limit`; it runs no work, so a dropped caller strands nothing.
-#[allow(dead_code)]
 pub(crate) async fn wait_intent(
     daemon: &AkortDaemon,
     intent_key: &str,

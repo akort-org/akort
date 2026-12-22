@@ -10,7 +10,7 @@ use super::{
     ContractBump, DepUpdate, ExplicitRequest, Locator, NeedsReconcile, Plan, Proof,
     ReconcileBaseline, ReconcileReason, ReconcileState, RepoBinding, SpeculativeDep,
 };
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(super) use baseline::absorb;
 use bumps::Bump;
 pub(super) use bumps::new_observations;
