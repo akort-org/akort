@@ -1361,6 +1361,7 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
 
 #[gpui::test]
 fn unified_accounts_render_pools_and_account_popover(cx: &mut TestAppContext) {
+    let _serial = ROUTING_FORM_STATE.lock();
     let mut h = open_harness(cx);
     let local = build_new_account_source(&valid_local_draft("src-local", "local-up"), 0)
         .expect("local source");
@@ -2186,10 +2187,14 @@ fn shadow_settings_reset_to_strict_dispatches_real_policy_and_rejects_empty_draf
     }
 }
 
+/// Routing form state is process-wide and keyed by entity id, which repeats across test apps.
+static ROUTING_FORM_STATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[gpui::test]
 fn shadow_add_source_notice_resolves_and_does_not_borrow_unrelated_session_error(
     cx: &mut TestAppContext,
 ) {
+    let _serial = ROUTING_FORM_STATE.lock();
     let mut h = open_harness(cx);
     let session_id = h.session.entity_id();
     reset_add_source_submission_state(session_id);
