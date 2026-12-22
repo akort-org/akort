@@ -172,11 +172,14 @@ fn file_owners_render_their_real_values_for_this_mission_only() {
 }
 
 #[test]
-fn release_needs_a_second_click_and_sends_the_shown_grant_and_version() {
+fn release_needs_a_second_click_and_sends_the_shown_grant_and_the_lanes_version() {
     let mut h = open_ownership(vec![
         lock("src/live/a.rs", NODE_MAP_VIEW, GRANT, 7),
         lock("src/live/b.rs", NODE_MAP_VIEW, GRANT, 8),
     ]);
+    let version = h.session.read_with(&h.vcx, |s, _| {
+        s.snapshot.plan_nodes[NODE_MAP_VIEW].ownership_version
+    });
     h.scripts.release_files.reply(receipt(
         v1::ReceiptPhase::Rejected,
         Some(v1::IssueCode::OwnershipUncertain),
@@ -194,7 +197,7 @@ fn release_needs_a_second_click_and_sends_the_shown_grant_and_version() {
     );
     assert_eq!(
         (sent[0].repo_id.as_str(), sent[0].ownership_version),
-        ("repo-live", 8)
+        ("repo-live", version)
     );
     let target = sent[0].meta.as_ref().unwrap().target.as_ref().unwrap();
     assert_eq!(target.node_id.as_deref(), Some(NODE_MAP_VIEW));
@@ -211,6 +214,40 @@ fn release_needs_a_second_click_and_sends_the_shown_grant_and_version() {
     h.redraw();
     assert!(!h.shown("src/live/a.rs"), "refetched after the action");
     assert!(!h.shown("release files:"));
+    h.close();
+}
+
+/// The host then refuses the release, since the grant may hold a file this panel never showed.
+#[test]
+fn a_grant_made_while_the_files_are_read_leaves_the_older_version_to_send() {
+    let node = |version| v1::ListNodesResponse {
+        rows: vec![v1::PlanNode {
+            id: NODE_MAP_VIEW.to_owned(),
+            ownership_version: version,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut h = Harness::open(false);
+    h.scripts.list_nodes.reply(node(8));
+    let scripts = h.scripts.clone();
+    h.scripts.list_file_locks.with(move |_| {
+        scripts.list_nodes.reply(node(9));
+        Box::pin(async {
+            Ok(v1::ListFileLocksResponse {
+                rows: vec![lock("src/live/late.rs", NODE_MAP_VIEW, GRANT, 9)],
+                ..Default::default()
+            })
+        })
+    });
+    h.scripts
+        .release_files
+        .reply(receipt(v1::ReceiptPhase::Completed, None));
+    h.open_tab("details-tab-Ownership");
+    h.redraw();
+    h.click(RELEASE);
+    h.click(CONFIRM);
+    assert_eq!(h.scripts.release_files.calls()[0].ownership_version, 8);
     h.close();
 }
 

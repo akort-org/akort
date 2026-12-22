@@ -133,8 +133,10 @@ fn lane_files(
             };
             lane = lane.child(lock_row(session, lock, status, bump));
         }
-        let whole = owned.locks.cut.is_none();
-        if let Some(grant) = Grant::of(locks).filter(|_| whole) {
+        let version = owned
+            .lane_version(lane_id)
+            .filter(|_| owned.locks.cut.is_none());
+        if let Some(grant) = version.and_then(|version| Grant::of(locks, version)) {
             lane = lane.child(actions::release(&grant, &holder, busy, bump, cx));
         }
     }

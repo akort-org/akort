@@ -33,6 +33,7 @@ fn lane() -> v1::PlanNode {
         title: Some(LANE_TITLE.to_owned()),
         owner: "owner-test".to_owned(),
         worktree_ref: reference("worktree", "wt-fresh"),
+        ownership_version: 1,
         ..Default::default()
     }
 }

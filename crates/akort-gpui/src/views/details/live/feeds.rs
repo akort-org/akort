@@ -1,6 +1,6 @@
 //! What each live tab loads. The host answers the owner with rows of every mission, so these filter themselves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use akort_client::{AkortClient, ClientError, Rpc, StoreSnapshot, v1};
@@ -79,7 +79,8 @@ macro_rules! list {
 /// The mission's plan nodes by the host's own record, which also knows a lane whose owner is no agent.
 struct MissionNodes {
     mission_id: String,
-    ids: BTreeSet<String>,
+    /// Each node's `ownership_version`, by id.
+    versions: BTreeMap<String, u64>,
     cut: Option<usize>,
 }
 
@@ -99,14 +100,18 @@ impl MissionNodes {
         );
         Ok(Self {
             mission_id: source.mission_id.clone(),
-            ids: nodes.rows.into_iter().map(|node| node.id).collect(),
+            versions: nodes
+                .rows
+                .into_iter()
+                .map(|node| (node.id, node.ownership_version))
+                .collect(),
             cut: nodes.cut,
         })
     }
 
     /// This mission for a listed node, else another mission the snapshot leads to; `None` is unresolved.
     fn mission_of(&self, snapshot: &StoreSnapshot, node_id: &str) -> Option<String> {
-        if self.ids.contains(node_id) {
+        if self.versions.contains_key(node_id) {
             return Some(self.mission_id.clone());
         }
         design_node_mission_id(snapshot, node_id, "").filter(|id| *id != self.mission_id)

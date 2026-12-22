@@ -5,7 +5,7 @@ use akort_client::Command;
 use super::super::live::{self, Ownership};
 use super::*;
 
-/// One grant as shown. The host frees all its files at once, and refuses when `version` is no longer its newest.
+/// One grant as shown. The host frees all its files at once, and refuses when `version` is no longer the lane's.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Grant {
     grant_ref: v1::Ref,
@@ -16,15 +16,15 @@ pub(super) struct Grant {
 }
 
 impl Grant {
-    /// `None` when the locks name no grant, which leaves nothing to release.
-    pub(super) fn of(locks: &[&v1::FileLock]) -> Option<Self> {
+    /// `None` when the locks name no grant, which leaves nothing to release. `version` is the lane's from before the files were read.
+    pub(super) fn of(locks: &[&v1::FileLock], version: u64) -> Option<Self> {
         let first = locks.first()?;
         let grant = first.grant_ref.as_ref().filter(|r| !r.id.is_empty())?;
         Some(Self {
             grant_ref: grant.clone(),
             lane_id: first.holder_lane_id.clone(),
             repo_id: first.repo_id.clone(),
-            version: locks.iter().map(|lock| lock.ownership_version).max()?,
+            version,
             files: locks
                 .iter()
                 .map(|lock| (lock.canonical_path.clone(), lock.ownership_version))

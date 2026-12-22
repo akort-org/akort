@@ -1900,11 +1900,10 @@ impl Shared {
             else {
                 return Err(issue(v1::IssueCode::NotFound));
             };
-            let current = ids
-                .iter()
-                .map(|id| w.file_locks[id].ownership_version)
-                .max()
-                .unwrap_or(0);
+            let current = w
+                .nodes
+                .get(&lane)
+                .map_or(0, |rec| rec.node.ownership_version);
             if req.ownership_version != 0 && req.ownership_version != current {
                 return Err(revision_conflict(current));
             }

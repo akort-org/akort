@@ -484,7 +484,7 @@ pub(crate) fn release_locks_and_handoff(
     Ok(())
 }
 
-/// Frees every lock of the grant; a non-zero `ownership_version` must be the newest among them, so an added path is never freed unseen.
+/// Frees every lock of the grant; a non-zero `ownership_version` must be the lane's current one, which every added path moves.
 pub(crate) fn release_files(tx: &mut Tx, request: &v1::ReleaseFilesRequest) -> Decision {
     let grant = request.grant_ref.clone().ok_or_else(invalid)?;
     let held: Vec<(String, String, String)> = tx
@@ -502,12 +502,11 @@ pub(crate) fn release_files(tx: &mut Tx, request: &v1::ReleaseFilesRequest) -> D
     let Some((_, lane, _)) = held.first().cloned() else {
         return Err(not_found());
     };
-    let current = held
-        .iter()
-        .filter_map(|(key, _, _)| tx.get::<v1::FileLock>(key))
-        .map(|lock| lock.ownership_version)
-        .max()
-        .unwrap_or(0);
+    let current = tx
+        .internal_ref()
+        .nodes
+        .get(&lane)
+        .map_or(0, |meta| meta.ownership_version);
     if request.ownership_version != 0 && request.ownership_version != current {
         return Err(revision_conflict(current));
     }
@@ -599,20 +598,20 @@ mod tests {
         crate::storage::run_detached(state, "env", at(10, 50), decide).expect("ledger")
     }
 
-    /// One grant whose second path a handoff added at version 3.
+    /// One grant whose second path a handoff added at version 3; another grant then moved the lane to 4.
     fn handed_off() -> DaemonState {
         let mut state = DaemonState::default();
         run(&mut state, |tx| {
             tx.internal().nodes.insert(
                 LANE.into(),
                 NodeMeta {
-                    ownership_version: 3,
+                    ownership_version: 4,
                     ..Default::default()
                 },
             );
             tx.put(v1::PlanNode {
                 id: LANE.into(),
-                ownership_version: 3,
+                ownership_version: 4,
                 ..Default::default()
             });
             for (path, version) in [("src/seen.rs", 2), ("src/added.rs", 3)] {
@@ -648,21 +647,21 @@ mod tests {
     }
 
     #[test]
-    fn release_at_another_version_than_the_newest_lock_refuses_and_frees_nothing() {
-        for stale in [2, 4] {
+    fn release_at_another_version_than_the_lanes_refuses_and_frees_nothing() {
+        for stale in [2, 3, 5] {
             let mut state = handed_off();
             let node = state.get::<v1::PlanNode>(LANE).cloned();
             let refused = release(&mut state, stale).expect_err("refused");
             assert_eq!(refused.code(), Some(IssueCode::RevisionConflict));
-            assert_eq!(refused.issue().current_revision, Some(3));
+            assert_eq!(refused.issue().current_revision, Some(4));
             assert_eq!(state.rows::<v1::FileLock>().len(), 2);
             assert_eq!(state.get::<v1::PlanNode>(LANE).cloned(), node);
         }
     }
 
     #[test]
-    fn release_at_the_newest_version_or_unchecked_frees_the_whole_grant() {
-        for version in [3, 0] {
+    fn release_at_the_lanes_version_or_unchecked_frees_the_whole_grant() {
+        for version in [4, 0] {
             let mut state = handed_off();
             release(&mut state, version).expect("released");
             assert!(state.rows::<v1::FileLock>().is_empty(), "{version}");

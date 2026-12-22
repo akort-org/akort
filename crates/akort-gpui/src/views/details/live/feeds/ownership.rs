@@ -18,6 +18,14 @@ pub(in crate::views::details) struct Ownership {
     nodes: MissionNodes,
 }
 
+impl Ownership {
+    /// The lane's version from before its files were read; `None` when the host didn't list the lane or it never had files.
+    pub(in crate::views::details) fn lane_version(&self, lane_id: &str) -> Option<u64> {
+        let version = self.nodes.versions.get(lane_id).copied();
+        version.filter(|version| *version > 0)
+    }
+}
+
 fn holder_mission(
     snapshot: &StoreSnapshot,
     nodes: &MissionNodes,
@@ -57,6 +65,8 @@ impl Feed for Ownership {
 
     fn load(source: Source) -> Rpc<Self> {
         Box::pin(async move {
+            // Before the locks: a file granted while they are read then has a newer version than the one a release sends.
+            let nodes = MissionNodes::load(&source).await?;
             let mut locks = list!(
                 source.client,
                 list_file_locks,
@@ -66,7 +76,6 @@ impl Feed for Ownership {
                 v1::Direction::Forward,
                 MAX_PAGES
             );
-            let nodes = MissionNodes::load(&source).await?;
             let snapshot = &source.snapshot;
             let conflicts = file_lock_conflicts(&locks.rows);
             let every_lock = Arc::new(
