@@ -7,10 +7,11 @@ use gpui::{
 };
 
 use super::card::{
-    RequestCard, SourceInfo, body_text, confirm_button, detail_block, resolve_source_info, row,
-    switch_back_button,
+    RequestCard, SourceInfo, answer_error, body_text, confirm_button, detail_block,
+    resolve_source_info, row, sending_button, switch_back_button,
 };
 use super::model::{approval_preview_lines, failed_ci_display};
+use super::selection::CardMark;
 use super::{NeedsYouUiState, decision, format_browser_origin_card, model_approval, request_id};
 use crate::components::{self, Tone};
 use crate::session::{DesktopSession, DetailsSubView, PanelTab, resolve_agent_route_view};
@@ -22,22 +23,29 @@ use crate::v1::request_answer::Answer;
 pub(super) fn render_request(
     session: &DesktopSession,
     req: &v1::OwnerRequest,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     let source = resolve_source_info(session, req);
-    let card = match req.body.as_ref()? {
-        Body::Decision(body) => decision::decision_card(req, source, body, focused, bump, cx),
-        Body::Approval(body) => approval_card(req, source, body, focused, bump, cx),
-        Body::FailedCi(body) => failed_ci_card(session, req, source, body, focused, bump, cx),
-        Body::Grant(body) => grant_card(req, source, body, focused, bump, cx),
-        Body::Escalation(body) => escalation_card(req, source, body, focused, cx),
+    let mut card = match req.body.as_ref()? {
+        Body::Decision(body) => decision::decision_card(req, source, body, mark, bump, cx),
+        Body::Approval(body) => approval_card(req, source, body, mark, bump, cx),
+        Body::FailedCi(body) => failed_ci_card(session, req, source, body, mark, bump, cx),
+        Body::Grant(body) => grant_card(req, source, body, mark, bump, cx),
+        Body::Escalation(body) => escalation_card(req, source, body, mark, cx),
         Body::ModelApproval(body) => {
-            model_approval::model_approval_card(session, req, source, body, focused, bump, cx)
+            model_approval::model_approval_card(session, req, source, body, mark, bump, cx)
         }
-        Body::BrowserOrigin(body) => browser_origin_card(req, source, body, focused, bump, cx),
+        Body::BrowserOrigin(body) => browser_origin_card(req, source, body, mark, bump, cx),
     };
+    let req_id = request_id(req);
+    if session.is_answering(&req_id) {
+        card.actions = vec![sending_button(format!("request-sending-{req_id}")).into_any_element()];
+    }
+    if let Some(reason) = session.answer_error(&req_id) {
+        card.body.push(answer_error(&req_id, reason, bump));
+    }
     Some(card.render(bump, cx))
 }
 
@@ -91,7 +99,7 @@ fn approval_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
     body: &v1::ApprovalBody,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> RequestCard {
@@ -124,7 +132,7 @@ fn approval_card(
     ];
     if source.can_switch_back {
         let id = format!("approval-failback-{req_id}");
-        actions.push(switch_back_button(&source.agent_id, id, false, cx));
+        actions.push(switch_back_button(&source.agent_id, id, CardMark::Idle, cx));
     }
     actions.push(
         components::danger_button(
@@ -135,7 +143,7 @@ fn approval_card(
         .into_any_element(),
     );
     actions.push(
-        confirm_button(format!("approval-approve-{req_id}"), "Allow", focused)
+        confirm_button(format!("approval-approve-{req_id}"), "Allow", mark)
             .on_click(answer(
                 &req_id,
                 approval(v1::ApprovalDecision::AllowOnce),
@@ -149,7 +157,7 @@ fn approval_card(
         kind,
         tone: Tone::Neutral,
         blocking: req.blocking,
-        focused,
+        mark,
         title: body.summary.clone(),
         body: expanded
             .then(|| approval_details(body, bump))
@@ -164,7 +172,7 @@ fn failed_ci_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
     ci: &v1::FailedCiBody,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> RequestCard {
@@ -215,7 +223,7 @@ fn failed_ci_card(
     ];
     if source.can_switch_back {
         let id = format!("ci-failback-{req_id}");
-        actions.push(switch_back_button(&source.agent_id, id, false, cx));
+        actions.push(switch_back_button(&source.agent_id, id, CardMark::Idle, cx));
     }
     actions.push(
         components::secondary_button(SharedString::from(format!("ci-defer-{req_id}")), "Defer")
@@ -223,17 +231,13 @@ fn failed_ci_card(
             .into_any_element(),
     );
     actions.push(
-        confirm_button(
-            format!("ci-assign-lead-{req_id}"),
-            "Assign to lead",
-            focused,
-        )
-        .on_click(answer(
-            &req_id,
-            Answer::OptionKey("assign-lead".to_owned()),
-            cx,
-        ))
-        .into_any_element(),
+        confirm_button(format!("ci-assign-lead-{req_id}"), "Assign to lead", mark)
+            .on_click(answer(
+                &req_id,
+                Answer::OptionKey("assign-lead".to_owned()),
+                cx,
+            ))
+            .into_any_element(),
     );
     let check_name = ci.check_name.trim();
     RequestCard {
@@ -242,7 +246,7 @@ fn failed_ci_card(
         kind: "Failed check",
         tone: Tone::Danger,
         blocking: req.blocking,
-        focused,
+        mark,
         title: if check_name.is_empty() {
             "A check failed".to_owned()
         } else {
@@ -257,7 +261,7 @@ fn grant_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
     grant: &v1::GrantBody,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> RequestCard {
@@ -274,7 +278,7 @@ fn grant_card(
         kind: "File access",
         tone: Tone::Neutral,
         blocking: req.blocking,
-        focused,
+        mark,
         title: format!(
             "Allow access to {} {paths} in {}?",
             grant.path_count, grant.repo_id
@@ -287,7 +291,7 @@ fn grant_card(
             components::danger_button(SharedString::from(format!("grant-deny-{req_id}")), "Deny")
                 .on_click(answer(&req_id, approval(v1::ApprovalDecision::Deny), cx))
                 .into_any_element(),
-            confirm_button(format!("grant-allow-{req_id}"), "Allow access", focused)
+            confirm_button(format!("grant-allow-{req_id}"), "Allow access", mark)
                 .on_click(answer(
                     &req_id,
                     approval(v1::ApprovalDecision::AllowScope),
@@ -302,17 +306,17 @@ fn escalation_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
     esc: &v1::EscalationBody,
-    focused: bool,
+    mark: CardMark,
     cx: &mut Context<DesktopSession>,
 ) -> RequestCard {
     let req_id = request_id(req);
     let mut actions = Vec::new();
     if source.can_switch_back {
         let id = format!("esc-failback-{req_id}");
-        actions.push(switch_back_button(&source.agent_id, id, false, cx));
+        actions.push(switch_back_button(&source.agent_id, id, CardMark::Idle, cx));
     }
     actions.push(
-        confirm_button(format!("esc-ack-{req_id}"), "Acknowledge", focused)
+        confirm_button(format!("esc-ack-{req_id}"), "Acknowledge", mark)
             .on_click(answer(&req_id, Answer::OptionKey("ack".to_owned()), cx))
             .into_any_element(),
     );
@@ -322,7 +326,7 @@ fn escalation_card(
         kind: "Question",
         tone: Tone::Neutral,
         blocking: req.blocking,
-        focused,
+        mark,
         title: esc.question.clone(),
         body: Vec::new(),
         actions,
@@ -333,7 +337,7 @@ fn browser_origin_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
     body: &v1::BrowserOriginApprovalBody,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> RequestCard {
@@ -361,7 +365,7 @@ fn browser_origin_card(
         confirm_button(
             format!("browser-origin-allow-once-{req_id}"),
             "Allow once",
-            focused,
+            mark,
         )
         .on_click(respond(v1::ApprovalDecision::AllowOnce))
         .into_any_element(),
@@ -407,7 +411,7 @@ fn browser_origin_card(
         kind: "Browser access",
         tone: Tone::Neutral,
         blocking: req.blocking,
-        focused,
+        mark,
         title: format!("Allow the browser to open {target}?"),
         body: parts,
         actions,
@@ -417,7 +421,7 @@ fn browser_origin_card(
 pub(super) fn render_failback_card(
     session: &DesktopSession,
     agent_id: &str,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -436,14 +440,14 @@ pub(super) fn render_failback_card(
         resolvable: session.resolve_agent_target(agent_id).is_some(),
         can_switch_back: true,
     };
-    let button = switch_back_button(agent_id, format!("failback-btn-{agent_id}"), focused, cx);
+    let button = switch_back_button(agent_id, format!("failback-btn-{agent_id}"), mark, cx);
     RequestCard {
         source,
         source_id: format!("failback-source-{agent_id}"),
         kind: "Fallback route",
         tone: Tone::Neutral,
         blocking: false,
-        focused,
+        mark,
         title: format!("Running on fallback route ({})", route.display_full),
         body: vec![body_text(
             "The primary route is available again. Switch back when ready.",

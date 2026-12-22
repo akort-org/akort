@@ -6,7 +6,8 @@ use gpui::{
 };
 
 use super::card::{RequestCard, SourceInfo, body_text, confirm_button, row, switch_back_button};
-use super::{NeedsYouUiState, build_decision_answer, ensure_answer_input, request_id};
+use super::selection::CardMark;
+use super::{NeedsYouUiState, confirm_focused_request, ensure_answer_input, request_id};
 use crate::components::{self, Tone};
 use crate::session::DesktopSession;
 use crate::theme;
@@ -29,7 +30,7 @@ pub(super) fn decision_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
     decision: &v1::DecisionBody,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> RequestCard {
@@ -44,8 +45,8 @@ pub(super) fn decision_card(
     let chosen_key = cx
         .try_global::<NeedsYouUiState>()
         .and_then(|s| s.chosen_options.get(&req_id).cloned())
-        .unwrap_or_else(|| default_opt.clone());
-    let input = ensure_answer_input(&req_id, default_opt, cx);
+        .unwrap_or(default_opt);
+    let input = ensure_answer_input(&req_id, cx);
     let custom_text = input.read(cx).text().to_owned();
     let has_custom = !custom_text.trim().is_empty();
 
@@ -113,6 +114,10 @@ pub(super) fn decision_card(
 
     let custom_box = components::input_shell()
         .id(SharedString::from(format!("decision-custom-{req_id}")))
+        .debug_selector({
+            let req_id = req_id.clone();
+            move || format!("decision-custom-{req_id}")
+        })
         .child(div().flex_1().min_w_0().child(input.clone()));
 
     let send_id = format!("decision-send-{req_id}");
@@ -124,14 +129,10 @@ pub(super) fn decision_card(
         )
         .into_any_element()
     } else {
-        let submit_id = req_id.clone();
-        confirm_button(send_id, "Send answer", focused)
+        let request = req.clone();
+        confirm_button(send_id, "Send answer", mark)
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let env_id = s.snapshot.environment_id.clone();
-                if let Some(answer) = build_decision_answer(&chosen_key, &custom_text, &env_id) {
-                    s.answer_request(&submit_id, answer, cx);
-                    input.update(cx, |i, cx| i.clear(cx));
-                }
+                confirm_focused_request(s, &request, cx);
             }))
             .into_any_element()
     };
@@ -148,7 +149,7 @@ pub(super) fn decision_card(
     let mut actions = Vec::new();
     if source.can_switch_back {
         let id = format!("decision-failback-{req_id}");
-        actions.push(switch_back_button(&source.agent_id, id, false, cx));
+        actions.push(switch_back_button(&source.agent_id, id, CardMark::Idle, cx));
     }
     actions.push(send);
     RequestCard {
@@ -157,7 +158,7 @@ pub(super) fn decision_card(
         kind: "Decision",
         tone: Tone::Neutral,
         blocking: req.blocking,
-        focused,
+        mark,
         title: decision.question.clone(),
         body,
         actions,

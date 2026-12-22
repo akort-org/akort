@@ -7,6 +7,7 @@ use gpui::{
 
 use super::card::{RequestCard, SourceInfo, body_text, confirm_button, detail_block};
 use super::model::display_effort;
+use super::selection::CardMark;
 use super::{format_model_approval_labels, request_id};
 use crate::components::{self, Tone};
 use crate::session::{DesktopSession, SettingsTab};
@@ -60,7 +61,7 @@ pub(super) fn model_approval_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
     body: &v1::ModelApprovalBody,
-    focused: bool,
+    mark: CardMark,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> RequestCard {
@@ -83,7 +84,7 @@ pub(super) fn model_approval_card(
         .into_any_element(),
         Some(binding) => {
             let approve_id = req_id.clone();
-            confirm_button(allow_id, labels.allow_label.clone(), focused)
+            confirm_button(allow_id, labels.allow_label.clone(), mark)
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     s.approve_model(&approve_id, binding.clone(), cx);
                 }))
@@ -169,7 +170,7 @@ pub(super) fn model_approval_card(
         kind: "Model approval",
         tone: Tone::Neutral,
         blocking: req.blocking,
-        focused,
+        mark,
         title: format!("Use {model} for {role}?"),
         body: parts,
         actions: vec![

@@ -9,7 +9,8 @@ use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, PanelT
 use akort_gpui::text_input::input_for;
 use akort_gpui::views::home::composer_error;
 use akort_gpui::views::onboarding::reset_onboarding_ui_state;
-use gpui::{Context, Entity, TestAppContext, VisualTestContext};
+use akort_gpui::views::overlays::selected_new_thread_project_id;
+use gpui::{Context, Entity, TestAppContext, VisualTestContext, px, size};
 use home_support::*;
 
 const LAUNCH: Option<ManagementView> = Some(ManagementView::Onboarding(OnboardingStep::Launch));
@@ -139,6 +140,70 @@ fn a_draft_rejected_after_its_popover_closed_returns_in_the_next_one(cx: &mut Te
     assert_eq!(reopen(&mut vcx), "Keep this draft");
     vcx.simulate_keystrokes("escape");
     assert_eq!(reopen(&mut vcx), "", "a draft closed by hand is discarded");
+}
+
+#[gpui::test]
+fn a_failed_launch_never_lands_in_another_projects_popover(cx: &mut TestAppContext) {
+    const OTHER: &str = "project-other";
+    let (session, mut vcx) = open_home(cx, false, |s| {
+        ghost(s);
+        s.projects.push(project(OTHER, "Other"));
+    });
+    let open = |vcx: &mut VisualTestContext, id: &str| {
+        session.update(vcx, |s, cx| {
+            s.open_new_thread_popover_for(Some(id.to_owned()), cx);
+        });
+        vcx.run_until_parked();
+    };
+    let form = |vcx: &mut VisualTestContext| {
+        let project = session.update(vcx, |s, cx| selected_new_thread_project_id(s, cx));
+        (project, popover_text(vcx))
+    };
+    for typed in ["", "For the other one"] {
+        open(&mut vcx, "project-ghost");
+        vcx.simulate_input("For the ghost");
+        vcx.simulate_keystrokes("enter escape");
+        open(&mut vcx, OTHER);
+        vcx.simulate_input(typed);
+        assert!(session.read_with(&vcx, |s, _| s.new_thread_submitting));
+        settle(&session, &mut vcx, |s| !s.new_thread_submitting);
+        assert_eq!(form(&mut vcx), (OTHER.to_owned(), typed.to_owned()));
+
+        vcx.simulate_keystrokes("escape");
+        open(&mut vcx, OTHER);
+        assert_eq!(form(&mut vcx), (OTHER.to_owned(), String::new()));
+        vcx.simulate_keystrokes("escape");
+        open(&mut vcx, "project-ghost");
+        let kept = ("project-ghost".to_owned(), "For the ghost".to_owned());
+        assert_eq!(form(&mut vcx), kept);
+        vcx.simulate_keystrokes("escape");
+    }
+}
+
+#[gpui::test]
+fn opening_the_portrait_sidebar_during_a_launch_keeps_it_open(cx: &mut TestAppContext) {
+    let (session, mut vcx) = open_home(cx, true, |_| {});
+    vcx.simulate_resize(size(px(900.0), px(1200.0)));
+    for (title, keys, open) in [
+        ("Opened", "ctrl-b", true),
+        ("Peeked", "ctrl-b ctrl-b", false),
+    ] {
+        session.update(&mut vcx, |s, cx| s.open_home(cx));
+        vcx.run_until_parked();
+        click(&mut vcx, "home-composer-field");
+        vcx.simulate_input(title);
+        let before = session.read_with(&vcx, |s, _| s.active_mission_id.clone());
+        vcx.simulate_keystrokes("enter");
+        assert!(session.read_with(&vcx, |s, _| s.new_thread_submitting));
+        vcx.simulate_keystrokes(keys);
+        settle(&session, &mut vcx, |s| !s.new_thread_submitting);
+        session.read_with(&vcx, |s, _| {
+            assert_eq!(s.drawer_open, open, "{title}");
+            assert_eq!(s.active_mission_id, before, "{title}");
+            assert_eq!(s.visible_management(), HOME, "{title}");
+        });
+        assert_eq!(follow_offer(&session, &mut vcx), title);
+    }
 }
 
 fn open_launch_step(session: &Entity<DesktopSession>, vcx: &mut VisualTestContext) {

@@ -1,4 +1,5 @@
 use super::model::{approval_preview_lines, failed_ci_display};
+use super::selection::CardMark;
 use super::*;
 use gpui::AssetSource;
 
@@ -117,26 +118,30 @@ fn decision_answer_never_submits_empty_phantom_text() {
 }
 
 #[test]
-fn keyboard_steps_follow_the_selected_card_and_stop_at_the_ends() {
+fn keyboard_steps_follow_the_chosen_card_and_stop_at_the_ends() {
     let cards: Vec<InboxCard> = ["a", "b", "c"]
         .map(|id| InboxCard::Request(id.to_owned()))
         .to_vec();
     let mut selection = InboxSelection::default();
-    assert_eq!(selection.position_on_screen(&cards), Some(0));
+    assert_eq!(selection.resolve(&cards), Some(0));
+    assert_eq!(selection.mark(&cards[0]), CardMark::Highlighted);
+    selection.step(1, &cards);
+    assert_eq!(selection.resolve(&cards), Some(0), "lands on the highlight");
+    assert_eq!(selection.mark(&cards[0]), CardMark::Chosen);
+    assert!(!selection.is_actionable(&cards[0]), "not laid out yet");
     selection.step(-1, &cards);
-    assert_eq!(selection.position(&cards), Some(0));
+    assert_eq!(selection.resolve(&cards), Some(0));
     selection.step(1, &cards);
     selection.step(1, &cards);
     selection.step(1, &cards);
-    assert_eq!(selection.position(&cards), Some(2));
-    assert_eq!(selection.position(&cards[1..]), Some(1));
+    assert_eq!(selection.resolve(&cards), Some(2));
+    assert_eq!(selection.resolve(&cards[1..]), Some(1));
+    assert_eq!(selection.mark(&cards[2]), CardMark::Chosen);
 
-    assert_eq!(selection.position(&cards[..2]), None);
-    assert_eq!(selection.position_on_screen(&cards), None);
-    selection.step(1, &cards);
-    assert_eq!(selection.position(&cards), Some(0));
+    assert_eq!(selection.resolve(&cards[..2]), Some(1));
+    assert_eq!(selection.mark(&cards[1]), CardMark::Highlighted);
     selection.step(1, &[]);
-    assert_eq!(selection.position(&[]), None);
+    assert_eq!(selection.resolve(&[]), None);
 
     assert_eq!(digit_key_to_option_index("1"), Some(0));
     assert_eq!(digit_key_to_option_index("9"), Some(8));

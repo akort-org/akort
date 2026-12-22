@@ -69,7 +69,14 @@ impl ComposerSubmission {
     }
 }
 
-async fn bounded_receipt(
+/// `rpc`, or an error once no receipt came within [`RECEIPT_TIMEOUT`].
+pub(in crate::session) async fn bounded_receipt(
+    rpc: Rpc<v1::Receipt>,
+) -> Result<v1::Receipt, ClientError> {
+    receipt_within(rpc, RECEIPT_TIMEOUT).await
+}
+
+async fn receipt_within(
     rpc: Rpc<v1::Receipt>,
     limit: Duration,
 ) -> Result<v1::Receipt, ClientError> {
@@ -248,7 +255,7 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         after: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
     ) {
-        let rpc: Rpc<v1::Receipt> = Box::pin(bounded_receipt(rpc, RECEIPT_TIMEOUT));
+        let rpc: Rpc<v1::Receipt> = Box::pin(bounded_receipt(rpc));
         self.run_receipt_with_result(label, rpc, cx, move |session, result, cx| {
             let accepted = result.is_ok();
             match result {
@@ -317,7 +324,7 @@ mod tests {
             .build()
             .unwrap();
         let never: Rpc<v1::Receipt> = Box::pin(std::future::pending());
-        let outcome = rt.block_on(bounded_receipt(never, Duration::from_millis(5)));
+        let outcome = rt.block_on(receipt_within(never, Duration::from_millis(5)));
         assert!(matches!(outcome, Err(ClientError::Transport(m)) if m.contains("no receipt")));
     }
 

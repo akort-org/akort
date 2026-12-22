@@ -236,7 +236,9 @@ fn render_card(
     }
 
     let mut actions = row().gap(px(8.0));
-    if let Some(option) = recommended_option(req) {
+    if session.is_answering(&req_id) {
+        actions = actions.child(needs_you::sending_button(format!("home-sending-{req_id}")));
+    } else if let Some(option) = recommended_option(req) {
         let (answer_id, option_key) = (req_id.clone(), option.option_key.clone());
         let id = SharedString::from(format!("home-answer-{req_id}"));
         let selector = id.to_string();
@@ -295,6 +297,9 @@ fn render_card(
                 .line_height(px(theme::size::CONVERSATION_LINE + bump))
                 .line_clamp(2),
         );
+    }
+    if let Some(reason) = session.answer_error(&req_id) {
+        card = card.child(needs_you::answer_error(&req_id, reason, bump));
     }
     card.child(div().flex_1()).child(actions).into_any_element()
 }

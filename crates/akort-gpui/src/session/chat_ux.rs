@@ -1,9 +1,11 @@
 mod submission;
 
+pub(super) use submission::bounded_receipt;
+
 use akort_client::{QueueEdit, SendOptions};
 use gpui::{App, Context};
 
-use super::{DesktopSession, ToastUndoAction, interest_live};
+use super::{DesktopSession, interest_live};
 use crate::theme::AgentState;
 use crate::v1;
 use crate::views::agent_chat::delivery::{self, ActiveTurn};
@@ -152,21 +154,10 @@ impl DesktopSession {
         });
     }
 
-    /// Undo re-sends the prompt, so it is offered only once the removal is accepted.
-    pub(crate) fn remove_queue_item(
-        &mut self,
-        thread_id: String,
-        item_id: &str,
-        text: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.edit_queue_item(item_id, QueueEdit::Remove, cx, move |session, cx| {
-            session.push_undo_toast(
-                "Removed queued prompt",
-                "Undo",
-                ToastUndoAction::RestoreQueueItem { thread_id, text },
-                cx,
-            );
+    /// Final: the client holds only a preview of the prompt, so views confirm first and offer no Undo.
+    pub(crate) fn remove_queue_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        self.edit_queue_item(item_id, QueueEdit::Remove, cx, |session, cx| {
+            session.push_info_toast("Removed queued prompt", None, cx);
         });
     }
 

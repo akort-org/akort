@@ -33,6 +33,7 @@ pub use model::{
     resolved_model_approvals,
 };
 
+pub(crate) use card::{answer_error, sending_button};
 pub use selection::focused_request_id;
 pub(crate) use selection::reveal_request;
 use selection::{InboxCard, InboxSelection, focus_when_revealed, selectable};
@@ -149,7 +150,6 @@ pub(crate) fn build_decision_answer(
 
 fn ensure_answer_input(
     req_id: &str,
-    default_option: String,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Entity<text_input::TextInput> {
     let key = answer_input_key(req_id);
@@ -162,21 +162,11 @@ fn ensure_answer_input(
         .try_global::<NeedsYouUiState>()
         .is_some_and(|s| s.subscriptions.contains_key(&key));
     if !subscribed {
-        let req_id_owned = req_id.to_owned();
-        let input_for_sub = input.clone();
-        let sub = cx.subscribe(&input, move |session, _entity, event, cx| match event {
+        let card = InboxCard::Request(req_id.to_owned());
+        let sub = cx.subscribe(&input, move |session, _, event, cx| match event {
             TextInputEvent::Change(_) => cx.notify(),
             TextInputEvent::Submit | TextInputEvent::SecondarySubmit => {
-                let custom = input_for_sub.read(cx).text().to_owned();
-                let chosen = cx
-                    .try_global::<NeedsYouUiState>()
-                    .and_then(|ui| ui.chosen_options.get(&req_id_owned).cloned())
-                    .unwrap_or_else(|| default_option.clone());
-                let env_id = session.snapshot.environment_id.clone();
-                if let Some(answer) = build_decision_answer(&chosen, &custom, &env_id) {
-                    session.answer_request(&req_id_owned, answer, cx);
-                    input_for_sub.update(cx, |i, cx| i.clear(cx));
-                }
+                confirm_or_choose(session, &card, cx);
             }
             _ => {}
         });
@@ -185,6 +175,48 @@ fn ensure_answer_input(
             .insert(key, sub);
     }
     input
+}
+
+/// Every keyboard confirmation: acts on a chosen card on screen, else only chooses and reveals it.
+fn confirm_or_choose(
+    session: &mut DesktopSession,
+    card: &InboxCard,
+    cx: &mut Context<DesktopSession>,
+) {
+    let ui = cx.default_global::<NeedsYouUiState>();
+    let cards = visible_cards(session, ui.filter);
+    let Some(index) = cards.order.iter().position(|listed| listed == card) else {
+        return;
+    };
+    if !ui.selection.is_actionable(card) {
+        ui.selection.choose_and_reveal(card.clone());
+        cx.notify();
+        return;
+    }
+    match card {
+        InboxCard::Request(_) => {
+            let request = cards.requests[index].clone();
+            confirm_focused_request(session, &request, cx);
+        }
+        InboxCard::Failback(agent_id) => session.failback_agent(agent_id, cx),
+    }
+}
+
+/// Drops an accepted answer from its form, but nothing the user changed since sending it.
+fn forget_sent_answer(
+    req_id: &str,
+    option: &str,
+    custom: &str,
+    input: &gpui::Entity<text_input::TextInput>,
+    cx: &mut Context<DesktopSession>,
+) {
+    if input.read(cx).text() == custom {
+        input.update(cx, |i, cx| i.clear(cx));
+    }
+    let chosen = &mut cx.default_global::<NeedsYouUiState>().chosen_options;
+    if chosen.get(req_id).is_some_and(|key| key == option) {
+        chosen.remove(req_id);
+    }
 }
 
 pub fn confirm_focused_request(
@@ -215,8 +247,9 @@ pub fn confirm_focused_request(
             let custom = input.read(cx).text().to_owned();
             let env_id = session.snapshot.environment_id.clone();
             if let Some(answer) = build_decision_answer(&chosen, &custom, &env_id) {
-                session.answer_request(&req_id, answer, cx);
-                input.update(cx, |i, cx| i.clear(cx));
+                session.answer_request_then(&req_id.clone(), answer, cx, move |_, cx| {
+                    forget_sent_answer(&req_id, &chosen, &custom, &input, cx);
+                });
             }
         }
         Some(v1::owner_request::Body::Approval(_)) => {
@@ -300,7 +333,7 @@ fn visible_cards(session: &DesktopSession, filter: InboxFilter) -> VisibleCards<
     };
     let requests: Vec<_> = open
         .into_iter()
-        .filter(|r| matches_filter(r, filter))
+        .filter(|r| r.body.is_some() && matches_filter(r, filter))
         .collect();
     let order = requests
         .iter()
@@ -325,20 +358,13 @@ fn handle_key(
     let input_focused = text_input::is_any_text_input_focused(window, cx);
     let ui = cx.default_global::<NeedsYouUiState>();
     let cards = visible_cards(session, ui.filter);
-    if cards.order.is_empty() {
+    let Some(index) = ui.selection.resolve(&cards.order) else {
         return;
-    }
-    let selected = ui.selection.position(&cards.order);
-    let request = selected
-        .and_then(|index| cards.requests.get(index))
-        .map(|req| (*req).clone());
+    };
+    let card = cards.order[index].clone();
 
     if primary && ks.key == "enter" && !ks.modifiers.shift && !ks.modifiers.alt {
-        if let Some(req) = request {
-            confirm_focused_request(session, &req, cx);
-        } else if let Some(InboxCard::Failback(agent_id)) = selected.map(|i| &cards.order[i]) {
-            session.failback_agent(agent_id, cx);
-        }
+        confirm_or_choose(session, &card, cx);
         cx.stop_propagation();
         return;
     }
@@ -347,8 +373,8 @@ fn handle_key(
     }
 
     let step = match ks.key.as_str() {
-        "j" => Some(1),
-        "k" => Some(-1),
+        "j" | "down" => Some(1),
+        "k" | "up" => Some(-1),
         _ => None,
     };
     if let Some(step) = step {
@@ -356,11 +382,12 @@ fn handle_key(
             .selection
             .step(step, &cards.order);
     } else if let Some(opt_idx) = digit_key_to_option_index(&ks.key)
-        && let Some(req) = request
+        && ui.selection.is_actionable(&card)
+        && let Some(req) = cards.requests.get(index)
         && let Some(v1::owner_request::Body::Decision(decision)) = &req.body
         && let Some(opt) = decision.options.get(opt_idx)
     {
-        let req_id = request_id(&req);
+        let req_id = request_id(req);
         cx.default_global::<NeedsYouUiState>()
             .chosen_options
             .insert(req_id.clone(), opt.option_key.clone());
@@ -403,7 +430,7 @@ fn render_toolbar(
         (total, blocking) => format!("{total} {noun} · {blocking} blocking"),
     };
     let hint = format!(
-        "j / k to move between requests · 1–9 to pick an option · {} to confirm",
+        "j / k or ↑ / ↓ to choose a request · 1–9 to pick an option · {} to confirm",
         shortcuts::chord("↵")
     );
     let mut toolbar = div()
@@ -445,6 +472,7 @@ fn render_toolbar(
                 tab.label(),
                 filter == tab,
             )
+            .debug_selector(move || format!("inbox-filter-{}", tab.label()))
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| set_filter(tab, cx)))
         })))
         .into_any_element()
@@ -503,26 +531,22 @@ pub fn render_needs_you(
         failbacks,
         order,
     } = visible_cards(session, filter);
-    let selected = ui.selection.position_on_screen(&order);
+    ui.selection.resolve(&order);
 
     let mut column = components::page_column(PAGE_W).flex_none().gap(px(12.0));
     let empty = requests.is_empty() && failbacks.is_empty();
     for (idx, card) in order.into_iter().enumerate() {
-        let is_selected = selected == Some(idx);
+        let mark = cx.default_global::<NeedsYouUiState>().selection.mark(&card);
         let content = match (&card, requests.get(idx)) {
             (InboxCard::Request(_), Some(req)) => {
-                requests::render_request(session, req, is_selected, bump, cx)
+                requests::render_request(session, req, mark, bump, cx)
             }
             (InboxCard::Failback(agent_id), _) => Some(requests::render_failback_card(
-                session,
-                agent_id,
-                is_selected,
-                bump,
-                cx,
+                session, agent_id, mark, bump, cx,
             )),
             (InboxCard::Request(_), None) => None,
         };
-        column = column.children(content.map(|content| selectable(card, is_selected, content, cx)));
+        column = column.children(content.map(|content| selectable(card, mark, content, cx)));
     }
     let mut has_history = false;
     if filter.shows_history() {
@@ -561,6 +585,12 @@ pub fn render_needs_you(
         .size_full()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
+        .capture_key_down(|event, _, cx| {
+            // A held Enter must not choose a card and then confirm it.
+            if event.is_held && event.keystroke.key == "enter" {
+                cx.stop_propagation();
+            }
+        })
         .on_key_down(cx.listener(handle_key))
         .child(focus_when_revealed(focus_handle))
         .child(render_toolbar(session, filter, bump, cx))

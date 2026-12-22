@@ -20,6 +20,7 @@ mod home;
 mod layers;
 mod pr_guides;
 mod projects;
+mod request_answers;
 mod schedules;
 mod thread_launch;
 pub use agent::{
@@ -225,10 +226,6 @@ pub enum ToastKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastUndoAction {
-    RestoreQueueItem {
-        thread_id: String,
-        text: String,
-    },
     CancelStagedHandoff {
         agent_id: String,
     },
@@ -565,6 +562,7 @@ pub struct DesktopSession {
     pub mission_switch_seq: u64,
     /// Bumped whenever the main window moves to another page, tab, thread or inline chat.
     navigation_gen: u64,
+    request_answers: request_answers::RequestAnswers,
     /// Last failed mutation or window open, shown until the next success.
     pub last_error: Option<String>,
     pub status_notice: Option<String>,
@@ -742,6 +740,7 @@ impl DesktopSession {
             watcher_enabled_overrides: HashMap::new(),
             mission_switch_seq: 0,
             navigation_gen: 0,
+            request_answers: Default::default(),
             last_error: None,
             status_notice: None,
             _store_listener: store_listener,
@@ -1093,6 +1092,7 @@ impl DesktopSession {
         if self.drawer_open != open {
             self.drawer_open = open;
             if open {
+                self.note_navigation();
                 self.clear_main_window_context_menu();
             }
             cx.notify();
@@ -1452,16 +1452,6 @@ impl DesktopSession {
         self.toast_timer_gen.remove(&id);
         if let Some(undo) = toast.undo {
             match undo {
-                ToastUndoAction::RestoreQueueItem { thread_id, text } => {
-                    let rpc = self.store.enter_message(&thread_id, &text);
-                    self.run_receipt_with_toast(
-                        "restore queued item",
-                        rpc,
-                        Some("Restored queued item"),
-                        cx,
-                        |_, _, _| {},
-                    );
-                }
                 ToastUndoAction::CancelStagedHandoff { agent_id } => {
                     self.cancel_staged_handoff(&agent_id, cx);
                 }
@@ -3099,16 +3089,6 @@ impl DesktopSession {
         self.run_receipt("pause tree", rpc, cx, |_, _, _| {});
     }
 
-    pub fn answer_request(
-        &mut self,
-        request_id: &str,
-        answer: v1::RequestAnswer,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self.store.answer_request(request_id, answer);
-        self.run_receipt("answer", rpc, cx, |_, _, _| {});
-    }
-
     pub fn triage_follow_up(
         &mut self,
         finding_id: &str,
@@ -3662,33 +3642,6 @@ impl DesktopSession {
         self.run_receipt("model approval policy", rpc, cx, move |s, _, cx| {
             s.refresh_model_approval_policy(&role_key, &model_key, cx)
         });
-    }
-
-    pub fn approve_model(
-        &mut self,
-        request_id: &str,
-        binding: v1::ModelApprovalBinding,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self.store.approve_model(request_id, binding);
-        self.run_receipt("approve model", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn deny_model(&mut self, request_id: &str, cx: &mut Context<Self>) {
-        let rpc = self.store.deny_model(request_id);
-        self.run_receipt("deny model", rpc, cx, |_, _, _| {});
-    }
-
-    pub fn answer_browser_origin_approval(
-        &mut self,
-        request_id: &str,
-        decision: v1::ApprovalDecision,
-        cx: &mut Context<Self>,
-    ) {
-        let rpc = self
-            .store
-            .answer_browser_origin_approval(request_id, decision);
-        self.run_receipt("browser origin approval", rpc, cx, |_, _, _| {});
     }
 
     pub fn refresh_tab_bindings(&mut self, cx: &mut Context<Self>) {
