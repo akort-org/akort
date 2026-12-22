@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{AGENT_COORDINATOR, ENV_LOCAL, MISSION_LIVE, THREAD_COORDINATOR};
-use akort_client::{AkortClient, AkortStore, BackendMode, DeviceScope, connect};
+use akort_client::{
+    AkortClient, AkortStore, BackendMode, DeviceScope, DeviceStorage, MemoryDeviceStorage, connect,
+};
 use akort_gpui::RootView;
 use akort_gpui::session::{AgentTarget, DesktopSession, bootstrap_store};
 use akort_gpui::v1;
@@ -39,6 +41,14 @@ pub fn open_harness_with(
     cx: &mut TestAppContext,
     wrap: impl FnOnce(Arc<dyn AkortClient>) -> Arc<dyn AkortClient>,
 ) -> Harness {
+    open_harness_on(cx, wrap, Arc::new(MemoryDeviceStorage::new()))
+}
+
+pub fn open_harness_on(
+    cx: &mut TestAppContext,
+    wrap: impl FnOnce(Arc<dyn AkortClient>) -> Arc<dyn AkortClient>,
+    storage: Arc<dyn DeviceStorage>,
+) -> Harness {
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -52,7 +62,7 @@ pub fn open_harness_with(
             principal_id: "owner-test".into(),
             device_id: "desktop-local".into(),
         };
-        let store = AkortStore::new(wrap(connected.client.clone()), scope);
+        let store = AkortStore::with_storage(wrap(connected.client.clone()), scope, storage);
         let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
         (store, connected.shadow, mission_id)
     });

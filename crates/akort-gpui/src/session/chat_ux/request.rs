@@ -5,7 +5,7 @@ use akort_client::{AkortStore, ClientError, Command, SendOptions};
 use super::super::{StagedHandoff, to_proto_context_policy};
 use crate::v1;
 
-pub(super) enum Delivery {
+pub(crate) enum Delivery {
     Send(SendOptions),
     /// Acts on exactly `turn_id`: the host refuses it once that turn is over.
     OnTurn {
@@ -15,7 +15,17 @@ pub(super) enum Delivery {
     ClearContext,
 }
 
-pub(super) struct MessageRequest {
+impl Delivery {
+    /// The host sends at once when the agent is free and queues otherwise.
+    pub(super) fn send_or_queue() -> Self {
+        Self::Send(SendOptions {
+            delivery_mode: Some(v1::SendDeliveryMode::Auto),
+            ..Default::default()
+        })
+    }
+}
+
+pub(crate) struct MessageRequest {
     pub(super) id: String,
     pub(super) thread_id: String,
     pub(super) body: String,
@@ -39,7 +49,7 @@ fn thread_target(store: &AkortStore, thread_id: &str) -> v1::Target {
     }
 }
 
-fn meta(store: &AkortStore, id: &str, target: v1::Target) -> v1::CommandMeta {
+pub(super) fn meta(store: &AkortStore, id: &str, target: v1::Target) -> v1::CommandMeta {
     v1::CommandMeta {
         client_request_id: id.to_owned(),
         target: Some(target),

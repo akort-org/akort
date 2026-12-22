@@ -6,22 +6,19 @@ use std::rc::Rc;
 
 use akort_client::SendOptions;
 use gpui::{App, Context, Global};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
 use tokio::task::JoinError;
 
 use super::super::{AgentTarget, DesktopSession, ReceiptOutcome, StagedHandoff, classify_receipt};
+use super::follow::Retry;
 use super::request::{Delivery, MessageRequest, RouteSwitch};
-use super::settlement::{self, Delivered, Link, Outcome, Replay};
+use super::settlement::{self, Delivered, Outcome};
 use crate::v1;
-use crate::views::agent_chat::delivery::{self, ActiveTurn, TurnState};
+use crate::views::agent_chat::delivery::{self, TurnState};
 use crate::views::{agent_chat, coordinator};
 
 struct InFlightRequest {
     message_id: String,
-    replays: UnboundedSender<Replay>,
-    /// The turn an unfenced Restart or Steer is meant for; the host cannot check it.
-    unfenced_turn: Option<ActiveTurn>,
+    retry: Retry,
     awaiting_reply: bool,
 }
 
@@ -49,12 +46,6 @@ impl SubmissionGuard {
             in_flight,
         })
     }
-
-    fn track(&self, request: InFlightRequest) {
-        self.in_flight
-            .borrow_mut()
-            .insert(self.thread_id.clone(), Some(request));
-    }
 }
 
 impl Drop for SubmissionGuard {
@@ -66,6 +57,15 @@ impl Drop for SubmissionGuard {
 pub(super) fn is_submitting(thread_id: &str, cx: &App) -> bool {
     cx.try_global::<ThreadsInFlight>()
         .is_some_and(|threads| threads.0.borrow().contains_key(thread_id))
+}
+
+/// Links the claimed `thread_id` to the request just launched for it.
+fn track(thread_id: &str, request: InFlightRequest, cx: &App) {
+    if let Some(threads) = cx.try_global::<ThreadsInFlight>()
+        && let Some(entry) = threads.0.borrow_mut().get_mut(thread_id)
+    {
+        *entry = Some(request);
+    }
 }
 
 fn mark_awaiting_reply(thread_id: &str, message_id: &str, cx: &App) {
@@ -139,6 +139,16 @@ fn delivery_for(turn: &TurnState, options: SendOptions) -> Delivery {
     }
 }
 
+/// What a message whose turn was over really did, read from the receipt of whichever attempt won.
+fn turn_over_notice(receipt: &v1::Receipt, mode: Option<v1::SendDeliveryMode>) -> &'static str {
+    let result = receipt.result.as_ref().map(|result| result.kind.as_str());
+    match (result, mode) {
+        (Some("queue" | "queue_item"), _) => "The turn changed — message queued instead",
+        (_, Some(v1::SendDeliveryMode::Restart)) => "Your message had already restarted the turn",
+        _ => "Your message had already reached the turn",
+    }
+}
+
 impl DesktopSession {
     pub fn is_submitting(&self, thread_id: &str, cx: &App) -> bool {
         is_submitting(thread_id, cx)
@@ -159,33 +169,22 @@ impl DesktopSession {
         if self.submission_status(thread_id, cx) != Some(SubmissionStatus::AwaitingReply) {
             return false;
         }
-        let now = self.restart_turn(thread_id);
-        let sent = {
+        let retry = {
             let threads = cx.global::<ThreadsInFlight>().0.borrow();
             let Some(Some(request)) = threads.get(thread_id) else {
                 return false;
             };
-            let turn = request.unfenced_turn.as_ref();
-            let replay = if turn.is_some_and(|turn| now.known() != Some(turn)) {
-                Replay::Queued
-            } else {
-                Replay::Same
-            };
-            request.replays.send(replay).map(|()| replay)
+            request.retry.clone()
         };
-        match sent {
-            Ok(Replay::Same) => self.push_info_toast("Trying the same message again…", None, cx),
-            Ok(Replay::Queued) => self.push_info_toast(
-                "Trying the same message again…",
-                Some("The turn changed, so it is queued if it never arrived".into()),
-                cx,
-            ),
-            Err(_) => self.push_error_toast(
+        if retry.send() {
+            self.push_info_toast("Trying the same message again…", None, cx);
+        } else {
+            self.push_error_toast(
                 "This message cannot be followed any more",
                 Some("Restart Akort to check whether it arrived".into()),
                 cx,
-            ),
-        };
+            );
+        }
         true
     }
 
@@ -349,10 +348,7 @@ impl DesktopSession {
             None => Outgoing {
                 label: "send",
                 body,
-                delivery: Delivery::Send(SendOptions {
-                    delivery_mode: Some(v1::SendDeliveryMode::Auto),
-                    ..Default::default()
-                }),
+                delivery: Delivery::send_or_queue(),
                 handoff: self.take_handoff_for(thread_id),
                 accepted_notice: None,
             },
@@ -381,57 +377,48 @@ impl DesktopSession {
             agent_id: agent_id.clone(),
             handoff: handoff.clone(),
         });
-        let unfenced_turn = match &delivery {
-            Delivery::Send(options)
-                if options.delivery_mode.is_some_and(delivery::acts_on_turn) =>
-            {
-                submission.turn.known().cloned()
-            }
-            _ => None,
+        // The host checks no turn for these, so the last look at the store decides.
+        let unfenced_mode = match &delivery {
+            Delivery::Send(options) => options.delivery_mode.filter(|m| delivery::acts_on_turn(*m)),
+            Delivery::OnTurn { .. } | Delivery::ClearContext => None,
         };
-        let (replays, requests) = unbounded_channel();
-        submission.guard.track(InFlightRequest {
-            message_id: message_id.clone(),
-            replays,
-            unfenced_turn,
-            awaiting_reply: false,
-        });
+        let fence = submission
+            .turn
+            .known()
+            .filter(|_| unfenced_mode.is_some())
+            .map(|turn| self.turns.fence(turn, &thread_id, submission.was_running));
         let message = MessageRequest {
             id: message_id.clone(),
             thread_id: thread_id.clone(),
             body,
             delivery,
         };
-        let (stalled, stall) = oneshot::channel();
-        let link = Link {
-            requests,
-            stalled: Some(stalled),
-        };
-        let request = settlement::deliver(self.store.clone(), switch, message, link);
-        let handle = self.rt.spawn(request);
-        let mark = || {
-            let (thread_id, message_id) = (thread_id.clone(), message_id.clone());
-            move |_: &mut Self, cx: &mut Context<Self>| {
-                mark_awaiting_reply(&thread_id, &message_id, cx);
-            }
-        };
-        let notices = [
-            self.notice_when_late(mark(), cx),
-            self.notice_after(async move { stall.await.is_ok() }, mark(), cx),
-        ];
-        cx.spawn(async move |this, cx| {
-            let delivered = handle.await;
-            drop(notices);
-            this.update(cx, |session, cx| {
-                let accepted = session.finish_submission(submission, label, handoff, delivered, cx);
+        let store = self.store.clone();
+        let (waiting_thread, waiting_id) = (thread_id.clone(), message_id.clone());
+        let retry = self.follow(
+            move |link| settlement::deliver(store, switch, message, fence, link),
+            move |cx| mark_awaiting_reply(&waiting_thread, &waiting_id, cx),
+            cx,
+            move |session, delivered, cx| {
+                let accepted = session.finish_submission(
+                    submission,
+                    label,
+                    handoff,
+                    unfenced_mode,
+                    delivered,
+                    cx,
+                );
                 if let Some(notice) = accepted_notice.filter(|_| accepted) {
                     session.push_info_toast(notice, None, cx);
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
+        let request = InFlightRequest {
+            message_id,
+            retry,
+            awaiting_reply: false,
+        };
+        track(&thread_id, request, cx);
     }
 
     /// Settles draft, attachments, selection and staged handoff from the one outcome; true when accepted.
@@ -440,10 +427,15 @@ impl DesktopSession {
         submission: ComposerSubmission,
         label: &'static str,
         handoff: Option<(String, StagedHandoff)>,
+        unfenced_mode: Option<v1::SendDeliveryMode>,
         delivered: Result<Delivered, JoinError>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Delivered { settled, switched } = match delivered {
+        let Delivered {
+            outcome,
+            switched,
+            queued,
+        } = match delivered {
             Ok(delivered) => delivered,
             Err(join) => {
                 // The request may have been sent, so nothing may release the thread to a second one.
@@ -458,17 +450,20 @@ impl DesktopSession {
         } else {
             label
         };
-        let outcome = match settled {
+        let outcome = match outcome {
             Outcome::Answered(receipt) => match classify_receipt(step, &receipt) {
-                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => Ok(()),
+                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => Ok(receipt),
                 ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
             },
             Outcome::NotSent(error) => Err(format!("{step}: {error}")),
         };
         match outcome {
-            Ok(()) => {
+            Ok(receipt) => {
                 self.last_error = None;
                 self.accept_submission(submission, cx);
+                if queued {
+                    self.push_info_toast(turn_over_notice(&receipt, unfenced_mode), None, cx);
+                }
                 if let Some((_, handoff)) = handoff {
                     let title = format!("Switched to {} and sent", handoff.display_label);
                     self.push_info_toast(title, None, cx);

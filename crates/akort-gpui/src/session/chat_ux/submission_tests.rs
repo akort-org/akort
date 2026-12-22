@@ -176,7 +176,7 @@ fn every_window_closes_exactly_the_transcripts_it_opened(cx: &mut TestAppContext
     let chat = popout(cx, WindowKey::agent(MISSION_LIVE, AGENT_MAP_VIEW));
     let other = popout(cx, WindowKey::agent(MISSION_LIVE, AGENT_COORDINATOR));
     cx.run_until_parked();
-    assert_eq!(covering(cx, &session), 1);
+    assert_eq!(covering(cx, &session), 2, "the inline chat and its pop-out");
     assert_eq!(open_transcripts(&store), before + 3);
 
     session.update(cx, |s, cx| s.back_to_tree(cx));

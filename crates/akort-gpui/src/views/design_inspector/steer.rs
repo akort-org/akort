@@ -1,12 +1,11 @@
 //! Design-pin steer payload formatting, target resolution, dispatch and bounded artifact collection.
 
 use akort_client::ClientError;
-use gpui::Context;
+use gpui::{App, Context};
 use tokio_stream::StreamExt;
 
 use super::model::{Bounds, LayerKind};
-use super::receipt::await_receipt;
-use crate::session::{AgentTarget, DesktopSession};
+use crate::session::{AgentTarget, DesktopSession, Followed, Retry};
 use crate::v1;
 
 const DEFAULT_PIN_NOTE: &str = "Inspect pinned area";
@@ -108,28 +107,36 @@ pub fn dispatch_pin_steer(
     on_done: impl FnOnce(&mut DesktopSession, Result<(), String>, &mut Context<DesktopSession>)
     + 'static,
 ) -> Result<PinDispatchMode, &'static str> {
+    follow_pin(session, pin, |_| {}, cx, on_done).map(|(mode, _)| mode)
+}
+
+/// Like [`dispatch_pin_steer`], with the retry and the callback of a note that gets no answer.
+pub(super) fn follow_pin(
+    session: &DesktopSession,
+    pin: &DesignPin,
+    on_waiting: impl Fn(&mut App) + Clone + 'static,
+    cx: &mut Context<DesktopSession>,
+    on_done: impl FnOnce(&mut DesktopSession, Result<(), String>, &mut Context<DesktopSession>)
+    + 'static,
+) -> Result<(PinDispatchMode, Retry), &'static str> {
     let Some(target) = resolve_pin_agent_target(session, &pin.node_id) else {
         return Err("no agent target for design pin");
     };
     let payload = format_pin_steer_payload(pin);
-    let (mode, rpc) = match session.current_turn(&target.thread_id) {
+    let (mode, steer) = match session.current_turn(&target.thread_id) {
         Some(turn) => {
             let method = if session.composer_steer_native {
                 v1::SteerMethod::SendNow
             } else {
                 v1::SteerMethod::SafeRestart
             };
-            let store = &session.store;
-            let rpc = store.steer_agent(&target.agent_id, &turn, method, Some(payload), None);
-            (PinDispatchMode::SteerActiveTurn, rpc)
+            (PinDispatchMode::SteerActiveTurn, Some((turn, method)))
         }
-        None => {
-            let rpc = session.store.enter_message(&target.thread_id, &payload);
-            (PinDispatchMode::QueueMessage, rpc)
-        }
+        None => (PinDispatchMode::QueueMessage, None),
     };
-    await_receipt(session, "send design note", rpc, cx, on_done);
-    Ok(mode)
+    let request = Followed::message(&target, payload, steer);
+    let retry = session.follow_request("send design note", request, on_waiting, cx, on_done);
+    Ok((mode, retry))
 }
 
 pub async fn collect_artifact_bytes(

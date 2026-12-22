@@ -231,7 +231,7 @@ fn approve_needs_the_loaded_preview_and_waits_for_the_backend(cx: &mut TestAppCo
         !status.is_empty() && !status.contains("approved"),
         "{status}"
     );
-    assert_eq!(bench.ui(|ui| ui.pending_decision), None);
+    assert!(bench.ui(|ui| ui.pending_decisions.is_empty()));
     bench.store.close();
 }
 
@@ -426,4 +426,153 @@ fn zoom_out_shrinks_a_design_fitted_below_the_usual_minimum(cx: &mut TestAppCont
     let second = bench.ui(|ui| ui.canvas_zoom).expect("zoomed out");
     assert!(second < first);
     bench.store.close();
+}
+
+impl Bench<'_> {
+    fn place(&mut self, at: impl FnOnce(gpui::Bounds<Pixels>) -> Point<Pixels>) {
+        let canvas = self
+            .vcx
+            .debug_bounds("design-inspector-canvas")
+            .expect("canvas");
+        self.click_at(at(canvas));
+    }
+
+    /// Places the note on another layer than the one it is on.
+    fn move_note(&mut self) {
+        let before = self.ui(|ui| ui.pending_pin.clone());
+        for step in 1..40 {
+            self.place(|canvas| {
+                let part = step as f32 / 40.0;
+                point(
+                    canvas.origin.x + canvas.size.width * part,
+                    canvas.origin.y + canvas.size.height * part,
+                )
+            });
+            let now = self.ui(|ui| ui.pending_pin.clone());
+            if now.is_some() && now != before {
+                return;
+            }
+        }
+        panic!("no other layer on the canvas");
+    }
+
+    fn write_note(&mut self) {
+        self.click("design-pin-mode");
+        self.place(|canvas| canvas.center());
+        self.write(PIN_INPUT, "Make this larger");
+    }
+
+    fn hold_next(&mut self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, held) = tokio::sync::oneshot::channel();
+        *self.client.state.hold_next.lock() = Some(held);
+        release
+    }
+
+    fn sent_ids(&self) -> Vec<String> {
+        self.client.state.sent.lock().clone()
+    }
+
+    fn pass_a_minute(&mut self) {
+        self.vcx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(61));
+        self.vcx.run_until_parked();
+        // Publishing the send replaced the test's design with the backend's; put it back.
+        self.arrive(version(1, 'a'));
+    }
+
+    fn status(&mut self) -> String {
+        self.ui(|ui| ui.last_status.clone()).unwrap_or_default()
+    }
+}
+
+#[gpui::test]
+fn a_late_note_and_its_retry_are_one_note(cx: &mut TestAppContext) {
+    let mut bench = Bench::open_loaded(cx);
+    bench.write_note();
+    let release = bench.hold_next();
+    bench.click("design-pin-send");
+    bench.settle();
+    assert_eq!(bench.sent_ids().len(), 1);
+
+    bench.pass_a_minute();
+    assert_eq!(bench.status(), "Still waiting for a reply…");
+    let blocked = bench.session.read_with(bench.vcx, pin_block);
+    assert_eq!(blocked, Some("Sending your note"), "never released");
+    assert_eq!(bench.text(PIN_INPUT), "Make this larger");
+    bench.click("design-pin-send");
+    bench.settle();
+    release.send(()).expect("the first try still waits");
+    bench.settle();
+    let ids = bench.sent_ids();
+    assert!(ids.len() == 2 && ids[0] == ids[1], "{ids:?}");
+    assert_eq!(bench.sent_pins().len(), 1);
+    assert_eq!(bench.text(PIN_INPUT), "");
+    assert_eq!(bench.ui(|ui| ui.pending_pin.clone()), None);
+    bench.store.close();
+}
+
+#[gpui::test]
+fn an_accepted_note_leaves_only_if_nothing_changed(cx: &mut TestAppContext) {
+    for moved in [true, false] {
+        let mut bench = Bench::open_loaded(cx);
+        bench.write_note();
+        let release = bench.hold_next();
+        bench.click("design-pin-send");
+        bench.settle();
+        bench.arrive(version(1, 'a'));
+        if moved {
+            bench.move_note();
+        } else {
+            bench.write(PIN_INPUT, "Make this much larger");
+        }
+        let changed = (bench.ui(|ui| ui.pending_pin.clone()), bench.text(PIN_INPUT));
+        assert!(changed.0.is_some());
+        release.send(()).expect("the note still waits");
+        bench.settle();
+        assert_eq!(bench.sent_pins().len(), 1);
+        let kept = (bench.ui(|ui| ui.pending_pin.clone()), bench.text(PIN_INPUT));
+        assert_eq!(kept, changed, "moved: {moved}");
+        bench.store.close();
+    }
+}
+
+#[gpui::test]
+fn an_unanswered_review_is_retried_never_repeated(cx: &mut TestAppContext) {
+    for approve in [true, false] {
+        let mut bench = Bench::open_loaded(cx);
+        let release = bench.hold_next();
+        if approve {
+            bench.click("design-approve");
+        } else {
+            bench.click("design-revise");
+            bench.write(FEEDBACK_INPUT, "Tighten the padding");
+            bench.click("design-gate-submit");
+        }
+        bench.settle();
+        bench.pass_a_minute();
+        assert_eq!(bench.status(), "Still waiting for a reply…");
+        let key = ArtifactCacheKey::new(NODE_MAP_VIEW, &version(1, 'a'));
+        let second = bench
+            .session
+            .update(bench.vcx, |s, cx| trigger_approve(s, &key, cx));
+        assert_eq!(second, Err("Still waiting for a reply…"));
+
+        bench.session.update(bench.vcx, |_, cx| {
+            akort_gpui::views::design_inspector::select_node(None, cx);
+            akort_gpui::views::design_inspector::select_node(Some(NODE_MAP_VIEW.into()), cx);
+        });
+        serve(&bench.client, &sample_design_json(false));
+        bench.settle();
+        assert!(!bench.ui(|ui| ui.pending_decisions.is_empty()), "kept");
+
+        bench.click("design-decision-retry");
+        bench.settle();
+        release.send(()).expect("the first try still waits");
+        bench.settle();
+        let ids = bench.sent_ids();
+        assert!(ids.len() == 2 && ids[0] == ids[1], "{ids:?}");
+        assert!(bench.ui(|ui| ui.pending_decisions.is_empty()));
+        bench.store.close();
+    }
 }

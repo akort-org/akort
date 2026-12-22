@@ -41,6 +41,7 @@ use gpui::{
     VisualTestContext, Window, div,
 };
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
 #[path = "design_inspector/review.rs"]
@@ -272,6 +273,10 @@ struct InterceptState {
     revisions: Mutex<Vec<v1::ReviseDesignRequest>>,
     messages: AtomicUsize,
     refuse_messages: AtomicBool,
+    /// Keeps the next message, approval or change request from arriving until released.
+    hold_next: Mutex<Option<oneshot::Receiver<()>>>,
+    /// Client request ID of every message, approval and change request, in order.
+    sent: Mutex<Vec<String>>,
 }
 
 enum ArtifactReply {
@@ -295,6 +300,8 @@ impl InterceptClient {
                 revisions: Mutex::new(Vec::new()),
                 messages: AtomicUsize::new(0),
                 refuse_messages: AtomicBool::new(false),
+                hold_next: Mutex::new(None),
+                sent: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -313,6 +320,18 @@ impl InterceptClient {
         })
     }
 
+    fn arrive(&self, meta: Option<&v1::CommandMeta>, call: Rpc<v1::Receipt>) -> Rpc<v1::Receipt> {
+        let id = meta.map(|meta| meta.client_request_id.clone());
+        self.state.sent.lock().push(id.unwrap_or_default());
+        match self.state.hold_next.lock().take() {
+            None => call,
+            Some(release) => Box::pin(async move {
+                release.await.ok();
+                call.await
+            }),
+        }
+    }
+
     fn requests(&self) -> Vec<v1::FetchArtifactRequest> {
         self.state.requests.lock().clone()
     }
@@ -328,7 +347,9 @@ macro_rules! delegate_client {
             )*
 
             fn steer(&self, request: v1::SteerRequest) -> Rpc<v1::Receipt> {
-                self.refused_message().unwrap_or_else(|| self.inner.steer(request))
+                let meta = request.meta.clone();
+                let call = self.refused_message().unwrap_or_else(|| self.inner.steer(request));
+                self.arrive(meta.as_ref(), call)
             }
 
             fn queue(&self, request: v1::QueueRequest) -> Rpc<v1::Receipt> {
@@ -336,17 +357,21 @@ macro_rules! delegate_client {
             }
 
             fn send(&self, request: v1::SendRequest) -> Rpc<v1::Receipt> {
-                self.refused_message().unwrap_or_else(|| self.inner.send(request))
+                let meta = request.meta.clone();
+                let call = self.refused_message().unwrap_or_else(|| self.inner.send(request));
+                self.arrive(meta.as_ref(), call)
             }
 
             fn approve_design(&self, request: v1::ApproveDesignRequest) -> Rpc<v1::Receipt> {
                 self.state.approvals.lock().push(request.clone());
-                self.inner.approve_design(request)
+                let meta = request.meta.clone();
+                self.arrive(meta.as_ref(), self.inner.approve_design(request))
             }
 
             fn revise_design(&self, request: v1::ReviseDesignRequest) -> Rpc<v1::Receipt> {
                 self.state.revisions.lock().push(request.clone());
-                self.inner.revise_design(request)
+                let meta = request.meta.clone();
+                self.arrive(meta.as_ref(), self.inner.revise_design(request))
             }
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {

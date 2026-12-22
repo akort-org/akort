@@ -1,21 +1,31 @@
 //! Pin mode: place a pin on the design and send a note about it to the agent.
 
 use super::*;
+use crate::session::Retry;
+use crate::views::agent_chat::delivery::AWAITING_REPLY;
 
 pub(super) const SENDING: &str = "Sending your note";
 
 /// A note on its way to the agent; it stays in the composer until the backend accepts it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SendingPin {
-    generation: u64,
     mode: steer::PinDispatchMode,
     pin: PendingPin,
+    retry: Retry,
+    awaiting_reply: bool,
 }
 
 impl SendingPin {
     pub(super) fn artifact_mut(&mut self) -> &mut ArtifactCacheKey {
         &mut self.pin.artifact
     }
+}
+
+/// The unanswered note about `node_id`, once only a retry of the same request is allowed.
+fn retry_of(node_id: &str, cx: &App) -> Option<Retry> {
+    let ui = cx.try_global::<DesignInspectorUiState>()?;
+    let sending = ui.sending_pins.get(node_id)?;
+    sending.awaiting_reply.then(|| sending.retry.clone())
 }
 
 /// The Inspect / Add note switch above the canvas.
@@ -67,59 +77,78 @@ pub fn trigger_pin_note(
         layer_bounds: pin.layer_bounds,
         note: note.to_owned(),
     };
-    let generation = {
-        let ui = cx.default_global::<DesignInspectorUiState>();
-        ui.pin_generation = ui.pin_generation.wrapping_add(1);
-        ui.pin_generation
-    };
     let sent_note = note.to_owned();
-    let mode = steer::dispatch_pin_steer(session, &payload, cx, move |session, result, cx| {
-        finish_pin(session, generation, &sent_note, result, cx);
-    })?;
+    let node_id = placed.artifact.node_id.clone();
+    let (waiting_node, done_node) = (node_id.clone(), node_id.clone());
+    let (mode, retry) = steer::follow_pin(
+        session,
+        &payload,
+        move |cx| {
+            let ui = cx.default_global::<DesignInspectorUiState>();
+            if let Some(sending) = ui.sending_pins.get_mut(&waiting_node) {
+                sending.awaiting_reply = true;
+                ui.say_on(&waiting_node, AWAITING_REPLY);
+            }
+        },
+        cx,
+        move |session, result, cx| finish_pin(session, &done_node, &sent_note, result, cx),
+    )?;
     let ui = cx.default_global::<DesignInspectorUiState>();
-    ui.sending_pin = Some(SendingPin {
-        generation,
+    let sending = SendingPin {
         mode,
         pin: placed,
-    });
+        retry,
+        awaiting_reply: false,
+    };
+    ui.sending_pins.insert(node_id, sending);
     ui.last_status = Some(SENDING.to_owned());
     Ok(mode)
 }
 
-/// Only an accepted note leaves the composer; a refused one stays placed and written.
+/// Only an accepted note leaves the composer, and only if nobody changed it since; a refused one stays.
 fn finish_pin(
     session: &mut DesktopSession,
-    generation: u64,
+    node_id: &str,
     note: &str,
     result: Result<(), String>,
     cx: &mut Context<DesktopSession>,
 ) {
     let ui = cx.default_global::<DesignInspectorUiState>();
-    let sent = ui
-        .sending_pin
-        .take_if(|sending| sending.generation == generation);
-    match (result, sent) {
-        (Ok(()), None) => {}
-        (Ok(()), Some(sent)) => {
-            ui.pending_pin.take_if(|pin| *pin == sent.pin);
-            ui.last_status = Some(match sent.mode {
-                steer::PinDispatchMode::SteerActiveTurn => "Note sent to the agent".to_owned(),
-                steer::PinDispatchMode::QueueMessage => "Note queued for the agent".to_owned(),
-            });
+    let Some(sent) = ui.sending_pins.remove(node_id) else {
+        return;
+    };
+    let on_screen = ui.is_showing(node_id);
+    match result {
+        Ok(()) => {
+            ui.say_on(
+                node_id,
+                match sent.mode {
+                    steer::PinDispatchMode::SteerActiveTurn => "Note sent to the agent",
+                    steer::PinDispatchMode::QueueMessage => "Note queued for the agent",
+                },
+            );
+            if !on_screen || ui.pending_pin.as_ref() != Some(&sent.pin) {
+                return;
+            }
             let input = pin_input(cx);
             if input.read(cx).text() == note {
                 input.update(cx, |input, cx| input.clear(cx));
+                cx.default_global::<DesignInspectorUiState>().pending_pin = None;
             }
         }
-        (Err(message), Some(sent)) => {
+        Err(message) if on_screen => {
             if ui.pending_pin.is_none() {
                 ui.pending_pin = Some(sent.pin);
                 ui.pin_mode = true;
             }
-            ui.last_status = Some(format!("Your note was not sent. {message}"));
+            ui.say_on(node_id, format!("Your note was not sent. {message}"));
+            let input = pin_input(cx);
+            if input.read(cx).text().is_empty() {
+                input.update(cx, |input, cx| input.set_text(note, cx));
+            }
             session.push_error_toast("Your note was not sent", Some(message.into()), cx);
         }
-        (Err(message), None) => {
+        Err(message) => {
             let detail = format!("{message}\n{note}");
             session.push_error_toast("Your note was not sent", Some(detail.into()), cx);
         }
@@ -162,7 +191,13 @@ pub(super) fn render_pin_composer(
         },
     };
     let send_input = input.clone();
+    let selected = cx
+        .default_global::<DesignInspectorUiState>()
+        .selected_node_id
+        .clone();
+    let retry = selected.and_then(|node_id| retry_of(&node_id, cx));
     let send_button = match blocked {
+        _ if let Some(retry) = retry => receipt::retry_button("design-pin-send", retry, cx),
         Some(reason) => components::disabled_cta("design-pin-send", "Send note", reason),
         None => components::primary_button("design-pin-send", "Send note").on_click(cx.listener(
             move |s, _: &ClickEvent, _, cx| {

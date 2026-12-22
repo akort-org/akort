@@ -1,4 +1,4 @@
-//! Follows one composer request by its client request ID until the host answered it or never got it.
+//! Follows one request by its client request ID until the host answered it or never got it.
 
 use std::time::Duration;
 
@@ -9,7 +9,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::super::{ReceiptOutcome, classify_receipt};
+use super::follow::Followed;
 use super::request::{MessageRequest, RouteSwitch};
+use super::turns::TurnFence;
 use crate::v1;
 
 /// Pause before the first receipt lookup; it doubles after each one that finds nothing.
@@ -24,55 +26,60 @@ pub(super) enum Outcome {
 }
 
 pub(super) struct Delivered {
-    pub(super) settled: Outcome,
+    pub(super) outcome: Outcome,
     /// The route switch took effect, whatever became of the message.
     pub(super) switched: bool,
+    /// The turn was over, so the message was asked to queue; an earlier attempt may still have won.
+    pub(super) queued: bool,
 }
 
-/// A retry of the request in flight, under its own ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Replay {
-    Same,
-    /// The turn it was meant for is over: only queue it, should the first try have been lost.
-    Queued,
-}
-
-/// The composer's side of a request in flight.
+/// The screen's side of a request in flight.
 pub(super) struct Link {
-    pub(super) requests: UnboundedReceiver<Replay>,
+    pub(super) retries: UnboundedReceiver<()>,
     /// Fired once an attempt ends without saying what became of the request.
     pub(super) stalled: Option<oneshot::Sender<()>>,
 }
 
-struct Replays {
+struct Attempts {
     link: Link,
+    /// Set for a Restart or Steer the host cannot check against a turn itself.
+    fence: Option<TurnFence>,
     queued: bool,
 }
 
-impl Replays {
-    async fn next(&mut self) -> Option<()> {
-        let replay = self.link.requests.recv().await?;
-        self.queued |= replay == Replay::Queued;
-        Some(())
+impl Attempts {
+    fn new(link: Link, fence: Option<TurnFence>) -> Self {
+        Self {
+            link,
+            fence,
+            queued: false,
+        }
     }
 
     fn stall(&mut self) {
         if let Some(stalled) = self.link.stalled.take() {
-            // A closed composer has nobody left to tell.
+            // A closed screen has nobody left to tell.
             stalled.send(()).ok();
         }
     }
 
-    fn command(&self, original: &Command) -> Command {
+    /// What to send right now: a message whose turn is not provably the current one is only queued.
+    fn command(&mut self, store: &AkortStore, original: &Command) -> Command {
         let mut command = original.clone();
         let send = match &mut command {
             Command::Send(send) => Some(send),
             Command::SendWithAttachments(request) => request.send.as_mut(),
             _ => None,
         };
-        if self.queued
-            && let Some(send) = send
-        {
+        let Some(send) = send else {
+            return command;
+        };
+        // Keep on retries too: the host refuses a second payload under one ID (daemon storage.rs), so one runs.
+        self.queued |= self
+            .fence
+            .as_ref()
+            .is_some_and(|fence| !fence.holds(&store.snapshot()));
+        if self.queued {
             send.delivery_mode = Some(v1::SendDeliveryMode::Queue as i32);
         }
         command
@@ -127,18 +134,18 @@ fn retire_pending(store: &AkortStore) {
     });
 }
 
-async fn settle(store: &AkortStore, command: Command, replays: &mut Replays) -> Outcome {
+async fn settle(store: &AkortStore, command: Command, attempts: &mut Attempts) -> Outcome {
     let id = command
         .meta()
         .map(|meta| meta.client_request_id.clone())
         .unwrap_or_default();
     let mut changes = store.changes();
     let mut was_live = store.snapshot().connection == ConnectionState::Live;
-    let mut replayed = false;
+    let mut retried = false;
     let mut pause = FIRST_LOOKUP;
     let mut next_lookup = Instant::now() + pause;
-    let mut attempts = JoinSet::new();
-    attempts.spawn(store.submit(replays.command(&command)));
+    let mut running = JoinSet::new();
+    running.spawn(store.submit(attempts.command(store, &command)));
     let settled = loop {
         let snapshot = store.snapshot();
         if let Some(receipt) = snapshot.receipts.get(&id).filter(|r| !is_superseded(r)) {
@@ -150,27 +157,27 @@ async fn settle(store: &AkortStore, command: Command, replays: &mut Replays) -> 
         }
         was_live = live;
         tokio::select! {
-            Some(attempt) = attempts.join_next() => match attempt {
+            Some(attempt) = running.join_next() => match attempt {
                 Ok(Ok(receipt)) if !is_superseded(&receipt) => break Outcome::Answered(Box::new(receipt)),
                 Ok(Ok(_)) => next_lookup = Instant::now(),
                 Ok(Err(error)) => {
-                    let unanswered = replayed
+                    let unanswered = retried
                         || error.is_transport()
                         || store.snapshot().pending.contains_key(&id);
                     if !unanswered {
                         break Outcome::NotSent(error);
                     }
                     tracing::warn!(%error, request = %id, "no reply yet; following its receipt");
-                    replays.stall();
+                    attempts.stall();
                 }
                 Err(join) => {
                     tracing::error!(%join, request = %id, "send attempt stopped");
-                    replays.stall();
+                    attempts.stall();
                 }
             },
-            Some(()) = replays.next() => {
-                replayed = true;
-                attempts.spawn(store.submit(replays.command(&command)));
+            Some(()) = attempts.link.retries.recv() => {
+                retried = true;
+                running.spawn(store.submit(attempts.command(store, &command)));
             }
             () = tokio::time::sleep_until(next_lookup) => {
                 if let Some(receipt) = look_up(store, &id).await {
@@ -183,8 +190,30 @@ async fn settle(store: &AkortStore, command: Command, replays: &mut Replays) -> 
             Ok(()) = changes.changed() => {}
         }
     };
-    attempts.detach_all();
+    running.detach_all();
     settled
+}
+
+/// Seals the body before the message is decided on; a retry starts a stuck upload over.
+async fn send(store: &AkortStore, message: &MessageRequest, attempts: &mut Attempts) -> Outcome {
+    let prepared = loop {
+        tokio::select! {
+            prepared = message.prepare(store) => break prepared,
+            Some(()) = attempts.link.retries.recv() => {}
+        }
+    };
+    match prepared {
+        Ok(command) => settle(store, command, attempts).await,
+        Err(error) => Outcome::NotSent(error),
+    }
+}
+
+pub(super) async fn settle_one(store: AkortStore, followed: Followed, link: Link) -> Outcome {
+    let mut attempts = Attempts::new(link, None);
+    match followed {
+        Followed::Command(command) => settle(&store, *command, &mut attempts).await,
+        Followed::Message(message) => send(&store, &message, &mut attempts).await,
+    }
 }
 
 /// Applies the route switch, then sends the message; returns only once both outcomes are certain.
@@ -192,28 +221,27 @@ pub(super) async fn deliver(
     store: AkortStore,
     switch: Option<RouteSwitch>,
     message: MessageRequest,
+    fence: Option<TurnFence>,
     link: Link,
 ) -> Delivered {
-    let mut replays = Replays {
-        link,
-        queued: false,
-    };
-    let mut switched = false;
+    let mut attempts = Attempts::new(link, fence);
+    let switched = switch.is_some();
     if let Some(switch) = switch {
-        match settle(&store, switch.command(&store), &mut replays).await {
-            Outcome::Answered(receipt) if is_accepted(&receipt) => switched = true,
-            settled => return Delivered { settled, switched },
+        match settle(&store, switch.command(&store), &mut attempts).await {
+            Outcome::Answered(receipt) if is_accepted(&receipt) => {}
+            outcome => {
+                return Delivered {
+                    outcome,
+                    switched: false,
+                    queued: false,
+                };
+            }
         }
     }
-    let prepared = loop {
-        tokio::select! {
-            prepared = message.prepare(&store) => break prepared,
-            Some(()) = replays.next() => {}
-        }
-    };
-    let settled = match prepared {
-        Ok(command) => settle(&store, command, &mut replays).await,
-        Err(error) => Outcome::NotSent(error),
-    };
-    Delivered { settled, switched }
+    let outcome = send(&store, &message, &mut attempts).await;
+    Delivered {
+        outcome,
+        switched,
+        queued: attempts.queued,
+    }
 }

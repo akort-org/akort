@@ -1,3 +1,4 @@
+mod follow;
 pub(in crate::session) mod grid_turns;
 mod request;
 mod settlement;
@@ -9,10 +10,11 @@ pub(crate) mod turns;
 use akort_client::{ClientError, QueueEdit, Rpc, SendOptions, StoreSnapshot};
 use gpui::{App, Context};
 
-use super::{DesktopSession, interest_live};
+use super::DesktopSession;
 use crate::theme::AgentState;
 use crate::v1;
 use crate::views::agent_chat::delivery::{self, ActiveTurn, TurnState};
+pub(crate) use follow::{Followed, Retry};
 use request::Delivery;
 use submission::Outgoing;
 pub(crate) use submission::SubmissionStatus;
@@ -68,13 +70,7 @@ impl DesktopSession {
     }
 
     fn is_transcript_current(&self, thread_id: &str) -> bool {
-        let inline = self
-            .inline_agent
-            .as_ref()
-            .filter(|target| target.thread_id == thread_id)
-            .and(self.inline_transcript_interest.as_deref())
-            .is_some_and(|id| interest_live(&self.snapshot, id));
-        inline || self.turns.is_current(&self.snapshot, thread_id)
+        self.turns.is_current(&self.snapshot, thread_id)
     }
 
     /// Takes `interest_id` for `thread_id` as given, without opening it on the store.

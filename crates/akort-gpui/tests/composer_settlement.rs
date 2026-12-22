@@ -7,14 +7,17 @@ mod harness;
 #[allow(dead_code)]
 mod refusing_client;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use akort_client::shadow::atlas::{
     ACCOUNT_CLAUDE_MAX, AGENT_MAP_VIEW, ENV_LOCAL, HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE,
 };
-use akort_client::{ScenarioInput, SendOptions};
+use akort_client::{
+    DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage, Rpc, ScenarioInput,
+    SendOptions,
+};
 use akort_gpui::session::{AgentTarget, HandoffContextMode, HandoffTiming, StagedHandoff};
 use akort_gpui::v1::{self, SendDeliveryMode as Mode};
 use akort_gpui::views::agent_chat::citations;
@@ -26,9 +29,47 @@ use refusing_client::{Fault, Faults, RefusingClient};
 
 const WAITING: &str = "composer-awaiting-reply";
 
+/// Holds back the next body upload; the store records it before sending it.
+#[derive(Default)]
+struct HeldUploads {
+    inner: MemoryDeviceStorage,
+    hold: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+
+impl HeldUploads {
+    /// Returns when the upload starts, and what lets it finish.
+    fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let ((started, on_start), (release, on_release)) = (oneshot::channel(), oneshot::channel());
+        *self.hold.lock().unwrap() = Some((started, on_release));
+        (on_start, release)
+    }
+}
+
+impl DeviceStorage for HeldUploads {
+    fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
+        self.inner.load(scope)
+    }
+
+    fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+        let is_upload = batch.put_intents.iter().any(|i| i.method == "stage_batch");
+        let held = is_upload
+            .then(|| self.hold.lock().unwrap().take())
+            .flatten();
+        let commit = self.inner.commit(batch);
+        Box::pin(async move {
+            if let Some((started, release)) = held {
+                started.send(()).ok();
+                release.await.ok();
+            }
+            commit.await
+        })
+    }
+}
+
 struct Chat {
     h: Harness,
     faults: Arc<Faults>,
+    uploads: Arc<HeldUploads>,
     target: AgentTarget,
 }
 
@@ -36,14 +77,21 @@ impl Chat {
     fn open(cx: &mut TestAppContext) -> Self {
         let faults = Arc::new(Faults::default());
         let shared = faults.clone();
-        let mut h = open_harness_with(cx, |inner| {
+        let uploads = Arc::new(HeldUploads::default());
+        let wrap = |inner| {
             Arc::new(RefusingClient {
                 inner,
                 faults: shared,
-            })
-        });
+            }) as Arc<dyn akort_client::AkortClient>
+        };
+        let mut h = open_harness_on(cx, wrap, uploads.clone());
         let target = open_inline(&mut h, AGENT_MAP_VIEW);
-        let mut chat = Self { h, faults, target };
+        let mut chat = Self {
+            h,
+            faults,
+            uploads,
+            target,
+        };
         chat.wait_for_turn();
         focus_inline(&mut chat.h, &chat.target.thread_id);
         chat
@@ -163,6 +211,38 @@ impl Chat {
         self.h.rt.block_on(shadow_send).expect("restart accepted");
     }
 
+    fn known_turn(&self) -> Option<String> {
+        self.h
+            .session
+            .read_with(&self.h.vcx, |s, _| s.known_turn(&self.target.thread_id))
+    }
+
+    /// Another client starts a new turn, and this window has seen it.
+    fn change_turn(&mut self, text: &str) -> Option<String> {
+        let (tid, before) = (self.tid(), self.known_turn());
+        self.restart_elsewhere(text);
+        pump_until(&mut self.h, |s| {
+            s.known_turn(&tid).is_some_and(|now| Some(now) != before)
+        });
+        self.known_turn()
+    }
+
+    fn toasts(&self, needle: &str) -> usize {
+        self.h.session.read_with(&self.h.vcx, |s, _| {
+            s.toasts.iter().filter(|t| t.title.contains(needle)).count()
+        })
+    }
+
+    /// `text` waits in the queue exactly once and never reached a turn.
+    fn assert_only_queued(&self, text: &str) {
+        let tid = self.tid();
+        let waiting = queued(&self.h, &tid);
+        assert_eq!(waiting.iter().filter(|q| *q == text).count(), 1);
+        assert_eq!(self.texts(text), 0);
+        assert_eq!(self.toasts("message queued instead"), 1);
+        assert_eq!(self.draft(), "");
+    }
+
     fn quote(&mut self) {
         let tid = self.tid();
         let citation = v1::MessageCitation {
@@ -268,7 +348,10 @@ fn a_retry_after_the_restart_took_effect_does_not_queue_a_second_message(cx: &mu
     chat.h.vcx.simulate_keystrokes("enter");
     chat.wait_until_settled();
     assert_eq!(chat.count("send"), 1);
+    assert_eq!(chat.texts("Restart with quote"), 1);
     assert!(!queued(&chat.h, &tid).contains(&"Restart with quote".to_owned()));
+    assert_eq!(chat.toasts("had already restarted the turn"), 1);
+    assert_eq!(chat.toasts("queued instead"), 0);
     assert_eq!(chat.draft(), "");
     assert_eq!(chat.quotes(), 0);
 }
@@ -367,8 +450,86 @@ fn a_request_that_never_arrived_is_retried_under_its_own_id(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
-    let handoff = StagedHandoff {
+fn a_first_try_that_arrives_after_its_queued_retry_does_nothing(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    assert!(chat.select(Mode::Restart));
+    chat.quote();
+    let (release, held) = oneshot::channel();
+    chat.plan([Fault::HoldRequest(held)]);
+    chat.submit("Meant for turn one");
+    chat.wait_until_sent(1);
+    let newer = chat.change_turn("Turn two");
+    chat.pass_a_minute();
+
+    chat.h.vcx.simulate_keystrokes("enter");
+    chat.wait_until_settled();
+    release.send(()).expect("the first try still waits");
+    chat.pump();
+    let sent = chat.sent();
+    assert_eq!(sent.len(), 3, "one of them is the other client's");
+    assert_eq!(sent[0], sent[2], "the retry keeps the request id");
+    assert_eq!(chat.count("send"), 2);
+    assert_eq!(chat.known_turn(), newer, "turn two keeps running");
+    chat.assert_only_queued("Meant for turn one");
+}
+
+#[gpui::test]
+fn a_turn_that_changes_while_the_body_uploads_is_left_alone(cx: &mut TestAppContext) {
+    for (mode, clear) in [
+        (Mode::Restart, false),
+        (Mode::Restart, true),
+        (Mode::Steer, false),
+    ] {
+        let mut chat = Chat::open(cx);
+        assert!(chat.select(mode));
+        let (started, release) = chat.uploads.hold_next();
+        if clear {
+            chat.submit("/clear For turn one");
+        } else {
+            chat.quote();
+            chat.submit("For turn one");
+        }
+        chat.h.rt.block_on(started).expect("the upload started");
+        assert_eq!(chat.sent().len(), 0);
+        let newer = chat.change_turn("Turn two");
+        release.send(()).expect("the upload still waits");
+        chat.wait_until_settled();
+        chat.pump();
+
+        assert_eq!(chat.sent().len(), 2, "one of them is the other client's");
+        assert_eq!(chat.count("send"), 2);
+        assert_eq!(chat.known_turn(), newer, "turn two keeps running");
+        chat.assert_only_queued("For turn one");
+    }
+}
+
+#[gpui::test]
+fn a_turn_that_changes_during_the_route_switch_is_left_alone(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.h.session.update(&mut chat.h.vcx, |s, _| {
+        s.staged_handoffs
+            .insert(AGENT_MAP_VIEW.to_owned(), opus_handoff());
+    });
+    assert!(chat.select(Mode::Restart));
+    chat.quote();
+    let (release, held) = oneshot::channel();
+    chat.plan([Fault::HoldRequest(held)]);
+    chat.submit("After the switch");
+    chat.wait_until_sent(1);
+    let newer = chat.change_turn("Turn two");
+    release.send(()).expect("the switch still waits");
+    chat.wait_until_settled();
+    chat.pump();
+
+    assert_eq!(chat.count("set_agent_route"), 1);
+    assert_eq!(chat.toasts("Switched to Claude Opus"), 1);
+    assert_eq!(chat.count("send"), 2, "one of them is the other client's");
+    assert_eq!(chat.known_turn(), newer, "turn two keeps running");
+    chat.assert_only_queued("After the switch");
+}
+
+fn opus_handoff() -> StagedHandoff {
+    StagedHandoff {
         target_route: v1::RouteTarget {
             environment_id: ENV_LOCAL.to_owned(),
             harness_key: HARNESS_CLAUDE.to_owned(),
@@ -381,7 +542,11 @@ fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
         display_label: "Claude Opus · Max".to_owned(),
         context_mode: HandoffContextMode::FullContext,
         timing: HandoffTiming::Immediate,
-    };
+    }
+}
+
+#[gpui::test]
+fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
     for (faults, switches) in [
         (vec![Fault::None, Fault::Refuse], 1),
         (vec![Fault::Refuse], 0),
@@ -389,7 +554,7 @@ fn a_committed_route_switch_is_never_staged_again(cx: &mut TestAppContext) {
         let mut chat = Chat::open(cx);
         chat.h.session.update(&mut chat.h.vcx, |s, _| {
             s.staged_handoffs
-                .insert(AGENT_MAP_VIEW.to_owned(), handoff.clone());
+                .insert(AGENT_MAP_VIEW.to_owned(), opus_handoff());
         });
         chat.plan(faults);
         chat.submit("On the new route");

@@ -142,7 +142,7 @@ fn render_actions(
         let ui = cx.default_global::<DesignInspectorUiState>();
         ui.feedback_mode.is_some() || ui.pin_mode
     };
-    let sending = decision::sending_block(cx);
+    let sending = decision::sending_block(node_id, cx);
     let unreviewed = match shown {
         Some(shown) => review::review_block(session, shown, cx),
         None => Some(NO_DESIGN),
@@ -193,6 +193,10 @@ fn render_actions(
         actions = actions.child(action_button(id, label, blocked, look, open, cx));
     }
     let refresh_id = node_id.to_owned();
+    if let Some(retry) = decision::retry_of(node_id, cx) {
+        let button = receipt::retry_button("design-decision-retry", retry, cx);
+        actions = actions.child(button.debug_selector(|| "design-decision-retry".to_owned()));
+    }
     actions
         .child(approve_button(shown, approve_blocked, !busy_elsewhere, cx))
         .child(
@@ -299,7 +303,7 @@ fn render_feedback_bar(
     let outdated = is_revise
         .then(|| review::feedback_block(session, cx))
         .flatten();
-    let blocked = decision::sending_block(cx).or(outdated);
+    let blocked = decision::sending_block(node_id, cx).or(outdated);
     let submit = action_button(
         "design-gate-submit",
         action_label,

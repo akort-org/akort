@@ -1,6 +1,6 @@
 //! GPUI-local design inspector selection, gate actions and authorized artifact fetch state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
@@ -95,15 +95,14 @@ pub struct DesignInspectorUiState {
     pub canvas_pan: (f64, f64),
     pub pin_mode: bool,
     pub pending_pin: Option<PendingPin>,
-    /// The note the backend has not answered yet.
-    pub sending_pin: Option<SendingPin>,
-    pub pin_generation: u64,
+    /// Notes the backend has not answered yet, by node; leaving a node does not release its note.
+    pub sending_pins: HashMap<String, SendingPin>,
     pub displayed: Option<DisplayedDesign>,
     pub feedback_mode: Option<GateFeedbackMode>,
     /// The revision the written change request is about.
     pub feedback_artifact: Option<ArtifactCacheKey>,
-    pub pending_decision: Option<PendingDecision>,
-    pub decision_generation: u64,
+    /// Decisions the backend has not answered yet, by node; leaving a node does not release them.
+    pub pending_decisions: HashMap<String, PendingDecision>,
     pub fetch_state: ArtifactFetchState,
     pub fetch_generation: u64,
     pub cached_tree_flat: Option<((u64, String, u64), Arc<FlatLayerList>)>,
@@ -132,13 +131,11 @@ impl Default for DesignInspectorUiState {
             canvas_pan: (0.0, 0.0),
             pin_mode: false,
             pending_pin: None,
-            sending_pin: None,
-            pin_generation: 0,
+            sending_pins: HashMap::new(),
             displayed: None,
             feedback_mode: None,
             feedback_artifact: None,
-            pending_decision: None,
-            decision_generation: 0,
+            pending_decisions: HashMap::new(),
             fetch_state: ArtifactFetchState::Idle,
             fetch_generation: 0,
             cached_tree_flat: None,
@@ -448,11 +445,9 @@ fn reset_node_fields(ui: &mut DesignInspectorUiState) {
     ui.collapsed_revision = ui.collapsed_revision.wrapping_add(1);
     ui.pin_mode = false;
     ui.pending_pin = None;
-    ui.sending_pin = None;
     ui.displayed = None;
     ui.feedback_mode = None;
     ui.feedback_artifact = None;
-    ui.pending_decision = None;
     ui.fetch_state = ArtifactFetchState::Idle;
     ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
     ui.cached_tree_flat = None;
@@ -463,6 +458,21 @@ fn reset_node_fields(ui: &mut DesignInspectorUiState) {
     ui.last_status = None;
     ui.pin_input_sub = None;
     ui.gate_input_sub = None;
+}
+
+impl DesignInspectorUiState {
+    pub(super) fn is_showing(&self, node_id: &str) -> bool {
+        self.selected_node_id
+            .as_ref()
+            .is_none_or(|shown| shown == node_id)
+    }
+
+    /// Reports on `node_id` only while it is the one on screen.
+    pub(super) fn say_on(&mut self, node_id: &str, status: impl Into<String>) {
+        if self.is_showing(node_id) {
+            self.last_status = Some(status.into());
+        }
+    }
 }
 
 pub fn select_node(node_id: Option<String>, cx: &mut Context<DesktopSession>) {
@@ -519,10 +529,11 @@ pub fn reset_ui_state(cx: &mut Context<DesktopSession>) {
     let ui = cx.default_global::<DesignInspectorUiState>();
     let generation = ui.fetch_generation.wrapping_add(1);
     let akdesign_generation = ui.akdesign_generation.wrapping_add(1);
-    let (decision_generation, pin_generation) = (ui.decision_generation, ui.pin_generation);
+    let sending_pins = std::mem::take(&mut ui.sending_pins);
+    let pending_decisions = std::mem::take(&mut ui.pending_decisions);
     *ui = DesignInspectorUiState {
-        decision_generation,
-        pin_generation,
+        sending_pins,
+        pending_decisions,
         fetch_generation: generation,
         akdesign_generation,
         ..DesignInspectorUiState::default()

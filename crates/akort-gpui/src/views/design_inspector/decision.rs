@@ -1,8 +1,10 @@
 //! Owner decisions on a design gate: one at a time, reported only after the backend answers.
 
-use akort_client::Rpc;
+use akort_client::{ClientError, Command};
 
 use super::*;
+use crate::session::{Followed, Retry};
+use crate::views::agent_chat::delivery::AWAITING_REPLY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {
@@ -51,24 +53,34 @@ impl GateDecision {
 }
 
 /// A decision the backend has not answered yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PendingDecision {
-    generation: u64,
-    pub decision: GateDecision,
+    decision: GateDecision,
+    retry: Retry,
+    awaiting_reply: bool,
 }
 
-fn structural_revision(session: &DesktopSession, node_id: &str) -> u64 {
-    session
-        .snapshot
-        .plan_nodes
-        .get(node_id)
-        .map_or(0, |node| node.structural_revision)
+fn new_meta(session: &DesktopSession, node_id: &str) -> Option<v1::CommandMeta> {
+    let node = session.snapshot.plan_nodes.get(node_id);
+    let structural_revision = node.map_or(0, |node| node.structural_revision);
+    Some(session.node_request_meta(node_id, structural_revision))
 }
 
-pub(super) fn sending_block(cx: &App) -> Option<&'static str> {
-    cx.try_global::<DesignInspectorUiState>()
-        .and_then(|ui| ui.pending_decision)
-        .map(|pending| pending.decision.sending())
+pub(super) fn sending_block(node_id: &str, cx: &App) -> Option<&'static str> {
+    let ui = cx.try_global::<DesignInspectorUiState>()?;
+    let pending = ui.pending_decisions.get(node_id)?;
+    Some(if pending.awaiting_reply {
+        AWAITING_REPLY
+    } else {
+        pending.decision.sending()
+    })
+}
+
+/// The unanswered decision on `node_id`, once only a retry of the same request is allowed.
+pub(super) fn retry_of(node_id: &str, cx: &App) -> Option<Retry> {
+    let ui = cx.try_global::<DesignInspectorUiState>()?;
+    let pending = ui.pending_decisions.get(node_id)?;
+    pending.awaiting_reply.then(|| pending.retry.clone())
 }
 
 fn submit(
@@ -76,60 +88,59 @@ fn submit(
     node_id: &str,
     decision: GateDecision,
     sent_text: Option<String>,
-    rpc: Rpc<v1::Receipt>,
+    command: Result<Command, ClientError>,
     cx: &mut Context<DesktopSession>,
-) {
-    let generation = {
-        let ui = cx.default_global::<DesignInspectorUiState>();
-        ui.decision_generation = ui.decision_generation.wrapping_add(1);
-        ui.pending_decision = Some(PendingDecision {
-            generation: ui.decision_generation,
-            decision,
-        });
-        ui.last_status = Some(decision.sending().to_owned());
-        ui.decision_generation
-    };
-    let node_id = node_id.to_owned();
-    receipt::await_receipt(
-        session,
+) -> Result<(), &'static str> {
+    let command = command.map_err(|error| {
+        tracing::warn!(%error, action = decision.action(), "decision refused before sending");
+        "This decision is not valid. Refresh and try again"
+    })?;
+    let (waiting_node, done_node) = (node_id.to_owned(), node_id.to_owned());
+    let retry = session.follow_request(
         decision.action(),
-        rpc,
-        cx,
-        move |session, result, cx| {
-            finish(
-                session, &node_id, decision, generation, sent_text, result, cx,
-            );
+        Followed::Command(Box::new(command)),
+        move |cx| {
+            let ui = cx.default_global::<DesignInspectorUiState>();
+            if let Some(pending) = ui.pending_decisions.get_mut(&waiting_node) {
+                pending.awaiting_reply = true;
+                ui.say_on(&waiting_node, AWAITING_REPLY);
+            }
         },
+        cx,
+        move |session, result, cx| finish(session, &done_node, sent_text, result, cx),
     );
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    let pending = PendingDecision {
+        decision,
+        retry,
+        awaiting_reply: false,
+    };
+    ui.pending_decisions.insert(node_id.to_owned(), pending);
+    ui.last_status = Some(decision.sending().to_owned());
+    Ok(())
 }
 
 fn finish(
     session: &mut DesktopSession,
     node_id: &str,
-    decision: GateDecision,
-    generation: u64,
     sent_text: Option<String>,
     result: Result<(), String>,
     cx: &mut Context<DesktopSession>,
 ) {
     let ui = cx.default_global::<DesignInspectorUiState>();
-    let on_screen = ui
-        .pending_decision
-        .is_some_and(|pending| pending.generation == generation);
-    if on_screen {
-        ui.pending_decision = None;
-        ui.last_status = Some(match &result {
-            Ok(()) => decision.done().to_owned(),
-            Err(message) => message.clone(),
-        });
-    }
+    let Some(PendingDecision { decision, .. }) = ui.pending_decisions.remove(node_id) else {
+        return;
+    };
+    let on_screen = ui.is_showing(node_id);
     match result {
         Ok(()) => {
+            ui.say_on(node_id, decision.done());
             if on_screen {
                 close_feedback(decision, sent_text, cx);
             }
         }
         Err(message) => {
+            ui.say_on(node_id, message.clone());
             session.push_error_toast(message, None, cx);
         }
     }
@@ -161,25 +172,18 @@ pub fn trigger_approve(
     reviewed: &ArtifactCacheKey,
     cx: &mut Context<DesktopSession>,
 ) -> Result<(), &'static str> {
-    if let Some(reason) = sending_block(cx).or_else(|| review::review_block(session, reviewed, cx))
+    if let Some(reason) =
+        sending_block(&reviewed.node_id, cx).or_else(|| review::review_block(session, reviewed, cx))
     {
         return Err(reason);
     }
-    let rpc = session.store.approve_design(
-        &reviewed.node_id,
-        structural_revision(session, &reviewed.node_id),
+    let node_id = &reviewed.node_id;
+    let command = Command::approve_design(
+        new_meta(session, node_id),
         reviewed.revision,
-        &reviewed.content_digest,
+        reviewed.content_digest.clone(),
     );
-    submit(
-        session,
-        &reviewed.node_id,
-        GateDecision::Approve,
-        None,
-        rpc,
-        cx,
-    );
-    Ok(())
+    submit(session, node_id, GateDecision::Approve, None, command, cx)
 }
 
 /// Requests changes on the revision the feedback was written for.
@@ -192,30 +196,20 @@ pub fn trigger_revise(
     if feedback.is_empty() {
         return Err("revise feedback is required");
     }
-    if let Some(reason) = sending_block(cx).or_else(|| review::feedback_block(session, cx)) {
-        return Err(reason);
-    }
     let reviewed = cx
         .default_global::<DesignInspectorUiState>()
         .feedback_artifact
         .clone()
         .ok_or("Open the design first")?;
-    let rpc = session.store.revise_design(
-        &reviewed.node_id,
-        structural_revision(session, &reviewed.node_id),
-        reviewed.revision,
-        feedback,
-    );
+    let node_id = &reviewed.node_id;
+    if let Some(reason) = sending_block(node_id, cx).or_else(|| review::feedback_block(session, cx))
+    {
+        return Err(reason);
+    }
+    let meta = new_meta(session, node_id);
+    let command = Command::revise_design(meta, reviewed.revision, feedback);
     let sent = Some(feedback.to_owned());
-    submit(
-        session,
-        &reviewed.node_id,
-        GateDecision::Revise,
-        sent,
-        rpc,
-        cx,
-    );
-    Ok(())
+    submit(session, node_id, GateDecision::Revise, sent, command, cx)
 }
 
 pub fn trigger_waive(
@@ -228,14 +222,12 @@ pub fn trigger_waive(
     if reason.is_empty() {
         return Err("waiver reason is required");
     }
-    if let Some(blocked) = sending_block(cx) {
+    if let Some(blocked) = sending_block(node_id, cx) {
         return Err(blocked);
     }
-    let structural = structural_revision(session, node_id);
-    let rpc = session.store.waive_design_gate(node_id, structural, reason);
+    let command = Command::waive_design_gate(new_meta(session, node_id), reason);
     let sent = Some(reason.to_owned());
-    submit(session, node_id, GateDecision::Waive, sent, rpc, cx);
-    Ok(())
+    submit(session, node_id, GateDecision::Waive, sent, command, cx)
 }
 
 /// The daemon revokes a waiver through `ReviseDesign` aimed at the waiver's revision.
@@ -249,7 +241,7 @@ pub fn trigger_revoke_waiver(
     if reason.is_empty() {
         return Err("revocation reason is required");
     }
-    if let Some(blocked) = sending_block(cx) {
+    if let Some(blocked) = sending_block(node_id, cx) {
         return Err(blocked);
     }
     let gate = session
@@ -264,11 +256,14 @@ pub fn trigger_revoke_waiver(
         .map(|artifact| artifact.revision)
         .filter(|revision| *revision > 0)
         .ok_or("waiver revision is missing")?;
-    let structural = structural_revision(session, node_id);
-    let rpc = session
-        .store
-        .revise_design(node_id, structural, waiver_revision, reason);
+    let command = Command::revise_design(new_meta(session, node_id), waiver_revision, reason);
     let sent = Some(reason.to_owned());
-    submit(session, node_id, GateDecision::RevokeWaiver, sent, rpc, cx);
-    Ok(())
+    submit(
+        session,
+        node_id,
+        GateDecision::RevokeWaiver,
+        sent,
+        command,
+        cx,
+    )
 }

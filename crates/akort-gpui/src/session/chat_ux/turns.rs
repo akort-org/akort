@@ -2,12 +2,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use akort_client::StoreSnapshot;
+use akort_client::v1::AgentState;
 
 use super::super::interest_live_at_least;
 use crate::v1;
+use crate::views::agent_chat::delivery::ActiveTurn;
 
 type Transcript = BTreeMap<String, v1::TranscriptItem>;
 
@@ -56,11 +58,58 @@ struct Coverage {
     generation: u64,
 }
 
+/// Transcript interests by ID; one ID can move to another thread, which raises its generation.
+#[derive(Default, Clone)]
+struct Interests(Arc<Mutex<HashMap<String, Coverage>>>);
+
+impl Interests {
+    fn with<T>(&self, read: impl FnOnce(&mut HashMap<String, Coverage>) -> T) -> T {
+        read(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether a live interest keeps the transcript of `thread_id` current in `snapshot`.
+    fn follow(&self, snapshot: &StoreSnapshot, thread_id: &str) -> bool {
+        self.with(|interests| {
+            interests.iter().any(|(id, coverage)| {
+                coverage.thread_id == thread_id
+                    && interest_live_at_least(snapshot, id, coverage.generation)
+            })
+        })
+    }
+}
+
+/// The turn a message is meant for, checked against the store itself right before it is sent.
+pub(super) struct TurnFence {
+    turn: ActiveTurn,
+    thread_id: String,
+    was_running: bool,
+    interests: Interests,
+}
+
+impl TurnFence {
+    pub(super) fn holds(&self, latest: &StoreSnapshot) -> bool {
+        let state = latest
+            .agents
+            .get(&self.turn.agent_id)
+            .and_then(|agent| agent.state)
+            .and_then(|raw| AgentState::try_from(raw).ok());
+        let same_state = match state {
+            Some(AgentState::Running) => self.was_running,
+            Some(AgentState::Waiting | AgentState::NeedsYou) => !self.was_running,
+            _ => false,
+        };
+        let mut index = TurnIndex::default();
+        same_state && self.interests.follow(latest, &self.thread_id) && {
+            index.refresh(&latest.transcript);
+            index.latest.get(&self.thread_id) == Some(&self.turn.turn_id)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::session) struct ThreadTurns {
     index: RefCell<TurnIndex>,
-    /// Transcript interests by ID; one ID can move to another thread, which raises its generation.
-    interests: RefCell<HashMap<String, Coverage>>,
+    interests: Interests,
 }
 
 impl ThreadTurns {
@@ -82,36 +131,42 @@ impl ThreadTurns {
         thread_id: &str,
     ) {
         let generation = opened.interest(interest_id).map_or(0, |i| i.generation);
-        self.interests.borrow_mut().insert(
-            interest_id.to_owned(),
-            Coverage {
-                thread_id: thread_id.to_owned(),
-                generation,
-            },
-        );
+        let coverage = Coverage {
+            thread_id: thread_id.to_owned(),
+            generation,
+        };
+        self.interests
+            .with(|interests| interests.insert(interest_id.to_owned(), coverage));
     }
 
     pub(in crate::session) fn uncover(&self, interest_id: &str) {
-        self.interests.borrow_mut().remove(interest_id);
+        self.interests
+            .with(|interests| interests.remove(interest_id));
     }
 
-    /// Whether a live interest keeps the transcript of `thread_id` current in `snapshot`.
     pub(in crate::session) fn is_current(&self, snapshot: &StoreSnapshot, thread_id: &str) -> bool {
-        self.interests.borrow().iter().any(|(id, coverage)| {
-            coverage.thread_id == thread_id
-                && interest_live_at_least(snapshot, id, coverage.generation)
-        })
+        self.interests.follow(snapshot, thread_id)
+    }
+
+    pub(super) fn fence(&self, turn: &ActiveTurn, thread_id: &str, was_running: bool) -> TurnFence {
+        TurnFence {
+            turn: turn.clone(),
+            thread_id: thread_id.to_owned(),
+            was_running,
+            interests: self.interests.clone(),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn covering(&self, thread_id: &str) -> Vec<String> {
-        let interests = self.interests.borrow();
-        let mut ids: Vec<String> = interests
-            .iter()
-            .filter(|(_, coverage)| coverage.thread_id == thread_id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.sort();
-        ids
+        self.interests.with(|interests| {
+            let mut ids: Vec<String> = interests
+                .iter()
+                .filter(|(_, coverage)| coverage.thread_id == thread_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.sort();
+            ids
+        })
     }
 }

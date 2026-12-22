@@ -48,7 +48,9 @@ fn carry_forward(ui: &mut DesignInspectorUiState, from: &ArtifactCacheKey, to: &
     let bound = [
         loaded,
         ui.pending_pin.as_mut().map(|pin| &mut pin.artifact),
-        ui.sending_pin.as_mut().map(pin::SendingPin::artifact_mut),
+        ui.sending_pins
+            .get_mut(&from.node_id)
+            .map(pin::SendingPin::artifact_mut),
         ui.feedback_artifact.as_mut(),
     ];
     for key in bound.into_iter().flatten().filter(|key| *key == from) {
@@ -159,7 +161,12 @@ fn bound_block(
 /// Why the placed note cannot be sent.
 pub fn pin_block(session: &DesktopSession, cx: &App) -> Option<&'static str> {
     let ui = cx.try_global::<DesignInspectorUiState>();
-    if ui.is_some_and(|ui| ui.sending_pin.is_some()) {
+    let is_sending = |ui: &DesignInspectorUiState| {
+        let placed = ui.pending_pin.as_ref().map(|pin| &pin.artifact.node_id);
+        let node_id = placed.or(ui.selected_node_id.as_ref());
+        node_id.is_some_and(|node_id| ui.sending_pins.contains_key(node_id))
+    };
+    if ui.is_some_and(is_sending) {
         return Some(pin::SENDING);
     }
     match ui.and_then(|ui| ui.pending_pin.as_ref()) {

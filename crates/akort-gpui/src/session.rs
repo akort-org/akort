@@ -37,10 +37,9 @@ pub use agent::{
     sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
-pub(crate) use chat_ux::QueueItemBase;
-pub(crate) use chat_ux::SubmissionStatus;
 #[cfg(test)]
 pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
+pub(crate) use chat_ux::{Followed, QueueItemBase, Retry, SubmissionStatus};
 #[cfg(test)]
 pub(crate) use home::OWNER_REQUEST_READS;
 pub use pr_guides::GuideLoad;
@@ -1026,6 +1025,9 @@ impl DesktopSession {
 
     fn release_inline_agent(&mut self) {
         self.inline_agent = None;
+        if let Some(id) = &self.inline_transcript_interest {
+            self.turns.uncover(id);
+        }
         close_inline_interest_pair(
             &self.store,
             &mut self.inline_transcript_interest,
@@ -1055,7 +1057,8 @@ impl DesktopSession {
             && self.inline_transcript_interest.is_some()
             && self.inline_queue_interest.is_some();
         if !same_target {
-            open_inline_interest_pair(
+            self.release_inline_agent();
+            let (transcript_id, _) = open_inline_interest_pair(
                 &self.store,
                 &mut self.inline_interest_gen,
                 &mut self.inline_transcript_interest,
@@ -1063,6 +1066,8 @@ impl DesktopSession {
                 &target.mission_id,
                 &target.thread_id,
             );
+            self.turns
+                .cover(&self.store.snapshot(), &transcript_id, &target.thread_id);
             self.inline_agent = Some(target);
         }
     }
