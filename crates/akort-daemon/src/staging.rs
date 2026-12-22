@@ -339,10 +339,7 @@ fn live_staged_references<'q>(
     let mut live = tx
         .transcripts()
         .referenced_batches(&batch_ids)
-        .map_err(|error| {
-            tracing::warn!(%error, "transcript references unreadable; keeping every staged batch");
-            issue(IssueCode::Unsupported)
-        })?;
+        .map_err(crate::transcript::unreadable)?;
     live.extend(
         tx.rows::<v1::QueueItem>()
             .values()

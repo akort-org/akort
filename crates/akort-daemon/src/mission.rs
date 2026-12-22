@@ -1467,7 +1467,7 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     } else {
         (full_text.clone(), None)
     };
-    let ordinal = citations::next_ordinal(tx, &agent.thread_id);
+    let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
     let draft_meta = draft.is_some().then(|| crate::state::QueuedSendMeta {
         citations: citations::to_queued_citations(&citations),
         fresh_context,
@@ -1996,7 +1996,7 @@ pub(crate) fn report_cold_recovery(
     let hold_key = format!("owner-recovered:{}", key.account_key);
     waves::enqueue_system_wake(tx, &key.agent_id, &hold_key, text, None)?;
     if let Some(agent) = tx.get::<v1::Agent>(&key.agent_id).cloned() {
-        let ordinal = citations::next_ordinal(tx, &agent.thread_id);
+        let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
         let turn_id = tx
             .internal_ref()
             .agents
@@ -2060,7 +2060,7 @@ fn release_hold(
         } => {
             crate::harness::settle::record_usage_in_tx(tx, agent_id, &usage)?;
             if let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() {
-                let ordinal = citations::next_ordinal(tx, &agent.thread_id);
+                let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
                 let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
                 tx.put(v1::TranscriptItem {
                     r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
@@ -2138,7 +2138,7 @@ pub(crate) fn restart_seeded_in_tx(
     }
     close_unsettled_sends(tx, &agent_id, "restart")?;
     repin_after_stop(tx, &agent_id)?;
-    let ordinal = citations::next_ordinal(tx, &agent.thread_id);
+    let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
     let turn_id = tx.next_id(&format!("turn-{agent_id}"));
     let marker_id = tx.next_id("marker");
     let item_id = tx.next_id("transcript");
@@ -2556,9 +2556,12 @@ pub(crate) fn begin_safe_restart_in_tx(
         };
         delivery::apply_fresh_context_in_tx(tx, &agent, &cmd_id)?;
         if let Some(item_id) = owner_item_id
-            && let Some(mut owner_item) = tx.get::<v1::TranscriptItem>(&item_id).cloned()
+            && let Some(mut owner_item) = tx
+                .transcripts()
+                .get(&item_id)
+                .map_err(crate::transcript::unreadable)?
         {
-            owner_item.ordinal = citations::next_ordinal(tx, &agent.thread_id);
+            owner_item.ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
             bump(&mut owner_item.r#ref);
             tx.put(owner_item);
         }
@@ -4087,7 +4090,7 @@ fn close_send(
     if let Some((agent_id, _)) = &s.started_turn
         && let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned()
     {
-        let ordinal = citations::next_ordinal(tx, &agent.thread_id);
+        let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
         let turn_id = tx
             .internal_ref()
             .agents

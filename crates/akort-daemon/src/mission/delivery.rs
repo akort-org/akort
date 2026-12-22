@@ -65,7 +65,7 @@ pub(crate) fn apply_fresh_context_in_tx(
     cmd_id: &str,
 ) -> Result<v1::Ref, Rejection> {
     let agent_id = ref_id(&agent.r#ref);
-    let ordinal = next_ordinal(tx, &agent.thread_id);
+    let ordinal = next_ordinal(tx, &agent.thread_id)?;
     let item_id = tx.next_id("transcript");
     let turn_id = tx
         .internal_ref()
@@ -285,7 +285,7 @@ fn dispatch_send_body(
     if request.fresh_context {
         apply_fresh_context_in_tx(tx, agent, &cmd_id)?;
     }
-    let turn_id = format!("turn-{agent_id}-{}", next_ordinal(tx, &agent.thread_id));
+    let turn_id = format!("turn-{agent_id}-{}", next_ordinal(tx, &agent.thread_id)?);
     let payload_text = format_turn_payload(&full_text, &attachments, &request.citations);
     let result = put_owner_item(
         tx,
@@ -485,7 +485,11 @@ fn enqueue_steer(
     Ok(Accepted::intent(turn_gen, result))
 }
 
-fn hold_unreadable_queued_item(tx: &mut Tx, agent: &v1::Agent, mut item: v1::QueueItem) {
+fn hold_unreadable_queued_item(
+    tx: &mut Tx,
+    agent: &v1::Agent,
+    mut item: v1::QueueItem,
+) -> Result<(), Rejection> {
     let item_id = ref_id(&item.r#ref);
     let next_rev = revision(&item.r#ref) + 1;
     item.r#ref = Some(tx.make_ref("queue", &item_id, next_rev));
@@ -499,7 +503,7 @@ fn hold_unreadable_queued_item(tx: &mut Tx, agent: &v1::Agent, mut item: v1::Que
         .get(&agent_id)
         .map(|m| m.turn_id.clone())
         .unwrap_or_default();
-    let ordinal = next_ordinal(tx, &agent.thread_id);
+    let ordinal = next_ordinal(tx, &agent.thread_id)?;
     let transcript_id = tx.next_id("transcript");
     let marker_id = tx.next_id("marker");
     tx.put(v1::TranscriptItem {
@@ -516,6 +520,7 @@ fn hold_unreadable_queued_item(tx: &mut Tx, agent: &v1::Agent, mut item: v1::Que
         attachments: Vec::new(),
         citations: Vec::new(),
     });
+    Ok(())
 }
 
 pub(crate) fn promote_one_queued_item(
@@ -534,7 +539,7 @@ pub(crate) fn promote_one_queued_item(
     let full_text = match read_queued_item_body(tx, agent, &item, strict_body) {
         Ok(text) => text,
         Err(_) => {
-            hold_unreadable_queued_item(tx, agent, item);
+            hold_unreadable_queued_item(tx, agent, item)?;
             return Ok(false);
         }
     };

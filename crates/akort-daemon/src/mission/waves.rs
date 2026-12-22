@@ -398,7 +398,7 @@ pub fn enqueue_system_wake(
     if inbox_holds(tx, agent_id, key) {
         return Ok(());
     }
-    let ordinal = super::citations::next_ordinal(tx, &agent.thread_id);
+    let ordinal = super::citations::next_ordinal(tx, &agent.thread_id)?;
     let id = tx.next_id("transcript");
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),
@@ -632,7 +632,8 @@ pub(super) fn on_send_started(
         meta.wake_retry_at_ms = None;
     }
     for wake in delivered {
-        if let Some(mut item) = tx.get::<v1::TranscriptItem>(&wake.transcript_id).cloned() {
+        let notice = tx.transcripts().get(&wake.transcript_id);
+        if let Some(mut item) = notice.map_err(crate::transcript::unreadable)? {
             item.turn_id = turn_id.to_owned();
             bump(&mut item.r#ref);
             tx.put(item);

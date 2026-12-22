@@ -506,7 +506,7 @@ fn observe(
         },
         None => None,
     };
-    if write_rotation_advisory(tx, agent_id, rotation_gen, tokens, cap) {
+    if write_rotation_advisory(tx, agent_id, rotation_gen, tokens, cap)? {
         outcome.advised_gen = Some(rotation_gen);
     }
     if let (Some(fence), Some(seed)) = (arm, seed) {
@@ -532,14 +532,15 @@ fn write_rotation_advisory(
     rotation_gen: u64,
     tokens: u64,
     cap: u64,
-) -> bool {
+) -> Result<bool, Rejection> {
     let marker_id =
         format!("{ADVISORY_MARKER_PREFIX}{ROTATION_ADVISORY_KIND}:{agent_id}:{rotation_gen}");
-    if tx.get::<v1::TranscriptItem>(&marker_id).is_some() {
-        return false;
+    let written = tx.transcripts().contains(&marker_id);
+    if written.map_err(crate::transcript::unreadable)? {
+        return Ok(false);
     }
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
-        return false;
+        return Ok(false);
     };
     let turn_id = tx
         .internal_ref()
@@ -547,7 +548,7 @@ fn write_rotation_advisory(
         .get(agent_id)
         .map(|meta| meta.turn_id.clone())
         .unwrap_or_default();
-    let ordinal = next_ordinal(tx, &agent.thread_id);
+    let ordinal = next_ordinal(tx, &agent.thread_id)?;
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &marker_id, 1)),
         thread_id: agent.thread_id,
@@ -566,7 +567,7 @@ fn write_rotation_advisory(
         attachments: Vec::new(),
         citations: Vec::new(),
     });
-    true
+    Ok(true)
 }
 
 /// Stores `intent` and its seed record from the already validated live `source` session; a refresh rewrites the
@@ -813,7 +814,7 @@ fn apply_ready(tx: &mut Tx, agent_id: &str, restart: RestartRotation) -> Result<
         .map(|meta| meta.turn_id.clone())
         .unwrap_or_default();
     let item_id = format!("rotation-seed-marker:{agent_id}:{rotation_gen}");
-    let ordinal = next_ordinal(tx, &agent.thread_id);
+    let ordinal = next_ordinal(tx, &agent.thread_id)?;
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
         thread_id: agent.thread_id,
@@ -2060,7 +2061,7 @@ mod tests {
             .host(|tx| {
                 for i in 0..6u64 {
                     let id = format!("handoff-after-seed-{i}");
-                    let ordinal = next_ordinal(tx, THREAD);
+                    let ordinal = next_ordinal(tx, THREAD)?;
                     tx.put(v1::TranscriptItem {
                         r#ref: Some(tx.make_ref("transcript", &id, 1)),
                         thread_id: THREAD.into(),

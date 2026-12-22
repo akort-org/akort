@@ -1433,8 +1433,9 @@ fn verify_removable(tx: &Tx, row: &ImportRow, copy: &v1::Ref) -> Result<(), Reje
             }
             TRANSCRIPT => {
                 created_transcripts.insert(created.id.as_str());
-                tx.get::<v1::TranscriptItem>(&created.id)
-                    .and_then(|t| t.r#ref.clone())
+                let row = tx.transcripts().get(&created.id);
+                row.map_err(crate::transcript::unreadable)?
+                    .and_then(|t| t.r#ref)
             }
             MCP_SERVERS => tx
                 .get::<v1::McpServer>(&created.id)
@@ -1463,13 +1464,7 @@ fn verify_removable(tx: &Tx, row: &ImportRow, copy: &v1::Ref) -> Result<(), Reje
 
     if row.kind == SourceKind::Session {
         let thread_id = format!("{IMPORT_THREAD_PREFIX}{}", row.id);
-        let extra = tx
-            .rows::<v1::TranscriptItem>()
-            .iter()
-            .filter(|(id, item)| {
-                item.thread_id == thread_id && !created_transcripts.contains(id.as_str())
-            })
-            .count() as u64;
+        let extra = extra_transcripts(tx, &thread_id, &created_transcripts)?;
         if extra > 0 {
             return Err(gate_blocked(copy.clone(), extra));
         }
@@ -1481,6 +1476,16 @@ fn verify_removable(tx: &Tx, row: &ImportRow, copy: &v1::Ref) -> Result<(), Reje
         }
     }
     Ok(())
+}
+
+/// How many of the thread's rows the import did not create.
+fn extra_transcripts(tx: &Tx, thread_id: &str, created: &HashSet<&str>) -> Result<u64, Rejection> {
+    let ids = tx.transcripts().thread_item_ids(thread_id);
+    let ids = ids.map_err(crate::transcript::unreadable)?;
+    Ok(ids
+        .iter()
+        .filter(|id| !created.contains(id.as_str()))
+        .count() as u64)
 }
 
 fn verify_mission_removable(
@@ -1579,15 +1584,9 @@ fn verify_mission_removable(
         return Err(gate_blocked(mission_ref.clone(), 1));
     }
 
-    let extra_transcripts = tx
-        .rows::<v1::TranscriptItem>()
-        .iter()
-        .filter(|(id, item)| {
-            item.thread_id == root_thread_id && !created_transcripts.contains(id.as_str())
-        })
-        .count() as u64;
-    if extra_transcripts > 0 {
-        return Err(gate_blocked(mission_ref.clone(), extra_transcripts));
+    let extra = extra_transcripts(tx, &root_thread_id, created_transcripts)?;
+    if extra > 0 {
+        return Err(gate_blocked(mission_ref.clone(), extra));
     }
 
     if tx.internal_ref().agents.get(root_id).is_some_and(|meta| {

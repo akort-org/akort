@@ -6,12 +6,13 @@ use akort_proto::v1::{ContextPolicy, IssueCode};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
-use crate::error::{Rejection, issue};
+use crate::error::{DaemonError, Rejection, issue};
 use crate::harness::pool::SessionKey;
 use crate::harness::session_store::{self as store, HandleState, SessionHandle};
 use crate::mcp::preamble::estimate_tokens;
 use crate::mission::{mission_of_agent, pause_phase, restart_seeded_in_tx};
 use crate::storage::Tx;
+use crate::transcript::{saturated_range, unreadable};
 
 /// The exact Compact seed a restart delivers, persisted in its outbox payload at enqueue so every retry reads the same one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -340,7 +341,8 @@ pub fn commit(
         .ok_or_else(unsupported)?;
     let key = Route::of_pin(to).session_key(agent_id);
     let target = load_handle(tx, &key)?;
-    let committed = ordinal(tx.state().tables.transcript.max_ordinal(&thread_id));
+    let newest = tx.transcripts().max_ordinal(&thread_id);
+    let committed = ordinal(newest.map_err(unreadable)?);
     let internal_wm = tx
         .internal_ref()
         .agents
@@ -452,7 +454,8 @@ fn write_compact(
         covered_from,
         covered_to,
         delta.then_some(covered_from - 1),
-    );
+    )
+    .map_err(unreadable)?;
     let artifact_ref = put_artifact(tx, agent_id, &record_id, thread_id, covered_to, text);
     write_packet(
         tx,
@@ -508,14 +511,31 @@ fn artifact_text(tx: &Tx, record_id: &str) -> Option<String> {
     String::from_utf8(chunk.data.clone()).ok()
 }
 
+/// Why a restart has no Compact seed to deliver.
+#[derive(Debug, thiserror::Error)]
+pub enum SeedError {
+    /// The recorded seed is missing or does not match: hold the session, never deliver.
+    #[error("{0}")]
+    Unproven(String),
+    /// Its rows could not be read, which proves nothing about the seed: abort the transaction.
+    #[error(transparent)]
+    Storage(#[from] DaemonError),
+}
+
+impl From<String> for SeedError {
+    fn from(reason: String) -> Self {
+        Self::Unproven(reason)
+    }
+}
+
 /// `(packet id, text)` a non-rotation Compact restart on `key` seeds through `covered_to`, validated against the seed its
-/// payload persisted; `Ok(None)` only for a route switch that had nothing to cover. `Err` is unproven data: hold, never deliver.
+/// payload persisted; `Ok(None)` only for a route switch that had nothing to cover.
 pub fn restart_compact_seed(
     tx: &mut Tx,
     key: &SessionKey,
     seed: Option<&RestartSeed>,
     covered_to: i64,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, String)>, SeedError> {
     let agent_id = key.agent_id.as_str();
     let pin = tx
         .get::<v1::Pin>(agent_id)
@@ -537,15 +557,17 @@ pub fn restart_compact_seed(
             covered_to: recorded_to,
         } => {
             if *pin_generation != pin.generation || *recorded_to != covered_to {
-                return Err(format!(
+                return Err(SeedError::Unproven(format!(
                     "route seed of pin {pin_generation} through #{recorded_to} does not match pin {} through #{covered_to}",
                     pin.generation
-                ));
+                )));
             }
             let Some(record_id) = recorded else {
                 return match covered_to < expected_from {
                     true => Ok(None),
-                    false => Err(format!("route switch left no seed through #{covered_to}")),
+                    false => Err(SeedError::Unproven(format!(
+                        "route switch left no seed through #{covered_to}"
+                    ))),
                 };
             };
             let linked: bool = tx
@@ -567,10 +589,10 @@ pub fn restart_compact_seed(
             artifact_id: record_id,
         } => {
             if *pin_generation != pin.generation {
-                return Err(format!(
+                return Err(SeedError::Unproven(format!(
                     "owner seed of pin {pin_generation} does not match pin {}",
                     pin.generation
-                ));
+                )));
             }
             if floor > 0 && covered_to < expected_from {
                 return Ok(None);
@@ -588,29 +610,27 @@ fn ensure_owner_artifact(
     record_id: &str,
     covered_from: i64,
     covered_to: i64,
-) -> Result<String, String> {
+) -> Result<String, SeedError> {
     let agent_id = pin.agent_id.as_str();
     let artifact = tx.get::<v1::Artifact>(record_id).is_some();
     let chunk = tx.get::<v1::Chunk>(&format!("{record_id}/0")).is_some();
     match (artifact, chunk) {
         (true, true) => {
             return artifact_text(tx, record_id)
-                .ok_or_else(|| format!("owner seed {record_id} is unreadable"));
+                .ok_or_else(|| format!("owner seed {record_id} is unreadable").into());
         }
         (false, false) => {}
-        _ => return Err(format!("owner seed {record_id} is incomplete")),
+        _ => return Err(format!("owner seed {record_id} is incomplete").into()),
     }
     if covered_to < covered_from {
-        return Err(format!(
-            "owner compact restart of {agent_id} has no history to seed"
-        ));
+        return Err(format!("owner compact restart of {agent_id} has no history to seed").into());
     }
     let thread_id = tx
         .get::<v1::Agent>(agent_id)
         .map(|agent| agent.thread_id.clone())
         .filter(|thread_id| !thread_id.is_empty())
         .ok_or_else(|| format!("agent {agent_id} has no thread"))?;
-    let text = render_packet(tx, pin, &thread_id, covered_from, covered_to, None);
+    let text = render_packet(tx, pin, &thread_id, covered_from, covered_to, None)?;
     put_artifact(
         tx,
         agent_id,
@@ -804,14 +824,11 @@ fn render_packet(
     covered_from: i64,
     covered_to: i64,
     delta_after: Option<i64>,
-) -> String {
-    let range = covered_from..=covered_to;
-    let mut candidates: Vec<Candidate> = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id && range.contains(&ordinal(item.ordinal)))
-        .filter_map(candidate)
-        .collect();
+) -> Result<String, DaemonError> {
+    let covered = tx
+        .transcripts()
+        .thread_range(thread_id, saturated_range(covered_from, covered_to))?;
+    let mut candidates: Vec<Candidate> = covered.iter().filter_map(candidate).collect();
     let total = candidates.len();
     let Route { harness, model, .. } = Route::of_pin(to);
     let (harness, model) = (clip(harness), clip(model));
@@ -847,7 +864,7 @@ fn render_packet(
         text.push('\n');
         text.push_str(&line);
     }
-    text
+    Ok(text)
 }
 
 #[cfg(test)]

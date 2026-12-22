@@ -13,9 +13,10 @@ use super::{
     bump, conflict_with, expect_revision, meta, mission_of_agent, required, revision, target,
 };
 use crate::daemon::{Actor, AkortDaemon, SettledHook};
-use crate::error::{Rejection, invalid, not_found};
+use crate::error::{DaemonError, Rejection, invalid, not_found};
 use crate::state::{DaemonState, PendingAutoTitle, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
+use crate::transcript::{Transcripts, unreadable};
 
 pub type TitleFuture = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
 
@@ -100,7 +101,7 @@ pub(crate) async fn admit_regenerate_mission_title(
     daemon: &AkortDaemon,
     _actor: &Actor,
     request: &v1::RegenerateMissionTitleRequest,
-) -> AdmittedRegenerate {
+) -> Result<AdmittedRegenerate, Rejection> {
     let Some(mission_id) = request
         .meta
         .as_ref()
@@ -108,15 +109,17 @@ pub(crate) async fn admit_regenerate_mission_title(
         .and_then(|t| t.mission_id.as_deref())
         .filter(|id| !id.is_empty())
     else {
-        return AdmittedRegenerate::default();
+        return Ok(AdmittedRegenerate::default());
     };
-    let (prompts, max_ordinal, observed) = daemon.read(|state| {
-        let (prompts, max_ordinal) = collect_root_prompts(state, mission_id);
-        let observed = state.get::<v1::Mission>(mission_id).map(|mission| {
+    let mission_id = mission_id.to_owned();
+    let observe = move |state: &DaemonState, sql: &rusqlite::Connection| {
+        let (prompts, max_ordinal) =
+            collect_root_prompts(state, Transcripts::new(state, sql), &mission_id)?;
+        let observed = state.get::<v1::Mission>(&mission_id).map(|mission| {
             let title_revision = state
                 .internal
                 .missions
-                .get(mission_id)
+                .get(&mission_id)
                 .map(|m| m.title_revision)
                 .unwrap_or(0);
             ObservedMissionTitle {
@@ -126,14 +129,18 @@ pub(crate) async fn admit_regenerate_mission_title(
                 title_revision,
             }
         });
-        (prompts, max_ordinal, observed)
-    });
+        Ok((prompts, max_ordinal, observed))
+    };
+    let (prompts, max_ordinal, observed) = daemon
+        .read_snapshot(observe, |observed, _| observed)
+        .await
+        .map_err(unreadable)?;
     if prompts.is_empty() {
-        return AdmittedRegenerate {
+        return Ok(AdmittedRegenerate {
             candidate: None,
             observed_max_ordinal: max_ordinal,
             observed,
-        };
+        });
     }
     let candidate = daemon
         .title_generator()
@@ -146,24 +153,24 @@ pub(crate) async fn admit_regenerate_mission_title(
             )
         })
         .filter(|title| !title.is_empty() && !akort_proto::is_placeholder_title(title));
-    AdmittedRegenerate {
+    Ok(AdmittedRegenerate {
         candidate,
         observed_max_ordinal: max_ordinal,
         observed,
-    }
+    })
 }
 
 pub(crate) fn regenerate_mission_title(
     tx: &mut Tx,
     request: &v1::RegenerateMissionTitleRequest,
 ) -> Decision {
-    regenerate_mission_title_admitted(tx, request, AdmittedRegenerate::default())
+    regenerate_mission_title_admitted(tx, request, Ok(AdmittedRegenerate::default()))
 }
 
 pub(crate) fn regenerate_mission_title_admitted(
     tx: &mut Tx,
     request: &v1::RegenerateMissionTitleRequest,
-    admitted: AdmittedRegenerate,
+    admitted: Result<AdmittedRegenerate, Rejection>,
 ) -> Decision {
     akort_proto::validate_regenerate_mission_title_request(request).map_err(|_| invalid())?;
     let mission_id = required(target(&request.meta)?.mission_id.as_ref())?;
@@ -174,6 +181,7 @@ pub(crate) fn regenerate_mission_title_admitted(
     if meta(&request.meta)?.expected_revision != 0 {
         expect_revision(&request.meta, revision(&mission.r#ref))?;
     }
+    let admitted = admitted?;
     if let Some(obs) = &admitted.observed {
         let cur_title_rev = tx
             .internal_ref()
@@ -191,7 +199,8 @@ pub(crate) fn regenerate_mission_title_admitted(
             ));
         }
     }
-    let (items, max_ordinal) = root_transcript_items(tx.state(), &mission_id);
+    let (items, max_ordinal) =
+        root_transcript_items(tx.state(), tx.transcripts(), &mission_id).map_err(unreadable)?;
     let generated = if admitted.observed_max_ordinal == max_ordinal {
         admitted.candidate
     } else {
@@ -213,30 +222,24 @@ pub(crate) fn regenerate_mission_title_admitted(
     Ok(Accepted::completed(rev, result))
 }
 
-fn root_transcript_items<'a>(
-    state: &'a DaemonState,
+fn root_transcript_items(
+    state: &DaemonState,
+    transcripts: Transcripts<'_>,
     mission_id: &str,
-) -> (Vec<&'a v1::TranscriptItem>, u64) {
+) -> Result<(Vec<v1::TranscriptItem>, u64), DaemonError> {
     let Some(mission) = state.get::<v1::Mission>(mission_id) else {
-        return (Vec::new(), 0);
+        return Ok((Vec::new(), 0));
     };
     let Some(root) = state.get::<v1::Agent>(&mission.root_id) else {
-        return (Vec::new(), 0);
+        return Ok((Vec::new(), 0));
     };
-    let mut items: Vec<&v1::TranscriptItem> = state
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == root.thread_id)
-        .collect();
-    items.sort_by_key(|item| item.ordinal);
+    let items = transcripts.thread_range(&root.thread_id, 0..=u64::MAX)?;
     let max_ordinal = items.last().map(|item| item.ordinal).unwrap_or(0);
-    (items, max_ordinal)
+    Ok((items, max_ordinal))
 }
 
-fn transcript_title_entries<'a>(
-    items: &'a [&'a v1::TranscriptItem],
-) -> impl Iterator<Item = (bool, &'a str)> + 'a {
-    items.iter().copied().filter_map(|item| {
+fn transcript_title_entries(items: &[v1::TranscriptItem]) -> impl Iterator<Item = (bool, &str)> {
+    items.iter().filter_map(|item| {
         if super::waves::is_undelivered_wake(item) {
             return None;
         }
@@ -252,13 +255,17 @@ fn transcript_title_entries<'a>(
     })
 }
 
-fn collect_root_prompts(state: &DaemonState, mission_id: &str) -> (Vec<String>, u64) {
-    let (items, max_ordinal) = root_transcript_items(state, mission_id);
+fn collect_root_prompts(
+    state: &DaemonState,
+    transcripts: Transcripts<'_>,
+    mission_id: &str,
+) -> Result<(Vec<String>, u64), DaemonError> {
+    let (items, max_ordinal) = root_transcript_items(state, transcripts, mission_id)?;
     let prompts = select_title_regeneration_prompts(transcript_title_entries(&items))
         .into_iter()
         .map(str::to_owned)
         .collect();
-    (prompts, max_ordinal)
+    Ok((prompts, max_ordinal))
 }
 
 pub(crate) fn reserve_auto_title_in_tx(
@@ -364,33 +371,51 @@ pub(crate) fn send_auto_title_settled(daemon: &AkortDaemon) -> Option<SettledHoo
         ) {
             return;
         }
-        let Some(result) = receipt.result.as_ref() else {
+        let Some(result) = receipt.result.clone() else {
             return;
         };
         let Some(daemon) = weak.upgrade() else {
             return;
         };
-        let Some((mission_id, pending)) =
-            daemon.read(|state| reserved_auto_title_trigger(state, result))
-        else {
-            return;
-        };
-        spawn_auto_title_if_idle(daemon, &runtime, mission_id, pending);
+        // The writer thread runs this hook, so the snapshot read waits for its connection elsewhere.
+        let spawner = runtime.clone();
+        runtime.spawn(async move {
+            let trigger = move |state: &DaemonState, sql: &rusqlite::Connection| {
+                reserved_auto_title_trigger(state, Transcripts::new(state, sql), &result)
+            };
+            match daemon.read_snapshot(trigger, |found, _| found).await {
+                Ok(Some((mission_id, pending))) => {
+                    spawn_auto_title_if_idle(daemon, &spawner, mission_id, pending);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(%error, "auto title trigger unreadable; its title waits for the next send or restart");
+                }
+            }
+        });
     }))
 }
 
 fn reserved_auto_title_trigger(
     state: &DaemonState,
+    transcripts: Transcripts<'_>,
     result: &v1::Ref,
-) -> Option<(String, PendingAutoTitle)> {
+) -> Result<Option<(String, PendingAutoTitle)>, DaemonError> {
     let thread_id = match result.kind.as_str() {
-        "transcript" => state
-            .get::<v1::TranscriptItem>(&result.id)?
-            .thread_id
-            .as_str(),
-        "queue" => state.get::<v1::QueueItem>(&result.id)?.thread_id.as_str(),
-        _ => return None,
+        "transcript" => transcripts.get(&result.id)?.map(|item| item.thread_id),
+        "queue" => state
+            .get::<v1::QueueItem>(&result.id)
+            .map(|item| item.thread_id.clone()),
+        _ => None,
     };
+    Ok(thread_id.and_then(|thread_id| reserved_auto_title_of(state, &thread_id)))
+}
+
+/// The still-open auto title of the mission whose agent owns `thread_id`.
+fn reserved_auto_title_of(
+    state: &DaemonState,
+    thread_id: &str,
+) -> Option<(String, PendingAutoTitle)> {
     let agent_id = state
         .rows::<v1::Agent>()
         .values()

@@ -6,7 +6,7 @@ use std::ops::{Bound, RangeInclusive};
 use akort_proto::v1;
 use rusqlite::Connection;
 
-use crate::error::DaemonError;
+use crate::error::{DaemonError, Rejection, issue};
 use crate::import::ImportedThreadScope;
 use crate::state::DaemonState;
 use crate::state::transcript_index::IndexedTranscriptTable;
@@ -273,6 +273,22 @@ impl<'a> Transcripts<'a> {
             .filter(|(role, id)| *role == RefRole::Staged && batch_ids.contains(id))
             .map(|(_, id)| id.to_owned())
             .collect())
+    }
+}
+
+/// Refuses a decision whose transcript read failed, so its transaction rolls back.
+pub(crate) fn unreadable(error: DaemonError) -> Rejection {
+    tracing::error!(%error, "transcript rows unreadable; the decision is refused");
+    issue(v1::IssueCode::Unsupported)
+}
+
+/// The ordinals whose `i64`-saturated value lies in `[from, to]`.
+pub(crate) fn saturated_range(from: i64, to: i64) -> RangeInclusive<u64> {
+    let first = u64::try_from(from).unwrap_or(0);
+    match u64::try_from(to) {
+        Ok(_) if to == i64::MAX => first..=u64::MAX,
+        Ok(last) => first..=last,
+        Err(_) => RangeInclusive::new(1, 0),
     }
 }
 

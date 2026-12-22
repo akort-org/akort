@@ -371,12 +371,6 @@ impl TurnLedger {
 
     /// Recorded before `deliver_turn`, with the pin generation the claim was authorized at.
     pub fn expect(&self, agent_id: &str, attempt: &TurnAttempt, pin_generation: u64) {
-        let existing_rows = self.inner.daemon.read(|state| {
-            super::transcript::max_persisted_row(
-                state.rows::<v1::TranscriptItem>(),
-                &attempt.intent_key,
-            )
-        });
         let mut ledger = self.inner.entries.lock();
         ledger.remove(&attempt.intent_key);
         ledger.entries.insert(
@@ -388,10 +382,8 @@ impl TurnLedger {
                 started: false,
                 pending: VecDeque::new(),
                 pending_cost: 0,
-                cursor: Cursor {
-                    open: None,
-                    rows: existing_rows,
-                },
+                // The first slice recounts the rows this intent already persisted, inside its own tx.
+                cursor: Cursor::default(),
                 usage: Vec::new(),
                 watermark: None,
                 signal: None,
@@ -1597,6 +1589,8 @@ impl TurnObserver for FanOut {
     }
 }
 
+#[cfg(test)]
+mod reexpect_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
