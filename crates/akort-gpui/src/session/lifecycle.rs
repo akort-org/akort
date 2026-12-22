@@ -136,6 +136,7 @@ impl DesktopSession {
             turns: chat_ux::turns::ThreadTurns::default(),
             grid_turns: chat_ux::grid_turns::GridTurns::default(),
             outgoing: chat_ux::outgoing::OutgoingMessages::default(),
+            older: super::older_pages::OlderPages::default(),
             coordination_account: CoordinationAccountState::default(),
             remote_connect_mode: RemoteConnectMode::default(),
             tree_expanded_decks: HashSet::new(),

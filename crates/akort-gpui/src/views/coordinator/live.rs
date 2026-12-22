@@ -8,8 +8,8 @@ use super::transcript_row::{ThreadScope, render_transcript_row};
 use super::*;
 use crate::views::chat_view::registry::{self, Surface};
 use crate::views::chat_view::{
-    ChatModel, ChatRows, ChatStyle, ChatView, CitationJump, CoordinatorModel, RowId, RowScope,
-    jump_to_citation,
+    ChatModel, ChatRows, ChatStyle, ChatView, CoordinatorModel, RowId, RowScope, follow_citation,
+    load_ahead, render_search,
 };
 
 /// Progress of a batch; a batch may finish before every member does.
@@ -153,7 +153,12 @@ fn render_row(
             bump,
             cx,
         ))),
-        RowId::Older => Some(agent_chat::older_notice::render_older_notice(bump)),
+        RowId::Older => Some(agent_chat::older_notice::render_older_row(
+            session,
+            scope.thread_id,
+            bump,
+            cx,
+        )),
         RowId::Outgoing(request_id) => {
             let Some(message) = session.outgoing(request_id) else {
                 tracing::error!(%request_id, "a sent message left the session before its row");
@@ -219,7 +224,7 @@ fn render_conversation(
         outgoing,
         bump,
     );
-    let has_rows = !model.window.is_empty() || shows_outgoing;
+    let has_rows = !model.window.is_empty() || shows_outgoing || model.shows_older();
     let phase = conversation_phase(session, thread_id, has_rows);
     if let Some(placeholder) = render_phase_placeholder(phase) {
         return placeholder;
@@ -235,20 +240,19 @@ fn render_conversation(
     let tail = view.update(cx, |view, _| view.sync(&model));
     let mut has_jumped = false;
     if filter == JumpFilter::Errors {
-        let view = view.read(cx);
-        if view.filter() != JumpFilter::Errors || view.rows().is_empty() {
-            return components::empty_state("info", "Nothing went wrong", NO_ERRORS_COPY)
-                .debug_selector(|| "conversation-no-errors".to_owned())
+        view.update(cx, ChatView::cancel_search);
+        let held = view.read(cx);
+        if held.filter() != JumpFilter::Errors || held.rows().is_empty() {
+            let empty = components::empty_state("info", "Nothing went wrong", NO_ERRORS_COPY)
+                .debug_selector(|| "conversation-no-errors".to_owned());
+            return div()
+                .size_full()
+                .children(follow_reader(view, session.main_window_id))
+                .child(empty)
                 .into_any_element();
         }
     } else {
-        match jump_to_citation(thread_id, &view, cx) {
-            CitationJump::None => {}
-            CitationJump::Jumped => has_jumped = true,
-            CitationJump::NotLoaded(item_id) => {
-                tracing::warn!(%thread_id, %item_id, "the quoted message is not loaded");
-            }
-        }
+        has_jumped = follow_citation(session, thread_id, &view, cx);
     }
 
     let (row_root, row_thread) = (root_id.to_owned(), thread_id.to_owned());
@@ -263,6 +267,8 @@ fn render_conversation(
         render_row(scope, &row_view, switch.as_deref(), &row, cx)
     });
     let list = view.read(cx).render_rows(render_item);
+    let load_ahead = load_ahead(thread_id, &view, cx);
+    let search = render_search(&view, bump, cx);
     let pill_view = view.clone();
     let pill = (!tail.is_at_end && !has_jumped).then(|| {
         agent_chat::render_new_messages_pill(
@@ -278,7 +284,9 @@ fn render_conversation(
         .debug_selector(|| "coordinator-thread".to_owned())
         .children(follow_reader(view, session.main_window_id))
         .child(list)
+        .child(load_ahead)
         .children(pill)
+        .children(search)
         .into_any_element()
 }
 

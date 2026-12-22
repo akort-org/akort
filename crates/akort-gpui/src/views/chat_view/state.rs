@@ -32,9 +32,4 @@ impl ReaderState {
         self.code
             .retain(|block, _| window.index_of(&block.item).is_some());
     }
-
-    #[cfg(test)]
-    pub(super) fn code_blocks(&self) -> usize {
-        self.code.len()
-    }
 }

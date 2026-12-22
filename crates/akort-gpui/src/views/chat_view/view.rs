@@ -15,6 +15,8 @@ use super::groups::Groups;
 use super::hold::HoldSlot;
 use super::late::LateRows;
 use super::model::{ChatModel, ChatStyle};
+use super::older::TopWatch;
+use super::older_search::Search;
 use super::registry::Surface;
 use super::rows::{ChatRows, Row, RowId, RowMap};
 use super::splice::{Alignment, hunks};
@@ -23,7 +25,7 @@ use crate::views::agent_chat::selectable_text::ActiveAssistantSelection;
 use crate::views::coordinator::JumpFilter;
 
 /// Rows this far outside the viewport are measured ahead of scrolling.
-const OVERDRAW: f32 = 400.0;
+pub(super) const OVERDRAW: f32 = 400.0;
 /// Distance from the end that still counts as the end.
 const TAIL_TOLERANCE: f32 = 1.0;
 
@@ -47,15 +49,17 @@ pub(crate) struct Tail {
 pub(crate) struct ChatView {
     surface: Surface,
     gap: RowGap,
-    list: ListState,
-    model: ChatModel,
-    rows: ChatRows,
+    pub(super) list: ListState,
+    pub(super) model: ChatModel,
+    pub(super) rows: ChatRows,
     groups: Option<Groups>,
     hold: HoldSlot,
     late: LateRows,
     /// The newest message when the reader was last at the end.
     last_seen: Option<String>,
     reader: ReaderState,
+    pub(super) top: TopWatch,
+    pub(super) search: Option<Search>,
 }
 
 impl ChatView {
@@ -65,6 +69,8 @@ impl ChatView {
         Self {
             surface,
             gap,
+            top: TopWatch::of(&list),
+            search: None,
             list,
             model: ChatModel::default(),
             rows: ChatRows::default(),

@@ -309,8 +309,9 @@ pub(crate) fn render_text_turn(
         )
         .into_any_element()
     });
-    let citations = citations::render_message_citations(thread_id, item_key, item_citations, cx)
-        .map(IntoElement::into_any_element);
+    let citations =
+        citations::render_message_citations(thread_id, item_key, item_citations, view, cx)
+            .map(IntoElement::into_any_element);
 
     let message_key = format!("{thread_id}:{}:{item_key}", seg.author_id);
     let row = rich_text::BodyRow {
