@@ -153,8 +153,7 @@ impl DesktopSession {
     ) -> (String, String) {
         let (transcript_id, queue_id) =
             open_thread_interest_pair(&self.store, prefix, mission_id, thread_id);
-        self.turns
-            .cover(&self.store.snapshot(), &transcript_id, thread_id);
+        self.turns.cover(&self.store, &transcript_id, thread_id);
         (transcript_id, queue_id)
     }
 

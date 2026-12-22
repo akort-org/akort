@@ -69,8 +69,8 @@ pub use events::SessionEvent;
 pub(crate) use home::OWNER_REQUEST_READS;
 use import_ops::{execute_workspace_import_op, require_completed_receipt};
 use interests::{
-    COORDINATOR_TRANSCRIPT, interest_live_at_least, open_coordinator_thread_interests,
-    open_mission_tree_interest,
+    COORDINATOR_TRANSCRIPT, close_coordinator_thread_interests, interest_live_at_least,
+    open_coordinator_thread_interests, open_mission_tree_interest,
 };
 pub use interests::{bootstrap_store, settled, sync_mission_interests};
 pub use pr_guides::GuideLoad;
@@ -189,8 +189,9 @@ pub struct DesktopSession {
     pub window_registry: HashMap<WindowKey, WindowSlot>,
     pub main_window_id: Option<gpui::WindowId>,
     pub watcher_enabled_overrides: HashMap<String, bool>,
-    /// Bumped on every mission switch; a delayed switch task applies only while it still matches.
+    /// Bumped on every mission switch; views reset what they keep per mission when it changes.
     pub mission_switch_seq: u64,
+    unfinished_switch: Option<navigation::UnfinishedSwitch>,
     /// Bumped whenever the main window moves to another page, tab, thread or inline chat.
     navigation_gen: u64,
     request_answers: request_answers::RequestAnswers,

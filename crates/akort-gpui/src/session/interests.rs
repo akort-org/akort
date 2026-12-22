@@ -44,11 +44,12 @@ pub(super) fn open_mission_tree_interest(store: &AkortStore, mission_id: &str, r
 
 /// Follows the Coordinator thread of whichever mission is open.
 pub(super) const COORDINATOR_TRANSCRIPT: &str = "coordinator-transcript";
+const COORDINATOR_QUEUE: &str = "coordinator-queue";
 
 pub(super) fn open_coordinator_thread_interests(store: &AkortStore, thread_id: &str) {
     use akort_client::{Collection, InterestSpec};
     for (interest_id, collection) in [
-        ("coordinator-queue", Collection::Queue),
+        (COORDINATOR_QUEUE, Collection::Queue),
         (COORDINATOR_TRANSCRIPT, Collection::Transcript),
     ] {
         store.open_interest(InterestSpec {
@@ -62,6 +63,11 @@ pub(super) fn open_coordinator_thread_interests(store: &AkortStore, thread_id: &
             page_size: 200,
         });
     }
+}
+
+pub(super) fn close_coordinator_thread_interests(store: &AkortStore) {
+    store.close_interest(COORDINATOR_QUEUE);
+    store.close_interest(COORDINATOR_TRANSCRIPT);
 }
 
 /// Opens fresh `tree`, `coordinator-queue` and `coordinator-transcript` interests for `mission_id` and waits until live.

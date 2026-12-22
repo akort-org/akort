@@ -1,10 +1,11 @@
-//! The turn each thread is on, trusted only while an interest keeps its transcript current.
+//! The turn each thread is on, trusted only while an interest keeps its transcript current, and the pins those threads hold.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use akort_client::StoreSnapshot;
 use akort_client::v1::AgentState;
+use akort_client::{AkortStore, StoreSnapshot, ThreadPin};
 
 use super::super::interest_live_at_least;
 use crate::views::agent_chat::delivery::ActiveTurn;
@@ -100,6 +101,8 @@ impl TurnFence {
 #[derive(Default)]
 pub(in crate::session) struct ThreadTurns {
     interests: Interests,
+    /// Pins by interest ID, kept apart from `interests`, which a fence can hold past the session.
+    pins: RefCell<HashMap<String, ThreadPin>>,
 }
 
 impl ThreadTurns {
@@ -111,25 +114,36 @@ impl ThreadTurns {
         latest_turn(snapshot, thread_id).map(str::to_owned)
     }
 
-    /// Records that `interest_id`, just opened on the store behind `opened`, follows `thread_id`.
-    pub(in crate::session) fn cover(
+    /// Records that `interest_id`, just opened on `store`, follows `thread_id`, and pins that thread.
+    pub(in crate::session) fn cover(&self, store: &AkortStore, interest_id: &str, thread_id: &str) {
+        let opened = store.snapshot();
+        let generation = opened.interest(interest_id).map_or(0, |i| i.generation);
+        self.cover_from(store, interest_id, thread_id, generation);
+    }
+
+    /// `cover` for an interest whose `generation` is known.
+    pub(super) fn cover_from(
         &self,
-        opened: &StoreSnapshot,
+        store: &AkortStore,
         interest_id: &str,
         thread_id: &str,
+        generation: u64,
     ) {
-        let generation = opened.interest(interest_id).map_or(0, |i| i.generation);
+        let pin = store.pin_thread(thread_id);
+        let replaced = self.pins.borrow_mut().insert(interest_id.to_owned(), pin);
         let coverage = Coverage {
             thread_id: thread_id.to_owned(),
             generation,
         };
         self.interests
             .with(|interests| interests.insert(interest_id.to_owned(), coverage));
+        drop(replaced);
     }
 
     pub(in crate::session) fn uncover(&self, interest_id: &str) {
         self.interests
             .with(|interests| interests.remove(interest_id));
+        self.pins.borrow_mut().remove(interest_id);
     }
 
     pub(in crate::session) fn is_current(&self, snapshot: &StoreSnapshot, thread_id: &str) -> bool {

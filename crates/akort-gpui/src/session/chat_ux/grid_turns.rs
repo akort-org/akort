@@ -66,7 +66,7 @@ impl DesktopSession {
                 filter: String::new(),
                 page_size: PANE_TRANSCRIPT_ROWS,
             });
-            self.turns.cover(&self.store.snapshot(), &id, thread_id);
+            self.turns.cover(&self.store, &id, thread_id);
             followed.push(FollowedPane {
                 thread_id: thread_id.to_owned(),
                 interest_id: id,

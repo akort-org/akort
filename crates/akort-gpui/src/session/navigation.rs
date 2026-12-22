@@ -4,9 +4,16 @@ use gpui::Context;
 
 use super::{
     AgentTarget, COORDINATOR_TRANSCRIPT, DesktopSession, ManagementView, PanelTab, SettingsTab,
-    close_inline_interest_pair, interest_live_at_least, open_coordinator_thread_interests,
-    open_inline_interest_pair, open_mission_tree_interest,
+    close_coordinator_thread_interests, close_inline_interest_pair,
+    open_coordinator_thread_interests, open_inline_interest_pair, open_mission_tree_interest,
 };
+
+/// What a mission switch still waits for a snapshot to name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnfinishedSwitch {
+    Mission,
+    Coordinator,
+}
 
 impl DesktopSession {
     // ---- local view state -------------------------------------------------
@@ -45,7 +52,7 @@ impl DesktopSession {
             && self.inline_transcript_interest.is_some()
             && self.inline_queue_interest.is_some();
         if !same_target {
-            self.release_inline_agent();
+            let left = self.inline_transcript_interest.clone();
             let (transcript_id, _) = open_inline_interest_pair(
                 &self.store,
                 &mut self.inline_interest_gen,
@@ -55,7 +62,10 @@ impl DesktopSession {
                 &target.thread_id,
             );
             self.turns
-                .cover(&self.store.snapshot(), &transcript_id, &target.thread_id);
+                .cover(&self.store, &transcript_id, &target.thread_id);
+            if let Some(left) = left {
+                self.turns.uncover(&left);
+            }
             self.inline_agent = Some(target);
         }
     }
@@ -190,9 +200,8 @@ impl DesktopSession {
     pub fn select_mission(&mut self, mission_id: String, cx: &mut Context<Self>) {
         self.note_navigation();
         self.mission_switch_seq += 1;
-        let seq = self.mission_switch_seq;
         self.release_inline_agent();
-        self.active_mission_id = mission_id.clone();
+        self.active_mission_id = mission_id;
         self.threadless_tab_open = false;
         self.active_management = None;
         self.settings_open = false;
@@ -216,85 +225,46 @@ impl DesktopSession {
         self.tree_zoom = 1.0;
         self.tree_camera_custom = false;
 
-        let Some(mission) = self.snapshot.missions.get(&mission_id).cloned() else {
-            self.composer_draft.clear();
-            cx.notify();
-            return;
-        };
-        let root_id = mission.root_id.clone();
-        let store = self.store.clone();
-        open_mission_tree_interest(&store, &mission_id, &root_id);
-
-        if let Some(thread_id) = self
-            .snapshot
-            .agents
-            .get(&root_id)
-            .map(|a| a.thread_id.clone())
-        {
-            self.follow_coordinator_thread(&thread_id);
-            self.composer_draft = self
-                .snapshot
-                .drafts
-                .get(&thread_id)
-                .cloned()
-                .unwrap_or_default();
-            cx.notify();
-            return;
-        }
-
         self.composer_draft.clear();
-        let expected_gen = store
-            .snapshot()
-            .interest("tree")
-            .map_or(0, |i| i.generation);
-        let handle = self.rt.spawn(async move {
-            let wait = store.wait_for({
-                let root_id = root_id.clone();
-                move |s| {
-                    interest_live_at_least(s, "tree", expected_gen)
-                        && s.agents.contains_key(&root_id)
-                }
-            });
-            let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
-                .await
-                .ok()?
-                .ok()?;
-            let thread_id = snapshot.agents.get(&root_id)?.thread_id.clone();
-            let draft = snapshot.drafts.get(&thread_id).cloned().unwrap_or_default();
-            Some((thread_id, draft))
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Some((thread_id, draft))) = handle.await {
-                this.update(cx, |session, cx| {
-                    session.finish_mission_switch(seq, &thread_id, draft, cx);
-                })
-                .ok();
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn follow_coordinator_thread(&self, thread_id: &str) {
-        open_coordinator_thread_interests(&self.store, thread_id);
-        self.turns
-            .cover(&self.store.snapshot(), COORDINATOR_TRANSCRIPT, thread_id);
-    }
-
-    /// Opens the Coordinator's queue and transcript only if no later mission switch superseded `seq`.
-    fn finish_mission_switch(
-        &mut self,
-        seq: u64,
-        thread_id: &str,
-        draft: String,
-        cx: &mut Context<Self>,
-    ) {
-        if seq != self.mission_switch_seq {
-            return;
+        self.unfinished_switch = Some(UnfinishedSwitch::Mission);
+        self.advance_mission_switch();
+        if self.unfinished_switch.is_some() {
+            self.leave_coordinator_thread();
         }
-        self.follow_coordinator_thread(thread_id);
-        self.composer_draft = draft;
         cx.notify();
+    }
+
+    /// Opens what the snapshot names of the mission switched to; returns whether its thread was opened now.
+    pub(super) fn advance_mission_switch(&mut self) -> bool {
+        let Some(step) = self.unfinished_switch else {
+            return false;
+        };
+        let Some(root_id) = self.coordinator_agent_id() else {
+            return false;
+        };
+        if step == UnfinishedSwitch::Mission {
+            open_mission_tree_interest(&self.store, &self.active_mission_id, &root_id);
+            self.unfinished_switch = Some(UnfinishedSwitch::Coordinator);
+        }
+        let Some(thread_id) = self.coordinator_thread_id() else {
+            return false;
+        };
+        self.unfinished_switch = None;
+        open_coordinator_thread_interests(&self.store, &thread_id);
+        self.turns
+            .cover(&self.store, COORDINATOR_TRANSCRIPT, &thread_id);
+        self.composer_draft = self
+            .snapshot
+            .drafts
+            .get(&thread_id)
+            .cloned()
+            .unwrap_or_default();
+        true
+    }
+
+    fn leave_coordinator_thread(&self) {
+        self.turns.uncover(COORDINATOR_TRANSCRIPT);
+        close_coordinator_thread_interests(&self.store);
     }
 
     pub fn open_management(&mut self, view: Option<ManagementView>, cx: &mut Context<Self>) {

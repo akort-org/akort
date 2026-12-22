@@ -185,6 +185,7 @@ impl DesktopSession {
             main_window_id: None,
             watcher_enabled_overrides: HashMap::new(),
             mission_switch_seq: 0,
+            unfinished_switch: None,
             navigation_gen: 0,
             request_answers: Default::default(),
             last_error: None,
@@ -195,7 +196,7 @@ impl DesktopSession {
         if let Some(thread) = session.coordinator_thread_id() {
             session
                 .turns
-                .cover(&session.snapshot, COORDINATOR_TRANSCRIPT, &thread);
+                .cover(&session.store, COORDINATOR_TRANSCRIPT, &thread);
         }
         session.composer_draft = session
             .coordinator_thread_id()
@@ -266,6 +267,9 @@ impl DesktopSession {
             self.staged_handoffs.remove(&agent_id);
         }
         self.snapshot = next;
+        if self.advance_mission_switch() {
+            cx.notify();
+        }
         self.reconcile_delivery_selections(cx);
         self.settle_resolved_answers(cx);
         let snapshot = Arc::clone(&self.snapshot);

@@ -81,11 +81,8 @@ impl DesktopSession {
     /// Takes `interest_id` for `thread_id` as given, without opening it on the store.
     #[cfg(test)]
     pub(crate) fn assume_transcript_interest(&self, interest_id: &str, thread_id: &str) {
-        self.turns.cover(
-            &akort_client::StoreSnapshot::default(),
-            interest_id,
-            thread_id,
-        );
+        self.turns
+            .cover_from(&self.store, interest_id, thread_id, 0);
     }
 
     /// The turn `thread_id` is on, known only while a live interest keeps its transcript current.
