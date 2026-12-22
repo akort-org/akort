@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plan_engine::pipelining::{
-    NeedsReconcile, ReconcileReason, ReconcileState, SpeculativeDep, Upstream, store,
+    NeedsReconcile, Proof, ReconcileReason, ReconcileState, SpeculativeDep, Upstream, store,
 };
 
 const LANE: &str = "lane-ns-spec";
@@ -186,5 +186,37 @@ async fn local_tip_rejections_name_the_way_out() {
         assert!(step.hint.contains(way_out), "{step:?}");
         assert_eq!(step.recommended_tool, None);
     }
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_reconciled_lane_is_sent_to_verification_not_back_to_reconcile() {
+    let (_dir, daemon) = open();
+    seed_lane(&daemon, None, false).await;
+    let Upstream::Speculative(dep) = conflicted() else {
+        unreachable!("conflicted is speculative")
+    };
+    let tip = "c2".repeat(20);
+    let reconciled = Upstream::Speculative(SpeculativeDep {
+        proof: Some(Proof {
+            upstream_sha: "f1".repeat(20),
+            tip: tip.clone(),
+        }),
+        state: ReconcileState::Reconciled {
+            reconciled_sha: tip,
+        },
+        ..dep
+    });
+    daemon
+        .host(move |tx| store::put_upstream(tx, LANE, UPSTREAM, reconciled))
+        .await
+        .expect("host")
+        .expect("upstream row");
+    let step = rail_for(&daemon, LEAD, CanonicalRole::Lead, None);
+    assert!(step.hint.contains("no passing verification"), "{step:?}");
+    assert_ne!(
+        step.recommended_tool.as_deref(),
+        Some("akort.lane_complete")
+    );
     daemon.shutdown();
 }

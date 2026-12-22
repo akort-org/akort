@@ -204,13 +204,14 @@ fn a_reconciled_lane_is_sent_to_verification_until_it_has_evidence() {
         tip: sha('5'),
     });
     let mut state = state_with(N, vec![(P, settled)]);
-    let moved = hint(&state);
-    assert!(
-        moved.contains(&sha('5')) && moved.contains("lane_verify"),
-        "{moved}"
-    );
     let need = first_need(&state, N).expect("need");
     assert!(!need.rerun);
+    assert!(
+        need.hint.contains(&sha('5')) && need.hint.contains("lane_verify"),
+        "{}",
+        need.hint
+    );
+    assert_eq!(lane_step(&state, N), None, "the rail must not loop back");
     let mut meta = state.internal.nodes.get(N).expect("meta").clone();
     meta.attestation = Some(Attestation::default());
     state.internal.nodes.insert(N.into(), meta);

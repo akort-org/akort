@@ -348,9 +348,11 @@ struct Need {
     rerun: bool,
 }
 
-/// `(hint, args)` for the first thing the lane needs.
+/// `(hint, args)` while rerunning the reconcile is what the lane needs; a settled lane follows the ordinary rail.
 pub(super) fn lane_step(state: &DaemonState, node_id: &str) -> Option<(String, Value)> {
-    first_need(state, node_id).map(|need| (need.hint, rerun_args(node_id)))
+    first_need(state, node_id)
+        .filter(|need| need.rerun)
+        .map(|need| (need.hint, rerun_args(node_id)))
 }
 
 fn first_need(state: &DaemonState, node_id: &str) -> Option<Need> {
