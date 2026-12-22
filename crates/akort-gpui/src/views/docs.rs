@@ -1,6 +1,7 @@
 //! Docs: a project's own docs and its pull request guides, as a list beside a reading pane.
 
 mod data;
+mod forge_repo;
 mod guides;
 mod list;
 mod markdown;
@@ -8,6 +9,7 @@ mod model;
 mod reader;
 #[cfg(test)]
 mod tests;
+mod verify;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
