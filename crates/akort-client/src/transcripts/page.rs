@@ -101,10 +101,11 @@ impl ThreadWindow {
     /// Takes in the newest page: it decides which rows exist in its range, and later rows stay.
     ///
     /// The page must meet the window or start at the first message. An older page in flight goes on
-    /// unless this one reaches further back than the window did.
+    /// unless this one reaches further back than the window did or the row it continues from is gone.
     pub(crate) fn merge_newest(&mut self, page: Page) -> Merged {
         let last = page.last();
         let was_provisional = self.is_provisional();
+        let edge = self.oldest();
         let (merged, reaches_edge) = self.merge_rows(&page);
 
         let loaded = last.map_or(self.len(), |(ordinal, id)| {
@@ -114,8 +115,11 @@ impl ThreadWindow {
         let all_loaded = page.total.is_some_and(|total| loaded as u64 >= total);
         let is_known_short = reaches_edge || was_provisional || page.total.is_some();
         let has_more = page.has_more && !all_loaded && (is_known_short || self.older.has_more);
-        if merged.added_before > 0 || !has_more {
+        if edge != self.oldest() {
             self.older = OlderState::default();
+        } else if !has_more {
+            self.older.page_token = None;
+            self.older.error = None;
         }
         self.older.has_more = has_more;
         if has_more && reaches_edge {

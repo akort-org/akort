@@ -14,7 +14,7 @@ use super::history::walk::Ask;
 use super::hot_tail::PinCounts;
 use super::page_reads::PageRead;
 use super::state_cell::Operation;
-use super::transcript_tail::TranscriptTail;
+use super::transcript_tail::{TailOrigin, TranscriptTail};
 use super::{AkortStore, ConnectionState, Inner, State};
 use crate::transcripts::ReadId;
 use crate::{ClientError, v1};
@@ -166,6 +166,7 @@ impl State {
 
     fn install_prefetched(
         &mut self,
+        pins: &PinCounts,
         read: &PageRead,
         generation: u64,
         by_hand: bool,
@@ -178,7 +179,8 @@ impl State {
         }
         let is_broken = self.is_broken_read(thread_id, read.id());
         let tail = TranscriptTail::whole(thread_id, response.rows, response.page);
-        let is_installed = self.install_tail(tail, generation, is_broken);
+        let origin = TailOrigin::Prefetch { is_broken, pins };
+        let is_installed = self.install_tail(tail, generation, origin);
         if is_installed && by_hand {
             self.tails.visit(thread_id);
         }
@@ -217,8 +219,12 @@ impl TailRead {
 
     fn end(self, response: Result<v1::ListTranscriptResponse, ClientError>) {
         let mut state = self.inner.state.lock();
+        // Held until the page is out, so that a thread pinned meanwhile shows it already or keeps its rows.
+        let pins = self.inner.pinned_threads.lock();
         let is_installed = match response {
-            Ok(page) => state.install_prefetched(&self.read, self.generation, self.by_hand, page),
+            Ok(page) => {
+                state.install_prefetched(&pins, &self.read, self.generation, self.by_hand, page)
+            }
             Err(error) => {
                 tracing::debug!(%error, thread_id = %self.read.thread_id(), "thread not prefetched");
                 false
@@ -226,7 +232,7 @@ impl TailRead {
         };
         self.read.finish(&mut state);
         if is_installed {
-            self.inner.publish(&mut state);
+            state.publish_with(pins);
         }
     }
 }

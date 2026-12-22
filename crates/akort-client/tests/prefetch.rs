@@ -1,13 +1,16 @@
 //! Which threads the store loads ahead of time, in which order, and when it stops.
 
 mod common;
+#[path = "hot_tail/events.rs"]
+mod events;
 #[path = "history/host.rs"]
 mod host;
 
 use akort_client::v1::event::Change;
-use akort_client::{ClientError, Collection, InterestSpec, v1};
+use akort_client::{ClientError, Collection, InterestSpec, LoadOlder, v1};
 
-use crate::common::target;
+use crate::common::{target, within};
+use crate::events::Events;
 use crate::host::{Ask, CHAT, ENVIRONMENT, Host, THREAD, loaded_in, row, run};
 
 const TREE: &str = "tree";
@@ -311,4 +314,122 @@ async fn a_new_stream_epoch_loads_the_threads_again() {
     assert_eq!(drain(&mut host).await, threads([2, 1]));
     assert!(!host.is_stale(&thread(1)));
     host.store.close();
+}
+
+const DROPPED: &str = "does not continue the messages on screen";
+
+/// The newest 50 of `total` messages were read and left; then `missed` came unseen, and a prefetch is in flight.
+async fn stale_and_prefetching(total: u64, missed: u64) -> (Host, Ask) {
+    let mut host = Host::in_environment(total).await;
+    host.open_chat(CHAT, THREAD, 50).await;
+    host.store.close_interest(CHAT);
+    host.client
+        .push_gap(ENVIRONMENT, "replay_unavailable")
+        .await;
+    let prefetch = host.next_ask().await;
+    host.fill(THREAD, total + 1..=total + missed);
+    assert!(host.is_stale(THREAD));
+    (host, prefetch)
+}
+
+#[tokio::test]
+async fn a_page_that_does_not_meet_an_unpinned_stale_thread_replaces_it() {
+    let (host, prefetch) = stale_and_prefetching(60, 240).await;
+    prefetch.answer_now();
+    host.until_fresh(THREAD).await;
+    assert_eq!(host.loaded(), run(251..=300));
+    host.store.close();
+}
+
+#[tokio::test]
+async fn a_thread_pinned_during_the_prefetch_keeps_its_rows() {
+    let events = Events::default();
+    let _recording = events.record();
+    let (mut host, prefetch) = stale_and_prefetching(60, 240).await;
+    let pin = host.store.pin_thread(THREAD);
+    prefetch.answer_now();
+    assert!(host.is_quiet().await);
+    assert_eq!(host.loaded(), run(11..=60));
+    assert!(host.is_stale(THREAD));
+    assert_eq!(events.only(DROPPED)["thread_id"], THREAD);
+
+    drop(pin);
+    host.store.prefetch_thread(THREAD);
+    host.next_ask().await.answer_now();
+    host.until_fresh(THREAD).await;
+    assert_eq!(host.loaded(), run(251..=300));
+    host.store.close();
+}
+
+#[tokio::test]
+async fn a_thread_opened_during_the_prefetch_waits_for_its_own_page() {
+    let events = Events::default();
+    let _recording = events.record();
+    let (mut host, prefetch) = stale_and_prefetching(60, 240).await;
+    let own = host.ask_chat(CHAT, THREAD, 100).await;
+    prefetch.answer_now();
+    assert!(host.is_quiet().await);
+    assert_eq!(host.loaded(), run(11..=60));
+    assert!(host.is_stale(THREAD));
+    assert_eq!(events.count(DROPPED), 1);
+    own.answer_now();
+    host.live(CHAT).await;
+    assert_eq!(host.loaded(), run(201..=300));
+    assert!(!host.is_stale(THREAD));
+    host.store.close();
+}
+
+#[tokio::test]
+async fn a_thread_paged_back_during_the_prefetch_keeps_its_rows_and_its_load() {
+    let events = Events::default();
+    let _recording = events.record();
+    let (mut host, prefetch) = stale_and_prefetching(60, 240).await;
+    let (load, older) = host.ask_older().await;
+    prefetch.answer_now();
+    assert!(host.is_quiet().await);
+    assert_eq!(host.loaded(), run(11..=60));
+    assert!(host.is_stale(THREAD) && host.older().loading);
+    assert_eq!(events.count(DROPPED), 1);
+    older.answer_now();
+    let outcome = within(load).await.unwrap();
+    assert_eq!(outcome, Ok(LoadOlder::Loaded { rows: 10 }));
+    assert_eq!(host.loaded(), run(1..=60));
+    host.store.close();
+}
+
+#[tokio::test]
+async fn a_page_that_meets_a_pinned_thread_refreshes_it() {
+    let (host, prefetch) = stale_and_prefetching(60, 20).await;
+    let _pin = host.store.pin_thread(THREAD);
+    prefetch.answer_now();
+    host.until_fresh(THREAD).await;
+    assert_eq!(host.loaded(), run(11..=80));
+    host.store.close();
+
+    let (mut host, prefetch) = stale_and_prefetching(60, 20).await;
+    let own = host.ask_chat(CHAT, THREAD, 50).await;
+    prefetch.answer_now();
+    host.until_fresh(THREAD).await;
+    assert_eq!(host.loaded(), run(11..=80));
+    own.answer_now();
+    host.live(CHAT).await;
+    assert_eq!(host.loaded(), run(11..=80));
+    host.store.close();
+}
+
+#[tokio::test]
+async fn a_page_that_meets_a_thread_being_paged_lets_its_load_go_on() {
+    let whole = (40, LoadOlder::NothingOlder);
+    for (total, expected) in [(60, LoadOlder::Loaded { rows: 10 }), whole] {
+        let (mut host, prefetch) = stale_and_prefetching(total, 20).await;
+        let (load, older) = host.ask_older().await;
+        prefetch.answer_now();
+        host.until_fresh(THREAD).await;
+        assert_eq!(host.loaded().last(), Some(&(total + 20)));
+        assert!(host.older().loading, "{total}");
+        older.answer_now();
+        assert_eq!(within(load).await.unwrap(), Ok(expected), "{total}");
+        assert_eq!(host.loaded(), run(1..=total + 20));
+        host.store.close();
+    }
 }

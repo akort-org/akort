@@ -7,6 +7,7 @@ mod helpers;
 mod hot_tail;
 mod older_pages;
 mod pins;
+mod prefetched_pages;
 mod replace;
 mod request_rows;
 mod rows;

@@ -16,7 +16,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use tokio::sync::watch;
 
 use super::history::OlderCall;
-use super::hot_tail::PinnedThreads;
+use super::hot_tail::{PinCounts, PinnedThreads};
 use super::stream::Uplink;
 use super::transcript_tail::whole_thread;
 use super::{State, StoreSnapshot};
@@ -240,7 +240,7 @@ impl StateCell {
                 }
             }
             if is_visible {
-                self.publish(&mut held, operations.len());
+                self.publish(&mut held, operations.len(), self.pins.lock());
             } else {
                 self.intake.lock().waiting.drain(..operations.len());
             }
@@ -250,10 +250,10 @@ impl StateCell {
     }
 
     /// Publishes the view, which holds the `applied` oldest waiting operations; under the state lock revisions only grow.
-    fn publish(&self, held: &mut Held<'_>, applied: usize) {
+    ///
+    /// The pins are held until the snapshot is out: a thread pinned later has lost its rows visibly, one pinned before keeps them.
+    fn publish(&self, held: &mut Held<'_>, applied: usize, pins: MutexGuard<'_, PinCounts>) {
         let state = &mut *held.state;
-        // Held until the snapshot is out: a thread pinned later has lost its rows visibly, one pinned before keeps them.
-        let pins = self.pins.lock();
         state.settle_tails(&pins);
         state.view.revision += 1;
         state.view.interests = Arc::new(state.table.statuses());
@@ -309,7 +309,13 @@ pub(super) struct StateGuard<'a> {
 
 impl StateGuard<'_> {
     pub(super) fn publish(&mut self) {
-        self.after.cell.publish(&mut self.held, 0);
+        let cell = self.after.cell;
+        self.publish_with(cell.pins.lock());
+    }
+
+    /// `publish` for a caller that decided something by the pins and has held them since.
+    pub(super) fn publish_with(&mut self, pins: MutexGuard<'_, PinCounts>) {
+        self.after.cell.publish(&mut self.held, 0, pins);
     }
 
     /// Queues a frame in the order the state produced it; it leaves once the state is unlocked.

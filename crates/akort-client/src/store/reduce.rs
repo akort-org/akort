@@ -104,13 +104,15 @@ impl State {
             .is_some_and(|&latest| latest > generation)
     }
 
+    /// Whether a later-issued refresh of `key` already landed.
+    pub(super) fn is_superseded(&self, key: &str, generation: u64) -> bool {
+        let applied = self.refresh_applied.get(key);
+        applied.is_some_and(|&applied| generation < applied)
+    }
+
     /// Records `generation` for `key` unless a later-issued refresh of that key already landed; returns whether it may apply.
     pub(super) fn accept_generation(&mut self, key: &str, generation: u64) -> bool {
-        if self
-            .refresh_applied
-            .get(key)
-            .is_some_and(|&stored| generation < stored)
-        {
+        if self.is_superseded(key, generation) {
             return false;
         }
         self.refresh_applied.insert(key.to_owned(), generation);

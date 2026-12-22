@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::bounded::rid;
+use super::hot_tail::PinCounts;
 use super::load::scope_of;
 use super::page_reads::{Missed, ThreadChanges};
 use super::state_cell::StateGuard;
@@ -17,6 +18,18 @@ pub(super) struct TranscriptTail {
     thread_id: String,
     rows: Vec<v1::TranscriptItem>,
     page: Option<v1::PageInfo>,
+}
+
+/// Who asked for a newest page, which decides what it may do to the loaded rows.
+#[derive(Clone, Copy)]
+pub(super) enum TailOrigin<'a> {
+    /// An interest in the thread, which buffered every change since it asked.
+    Interest,
+    /// Nobody waits for the page, so rows somebody reads never make way for it.
+    Prefetch {
+        is_broken: bool,
+        pins: &'a PinCounts,
+    },
 }
 
 /// The thread whose window the interest fills; `None` when it lists anything but one whole thread.
@@ -65,15 +78,17 @@ impl TranscriptTail {
 
 impl State {
     pub(super) fn note_transcript_tail(&mut self, tail: TranscriptTail, generation: u64) {
-        self.install_tail(tail, generation, false);
+        self.install_tail(tail, generation, TailOrigin::Interest);
     }
 
     /// Installs the page unless a later-issued load of the thread already did; returns whether it did.
+    ///
+    /// A page that is dropped leaves no trace in the order of loads, so an earlier-issued one can still land.
     pub(super) fn install_tail(
         &mut self,
         tail: TranscriptTail,
         generation: u64,
-        is_broken: bool,
+        origin: TailOrigin<'_>,
     ) -> bool {
         let TranscriptTail {
             thread_id,
@@ -81,12 +96,34 @@ impl State {
             page,
         } = tail;
         self.sync_transcript_epoch();
-        if !self.accept_generation(&format!("transcript_tail:{thread_id}"), generation) {
+        let key = format!("transcript_tail:{thread_id}");
+        if self.is_superseded(&key, generation) {
             tracing::debug!(%thread_id, rows = rows.len(), "newest page of an earlier load dropped");
             return false;
         }
-        self.install_newest_page(&thread_id, rows, page, is_broken);
+        let page = self.admit_newest_page(&thread_id, rows, page);
+        let is_broken = match origin {
+            TailOrigin::Interest => false,
+            TailOrigin::Prefetch { is_broken, pins } => {
+                if self.is_read(pins, &thread_id) && !self.view.continues_window(&thread_id, &page)
+                {
+                    tracing::debug!(%thread_id, "prefetched page does not continue the messages on screen; dropped");
+                    return false;
+                }
+                is_broken
+            }
+        };
+        self.accept_generation(&key, generation);
+        self.place_newest_page(&thread_id, page, is_broken);
         true
+    }
+
+    /// Whether somebody looks at the thread's loaded rows or pages through them.
+    fn is_read(&self, pins: &PinCounts, thread_id: &str) -> bool {
+        let window = self.view.transcript.thread(thread_id);
+        window.is_some_and(|window| {
+            !window.is_empty() && (window.older().loading || self.is_pinned(pins, thread_id))
+        })
     }
 
     /// Whether the read lost changes that nothing else delivers: an interest in the thread buffers its own.
@@ -101,8 +138,6 @@ impl State {
     }
 
     /// Returns how many rows came in before those loaded; all of them when the page replaced the window.
-    ///
-    /// The window of a broken read stays stale, because messages after the page may be missing.
     pub(super) fn install_newest_page(
         &mut self,
         thread_id: &str,
@@ -110,9 +145,24 @@ impl State {
         info: Option<v1::PageInfo>,
         is_broken: bool,
     ) -> usize {
+        let page = self.admit_newest_page(thread_id, rows, info);
+        self.place_newest_page(thread_id, page, is_broken)
+    }
+
+    fn admit_newest_page(
+        &mut self,
+        thread_id: &str,
+        rows: Vec<v1::TranscriptItem>,
+        info: Option<v1::PageInfo>,
+    ) -> Page {
+        let changes = self.page_reads.changes(thread_id);
+        self.view.admit_page(thread_id, rows, info, changes)
+    }
+
+    /// The window of a broken read stays stale, because messages after the page may be missing.
+    fn place_newest_page(&mut self, thread_id: &str, page: Page, is_broken: bool) -> usize {
         let generation = self.begin_refresh();
         let changes = self.page_reads.changes(thread_id);
-        let page = self.view.admit_page(thread_id, rows, info, changes);
         self.view
             .install_newest_page(thread_id, page, changes, generation, is_broken)
     }
@@ -157,6 +207,12 @@ impl StateGuard<'_> {
 }
 
 impl StoreSnapshot {
+    /// Whether the page overlaps or touches the loaded rows, and both are of one stream epoch.
+    fn continues_window(&self, thread_id: &str, page: &Page) -> bool {
+        let window = self.transcript.thread(thread_id);
+        !self.is_outdated(thread_id) && window.is_none_or(|window| window.meets(page))
+    }
+
     /// Merges the page into the window it meets, or starts the window over: a window never keeps a gap.
     ///
     /// The first page of a stream epoch always starts it over.
