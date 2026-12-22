@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use super::{State, scope_of};
+use super::State;
+use super::load::scope_of;
 use crate::sync::InterestSpec;
 use crate::v1;
 

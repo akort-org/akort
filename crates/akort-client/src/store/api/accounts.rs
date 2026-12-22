@@ -1,0 +1,262 @@
+use std::sync::Arc;
+
+use crate::client::{Rpc, get_model_approval_policy_request, list_account_sources_request};
+use crate::command::Command;
+use crate::store::bounded::{BoundedRow, check_row, rid, rrev, upsert};
+use crate::store::listing::{ListReport, ListSource, MAX_LIST_PAGES, collect_pages};
+use crate::store::{AkortStore, PagedList};
+use crate::{staging, v1};
+
+impl AkortStore {
+    pub fn connect_account(
+        &self,
+        harness_key: &str,
+        account_id: &str,
+        pool_key: Option<&str>,
+    ) -> Rpc<v1::Receipt> {
+        let target = v1::Target {
+            entity_id: pool_key.map(str::to_owned),
+            ..self.target()
+        };
+        let request = v1::ConnectAccountRequest {
+            meta: self.meta(target, 0),
+            host_profile_ref: Some(v1::Ref {
+                kind: harness_key.to_owned(),
+                id: account_id.to_owned(),
+                revision: 0,
+                environment_id: self.inner.scope.environment_id.clone(),
+            }),
+        };
+        self.submit(Command::ConnectAccount(request))
+    }
+
+    pub fn set_account_status(
+        &self,
+        harness_id: &str,
+        account_id: &str,
+        status: v1::AccountLifecycleStatus,
+        drain_policy: v1::AccountDrainPolicy,
+    ) -> Rpc<v1::Receipt> {
+        self.submit(Command::SetAccountStatus(v1::SetAccountStatusRequest {
+            harness_id: harness_id.to_owned(),
+            account_id: account_id.to_owned(),
+            status: Some(status as i32),
+            drain_policy: Some(drain_policy as i32),
+            idempotency_key: String::new(),
+        }))
+    }
+
+    /// Stages the ordered chain and stores the policy; the reducer never chooses an account.
+    pub fn set_fallback_policy(
+        &self,
+        policy: v1::FallbackPolicy,
+        entries: Vec<v1::FallbackEntry>,
+    ) -> Rpc<v1::Receipt> {
+        let store = self.clone();
+        Box::pin(async move {
+            let revision = policy.r#ref.as_ref().map_or(0, |r| r.revision);
+            let entries_ref = if entries.is_empty() {
+                None
+            } else {
+                Some(
+                    store
+                        .stage(
+                            v1::StagePurpose::FallbackChain,
+                            staging::encode_rows(&entries),
+                        )
+                        .await?,
+                )
+            };
+            let request = v1::SetFallbackPolicyRequest {
+                meta: store.meta(store.target(), revision),
+                policy: Some(policy),
+                entries_ref,
+            };
+            store.submit(Command::SetFallbackPolicy(request)).await
+        })
+    }
+
+    pub fn refresh_account_sources(&self) -> Rpc<PagedList<v1::AccountSource>> {
+        self.list_account_sources_page(None)
+    }
+
+    pub fn refresh_harnesses(&self) -> Rpc<PagedList<v1::Harness>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(MAX_LIST_PAGES, usize::MAX, None, |token, size| {
+                let call = client.list_harnesses(v1::ListHarnessesRequest {
+                    window: Some(window(token, size)),
+                });
+                async move { call.await.map(|r| (r.rows, r.page)) }
+            })
+            .await?;
+            let mut state = inner.state.lock();
+            if state.accept_generation("harnesses", generation) {
+                let replace = listed.complete && !state.has_newer_scoped("harnesses", generation);
+                if replace {
+                    Arc::make_mut(&mut state.view.harnesses).clear();
+                }
+                for harness in &listed.rows {
+                    let id = if rid(&harness.r#ref).is_empty() {
+                        harness.harness_key.clone()
+                    } else {
+                        rid(&harness.r#ref).to_owned()
+                    };
+                    let rev = rrev(&harness.r#ref);
+                    upsert(&mut state.view.harnesses, &id, rev, harness.clone(), |x| {
+                        rrev(&x.r#ref)
+                    });
+                }
+                let report = ListReport::new("harnesses", &listed);
+                state.note_list(report, ListSource::refresh(generation));
+                inner.publish(&mut state);
+            }
+            Ok(listed)
+        })
+    }
+
+    pub fn refresh_account_sources_from(
+        &self,
+        page_token: &str,
+    ) -> Rpc<PagedList<v1::AccountSource>> {
+        self.list_account_sources_page(Some(page_token.to_owned()))
+    }
+
+    fn list_account_sources_page(
+        &self,
+        start: Option<String>,
+    ) -> Rpc<PagedList<v1::AccountSource>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(
+                MAX_LIST_PAGES,
+                v1::AccountSource::MAX_ROWS,
+                start.as_deref(),
+                |token, size| {
+                    let call = client
+                        .list_account_sources(list_account_sources_request(window(token, size)));
+                    async move { call.await.map(|r| (r.rows, r.page)) }
+                },
+            )
+            .await?;
+            Ok(inner.install_listed(
+                "account_sources",
+                generation,
+                |v| &mut v.account_sources,
+                listed,
+                start.is_none(),
+            ))
+        })
+    }
+
+    pub fn model_approval_policy(
+        &self,
+        role_key: &str,
+        model_key: &str,
+    ) -> Rpc<v1::ModelApprovalPolicy> {
+        let inner = self.inner.clone();
+        let request = get_model_approval_policy_request(self.target(), role_key, model_key);
+        let key = format!("model_policy:{role_key}/{model_key}");
+        Box::pin(async move {
+            let request = request?;
+            let generation = inner.state.lock().begin_refresh();
+            let policy = inner.client.get_model_approval_policy(request).await?;
+            inner.reduce_fresh(&key, generation, check_row(&policy), |view| {
+                view.apply_model_approval_policy(policy.clone())
+            })?;
+            Ok(policy)
+        })
+    }
+
+    /// Reads every fallback policy again; a late older reply never replaces a newer revision.
+    pub fn refresh_policies(&self) -> Rpc<PagedList<v1::FallbackPolicy>> {
+        let inner = self.inner.clone();
+        let window = self.list_window();
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let client = inner.client.clone();
+            let listed = collect_pages(MAX_LIST_PAGES, usize::MAX, None, |token, size| {
+                let call = client.list_policies(v1::ListPoliciesRequest {
+                    window: Some(window(token, size)),
+                });
+                async move { call.await.map(|r| (r.rows, r.page)) }
+            })
+            .await?;
+            let mut state = inner.state.lock();
+            for policy in &listed.rows {
+                let (id, rev) = (rid(&policy.r#ref).to_owned(), rrev(&policy.r#ref));
+                upsert(&mut state.view.policies, &id, rev, policy.clone(), |x| {
+                    rrev(&x.r#ref)
+                });
+            }
+            let report = ListReport::new("policies", &listed);
+            state.note_list(report, ListSource::refresh(generation));
+            inner.publish(&mut state);
+            Ok(listed)
+        })
+    }
+
+    pub fn add_account_source(&self, source: v1::AccountSource) -> Rpc<v1::Receipt> {
+        self.add_account_source_with_import(source, None)
+    }
+
+    pub fn add_account_source_with_import(
+        &self,
+        source: v1::AccountSource,
+        import_source_path: Option<String>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::add_account_source_with_import(
+            self.meta(self.target(), 0),
+            source,
+            import_source_path,
+        ))
+    }
+
+    pub fn update_account_source(&self, source: v1::AccountSource) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::update_account_source(
+            self.meta(self.target(), 0),
+            source,
+        ))
+    }
+
+    pub fn remove_account_source(&self, source_id: &str) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::remove_account_source(
+            self.meta(self.target(), 0),
+            source_id,
+        ))
+    }
+
+    pub fn reorder_account_sources(
+        &self,
+        harness_key: &str,
+        source_ids: Vec<String>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::reorder_account_sources(
+            self.meta(self.target(), 0),
+            harness_key,
+            source_ids,
+        ))
+    }
+
+    pub fn launch_local_account_login(
+        &self,
+        source_id: &str,
+        provider_key: &str,
+        login_profile: Option<String>,
+        callback_uri: Option<String>,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::launch_local_account_login(
+            self.meta(self.target(), 0),
+            source_id,
+            provider_key,
+            login_profile,
+            callback_uri,
+        ))
+    }
+}
