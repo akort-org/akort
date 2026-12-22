@@ -46,8 +46,12 @@ impl DepFacts {
         let dep = &self.dep;
         self.bumps.is_empty()
             && dep.proof.as_ref().is_some_and(|proof| {
-                let finished = dep.final_sha.as_ref();
-                proof.tip == tip && finished.is_none_or(|sha| *sha == proof.upstream_sha)
+                let proven = Some(&proof.upstream_sha);
+                let owed = match &dep.final_sha {
+                    Some(_) => proven == dep.final_sha.as_ref(),
+                    None => proven == Some(&dep.base_sha) || proven == self.current_mark.as_ref(),
+                };
+                proof.tip == tip && owed
             })
             && match dep.final_sha {
                 Some(_) => dep.state.settled(),

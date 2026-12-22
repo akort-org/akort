@@ -135,6 +135,19 @@ async fn an_unfinished_upstream_needs_its_base_or_its_mark() {
     assert_eq!(outcome.plan.updates[0].proof, None);
 }
 
+#[test]
+fn a_proof_of_a_superseded_mark_leaves_an_unfinished_upstream_owed() {
+    let [c1, marked, remarked, tip] = ["1", "2", "3", "4"].map(|digit| digit.repeat(40));
+    let mut unfinished = dep("p", &c1, None);
+    unfinished.dep.proof = proof(&marked, &tip);
+    unfinished.current_mark = Some(marked);
+    assert!(unfinished.fulfilled_at(&tip));
+    unfinished.current_mark = Some(remarked);
+    assert!(!unfinished.fulfilled_at(&tip));
+    unfinished.dep.proof = proof(&c1, &tip);
+    assert!(unfinished.fulfilled_at(&tip), "C1 is what it launched on");
+}
+
 #[tokio::test]
 async fn one_blocked_dep_holds_back_a_clean_merge() {
     let case = Pending::new();

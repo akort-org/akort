@@ -79,18 +79,19 @@ async fn an_overtaken_call_is_answered_with_a_note() {
     let f1 = world.commit(P, &[(P_FILE, "one\nfinal\nthree\n")]);
     world.finish(P, &f1).await;
     let queued = world.reconcile_rows("1");
-    let start_worker_once_queued = async {
-        let waiting = async {
-            while world.reconcile_rows("1") == queued {
-                tokio::task::yield_now().await;
-            }
-        };
-        within(waiting).await;
-        spawn_reconcile_worker(world.daemon.clone())
+    let is_queued = async {
+        while world.reconcile_rows("1") == queued {
+            tokio::task::yield_now().await;
+        }
     };
     let request_id = rid();
-    let call = reconcile_upstream(&world, &request_id);
-    let (answer, worker) = tokio::join!(call, start_worker_once_queued);
+    let mut call = std::pin::pin!(reconcile_upstream(&world, &request_id));
+    tokio::select! {
+        answer = &mut call => panic!("answered without a worker: {answer}"),
+        () = within(is_queued) => {}
+    }
+    let worker = spawn_reconcile_worker(world.daemon.clone());
+    let answer = call.await;
 
     assert_eq!(answer["reconcile"], "reconciled", "{answer}");
     let moved_to = world.clean_tip(N);

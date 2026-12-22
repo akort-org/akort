@@ -364,6 +364,32 @@ async fn evidence_against_a_withdrawn_mark_does_not_survive_the_settle() {
 }
 
 #[tokio::test]
+async fn an_attempt_claimed_before_the_settle_cannot_bring_its_evidence_back() {
+    let lane = rewound().await;
+    lane.git(&["rebase", "-q", "--onto", &lane.f1, &lane.c1]);
+    let restored = [("p.txt", "p\n"), (".gitignore", "*.log\n")];
+    lane.repo.commit(&lane.tree, &restored);
+    assert_eq!(lane.ask_verify(None, &["n.txt"]).await, None);
+    let config = VerifyConfig::default();
+    let claimed = verify::run_one(&lane.daemon, &config, verify::StopAt::ManifestDurable);
+    let passed = within(claimed).await.expect("run").expect("an attempt");
+    assert!(passed.passed, "{:?}", passed.reason);
+    lane.tx(|tx| {
+        hooks::enqueue(tx, N, None);
+        Ok(())
+    })
+    .await;
+    lane.drain().await;
+    lane.assert_settled_without_baseline(&[P]);
+
+    let late = verify::sweep_orphans(&lane.daemon, &config, lane.daemon.now());
+    within(late)
+        .await
+        .expect("the claimed attempt settles late");
+    assert_eq!(lane.attested(), None);
+}
+
+#[tokio::test]
 async fn evidence_against_c1_does_not_survive_an_upstream_merged_by_hand() {
     let lane = Lane::disjoint().await;
     lane.git(&["merge", "-q", "--no-edit", &lane.f1]);

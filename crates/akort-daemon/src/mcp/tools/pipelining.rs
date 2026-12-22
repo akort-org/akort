@@ -94,8 +94,16 @@ async fn reconcile_within(
     } else {
         payload["pipelining"]["reconcile_state"].clone()
     };
-    if !running && let Some(note) = intent_note(daemon, &intent.id).await? {
-        payload["note"] = json!(note);
+    if !running {
+        match intent_note(daemon, &intent.id).await {
+            Ok(None) => {}
+            Ok(Some(note)) => payload["note"] = json!(note),
+            Err(status) => {
+                tracing::warn!(node = %node_id, intent = %intent.id, error = %status,
+                    "the reconcile finished, but its note cannot be read");
+                payload["note_error"] = json!(status.message());
+            }
+        }
     }
     if running {
         // A replay is recognized by the whole request, so nothing the caller sent may be dropped.
