@@ -7,6 +7,7 @@ pub mod details;
 pub mod docs;
 pub mod environments;
 pub mod grid;
+pub mod home;
 pub mod import_wizard;
 pub mod needs_you;
 pub mod onboarding;

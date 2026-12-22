@@ -1293,8 +1293,8 @@ impl CapLevel {
 
     const fn color(self) -> Token {
         match self {
-            Self::Full => Token(0x72E0B0),
-            Self::Partial => Token(0xFFCA6A),
+            Self::Full => theme::RUNNING_DOT,
+            Self::Partial => theme::NEEDS_YOU_DOT,
             Self::None => theme::DISABLED,
             Self::Unverified => theme::TERTIARY,
         }
@@ -1302,8 +1302,8 @@ impl CapLevel {
 
     const fn cell_color(self, selected: bool) -> Token {
         match (self, selected) {
-            (Self::Full, _) => Token(0x72E0B0),
-            (Self::Partial, _) => Token(0xFFCA6A),
+            (Self::Full, _) => theme::RUNNING_DOT,
+            (Self::Partial, _) => theme::NEEDS_YOU_DOT,
             (Self::None | Self::Unverified, true) => theme::INK,
             (Self::None, false) => theme::DISABLED,
             (Self::Unverified, false) => theme::TERTIARY,
@@ -1744,7 +1744,7 @@ fn render_master_list(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(div().size(px(6.0)).rounded_full().bg(Token(0x72E0B0)))
+                    .child(div().size(px(6.0)).rounded_full().bg(theme::RUNNING_DOT))
                     .child(
                         components::text(
                             theme::size::CHROME + bump,
@@ -2376,17 +2376,17 @@ fn render_add_source_panel(
                 .rounded(px(6.0))
                 .bg(theme::STATUS_POSITIVE)
                 .border_1()
-                .border_color(Token(0x72E0B0))
+                .border_color(theme::RUNNING_DOT)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(components::icon("shield-check", 13.0, Token(0x72E0B0)))
+                        .child(components::icon("shield-check", 13.0, theme::RUNNING_DOT))
                         .child(components::text(
                             theme::size::CHROME_SMALL + bump,
-                            Token(0x72E0B0),
+                            theme::RUNNING_DOT,
                             message,
                         )),
                 );
@@ -2555,9 +2555,9 @@ fn quota_bar_cell(label: &'static str, model: Option<&QuotaBarModel>, bump: f32)
         let fill = if model.used_fraction >= 0.95 {
             theme::DANGER
         } else if model.used_fraction >= 0.6 {
-            Token(0xFFCA6A)
+            theme::NEEDS_YOU_DOT
         } else {
-            Token(0x72E0B0)
+            theme::RUNNING_DOT
         };
         cell = cell
             .child(
@@ -2756,7 +2756,7 @@ fn render_unified_account_sources(
                     .border_color(theme::HAIRLINE)
                     .child(components::text(
                         theme::size::CHROME_SMALL + bump,
-                        Token(0x72E0B0),
+                        theme::RUNNING_DOT,
                         format!(
                             "CLI login launched for {target_label} ({session_id}). Complete sign-in in your CLI/browser; the account updates once verified by daemon."
                         ),
@@ -2861,7 +2861,7 @@ fn render_unified_account_sources(
             .child(components::text(
                 theme::size::TRAY_LABEL + bump,
                 if row.enabled {
-                    Token(0x72E0B0)
+                    theme::RUNNING_DOT
                 } else {
                     theme::DANGER
                 },
@@ -2870,7 +2870,7 @@ fn render_unified_account_sources(
         if row.in_cooldown {
             status_badge = status_badge.bg(theme::STATUS_WARN).child(components::text(
                 theme::size::TRAY_LABEL + bump,
-                Token(0xFFCA6A),
+                theme::NEEDS_YOU_DOT,
                 row.cooldown_label
                     .clone()
                     .unwrap_or_else(|| "Cooldown".to_owned()),
@@ -3168,16 +3168,18 @@ fn lifecycle_badge(
     bump: f32,
 ) -> Div {
     let (label, fill, text) = match status {
-        v1::AccountLifecycleStatus::AccountStatusActive => {
-            ("Active".to_owned(), theme::STATUS_POSITIVE, Token(0x72E0B0))
-        }
+        v1::AccountLifecycleStatus::AccountStatusActive => (
+            "Active".to_owned(),
+            theme::STATUS_POSITIVE,
+            theme::RUNNING_DOT,
+        ),
         v1::AccountLifecycleStatus::AccountStatusDraining => {
             ("Draining".to_owned(), theme::STATUS_WARN, theme::RECONNECT)
         }
         v1::AccountLifecycleStatus::AccountStatusCooldown => (
             format!("Cooldown {resets_str}"),
             theme::STATUS_WARN,
-            Token(0xFFCA6A),
+            theme::NEEDS_YOU_DOT,
         ),
         v1::AccountLifecycleStatus::AccountStatusDisabled => {
             ("Disabled".to_owned(), theme::RAISED, theme::MUTED)
@@ -3529,9 +3531,9 @@ fn render_pools(
             let bar_fill = if pct >= 0.95 {
                 theme::DANGER
             } else if pct >= 0.6 {
-                Token(0xFFCA6A)
+                theme::NEEDS_YOU_DOT
             } else {
-                Token(0x72E0B0)
+                theme::RUNNING_DOT
             };
             div()
                 .flex_1()
@@ -3968,7 +3970,7 @@ fn render_pools(
                     .gap(px(8.0))
                     .child(components::mono(
                         theme::size::MONO_COUNTER + bump,
-                        Token(0x72E0B0),
+                        theme::RUNNING_DOT,
                         cache,
                     ));
             if can_switch_back {
@@ -4099,7 +4101,7 @@ fn render_pools(
                         .min_w_0()
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
-                            Token(0xFFCA6A),
+                            theme::NEEDS_YOU_DOT,
                             format!("{} {}", entry.timestamp_label, entry.kind_label),
                         ))
                         .child(
@@ -4882,7 +4884,7 @@ fn render_registry(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 )
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
-                    Token(0x72E0B0),
+                    theme::RUNNING_DOT,
                     "OpenAI /v1 · Anthropic /v1/messages",
                 )),
         )
@@ -5769,9 +5771,9 @@ fn render_roles(
                     if pct >= 95 {
                         theme::DANGER
                     } else if pct >= 60 {
-                        Token(0xFFCA6A)
+                        theme::NEEDS_YOU_DOT
                     } else {
-                        Token(0x72E0B0)
+                        theme::RUNNING_DOT
                     }
                 });
             div()
@@ -6173,7 +6175,7 @@ fn render_roles(
                                 .bg(theme::STATUS_POSITIVE)
                                 .child(components::mono(
                                     theme::size::MONO_COUNTER + bump,
-                                    Token(0x72E0B0),
+                                    theme::RUNNING_DOT,
                                     "+2 / −1 vs Global",
                                 )),
                         ),
@@ -6638,7 +6640,7 @@ fn render_delegation_efficiency_card(eff: &DelegationEfficiency, bump: f32) -> g
                         ))
                         .child(components::mono(
                             theme::size::CHROME + bump,
-                            Token(0x72E0B0),
+                            theme::RUNNING_DOT,
                             counterfactual_line,
                         )),
                 )
@@ -6689,7 +6691,7 @@ fn render_delegation_efficiency_card(eff: &DelegationEfficiency, bump: f32) -> g
         .child(components::mono(
             theme::size::MONO_COUNTER + bump,
             if eff.resolved_spec_decisions > 0 && eff.open_spec_decisions == 0 {
-                Token(0x72E0B0)
+                theme::RUNNING_DOT
             } else {
                 theme::BODY
             },
@@ -6729,7 +6731,7 @@ fn render_delegation_efficiency_card(eff: &DelegationEfficiency, bump: f32) -> g
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             if eff.planned_reviewed_count > 0 {
-                                Token(0x72E0B0)
+                                theme::RUNNING_DOT
                             } else {
                                 theme::MUTED
                             },
@@ -6809,9 +6811,9 @@ impl UsageBreakdown {
             }
         };
         [
-            ("Cache read", Token(0x72E0B0), self.cache_read),
-            ("Cache write 5m", Token(0xFFCA6A), self.cache_write_5m),
-            ("Cache write 1h", Token(0xE08A4B), self.cache_write_1h),
+            ("Cache read", theme::RUNNING_DOT, self.cache_read),
+            ("Cache write 5m", theme::NEEDS_YOU_DOT, self.cache_write_5m),
+            ("Cache write 1h", theme::RECONNECT, self.cache_write_1h),
             ("Uncached", theme::PRIMARY, self.uncached),
             ("Output", theme::ACCENT, self.output),
         ]
@@ -7671,7 +7673,7 @@ fn render_usage(
         }
         None => vec![
             (
-                Token(0x72E0B0),
+                theme::RUNNING_DOT,
                 cached_frac,
                 format!("Cached {cached_pct}% ({})", format_tokens(cached_tokens)),
             ),
@@ -7730,7 +7732,7 @@ fn render_usage(
                 ))
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
-                    Token(0xFFCA6A),
+                    theme::NEEDS_YOU_DOT,
                     handoff_note,
                 )),
         )
@@ -8148,7 +8150,7 @@ fn render_mcp(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSessi
                                 .child(components::mono(
                                     theme::size::MONO_COUNTER + bump,
                                     match server.state_label {
-                                        "Enabled" => Token(0x72E0B0),
+                                        "Enabled" => theme::RUNNING_DOT,
                                         "Error" => theme::DANGER,
                                         _ => theme::DISABLED,
                                     },

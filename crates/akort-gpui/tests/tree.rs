@@ -419,16 +419,16 @@ fn viewport_culling_margin_and_crossing_edges() {
     );
 
     let live_style = edge_style(AgentState::NeedsYou, false);
-    assert_eq!(live_style.color.hex(), 0xAD8DFD);
+    assert_eq!(live_style.color.hex(), 0xA78BFA);
     assert_eq!(live_style.width, 2.0);
     let run_style = edge_style(AgentState::Running, false);
-    assert_eq!(run_style.color.hex(), 0x72E0B0);
+    assert_eq!(run_style.color.hex(), 0x6EE7B7);
     assert_eq!(run_style.width, 1.5);
     let done_style = edge_style(AgentState::Done, false);
-    assert_eq!(done_style.color.hex(), 0xA9BBCF);
+    assert_eq!(done_style.color.hex(), 0x94A3B8);
     assert_eq!(done_style.width, 1.5);
     let idle_style = edge_style(AgentState::Waiting, false);
-    assert_eq!(idle_style.color.hex(), 0x747682);
+    assert_eq!(idle_style.color.hex(), 0x6E7890);
     assert_eq!(idle_style.width, 2.0);
 }
 

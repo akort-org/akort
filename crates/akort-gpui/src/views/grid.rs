@@ -336,11 +336,13 @@ fn pin_to_grid_preserving_main_surface(
         let prev_tab = session.active_tab;
         let prev_prev_tab = session.previous_tab;
         let prev_inline = session.inline_agent.clone();
+        let prev_collapsed = session.panel_collapsed;
         let _ = session.pin_to_grid(agent_id, cx);
         session.selected_agent_id = prev_selected;
         session.active_tab = prev_tab;
         session.previous_tab = prev_prev_tab;
         session.inline_agent = prev_inline;
+        session.panel_collapsed = prev_collapsed;
         cx.notify();
     } else {
         let _ = session.pin_to_grid(agent_id, cx);

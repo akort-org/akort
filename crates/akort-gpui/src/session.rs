@@ -16,6 +16,7 @@ use gpui::{
 
 mod agent;
 mod chat_ux;
+mod home;
 mod projects;
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
@@ -158,6 +159,7 @@ pub enum WorkspaceImportOp {
 /// Management surfaces replace Coordinator + panel with a master list and detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ManagementView {
+    Home,
     Routing(RoutingTab),
     Environments(EnvTab),
     Onboarding(OnboardingStep),
@@ -385,7 +387,7 @@ pub enum WindowSlot {
 }
 
 /// Every view stem the capture harness accepts, matching board numbers without `-dark`.
-pub const VIEW_STEMS: [&str; 40] = [
+pub const VIEW_STEMS: [&str; 47] = [
     "101-focused",
     "102-veteran",
     "103-grid",
@@ -426,6 +428,13 @@ pub const VIEW_STEMS: [&str; 40] = [
     "w2-onboarding-project",
     "w2-onboarding-stages",
     "w2-onboarding-launch",
+    "w2-home",
+    "w2-home-zero",
+    "w2-thread-focus",
+    "w2-settings",
+    "w2-schedules",
+    "w2-docs",
+    "w2-inspector",
 ];
 
 const TOAST_INFO_MS: u64 = 3_500;
@@ -450,6 +459,8 @@ pub struct DesktopSession {
 
     pub dev_mode: bool,
     pub sidebar_collapsed: bool,
+    pub panel_collapsed: bool,
+    threadless_tab_open: bool,
     pub active_mission_id: String,
     pub active_tab: PanelTab,
     pub previous_tab: PanelTab,
@@ -499,6 +510,8 @@ pub struct DesktopSession {
     toast_timer_gen: HashMap<u64, u64>,
     pub capture_hover_agent: Option<String>,
     pub capture_menu_agent: Option<String>,
+    pub capture_home_zero: bool,
+    pub capture_design_inspector: bool,
     pub pinned_grid_ids: Vec<String>,
     pub selected_pr_id: String,
     pub pr_diff_open: bool,
@@ -621,6 +634,8 @@ impl DesktopSession {
             backend_label: backend_label.into(),
             dev_mode,
             sidebar_collapsed: false,
+            panel_collapsed: false,
+            threadless_tab_open: false,
             active_mission_id,
             active_tab: PanelTab::Tree,
             previous_tab: PanelTab::Tree,
@@ -670,6 +685,8 @@ impl DesktopSession {
             toast_timer_gen: HashMap::new(),
             capture_hover_agent: None,
             capture_menu_agent: None,
+            capture_home_zero: false,
+            capture_design_inspector: false,
             pinned_grid_ids,
             selected_pr_id,
             pr_diff_open: false,
@@ -965,7 +982,7 @@ impl DesktopSession {
             .map(|id| self.mission_id_for_agent(id));
         agent::resolve_active_popout_key(
             self.settings_open,
-            self.active_management.is_some(),
+            self.visible_management().is_some(),
             self.inline_agent.as_ref(),
             self.active_tab,
             &self.active_mission_id,
@@ -994,6 +1011,7 @@ impl DesktopSession {
         }
         self.active_management = None;
         self.settings_open = false;
+        self.panel_collapsed = false;
         self.drawer_open = false;
         self.clear_main_window_context_menu();
         self.command_palette_open = false;
@@ -1036,6 +1054,7 @@ impl DesktopSession {
     pub fn back_to_tree(&mut self, cx: &mut Context<Self>) {
         self.release_inline_agent();
         self.active_tab = PanelTab::Tree;
+        self.threadless_tab_open = false;
         self.active_management = None;
         self.settings_open = false;
         self.clear_main_window_context_menu();
@@ -1068,6 +1087,7 @@ impl DesktopSession {
         if self.settings_open != open {
             self.settings_open = open;
             if open {
+                self.threadless_tab_open = false;
                 self.drawer_open = false;
                 self.clear_main_window_context_menu();
                 self.command_palette_open = false;
@@ -1265,6 +1285,7 @@ impl DesktopSession {
     }
 
     pub fn request_reveal_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        self.panel_collapsed = false;
         self.pending_reveal_agent = Some(agent_id);
         cx.notify();
     }
@@ -1449,6 +1470,8 @@ impl DesktopSession {
             self.previous_tab = self.active_tab;
             self.active_tab = tab;
         }
+        self.threadless_tab_open = tab != PanelTab::Tree && self.active_mission().is_none();
+        self.panel_collapsed = false;
         self.active_management = None;
         self.settings_open = false;
         self.drawer_open = false;
@@ -1466,6 +1489,7 @@ impl DesktopSession {
         let seq = self.mission_switch_seq;
         self.release_inline_agent();
         self.active_mission_id = mission_id.clone();
+        self.threadless_tab_open = false;
         self.active_management = None;
         self.settings_open = false;
         self.drawer_open = false;
@@ -1568,6 +1592,7 @@ impl DesktopSession {
             self.fresh_onboarding_dismissed = true;
         }
         self.active_management = view;
+        self.threadless_tab_open = false;
         if view.is_some() {
             self.settings_open = false;
             self.drawer_open = false;
@@ -3291,6 +3316,7 @@ impl DesktopSession {
         self.backend_queued_handoffs.clear();
         self.capture_hover_agent = None;
         self.capture_menu_agent = None;
+        self.reset_page_state();
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.reset_palette_search_state();
@@ -3444,7 +3470,7 @@ impl DesktopSession {
                 self.active_mission_id.clear();
                 management = Some(Onboarding(OnboardingStep::Launch));
             }
-            _ => {}
+            _ => (tab, management) = self.apply_page_stem(view_stem),
         }
         self.previous_tab = PanelTab::Tree;
         self.active_tab = tab;
@@ -5988,7 +6014,7 @@ mod tests {
             "akort://mission/mission-live-courier/agent/agent-map-view/thread/thread-map-view"
         );
         assert_eq!(AgentAction::ALL.len(), 10);
-        assert_eq!(VIEW_STEMS.len(), 40);
+        assert_eq!(VIEW_STEMS.len(), 47);
         assert!(VIEW_STEMS.contains(&"imports"));
         assert!(VIEW_STEMS.contains(&"131-inline-agent-chat"));
         assert!(VIEW_STEMS.contains(&"102-veteran"));

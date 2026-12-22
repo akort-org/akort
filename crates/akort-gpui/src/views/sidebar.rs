@@ -338,9 +338,7 @@ fn render_mission_row(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let active = id == session.active_mission_id
-        && session.active_management.is_none()
-        && !session.settings_open;
+    let active = id == session.active_mission_id && !session.full_page_open();
     let summary = mission_status_summary(session, &id, env_id);
     let mut row = div()
         .id(SharedString::from(format!("rail-mission-{id}")))
@@ -751,7 +749,7 @@ pub(crate) fn render_folded_project_tiles(
     cx: &mut Context<DesktopSession>,
 ) -> Vec<AnyElement> {
     cx.default_global::<FaviconCache>().begin_render_pass();
-    let active_mgmt = session.active_management;
+    let full_page_open = session.full_page_open();
     let active_project = session
         .active_mission()
         .map(|m| m.project_id.as_str())
@@ -783,9 +781,7 @@ pub(crate) fn render_folded_project_tiles(
         .active
         .into_iter()
         .map(|group| {
-            let active = active_project == Some(group.id.as_str())
-                && active_mgmt.is_none()
-                && !session.settings_open;
+            let active = active_project == Some(group.id.as_str()) && !full_page_open;
             let favicon = resolve_project_favicon(&group, session, cx);
             let icon_tile =
                 render_project_icon(&group.name, group.settings.as_ref(), favicon, 36.0);

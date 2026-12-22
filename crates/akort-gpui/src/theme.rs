@@ -1,4 +1,4 @@
-//! Semantic OLED tokens, typography and the seven agent-state signals from `04-frontend-gpui.md`.
+//! Semantic softened-OLED tokens, typography and the seven agent-state signals from `04-frontend-gpui.md`.
 
 use std::borrow::Cow;
 
@@ -55,54 +55,66 @@ impl From<Token> for Background {
 }
 
 // Seven exhaustive elevations, L0..L6.
-pub const BG: Token = Token(0x000000);
-pub const NAV: Token = Token(0x0A0A0B);
-pub const PANEL: Token = Token(0x121214);
+pub const BG: Token = Token(0x09090B);
+pub const NAV: Token = Token(0x0D0E12);
+pub const PANEL: Token = Token(0x13151B);
 pub const COMPOSER: Token = PANEL;
-pub const RAISED: Token = Token(0x18181B);
-pub const TRAY: Token = Token(0x1C1D21);
-pub const MENU: Token = Token(0x1F2024);
-pub const PALETTE: Token = Token(0x232428);
-pub const SURFACE_ACTIVE: Token = Token(0x28292F);
+pub const RAISED: Token = Token(0x181B23);
+pub const TRAY: Token = Token(0x1B1F29);
+pub const MENU: Token = Token(0x1E222D);
+pub const PALETTE: Token = Token(0x222735);
+pub const SURFACE_ACTIVE: Token = Token(0x252B3B);
 pub const ELEVATIONS: [Token; 7] = [BG, NAV, PANEL, RAISED, TRAY, MENU, PALETTE];
-pub const TILE: Token = Token(0x161619);
-pub const DOTS: Token = Token(0x0D0D0F);
+pub const TILE: Token = Token(0x181B23);
+pub const DOTS: Token = Token(0x12141B);
 
-pub const HAIRLINE: Token = Token(0x19191A);
-pub const LINE: Token = Token(0x262629);
-pub const CARD_EDGE: Token = Token(0x2A2A2C);
-pub const HOVER_EDGE: Token = Token(0x3D3D3F);
-pub const TRACK: Token = Token(0x2A2A2C);
-pub const EDGE: Token = Token(0x45454F);
-pub const INPUT_EDGE: Token = Token(0x666770);
-pub const EDGE_IDLE: Token = Token(0x747682);
-pub const PATH: Token = Token(0x7A7B8A);
-pub const LIP: Token = Token(0x36373B);
-pub const HIGHLIGHT: Token = Token(0x303136);
+pub const HAIRLINE: Token = Token(0x1B1E28);
+pub const LINE: Token = Token(0x232836);
+pub const CARD_EDGE: Token = Token(0x282E3D);
+pub const HOVER_EDGE: Token = Token(0x32394B);
+pub const TRACK: Token = Token(0x232836);
+pub const EDGE: Token = Token(0x3D465B);
+pub const INPUT_EDGE: Token = Token(0x5F6980);
+pub const EDGE_IDLE: Token = Token(0x6E7890);
+pub const PATH: Token = Token(0x76809A);
+pub const LIP: Token = Token(0x32394B);
+pub const HIGHLIGHT: Token = Token(0x2C3345);
+pub const BORDER_PRIMARY: Token = Token(0x4B7BF5);
+pub const BORDER_AMBER: Token = Token(0x4D3A1B);
+pub const BORDER_POSITIVE: Token = Token(0x1D5245);
 
-pub const INK: Token = Token(0xF4F4F5);
-pub const BODY: Token = Token(0xD4D4DC);
-pub const MUTED: Token = Token(0xA1A1AA);
-pub const TERTIARY: Token = Token(0x8E8E98);
-pub const DISABLED: Token = Token(0x71717A);
+pub const INK: Token = Token(0xF4F5F8);
+pub const BODY: Token = Token(0xD5D9E4);
+pub const MUTED: Token = Token(0x9FA7B8);
+pub const TERTIARY: Token = Token(0x8D96AA);
+pub const DISABLED: Token = Token(0x727B90);
 
 pub const PRIMARY: Token = Token(0x3064E8);
 pub const ON_PRIMARY: Token = Token(0xFFFFFF);
-pub const ACCENT: Token = Token(0xAD8DFD);
+pub const ACCENT: Token = Token(0xA78BFA);
 pub const FOCUS: Token = Token(0xA689F1);
-pub const TINT: Token = Token(0x222F4A);
-pub const DANGER: Token = Token(0xF89CA8);
+pub const TINT: Token = Token(0x17233D);
+pub const DANGER: Token = Token(0xFDA4AF);
 pub const BRAND: Token = Token(0xE5A93B);
 pub const RECONNECT: Token = Token(0xF0A85B);
 pub const WARN: Token = STATUS_WARN;
 
-pub const STATUS_POSITIVE: Token = Token(0x153932);
-pub const STATUS_BLUE: Token = Token(0x1C2E4A);
-pub const STATUS_WARN: Token = Token(0x271F13);
-pub const STATUS_PURPLE: Token = Token(0x2D2542);
-pub const STATUS_RED: Token = Token(0x3E2228);
+pub const STATUS_POSITIVE: Token = Token(0x11342C);
+pub const STATUS_BLUE: Token = Token(0x162B4D);
+pub const STATUS_WARN: Token = Token(0x2E2311);
+pub const STATUS_PURPLE: Token = Token(0x271F3F);
+pub const STATUS_RED: Token = Token(0x3A1B24);
 
-/// Palette scrim: 64% pure black over the work area.
+/// The only corner radii views may use.
+pub mod radius {
+    pub const CARD: f32 = 14.0;
+    pub const INPUT: f32 = 10.0;
+    pub const BTN: f32 = 8.0;
+    pub const CHIP: f32 = 6.0;
+    pub const PILL: f32 = 999.0;
+}
+
+/// Palette scrim: 64% canvas colour over the work area.
 pub const SCRIM_ALPHA: f32 = 0.64;
 pub const POPOVER_SCRIM_ALPHA: f32 = 0.45;
 pub const HAIRLINE_ALPHA: f32 = 0.06;
@@ -194,13 +206,25 @@ impl AgentState {
 
     pub const fn color(self) -> Token {
         match self {
-            Self::Running => Token(0x72E0B0),
-            Self::Waiting => Token(0x93BBFF),
-            Self::NeedsYou => Token(0xFFCA6A),
+            Self::Running => Token(0x6EE7B7),
+            Self::Waiting => Token(0x93C5FD),
+            Self::NeedsYou => Token(0xFCD34D),
             Self::Queued => Token(0xC3ACFF),
-            Self::Done => Token(0xA9BBCF),
-            Self::Failed => Token(0xFF9292),
+            Self::Done => Token(0x94A3B8),
+            Self::Failed => Token(0xFDA4AF),
             Self::Stopped => Token(0xBCC3CC),
+        }
+    }
+
+    /// Tinted pill fill paired with [`Self::color`].
+    pub const fn fill(self) -> Token {
+        match self {
+            Self::Running => STATUS_POSITIVE,
+            Self::Waiting => STATUS_BLUE,
+            Self::NeedsYou => STATUS_WARN,
+            Self::Queued => STATUS_PURPLE,
+            Self::Done | Self::Stopped => RAISED,
+            Self::Failed => STATUS_RED,
         }
     }
 
@@ -342,6 +366,60 @@ mod tests {
             u32::from(r) + u32::from(g) + u32::from(b)
         };
         assert!(ELEVATIONS.windows(2).all(|w| luma(w[0]) < luma(w[1])));
+    }
+
+    fn contrast(a: Token, b: Token) -> f32 {
+        let luminance = |t: Token| {
+            let c = t.rgba();
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_tokens_meet_wcag_aa_on_every_resting_surface() {
+        let text = [
+            ("ink", INK),
+            ("body", BODY),
+            ("muted", MUTED),
+            ("tertiary", TERTIARY),
+            ("accent", ACCENT),
+            ("danger", DANGER),
+            ("reconnect", RECONNECT),
+            ("brand", BRAND),
+        ];
+        let states = AgentState::ALL.map(|s| (s.label(), s.color()));
+        for (surface_name, surface) in [
+            ("bg", BG),
+            ("nav", NAV),
+            ("panel", PANEL),
+            ("raised", RAISED),
+        ] {
+            for (name, token) in text.into_iter().chain(states) {
+                let ratio = contrast(token, surface);
+                assert!(ratio >= 4.5, "{name} on {surface_name}: {ratio:.2}");
+            }
+            let ratio = contrast(DISABLED, surface);
+            assert!(ratio >= 3.0, "disabled on {surface_name}: {ratio:.2}");
+        }
+        assert!(contrast(ON_PRIMARY, PRIMARY) >= 4.5);
+    }
+
+    #[test]
+    fn status_text_meets_wcag_aa_on_its_tinted_fill() {
+        for state in AgentState::ALL {
+            let ratio = contrast(state.color(), state.fill());
+            assert!(ratio >= 4.5, "{}: {ratio:.2}", state.label());
+        }
+        assert!(contrast(RECONNECTING.text, RECONNECTING.fill) >= 4.5);
     }
 
     #[test]

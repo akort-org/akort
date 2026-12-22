@@ -340,25 +340,38 @@ fn sidebar_collapse_is_reversible() {
 
 #[test]
 fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
-    let full = include_str!("../src/views/shell.rs");
-    let prod = full.split("#[cfg(test)]").next().unwrap_or(full);
-    for forbidden in [
-        "shadow::atlas",
-        "PROJECT_ATLAS",
-        "PROJECT_BEACON",
-        "MISSION_LIVE",
-        "MISSION_SEARCH",
-        "MISSION_IMPORT",
-        "MISSION_USAGE",
-        "\"Atlas\"",
-        "\"Beacon\"",
-        "Live courier tracking",
-        "1.24M tok",
-    ] {
-        assert!(
-            !prod.contains(forbidden),
-            "production shell.rs must not contain fixture reference `{forbidden}`"
-        );
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+    let files: Vec<_> = ["shell", "home"]
+        .into_iter()
+        .flat_map(|dir| std::fs::read_dir(views.join(dir)).expect("read view module"))
+        .map(|entry| entry.expect("dir entry").path())
+        .collect();
+    assert!(
+        files.len() >= 9,
+        "expected every shell module, got {files:?}"
+    );
+    for path in files {
+        let full = std::fs::read_to_string(&path).expect("read view source");
+        let prod = full.split("#[cfg(test)]").next().unwrap_or(&full);
+        for forbidden in [
+            "shadow::atlas",
+            "PROJECT_ATLAS",
+            "PROJECT_BEACON",
+            "MISSION_LIVE",
+            "MISSION_SEARCH",
+            "MISSION_IMPORT",
+            "MISSION_USAGE",
+            "\"Atlas\"",
+            "\"Beacon\"",
+            "Live courier tracking",
+            "1.24M tok",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "production {} must not contain fixture reference `{forbidden}`",
+                path.display()
+            );
+        }
     }
 }
 

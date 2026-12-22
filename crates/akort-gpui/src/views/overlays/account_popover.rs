@@ -13,7 +13,7 @@ use crate::perf::ease_out_quint;
 use crate::session::{
     DesktopSession, EnvTab, ManagementView, RoutingTab, SettingsTab, sorted_account_sources,
 };
-use crate::theme::{self, AgentState, Token};
+use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::routing::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, ensure_cooldown_ticker,
@@ -449,7 +449,7 @@ pub(super) fn render_account_popover(
                         .bg(theme::STATUS_WARN)
                         .child(components::mono(
                             theme::size::TRAY_LABEL + bump,
-                            Token(0xFFCA6A),
+                            theme::NEEDS_YOU_DOT,
                             row.cooldown_label
                                 .clone()
                                 .unwrap_or_else(|| "Cooldown".to_owned()),

@@ -364,7 +364,7 @@ pub fn render_overlays_for_window(
         }
 
         // Register Lightbox/media overlays whenever Coordinator is not already mounting the same window slot.
-        if session.active_management.is_some()
+        if session.full_page_open()
             && let Some(media) =
                 crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
                     window_id,
@@ -375,8 +375,7 @@ pub fn render_overlays_for_window(
             any = true;
             layers = layers.child(media);
         }
-        if (window_id.is_some()
-            || (session.active_management.is_none() && session.main_window_id.is_some()))
+        if (window_id.is_some() || (!session.full_page_open() && session.main_window_id.is_some()))
             && let Some(media) =
                 crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
                     None,
@@ -699,9 +698,9 @@ fn render_import_modal(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let rect = import_modal_rect(layout);
-    let modal_bg = theme::Token(0x13151B);
-    let modal_border = theme::Token(0x282E3D);
-    let modal_hairline = theme::Token(0x1B1E28);
+    let modal_bg = theme::PANEL;
+    let modal_border = theme::CARD_EDGE;
+    let modal_hairline = theme::HAIRLINE;
     let header = div()
         .flex()
         .flex_row()
@@ -719,14 +718,10 @@ fn render_import_modal(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(components::icon("archive", 14.0, theme::Token(0x4B7BF5)))
+                .child(components::icon("archive", 14.0, theme::BORDER_PRIMARY))
                 .child(
-                    components::text(
-                        theme::size::CHROME + bump,
-                        theme::Token(0xF4F5F8),
-                        "Import Workspaces",
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    components::text(theme::size::CHROME + bump, theme::INK, "Import Workspaces")
+                        .font_weight(FontWeight::SEMIBOLD),
                 ),
         )
         .child(
@@ -744,9 +739,9 @@ fn render_import_modal(
                         .justify_center()
                         .size(px(26.0))
                         .rounded(px(6.0))
-                        .hover(|s| s.bg(theme::Token(0x1E222D)))
+                        .hover(|s| s.bg(theme::MENU))
                         .cursor_pointer()
-                        .child(components::icon("x", 14.0, theme::Token(0x9FA7B8)))
+                        .child(components::icon("x", 14.0, theme::MUTED))
                         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             s.close_import_modal(cx);
@@ -1867,18 +1862,14 @@ pub fn activate_palette_action(
                 session.open_agent_inline(target, cx);
             } else {
                 session.selected_agent_id = Some(agent_id);
-                session.active_management = None;
-                session.active_tab = PanelTab::Tree;
-                cx.notify();
+                session.set_tab(PanelTab::Tree, cx);
             }
         }
         PaletteAction::OpenPr(pr_id) => {
             if !pr_id.is_empty() {
                 session.selected_pr_id = pr_id;
             }
-            session.active_management = None;
-            session.active_tab = PanelTab::Prs;
-            cx.notify();
+            session.set_tab(PanelTab::Prs, cx);
         }
         PaletteAction::OpenNeedsYou => {
             session.set_tab(PanelTab::NeedsYou, cx);
@@ -2142,8 +2133,7 @@ fn render_command_palette(
                     ))
                     .child(components::icon("arrow-right", 12.0, theme::ACCENT))
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.active_management = None;
-                        s.active_tab = PanelTab::Tree;
+                        s.set_tab(PanelTab::Tree, cx);
                         s.command_palette_open = false;
                         s.command_palette_query.clear();
                         set_palette_selected_index(session_id, 0, cx);

@@ -19,7 +19,7 @@ use crate::session::{
     RemoteConnectMode, RoutingTab, SettingsTab, classify_receipt, resolve_agent_route_view,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme::{self, Token};
+use crate::theme;
 use crate::v1;
 use crate::views::shortcuts;
 
@@ -981,36 +981,6 @@ pub fn render_settings(
 ) -> AnyElement {
     let bump = layout.type_bump;
 
-    let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_none()
-        .h(px(crate::layout::PANEL_TOOLBAR_H))
-        .px(px(14.0))
-        .bg(theme::NAV)
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon("settings", 14.0, theme::MUTED))
-                .child(
-                    components::text(theme::size::CHROME + bump, theme::INK, "Settings")
-                        .font_weight(FontWeight::MEDIUM),
-                ),
-        )
-        .child(
-            components::secondary_button("settings-close", "Done")
-                .h(px(24.0))
-                .px(px(10.0))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_settings_open(false, cx))),
-        );
-
     let tab_strip = div()
         .flex()
         .flex_row()
@@ -1073,7 +1043,6 @@ pub fn render_settings(
         .size_full()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
-        .child(header)
         .child(tab_strip)
         .child(
             div()
@@ -1836,10 +1805,10 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
         .px(px(8.0))
         .rounded_full()
         .bg(theme::STATUS_POSITIVE)
-        .child(components::icon("shield-check", 12.0, Token(0x72E0B0)))
+        .child(components::icon("shield-check", 12.0, theme::RUNNING_DOT))
         .child(components::text(
             theme::size::TRAY_LABEL + bump,
-            Token(0x72E0B0),
+            theme::RUNNING_DOT,
             "End-to-end encrypted payloads",
         ));
 
@@ -1862,7 +1831,7 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
         })
         .hover(|s| s.border_color(theme::HOVER_EDGE))
         .child(div().size(px(7.0)).rounded_full().bg(if enabled {
-            Token(0x72E0B0)
+            theme::RUNNING_DOT
         } else {
             theme::DISABLED
         }))
@@ -2027,7 +1996,7 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             if signed_in && coord.sync_error.is_none() {
-                                Token(0x72E0B0)
+                                theme::RUNNING_DOT
                             } else {
                                 theme::MUTED
                             },
@@ -2114,7 +2083,7 @@ fn render_remote_tab(session: &DesktopSession, bump: f32, cx: &mut Context<Deskt
                                         .bg(theme::STATUS_POSITIVE)
                                         .child(components::text(
                                             theme::size::TRAY_LABEL + bump,
-                                            Token(0x72E0B0),
+                                            theme::RUNNING_DOT,
                                             "Recommended · Zero-Account Default",
                                         )),
                                 ),
@@ -3150,7 +3119,7 @@ fn render_model_approval_policies_section(
     if let Some(notice) = ui.model_policy_notice.clone() {
         editor = editor.child(components::text(
             theme::size::CHROME_SMALL + bump,
-            Token(0x72E0B0),
+            theme::RUNNING_DOT,
             notice,
         ));
     }

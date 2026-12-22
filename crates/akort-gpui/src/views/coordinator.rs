@@ -2196,7 +2196,7 @@ fn coordinator_queue_is_primary(session: &DesktopSession, standalone_popout: boo
     } else {
         session.main_window_overlay_open()
     };
-    let settings_or_management_open = session.settings_open || session.active_management.is_some();
+    let settings_or_management_open = session.full_page_open();
     coordinator_queue_is_primary_for(
         session.active_tab,
         session.inline_agent.is_some(),

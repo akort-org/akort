@@ -570,8 +570,7 @@ impl TreeWindowRegistry {
 pub fn is_main_tree_visible(session: &DesktopSession) -> bool {
     session.active_tab == PanelTab::Tree
         && session.inline_agent.is_none()
-        && session.active_management.is_none()
-        && !session.settings_open
+        && !session.full_page_open()
         && !session.tree_outline_mode
 }
 

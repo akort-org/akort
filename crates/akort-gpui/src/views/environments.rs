@@ -350,7 +350,7 @@ fn tailscale_fingerprint_copy(
             Some((
                 if *online { "Linked" } else { "Offline" },
                 if *online {
-                    Token(0x72E0B0)
+                    theme::RUNNING_DOT
                 } else {
                     theme::MUTED
                 },
@@ -601,7 +601,7 @@ fn render_portrait_machine_selector(
                         .min_w_0()
                         .child(div().flex_none().size(px(6.0)).rounded_full().bg(
                             if current_online {
-                                Token(0x72E0B0)
+                                theme::RUNNING_DOT
                             } else {
                                 theme::DISABLED
                             },
@@ -670,7 +670,7 @@ fn render_portrait_machine_selector(
                                     .size(px(6.0))
                                     .rounded_full()
                                     .bg(if online {
-                                        Token(0x72E0B0)
+                                        theme::RUNNING_DOT
                                     } else {
                                         theme::DISABLED
                                     }),
@@ -857,7 +857,7 @@ fn machine_row(
                                 .size(px(6.0))
                                 .rounded_full()
                                 .bg(if online {
-                                    Token(0x72E0B0)
+                                    theme::RUNNING_DOT
                                 } else {
                                     theme::DISABLED
                                 }),
@@ -976,7 +976,7 @@ fn render_machine_detail(
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             if online {
-                                Token(0x72E0B0)
+                                theme::RUNNING_DOT
                             } else {
                                 theme::DISABLED
                             },
@@ -1085,7 +1085,7 @@ fn render_machine_detail(
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     if online {
-                        Token(0x72E0B0)
+                        theme::RUNNING_DOT
                     } else {
                         theme::DISABLED
                     },
@@ -1122,7 +1122,7 @@ fn render_machine_detail(
                     .child(components::title(theme::size::CHROME_SMALL + bump, title))
                     .child(components::mono(
                         theme::size::MONO_COUNTER + bump,
-                        Token(0x72E0B0),
+                        theme::RUNNING_DOT,
                         format!("{count} Running"),
                     )),
             );
@@ -1195,7 +1195,7 @@ fn render_machine_detail(
                     .child(div().w(px(90.0)).child(components::mono(
                         theme::size::MONO_COUNTER + bump,
                         if r.preferred && online {
-                            Token(0x72E0B0)
+                            theme::RUNNING_DOT
                         } else {
                             theme::TERTIARY
                         },
@@ -1702,7 +1702,7 @@ fn render_connect_panel(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(components::icon("shield-check", 15.0, Token(0x72E0B0)))
+                        .child(components::icon("shield-check", 15.0, theme::RUNNING_DOT))
                         .child(components::heading(
                             theme::size::NODE_TITLE + bump,
                             "Tailscale + Pairing Code",
@@ -1716,7 +1716,7 @@ fn render_connect_panel(
                         .bg(theme::STATUS_POSITIVE)
                         .child(components::text(
                             theme::size::TRAY_LABEL + bump,
-                            Token(0x72E0B0),
+                            theme::RUNNING_DOT,
                             "Recommended — Zero-Account Default",
                         )),
                 ),
@@ -1817,10 +1817,10 @@ fn render_connect_panel(
                         .py(px(3.0))
                         .rounded_full()
                         .bg(theme::STATUS_POSITIVE)
-                        .child(components::icon("shield-check", 12.0, Token(0x72E0B0)))
+                        .child(components::icon("shield-check", 12.0, theme::RUNNING_DOT))
                         .child(components::text(
                             theme::size::TRAY_LABEL + bump,
-                            Token(0x72E0B0),
+                            theme::RUNNING_DOT,
                             "End-to-end encrypted payloads",
                         )),
                 ),
@@ -1922,7 +1922,7 @@ fn render_connect_panel(
                             .items_center()
                             .gap(px(8.0))
                             .child(div().size(px(6.0)).rounded_full().bg(if online {
-                                Token(0x72E0B0)
+                                theme::RUNNING_DOT
                             } else {
                                 theme::DISABLED
                             }))
@@ -2170,7 +2170,7 @@ fn preflight_checkbox(
             if checked { "square-check" } else { "square" },
             14.0,
             if checked {
-                Token(0x72E0B0)
+                theme::RUNNING_DOT
             } else {
                 theme::MUTED
             },

@@ -32,6 +32,9 @@ const CANONICAL_CONST_ENTRIES: &[(&str, &str, Token)] = const_entries![
     (PATH, "border.path"),
     (LIP, "border.lip"),
     (HIGHLIGHT, "border.highlight"),
+    (BORDER_PRIMARY, "border.primary"),
+    (BORDER_AMBER, "border.amber"),
+    (BORDER_POSITIVE, "border.positive"),
     (INK, "text.ink"),
     (BODY, "text.body"),
     (MUTED, "text.muted"),
@@ -69,6 +72,7 @@ struct ThemeInventory {
 struct AkdesignTokens {
     modes: Vec<String>,
     colors: BTreeMap<String, u32>,
+    radii: BTreeMap<String, u32>,
 }
 
 fn repo_file(rel: &str) -> String {
@@ -417,6 +421,7 @@ fn parse_tokens_header(line: &str, ln: usize) -> Result<(String, Vec<String>), S
 
 fn parse_akdesign(src: &str, req_mode: &str) -> Result<AkdesignTokens, String> {
     let (mut colors, mut modes, mut saw, mut depth) = (BTreeMap::new(), Vec::new(), false, 0usize);
+    let mut radii = BTreeMap::new();
     for (idx, raw) in src.lines().enumerate() {
         let (ln, line) = (idx + 1, raw.split("//").next().unwrap_or("").trim());
         if line.is_empty() {
@@ -445,6 +450,15 @@ fn parse_akdesign(src: &str, req_mode: &str) -> Result<AkdesignTokens, String> {
             return Err(format!("line {ln}: unexpected brace"));
         }
         let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() == 4 && p[0] == "radius" && p[2] == "=" && valid_name(p[1], true) {
+            let val = p[3]
+                .parse::<u32>()
+                .map_err(|e| format!("line {ln}: bad radius `{}`: {e}", p[3]))?;
+            if radii.insert(p[1].to_owned(), val).is_some() {
+                return Err(format!("line {ln}: dup `{}`", p[1]));
+            }
+            continue;
+        }
         if p.len() != 4 || p[0] != "color" || p[2] != "=" || !valid_name(p[1], true) {
             return Err(format!(
                 "line {ln}: expected `color <name> = #RRGGBB` without mode overrides, got `{line}`"
@@ -458,7 +472,11 @@ fn parse_akdesign(src: &str, req_mode: &str) -> Result<AkdesignTokens, String> {
     if !saw || depth != 0 || colors.is_empty() {
         return Err("invalid or empty `tokens` block".to_owned());
     }
-    Ok(AkdesignTokens { modes, colors })
+    Ok(AkdesignTokens {
+        modes,
+        colors,
+        radii,
+    })
 }
 
 fn validate_manifest(src: &str) -> String {
@@ -551,6 +569,17 @@ fn akdesign_oled_tokens_match_theme_colors_bidirectionally() {
         .map(|(n, t)| format!("{n}: #{:06X}!=#{:06X}", ak.colors[*n], t.hex()))
         .collect();
     assert!(diffs.is_empty(), "mismatches:\n{}", diffs.join("\n"));
+    let radii: BTreeMap<String, u32> = [
+        ("radius.card", theme::radius::CARD),
+        ("radius.input", theme::radius::INPUT),
+        ("radius.btn", theme::radius::BTN),
+        ("radius.chip", theme::radius::CHIP),
+        ("radius.pill", theme::radius::PILL),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value as u32))
+    .collect();
+    assert_eq!(ak.radii, radii);
     assert_eq!(
         theme_tokens.len(),
         inv.literals.len() + inv.state_colors.len()
@@ -624,8 +653,9 @@ fn self_test_rejects_invalid_tokens_header_modes_and_overrides() {
         let err = parse_akdesign(src, "oled").err().expect("expected error");
         assert!(err.contains(needle), "expected `{needle}` in `{err}`");
     }
-    let ok = "tokens \"OLED\" modes=[oled] {\n  color elevation.bg = #000000\n}";
+    let ok = "tokens \"OLED\" modes=[oled] {\n  color elevation.bg = #09090B\n  radius radius.card = 14\n}";
     let parsed = parse_akdesign(ok, "oled").unwrap();
     assert_eq!(parsed.modes, ["oled"]);
-    assert_eq!(parsed.colors["elevation.bg"], 0x000000);
+    assert_eq!(parsed.colors["elevation.bg"], 0x09090B);
+    assert_eq!(parsed.radii["radius.card"], 14);
 }

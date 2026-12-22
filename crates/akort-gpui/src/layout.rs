@@ -114,6 +114,13 @@ pub struct LayoutRects {
 
 pub type ShellLayout = LayoutRects;
 
+impl LayoutRects {
+    /// False only while a landscape window has the Control Panel collapsed.
+    pub fn panel_visible(&self) -> bool {
+        self.panel.w > 0.0
+    }
+}
+
 pub fn clamp_portrait_fraction(fraction: f32) -> f32 {
     if fraction.is_finite() {
         fraction.clamp(PORTRAIT_SPLIT_MIN, PORTRAIT_SPLIT_MAX)
@@ -186,6 +193,25 @@ pub fn compute_layout_with_split(
     management_open: bool,
     portrait_fraction: f32,
 ) -> LayoutRects {
+    compute_layout_full(
+        width,
+        height,
+        sidebar_collapsed,
+        management_open,
+        false,
+        portrait_fraction,
+    )
+}
+
+/// Every geometry input; `panel_collapsed` gives the panel's width to the Coordinator in landscape only.
+pub fn compute_layout_full(
+    width: f32,
+    height: f32,
+    sidebar_collapsed: bool,
+    management_open: bool,
+    panel_collapsed: bool,
+    portrait_fraction: f32,
+) -> LayoutRects {
     let (width, height) = (width.round().max(0.0), height.round().max(0.0));
     let mode = mode_for(width, height);
     if mode == LayoutMode::Portrait {
@@ -252,6 +278,11 @@ pub fn compute_layout_with_split(
         };
     }
 
+    let coordinator_w = if panel_collapsed {
+        (width - work_x).max(0.0)
+    } else {
+        coordinator_w
+    };
     let coordinator = Rect::new(work_x, CHROME_H, coordinator_w, body_h);
     let panel = Rect::new(
         work_x + coordinator_w,
@@ -261,7 +292,11 @@ pub fn compute_layout_with_split(
     );
     let (jump_strip, coordinator_rest) = coordinator.take_top(JUMP_STRIP_H);
     let (panel_toolbar, panel_body) = panel.take_top(PANEL_TOOLBAR_H);
-    let composer_col = coordinator.centered_column(f32::INFINITY, composer_inset);
+    let composer_col = if panel_collapsed {
+        coordinator.centered_column(READING_MAX, reading_inset)
+    } else {
+        coordinator.centered_column(f32::INFINITY, composer_inset)
+    };
     let composer = Rect::new(
         composer_col.x,
         coordinator.bottom() - COMPOSER_BOTTOM_GAP - COMPOSER_H,

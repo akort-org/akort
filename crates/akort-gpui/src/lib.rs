@@ -16,7 +16,9 @@ pub mod theme;
 pub mod views;
 
 pub use assets::AkortAssets;
-pub use layout::{LayoutMode, LayoutRects, Rect, compute_layout, compute_layout_with_split};
+pub use layout::{
+    LayoutMode, LayoutRects, Rect, compute_layout, compute_layout_full, compute_layout_with_split,
+};
 pub use session::{
     AgentRouteView, CoordinationAccountState, DesktopSession, HandoffContextMode, HandoffTiming,
     PanelTab, RemoteConnectMode, SettingsTab, StagedHandoff, ToastItem, ToastKind, ToastUndoAction,

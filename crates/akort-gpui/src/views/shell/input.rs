@@ -1,0 +1,421 @@
+//! Root key actions and captured key handling.
+
+use gpui::{Context, KeyDownEvent, Window};
+
+use crate::layout::{LayoutMode, mode_for};
+use crate::session::{ManagementView, PanelTab, WindowKey};
+use crate::text_input::{TextInputConfig, input_for};
+use crate::views::coordinator::coordinator_composer_focus_handle;
+use crate::views::shortcuts::{
+    NewThread, OpenRoutePicker, OpenSettings, PopOutActive, QuoteSelection, SwitchTab1, SwitchTab2,
+    SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, TogglePalette, ToggleSidebar, ZoomIn, ZoomOut,
+    ZoomReset,
+};
+use crate::views::{agent_chat, details, overlays};
+
+use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion};
+
+impl RootView {
+    pub(super) fn restore_prior_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.prior_focus.take() {
+            prev.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            session.command_palette_open = false;
+            session.command_palette_query.clear();
+            session.reset_palette_search_state();
+            cx.notify();
+        });
+        self.palette_was_open = false;
+        self.restore_prior_focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_prior_focus(window, cx);
+        self.session.update(cx, |session, cx| {
+            session.command_palette_open = true;
+            session.schedule_palette_search(cx);
+            cx.notify();
+        });
+        self.palette_was_open = true;
+        self.palette_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn handle_toggle_palette(
+        &mut self,
+        _: &TogglePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_open = self.session.read(cx).command_palette_open;
+        if is_open {
+            self.close_command_palette(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    pub(super) fn handle_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = window.viewport_size();
+        let portrait =
+            mode_for(f32::from(viewport.width), f32::from(viewport.height)) == LayoutMode::Portrait;
+        self.session.update(cx, |session, cx| {
+            if portrait {
+                session.toggle_drawer(cx);
+            } else {
+                session.toggle_sidebar(cx);
+            }
+        });
+    }
+
+    pub(super) fn handle_new_thread(
+        &mut self,
+        _: &NewThread,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_ui.update(cx, |ui, cx| {
+            if ui.close_menus() {
+                cx.notify();
+            }
+        });
+        self.session.update(cx, |s, cx| {
+            s.set_drawer_open(false, cx);
+            s.open_new_thread_popover(cx);
+        });
+    }
+
+    pub(super) fn handle_open_route_picker(
+        &mut self,
+        _: &OpenRoutePicker,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_ui.update(cx, |ui, cx| {
+            if ui.close_menus() {
+                cx.notify();
+            }
+        });
+        self.session.update(cx, |s, cx| {
+            s.open_route_picker_for(None, cx);
+        });
+    }
+
+    pub(super) fn handle_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_ui.update(cx, |ui, cx| {
+            if ui.close_menus() {
+                cx.notify();
+            }
+        });
+        self.session.update(cx, |s, cx| {
+            s.open_management(None, cx);
+            s.set_settings_open(true, cx);
+        });
+    }
+
+    pub(super) fn handle_pop_out_active(
+        &mut self,
+        _: &PopOutActive,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.update(cx, |s, cx| {
+            let key = if let Some(target) = &s.inline_agent {
+                Some(target.popout_key())
+            } else if let Some(agent_id) = &s.selected_agent_id {
+                Some(WindowKey::agent(
+                    s.mission_id_for_agent(agent_id),
+                    agent_id.clone(),
+                ))
+            } else {
+                s.active_popout_key()
+            };
+            if let Some(key) = key {
+                s.open_or_focus_popout(key, window, cx);
+            }
+        });
+    }
+
+    pub(super) fn handle_quote_selection(
+        &mut self,
+        _: &QuoteSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if agent_chat::quote_active_assistant_selection(window, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_zoom_reset(
+        &mut self,
+        _: &ZoomReset,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.update(cx, |s, cx| {
+            s.tree_camera_custom = false;
+            s.tree_pan = (0.0, 0.0);
+            s.tree_zoom = 1.0;
+            cx.notify();
+        });
+    }
+
+    pub(super) fn handle_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.tree_zoom = (s.tree_zoom * 1.15).clamp(0.15, 1.5);
+            s.tree_camera_custom = true;
+            cx.notify();
+        });
+    }
+
+    pub(super) fn handle_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.tree_zoom = (s.tree_zoom / 1.15).clamp(0.15, 1.5);
+            s.tree_camera_custom = true;
+            cx.notify();
+        });
+    }
+
+    fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = PanelTab::ALL.get(index).copied() else {
+            return;
+        };
+        self.shell_ui.update(cx, |ui, cx| {
+            if ui.close_menus() {
+                cx.notify();
+            }
+        });
+        self.session.update(cx, |session, cx| {
+            if tab == PanelTab::Tree {
+                session.drawer_open = false;
+                session.set_panel_collapsed(false, cx);
+                session.back_to_tree(cx);
+            } else {
+                session.set_tab(tab, cx);
+            }
+        });
+    }
+
+    pub(super) fn handle_switch_tab_1(
+        &mut self,
+        _: &SwitchTab1,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(0, cx);
+    }
+
+    pub(super) fn handle_switch_tab_2(
+        &mut self,
+        _: &SwitchTab2,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(1, cx);
+    }
+
+    pub(super) fn handle_switch_tab_3(
+        &mut self,
+        _: &SwitchTab3,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(2, cx);
+    }
+
+    pub(super) fn handle_switch_tab_4(
+        &mut self,
+        _: &SwitchTab4,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(3, cx);
+    }
+
+    pub(super) fn handle_switch_tab_5(
+        &mut self,
+        _: &SwitchTab5,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(4, cx);
+    }
+
+    pub(super) fn handle_switch_tab_6(
+        &mut self,
+        _: &SwitchTab6,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(5, cx);
+    }
+
+    fn cycle_region(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let include_coordinator = !self.session.read(cx).full_page_open();
+        self.focused_region = self.focused_region.step(reverse, include_coordinator);
+        match self.focused_region {
+            ShellRegion::Coordinator => {
+                let handle = coordinator_composer_focus_handle(cx);
+                handle.focus(window, cx);
+            }
+            ShellRegion::Rail | ShellRegion::Panel => {
+                self.focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = window.window_handle().window_id();
+        if self
+            .session
+            .read(cx)
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| m.matches_window(window_id, true))
+        {
+            let handled = self.session.update(cx, |session, cx| {
+                overlays::handle_context_menu_key_for_window(session, event, true, window, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let ks = &event.keystroke;
+        if ks.key == "f6"
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !self.session.read(cx).main_window_overlay_open()
+        {
+            self.cycle_region(ks.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let primary = ks.modifiers.control || ks.modifiers.platform;
+        if !primary || ks.modifiers.alt {
+            return;
+        }
+        if ks.modifiers.shift {
+            match ks.key.as_str() {
+                "g" => {
+                    self.session.update(cx, |s, cx| {
+                        let target_agent = s
+                            .inline_agent
+                            .as_ref()
+                            .map(|t| t.agent_id.clone())
+                            .or_else(|| s.selected_agent_id.clone())
+                            .or_else(|| s.composer_target_agent_id());
+                        if let Some(agent_id) = target_agent {
+                            let _ = s.pin_to_grid(&agent_id, cx);
+                        } else {
+                            s.set_tab(PanelTab::Grid, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+                "d" => {
+                    self.session.update(cx, |s, cx| {
+                        if s.active_management == Some(ManagementView::Docs) {
+                            s.open_management(None, cx);
+                        } else {
+                            s.open_management(Some(ManagementView::Docs), cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+                "s" => {
+                    self.session.update(cx, |s, cx| {
+                        if s.active_management == Some(ManagementView::Schedules) {
+                            s.open_management(None, cx);
+                        } else {
+                            s.open_schedules(cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+                "i" => {
+                    self.session.update(cx, |s, cx| s.toggle_import_modal(cx));
+                    cx.stop_propagation();
+                }
+                "e" => {
+                    self.session
+                        .update(cx, |s, cx| details::open_design_inspector(s, None, cx));
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        } else if ks.key.eq_ignore_ascii_case("c")
+            && (!crate::text_input::is_any_text_input_focused(window, cx)
+                || (agent_chat::is_any_composer_focused(window, cx)
+                    && !agent_chat::is_any_composer_selecting(window, cx)))
+            && agent_chat::selectable_text::copy_active_selection(cx)
+        {
+            cx.stop_propagation();
+        } else if ks.key == "f" {
+            let in_docs = self.session.read(cx).active_management == Some(ManagementView::Docs);
+            if in_docs {
+                let docs_input = input_for(
+                    DOCS_SEARCH_INPUT_KEY,
+                    TextInputConfig::single_line("Search docs…"),
+                    cx,
+                );
+                docs_input.update(cx, |i, cx| i.focus(window, cx));
+                cx.stop_propagation();
+            } else if !self.session.read(cx).command_palette_open {
+                self.open_command_palette(window, cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    pub(super) fn handle_shifted_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        if !(ks.modifiers.shift && (ks.modifiers.control || ks.modifiers.platform)) {
+            return;
+        }
+        match ks.key.as_str() {
+            "p" => {
+                self.session
+                    .update(cx, |session, cx| session.pause_or_resume_tree(cx));
+            }
+            "." | ">" => {
+                self.shell_ui.update(cx, |ui, cx| {
+                    ui.pause_menu_open = true;
+                    ui.stop_all_armed = true;
+                    cx.notify();
+                });
+            }
+            _ => {}
+        }
+    }
+}
