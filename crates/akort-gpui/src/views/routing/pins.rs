@@ -252,6 +252,130 @@ fn render_history_row(
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| open_agent(s, &target, cx)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteHistoryRow {
+    pub event_id: String,
+    pub agent_id: String,
+    pub agent_label: String,
+    pub kind_label: &'static str,
+    pub timestamp_label: String,
+    pub summary: String,
+    pub badge: String,
+}
+
+pub fn build_route_history_rows(
+    snapshot: &StoreSnapshot,
+    harness_filter: Option<&str>,
+) -> Vec<RouteHistoryRow> {
+    let mut events: Vec<&v1::RouteEvent> = snapshot
+        .route_events
+        .values()
+        .filter(|ev| match harness_filter {
+            None => true,
+            Some(harness) => {
+                ev.from_route
+                    .as_ref()
+                    .is_some_and(|r| r.harness_key == harness)
+                    || ev
+                        .to_route
+                        .as_ref()
+                        .is_some_and(|r| r.harness_key == harness)
+                    || snapshot
+                        .accounts
+                        .get(&ev.from_account_key)
+                        .is_some_and(|a| a.harness_key == harness)
+                    || snapshot
+                        .accounts
+                        .get(&ev.to_account_key)
+                        .is_some_and(|a| a.harness_key == harness)
+            }
+        })
+        .collect();
+    events.sort_by(|a, b| {
+        let ts_a = a
+            .occurred_at
+            .as_ref()
+            .map_or((0i64, 0i32), |t| (t.seconds, t.nanos));
+        let ts_b = b
+            .occurred_at
+            .as_ref()
+            .map_or((0i64, 0i32), |t| (t.seconds, t.nanos));
+        let id_a = a.r#ref.as_ref().map_or("", |r| r.id.as_str());
+        let id_b = b.r#ref.as_ref().map_or("", |r| r.id.as_str());
+        ts_b.cmp(&ts_a).then_with(|| id_b.cmp(id_a))
+    });
+    events
+        .into_iter()
+        .map(|ev| {
+            let event_id = ev.r#ref.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+            let agent_label = snapshot
+                .agents
+                .get(&ev.agent_id)
+                .map(|a| a.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| ev.agent_id.clone());
+            let kind = ev
+                .kind
+                .and_then(|raw| v1::RouteEventKind::try_from(raw).ok());
+            let kind_label = match kind {
+                Some(v1::RouteEventKind::Rollover) => "CONTEXT HANDOFF",
+                Some(v1::RouteEventKind::Failback) => "SWITCH BACK",
+                Some(v1::RouteEventKind::ManualSwitch) => "MANUAL SWITCH",
+                Some(v1::RouteEventKind::Pinned) => "PINNED",
+                Some(v1::RouteEventKind::Stopped) => "STOPPED",
+                Some(v1::RouteEventKind::Released) => "RELEASED",
+                None => "ROUTE EVENT",
+            };
+            let timestamp_label = ev
+                .occurred_at
+                .as_ref()
+                .and_then(|ts| DateTime::from_timestamp(ts.seconds, ts.nanos.max(0) as u32))
+                .map(|dt| dt.format("%H:%M UTC").to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let from_label = if ev.from_account_key.is_empty() {
+                String::new()
+            } else {
+                snapshot
+                    .accounts
+                    .get(&ev.from_account_key)
+                    .map_or_else(|| ev.from_account_key.clone(), |a| a.label.clone())
+            };
+            let to_label = if ev.to_account_key.is_empty() {
+                String::new()
+            } else {
+                snapshot
+                    .accounts
+                    .get(&ev.to_account_key)
+                    .map_or_else(|| ev.to_account_key.clone(), |a| a.label.clone())
+            };
+            let mut summary = match (from_label.is_empty(), to_label.is_empty()) {
+                (false, false) => format!("{agent_label}: {from_label} → {to_label}"),
+                (true, false) => format!("{agent_label} → {to_label}"),
+                (false, true) => format!("{agent_label} left {from_label}"),
+                (true, true) => agent_label.clone(),
+            };
+            let reason = ev.reason_code.trim();
+            if !reason.is_empty() {
+                summary.push_str(&format!(" ({reason})"));
+            }
+            let badge = if !reason.is_empty() {
+                reason.to_owned()
+            } else {
+                kind_label.to_owned()
+            };
+            RouteHistoryRow {
+                event_id,
+                agent_id: ev.agent_id.clone(),
+                agent_label,
+                kind_label,
+                timestamp_label,
+                summary,
+                badge,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

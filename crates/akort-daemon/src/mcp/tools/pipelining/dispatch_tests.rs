@@ -8,7 +8,7 @@ use super::super::tests::{TempDir, install_live_pin, open_seeded};
 use super::super::wave3c::scope::tests::live_agent;
 use super::*;
 use crate::fixture::ids;
-use crate::plan_engine::pipelining::{CodeReady, spawn_reconcile_worker, store};
+use crate::plan_engine::pipelining::{CodeReady, Upstream, spawn_reconcile_worker, store};
 use crate::state::{NodeDesignAdoption, NodeMeta};
 use crate::storage::Tx;
 

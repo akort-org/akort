@@ -366,3 +366,29 @@ fn render_guidelines(shadow: bool, bump: f32, cx: &mut Context<DesktopSession>) 
         bump,
     ))
 }
+
+fn next_outage_secs(current: Option<u64>) -> Option<u64> {
+    match current {
+        None => Some(MIN_OUTAGE_FAILOVER_SECS),
+        Some(s) if s < 60 => Some(60),
+        Some(s) if s < 120 => Some(120),
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outage_cycle_never_drops_below_minimum_delay() {
+        let mut cur = None;
+        for _ in 0..8 {
+            cur = next_outage_secs(cur);
+            if let Some(secs) = cur {
+                assert!(secs >= MIN_OUTAGE_FAILOVER_SECS);
+            }
+        }
+        assert!(PolicyDraft::default().outage_after_secs.unwrap() >= MIN_OUTAGE_FAILOVER_SECS);
+    }
+}

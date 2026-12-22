@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod design;
 pub mod docs;
 pub mod error;
+pub mod file_lock;
 pub mod fixture;
 pub mod handoff;
 pub mod harness;

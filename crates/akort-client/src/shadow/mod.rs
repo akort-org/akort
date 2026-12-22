@@ -6,6 +6,7 @@ mod commands;
 mod faults;
 mod lists;
 mod mesh;
+mod pipelining;
 mod projects;
 mod recovery;
 mod routing;

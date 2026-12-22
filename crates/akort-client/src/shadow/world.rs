@@ -277,6 +277,7 @@ pub(crate) struct World {
     pub file_locks: BTreeMap<String, v1::FileLock>,
     pub contracts: BTreeMap<String, v1::Contract>,
     pub landing_stages: BTreeMap<String, v1::LandingStage>,
+    pub pipelining: BTreeMap<String, v1::NodePipelining>,
 
     pub prs: BTreeMap<String, v1::PullRequest>,
     pub pr_checks: BTreeMap<String, v1::PrCheck>,

@@ -279,6 +279,15 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
         return Err(invalid());
     }
     let mut lease = fenced_lease(tx, &request.lease_id, request.fence)?;
+    // The Owner confirmed this lane as shown: another holder's processes must not be killed in its place.
+    if confirmation.kind == "plan_nodes" {
+        let current = tx
+            .get::<v1::PlanNode>(&lease.holder_id)
+            .map(|node| node.structural_revision);
+        if confirmation.id != lease.holder_id || current != Some(confirmation.revision) {
+            return Err(revision_conflict(current.unwrap_or(0)));
+        }
+    }
     if request.confirm_quiesced {
         let attested = if revocation::confirm_quiesced(tx, &lease)? {
             // The receipt has no free-text field: the result ref names the degraded attestation.
@@ -342,8 +351,7 @@ pub(crate) fn holder_processes(state: &DaemonState, holder_id: &str) -> Vec<v1::
         .collect()
 }
 
-/// A counter that moves on every reassignment of the lane `holder_id` names (an owner edit bumps the node's
-/// `structural_revision`); 0 for an agent holder, whose process set never changes hands.
+/// The holder lane's `structural_revision`: an owner edit moves it, `AdoptAgent` does not; 0 for an agent holder.
 pub(crate) fn ownership_revision(state: &DaemonState, holder_id: &str) -> u64 {
     state
         .get::<v1::PlanNode>(holder_id)
@@ -663,6 +671,9 @@ impl UmbrellaWorktree {
         Some(self.root.join(repo).join(lane))
     }
 }
+
+#[cfg(test)]
+mod force_release_tests;
 
 #[cfg(test)]
 mod liveness_tests {

@@ -4,56 +4,49 @@ use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
 use "components/workspace.akdesign" as work
 artboard "Thread Tree" id="tree.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
-  instance "chrome::Rail" id="tree.rail" w=232 h=960 {
+  instance "chrome::Rail" id="tree.rail" {
     slot "live-row" {
-      instance "chrome::ThreadSelected" id="tree.rail.live" w=215 h=32 {
+      instance "chrome::ThreadSelected" id="tree.rail.live" {
         override "chrome.thread-row.selected.count" text="26"
         override "chrome.thread-row.selected.dot" fill=$tok.state.needs-you
       }
     }
   }
   frame "Main" id="tree.main" w=1280 h=960 layout=column {
-    instance "chrome::ThreadHeader" id="tree.header" w=1280 h=40 {
+    instance "chrome::ThreadHeader" id="tree.header" {
       slot "tabs" {
-        instance "chrome::TabsTree" id="tree.tabs" w=hug h=30
+        instance "chrome::TabsTree" id="tree.tabs"
       }
     }
     frame "Work" id="tree.work" w=1280 h=886 layout=row {
-      instance "conv::CoordinatorPane" id="tree.coordinator" w=497 h=886
+      instance "conv::CoordinatorPane" id="tree.coordinator"
       frame "Pane" id="tree.pane" w=783 h=886 layout=column {
-        frame "Pane Toolbar" id="tree.pane.toolbar" w=783 h=36 layout=row justify=between items=center padding=[0, 12, 1, 11] strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
+        frame "Pane Toolbar" id="tree.pane.toolbar" w=783 h=36 layout=row justify=between items=center pr=$tok.space.md pb=$tok.space.line pl=$tok.space.card-y strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
           stroke $tok.border.hairline
-          bind padding.bottom = $tok.space.line
-          bind padding.left = $tok.space.card-y
-          bind stroke = $tok.border.hairline
-          frame "Pane Modes" id="tree.pane.modes" w=hug h=hug layout=row items=center gap=4 {
-            frame "Pane Mode" id="tree.pane.mode" w=hug h=28 layout=row items=center gap=2 p=2 strokes-in-layout=true fill=$tok.bg.sidebar radius=10 {
+          frame "Pane Modes" id="tree.pane.modes" w=hug h=hug layout=row items=center gap=$tok.space.xs {
+            frame "Pane Mode" id="tree.pane.mode" w=hug h=28 layout=row items=center gap=$tok.space.hair p=$tok.space.hair strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
               stroke $tok.border.card
-              bind corner_radii = $tok.radius.input
-              bind gap = $tok.space.hair
-              bind padding = $tok.space.hair
-              bind stroke = $tok.border.card
-              instance "prim::SegmentSmallActive" id="tree.pane.mode.canvas" w=63 h=22 {
+              instance "prim::SegmentSmallActive" id="tree.pane.mode.canvas" {
                 override "prim.segment.small-active.label" text="Canvas"
               }
-              instance "prim::SegmentSmallIdle" id="tree.pane.mode.outline" w=61 h=22 {
+              instance "prim::SegmentSmallIdle" id="tree.pane.mode.outline" {
                 override "prim.segment.small-idle.label" text="Outline"
               }
             }
             rect "Pane Modes Gap" id="tree.pane.modes.gap" w=4 h=4 fill=$tok.bg.canvas
-            instance "prim::IconBtn" id="tree.pane.fit" w=28 h=28 {
+            instance "prim::IconBtn" id="tree.pane.fit" {
               override "prim.icon-btn.icon" icon="scan"
             }
-            instance "prim::IconBtn" id="tree.pane.focus" w=28 h=28 {
+            instance "prim::IconBtn" id="tree.pane.focus" {
               override "prim.icon-btn.icon" icon="focus"
             }
           }
-          text "Batch 3 · Waiting on 4/6 leads · Local + Studio" id="tree.pane.status" w=262 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+          text "Batch 3 · Waiting on 4/6 leads · Local + Studio" id="tree.pane.status" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
         }
         frame "Pane Canvas" id="tree.pane.canvas" clip=true w=783 h=850 layout=none {
-          instance "work::TreeDeck" id="tree.pane.coordinator" x=15 y=367 w=176 h=117 position=absolute {
+          instance "work::TreeDeck" id="tree.pane.coordinator" x=15 y=367 position=absolute {
             slot "card" {
-              instance "work::TreeWaiting" id="tree.pane.coordinator.card" w=168 h=108 {
+              instance "work::TreeWaiting" id="tree.pane.coordinator.card" {
                 override "work.tree-card.waiting.title" text="Coordinator"
                 override "work.tree-card.waiting.summary" text="4/6 leads"
                 override "work.tree-card.waiting.role" icon="orbit"
@@ -63,19 +56,18 @@ artboard "Thread Tree" id="tree.artboard" w=1512 h=960 layout=row fill=$tok.bg.c
               }
             }
           }
-          instance "work::TreeDeck" id="tree.pane.location" x=207 y=218 w=176 h=117 position=absolute {
+          instance "work::TreeDeck" id="tree.pane.location" x=207 y=218 position=absolute {
             slot "card" {
-              instance "work::TreeNeedsYou" id="tree.pane.location.card" w=168 h=108 {
+              instance "work::TreeNeedsYou" id="tree.pane.location.card" {
                 override "work.tree-card.needs-you.title" text="Location stream"
                 override "work.tree-card.needs-you.summary" text="How often should we r…"
                 override "work.tree-card.needs-you.folded.label" text="+12"
-                override "work.tree-card.needs-you.tokens" visible=false
               }
             }
           }
-          instance "work::TreeDeck" id="tree.pane.events" x=399 y=218 w=176 h=117 position=absolute {
+          instance "work::TreeDeck" id="tree.pane.events" x=399 y=218 position=absolute {
             slot "card" {
-              instance "work::TreeRunning" id="tree.pane.events.card" w=168 h=108 {
+              instance "work::TreeRunning" id="tree.pane.events.card" {
                 override "work.tree-card.running.title" text="Events"
                 override "work.tree-card.running.summary" text="Position event"
                 override "work.tree-card.running.folded.label" text="+13"
@@ -84,9 +76,9 @@ artboard "Thread Tree" id="tree.artboard" w=1512 h=960 layout=row fill=$tok.bg.c
               }
             }
           }
-          instance "work::TreeDeck" id="tree.pane.client" x=207 y=367 w=176 h=117 position=absolute {
+          instance "work::TreeDeck" id="tree.pane.client" x=207 y=367 position=absolute {
             slot "card" {
-              instance "work::TreeWaiting" id="tree.pane.client.card" w=168 h=108 {
+              instance "work::TreeWaiting" id="tree.pane.client.card" {
                 override "work.tree-card.waiting.title" text="Client"
                 override "work.tree-card.waiting.summary" text="Fallback marker"
                 override "work.tree-card.waiting.folded.label" text="+13"
@@ -94,9 +86,9 @@ artboard "Thread Tree" id="tree.artboard" w=1512 h=960 layout=row fill=$tok.bg.c
               }
             }
           }
-          instance "work::TreeDeck" id="tree.pane.map" x=399 y=367 w=176 h=117 position=absolute {
+          instance "work::TreeDeck" id="tree.pane.map" x=399 y=367 position=absolute {
             slot "card" {
-              instance "work::TreeRunning" id="tree.pane.map.card" w=168 h=108 {
+              instance "work::TreeRunning" id="tree.pane.map.card" {
                 override "work.tree-card.running.title" text="Map view"
                 override "work.tree-card.running.summary" text="26 agents · 3 running"
                 override "work.tree-card.running.folded.label" text="+13"
@@ -104,16 +96,16 @@ artboard "Thread Tree" id="tree.artboard" w=1512 h=960 layout=row fill=$tok.bg.c
               }
             }
           }
-          instance "work::TreeLeaf" id="tree.pane.replay-tests" x=590 y=218 w=168 h=108 position=absolute {
+          instance "work::TreeLeaf" id="tree.pane.replay-tests" x=590 y=218 position=absolute {
             override "work.tree-card.leaf.title" text="Replay tests"
             override "work.tree-card.leaf.summary" text="Allow map snapshots?"
             slot "state" {
-              instance "prim::StateQueued" id="tree.pane.replay-tests.state" w=hug h=20
+              instance "prim::StateQueued" id="tree.pane.replay-tests.state"
             }
           }
-          instance "work::TreeDeck" id="tree.pane.route-replay" x=590 y=367 w=176 h=117 position=absolute {
+          instance "work::TreeDeck" id="tree.pane.route-replay" x=590 y=367 position=absolute {
             slot "card" {
-              instance "work::TreeDone" id="tree.pane.route-replay.card" w=168 h=108 {
+              instance "work::TreeDone" id="tree.pane.route-replay.card" {
                 override "work.tree-card.done.title" text="Route replay"
                 override "work.tree-card.done.summary" text="12 agents · 1 running"
                 override "work.tree-card.done.role" icon="scan-eye"
@@ -122,7 +114,7 @@ artboard "Thread Tree" id="tree.artboard" w=1512 h=960 layout=row fill=$tok.bg.c
               }
             }
           }
-          instance "work::TreeLeaf" id="tree.pane.watch" x=207 y=515 w=168 h=108 position=absolute {
+          instance "work::TreeLeaf" id="tree.pane.watch" x=207 y=515 position=absolute {
             override "work.tree-card.leaf.title" text="PR watch"
             override "work.tree-card.leaf.summary" text="Watcher"
             override "work.tree-card.leaf.role" icon="radar"
@@ -130,17 +122,16 @@ artboard "Thread Tree" id="tree.artboard" w=1512 h=960 layout=row fill=$tok.bg.c
           frame "Pane Fan" id="tree.pane.fan" clip=true x=191 y=271 w=16 h=298 position=absolute layout=none {
             vector "Pane Fan Paths" id="tree.pane.fan.paths" paths=["M0 149C12 149 12 0.75 24 0.75", "M0 149H24", "M0 149C12 149 12 297 24 297"] x=-8 w=24 h=298 position=absolute {
               stroke $tok.border.path weight=1.5 align=center
-              bind stroke = $tok.border.path
             }
           }
           rect "Pane Edge Events" id="tree.pane.edge-events" x=383 y=271 w=16 h=1.5 position=absolute fill=$tok.state.running
           rect "Pane Edge Map" id="tree.pane.edge-map" x=383 y=420 w=16 h=1.5 position=absolute fill=$tok.state.running
           rect "Pane Edge Tests" id="tree.pane.edge-tests" x=575 y=271 w=15 h=1.5 position=absolute fill=$tok.border.path
           rect "Pane Edge Replay" id="tree.pane.edge-replay" x=575 y=420 w=15 h=1.5 position=absolute fill=$tok.border.path
-          instance "work::ZoomGroup" id="tree.pane.zoom" x=11 y=810 w=102 h=28 position=absolute
+          instance "work::ZoomGroup" id="tree.pane.zoom" x=11 y=810 position=absolute
         }
       }
     }
-    instance "chrome::StatusBar" id="tree.status" w=1280 h=34
+    instance "chrome::StatusBar" id="tree.status"
   }
 }

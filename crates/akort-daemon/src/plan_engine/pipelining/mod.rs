@@ -12,11 +12,12 @@ pub(crate) mod launch;
 mod locate;
 mod reconcile;
 pub(crate) mod store;
+pub(crate) mod view;
 mod worker;
 
 pub(crate) use locate::{Locator, RepoBinding};
-pub(crate) use worker::wait_intent;
 pub use worker::{StopAt, intent_note, recover, run_one, spawn_reconcile_worker};
+pub(crate) use worker::{unfinished, wait_intent};
 
 /// When an edge stops blocking the launch of its dependent. It never relaxes landing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

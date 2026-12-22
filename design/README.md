@@ -6,18 +6,22 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 
 - `design/parity.toml` — manifest defining defaults and screens to verify.
 - `design/akdesign.toml` — workspace manifest; `use` paths in every source are relative to `design/`.
-- `design/tokens/` — `akort.akdesign` (tokens and text styles the sources use) and `akort-oled.akdesign` (mirrors `theme.rs`, checked by `design_token_parity`).
+- `design/tokens/` — `akort.akdesign` (colour, `space` and `radius` tokens and the text styles the sources use) and `akort-oled.akdesign` (mirrors `theme.rs`, checked by `design_token_parity`).
 - `design/components/` — shared parts: `primitives`, `chrome` (rail, headers, status bar), `home`, `conversation` (turns, worker cards, composer, coordinator pane), `workspace` (request, tree and plan cards, outline row) and the onboarding parts. Change these, not a screen's copy.
 - `design/screens/<id>.akdesign` — one artboard per file, 1512x960: `home-triage`, `home-zero`, `thread-tree`, `thread-focus`, `thread-chat`, `needs-you`, `plan`, `onboarding-providers`, `onboarding-import`. `.akd` and `.fig` sources also work.
-- `design/pages/` — page wrappers used to build a `.fig`.
+- `design/pages/` — pages used to build a `.fig`: `components` holds every shared part, and each `<screen>` page adds one screen to it.
 - `design/.parity-out/` — default output directory for generated PNGs and JSON reports (gitignored).
 
 ### Authoring notes
 
 - Content follows the Atlas fixture that the headless captures render, so the design and the app can be compared directly.
 - `app-*` text styles use weight 400 because the app bundles one Inter face and GPUI draws every weight with it.
-- Labels with a fixed `w` use the text width rounded up, as GPUI lays them out. After editing such a label, re-measure it or remove `w`.
+- Single-line labels hug their text (`auto-resize=width-and-height`). The engine rounds the width up, as GPUI does, so never give a label a measured `w`.
+- Set text colour with `color=$tok.*` only, and use tokens inline (`gap=$tok.space.sm`, `px=`, `radius=`). Use `bind` only where there is no shorthand, such as single corners.
+- Give an instance `w` or `h` only when it differs from its component.
+- `spacing_grid` in `akdesign.toml` is 4 px and applies to literal values; off-grid spacing needs a `space` token.
 - The faint dot grid behind the tree and plan canvases is left out. The disabled Send label and the Start thread keycap are more contrasty than the app so that they meet WCAG AA.
+- To read an exported `.fig` back in, build a page from `design/pages/`. A `.fig` built directly from a screen needs `import --split`.
 - Check changes with `akort-design --root design check akdesign.toml`, `lint` and `fmt --check`.
 
 ## Manifest Schema (`design/parity.toml`)

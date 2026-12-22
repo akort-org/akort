@@ -10,6 +10,9 @@ use akort_daemon::fixture::{at, ids};
 use akort_daemon::v1;
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig};
 
+/// `tools/list` size per role, in `CanonicalRole::ALL` order.
+pub const ROLE_TOOL_COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
+
 /// Isolated state directory removed on drop.
 pub struct TestDir(PathBuf);
 

@@ -1,6 +1,15 @@
 //! File locks and worktrees.
 
-use super::*;
+use gpui::{
+    AnyElement, Context, Div, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder as _,
+    px,
+};
+
+use super::locks::{collect_ownership_locks, collect_worktree_rows};
+use super::page::{page_body, page_scroll, section};
+use crate::session::DesktopSession;
+use crate::theme::{AgentState, Token};
+use crate::{components, theme};
 
 pub(super) fn render_ownership_view(
     session: &DesktopSession,

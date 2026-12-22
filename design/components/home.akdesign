@@ -1,161 +1,133 @@
 use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
 component "HomeTopRow" id="home.top" w=1080 h=24 layout=row justify=between items=center fill=$tok.bg.canvas {
-  frame "Top Filters" id="home.top.filters" w=hug h=hug layout=row items=center gap=6 {
-    bind gap = $tok.space.snug
-    instance "prim::FilterActive" id="home.top.filter.all" w=hug h=24
-    instance "prim::FilterIdle" id="home.top.filter.atlas" w=hug h=24 {
+  frame "Top Filters" id="home.top.filters" w=hug h=hug layout=row items=center gap=$tok.space.snug {
+    instance "prim::FilterActive" id="home.top.filter.all"
+    instance "prim::FilterIdle" id="home.top.filter.atlas" {
       override "prim.filter-pill.idle.label" text="Atlas"
     }
-    instance "prim::FilterIdle" id="home.top.filter.beacon" w=hug h=24 {
+    instance "prim::FilterIdle" id="home.top.filter.beacon" {
       override "prim.filter-pill.idle.label" text="Beacon"
     }
   }
-  frame "Top Pulse" id="home.top.pulse" w=hug h=24 layout=row items=center gap=8 px=10 strokes-in-layout=true fill=$tok.bg.sidebar radius=999 {
+  frame "Top Pulse" id="home.top.pulse" w=hug h=24 layout=row items=center gap=$tok.space.sm px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.pill {
     stroke $tok.border.hairline
-    bind corner_radii = $tok.radius.pill
-    bind padding.left = $tok.space.compact
-    bind padding.right = $tok.space.compact
-    bind stroke = $tok.border.hairline
-    text "Claude 88% left" id="home.top.pulse.claude" w=92 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
-    text "·" id="home.top.pulse.sep-1" w=4 h=hug fill=$tok.text.disabled font="Inter" color=$tok.text.disabled auto-resize=height text-style=@tok.app-meta
-    text "Codex 62% left" id="home.top.pulse.codex" w=88 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
-    text "·" id="home.top.pulse.sep-2" w=4 h=hug fill=$tok.text.disabled font="Inter" color=$tok.text.disabled auto-resize=height text-style=@tok.app-meta
-    frame "Top Pulse Host" id="home.top.pulse.host" w=hug h=hug layout=row items=center gap=6 {
-      bind gap = $tok.space.snug
+    text "Claude 88% left" id="home.top.pulse.claude" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+    text "·" id="home.top.pulse.sep-1" font="Inter" color=$tok.text.disabled auto-resize=width-and-height text-style=@tok.app-meta
+    text "Codex 62% left" id="home.top.pulse.codex" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+    text "·" id="home.top.pulse.sep-2" font="Inter" color=$tok.text.disabled auto-resize=width-and-height text-style=@tok.app-meta
+    frame "Top Pulse Host" id="home.top.pulse.host" w=hug h=hug layout=row items=center gap=$tok.space.snug {
       ellipse "Top Pulse Dot" id="home.top.pulse.dot" w=6 h=6 fill=$tok.state.running
-      text "This Mac" id="home.top.pulse.host.label" w=52 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-meta
+      text "This Mac" id="home.top.pulse.host.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
     }
   }
 }
-component "LaunchComposer" id="home.launch" w=1080 h=58 layout=row items=center gap=12 p=12 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+component "LaunchComposer" id="home.launch" w=1080 h=58 layout=row items=center gap=$tok.space.md p=$tok.space.md strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
   stroke $tok.border.card
-  bind corner_radii = $tok.radius.card
-  bind stroke = $tok.border.card
-  frame "Launch Project" id="home.launch.project" w=hug h=32 layout=row items=center gap=6 px=10 strokes-in-layout=true fill=$tok.bg.elevated radius=8 {
+  frame "Launch Project" id="home.launch.project" w=hug h=32 layout=row items=center gap=$tok.space.snug px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
     stroke $tok.border.card
-    bind corner_radii = $tok.radius.btn
-    bind gap = $tok.space.snug
-    bind padding.left = $tok.space.compact
-    bind padding.right = $tok.space.compact
-    bind stroke = $tok.border.card
-    frame "Launch Project Tile" id="home.launch.project.tile" w=18 h=18 layout=row justify=center items=center fill=$tok.bg.elevated radius=6 {
+    frame "Launch Project Tile" id="home.launch.project.tile" w=18 h=18 layout=row justify=center items=center fill=$tok.bg.elevated radius=$tok.radius.chip {
       stroke $tok.border.card
-      bind corner_radii = $tok.radius.chip
-      bind stroke = $tok.border.card
-      text "A" id="home.launch.project.letter" w=8 h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-monogram
+      text "A" id="home.launch.project.letter" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-monogram
     }
-    text "Atlas" id="home.launch.project.name" w=30 h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-chrome
+    text "Atlas" id="home.launch.project.name" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
     icon "chevron-down" id="home.launch.project.chevron" size=12 color=$tok.text.tertiary
   }
-  text "What do you want to work on?" id="home.launch.placeholder" w=fill h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-question
-  frame "Launch Worktree" id="home.launch.worktree" w=hug h=32 layout=row items=center gap=6 px=10 strokes-in-layout=true fill=$tok.bg.elevated radius=999 {
+  text "What do you want to work on?" id="home.launch.placeholder" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-question
+  frame "Launch Worktree" id="home.launch.worktree" w=hug h=32 layout=row items=center gap=$tok.space.snug px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.pill {
     stroke $tok.border.card
-    bind corner_radii = $tok.radius.pill
-    bind gap = $tok.space.snug
-    bind padding.left = $tok.space.compact
-    bind padding.right = $tok.space.compact
-    bind stroke = $tok.border.card
     icon "git-branch" id="home.launch.worktree.icon" size=13 color=$tok.brand.accent
-    text "New worktree" id="home.launch.worktree.label" w=83 h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-chrome
+    text "New worktree" id="home.launch.worktree.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-chrome
   }
-  frame "Launch Start" id="home.launch.start" w=hug h=32 layout=row items=center gap=8 px=12 fill=$tok.brand.primary radius=8 {
-    bind corner_radii = $tok.radius.btn
-    text "Start thread" id="home.launch.start.label" w=70 h=hug fill=$tok.text.on-primary font="Inter" color=$tok.text.on-primary auto-resize=height text-style=@tok.app-chrome
-    frame "Launch Start Key" id="home.launch.start.key" w=hug h=18 layout=row items=center px=4 fill=$tok.brand.primary-keycap radius=6 {
-      bind corner_radii = $tok.radius.chip
-      text "↵" id="home.launch.start.key.label" w=11 h=hug fill=$tok.text.on-primary font="Inter" color=$tok.text.on-primary auto-resize=height text-style=@tok.app-return
+  frame "Launch Start" id="home.launch.start" w=hug h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.md fill=$tok.brand.primary radius=$tok.radius.btn {
+    text "Start thread" id="home.launch.start.label" font="Inter" color=$tok.text.on-primary auto-resize=width-and-height text-style=@tok.app-chrome
+    frame "Launch Start Key" id="home.launch.start.key" w=hug h=18 layout=row items=center px=$tok.space.xs fill=$tok.brand.primary-keycap radius=$tok.radius.chip {
+      text "↵" id="home.launch.start.key.label" font="Inter" color=$tok.text.on-primary auto-resize=width-and-height text-style=@tok.app-return
     }
   }
 }
-component-set "SectionLabel" id="home.section" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
-  component "SectionNeedsYou" id="home.section.needs" w=1080 h=24 layout=row items=center gap=8 {
-    text "NEEDS YOU" id="home.section.needs.label" w=64 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-section
-    instance "prim::CountWarn" id="home.section.needs.count" w=20 h=20
+component-set "SectionLabel" id="home.section" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "SectionNeedsYou" id="home.section.needs" w=1080 h=24 layout=row items=center gap=$tok.space.sm {
+    text "NEEDS YOU" id="home.section.needs.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
+    instance "prim::CountWarn" id="home.section.needs.count"
   }
-  component "SectionActive" id="home.section.active" w=1080 h=24 layout=row items=center gap=8 {
-    text "ACTIVE THREADS" id="home.section.active.label" w=95 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-section
-    instance "prim::CountNeutral" id="home.section.active.count" w=20 h=20
+  component "SectionActive" id="home.section.active" w=1080 h=24 layout=row items=center gap=$tok.space.sm {
+    text "ACTIVE THREADS" id="home.section.active.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
+    instance "prim::CountNeutral" id="home.section.active.count"
   }
 }
-component-set "TriageCard" id="home.triage" w=hug h=hug layout=column gap=12 fill=$tok.bg.sidebar {
-  component "TriageBlocking" id="home.triage.blocking" w=532 h=139 layout=column justify=between p=16 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+component-set "TriageCard" id="home.triage" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "TriageBlocking" id="home.triage.blocking" w=532 h=139 layout=column justify=between p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
     stroke $tok.border.amber
-    bind corner_radii = $tok.radius.card
-    bind stroke = $tok.border.amber
-    frame "Triage Blocking Ask" id="home.triage.blocking.ask" w=fill h=hug layout=column gap=12 {
+    frame "Triage Blocking Ask" id="home.triage.blocking.ask" w=fill h=hug layout=column gap=$tok.space.md {
       frame "Triage Blocking Head" id="home.triage.blocking.head" w=fill h=21 layout=row justify=between items=center {
-        frame "Triage Blocking Source" id="home.triage.blocking.source" w=hug h=hug layout=row items=center gap=8 {
+        frame "Triage Blocking Source" id="home.triage.blocking.source" w=hug h=hug layout=row items=center gap=$tok.space.sm {
           instance "prim::ProjectTile" id="home.triage.blocking.tile" w=18 h=18 {
             override "prim.tile.project.label" text="A"
           }
-          text "Atlas" id="home.triage.blocking.project" w=28 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
-          text "Live courier tracking" id="home.triage.blocking.thread" w=126 h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+          text "Atlas" id="home.triage.blocking.project" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+          text "Live courier tracking" id="home.triage.blocking.thread" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
         }
-        instance "prim::StateNeedsYou" id="home.triage.blocking.kind" w=hug h=20 {
+        instance "prim::StateNeedsYou" id="home.triage.blocking.kind" {
           override "prim.state-pill.needs-you.label" text="Blocking"
         }
       }
-      text "How often should we refresh the map?" id="home.triage.blocking.question" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-question
+      text "How often should we refresh the map?" id="home.triage.blocking.question" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-question
     }
     frame "Triage Blocking Actions" id="home.triage.blocking.actions" w=fill h=28 layout=row justify=between items=center {
-      frame "Triage Blocking Buttons" id="home.triage.blocking.buttons" w=hug h=hug layout=row items=center gap=8 {
-        instance "prim::BtnPrimary" id="home.triage.blocking.answer" w=hug h=28 {
+      frame "Triage Blocking Buttons" id="home.triage.blocking.buttons" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+        instance "prim::BtnPrimary" id="home.triage.blocking.answer" {
           override "prim.action-btn.primary.label" text="Every 5s"
         }
-        instance "prim::BtnSecondary" id="home.triage.blocking.review" w=hug h=28
+        instance "prim::BtnSecondary" id="home.triage.blocking.review"
       }
-      text "16d ago" id="home.triage.blocking.age" w=45 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta
+      text "16d ago" id="home.triage.blocking.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
     }
   }
-  component "TriageApproval" id="home.triage.approval" w=532 h=139 layout=column justify=between p=16 strokes-in-layout=true fill=$tok.bg.card radius=14 {
+  component "TriageApproval" id="home.triage.approval" w=532 h=139 layout=column justify=between p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
     stroke $tok.border.amber
-    bind corner_radii = $tok.radius.card
-    bind stroke = $tok.border.amber
-    frame "Triage Approval Ask" id="home.triage.approval.ask" w=fill h=hug layout=column gap=12 {
+    frame "Triage Approval Ask" id="home.triage.approval.ask" w=fill h=hug layout=column gap=$tok.space.md {
       frame "Triage Approval Head" id="home.triage.approval.head" w=fill h=21 layout=row justify=between items=center {
-        frame "Triage Approval Source" id="home.triage.approval.source" w=hug h=hug layout=row items=center gap=8 {
+        frame "Triage Approval Source" id="home.triage.approval.source" w=hug h=hug layout=row items=center gap=$tok.space.sm {
           instance "prim::ProjectTile" id="home.triage.approval.tile" w=18 h=18 {
             override "prim.tile.project.label" text="A"
           }
-          text "Atlas" id="home.triage.approval.project" w=28 h=hug fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
-          text "Live courier tracking" id="home.triage.approval.thread" w=126 h=hug fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+          text "Atlas" id="home.triage.approval.project" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+          text "Live courier tracking" id="home.triage.approval.thread" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
         }
-        instance "prim::StateNeedsYou" id="home.triage.approval.kind" w=hug h=20 {
+        instance "prim::StateNeedsYou" id="home.triage.approval.kind" {
           override "prim.state-pill.needs-you.label" text="Approval"
         }
       }
-      text "Allow map snapshots?" id="home.triage.approval.question" w=fill h=hug fill=$tok.text.body font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-question
+      text "Allow map snapshots?" id="home.triage.approval.question" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-question
     }
     frame "Triage Approval Actions" id="home.triage.approval.actions" w=fill h=28 layout=row justify=between items=center {
-      frame "Triage Approval Buttons" id="home.triage.approval.buttons" w=hug h=hug layout=row items=center gap=8 {
-        instance "prim::BtnSecondary" id="home.triage.approval.review" w=hug h=28
+      frame "Triage Approval Buttons" id="home.triage.approval.buttons" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+        instance "prim::BtnSecondary" id="home.triage.approval.review"
       }
-      text "16d ago" id="home.triage.approval.age" w=45 h=hug fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-meta
+      text "16d ago" id="home.triage.approval.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
     }
   }
 }
-component "ProjectHead" id="home.project-head" w=1078 h=44 layout=row justify=between items=center px=16 fill=$tok.bg.elevated radius=[14, 14, 0, 0] {
+component "ProjectHead" id="home.project-head" w=1078 h=44 layout=row justify=between items=center px=$tok.space.lg fill=$tok.bg.elevated radius=[14, 14, 0, 0] {
   bind corner_radius.top_left = $tok.radius.card
   bind corner_radius.top_right = $tok.radius.card
-  frame "Project Head Lead" id="home.project-head.lead" w=hug h=hug layout=row items=center gap=8 {
-    instance "prim::ProjectTile" id="home.project-head.tile" w=20 h=20
-    text "Atlas" id="home.project-head.name" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
+  frame "Project Head Lead" id="home.project-head.lead" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+    instance "prim::ProjectTile" id="home.project-head.tile"
+    text "Atlas" id="home.project-head.name" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
   }
-  text "3 threads" id="home.project-head.count" fill=$tok.text.tertiary font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+  text "3 threads" id="home.project-head.count" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
 }
-component "HomeThreadRow" id="home.thread-row" w=1078 h=59 layout=row justify=between items=center px=16 fill=$tok.bg.card stroke-weights=[1, 0, 0, 0] {
+component "HomeThreadRow" id="home.thread-row" w=1078 h=59 layout=row justify=between items=center px=$tok.space.lg fill=$tok.bg.card stroke-weights=[1, 0, 0, 0] {
   stroke $tok.border.hairline
-  bind stroke = $tok.border.hairline
-  frame "Thread Row Lead" id="home.thread-row.lead" w=hug h=hug layout=row items=center gap=12 {
+  frame "Thread Row Lead" id="home.thread-row.lead" w=hug h=hug layout=row items=center gap=$tok.space.md {
     ellipse "Thread Row Dot" id="home.thread-row.dot" w=8 h=8 fill=$tok.state.running
-    frame "Thread Row Copy" id="home.thread-row.copy" w=hug h=hug layout=column gap=2 {
-      bind gap = $tok.space.hair
-      text "Search ranking" id="home.thread-row.title" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
-      text "4 agents working, 1 waiting" id="home.thread-row.summary" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+    frame "Thread Row Copy" id="home.thread-row.copy" w=hug h=hug layout=column gap=$tok.space.hair {
+      text "Search ranking" id="home.thread-row.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
+      text "4 agents working, 1 waiting" id="home.thread-row.summary" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
     }
   }
   slot "state" {
-    instance "prim::StateRunning" id="home.thread-row.state" w=hug h=20
+    instance "prim::StateRunning" id="home.thread-row.state"
   }
 }

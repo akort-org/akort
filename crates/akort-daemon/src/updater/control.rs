@@ -17,6 +17,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
+use crate::file_lock::HeldFileLock;
 use crate::storage::{self, Accepted, DATABASE_FILE, Decision, Tx};
 use crate::updater::activate::{self, ActivationPlan, begin_daemon_activation};
 use crate::updater::manifest::{
@@ -464,22 +465,15 @@ fn parse_expected_handoff(
     Ok(record)
 }
 
-fn acquire_desktop_handoff_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
-    let file = open_desktop_handoff_lock_file(state_dir)?;
-    file.lock()?;
-    Ok(file)
+fn acquire_desktop_handoff_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
+    Ok(HeldFileLock::exclusive(open_desktop_handoff_lock_file(
+        state_dir,
+    )?)?)
 }
 
 /// The handoff lock if it is free right now; `None` while another reader or claimer holds it.
-fn try_acquire_desktop_handoff_lock(
-    state_dir: &Path,
-) -> Result<Option<std::fs::File>, DaemonError> {
-    let file = open_desktop_handoff_lock_file(state_dir)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
-    }
+fn try_acquire_desktop_handoff_lock(state_dir: &Path) -> Result<Option<HeldFileLock>, DaemonError> {
+    Ok(HeldFileLock::try_exclusive(open_desktop_handoff_lock_file(state_dir)?)?.ok())
 }
 
 fn open_desktop_handoff_lock_file(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
@@ -550,25 +544,21 @@ fn record_consumed_handoff_id_locked(state_dir: &Path, update_id: &str) -> Resul
 #[derive(Debug)]
 struct HandoffClaim {
     path: PathBuf,
-    file: Option<std::fs::File>,
+    lock: Option<HeldFileLock>,
 }
 
 impl HandoffClaim {
     /// Locks a claim just renamed under the handoff lock, so no recovery can see it unlocked first.
     fn hold(path: PathBuf) -> Result<Self, DaemonError> {
         let held = open_claim_file(&path).and_then(|file| {
-            if try_lock_file(&file)? {
-                Ok(file)
-            } else {
-                Err(DaemonError::Invalid(
-                    "a fresh desktop handoff claim is already locked".into(),
-                ))
-            }
+            HeldFileLock::try_exclusive(file)?.map_err(|_| {
+                DaemonError::Invalid("a fresh desktop handoff claim is already locked".into())
+            })
         });
         match held {
-            Ok(file) => Ok(Self {
+            Ok(lock) => Ok(Self {
                 path,
-                file: Some(file),
+                lock: Some(lock),
             }),
             Err(err) => {
                 let _ = std::fs::remove_file(&path);
@@ -580,8 +570,8 @@ impl HandoffClaim {
     /// Reads through the locked handle, which Windows byte-range locks require.
     fn read_bounded(&self) -> Result<Vec<u8>, DaemonError> {
         use std::io::Read;
-        let file = self
-            .file
+        let file: &std::fs::File = self
+            .lock
             .as_ref()
             .ok_or_else(|| DaemonError::Invalid("desktop handoff claim was released".into()))?;
         let mut raw = Vec::new();
@@ -596,7 +586,7 @@ impl HandoffClaim {
 
     /// Removes the claim; the caller holds the handoff lock so no recovery observes the gap.
     fn release_locked(mut self, updates_dir: &Path) -> Result<(), DaemonError> {
-        drop(self.file.take());
+        drop(self.lock.take());
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -615,14 +605,6 @@ fn open_claim_file(path: &Path) -> Result<std::fs::File, DaemonError> {
         opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     Ok(opts.open(path)?)
-}
-
-fn try_lock_file(file: &std::fs::File) -> Result<bool, DaemonError> {
-    match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
-    }
 }
 
 /// Removes claims whose consumer died and returns the update ids of claims still held (`None` if unreadable).
@@ -649,8 +631,8 @@ fn sweep_handoff_claims_locked(updates_dir: &Path) -> Result<Vec<Option<String>>
             Err(DaemonError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-        if try_lock_file(&file)? {
-            drop(file);
+        if let Ok(lock) = HeldFileLock::try_exclusive(file)? {
+            drop(lock);
             std::fs::remove_file(&path)?;
             removed = true;
             continue;
@@ -4002,7 +3984,7 @@ mod tests {
         );
         assert!(live.path.exists(), "an in-flight claim is never stolen");
         assert!(!dead.exists(), "a crashed consumer's claim is recovered");
-        drop(live.file);
+        drop(live.lock);
         assert!(
             sweep_handoff_claims_locked(&updates)
                 .expect("sweep")

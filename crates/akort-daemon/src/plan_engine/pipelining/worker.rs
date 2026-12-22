@@ -5,17 +5,18 @@ mod moves;
 mod plan;
 mod settle;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use tokio::sync::Notify;
 use tonic::Status;
 
 use super::RECONCILE_KIND;
 use super::git::RepoGit;
 use crate::daemon::AkortDaemon;
-use crate::error::{Rejection, issue_status};
+use crate::error::{DaemonError, Rejection, issue_status};
 use crate::storage::{Tx, blob_payload};
 use claim::Claim;
 use plan::Next;
@@ -207,6 +208,15 @@ pub async fn intent_note(daemon: &AkortDaemon, intent_key: &str) -> Result<Optio
         .await?
         .ok_or_else(|| Status::not_found(format!("no reconcile intent {intent_key}")))?;
     Ok(claim::read_note(intent_key, payload.as_deref()))
+}
+
+/// The nodes with a reconcile intent that is queued or running.
+pub(crate) fn unfinished(sql: &Connection) -> Result<BTreeSet<String>, DaemonError> {
+    let mut rows = sql.prepare_cached(
+        "SELECT target_id FROM outbox WHERE kind = ?1 AND state IN ('pending', 'claimed')",
+    )?;
+    let nodes = rows.query_map([RECONCILE_KIND], |row| row.get(0))?;
+    Ok(nodes.collect::<Result<_, _>>()?)
 }
 
 async fn is_finished(daemon: &AkortDaemon, intent_key: &str) -> Result<bool, Status> {

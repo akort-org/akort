@@ -10,6 +10,8 @@ use gpui::{
 
 mod chrome;
 mod contracts;
+mod leases;
+pub(in crate::views) mod live;
 mod log;
 mod ownership;
 mod resources;
@@ -22,6 +24,7 @@ use chrome::{
     section_header, status_row,
 };
 use contracts::render_contracts;
+use leases::render_leases;
 use log::render_log;
 #[cfg(test)]
 use log::{LogEntry, filter_log_entries, format_transcript_log_entry};
@@ -61,6 +64,7 @@ struct DetailsUiState {
     route_tab_active: bool,
     design_tab_active: bool,
     last_details_sub_view: DetailsSubView,
+    lease_armed: Option<leases::Armed>,
     log_find_open: bool,
     log_follow: bool,
     log_find_sub: Option<Subscription>,
@@ -79,6 +83,7 @@ impl Default for DetailsUiState {
             route_tab_active: false,
             design_tab_active: false,
             last_details_sub_view: DetailsSubView::Resources,
+            lease_armed: None,
             log_find_open: false,
             log_follow: true,
             log_find_sub: None,

@@ -5,8 +5,11 @@ import {
   INSTALL_COPY,
   detectInstallOs,
   formatInstallCommands,
+  getInstallMethod,
   getInstallTab,
   getNextInstallTabIndex,
+  type InstallMethodId,
+  type InstallMethodSpec,
   type InstallOs,
   type InstallTabSpec,
 } from "./content/install";
@@ -14,6 +17,7 @@ import { CopyChip } from "./CopyChip";
 
 export interface InstallProps {
   initialOs?: InstallOs;
+  initialMethod?: InstallMethodId;
 }
 
 export function applyInstallTabKey(
@@ -32,8 +36,43 @@ export function applyInstallTabKey(
   return nextTab.id;
 }
 
-function InstallPanel({ tab, active }: { tab: InstallTabSpec; active: boolean }) {
+export function applyMethodTabKey(
+  event: Pick<KeyboardEvent, "key" | "preventDefault">,
+  methods: readonly InstallMethodSpec[],
+  currentIndex: number,
+  onSelect: (method: InstallMethodId) => void,
+  onFocus: (method: InstallMethodId) => void,
+): InstallMethodId | null {
+  const nextIndex = getNextInstallTabIndex(currentIndex, event.key, methods.length);
+  if (nextIndex === null) return null;
+  const nextMethod = methods[nextIndex];
+  if (!nextMethod) return null;
+  event.preventDefault();
+  onSelect(nextMethod.id);
+  onFocus(nextMethod.id);
+  return nextMethod.id;
+}
+
+function InstallPanel({
+  tab,
+  active,
+  selectedMethodId,
+  onSelectMethod,
+}: {
+  tab: InstallTabSpec;
+  active: boolean;
+  selectedMethodId: InstallMethodId;
+  onSelectMethod: (method: InstallMethodId) => void;
+}) {
   const listRef = useRef<HTMLOListElement | null>(null);
+  const methodRefs = useRef<Partial<Record<InstallMethodId, HTMLButtonElement | null>>>({});
+  const activeMethod = getInstallMethod(tab, selectedMethodId);
+
+  function handleMethodKeyDown(event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
+    applyMethodTabKey(event, tab.methods, currentIndex, onSelectMethod, (id) =>
+      methodRefs.current[id]?.focus(),
+    );
+  }
 
   return (
     <div
@@ -44,35 +83,102 @@ function InstallPanel({ tab, active }: { tab: InstallTabSpec; active: boolean })
       className="install-block"
     >
       <div className="install-block-head">
-        <span className="install-block-label mono">{tab.blockLabel}</span>
-        <CopyChip
-          text={formatInstallCommands(tab)}
-          labels={{ ...INSTALL_COPY.copy, idleAriaLabel: tab.copyAriaLabel }}
-          selectRef={listRef}
-        />
-      </div>
-      <ol ref={listRef} className="install-commands" aria-label={tab.commandsLabel}>
-        {tab.lines.map((line) =>
-          "comment" in line ? (
-            <li key={line.id} className="install-comment mono">
-              <code>{line.comment}</code>
-            </li>
-          ) : (
-            <li key={line.id} className="install-command mono">
-              <span className="install-prompt" aria-hidden="true">
-                $
-              </span>
-              <code>{line.command}</code>
-            </li>
-          ),
+        <div
+          className="install-methods"
+          role="tablist"
+          aria-label={`${tab.label} ${INSTALL_COPY.methodSwitcherLabel.toLowerCase()}`}
+        >
+          {tab.methods.map((method, index) => {
+            const selected = method.id === activeMethod.id;
+            return (
+              <button
+                key={method.id}
+                ref={(el) => {
+                  methodRefs.current[method.id] = el;
+                }}
+                id={`install-method-${tab.id}-${method.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`install-method-panel-${tab.id}-${method.id}`}
+                tabIndex={selected ? 0 : -1}
+                className={
+                  selected ? "install-method-tab install-method-tab--active mono" : "install-method-tab mono"
+                }
+                onClick={() => onSelectMethod(method.id)}
+                onKeyDown={(event) => handleMethodKeyDown(event, index)}
+              >
+                <span>{method.label}</span>
+                {method.badge ? (
+                  <>
+                    <span className="sr-only"> (</span>
+                    <span className="install-tab-badge mono">{method.badge}</span>
+                    <span className="sr-only">)</span>
+                  </>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {activeMethod.lines.length > 0 ? (
+          <CopyChip
+            text={formatInstallCommands(tab, activeMethod.id)}
+            labels={{ ...INSTALL_COPY.copy, idleAriaLabel: activeMethod.copyAriaLabel }}
+            selectRef={listRef}
+          />
+        ) : (
+          <a
+            href={INSTALL_COPY.releasesButton.href}
+            className="copy-btn install-releases-btn"
+            rel="noopener noreferrer"
+            aria-label={INSTALL_COPY.releasesButton.ariaLabel}
+          >
+            <span>{INSTALL_COPY.releasesButton.label}</span>
+            <ExternalIcon size={14} />
+          </a>
         )}
-      </ol>
+      </div>
+
+      <div
+        id={`install-method-panel-${tab.id}-${activeMethod.id}`}
+        role="tabpanel"
+        aria-labelledby={`install-method-${tab.id}-${activeMethod.id}`}
+      >
+        {activeMethod.lines.length > 0 ? (
+          <ol ref={listRef} className="install-commands" aria-label={activeMethod.commandsLabel}>
+            {activeMethod.lines.map((line) => (
+              <li key={line.id} className="install-command mono">
+                <span className="install-prompt" aria-hidden="true">
+                  $
+                </span>
+                <code>{line.command}</code>
+              </li>
+            ))}
+          </ol>
+        ) : activeMethod.notice ? (
+          <div className="install-notice-body">
+            <p className="install-notice-title">{activeMethod.notice.title}</p>
+            <p className="install-notice-copy">{activeMethod.notice.body}</p>
+          </div>
+        ) : null}
+
+        {activeMethod.footnote ? (
+          <p className="install-footnote mono">{activeMethod.footnote}</p>
+        ) : null}
+      </div>
     </div>
   );
 }
 
-export function Install({ initialOs }: InstallProps) {
+export function Install({ initialOs, initialMethod }: InstallProps) {
   const [activeOs, setActiveOs] = useState<InstallOs>(initialOs ?? DEFAULT_INSTALL_OS);
+  const [methodsByOs, setMethodsByOs] = useState<Record<InstallOs, InstallMethodId>>(() => ({
+    windows:
+      initialOs === "windows" && initialMethod ? initialMethod : getInstallTab("windows").defaultMethod,
+    linux: initialOs === "linux" && initialMethod ? initialMethod : getInstallTab("linux").defaultMethod,
+    macos: initialOs === "macos" && initialMethod ? initialMethod : getInstallTab("macos").defaultMethod,
+  }));
   const tabRefs = useRef<Partial<Record<InstallOs, HTMLButtonElement | null>>>({});
 
   // Defer OS auto-detection until after hydration so SSR and initial client render match.
@@ -85,6 +191,10 @@ export function Install({ initialOs }: InstallProps) {
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
     applyInstallTabKey(event, currentIndex, setActiveOs, (os) => tabRefs.current[os]?.focus());
+  }
+
+  function handleSelectMethod(os: InstallOs, method: InstallMethodId) {
+    setMethodsByOs((prev) => ({ ...prev, [os]: method }));
   }
 
   return (
@@ -129,7 +239,13 @@ export function Install({ initialOs }: InstallProps) {
         </div>
 
         {INSTALL_COPY.tabs.map((tab) => (
-          <InstallPanel key={tab.id} tab={tab} active={tab.id === activeTab.id} />
+          <InstallPanel
+            key={tab.id}
+            tab={tab}
+            active={tab.id === activeTab.id}
+            selectedMethodId={methodsByOs[tab.id]}
+            onSelectMethod={(method) => handleSelectMethod(tab.id, method)}
+          />
         ))}
 
         <p className="install-note">

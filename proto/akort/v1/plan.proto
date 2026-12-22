@@ -19,6 +19,8 @@ service PlanService {
   rpc LaneInspect(Target) returns (LaneInspection);
   rpc GetScope(Target) returns (LeadScope);
   rpc CheckScopeCriteria(Target) returns (ScopeCriteriaReport);
+  // Only nodes with a code-ready mark or recorded upstreams have a row.
+  rpc ListNodePipelining(ListNodePipeliningRequest) returns (ListNodePipeliningResponse);
 
   rpc EditNode(EditNodeRequest) returns (Receipt);
   rpc ReviewDelta(ReviewDeltaRequest) returns (Receipt);
@@ -43,6 +45,9 @@ service PlanService {
   rpc ApproveDesign(ApproveDesignRequest) returns (Receipt);
   rpc ReviseDesign(ReviseDesignRequest) returns (Receipt);
   rpc WaiveDesignGate(WaiveDesignGateRequest) returns (Receipt);
+
+  // Queues a reconcile of the node in meta.target; an ACCEPTED receipt means it still has to run.
+  rpc ReconcileUpstream(ReconcileUpstreamRequest) returns (Receipt);
 }
 
 enum PlanNodeKind {
@@ -140,6 +145,14 @@ enum ScopeCriterionState {
   SCOPE_CRITERION_STATE_OPEN = 0;
   SCOPE_CRITERION_STATE_VERIFIED = 1;
   SCOPE_CRITERION_STATE_WAIVED = 2;
+}
+
+enum ReconcileStateKind {
+  RECONCILE_STATE_KIND_UNSPECIFIED = 0;
+  RECONCILE_STATE_KIND_NONE = 1;
+  RECONCILE_STATE_KIND_CLEAN = 2;
+  RECONCILE_STATE_KIND_NEEDS_RECONCILE = 3;
+  RECONCILE_STATE_KIND_RECONCILED = 4;
 }
 
 message PlanNode {
@@ -472,6 +485,42 @@ message ReviewVerdict {
   Ref batch_ref = 4;
 }
 
+message ContractBump {
+  string name = 1;
+  uint64 consumed = 2;
+  uint64 published = 3;
+}
+
+message NodeUpstream {
+  string prerequisite_id = 1;
+  // False for a prerequisite that was done before launch: it owes nothing and its state is NONE.
+  bool speculative = 2;
+  string base_sha = 3;
+  optional string final_sha = 4;
+  optional ReconcileStateKind state = 5;
+  optional string reconciled_sha = 6;
+  // Snake-case reason name; empty unless state is NEEDS_RECONCILE.
+  string reason = 7;
+  string detail = 8;
+  // At most 50 entries; paths_total counts all of them.
+  repeated string paths = 9;
+  uint64 paths_total = 10;
+  repeated ContractBump bumped_contracts = 11;
+}
+
+message NodePipelining {
+  string node_id = 1;
+  bool code_ready = 2;
+  string code_ready_sha = 3;
+  optional string code_ready_branch = 4;
+  optional string final_sha = 5;
+  // The most urgent state among the speculative upstreams.
+  optional ReconcileStateKind state = 6;
+  // A reconcile is queued or running, or a move of the lane is unfinished.
+  bool reconcile_running = 7;
+  repeated NodeUpstream upstreams = 8;
+}
+
 message ListNodesRequest {
   Window window = 1;
 }
@@ -556,6 +605,15 @@ message ListLandingStagesRequest {
 }
 message ListLandingStagesResponse {
   repeated LandingStage rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListNodePipeliningRequest {
+  Window window = 1;
+}
+message ListNodePipeliningResponse {
+  repeated NodePipelining rows = 1;
   PageInfo page = 2;
   Cursor at = 3;
 }
@@ -690,4 +748,8 @@ message ReviseDesignRequest {
 message WaiveDesignGateRequest {
   CommandMeta meta = 1;
   string reason = 2;
+}
+
+message ReconcileUpstreamRequest {
+  CommandMeta meta = 1;
 }

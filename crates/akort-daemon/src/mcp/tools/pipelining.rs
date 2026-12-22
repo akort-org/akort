@@ -9,12 +9,14 @@ use crate::mcp::catalog::NextStep;
 use crate::plan_engine::grants::{overlapping_locks, unreleased_planned_paths};
 use crate::plan_engine::pipelining::command::{
     BRANCH_MOVED, BRANCH_UNRESOLVED, COMMIT_MISSING, GIT_FAILED, MarkCodeReadyRequest,
-    RECONCILE_RESULT, ReconcileUpstreamRequest,
+    RECONCILE_RESULT,
 };
-use crate::plan_engine::pipelining::gate::live_bumps;
+use crate::plan_engine::pipelining::view::{
+    DepView, bumps_of, needs_of, node_view, reconciled_sha,
+};
 use crate::plan_engine::pipelining::{
     ContractBump, NeedsReconcile, ReconcileBaseline, ReconcileReason, ReconcileState,
-    SpeculativeDep, Upstream, intent_note, wait_intent,
+    SpeculativeDep, intent_note, wait_intent,
 };
 use crate::staging::STAGED_BATCH_KIND;
 
@@ -71,7 +73,7 @@ async fn reconcile_within(
 ) -> Result<(Value, bool), McpError> {
     reject_unknown_keys(args, &LANE_ARGS)?;
     let node_id = req_str(args, "node_id")?;
-    let request = ReconcileUpstreamRequest {
+    let request = v1::ReconcileUpstreamRequest {
         meta: lane_meta(daemon, actor, args, node_id, request_id)?,
     };
     let receipt = daemon.submit(actor, request).await?;
@@ -195,11 +197,6 @@ fn state_label(state: &ReconcileState) -> &'static str {
     }
 }
 
-fn node_state_label(state: &DaemonState, node_id: &str) -> &'static str {
-    let projected = state.internal.pipelining.node_state(node_id);
-    projected.map_or("none", state_label)
-}
-
 /// The baseline the verifier picks for a speculative or adopted lane when the caller names none.
 pub(super) fn verify_baseline(state: &DaemonState, node_id: &str) -> Option<ReconcileBaseline> {
     let stored = state.internal.pipelining.baselines.get(node_id);
@@ -212,33 +209,32 @@ pub(super) fn verify_baseline(state: &DaemonState, node_id: &str) -> Option<Reco
 
 /// `None` for a node with no mark and no rows, so existing payloads keep their exact shape.
 pub(super) fn node_json(state: &DaemonState, node_id: &str) -> Option<Value> {
-    let pipelining = &state.internal.pipelining;
-    let mark = pipelining.mark(node_id);
-    let rows = pipelining.upstreams.get(node_id);
-    if mark.is_none() && rows.is_none_or(|rows| rows.is_empty()) {
-        return None;
-    }
-    let upstreams: Vec<Value> = rows
-        .into_iter()
-        .flatten()
-        .map(|(id, upstream)| match upstream {
-            Upstream::AfterDone => json!({ "prerequisite_id": id, "disposition": "after_done" }),
-            Upstream::Speculative(dep) => dep_json(state, node_id, id, dep),
-        })
-        .collect();
+    let view = node_view(state, node_id)?;
+    let upstreams = view.upstreams.iter().map(|upstream| {
+        let id = upstream.prerequisite_id;
+        match &upstream.speculative {
+            None => json!({ "prerequisite_id": id, "disposition": "after_done" }),
+            Some(dep) => dep_json(id, dep),
+        }
+    });
     Some(json!({
-        "code_ready": mark.map(|mark| json!({
+        "code_ready": view.mark.map(|mark| json!({
             "sha": mark.sha, "branch": mark.branch, "final_sha": mark.final_sha,
         })),
-        "reconcile_state": node_state_label(state, node_id),
-        "move_in_progress": pipelining.moves.contains_key(node_id),
+        "reconcile_state": view.state.map_or("none", state_label),
+        "move_in_progress": view.move_in_progress,
         "verify_baseline": verify_baseline(state, node_id),
-        "upstreams": upstreams,
+        "upstreams": upstreams.collect::<Vec<_>>(),
     }))
 }
 
-fn dep_json(state: &DaemonState, node_id: &str, id: &str, dep: &SpeculativeDep) -> Value {
-    let needs = needs_of(dep);
+fn dep_json(id: &str, view: &DepView<'_>) -> Value {
+    let DepView {
+        dep,
+        needs,
+        bumps,
+        reconciled_sha,
+    } = view;
     json!({
         "prerequisite_id": id,
         "disposition": "speculative",
@@ -251,33 +247,10 @@ fn dep_json(state: &DaemonState, node_id: &str, id: &str, dep: &SpeculativeDep) 
         "detail": needs.map(|needs| &needs.detail),
         "paths": needs.map_or(&[][..], |needs| &needs.paths),
         "paths_total": needs.map_or(0, |needs| needs.paths_total),
-        "bumped_contracts": bumps_of(state, node_id, dep),
+        "bumped_contracts": bumps,
         "observed_tip": dep.bump.as_ref().map(|bump| &bump.observed_tip),
-        "reconciled_sha": reconciled_sha(dep),
+        "reconciled_sha": reconciled_sha,
     })
-}
-
-fn reconciled_sha(dep: &SpeculativeDep) -> Option<&String> {
-    match &dep.state {
-        ReconcileState::Reconciled { reconciled_sha } => Some(reconciled_sha),
-        _ => None,
-    }
-}
-
-fn needs_of(dep: &SpeculativeDep) -> Option<&NeedsReconcile> {
-    match &dep.state {
-        ReconcileState::NeedsReconcile(needs) => Some(needs),
-        _ => None,
-    }
-}
-
-/// The live bumps, else the ones a run recorded.
-fn bumps_of(state: &DaemonState, node_id: &str, dep: &SpeculativeDep) -> Vec<ContractBump> {
-    let live = live_bumps(state, node_id, dep);
-    match needs_of(dep) {
-        Some(needs) if live.is_empty() => needs.bumped_contracts.clone(),
-        _ => live,
-    }
 }
 
 /// Launched lanes of the mission and the commit each has to start from.

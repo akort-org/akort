@@ -221,3 +221,100 @@ pub(super) fn render_outcome(
         _ => None,
     }
 }
+
+pub(super) fn build_fallback_policy_save(
+    snapshot: &StoreSnapshot,
+    selected_role: &str,
+    draft: &PolicyDraft,
+) -> (v1::FallbackPolicy, Vec<v1::FallbackEntry>) {
+    let role_key = selected_role.to_ascii_lowercase();
+    let existing = find_policy_for_role(snapshot, &role_key);
+    let existing_rev = existing
+        .and_then(|p| p.r#ref.as_ref())
+        .map_or(0, |r| r.revision);
+    let policy_id = existing
+        .and_then(|p| p.r#ref.as_ref())
+        .map_or_else(|| format!("policy-role-{role_key}"), |r| r.id.clone());
+    let env_id = existing
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.environment_id.clone())
+        .filter(|e| !e.is_empty())
+        .or_else(|| (!snapshot.environment_id.is_empty()).then(|| snapshot.environment_id.clone()))
+        .unwrap_or_else(|| ENV_LOCAL.to_owned());
+
+    let replace_chain = draft.chain_dirty && chain_edits_ready(snapshot, &role_key, draft);
+    let primary_route = if !replace_chain {
+        existing
+            .and_then(|p| p.primary.clone())
+            .or_else(|| draft.chain.first().map(chain_draft_to_route))
+    } else if draft.primary_in_chain || existing.and_then(|p| p.primary.as_ref()).is_none() {
+        draft
+            .chain
+            .first()
+            .map(chain_draft_to_route)
+            .or_else(|| existing.and_then(|p| p.primary.clone()))
+    } else {
+        existing.and_then(|p| p.primary.clone())
+    };
+
+    let outage_secs = draft
+        .outage_after_secs
+        .map(|s| s.max(MIN_OUTAGE_FAILOVER_SECS));
+
+    let policy = v1::FallbackPolicy {
+        r#ref: Some(v1::Ref {
+            kind: "policy".to_owned(),
+            id: policy_id,
+            revision: existing_rev,
+            environment_id: env_id,
+        }),
+        scope: Some(v1::fallback_policy::Scope::RoleKey(role_key)),
+        primary: primary_route,
+        chain: None,
+        trigger: Some(v1::FallbackTrigger {
+            on_macro_quota: draft.on_macro_quota,
+            on_provider_outage_after_secs: outage_secs,
+            on_model_error: draft.on_model_error,
+            on_offline_use_local: draft.on_offline_use_local,
+        }),
+        failback: Some(draft.failback_policy as i32),
+    };
+
+    if !replace_chain {
+        return (policy, Vec::new());
+    }
+
+    let mut seen_routes = HashSet::new();
+    let mut entries = Vec::new();
+    for item in &draft.chain {
+        let key = format!(
+            "{}|{}|{}|{}|{}",
+            item.environment_id,
+            item.harness_key,
+            item.model_key,
+            item.pool_key,
+            item.effort_key.as_deref().unwrap_or("")
+        );
+        if !seen_routes.insert(key) {
+            continue;
+        }
+        let ordinal = (entries.len() + 1) as u64;
+        let trigger_override = item.trigger_override.map(|mut trig| {
+            trig.on_provider_outage_after_secs = trig
+                .on_provider_outage_after_secs
+                .map(|s| s.max(MIN_OUTAGE_FAILOVER_SECS));
+            trig
+        });
+        entries.push(v1::FallbackEntry {
+            r#ref: None,
+            ordinal,
+            route: Some(chain_draft_to_route(item)),
+            trigger_override,
+        });
+    }
+
+    (policy, entries)
+}
+
+#[cfg(test)]
+mod tests;

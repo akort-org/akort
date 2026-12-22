@@ -1,2 +1,0 @@
-use "components/onboarding-providers-parts.akdesign" as obpp
-page "Onboarding Providers Parts" id="page.onboarding-providers-parts" {}

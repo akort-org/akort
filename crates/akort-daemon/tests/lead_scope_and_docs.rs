@@ -29,8 +29,6 @@ use common::{TestDir, clock, open_plain, open_seeded, owner};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-const COUNTS: [usize; 11] = [20, 19, 24, 11, 11, 11, 8, 12, 9, 11, 7];
-
 // ---------------------------------------------------------------- shared harness (patterns from mcp_gateway.rs)
 
 async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str, role: &str, mission_id: &str) {
@@ -1620,6 +1618,11 @@ fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
         "list_stale",
         "rebuild_index",
     ];
+    const SCHEDULE_TOOLS: [&str; 3] = [
+        "akort.schedule_task",
+        "akort.list_scheduled_tasks",
+        "akort.delete_scheduled_task",
+    ];
     let mut counts = Vec::new();
     for role in CanonicalRole::ALL {
         let tools = list_tools_for_role(role);
@@ -1630,6 +1633,13 @@ fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
             role,
             CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
         );
+        for name in SCHEDULE_TOOLS {
+            assert_eq!(
+                tools.iter().any(|tool| tool.name == name),
+                coordinator,
+                "{role:?} {name}"
+            );
+        }
         let scope_reader = matches!(role, CanonicalRole::Reviewer | CanonicalRole::SpecReviewer);
         match (coordinator, scope_reader) {
             (true, _) => {
@@ -1666,7 +1676,7 @@ fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
             }
         }
     }
-    assert_eq!(counts, COUNTS);
+    assert_eq!(counts, common::ROLE_TOOL_COUNTS);
 }
 
 // ---------------------------------------------------------------- 8. external baseline

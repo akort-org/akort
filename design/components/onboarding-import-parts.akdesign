@@ -1,64 +1,45 @@
 use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
-component-set "ImportProjectBadge" id="obi.project-badge" w=hug h=hug layout=row gap=12 {
-  component "BadgeKabinet" id="obi.project-badge.kabinet" w=20 h=20 layout=row justify=center items=center fill=$tok.status.rose radius=7 {
-    bind corner_radii = $tok.radius.squircle
+component-set "ImportProjectBadge" id="obi.project-badge" w=hug h=hug layout=row gap=$tok.space.md {
+  component "BadgeKabinet" id="obi.project-badge.kabinet" w=20 h=20 layout=row justify=center items=center fill=$tok.status.rose radius=$tok.radius.squircle {
     icon "box" id="obi.project-badge.kabinet.icon" size=12 color=$tok.state.rose
   }
-  component "BadgeOpenWA" id="obi.project-badge.openwa" w=20 h=20 layout=row justify=center items=center fill=$tok.status.positive radius=7 {
-    bind corner_radii = $tok.radius.squircle
+  component "BadgeOpenWA" id="obi.project-badge.openwa" w=20 h=20 layout=row justify=center items=center fill=$tok.status.positive radius=$tok.radius.squircle {
     icon "message-square" id="obi.project-badge.openwa.icon" size=12 color=$tok.state.running
   }
 }
-component-set "SourceTag" id="obi.source-tag" w=hug h=hug layout=row gap=8 {
-  component "SourceTagT3" id="obi.source-tag.t3" w=hug h=20 layout=row justify=center items=center px=6 fill=$tok.status.blue radius=4 {
+component-set "SourceTag" id="obi.source-tag" w=hug h=hug layout=row gap=$tok.space.sm {
+  component "SourceTagT3" id="obi.source-tag.t3" w=hug h=20 layout=row justify=center items=center px=$tok.space.snug fill=$tok.status.blue radius=$tok.radius.xs {
     stroke $tok.border.primary
-    bind corner_radii = $tok.radius.xs
-    bind padding.left = $tok.space.snug
-    bind padding.right = $tok.space.snug
-    bind stroke = $tok.border.primary
-    text "T3" id="obi.source-tag.t3.label" fill=$tok.state.waiting font="Inter" color=$tok.state.waiting auto-resize=width-and-height text-style=@tok.mono-sm
+    text "T3" id="obi.source-tag.t3.label" font="Inter" color=$tok.state.waiting auto-resize=width-and-height text-style=@tok.mono-sm
   }
-  component "SourceTagCl" id="obi.source-tag.cl" w=hug h=20 layout=row justify=center items=center px=6 fill=$tok.status.warn radius=4 {
+  component "SourceTagCl" id="obi.source-tag.cl" w=hug h=20 layout=row justify=center items=center px=$tok.space.snug fill=$tok.status.warn radius=$tok.radius.xs {
     stroke $tok.border.amber
-    bind corner_radii = $tok.radius.xs
-    bind padding.left = $tok.space.snug
-    bind padding.right = $tok.space.snug
-    bind stroke = $tok.border.amber
-    text "Cl" id="obi.source-tag.cl.label" fill=$tok.state.needs-you font="Inter" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.mono-sm
+    text "Cl" id="obi.source-tag.cl.label" font="Inter" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.mono-sm
   }
-  component "SourceTagCx" id="obi.source-tag.cx" w=hug h=20 layout=row justify=center items=center px=6 fill=$tok.status.positive radius=4 {
+  component "SourceTagCx" id="obi.source-tag.cx" w=hug h=20 layout=row justify=center items=center px=$tok.space.snug fill=$tok.status.positive radius=$tok.radius.xs {
     stroke $tok.border.positive
-    bind corner_radii = $tok.radius.xs
-    bind padding.left = $tok.space.snug
-    bind padding.right = $tok.space.snug
-    bind stroke = $tok.border.positive
-    text "Cx" id="obi.source-tag.cx.label" fill=$tok.state.running font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.mono-sm
+    text "Cx" id="obi.source-tag.cx.label" font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.mono-sm
   }
 }
-component "RepoCard" id="obi.repo-card" w=361 h=98 layout=column justify=between p=12 fill=$tok.bg.selected-tint radius=10 {
+component "RepoCard" id="obi.repo-card" w=361 h=98 layout=column justify=between p=$tok.space.md fill=$tok.bg.selected-tint radius=$tok.radius.input {
   stroke $tok.border.primary
-  bind corner_radii = $tok.radius.input
-  bind stroke = $tok.border.primary
-  frame "Repo Card Top" id="obi.repo-card.top" w=fill h=hug layout=row items=center gap=10 {
-    bind gap = $tok.space.compact
-    instance "prim::CheckOn" id="obi.repo-card.check" w=18 h=18
+  frame "Repo Card Top" id="obi.repo-card.top" w=fill h=hug layout=row items=center gap=$tok.space.compact {
+    instance "prim::CheckOn" id="obi.repo-card.check"
     slot "badge" {
-      instance "prim::BadgeAkort" id="obi.repo-card.badge-default" w=20 h=20
+      instance "prim::BadgeAkort" id="obi.repo-card.badge-default"
     }
-    frame "Repo Card Copy" id="obi.repo-card.copy" w=fill h=hug layout=column gap=2 {
-      bind gap = $tok.space.hair
-      text "akort" id="obi.repo-card.name" fill=$tok.text.ink font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-sm
-      text "~/projects/akort" id="obi.repo-card.path" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
+    frame "Repo Card Copy" id="obi.repo-card.copy" w=fill h=hug layout=column gap=$tok.space.hair {
+      text "akort" id="obi.repo-card.name" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-sm
+      text "~/projects/akort" id="obi.repo-card.path" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
     }
   }
   frame "Repo Card Bottom" id="obi.repo-card.bottom" w=fill h=20 layout=row justify=between items=center {
-    frame "Repo Card Sources" id="obi.repo-card.sources-wrap" w=hug h=20 layout=row items=center gap=6 {
-      bind gap = $tok.space.snug
+    frame "Repo Card Sources" id="obi.repo-card.sources-wrap" w=hug h=20 layout=row items=center gap=$tok.space.snug {
       slot "sources" {
-        instance "obi.source-tag.t3" id="obi.repo-card.source-default" w=hug h=20
+        instance "obi.source-tag.t3" id="obi.repo-card.source-default"
       }
     }
-    text "42 threads · 2m" id="obi.repo-card.meta" fill=$tok.text.muted font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
+    text "42 threads · 2m" id="obi.repo-card.meta" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
   }
 }

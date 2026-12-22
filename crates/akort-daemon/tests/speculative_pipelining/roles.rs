@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
+use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec, MintedAgentToken};
 use akort_daemon::mesh::SecretVault as _;
 use akort_daemon::mesh::vault::MemoryVault;
 use akort_daemon::plan_engine::{self, AdoptEvidence, AdoptRequest};
@@ -97,7 +97,7 @@ fn agent_row(id: &str, role: &str, parent: Option<&str>) -> v1::Agent {
 }
 
 impl World {
-    async fn agent(&self, id: &str, role: &str, binding: Option<ReviewBinding>) {
+    pub async fn agent(&self, id: &str, role: &str, binding: Option<ReviewBinding>) {
         let parent = agent_row(ROOT_AGENT, "root", None);
         let agent = agent_row(id, role, Some(ROOT_AGENT));
         self.tx(move |tx| {
@@ -122,6 +122,19 @@ impl World {
         .await;
     }
 
+    pub async fn token(&self, agent: &str, role: &str) -> MintedAgentToken {
+        let spec = MintTokenSpec {
+            agent_id: agent.to_owned(),
+            role_key: role.to_owned(),
+            mission_id: MISSION.to_owned(),
+            owner_epoch: 1,
+            pin_generation: 1,
+        };
+        let authority = McpTokenAuthority::new().expect("authority");
+        let minted = within(authority.mint_agent_token(&self.daemon, spec)).await;
+        minted.expect("token")
+    }
+
     /// Binds a new reviewer to `head` at the lane's current review generation.
     pub async fn reviewer(&self, lane: &str, name: &str, head: &str) -> Reviewer {
         let node = self.node(lane);
@@ -137,16 +150,7 @@ impl World {
             admitted_review_id: None,
         };
         self.agent(name, "reviewer", Some(binding.clone())).await;
-        let spec = MintTokenSpec {
-            agent_id: name.to_owned(),
-            role_key: "reviewer".to_owned(),
-            mission_id: MISSION.to_owned(),
-            owner_epoch: 1,
-            pin_generation: 1,
-        };
-        let authority = McpTokenAuthority::new().expect("authority");
-        let minted = within(authority.mint_agent_token(&self.daemon, spec)).await;
-        let token = minted.expect("token").token_id;
+        let token = self.token(name, "reviewer").await.token_id;
         Reviewer {
             actor: Actor::agent(token, name, "reviewer", MISSION, 1, 1),
             lane: lane.to_owned(),

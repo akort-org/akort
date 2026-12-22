@@ -22,6 +22,7 @@ use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
 use crate::mesh::policy::{self, Rpc, Verdict};
 use crate::mesh::transport::MeshConnectInfo;
 use crate::mesh::{self, ConnCtx};
+use crate::plan_engine::pipelining;
 use crate::state::{DaemonState, TableEntity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
@@ -227,6 +228,26 @@ fn node_in_project(state: &DaemonState, node_id: &str, project_id: &str) -> bool
             .nodes
             .get(node_id)
             .is_some_and(|meta| mission_in_project(state, &meta.mission_id, project_id))
+}
+
+/// The live nodes of `target`'s mission and project that `viewer` may see.
+fn visible_nodes<'a>(
+    state: &'a DaemonState,
+    viewer: &authz::Viewer<'_>,
+    target: &v1::Target,
+) -> Vec<(String, &'a v1::PlanNode)> {
+    let mission = opt(&target.mission_id);
+    let project_id = opt(&target.project_id);
+    by::<v1::PlanNode>(state, |node| {
+        (mission.is_empty()
+            || state
+                .internal
+                .nodes
+                .get(&node.id)
+                .is_some_and(|meta| meta.mission_id == mission))
+            && node_in_project(state, &node.id, project_id)
+            && authz::agent_can_see_node(state, viewer, &node.id)
+    })
 }
 
 fn thread_in_project(state: &DaemonState, thread_id: &str, project_id: &str) -> bool {
@@ -833,17 +854,11 @@ service! {
         approve_design(ApproveDesignRequest);
         revise_design(ReviseDesignRequest);
         waive_design_gate(WaiveDesignGateRequest);
+        reconcile_upstream(ReconcileUpstreamRequest);
     }
     lists {
         list_nodes(ListNodesRequest) -> ListNodesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [with_project_scope(format!("nodes:{}", opt(&window_target(&r.window).mission_id)), &window_project_id(&r.window))] {
-            let target = window_target(&r.window);
-            let mission = target.mission_id.unwrap_or_default();
-            let project_id = target.project_id.unwrap_or_default();
-            by::<v1::PlanNode>(s, |node| {
-                (mission.is_empty() || s.internal.nodes.get(&node.id).is_some_and(|meta| meta.mission_id == mission))
-                    && node_in_project(s, &node.id, &project_id)
-                    && authz::agent_can_see_node(s, actor, &node.id)
-            })
+            visible_nodes(s, actor, &window_target(&r.window))
         };
         list_edges(ListEdgesRequest) -> ListEdgesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [with_project_scope("edges".into(), &window_project_id(&r.window))] {
             let project_id = window_project_id(&r.window);
@@ -976,6 +991,33 @@ service! {
                 .await?
                 .map(Response::new)
                 .ok_or_else(|| Status::not_found("lane"))
+        }
+
+        async fn list_node_pipelining(&self, request: Request<v1::ListNodePipeliningRequest>) -> Result<Response<v1::ListNodePipeliningResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            let window = request.into_inner().window;
+            let target = window_target(&window);
+            let scope = ReadScope::Plan { mission_id: target.mission_id.clone(), node_id: target.node_id.clone() };
+            let cut = self.daemon.cut();
+            let cut_for_read = cut.clone();
+            let (rows, page) = self
+                .daemon
+                .read_state_and_sql_visible(&actor, scope, move |state, sql, viewer| {
+                    let queued = pipelining::unfinished(sql)?;
+                    let rows: Vec<(String, v1::NodePipelining)> = visible_nodes(state, viewer, &target)
+                        .into_iter()
+                        .filter_map(|(id, _)| {
+                            let row = pipelining::view::node_view(state, &id)?.into_proto(&queued);
+                            Some((id, row))
+                        })
+                        .collect();
+                    let scope = with_project_scope(format!("node_pipelining:{}", opt(&target.mission_id)), opt(&target.project_id));
+                    let rows = rows.iter().map(|(id, row)| (id.clone(), row)).collect();
+                    Ok(paging::page(&cut_for_read, window.as_ref(), &scope, rows))
+                })
+                .await??;
+            Ok(Response::new(v1::ListNodePipeliningResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
         }
 
         async fn get_scope(&self, request: Request<v1::Target>) -> Result<Response<v1::LeadScope>, Status> {

@@ -102,11 +102,24 @@ impl AkortDaemon {
         scope: ReadScope,
         read: impl FnOnce(&DaemonState, &Connection) -> Result<R, DaemonError> + Send + 'static,
     ) -> Result<R, Status> {
+        self.read_state_and_sql_visible(actor, scope, move |state, sql, _| read(state, sql))
+            .await
+    }
+
+    /// `read_state_and_sql_authorized` that also hands the read the caller's effective caps for row visibility.
+    pub async fn read_state_and_sql_visible<R: Send + 'static>(
+        &self,
+        actor: &Actor,
+        scope: ReadScope,
+        read: impl FnOnce(&DaemonState, &Connection, &Viewer<'_>) -> Result<R, DaemonError>
+        + Send
+        + 'static,
+    ) -> Result<R, Status> {
         self.read_pinned(
             actor,
             scope,
             UnknownBridge::Denied,
-            move |state, _, sql| read(state, sql).map_err(Status::from),
+            move |state, viewer, sql| read(state, sql, viewer).map_err(Status::from),
             |result, _| Ok(result),
         )
         .await

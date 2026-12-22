@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod listed;
+mod waive;
+
 pub(super) fn render_stages(
     session: &DesktopSession,
     selected_agent_id: Option<&str>,
@@ -40,15 +43,6 @@ pub(super) fn render_stages(
                 .collect()
         })
         .unwrap_or_default();
-
-    if !session.is_shadow() && queued_todos.is_empty() {
-        return components::empty_state(
-            "list-checks",
-            "No stage data yet",
-            format!("This thread isn't reporting stages, and nothing is queued for {agent_title}."),
-        )
-        .into_any_element();
-    }
 
     let mut agent_todos = card().child(
         div()
@@ -92,14 +86,16 @@ pub(super) fn render_stages(
         }
     }
 
+    let progress = if session.is_shadow() {
+        demo_progress(bump)
+            .into_iter()
+            .map(IntoElement::into_any_element)
+            .collect()
+    } else {
+        listed::render_listed(session, bump, cx)
+    };
     page("details-stages-scroll")
-        .child(
-            page_body()
-                .when(session.is_shadow(), |body| {
-                    body.children(demo_progress(bump))
-                })
-                .child(agent_todos),
-        )
+        .child(page_body().children(progress).child(agent_todos))
         .into_any_element()
 }
 

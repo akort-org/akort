@@ -195,6 +195,7 @@ define_commands! {
         RunScheduledTaskNow(RunScheduledTaskNowRequest) => run_scheduled_task_now,
         UpsertProject(UpsertProjectRequest) => upsert_project,
         UpdateProject(UpdateProjectRequest) => update_project,
+        ReconcileUpstream(ReconcileUpstreamRequest) => reconcile_upstream,
     }
     keyed {
         SetAccountStatus(SetAccountStatusRequest) => set_account_status,
@@ -2031,7 +2032,7 @@ mod tests {
             };
         }
         crate::client::for_each_extended_unary_rpc!(check);
-        assert_eq!(receipts, 15);
+        assert_eq!(receipts, 16);
     }
 
     #[test]
