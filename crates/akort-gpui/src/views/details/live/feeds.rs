@@ -1,6 +1,6 @@
 //! What each live tab loads. The host answers the owner with rows of every mission, so these filter themselves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use akort_client::{AkortClient, ClientError, Rpc, StoreSnapshot, v1};
@@ -40,9 +40,9 @@ impl<T> Listing<T> {
     }
 }
 
-/// Reads one list through its page tokens, up to `max_pages`.
+/// Reads one list through its page tokens, up to `max_pages`; without a target it covers the whole host.
 macro_rules! list {
-    ($client:expr, $method:ident, $request:ident { $($field:ident : $value:expr),* }, $direction:expr, $max_pages:expr) => {{
+    ($client:expr, $method:ident, $request:ident { $($field:ident : $value:expr),* }, $direction:expr, $max_pages:expr $(, $target:expr)?) => {{
         let mut listing = Listing { rows: Vec::new(), cut: None };
         let mut token = String::new();
         for page in 1..=$max_pages {
@@ -54,6 +54,7 @@ macro_rules! list {
                             page_token: token.clone(),
                         }),
                         direction: Some($direction as i32),
+                        $(target: Some($target.clone()),)?
                         ..Default::default()
                     }),
                     $($field: $value,)*
@@ -73,6 +74,55 @@ macro_rules! list {
         }
         listing
     }};
+}
+
+/// The mission's plan nodes by the host's own record, which also knows a lane whose owner is no agent.
+struct MissionNodes {
+    mission_id: String,
+    ids: BTreeSet<String>,
+    cut: Option<usize>,
+}
+
+impl MissionNodes {
+    async fn load(source: &Source) -> Result<Self, ClientError> {
+        let target = v1::Target {
+            mission_id: Some(source.mission_id.clone()),
+            ..Default::default()
+        };
+        let nodes = list!(
+            source.client,
+            list_nodes,
+            ListNodesRequest {},
+            v1::Direction::Forward,
+            MAX_PAGES,
+            target
+        );
+        Ok(Self {
+            mission_id: source.mission_id.clone(),
+            ids: nodes.rows.into_iter().map(|node| node.id).collect(),
+            cut: nodes.cut,
+        })
+    }
+
+    /// This mission for a listed node, else another mission the snapshot leads to; `None` is unresolved.
+    fn mission_of(&self, snapshot: &StoreSnapshot, node_id: &str) -> Option<String> {
+        if self.ids.contains(node_id) {
+            return Some(self.mission_id.clone());
+        }
+        design_node_mission_id(snapshot, node_id, "").filter(|id| *id != self.mission_id)
+    }
+
+    fn cut_note(&self) -> Option<String> {
+        self.cut.map(|read| {
+            format!("Only the first {read} plan nodes of this thread were read, so rows of its other nodes may be missing or shown as unresolved.")
+        })
+    }
+}
+
+/// The notes as one text, `None` when there are none.
+fn joined(notes: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 /// Every lease on the host: build slots are shared, so another mission's holder matters here too.
@@ -170,14 +220,19 @@ pub(in crate::views::details) struct Stages {
     pub(in crate::views::details) checks: BTreeMap<String, Listing<v1::StageCheck>>,
     /// Stages on the host whose owner isn't in the snapshot, so their mission is unknown.
     pub(in crate::views::details) unplaced: usize,
+    nodes: MissionNodes,
 }
 
-fn stage_mission(snapshot: &StoreSnapshot, stage: &v1::Stage) -> Option<String> {
+fn stage_mission(
+    snapshot: &StoreSnapshot,
+    nodes: &MissionNodes,
+    stage: &v1::Stage,
+) -> Option<String> {
     let owner = stage.owner.as_ref()?;
     match owner.kind.as_str() {
         "missions" | "mission" => Some(owner.id.clone()),
         "agents" | "agent" => snapshot.agent_mission(&owner.id),
-        "plan_nodes" | "plan_node" => design_node_mission_id(snapshot, &owner.id, ""),
+        "plan_nodes" | "plan_node" => nodes.mission_of(snapshot, &owner.id),
         _ => None,
     }
 }
@@ -198,9 +253,10 @@ impl Feed for Stages {
                 v1::Direction::Forward,
                 MAX_PAGES
             );
+            let nodes = MissionNodes::load(&source).await?;
             let mut unplaced = 0;
             stages.rows.retain(|stage| {
-                let mission = stage_mission(&source.snapshot, stage);
+                let mission = stage_mission(&source.snapshot, &nodes, stage);
                 unplaced += usize::from(mission.is_none());
                 mission.as_deref() == Some(source.mission_id.as_str())
             });
@@ -229,6 +285,7 @@ impl Feed for Stages {
                 stages,
                 checks,
                 unplaced,
+                nodes,
             })
         })
     }
@@ -239,10 +296,11 @@ impl Feed for Stages {
 
     fn cut_note(&self) -> Option<String> {
         let unread = self.stages.rows.len() - self.checks.len();
-        self.stages.cut_note("stages").or_else(|| {
+        let cut = self.stages.cut_note("stages").or_else(|| {
             let cut = unread > 0 || self.checks.values().any(|c| c.cut.is_some());
             cut.then(|| "This list is incomplete: some checks were not read.".to_owned())
-        })
+        });
+        joined([cut, self.nodes.cut_note()])
     }
 }
 
@@ -342,8 +400,7 @@ impl Feed for Watchers {
                 }
             )
         });
-        let notes: Vec<String> = cut.into_iter().chain(unplaced).collect();
-        (!notes.is_empty()).then(|| notes.join(" "))
+        joined([cut, unplaced])
     }
 }
 

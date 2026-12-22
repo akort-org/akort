@@ -15,22 +15,30 @@ pub(in crate::views::details) struct Ownership {
     pub(in crate::views::details) worktrees: Vec<WorktreeRow>,
     /// Worktrees of plan nodes that lead to no mission.
     pub(in crate::views::details) unplaced_worktrees: Vec<WorktreeRow>,
+    nodes: MissionNodes,
 }
 
-fn holder_mission(snapshot: &StoreSnapshot, holder_id: &str) -> Option<String> {
-    design_node_mission_id(snapshot, holder_id, "").or_else(|| snapshot.agent_mission(holder_id))
+fn holder_mission(
+    snapshot: &StoreSnapshot,
+    nodes: &MissionNodes,
+    holder_id: &str,
+) -> Option<String> {
+    nodes
+        .mission_of(snapshot, holder_id)
+        .or_else(|| snapshot.agent_mission(holder_id))
 }
 
 /// Worktrees of the nodes `keep` accepts, by the plan view's rules but with the fetched locks.
 fn worktrees(
     snapshot: &StoreSnapshot,
+    mission_nodes: &MissionNodes,
     locks: &Arc<BTreeMap<String, v1::FileLock>>,
     keep: impl Fn(Option<&str>) -> bool,
 ) -> Vec<WorktreeRow> {
     let nodes = snapshot
         .plan_nodes
         .iter()
-        .filter(|(id, _)| keep(design_node_mission_id(snapshot, id, "").as_deref()))
+        .filter(|(id, _)| keep(mission_nodes.mission_of(snapshot, id).as_deref()))
         .map(|(id, node)| (id.clone(), node.clone()))
         .collect();
     collect_worktree_rows(&StoreSnapshot {
@@ -58,6 +66,7 @@ impl Feed for Ownership {
                 v1::Direction::Forward,
                 MAX_PAGES
             );
+            let nodes = MissionNodes::load(&source).await?;
             let snapshot = &source.snapshot;
             let conflicts = file_lock_conflicts(&locks.rows);
             let every_lock = Arc::new(
@@ -70,11 +79,11 @@ impl Feed for Ownership {
             );
             let mission = Some(source.mission_id.as_str());
             let worktrees_of = |wanted: Option<&str>| {
-                worktrees(snapshot, &every_lock, |mission| mission == wanted)
+                worktrees(snapshot, &nodes, &every_lock, |mission| mission == wanted)
             };
             let mut unresolved = Vec::new();
             locks.rows.retain(|lock| {
-                let holder = holder_mission(snapshot, &lock.holder_lane_id);
+                let holder = holder_mission(snapshot, &nodes, &lock.holder_lane_id);
                 if holder.is_none() {
                     unresolved.push(lock.clone());
                 }
@@ -92,6 +101,7 @@ impl Feed for Ownership {
                 locks,
                 unresolved,
                 conflicts,
+                nodes,
             })
         })
     }
@@ -104,6 +114,6 @@ impl Feed for Ownership {
     }
 
     fn cut_note(&self) -> Option<String> {
-        self.locks.cut_note("file locks")
+        joined([self.locks.cut_note("file locks"), self.nodes.cut_note()])
     }
 }

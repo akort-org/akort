@@ -5,7 +5,7 @@ use akort_client::Command;
 use super::super::live::{self, Ownership};
 use super::*;
 
-/// One grant as shown. The host frees all of a grant's files at once, whatever version is sent.
+/// One grant as shown. The host frees all its files at once, and refuses when `version` is no longer its newest.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Grant {
     grant_ref: v1::Ref,

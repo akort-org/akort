@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use akort_client::shadow::atlas::{AGENT_MAP_VIEW, ENV_LOCAL, MISSION_SEARCH};
+use akort_client::shadow::atlas::{
+    AGENT_MAP_VIEW, AGENT_PR_WATCH, ENV_LOCAL, MISSION_SEARCH, NODE_MAP_VIEW,
+};
 use akort_client::{StoreSnapshot, v1};
 use details_support::Harness;
 
@@ -133,7 +135,9 @@ fn release_needs_a_second_click_and_sends_the_shown_lease_and_fence() {
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0].lease_id.as_str(), sent[0].fence), (LEASE, 41));
     assert!(!sent[0].confirm_quiesced);
-    assert!(!sent[0].confirmation_ref.as_ref().unwrap().id.is_empty());
+    let confirmation = sent[0].confirmation_ref.as_ref().unwrap();
+    assert_eq!(confirmation.kind, "owner_confirm");
+    assert!(!confirmation.id.is_empty());
 
     h.redraw();
     assert!(h.shown("Releasing"), "refetched right after the action");
@@ -169,6 +173,49 @@ fn a_changed_fence_disarms_the_confirmation() {
     h.advance(GAP);
     assert!(!h.has(CONFIRM));
     assert!(h.has(RELEASE));
+    h.close();
+}
+
+/// Puts the holding lane in the hands of `owner` at `revision`; the lease itself stays as it is.
+fn reassign(h: &mut Harness, owner: &str, revision: u64) {
+    h.change(|s| {
+        let mut snapshot = (*s.snapshot).clone();
+        let node = Arc::make_mut(&mut snapshot.plan_nodes)
+            .get_mut(NODE_MAP_VIEW)
+            .unwrap();
+        node.owner = owner.to_owned();
+        node.structural_revision = revision;
+        s.snapshot = Arc::new(snapshot);
+    });
+}
+
+#[test]
+fn a_reassigned_lane_disarms_the_confirmation_and_the_shown_lane_is_sent() {
+    let mut h = open(vec![lease("rig-7", NODE_MAP_VIEW, 41)]);
+    h.scripts
+        .force_release
+        .reply(receipt(v1::ReceiptPhase::Accepted, None));
+    reassign(&mut h, AGENT_MAP_VIEW, 5);
+    for (owner, revision) in [
+        (AGENT_PR_WATCH, 6),
+        (AGENT_MAP_VIEW, 6),
+        (AGENT_MAP_VIEW, 7),
+    ] {
+        h.click(RELEASE);
+        assert!(h.has(CONFIRM));
+        reassign(&mut h, owner, revision);
+        assert!(!h.has(CONFIRM), "{owner} at {revision}");
+        assert!(h.has(RELEASE));
+    }
+    h.click(RELEASE);
+    h.click(CONFIRM);
+    let sent = h.scripts.force_release.calls();
+    assert_eq!(sent.len(), 1);
+    let named = sent[0].confirmation_ref.as_ref().unwrap();
+    assert_eq!(
+        (named.kind.as_str(), named.id.as_str(), named.revision),
+        ("plan_nodes", NODE_MAP_VIEW, 7)
+    );
     h.close();
 }
 

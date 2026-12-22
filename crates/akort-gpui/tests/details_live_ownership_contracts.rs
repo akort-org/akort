@@ -233,6 +233,29 @@ fn a_changed_grant_disarms_the_confirmation() {
 }
 
 #[test]
+fn a_cut_list_offers_no_release_and_says_why() {
+    let why = "Files can't be released here while this list is incomplete";
+    let rows = vec![lock("src/live/a.rs", NODE_MAP_VIEW, GRANT, 7)];
+    let mut h = open_ownership(rows.clone());
+    h.click(RELEASE);
+    assert!(h.has(CONFIRM) && !h.shown(why));
+    h.scripts.list_file_locks.reply(v1::ListFileLocksResponse {
+        rows,
+        page: Some(v1::PageInfo {
+            has_more: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    refresh(&mut h);
+    assert!(h.shown("src/live/a.rs") && h.shown(why));
+    assert!(h.shown("only the first 1 file locks on this host were read"));
+    assert!(!h.has(RELEASE) && !h.has(CONFIRM));
+    assert!(h.has(ADD));
+    h.close();
+}
+
+#[test]
 fn adding_a_file_sends_the_lanes_repo_and_current_version_and_shows_a_rejection() {
     let mut h = open_ownership(vec![lock("src/live/a.rs", NODE_MAP_VIEW, GRANT, 7)]);
     let version = h.session.read_with(&h.vcx, |s, _| {

@@ -7,7 +7,7 @@ use super::super::live::{self, Ownership};
 use super::actions::{self, Grant};
 use super::*;
 use crate::views::plan::labels::plan_node_title;
-use crate::views::plan::locks::{FileLockConflict, WorktreeRow};
+use crate::views::plan::locks::WorktreeRow;
 
 pub(super) fn render_owned(
     session: &DesktopSession,
@@ -30,6 +30,11 @@ pub(super) fn render_owned(
         let mut files = card().child(section_header("File owners", bump));
         if owned.locks.rows.is_empty() {
             files = files.child(note("No agent in this thread holds files.", bump));
+        } else if owned.locks.cut.is_some() {
+            files = files.child(note(
+                "Files can't be released here while this list is incomplete: releasing frees every file of a grant, and some may not be shown.",
+                bump,
+            ));
         }
         let mut lanes: BTreeMap<&str, Vec<&v1::FileLock>> = BTreeMap::new();
         for lock in &owned.locks.rows {
@@ -37,13 +42,7 @@ pub(super) fn render_owned(
         }
         for (lane_id, locks) in lanes {
             files = files.child(components::hairline_h()).child(lane_files(
-                session,
-                lane_id,
-                &locks,
-                &owned.conflicts,
-                &view,
-                bump,
-                cx,
+                session, lane_id, &locks, &owned, &view, bump, cx,
             ));
         }
         body = body.child(files);
@@ -105,7 +104,7 @@ fn lane_files(
     session: &DesktopSession,
     lane_id: &str,
     locks: &[&v1::FileLock],
-    conflicts: &[FileLockConflict],
+    owned: &Ownership,
     view: &live::View<Ownership>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -123,7 +122,8 @@ fn lane_files(
     let mut lane = div().flex().flex_col().gap(px(12.0));
     for locks in grants.values() {
         for lock in locks {
-            let contested = conflicts
+            let contested = owned
+                .conflicts
                 .iter()
                 .any(|c| c.repo_id == lock.repo_id && c.path == lock.canonical_path);
             let status = if contested {
@@ -133,7 +133,8 @@ fn lane_files(
             };
             lane = lane.child(lock_row(session, lock, status, bump));
         }
-        if let Some(grant) = Grant::of(locks) {
+        let whole = owned.locks.cut.is_none();
+        if let Some(grant) = Grant::of(locks).filter(|_| whole) {
             lane = lane.child(actions::release(&grant, &holder, busy, bump, cx));
         }
     }

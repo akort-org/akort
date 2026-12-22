@@ -397,6 +397,25 @@ fn watcher_records_and_runs_render_their_real_values() {
 }
 
 #[test]
+fn a_watcher_whose_agent_is_not_loaded_is_counted_not_shown() {
+    let mut h = Harness::open(false);
+    let known = watcher("watcher-1", "rule-live-prs", AGENT_PR_WATCH);
+    let lost = watcher("watcher-lost", "rule-lost", "agent-gone");
+    set_watchers(&h, vec![known.clone(), lost]);
+    set_runs(&h, Vec::new());
+    h.open_tab(WATCHER);
+    h.redraw();
+    let note = "1 watcher is not shown: the agent isn't loaded, so the thread is unknown.";
+    assert_shown(&h, &["rule-live-prs", note]);
+    assert_hidden(&h, &["rule-lost"]);
+
+    set_watchers(&h, vec![known]);
+    refresh(&mut h);
+    assert_hidden(&h, &["not shown"]);
+    h.close();
+}
+
+#[test]
 fn pausing_sends_the_shown_watchers_rule_and_shows_a_rejection() {
     let mut h = Harness::open(false);
     set_watchers(

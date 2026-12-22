@@ -16,17 +16,26 @@ pub(super) enum Step {
     Attest,
 }
 
-/// The step awaiting its second click, for the lease exactly as it was shown.
+/// What the confirmation text names. A lane can change owner while the lease and its fence stay the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Armed {
+struct Shown {
     lease_id: String,
     fence: u64,
+    holder_id: String,
+    /// The holding lane's owner and `structural_revision`; `None` when no loaded lane holds the lease.
+    lane: Option<(String, u64)>,
+}
+
+/// The step awaiting its second click, for the lease and holder exactly as they were shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Armed {
+    shown: Shown,
     step: Step,
 }
 
 struct Row<'a> {
     lease: &'a v1::Lease,
-    id: &'a str,
+    shown: Shown,
     holder: String,
     releasing: bool,
 }
@@ -136,9 +145,19 @@ fn lease_row(
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Div {
     let small = theme::size::CHROME_SMALL + bump;
+    let shown = Shown {
+        lease_id: lease.r#ref.as_ref().map_or("", |r| &r.id).to_owned(),
+        fence: lease.fence,
+        holder_id: lease.holder_id.clone(),
+        lane: session
+            .snapshot
+            .plan_nodes
+            .get(&lease.holder_id)
+            .map(|node| (node.owner.clone(), node.structural_revision)),
+    };
     let row = Row {
         lease,
-        id: lease.r#ref.as_ref().map_or("", |r| r.id.as_str()),
+        shown,
         holder: holder_name(session, &lease.holder_id),
         releasing: lease.revoking || lease.state == Some(v1::LeaseState::Revoking as i32),
     };
@@ -174,12 +193,12 @@ fn lease_row(
         .default_global::<DetailsUiState>()
         .lease_armed
         .as_ref()
-        .filter(|armed| armed.lease_id == row.id && armed.fence == lease.fence)
+        .filter(|armed| armed.shown == row.shown)
         .map(|armed| armed.step)
         .filter(|step| (*step == Step::Stop) != row.releasing);
-    if busy == Some(row.id) {
+    if busy == Some(row.shown.lease_id.as_str()) {
         body.child(components::text(small, theme::MUTED, "Sending…"))
-    } else if busy.is_some() || row.id.is_empty() {
+    } else if busy.is_some() || row.shown.lease_id.is_empty() {
         body
     } else if let Some(step) = armed {
         body.child(confirmation(&row, step, bump, cx))
@@ -207,11 +226,10 @@ fn arm_button(row: &Row<'_>, step: Step, cx: &mut Context<DesktopSession>) -> An
         Step::Attest => ("attest", "Confirm stopped…"),
     };
     let armed = Armed {
-        lease_id: row.id.to_owned(),
-        fence: row.lease.fence,
+        shown: row.shown.clone(),
         step,
     };
-    let id = format!("details-lease-{name}-{}", row.id);
+    let id = format!("details-lease-{name}-{}", row.shown.lease_id);
     components::danger_button(SharedString::from(id.clone()), label)
         .debug_selector(move || id)
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -250,13 +268,13 @@ fn confirmation(
             "It has stopped, free it",
         ),
     };
-    let (lease_id, fence) = (row.id.to_owned(), row.lease.fence);
-    let confirm_id = format!("details-lease-confirm-{lease_id}");
+    let shown = row.shown.clone();
+    let confirm_id = format!("details-lease-confirm-{}", shown.lease_id);
     let confirm = components::danger_button(SharedString::from(confirm_id.clone()), label)
         .debug_selector(move || confirm_id)
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             cx.default_global::<DetailsUiState>().lease_armed = None;
-            send(s, &lease_id, fence, step, cx);
+            send(s, &shown, step, cx);
         }));
     let cancel = components::ghost_button("details-lease-cancel", "Cancel")
         .debug_selector(|| "details-lease-cancel".to_owned())
@@ -283,13 +301,7 @@ fn confirmation(
         )
 }
 
-fn send(
-    session: &DesktopSession,
-    lease_id: &str,
-    fence: u64,
-    step: Step,
-    cx: &mut Context<DesktopSession>,
-) {
+fn send(session: &DesktopSession, shown: &Shown, step: Step, cx: &mut Context<DesktopSession>) {
     let (label, statement) = match step {
         Step::Stop => ("release lease", "stop"),
         Step::Recheck => ("check lease holder", "recheck"),
@@ -297,6 +309,15 @@ fn send(
     };
     let scope = session.store.scope();
     let environment_id = scope.environment_id.clone();
+    let (lease_id, fence) = (shown.lease_id.as_str(), shown.fence);
+    let (kind, id, revision) = match &shown.lane {
+        Some((_, revision)) => ("plan_nodes", shown.holder_id.clone(), *revision),
+        None => (
+            "owner_confirm",
+            format!("{lease_id}:{fence}:{statement}"),
+            fence,
+        ),
+    };
     let command = Command::ForceRelease(v1::ForceReleaseRequest {
         meta: Some(v1::CommandMeta {
             target: Some(v1::Target {
@@ -309,9 +330,9 @@ fn send(
         lease_id: lease_id.to_owned(),
         fence,
         confirmation_ref: Some(v1::Ref {
-            kind: "owner_confirm".to_owned(),
-            id: format!("{lease_id}:{fence}:{statement}"),
-            revision: fence,
+            kind: kind.to_owned(),
+            id,
+            revision,
             environment_id,
         }),
         confirm_quiesced: step == Step::Attest,
