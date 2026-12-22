@@ -7,6 +7,7 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
+use super::pipelining::hooks;
 use super::{MAX_GRANT_PATHS, canonical_scope, live_node, lock_key, node_target, put_node, target};
 use crate::clock::ts;
 use crate::error::{GuardrailKind, invalid, issue, not_found, revision_conflict};
@@ -428,9 +429,11 @@ pub(crate) fn handoff_planned_locks(tx: &mut Tx, mission_id: &str) {
         if to_acquire.is_empty() {
             continue;
         }
+        let before = hooks::scope_stamp(tx.state(), node_id);
         let Ok(version) = bump_scope(tx, node_id) else {
             continue;
         };
+        hooks::carry_attestation(tx, node_id, before);
         let grant_ref = tx.make_ref("grants", &format!("commit-dag-{node_id}"), version);
         for path in to_acquire {
             let key = lock_key(&repo_id, &path);

@@ -2,6 +2,7 @@
 
 use akort_proto::v1;
 
+use super::pipelining::hooks::on_contract_published;
 use super::{live_node, node_target};
 use crate::error::{invalid, revision_conflict};
 use crate::state::DaemonState;
@@ -55,8 +56,9 @@ pub fn publish_contract(tx: &mut Tx, request: &v1::PublishContractRequest) -> De
         signature_ref: Some(signature_ref),
         publisher_node_id: node_id,
         version,
-        mission_id,
+        mission_id: mission_id.clone(),
     });
+    on_contract_published(tx, &mission_id, &request.name)?;
     Ok(Accepted::completed(version, Some(reference)))
 }
 

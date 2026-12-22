@@ -31,6 +31,7 @@ pub mod verify;
 
 use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
+use pipelining::launch::LaunchKind;
 use review_gates::prerequisite_blockers;
 pub use review_gates::{
     blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_gate_with_blockers,
@@ -397,7 +398,7 @@ fn decode_run_selection(
     Ok(BTreeSet::from([selection_ref.id.clone()]))
 }
 
-/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, prerequisites done, contract outputs published.
+/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, incoming edges unlocked, contract outputs published.
 pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNode) -> bool {
     let Some(node_meta) = state.internal.nodes.get(&node.id) else {
         return false;
@@ -425,17 +426,7 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
         .rows::<v1::Edge>()
         .values()
         .filter(|edge| edge.dependent_id == node.id)
-        .all(|edge| {
-            state
-                .get::<v1::PlanNode>(&edge.prerequisite_id)
-                .is_none_or(|_| {
-                    state
-                        .internal
-                        .nodes
-                        .get(&edge.prerequisite_id)
-                        .is_some_and(|meta| meta.done)
-                })
-        })
+        .all(|edge| pipelining::launch::edge_unlocked(state, edge))
         && contracts::required_outputs_met(state, &node.id)
         && crate::design::gate::design_gate_open(state, node, &[])
 }
@@ -483,7 +474,12 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
         if !owner.is_empty() && !launched_owners.insert(owner.clone()) {
             continue;
         }
-        tx.internal().nodes.entry(node_id).or_default().running = true;
+        tx.internal()
+            .nodes
+            .entry(node_id.clone())
+            .or_default()
+            .running = true;
+        pipelining::launch::record(tx, &node_id, LaunchKind::Launch)?;
         put_node(tx, node);
         launched_count += 1;
         if !owner.is_empty()
@@ -869,6 +865,7 @@ pub fn adopt_agent_fenced(
     record.adopted_at_sha = Some(evidence.head_sha.clone());
     record.adopted_by = Some(request.agent_id.to_owned());
     record.dirty_snapshot = dirty_snapshot.clone();
+    pipelining::launch::record(tx, &node_id, LaunchKind::Late)?;
     tx.sql
         .execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
@@ -3359,6 +3356,14 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         ));
     }
 
+    let speculative_deps = pipelining::launch::compaction_blockers(tx.state(), &ids);
+    if speculative_deps > 0 {
+        return Err(gate_blocked(
+            tx.make_ref("speculative_deps", &request.milestone_id, 0),
+            speculative_deps,
+        ));
+    }
+
     let archived_cursor = tx.next_cursor as i64;
     for (ordinal, node) in selected.iter().enumerate() {
         let archived = v1::ArchivedNode {
@@ -3434,6 +3439,7 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
             crate::design::gate::cleanup_compacted_node_meta(tx, &plan_id, &node.id)?;
         }
     }
+    pipelining::launch::on_compacted(tx, &ids)?;
     let milestone = v1::MilestoneSummary {
         r#ref: Some(tx.make_ref("milestones", &request.milestone_id, 1)),
         title: request.milestone_id.clone(),
