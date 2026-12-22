@@ -72,38 +72,68 @@ async fn follow_up_pr_wins_over_a_merged_one_only_with_obligations() {
             evidence_head(tx.state(), &node(tx, LANE)),
             Some(other().as_str())
         );
-        put_pr(tx, "pr-c", &other(), MergeQueueState::Queued);
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-b"), "first unmerged");
         put_upstream(tx, LANE, UPSTREAM, Upstream::AfterDone).expect("upstream");
         assert_eq!(pr_id(tx).as_deref(), Some("pr-a"), "today's first PR");
     })
     .await;
 }
 
+fn link(tx: &mut Tx, number: u64) -> String {
+    let request = v1::LinkPrRequest {
+        meta: meta(LANE),
+        repo_id: "repo".to_owned(),
+        number,
+    };
+    crate::plan_engine::link_pr(tx, &request).expect("linked");
+    format!("pr-repo-{number}")
+}
+
+fn verify_at(tx: &mut Tx, head_sha: String) -> Result<(), Rejection> {
+    let request = v1::PlanVerifyLaneRequest {
+        meta: meta(LANE),
+        baseline_ref: Some(tx.make_ref("baselines", &c1(), 0)),
+        head_sha,
+    };
+    crate::plan_engine::verify::plan_verify_lane(tx, &request).map(drop)
+}
+
+/// The old PR merged at `head()`, where all the evidence is; its follow-up merged outside akort, unverified, at `other()`.
 #[tokio::test]
-async fn a_follow_up_pr_stays_selected_after_its_own_merge() {
-    in_tx(|tx| {
-        landable(tx, true);
-        tx.remove::<v1::PullRequest>("pr-a");
-        for (old, next) in [("pr-248", "pr-249"), ("pr-249", "pr-248")] {
-            put_pr(tx, old, &other(), MergeQueueState::Merged);
-            put_pr(tx, next, &head(), MergeQueueState::Queued);
-            assert_eq!(pr_id(tx).as_deref(), Some(next));
-            put_pr(tx, next, &head(), MergeQueueState::Merged);
-            assert_eq!(pr_id(tx).as_deref(), Some(next), "merged");
+async fn an_older_merged_pr_never_judges_the_lane_again() {
+    for (old, next) in [(248, 249), (249, 248)] {
+        in_tx(move |tx| {
+            landable(tx, true);
+            tx.remove::<v1::PullRequest>("pr-a");
+            mark(tx, LANE);
+            let old = link(tx, old);
+            put_pr(tx, &old, &head(), MergeQueueState::Merged);
             let open = mark_done_blockers(tx.state(), tx.sql, tx.env, LANE).expect("blockers");
-            assert!(open.is_empty(), "{open:?}");
-        }
-        put_pr(tx, "pr-1000", &other(), MergeQueueState::Merged);
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-248"), "the evidence decides");
-        edit_node(tx, LANE, |node| node.reviewed_sha = None);
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-1000"), "then the number");
-        put_upstream(tx, LANE, UPSTREAM, Upstream::AfterDone).expect("upstream");
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-1000"), "today's first PR");
-        tx.remove::<v1::PullRequest>("pr-1000");
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-248"), "today's first PR");
-    })
-    .await;
+            assert!(open.is_empty(), "the old PR alone could finish the lane");
+
+            let next = link(tx, next);
+            for queue in [MergeQueueState::NotQueued, MergeQueueState::Merged] {
+                put_pr(tx, &next, &other(), queue);
+                assert_eq!(pr_id(tx).as_ref(), Some(&next));
+                assert_eq!(evidence_head(tx.state(), &node(tx, LANE)), Some(&*other()));
+                assert!(mark_done(tx, &mark_done_request(LANE)).is_err());
+                let mut land = land_request();
+                assert!(land_lane(tx, &land).is_err(), "the old head");
+                land.head_sha = other();
+                assert!(land_lane(tx, &land).is_err(), "unverified");
+            }
+            assert!(!is_done(tx, LANE));
+            let mark = tx.internal_ref().pipelining.mark(LANE).cloned();
+            assert_eq!(mark.expect("mark").final_sha, None);
+
+            for _ in 0..2 {
+                let off = verify_at(tx, head()).expect_err("the old PR's head");
+                assert_eq!(off.code(), Some(IssueCode::StaleTurn));
+                verify_at(tx, other()).expect("the follow-up's head");
+                edit_meta(tx, LANE, |meta| meta.attestation = None);
+            }
+        })
+        .await;
+    }
 }
 
 fn repo() -> RepoBinding {

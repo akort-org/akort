@@ -24,7 +24,7 @@ use crate::error::{Rejection, issue, not_found};
 use crate::mesh::SecretVault;
 use crate::mission::bump;
 use crate::plan_engine::pipelining::{gate, hooks};
-use crate::plan_engine::review_gates::{is_merged, lane_blockers_on, lane_pr};
+use crate::plan_engine::review_gates::{is_merged, lane_blockers, lane_pr};
 use crate::state::ref_id;
 use crate::storage::Tx;
 
@@ -1814,17 +1814,12 @@ fn cleanup_landing(tx: &mut Tx, landing: &Landing) -> Result<(), Rejection> {
     Ok(())
 }
 
-fn landing_blockers(
-    tx: &Tx,
-    landing: &Landing,
-    pr: Option<&v1::PullRequest>,
-) -> Result<Vec<v1::Blocker>, Rejection> {
-    lane_blockers_on(
+fn landing_blockers(tx: &Tx, landing: &Landing) -> Result<Vec<v1::Blocker>, Rejection> {
+    lane_blockers(
         tx.state(),
         tx.sql,
         tx.env,
         &landing.lane_id,
-        pr,
         Some(&landing.head),
     )
     .map_err(|_| issue(IssueCode::Unsupported))
@@ -1848,14 +1843,10 @@ fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
     .cloned()
 }
 
-/// Whether a lane with obligations now lands through another PR; two PRs merged at one head land the same commit.
-fn superseded(tx: &Tx, landing: &Landing, pr: &v1::PullRequest) -> bool {
-    let same = |selected: &v1::PullRequest| {
-        ref_id(&selected.r#ref) == ref_id(&pr.r#ref)
-            || (is_merged(selected) && is_merged(pr) && selected.head_sha == pr.head_sha)
-    };
+/// Whether a lane with obligations now lands through another PR than `pr_id`, even one at the same head.
+fn superseded(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
     gate::has_obligations(tx.state(), &landing.lane_id)
-        && !lane_pr(tx.state(), &landing.lane_id).is_some_and(same)
+        && lane_pr(tx.state(), &landing.lane_id).is_none_or(|pr| ref_id(&pr.r#ref) != pr_id)
 }
 
 fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
@@ -1869,9 +1860,8 @@ fn fail_open_stages(tx: &mut Tx, landing: &Landing) {
 /// Finishes a merged landing. A lane with obligations must still land through this PR and pass its full gate, else it stays open.
 fn finish_landing(tx: &mut Tx, landing: &Landing, pr_id: &str) -> Result<Step, Rejection> {
     if gate::has_obligations(tx.state(), &landing.lane_id) {
-        let pr = tx.get::<v1::PullRequest>(pr_id);
-        let blockers = landing_blockers(tx, landing, pr)?;
-        let superseded = pr.is_none_or(|pr| superseded(tx, landing, pr));
+        let blockers = landing_blockers(tx, landing)?;
+        let superseded = superseded(tx, landing, pr_id);
         if superseded || !blockers.is_empty() {
             tracing::warn!(
                 lane = %landing.lane_id, landing = %landing.key, superseded, blockers = blockers.len(),
@@ -1900,7 +1890,7 @@ struct MergeJob {
 
 /// Whether an unresolved review thread, failing check or other lane blocker at the landing head forbids merging.
 fn landing_blocked(tx: &Tx, landing: &Landing, pr: &v1::PullRequest) -> Result<bool, Rejection> {
-    Ok(pr.unresolved_count > 0 || !landing_blockers(tx, landing, Some(pr))?.is_empty())
+    Ok(pr.unresolved_count > 0 || !landing_blockers(tx, landing)?.is_empty())
 }
 
 /// Claims a landing row and advances it as far as it can go without the forge: verify, idempotent merge, cleanup.
@@ -1929,7 +1919,11 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
     };
     let pr_id = ref_id(&pr.r#ref);
     let merged = is_merged(&pr);
-    if superseded(tx, &landing, &pr) {
+    let states: Vec<Option<S>> = ids.iter().map(|id| stage_state(tx, id)).collect();
+    // A merge the forge already queued is only observed from here on, so it is recorded even when superseded.
+    let queued =
+        states[1] == Some(S::Running) && pr.queue_state == Some(v1::MergeQueueState::Queued as i32);
+    if !queued && superseded(tx, &landing, &pr_id) {
         tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane now lands through another PR; this landing never finishes it");
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
@@ -1939,7 +1933,6 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
         finish(tx)?;
         return Ok(Prep::Done(Step::Failed));
     }
-    let states: Vec<Option<S>> = ids.iter().map(|id| stage_state(tx, id)).collect();
     if states
         .iter()
         .any(|s| matches!(s, Some(S::Failed | S::Ambiguous)))
@@ -1960,8 +1953,6 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
         } else {
-            let queued = states[1] == Some(S::Running)
-                && pr.queue_state == Some(v1::MergeQueueState::Queued as i32);
             if !queued && states[0] == Some(S::Succeeded) && landing_blocked(tx, &landing, &pr)? {
                 set_stage(tx, &ids[1], S::Failed);
                 fail_queue(tx, &pr_id);

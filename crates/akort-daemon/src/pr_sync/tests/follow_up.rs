@@ -11,7 +11,33 @@ const PAIRS: [(u64, u64, &str); 4] = [
 ];
 
 fn pr_id(number: u64) -> String {
-    format!("pr-{number}")
+    format!("pr-{SLUG}-{number}")
+}
+
+/// Links PR `number` through the production command, then records what the forge says of it.
+fn link(tx: &mut Tx, number: u64, head: &str, queue: v1::MergeQueueState) {
+    let request = v1::LinkPrRequest {
+        meta: lane_meta(0),
+        repo_id: SLUG.to_owned(),
+        number,
+    };
+    crate::mission::link_pr(tx, &request).unwrap();
+    update_pr(tx, &pr_id(number), |pr| {
+        pr.head_sha = head.to_owned();
+        pr.queue_state = Some(queue as i32);
+        true
+    });
+}
+
+fn lane_meta(expected_revision: u64) -> Option<v1::CommandMeta> {
+    Some(v1::CommandMeta {
+        target: Some(v1::Target {
+            node_id: Some(LANE.to_owned()),
+            ..Default::default()
+        }),
+        expected_revision,
+        ..Default::default()
+    })
 }
 
 fn key(number: u64, head: &str) -> String {
@@ -44,8 +70,19 @@ fn stage_landing(tx: &mut Tx, number: u64, head: &str) {
     );
 }
 
-fn check_next(tx: &mut Tx, next: u64, status: CheckStatus) {
-    observe_check(tx, &pr_id(next), "build", HEAD, status).unwrap();
+fn check(tx: &mut Tx, number: u64, head: &str, status: CheckStatus) {
+    observe_check(tx, &pr_id(number), "build", head, status).unwrap();
+}
+
+/// The seeded lane, obliged and with its evidence at HEAD, but without a PR.
+fn unlinked_lane(tx: &mut Tx) {
+    clear_lane_blockers(tx);
+    oblige(tx, HEAD);
+    tx.remove::<v1::PullRequest>(PR);
+    let checks: Vec<String> = tx.rows::<v1::PrCheck>().keys().cloned().collect();
+    for id in checks {
+        tx.remove::<v1::PrCheck>(&id);
+    }
 }
 
 /// An obliged lane with PR `old` merged at `old_head` and PR `next` open at HEAD, where all its evidence is.
@@ -54,26 +91,10 @@ async fn obliged_lane(
 ) -> (Scratch, Arc<AkortDaemon>, Arc<MemoryVault>) {
     let fixture = seeded("land-follow-up").await;
     edit(&fixture.1, move |tx| {
-        clear_lane_blockers(tx);
-        oblige(tx, HEAD);
-        let mut pr = tx.get::<v1::PullRequest>(PR).cloned().unwrap();
-        tx.remove::<v1::PullRequest>(PR);
-        let checks: Vec<String> = tx.rows::<v1::PrCheck>().keys().cloned().collect();
-        for id in checks {
-            tx.remove::<v1::PrCheck>(&id);
-        }
-        pr.repo_id = SLUG.to_owned();
-        for (number, head, queue) in [
-            (old, old_head, v1::MergeQueueState::Merged),
-            (next, HEAD, v1::MergeQueueState::NotQueued),
-        ] {
-            pr.r#ref = Some(tx.make_ref("prs", &pr_id(number), 1));
-            pr.number = number;
-            pr.head_sha = head.to_owned();
-            pr.queue_state = Some(queue as i32);
-            tx.put(pr.clone());
-        }
-        check_next(tx, next, CheckStatus::Success);
+        unlinked_lane(tx);
+        link(tx, old, old_head, v1::MergeQueueState::Merged);
+        link(tx, next, HEAD, v1::MergeQueueState::NotQueued);
+        check(tx, next, HEAD, CheckStatus::Success);
     })
     .await;
     fixture
@@ -122,7 +143,7 @@ async fn a_follow_up_merged_outside_finishes_by_retry_once_its_own_checks_pass()
     for case @ (_, next, _) in PAIRS {
         let (_s, daemon, vault) = obliged_lane(case).await;
         edit(&daemon, move |tx| {
-            check_next(tx, next, CheckStatus::Failure);
+            check(tx, next, HEAD, CheckStatus::Failure);
             set_queue(tx, &pr_id(next), v1::MergeQueueState::Merged);
             stage_landing(tx, next, HEAD);
         })
@@ -134,7 +155,7 @@ async fn a_follow_up_merged_outside_finishes_by_retry_once_its_own_checks_pass()
         assert!(!lane_done(&daemon), "{case:?}");
 
         edit(&daemon, move |tx| {
-            check_next(tx, next, CheckStatus::Success)
+            check(tx, next, HEAD, CheckStatus::Success)
         })
         .await;
         retry_stage(&daemon, format!("{}:2", key(next, HEAD))).await;
@@ -142,5 +163,126 @@ async fn a_follow_up_merged_outside_finishes_by_retry_once_its_own_checks_pass()
         assert_eq!(stages(&daemon, next, HEAD), [Some(OK); 3], "{case:?}");
         assert!(lane_done(&daemon), "{case:?}");
         assert!(forge.merges.lock().unwrap().is_empty());
+    }
+}
+
+async fn mark_done(daemon: &AkortDaemon) -> bool {
+    let decided = daemon.host(|tx| {
+        let node = tx.get::<v1::PlanNode>(LANE).cloned().unwrap();
+        let request = v1::MarkDoneRequest {
+            meta: lane_meta(node.revision),
+            attestation: None,
+        };
+        crate::plan_engine::mark_done(tx, &request).map(drop)
+    });
+    decided.await.unwrap().is_ok()
+}
+
+/// `old` merged at HEAD with every kind of evidence but a closed gate; `next` then merged outside akort with a red check.
+#[tokio::test]
+async fn an_old_landing_never_finishes_the_lane_after_the_follow_up_merged() {
+    for (old, next) in [(248, 249), (249, 248)] {
+        for next_head in [HEAD, "c0ffee9"] {
+            let case = format!("{old} {next} {next_head}");
+            let (_s, daemon, vault) = seeded("land-old-retry").await;
+            edit(&daemon, move |tx| {
+                unlinked_lane(tx);
+                link(tx, old, HEAD, v1::MergeQueueState::Merged);
+                check(tx, old, HEAD, CheckStatus::Failure);
+                stage_landing(tx, old, HEAD);
+            })
+            .await;
+            let forge = Recorder::default();
+            drain(&daemon, &forge, &vault).await;
+            let merged_only = [Some(OK), Some(OK), Some(FAILED)];
+            assert_eq!(stages(&daemon, old, HEAD), merged_only, "{case}");
+
+            edit(&daemon, move |tx| {
+                check(tx, old, HEAD, CheckStatus::Success);
+                link(tx, next, next_head, v1::MergeQueueState::Merged);
+                check(tx, next, next_head, CheckStatus::Failure);
+            })
+            .await;
+            retry_stage(&daemon, format!("{}:2", key(old, HEAD))).await;
+            drain(&daemon, &forge, &vault).await;
+            assert_eq!(stages(&daemon, old, HEAD), merged_only, "{case}");
+            assert!(!mark_done(&daemon).await, "{case}");
+            assert!(!lane_done(&daemon), "{case}");
+
+            edit(&daemon, move |tx| {
+                check(tx, next, next_head, CheckStatus::Success)
+            })
+            .await;
+            let verified = next_head == HEAD;
+            assert_eq!(mark_done(&daemon).await, verified, "{case}");
+            assert_eq!(lane_done(&daemon), verified, "{case}");
+            assert!(forge.merges.lock().unwrap().is_empty());
+        }
+    }
+}
+
+/// Both PRs are open and `next` is current when the merge of `old` comes through.
+#[tokio::test]
+async fn an_open_old_pr_is_never_merged_but_a_merge_under_way_is_recorded() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Old {
+        Waiting,
+        Calling,
+        QueuedAtForge,
+    }
+    for old in [Old::Waiting, Old::Calling, Old::QueuedAtForge] {
+        let (_s, daemon, vault) = seeded("land-old-open").await;
+        edit(&daemon, |tx| {
+            unlinked_lane(tx);
+            link(tx, 248, HEAD, v1::MergeQueueState::NotQueued);
+            check(tx, 248, HEAD, CheckStatus::Success);
+            stage_landing(tx, 248, HEAD);
+        })
+        .await;
+        let forge = Recorder::default();
+        let mut call = None;
+        if old == Old::QueuedAtForge {
+            let queued = Ok(ForgeMergeOutcome::Queued);
+            forge.merge_answers.lock().unwrap().push(queued);
+            drain(&daemon, &forge, &vault).await;
+        } else if old == Old::Calling {
+            let open = |sql: &rusqlite::Connection| open_forge_rows(sql).map_err(Into::into);
+            let row = daemon.query_ledger(open).await.unwrap().remove(0);
+            let prepared = daemon.host(move |tx| prepare_landing(tx, &row));
+            let Prep::Run(job) = prepared.await.unwrap().unwrap() else {
+                panic!("the landing should reach the forge");
+            };
+            call = Some(job);
+        }
+        edit(&daemon, |tx| {
+            link(tx, 249, "c0ffee9", v1::MergeQueueState::NotQueued)
+        })
+        .await;
+        let sent = forge.merges.lock().unwrap().len();
+        *forge.pull_answer.lock().unwrap() = Some(ForgePr {
+            state: ForgePrState::Merged,
+            head_sha: HEAD.to_owned(),
+            checks: Ok(Vec::new()),
+        });
+        if let Some(job) = call {
+            let merged = Ok(ForgeMergeOutcome::Merged);
+            let settled = daemon.host(move |tx| settle_merge(tx, &job, merged));
+            assert_eq!(settled.await.unwrap().unwrap(), Step::Failed);
+        }
+        drain(&daemon, &forge, &vault).await;
+        let merged = daemon.read(|s| {
+            let pr = s.get::<v1::PullRequest>(&pr_id(248)).unwrap();
+            pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
+        });
+        let under_way = old != Old::Waiting;
+        assert_eq!(merged, under_way, "{old:?}");
+        let expected = if under_way {
+            [Some(OK), Some(OK), Some(FAILED)]
+        } else {
+            [Some(FAILED); 3]
+        };
+        assert_eq!(stages(&daemon, 248, HEAD), expected, "{old:?}");
+        assert_eq!(forge.merges.lock().unwrap().len(), sent, "{old:?}");
+        assert!(!lane_done(&daemon), "{old:?}");
     }
 }

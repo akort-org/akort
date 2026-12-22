@@ -1,7 +1,5 @@
 //! Review verdicts, finding triage, lane blockers and the triage/landing gates.
 
-use std::cmp::Reverse;
-
 use akort_proto::v1;
 use akort_proto::v1::{CheckStatus, CodeKind, IssueCode, PlanNodeKind, TriageDisposition, Verdict};
 use prost::Message;
@@ -10,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::pipelining::command::TipAdmission;
 use super::pipelining::{gate, hooks, launch};
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
-use super::{contracts, scope};
+use super::{contracts, pr_order, scope};
 use crate::error::{
     DaemonError, GuardrailKind, Rejection, gate_blocked, invalid, issue, not_found,
     revision_conflict,
@@ -712,32 +710,12 @@ pub(crate) fn is_merged(pr: &v1::PullRequest) -> bool {
     pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
 }
 
-/// The commit at which the lane is both attested and reviewed.
-fn covered_head<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a str> {
-    let reviewed = state
-        .get::<v1::PlanNode>(lane_id)?
-        .reviewed_sha
-        .as_deref()?;
-    let attestation = state.internal.nodes.get(lane_id)?.attestation.as_ref()?;
-    let covered = attestation.passed == Some(true) && attestation.head_sha == reviewed;
-    (covered && !reviewed.is_empty()).then_some(reviewed)
-}
-
-/// The lane's first PR; with speculative obligations an unmerged one, else the merged one its evidence covers, else the newest merged one.
+/// The lane's current PR: with speculative obligations the last one linked, else the first by storage key.
 pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
-    let mut linked = state.tables.prs.values().filter(|pr| pr.lane_id == lane_id);
-    if !gate::has_obligations(state, lane_id) {
-        return linked.next();
+    if gate::has_obligations(state, lane_id) {
+        return pr_order::current(state, lane_id);
     }
-    let covered = covered_head(state, lane_id);
-    linked.min_by_key(|pr| {
-        let merged = is_merged(pr);
-        (
-            merged,
-            merged && covered != Some(pr.head_sha.as_str()),
-            merged.then_some(Reverse(pr.number)),
-        )
-    })
+    state.tables.prs.values().find(|pr| pr.lane_id == lane_id)
 }
 
 /// The linked PR whose head the node's evidence must name; `None` for a node judged at its local tip.
@@ -769,12 +747,11 @@ fn pr_blockers(
     state: &DaemonState,
     env: &str,
     lane_id: &str,
-    pr: Option<&v1::PullRequest>,
     head_sha: Option<&str>,
 ) -> Vec<v1::Blocker> {
     let mut out = Vec::new();
     let lane_ref = node_ref(env, lane_id);
-    let Some(pr) = pr else {
+    let Some(pr) = lane_pr(state, lane_id) else {
         out.push(blocker(env, lane_id, lane_ref, "no_linked_pr"));
         return out;
     };
@@ -841,21 +818,9 @@ pub fn lane_blockers(
     lane_id: &str,
     head_sha: Option<&str>,
 ) -> Result<Vec<v1::Blocker>, DaemonError> {
-    lane_blockers_on(state, sql, env, lane_id, lane_pr(state, lane_id), head_sha)
-}
-
-/// `lane_blockers` judged on the CI of `pr`, which a landing names itself.
-pub(crate) fn lane_blockers_on(
-    state: &DaemonState,
-    sql: &Connection,
-    env: &str,
-    lane_id: &str,
-    pr: Option<&v1::PullRequest>,
-    head_sha: Option<&str>,
-) -> Result<Vec<v1::Blocker>, DaemonError> {
     let mut out = compute_review_and_finding_blockers(state, sql, env, lane_id)?;
     if state.get::<v1::PlanNode>(lane_id).is_some_and(requires_pr) {
-        out.extend(pr_blockers(state, env, lane_id, pr, head_sha));
+        out.extend(pr_blockers(state, env, lane_id, head_sha));
     }
     Ok(out)
 }

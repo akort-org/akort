@@ -5270,6 +5270,7 @@ pub(crate) fn unlink_pr(tx: &mut Tx, request: &v1::UnlinkPrRequest) -> Decision 
     delete_pending_pr_outbox(tx, &pr_id, None)?;
     archive_history(tx, &pr_id, &pr.lane_id);
     tx.remove::<v1::PullRequest>(&pr_id);
+    crate::plan_engine::pr_order::on_unlinked(tx, &pr.lane_id, &pr_id);
     let rev = bump(&mut pr.r#ref);
     Ok(Accepted::completed(rev, pr.r#ref))
 }

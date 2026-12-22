@@ -24,6 +24,7 @@ pub mod commit_dag;
 pub mod contracts;
 pub(crate) mod grants;
 pub mod pipelining;
+pub(crate) mod pr_order;
 pub mod review_gates;
 pub mod scope;
 pub mod shape;
@@ -2742,18 +2743,19 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
             existing.r#ref.clone().unwrap_or_default(),
         ));
     }
-    let mut pr = tx
-        .get::<v1::PullRequest>(&id)
-        .cloned()
-        .unwrap_or_else(|| v1::PullRequest {
-            r#ref: Some(tx.make_ref("prs", &id, 0)),
-            forge_key: "github".to_owned(),
-            repo_id: request.repo_id.clone(),
-            number: request.number,
-            lane_id: lane_id.clone(),
-            queue_state: Some(v1::MergeQueueState::NotQueued as i32),
-            ..Default::default()
-        });
+    let linked = tx.get::<v1::PullRequest>(&id).cloned();
+    if linked.is_none() {
+        pr_order::on_linked(tx, &lane_id, &id);
+    }
+    let mut pr = linked.unwrap_or_else(|| v1::PullRequest {
+        r#ref: Some(tx.make_ref("prs", &id, 0)),
+        forge_key: "github".to_owned(),
+        repo_id: request.repo_id.clone(),
+        number: request.number,
+        lane_id: lane_id.clone(),
+        queue_state: Some(v1::MergeQueueState::NotQueued as i32),
+        ..Default::default()
+    });
     pr.gate_ref = Some(tx.make_ref("lane_blockers", &lane_id, 0));
     let rev = bump(&mut pr.r#ref);
     let result = pr.r#ref.clone();
@@ -3434,6 +3436,7 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         tx.remove::<v1::PlanNode>(&node.id);
         tx.internal().nodes.remove(&node.id);
         tx.internal().node_design_adoption.remove(&node.id);
+        tx.internal().lane_pr_order.remove(&node.id);
         tx.sql
             .execute(
                 "DELETE FROM meta WHERE key = ?1",

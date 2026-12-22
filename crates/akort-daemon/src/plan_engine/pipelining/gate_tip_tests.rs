@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plan_engine::review_gates::lane_gate;
-use crate::plan_engine::verify::{plan_verify_lane, settle_attempt};
+use crate::plan_engine::verify::settle_attempt;
 
 /// PR-less node `n` with a merged PR at `other()`; marked on branch `lane` when `marked`, in the bound `/repo`.
 fn seam(tx: &mut Tx, marked: bool) {
@@ -25,15 +25,6 @@ fn seam(tx: &mut Tx, marked: bool) {
         };
         put_mark(tx, LANE, mark).expect("mark");
     }
-}
-
-fn verify_at(tx: &mut Tx, head_sha: String) -> Result<(), Rejection> {
-    let request = v1::PlanVerifyLaneRequest {
-        meta: meta(LANE),
-        baseline_ref: Some(tx.make_ref("baselines", &c1(), 0)),
-        head_sha,
-    };
-    plan_verify_lane(tx, &request).map(drop)
 }
 
 /// The queued attempt is visible only to a later transaction than the one that minted it.
