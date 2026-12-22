@@ -82,6 +82,9 @@ impl OutgoingMessages {
 /// Where the host put a message.
 #[derive(Debug, PartialEq, Eq)]
 enum HostRow<'a> {
+    /// A row the client saw arrive for this request.
+    Seen(&'a str),
+    /// A row the receipt promises; it can still be on its way.
     Transcript(&'a str),
     Queue(&'a str),
     /// The receipt names nothing a conversation shows.
@@ -91,7 +94,7 @@ enum HostRow<'a> {
 impl HostRow<'_> {
     fn is_loaded(&self, snapshot: &StoreSnapshot) -> bool {
         match self {
-            Self::Transcript(id) => snapshot.transcript.contains_key(id),
+            Self::Seen(id) | Self::Transcript(id) => snapshot.transcript.contains_key(id),
             Self::Queue(id) => snapshot.queue.contains_key(*id),
             Self::Unshown(_) => false,
         }
@@ -104,7 +107,9 @@ fn host_row_for<'a>(
     message: &'a OutgoingMessage,
 ) -> Option<HostRow<'a>> {
     let id = &message.request_id;
-    // Client seam: `if let Some(row) = snapshot.request_rows.get(id) { return Some(HostRow::Transcript(row)); }`
+    if let Some(row) = snapshot.request_rows.get(id) {
+        return Some(HostRow::Seen(row));
+    }
     let receipt = match &message.stage {
         Stage::Accepted(accepted) => &*accepted.receipt,
         _ => snapshot.receipts.get(id).filter(|r| is_accepted(r))?,
@@ -327,9 +332,12 @@ fn is_waiting_for_its_row(
     if row.is_loaded(snapshot) {
         return false;
     }
-    let is_unshown = matches!(row, HostRow::Unshown(_));
-    let is_missing =
-        is_unshown || matches!(&message.stage, Stage::Accepted(accepted) if is_covered(accepted));
+    let is_missing = match row {
+        HostRow::Seen(_) | HostRow::Unshown(_) => true,
+        HostRow::Transcript(_) | HostRow::Queue(_) => {
+            matches!(&message.stage, Stage::Accepted(accepted) if is_covered(accepted))
+        }
+    };
     if is_missing {
         tracing::warn!(
             request = %message.request_id,

@@ -138,6 +138,16 @@ impl Sent {
         self.app.publish(|next| add_receipt(next, receipt));
     }
 
+    /// The host's row for the message, linked to its request as the live event does.
+    fn publish_linked_row(&mut self) {
+        let (request_id, id) = (self.request_id.clone(), self.host_id());
+        let ordinal = self.app.scale.visible_rows;
+        self.app.publish(|next| {
+            put_row(next, 0, ordinal, TEXT.to_owned());
+            next.request_rows = Arc::new([(request_id, id)].into_iter().collect());
+        });
+    }
+
     /// The thread's interests report `edit`ed positions.
     fn publish_interests(&mut self, edit: impl Fn(&mut akort_client::InterestStatus)) {
         self.app.publish(|next| {
@@ -170,12 +180,11 @@ fn a_receipt_and_its_row_in_one_snapshot_swap_in_one_frame(cx: &mut TestAppConte
     assert_eq!((sent.drawn(), sent.phase()), (1, None));
 }
 
-// Known gap: nothing links a row to its request until `StoreSnapshot.request_rows`; then the first 2 becomes 1.
 #[gpui::test]
-fn a_row_before_its_receipt_is_drawn_twice_until_the_client_links_them(cx: &mut TestAppContext) {
+fn a_row_before_its_receipt_replaces_the_message_at_once(cx: &mut TestAppContext) {
     let mut sent = Sent::open(ROWS, cx);
-    sent.publish_row();
-    assert_eq!(sent.drawn(), 2);
+    sent.publish_linked_row();
+    assert_eq!((sent.drawn(), sent.phase()), (1, None));
     let id = sent.host_id();
     sent.publish_receipt("transcript", &id);
     assert_eq!((sent.drawn(), sent.phase()), (1, None));
@@ -195,6 +204,58 @@ fn a_queued_message_leaves_the_conversation_once_the_queue_shows_it(cx: &mut Tes
         Arc::make_mut(&mut next.queue).insert("queue-1".to_owned(), item);
     });
     assert_eq!((sent.drawn(), sent.phase()), (0, None));
+}
+
+#[gpui::test]
+fn a_row_outside_the_loaded_window_settles_its_message(cx: &mut TestAppContext) {
+    let mut sent = Sent::open(ROWS, cx);
+    let request_id = sent.request_id.clone();
+    sent.app.publish(|next| {
+        let row = (request_id, "not-loaded".to_owned());
+        next.request_rows = Arc::new([row].into_iter().collect());
+    });
+    assert_eq!((sent.drawn(), sent.phase()), (0, None));
+}
+
+/// A send that the host queues and takes in one commit: its row carries the request, its receipt names the queue.
+#[gpui::test]
+fn a_message_queued_and_taken_at_once_is_drawn_once(cx: &mut TestAppContext) {
+    let mut sent = Sent::open(ROWS, cx);
+    sent.publish_linked_row();
+    assert_eq!((sent.drawn(), sent.phase()), (1, None));
+    sent.publish_receipt("queue", "queue-1");
+    assert_eq!((sent.drawn(), sent.phase()), (1, None));
+}
+
+/// The host takes a queued message in a later commit, whose row does not carry the sender's request.
+#[gpui::test]
+fn a_message_taken_from_the_queue_unseen_is_settled_by_the_applied_receipt(
+    cx: &mut TestAppContext,
+) {
+    let mut sent = Sent::open(ROWS, cx);
+    let receipt = receipt(&sent.request_id, "queue", "queue-1");
+    let ordinal = sent.app.scale.visible_rows;
+    sent.app.publish(|next| {
+        add_receipt(next, receipt);
+        put_row(next, 0, ordinal, TEXT.to_owned());
+        for status in Arc::make_mut(&mut next.interests) {
+            status.applied_cursor = Some(COMMITTED + 1);
+        }
+    });
+    assert_eq!((sent.drawn(), sent.phase()), (1, None));
+}
+
+// Known gap: a page can load that row before the receipt is known, and nothing else links it to the message.
+#[gpui::test]
+fn a_message_taken_from_the_queue_before_any_receipt_is_drawn_twice_until_it_comes(
+    cx: &mut TestAppContext,
+) {
+    let mut sent = Sent::open(ROWS, cx);
+    sent.publish_row();
+    sent.publish_interests(|status| status.applied_cursor = Some(COMMITTED + 1));
+    assert_eq!(sent.drawn(), 2);
+    sent.publish_receipt("queue", "queue-1");
+    assert_eq!((sent.drawn(), sent.phase()), (1, None));
 }
 
 #[gpui::test]
