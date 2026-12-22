@@ -6,9 +6,8 @@ use super::*;
 use crate::layout::compute_layout;
 use crate::session::{AgentPresentation, AgentTarget, DesktopSession};
 use crate::v1;
-use crate::views::agent_chat::{
-    DEFAULT_VISIBLE_ITEMS, expand_visible_limit, render_agent_chat_for_window,
-};
+use crate::views::agent_chat::render_agent_chat_for_window;
+use crate::views::agent_chat::window::{DEFAULT_VISIBLE_ITEMS, expand_visible_limit};
 use crate::views::coordinator::render_coordinator;
 use crate::views::test_support::test_session;
 

@@ -1,5 +1,6 @@
 //! A sent message before its host row is loaded: the same turn, with a line that says how far it is.
 
+use super::scroll::TranscriptScrollState;
 use super::*;
 use crate::session::{OutgoingMessage, OutgoingPhase};
 
