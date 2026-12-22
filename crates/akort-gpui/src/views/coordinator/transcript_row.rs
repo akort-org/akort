@@ -20,7 +20,7 @@ impl<'a> ThreadScope<'a> {
             agent: None,
             thread_id: self.thread_id,
             window_id: self.session.main_window_id,
-            view: Some(view),
+            view,
         }
     }
 }

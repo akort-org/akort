@@ -265,7 +265,7 @@ pub(crate) struct TurnScope<'a> {
     pub(crate) thread_id: &'a str,
     pub(crate) window_id: Option<WindowId>,
     /// The conversation that keeps the selection and the sideways scroll of code.
-    pub(crate) view: Option<&'a Entity<ChatView>>,
+    pub(crate) view: &'a Entity<ChatView>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,7 +291,7 @@ pub(crate) fn render_text_turn(
     let color = body_color(&identity);
 
     let show_quote_pill = is_assistant
-        && selectable_text::selection_in(view, cx).is_some_and(|a| {
+        && view.read(cx).selection().is_some_and(|a| {
             a.thread_id == thread_id && a.source_item_id == item_key && a.selected_range().is_some()
         });
     let quote_pill = show_quote_pill.then(|| {

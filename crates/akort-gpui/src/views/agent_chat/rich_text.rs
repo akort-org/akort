@@ -30,7 +30,7 @@ use super::selectable_text;
 /// The message a body belongs to, and the conversation that keeps what the reader did in it.
 #[derive(Clone, Copy)]
 pub(crate) struct BodyRow<'a> {
-    pub(crate) view: Option<&'a Entity<ChatView>>,
+    pub(crate) view: &'a Entity<ChatView>,
     pub(crate) thread_id: &'a str,
     pub(crate) item_key: &'a str,
     pub(crate) is_selectable: bool,
@@ -1030,6 +1030,7 @@ fn build_selectable_text(
         sel.thread_id
     )));
     selectable_text::SelectableText::new(
+        sel.view,
         eid,
         sel.thread_id,
         sel.item_key,
@@ -1037,7 +1038,6 @@ fn build_selectable_text(
         styled,
         full_text,
     )
-    .in_view(sel.view)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1301,8 +1301,10 @@ fn sideways(id: String, lines: gpui::Div, scroll: Option<ScrollHandle>) -> impl 
 fn code_scroll(live: Option<&LiveScope<'_>>, block: usize, cx: &mut App) -> Option<ScrollHandle> {
     let row = live?.row?;
     let item = SharedString::from(row.item_key.to_owned());
-    let view = row.view?;
-    Some(view.update(cx, |view, _| view.code_scroll(CodeBlock { item, block })))
+    Some(
+        row.view
+            .update(cx, |view, _| view.code_scroll(CodeBlock { item, block })),
+    )
 }
 
 fn render_code_block(
@@ -2216,37 +2218,6 @@ pub fn render_rich_message_body_for_window(
         bump,
         window_id,
         None,
-        cx,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_selectable_assistant_body_for_window(
-    session: &DesktopSession,
-    message_key: &str,
-    thread_id: &str,
-    source_item_id: &str,
-    text: &str,
-    body_color: theme::Token,
-    bump: f32,
-    window_id: Option<WindowId>,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let row = BodyRow {
-        view: None,
-        thread_id,
-        item_key: source_item_id,
-        is_selectable: true,
-    };
-    render_body_in_row(
-        session,
-        None,
-        message_key,
-        row,
-        text,
-        body_color,
-        bump,
-        window_id,
         cx,
     )
 }

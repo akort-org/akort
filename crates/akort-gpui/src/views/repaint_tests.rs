@@ -3,9 +3,7 @@ use gpui::{TestAppContext, VisualTestContext, px, size};
 use super::*;
 use crate::session::WindowKey;
 use crate::views::agent_chat::quote_active_assistant_selection;
-use crate::views::agent_chat::selectable_text::{
-    ActiveAssistantSelection, AssistantSelectionState,
-};
+use crate::views::agent_chat::selectable_text::{ActiveAssistantSelection, select_in_thread};
 use crate::views::coordinator::coordinator_composer_focus_handle;
 use crate::views::popout::PopoutView;
 use crate::views::scale_support::{Scale, ScaleApp, mission_id, thread_id};
@@ -77,7 +75,7 @@ fn a_quote_repaints_both_conversations_and_nothing_else(cx: &mut TestAppContext)
     let mut app = open(cx);
     app.vcx.update(|window, cx| {
         coordinator_composer_focus_handle(cx).focus(window, cx);
-        cx.default_global::<AssistantSelectionState>().active = Some(ActiveAssistantSelection {
+        let selection = ActiveAssistantSelection {
             thread_id: thread_id(0),
             source_item_id: "m-1".to_owned(),
             block_id: "0".to_owned(),
@@ -85,7 +83,8 @@ fn a_quote_repaints_both_conversations_and_nothing_else(cx: &mut TestAppContext)
             anchor_offset: 0,
             head_offset: 6,
             dragging: false,
-        });
+        };
+        assert!(select_in_thread(selection, cx));
     });
     app.take_counts();
     let quoted = app.vcx.update(quote_active_assistant_selection);

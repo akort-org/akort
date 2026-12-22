@@ -13,6 +13,7 @@ mod link_open;
 pub mod links;
 pub mod media;
 pub(crate) mod message;
+mod new_messages_pill;
 pub(crate) mod older_notice;
 pub(crate) mod on_screen;
 pub(crate) mod outgoing_row;
@@ -22,7 +23,6 @@ pub mod rich_text;
 mod row_height;
 pub(crate) mod rows;
 pub mod sanitize;
-mod scroll;
 pub mod selectable_text;
 mod transcript;
 mod verification;
@@ -39,10 +39,8 @@ pub use input::{
 pub(crate) use input::{
     clear_composer_inputs, render_staged_handoff_pill, restore_staged_attachments,
 };
+pub(crate) use new_messages_pill::render_new_messages_pill;
 pub(crate) use outgoing_row::show_latest;
-pub(crate) use scroll::{
-    jump_transcript_to_bottom, render_new_messages_pill, sync_transcript_scroll,
-};
 pub(crate) use transcript::format_timestamp;
 
 use std::collections::HashMap;
@@ -53,7 +51,7 @@ use akort_client::{QueueEdit, QueueEntry, StoreSnapshot};
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
     Window, WindowId, div, px,
 };
 

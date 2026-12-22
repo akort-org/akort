@@ -1,6 +1,5 @@
 //! A sent message before its host row is loaded: the same turn, with a line that says how far it is.
 
-use super::scroll::TranscriptScrollState;
 use super::*;
 use crate::session::{OutgoingMessage, OutgoingPhase};
 use crate::views::chat_view::registry;
@@ -116,12 +115,5 @@ fn render_status(
 pub(crate) fn show_latest(thread_id: &str, cx: &mut App) {
     for view in registry::views_of(thread_id, cx) {
         view.read(cx).scroll_to_end();
-    }
-    if !cx.has_global::<TranscriptScrollState>() {
-        return;
-    }
-    let entries = &mut cx.global_mut::<TranscriptScrollState>().entries;
-    if let Some(entry) = entries.get_mut(&format!("coordinator:{thread_id}")) {
-        entry.jump_to_end = true;
     }
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use akort_client::OlderState;
+use akort_client::{OlderState, StoreSnapshot};
 use gpui::{
     Context, Entity, PlatformInput, Render, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, Window, point, px, size,

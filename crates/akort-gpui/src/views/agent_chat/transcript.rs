@@ -2,10 +2,11 @@
 
 use gpui::{Edges, Entity};
 
-use super::row_height::RowRef;
 use super::*;
 use crate::views::chat_view::registry::{self, Surface};
-use crate::views::chat_view::{ChatModel, ChatRows, ChatStyle, ChatView, RowId, RowScope};
+use crate::views::chat_view::{
+    ChatModel, ChatRows, ChatStyle, ChatView, CitationJump, RowId, RowScope, jump_to_citation,
+};
 
 /// Consecutive tools or workers sit together; everything else gets the full turn gap.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,7 @@ impl ChatScope {
             agent: session.agent(&self.target.agent_id),
             thread_id: &self.target.thread_id,
             window_id: self.window_id,
-            view: Some(&self.view),
+            view: &self.view,
         }
     }
 
@@ -194,27 +195,6 @@ fn column(row: gpui::Div) -> AnyElement {
         .into_any_element()
 }
 
-/// Scrolls to the message a citation names and highlights it; false when no jump waits for this thread.
-fn jump_to_citation(thread_id: &str, view: &Entity<ChatView>, cx: &mut App) -> bool {
-    if !cx.has_global::<citations::TranscriptCitationUiState>() {
-        return false;
-    }
-    let ui = cx.global_mut::<citations::TranscriptCitationUiState>();
-    let Some(source) = ui.take_pending_jump(thread_id) else {
-        return false;
-    };
-    let row = RowId::Item(SharedString::from(source.clone()));
-    if !view.read(cx).scroll_to_row(&row) {
-        tracing::warn!(%thread_id, item_id = %source, "the quoted message is not loaded");
-        return false;
-    }
-    cx.default_global::<citations::TranscriptCitationUiState>()
-        .mark_highlighted(thread_id, &source);
-    RowRef::new(thread_id, &source).height_changed(cx);
-    citations::schedule_highlight_expiry_refresh(cx);
-    true
-}
-
 pub(super) fn render_transcript(
     session: &DesktopSession,
     target: &AgentTarget,
@@ -250,7 +230,14 @@ pub(super) fn render_transcript(
     };
     let view = registry::open(surface, window_id, &target.thread_id, row_gap, cx);
     let tail = view.update(cx, |view, _| view.sync(&model));
-    let has_jumped = jump_to_citation(&target.thread_id, &view, cx);
+    let has_jumped = match jump_to_citation(&target.thread_id, &view, cx) {
+        CitationJump::None => false,
+        CitationJump::Jumped => true,
+        CitationJump::NotLoaded(item_id) => {
+            tracing::warn!(thread_id = %target.thread_id, %item_id, "the quoted message is not loaded");
+            false
+        }
+    };
     if has_jumped {
         // Whether the end is still on screen is known after this layout.
         let view = view.clone();
