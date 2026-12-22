@@ -35,8 +35,10 @@ const fn copies(bodies: usize, other_threads: usize) -> Copies {
 /// Per row count: append, edit newest, edit middle.
 const COPY_BUDGET: [(usize, [Copies; 3]); 2] =
     [(1_000, [copies(1, 0); 3]), (100_000, [copies(1, 0); 3])];
-const BASE_DELTA_BURST_REVISIONS: u64 = 200;
-const BASE_CURSOR_BURST_REVISIONS: u64 = 200;
+/// One publish per batch of ready frames; publishing per frame would give `BURST`.
+const DELTA_BURST_REVISIONS: u64 = 1;
+/// The one publish says that the interest caught up; the cursors alone publish nothing.
+const CURSOR_BURST_REVISIONS: u64 = 1;
 
 fn entity(kind: &str, id: String, revision: u64) -> Option<v1::Ref> {
     Some(v1::Ref {
@@ -376,6 +378,6 @@ async fn revisions_published_by_a_burst_of_ready_frames() {
     println!("cursor only       | {cursors}");
     assert_eq!(
         (deltas, cursors),
-        (BASE_DELTA_BURST_REVISIONS, BASE_CURSOR_BURST_REVISIONS)
+        (DELTA_BURST_REVISIONS, CURSOR_BURST_REVISIONS)
     );
 }
