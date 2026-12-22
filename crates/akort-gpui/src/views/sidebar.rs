@@ -80,7 +80,7 @@ fn icon_btn(
         .tooltip(components::text_tooltip(tooltip))
 }
 
-fn project_label_from_id(project_id: &str) -> String {
+pub(crate) fn project_label_from_id(project_id: &str) -> String {
     let trimmed = project_id
         .trim()
         .strip_prefix("proj-")
@@ -336,7 +336,7 @@ pub(crate) fn active_thread_project(
     Some((name, icon))
 }
 
-fn load_favicon(
+pub(crate) fn load_favicon(
     project_id: &str,
     settings: Option<&v1::ProjectSettings>,
     revision: u64,
