@@ -26,13 +26,8 @@ fn open(cx: &mut TestAppContext) -> (ScaleApp, AkortStore) {
     (app, store)
 }
 
-/// The client's own count, which only the debug form of a pin shows.
 fn client_pins(store: &AkortStore, thread: &str) -> usize {
-    let shown = format!("{:?}", store.pin_thread(thread));
-    let entry = format!("{thread:?}: ");
-    let (_, count) = shown.split_once(&entry).expect("the probe itself is a pin");
-    let digits: String = count.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<usize>().expect("a count") - 1
+    store.thread_pins(thread)
 }
 
 fn popout(app: &ScaleApp, key: WindowKey, cx: &mut TestAppContext) -> WindowHandle<PopoutView> {
