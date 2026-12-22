@@ -9,6 +9,7 @@ use crate::paging::ReadCut;
 use crate::state::transcript_index::tests::{Rng, row};
 use crate::state::{AgentMeta, DaemonState};
 use crate::transcript::Transcripts;
+use crate::transcript::test_support::seed;
 use crate::transcript_work;
 
 const THREAD: &str = "thread-sub";
@@ -36,14 +37,13 @@ fn window(thread: &str, direction: v1::Direction, size: u32, token: &str) -> v1:
     }
 }
 
-fn put(state: &mut DaemonState, item: v1::TranscriptItem) {
-    let id = crate::state::ref_id(&item.r#ref);
-    state.tables.transcript.insert(id, item);
+fn sql() -> Connection {
+    Connection::open_in_memory().expect("open")
 }
 
 /// Three interleaved threads, one per agent, with duplicate ordinals and ids unordered against them.
-fn fixture() -> DaemonState {
-    let mut state = DaemonState::default();
+fn fixture() -> (DaemonState, Connection) {
+    let (mut state, sql) = (DaemonState::default(), sql());
     for (id, parent) in [
         ("root", None),
         ("sub", Some("root")),
@@ -69,9 +69,9 @@ fn fixture() -> DaemonState {
     for n in 0..90 {
         let thread = ["thread-root", THREAD, "thread-sibling"][n % 3];
         let id = format!("t-{:04}-{n}", rng.below(10_000));
-        put(&mut state, row(&id, thread, 1 + rng.below(20)));
+        seed(&mut state, &sql, row(&id, thread, 1 + rng.below(20)));
     }
-    state
+    (state, sql)
 }
 
 fn sub_actor() -> Actor {
@@ -95,12 +95,12 @@ fn comparable(result: Result<Page, Status>) -> Result<Page, (tonic::Code, String
 /// The seek's page, after proving the scan returns the same one, token included.
 fn both(
     state: &DaemonState,
+    sql: &Connection,
     actor: &Actor,
     head: u64,
     window: &v1::Window,
 ) -> Result<Page, (tonic::Code, String)> {
-    let sql = Connection::open_in_memory().expect("open");
-    let viewer = Viewer::canonical(actor).reading(Transcripts::new(state, &sql));
+    let viewer = Viewer::canonical(actor).reading(Transcripts::new(state, sql));
     let fast = seek(state, &viewer, &cut(head), Some(window))
         .map(|page| page.expect("a single-thread window seeks"));
     let slow = scan(state, &viewer, &cut(head), Some(window));
@@ -111,14 +111,14 @@ fn both(
 
 #[test]
 fn seek_and_scan_return_identical_pages_and_tokens_in_both_directions() {
-    let state = fixture();
+    let (state, sql) = fixture();
     for actor in [Actor::owner(), sub_actor()] {
         for direction in [v1::Direction::Forward, v1::Direction::Backward] {
             for size in [0, 1, 7, 30, 31] {
                 let (mut token, mut seen) = (String::new(), Vec::new());
                 loop {
                     let window = window(THREAD, direction, size, &token);
-                    let (rows, info) = both(&state, &actor, 5, &window).expect("page");
+                    let (rows, info) = both(&state, &sql, &actor, 5, &window).expect("page");
                     assert_eq!(info.total_count_hint, Some(30));
                     seen.extend(
                         rows.iter()
@@ -143,26 +143,29 @@ fn seek_and_scan_return_identical_pages_and_tokens_in_both_directions() {
 #[test]
 fn paging_survives_rows_appended_between_pages() {
     for direction in [v1::Direction::Forward, v1::Direction::Backward] {
-        let mut state = fixture();
-        let original: Vec<_> = state
-            .tables
-            .transcript
-            .thread_rows(THREAD)
-            .cloned()
-            .collect();
+        let (mut state, sql) = fixture();
+        let whole_thread = |state: &DaemonState| {
+            let transcripts = Transcripts::new(state, &sql);
+            transcripts
+                .thread_range(THREAD, 0..=u64::MAX)
+                .expect("rows")
+        };
+        let original = whole_thread(&state);
         let (mut token, mut seen, mut head) = (String::new(), Vec::new(), 5);
         for n in 0..30 {
             let window = window(THREAD, direction, 4, &token);
-            let (rows, info) = both(&state, &Actor::owner(), head, &window).expect("page");
+            let (rows, info) = both(&state, &sql, &Actor::owner(), head, &window).expect("page");
             seen.extend(rows);
             token = info.next_page_token;
             if !info.has_more {
                 break;
             }
             for thread in [THREAD, "thread-root"].into_iter().take(1 + n % 2) {
-                let ordinal = state.tables.transcript.max_ordinal(thread) + 1;
-                put(
+                let transcripts = Transcripts::new(&state, &sql);
+                let ordinal = transcripts.max_ordinal(thread).expect("newest") + 1;
+                seed(
                     &mut state,
+                    &sql,
                     row(&format!("new-{thread}-{n}"), thread, ordinal),
                 );
             }
@@ -173,20 +176,18 @@ fn paging_survives_rows_appended_between_pages() {
             seen.reverse();
             assert_eq!(seen, original, "backward pages never see later appends");
         } else {
-            let now: Vec<_> = state
-                .tables
-                .transcript
-                .thread_rows(THREAD)
-                .cloned()
-                .collect();
-            assert_eq!(seen, now, "forward pages reach the appended rows");
+            assert_eq!(
+                seen,
+                whole_thread(&state),
+                "forward pages reach the appended rows"
+            );
         }
     }
 }
 
 #[test]
 fn hidden_and_disagreeing_threads_stay_hidden() {
-    let mut state = fixture();
+    let (mut state, sql) = fixture();
     let author = |creator: &str| {
         crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
             import_id: "imp".into(),
@@ -206,7 +207,7 @@ fn hidden_and_disagreeing_threads_stay_hidden() {
     let total = |state: &DaemonState, actor: &Actor, thread: &str, project: Option<&str>| {
         let mut window = window(thread, v1::Direction::Forward, 10, "");
         window.target.as_mut().unwrap().project_id = project.map(str::to_owned);
-        let (rows, info) = both(state, actor, 5, &window).expect("page");
+        let (rows, info) = both(state, &sql, actor, 5, &window).expect("page");
         assert_eq!(rows.is_empty(), info.total_count_hint == Some(0));
         info.total_count_hint.unwrap()
     };
@@ -215,12 +216,12 @@ fn hidden_and_disagreeing_threads_stay_hidden() {
     assert_eq!(total(&state, &Actor::owner(), THREAD, Some("other")), 0);
     assert_eq!(total(&state, &Actor::owner(), "missing", None), 0);
 
-    put(&mut state, imported("i-1", 1, author("a")));
+    seed(&mut state, &sql, imported("i-1", 1, author("a")));
     let creator = Actor::device("a", "dev-a");
     let stranger = Actor::device("b", "dev-b");
     assert_eq!(total(&state, &creator, "import-imp", None), 1);
     assert_eq!(total(&state, &stranger, "import-imp", None), 0);
-    put(&mut state, imported("i-2", 2, author("b")));
+    seed(&mut state, &sql, imported("i-2", 2, author("b")));
     for actor in [&creator, &stranger, &Actor::owner()] {
         assert_eq!(total(&state, actor, "import-imp", None), 0);
     }
@@ -228,10 +229,10 @@ fn hidden_and_disagreeing_threads_stay_hidden() {
 
 #[test]
 fn invalid_windows_fail_the_same_way() {
-    let state = fixture();
+    let (state, sql) = fixture();
     let owner = Actor::owner();
     let first = window(THREAD, v1::Direction::Forward, 4, "");
-    let token = both(&state, &owner, 5, &first)
+    let token = both(&state, &sql, &owner, 5, &first)
         .expect("page")
         .1
         .next_page_token;
@@ -245,45 +246,44 @@ fn invalid_windows_fail_the_same_way() {
         window(THREAD, v1::Direction::Around, 4, ""),
         foreign,
     ] {
-        assert!(both(&state, &owner, 5, &bad).is_err(), "{bad:?}");
+        assert!(both(&state, &sql, &owner, 5, &bad).is_err(), "{bad:?}");
     }
     let resumed = window(THREAD, v1::Direction::Forward, 4, &token);
     assert!(
-        both(&state, &owner, 4, &resumed).is_err(),
+        both(&state, &sql, &owner, 4, &resumed).is_err(),
         "token from the future"
     );
 }
 
 #[test]
 fn the_byte_budget_cuts_both_paths_at_the_same_row() {
-    let mut state = DaemonState::default();
+    let (mut state, sql) = (DaemonState::default(), sql());
     let sized = |id: &str, ordinal, bytes: usize| {
         let mut item = row(id, THREAD, ordinal);
         item.turn_id = "x".repeat(bytes);
         item
     };
     for n in 1..=5 {
-        put(&mut state, sized(&format!("t-{n}"), n, 400 << 10));
+        seed(&mut state, &sql, sized(&format!("t-{n}"), n, 400 << 10));
     }
-    put(&mut state, sized("huge", 6, 2 << 20));
+    seed(&mut state, &sql, sized("huge", 6, 2 << 20));
     let owner = Actor::owner();
     let mut token = String::new();
     for expected in [2, 2, 1] {
         let window = window(THREAD, v1::Direction::Forward, 50, &token);
-        let (rows, info) = both(&state, &owner, 5, &window).expect("page");
+        let (rows, info) = both(&state, &sql, &owner, 5, &window).expect("page");
         assert_eq!((rows.len(), info.has_more), (expected, true));
         token = info.next_page_token;
     }
     let window = window(THREAD, v1::Direction::Forward, 50, &token);
-    let refused = both(&state, &owner, 5, &window).unwrap_err();
+    let refused = both(&state, &sql, &owner, 5, &window).unwrap_err();
     assert_eq!(refused.0, tonic::Code::ResourceExhausted);
 }
 
 #[test]
 fn other_window_shapes_keep_the_scan() {
-    let mut state = fixture();
+    let (mut state, sql) = fixture();
     let owner = Actor::owner();
-    let sql = Connection::open_in_memory().expect("open");
     let forward = window(THREAD, v1::Direction::Forward, 4, "");
     let mut filtered = forward.clone();
     filtered.filter = "t-".into();
@@ -303,18 +303,21 @@ fn other_window_shapes_keep_the_scan() {
         check(&state, Some(window));
     }
     check(&state, None);
-    put(&mut state, row("wide", THREAD, MAX_PADDED_ORDINAL + 1));
+    seed(
+        &mut state,
+        &sql,
+        row("wide", THREAD, MAX_PADDED_ORDINAL + 1),
+    );
     check(&state, Some(&forward));
 }
 
 #[test]
 fn a_page_reads_only_its_own_rows_however_long_the_thread_is() {
     let owner = Actor::owner();
-    let sql = Connection::open_in_memory().expect("open");
     for rows in [100, 5_000] {
-        let mut state = DaemonState::default();
+        let (mut state, sql) = (DaemonState::default(), sql());
         for n in 1..=rows {
-            put(&mut state, row(&format!("t-{n}"), THREAD, n));
+            seed(&mut state, &sql, row(&format!("t-{n}"), THREAD, n));
         }
         for direction in [v1::Direction::Forward, v1::Direction::Backward] {
             let mut token = String::new();
@@ -335,8 +338,7 @@ fn a_page_reads_only_its_own_rows_however_long_the_thread_is() {
 
 #[test]
 fn an_unreadable_transcript_fails_the_page_instead_of_shortening_it() {
-    let state = fixture();
-    let sql = Connection::open_in_memory().expect("open");
+    let (state, sql) = fixture();
     let owner = Actor::owner();
     let viewer = Viewer::canonical(&owner).reading(Transcripts::failing(&state, &sql));
     let single = window(THREAD, v1::Direction::Forward, 4, "");
@@ -351,7 +353,7 @@ fn an_unreadable_transcript_fails_the_page_instead_of_shortening_it() {
 
 #[test]
 fn a_walk_longer_than_one_step_returns_every_row_and_marker() {
-    let mut state = DaemonState::default();
+    let (mut state, sql) = (DaemonState::default(), sql());
     let rows = 2 * WALK_STEP as u64 + 3;
     for n in 1..=rows {
         let mut item = row(&format!("t-{n}"), ["a", "b"][n as usize % 2], n);
@@ -359,9 +361,8 @@ fn a_walk_longer_than_one_step_returns_every_row_and_marker() {
             marker_id: format!("m-{n}"),
             label: "checkpoint".into(),
         }));
-        put(&mut state, item);
+        seed(&mut state, &sql, item);
     }
-    let sql = Connection::open_in_memory().expect("open");
     let owner = Actor::owner();
     let viewer = Viewer::canonical(&owner).reading(Transcripts::new(&state, &sql));
     let every = window("", v1::Direction::Forward, 4, "");

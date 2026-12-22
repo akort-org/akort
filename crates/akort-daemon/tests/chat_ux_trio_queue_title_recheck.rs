@@ -472,13 +472,8 @@ async fn p1_3_parked_flush_single_item_and_p1_4_unreadable_promotion_holds() {
             && sent.contains("only first")
             && !sent.contains("PARKED_SECOND_FRESH")
     );
+    let items = d.transcript_rows(&child_tid).expect("rows");
     let (q1_item, q2_item, has_owner, has_clear) = d.read(|s| {
-        let items: Vec<_> = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|i| i.thread_id == child_tid)
-            .cloned()
-            .collect();
         let owner_ok = items.iter().any(|i| {
             matches!(&i.body, Some(v1::transcript_item::Body::Text(seg)) if seg.text == "PARKED_FIRST")
                 && i.citations.len() == 1
@@ -546,17 +541,13 @@ async fn p1_3_parked_flush_single_item_and_p1_4_unreadable_promotion_holds() {
     d.settle_turn(&a_bad, &tid_cur, tgen_cur, pin_gen)
         .await
         .unwrap();
-    let (held_item, has_fail) = d.read(|s| {
-        let q = s.get::<v1::QueueItem>(&q_bad_id).cloned().unwrap();
-        let failed = s.rows::<v1::TranscriptItem>().values().any(|i| {
-            i.thread_id == t_bad
-                && matches!(
-                    &i.body,
-                    Some(v1::transcript_item::Body::Marker(m))
-                        if m.label.contains("queue_promote_failed:unreadable_body")
-                )
-        });
-        (q, failed)
+    let held_item = d.read(|s| s.get::<v1::QueueItem>(&q_bad_id).cloned().unwrap());
+    let has_fail = d.transcript_rows(&t_bad).expect("rows").iter().any(|i| {
+        matches!(
+            &i.body,
+            Some(v1::transcript_item::Body::Marker(m))
+                if m.label.contains("queue_promote_failed:unreadable_body")
+        )
     });
     assert!(held_item.held && held_item.claim_id.is_none() && has_fail);
 }

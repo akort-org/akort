@@ -3254,7 +3254,7 @@ mod tests {
     }
 
     fn transcript_rows(daemon: &AkortDaemon) -> usize {
-        daemon.read(|state| state.rows::<v1::TranscriptItem>().len())
+        crate::transcript::test_support::agent_rows(daemon).len()
     }
 
     #[tokio::test]

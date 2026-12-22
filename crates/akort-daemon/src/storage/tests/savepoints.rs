@@ -453,9 +453,11 @@ async fn transcript_items_over_the_attachment_caps_never_commit_or_stream() {
         assert!(refused.is_err(), "{id} must abort the tx");
         assert_eq!(store.head(), head_after_ok, "{id} commits nothing");
         assert!(live.try_recv().is_err(), "{id} never reaches SyncEvents");
-        let state = store.state.read();
-        assert!(!state.tables.transcript.contains_key(&id));
-        assert!(!state.tables.agents.contains_key("alongside"));
+        let stored = store.read_sql_blocking(|sql| {
+            crate::transcript::Transcripts::new(&store.state.read(), sql).contains(&id)
+        });
+        assert!(!stored.expect("rows"));
+        assert!(!store.state.read().tables.agents.contains_key("alongside"));
     }
     store.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

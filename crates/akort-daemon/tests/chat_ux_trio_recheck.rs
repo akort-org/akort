@@ -382,20 +382,14 @@ async fn p1_1_fresh_restart_defers_clear_until_ownership_and_places_divider_afte
         .unwrap(),
     );
     let _ = d.drain_agent_outbox_gated(&runner, hib.clone()).await;
-    let (has_clear_1, pending_1) = d.read(|s| {
-        let clear = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|i| i.thread_id == t1)
-            .any(|i| {
-                matches!(
-                    &i.body,
-                    Some(v1::transcript_item::Body::Marker(m))
-                        if akort_proto::is_context_cleared_marker(m)
-                )
-            });
-        (clear, s.internal.agents[&a1].pending_fresh_context)
+    let has_clear_1 = d.transcript_rows(&t1).expect("rows").iter().any(|i| {
+        matches!(
+            &i.body,
+            Some(v1::transcript_item::Body::Marker(m))
+                if akort_proto::is_context_cleared_marker(m)
+        )
     });
+    let pending_1 = d.read(|s| s.internal.agents[&a1].pending_fresh_context);
     assert!(!has_clear_1 && !pending_1);
 
     let (m2, a2, t2) = mk_mission(&d, Some("Accepted fresh restart"), "").await;
@@ -444,14 +438,7 @@ async fn p1_1_fresh_restart_defers_clear_until_ownership_and_places_divider_afte
         .host({
             let (t2, a2) = (t2.clone(), a2.clone());
             move |tx| {
-                let ord = tx
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .filter(|i| i.thread_id == t2)
-                    .map(|i| i.ordinal)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+                let ord = tx.transcripts().max_ordinal(&t2).expect("newest") + 1;
                 let id = tx.next_id("transcript");
                 let turn_id = tx.internal_ref().agents[&a2].turn_id.clone();
                 tx.put(v1::TranscriptItem {
@@ -477,13 +464,8 @@ async fn p1_1_fresh_restart_defers_clear_until_ownership_and_places_divider_afte
 
     settle_active(&d, &ledger, &a2).await;
     drain_one(&d, &runner, &hib).await;
+    let items = d.transcript_rows(&t2).expect("rows");
     let (marker_ord, restart_ord, wm, pending) = d.read(|s| {
-        let items: Vec<_> = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|i| i.thread_id == t2)
-            .cloned()
-            .collect();
         let marker = items
             .iter()
             .find(|i| {
@@ -613,9 +595,8 @@ fn turn_of(d: &AkortDaemon, aid: &str) -> String {
 /// Everything a Restart could touch.
 fn effects(d: &AkortDaemon, aid: &str, tid: &str) -> String {
     let outbox = common::count(d, "SELECT COUNT(*) FROM outbox");
+    let items = d.transcript_rows(tid).expect("rows").len();
     d.read(|s| {
-        let items = s.rows::<v1::TranscriptItem>();
-        let items = items.values().filter(|i| i.thread_id == tid).count();
         format!(
             "{outbox} {items} {} {:?} {:?} {:?}",
             s.rows::<v1::QueueItem>().len(),
@@ -780,9 +761,7 @@ async fn a_quoted_steer_reaches_only_the_turn_it_expects() {
                 let receipt = steer(expected).await;
                 assert_accepted(&receipt);
                 let id = receipt.result.unwrap().id;
-                let item = d
-                    .read(|s| s.get::<v1::TranscriptItem>(&id).cloned())
-                    .unwrap();
+                let item = common::transcript_item(&d, &id).unwrap();
                 assert_eq!((item.turn_id, item.citations.len()), (current.clone(), 1));
             }
         }

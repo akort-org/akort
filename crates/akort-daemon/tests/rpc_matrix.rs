@@ -1736,12 +1736,8 @@ async fn stage_body(live: &Live, text: &str) -> v1::Ref {
 }
 
 fn thread_items(daemon: &AkortDaemon) -> usize {
-    daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == ids::THREAD_COORDINATOR)
-            .count()
-    })
+    let rows = daemon.transcript_rows(ids::THREAD_COORDINATOR);
+    rows.expect("rows").len()
 }
 
 #[tokio::test]
@@ -1817,10 +1813,7 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
     assert_accepted(&receipt);
     let item_id = receipt.result.expect("transcript ref").id;
     assert_eq!(thread_items(&live.daemon), before + 1);
-    let item = live
-        .daemon
-        .read(|s| s.get::<v1::TranscriptItem>(&item_id).cloned())
-        .expect("item");
+    let item = transcript_item(&live.daemon, &item_id).expect("item");
     assert_eq!(item.attachments.len(), 1);
     let attachment = &item.attachments[0];
     assert_eq!(attachment.id, artifact_ref.id);
@@ -1894,9 +1887,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         }
     };
     let item_text = |daemon: &AkortDaemon, item_id: &str| -> String {
-        let item = daemon
-            .read(|s| s.get::<v1::TranscriptItem>(item_id).cloned())
-            .expect("transcript item");
+        let item = transcript_item(daemon, item_id).expect("transcript item");
         match item.body {
             Some(v1::transcript_item::Body::Text(seg)) => seg.text,
             other => panic!("expected text segment, got {other:?}"),
@@ -1913,10 +1904,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         .into_inner();
     assert_accepted(&receipt);
     let item_id = receipt.result.expect("transcript ref").id;
-    let item = live
-        .daemon
-        .read(|s| s.get::<v1::TranscriptItem>(&item_id).cloned())
-        .expect("transcript item");
+    let item = transcript_item(&live.daemon, &item_id).expect("transcript item");
     assert_eq!(item_text(&live.daemon, &item_id), prompt);
     assert_eq!(item.attachments.len(), 2);
     assert_eq!(item.attachments[0].id, img_ref.id);

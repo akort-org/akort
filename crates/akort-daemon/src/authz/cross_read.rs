@@ -2706,13 +2706,7 @@ mod tests {
             )
             .expect("tick 1");
             // Intervening system wake notice between ticks closes the open segment.
-            let sys_ordinal = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .map(|r| r.ordinal)
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let sys_ordinal = tx.transcripts().max_ordinal("thread-w").expect("newest") + 1;
             tx.put(v1::TranscriptItem {
                 r#ref: Some(tx.make_ref("transcript", "transcript-sys-wake-1", 1)),
                 thread_id: "thread-w".into(),
@@ -2744,13 +2738,10 @@ mod tests {
                 ],
             )
             .expect("tick 2");
-            let mut written: Vec<v1::TranscriptItem> = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|r| r.thread_id == "thread-w")
-                .cloned()
-                .collect();
-            written.sort_by_key(|r| r.ordinal);
+            let written = tx
+                .transcripts()
+                .thread_range("thread-w", 0..=u64::MAX)
+                .expect("rows");
             assert_eq!(
                 written.len(),
                 5,
@@ -3474,9 +3465,8 @@ mod tests {
                 },
             );
         }
-        let mut put = |item: v1::TranscriptItem| {
-            state.tables.transcript.insert(ref_id(&item.r#ref), item);
-        };
+        let mut imported = Vec::new();
+        let mut put = |item: v1::TranscriptItem| imported.push(item);
         put(imported_item(
             "ti-i1-1",
             "import-i1",
@@ -3546,6 +3536,9 @@ mod tests {
                         rusqlite::params![format!("tok-{id}"), id, role, mission],
                     )
                     .expect("seed token");
+            }
+            for item in imported {
+                tx.put(item);
             }
             let read = |actor: &Actor, target: &TranscriptTarget| {
                 authorize_cross_mission_read(tx.sql, tx.state(), actor, target)

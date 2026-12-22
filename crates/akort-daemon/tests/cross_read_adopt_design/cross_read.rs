@@ -1307,14 +1307,7 @@ async fn writer_backed_resumed_attempt_and_system_notices_redact_accurately() {
             )
             .expect("tick 1");
             // Two consecutive system notices land between ticks (closing the open segment).
-            let next_ord = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|r| r.thread_id == THREAD_EVENTS)
-                .map(|r| r.ordinal)
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let next_ord = tx.transcripts().max_ordinal(THREAD_EVENTS).expect("newest") + 1;
             tx.put(v1::TranscriptItem {
                 r#ref: Some(tx.make_ref("transcript", "transcript-sys-1", 1)),
                 thread_id: THREAD_EVENTS.into(),

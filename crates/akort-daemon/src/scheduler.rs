@@ -6806,18 +6806,13 @@ pub(crate) mod tests {
         }
 
         fn delivered(&self) -> Vec<String> {
-            let thread = self.thread.clone();
-            self.daemon.read(move |s| {
-                s.tables
-                    .transcript
-                    .values()
-                    .filter(|item| item.thread_id == thread)
-                    .filter_map(|item| match &item.body {
-                        Some(v1::transcript_item::Body::Text(text)) => Some(text.text.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            })
+            let rows = self.daemon.transcript_rows(&self.thread).expect("rows");
+            rows.into_iter()
+                .filter_map(|item| match item.body {
+                    Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+                    _ => None,
+                })
+                .collect()
         }
     }
 

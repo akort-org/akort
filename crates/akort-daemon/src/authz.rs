@@ -3900,6 +3900,7 @@ pub fn chunk_readable(state: &DaemonState, viewer: &Viewer<'_>, chunk: &v1::Chun
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::test_support::seed;
 
     #[test]
     fn capability_allowed_intersects_role_and_allowlist() {
@@ -5123,8 +5124,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        state.tables.transcript.insert(
-            "tx-1".to_owned(),
+        seed(
+            &mut state,
+            &sql,
             v1::TranscriptItem {
                 r#ref: Some(v1::Ref {
                     kind: "transcript".into(),
@@ -5152,9 +5154,15 @@ mod tests {
             .tables
             .artifacts
             .insert("art-env".to_owned(), env_artifact.clone());
-        state.tables.transcript.insert(
-            "tx-2".to_owned(),
+        seed(
+            &mut state,
+            &sql,
             v1::TranscriptItem {
+                r#ref: Some(v1::Ref {
+                    kind: "transcript".into(),
+                    id: "tx-2".into(),
+                    ..Default::default()
+                }),
                 thread_id: "thread-m1".into(),
                 attachments: vec![v1::Attachment {
                     id: "art-env".into(),
@@ -5178,9 +5186,11 @@ mod tests {
     #[test]
     fn imported_thread_visibility_requires_scrubbed_scope_matching_creator_and_mission() {
         let mut state = spawn_tree(&[]);
+        let sql = rusqlite::Connection::open_in_memory().unwrap();
         let put_item = |state: &mut DaemonState, id: &str, thread: &str, author: String| {
-            state.tables.transcript.insert(
-                id.to_owned(),
+            seed(
+                state,
+                &sql,
                 v1::TranscriptItem {
                     r#ref: Some(v1::Ref {
                         kind: "transcript".into(),
@@ -5225,7 +5235,6 @@ mod tests {
             *mission_id = "m2".into();
         }
 
-        let sql = rusqlite::Connection::open_in_memory().unwrap();
         let viewer = |actor| Viewer::canonical(actor).reading(Transcripts::new(&state, &sql));
         assert!(agent_can_see_thread(
             &state,

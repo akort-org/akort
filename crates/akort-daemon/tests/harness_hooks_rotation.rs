@@ -245,20 +245,15 @@ impl Rig {
     }
 
     fn advisories(&self) -> Vec<String> {
-        self.daemon.read(|s| {
-            s.rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|i| i.thread_id == THREAD)
-                .filter_map(|i| match &i.body {
-                    Some(v1::transcript_item::Body::Marker(m))
-                        if m.label.starts_with("Advisory:") =>
-                    {
-                        Some(m.label.clone())
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
+        let rows = self.daemon.transcript_rows(THREAD).expect("rows");
+        rows.into_iter()
+            .filter_map(|i| match i.body {
+                Some(v1::transcript_item::Body::Marker(m)) if m.label.starts_with("Advisory:") => {
+                    Some(m.label)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn seed_revision(&self, rotation_gen: u64) -> Option<u64> {

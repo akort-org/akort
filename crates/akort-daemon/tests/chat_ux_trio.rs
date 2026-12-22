@@ -220,7 +220,7 @@ async fn citations_persist_clean_transcript_and_format_outbox_payload() {
         .unwrap();
     assert_accepted(&r);
     let id = r.result.unwrap().id;
-    let item = d.read(|s| s.get::<v1::TranscriptItem>(&id).cloned().unwrap());
+    let item = common::transcript_item(&d, &id).unwrap();
     assert_eq!(item.citations, cites);
     let Some(v1::transcript_item::Body::Text(seg)) = item.body else {
         panic!("expected text");
@@ -368,7 +368,7 @@ async fn delivery_modes_auto_queue_steer_restart_and_queue_promotion() {
     assert_accepted(&steered);
     let sid = steered.result.unwrap().id;
     assert_eq!(
-        d.read(|s| s.get::<v1::TranscriptItem>(&sid).unwrap().citations.clone()),
+        common::transcript_item(&d, &sid).unwrap().citations,
         vec![sc]
     );
     let sbytes = latest_outbox(&d, OUTBOX_KIND_STEER, &aid).await;
@@ -445,16 +445,10 @@ async fn restart_active_with_fresh_context_stamps_marker_watermark_and_safe_rest
         .unwrap();
     assert_accepted(&r);
     let new_id = r.result.unwrap().id;
-    let (items, pending, wm) = d.read(|s| {
-        let mut items: Vec<_> = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|i| i.thread_id == tid)
-            .cloned()
-            .collect();
-        items.sort_by_key(|i| i.ordinal);
+    let items = d.transcript_rows(&tid).expect("rows");
+    let (pending, wm) = d.read(|s| {
         let m = &s.internal.agents[&aid];
-        (items, m.pending_fresh_context, m.fresh_context_watermark)
+        (m.pending_fresh_context, m.fresh_context_watermark)
     });
     // Fresh context clear is deferred until SafeRestart owns the next turn.
     assert!(!pending);

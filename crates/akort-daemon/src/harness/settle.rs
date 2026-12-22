@@ -1810,14 +1810,11 @@ mod tests {
 
         impl Rig {
             fn rows(&self, attempt: &TurnAttempt) -> Vec<v1::TranscriptItem> {
-                let mut rows: Vec<_> = self.daemon.read(|s| {
-                    s.rows::<v1::TranscriptItem>()
-                        .values()
-                        .filter(|item| item.turn_id == attempt.turn_id)
-                        .cloned()
-                        .collect()
-                });
-                rows.sort_by_key(|item| item.ordinal);
+                let thread = self
+                    .daemon
+                    .read(|s| s.tables.agents[AGENT].thread_id.clone());
+                let mut rows = self.daemon.transcript_rows(&thread).expect("rows");
+                rows.retain(|item| item.turn_id == attempt.turn_id);
                 rows
             }
 
@@ -2126,11 +2123,13 @@ mod tests {
         ledger1.push_output("a1", &attempt, tool()).await;
         assert!(ledger1.flush_durably().await);
 
-        let before_ids: Vec<String> = daemon.read(|state| {
-            let mut ids: Vec<String> = state.rows::<v1::TranscriptItem>().keys().cloned().collect();
-            ids.sort();
-            ids
-        });
+        let rows_by_id = || -> BTreeMap<String, v1::TranscriptItem> {
+            let rows = daemon.transcript_rows("thread-a1").expect("rows");
+            rows.into_iter()
+                .map(|row| (crate::state::ref_id(&row.r#ref), row))
+                .collect()
+        };
+        let before_ids: Vec<String> = rows_by_id().into_keys().collect();
         assert_eq!(
             before_ids,
             vec![
@@ -2149,8 +2148,7 @@ mod tests {
         ledger2.push_output("a1", &attempt, tool()).await;
         assert!(ledger2.flush_durably().await);
 
-        let rows: BTreeMap<String, v1::TranscriptItem> =
-            daemon.read(|state| state.rows::<v1::TranscriptItem>().clone());
+        let rows = rows_by_id();
         assert_eq!(
             rows.len(),
             4,
@@ -2273,21 +2271,15 @@ mod tests {
 
         assert_eq!(count1.load(Ordering::SeqCst), 1);
         assert_eq!(count2.load(Ordering::SeqCst), 1);
-        let persisted: String = daemon.read(|state| {
-            let mut items: Vec<&v1::TranscriptItem> = state
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.turn_id == "turn-1")
-                .collect();
-            items.sort_by_key(|item| item.ordinal);
-            items
-                .into_iter()
-                .filter_map(|item| match &item.body {
-                    Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
-                    _ => None,
-                })
-                .collect()
-        });
+        let rows = daemon.transcript_rows("thread-a1").expect("rows");
+        let persisted: String = rows
+            .iter()
+            .filter(|item| item.turn_id == "turn-1")
+            .filter_map(|item| match &item.body {
+                Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(persisted.len(), big.len());
         daemon.shutdown();
     }

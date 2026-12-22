@@ -9,6 +9,7 @@ use crate::authz::{
 use crate::daemon::Actor;
 use crate::import::encode_imported_author;
 use crate::state::{AgentMeta, MissionMeta};
+use crate::transcript::test_support::seed;
 
 const THREAD: &str = "import-i";
 
@@ -50,7 +51,7 @@ fn item(id: &str, thread_id: &str, body: Option<Body>) -> v1::TranscriptItem {
 }
 
 /// One live root per mission, each on `thread-<mission>`, plus `items`.
-fn state(items: impl IntoIterator<Item = v1::TranscriptItem>) -> DaemonState {
+fn state(sql: &Connection, items: impl IntoIterator<Item = v1::TranscriptItem>) -> DaemonState {
     let mut state = DaemonState::default();
     for mission in ["m1", "m2"] {
         let id = format!("root-{mission}");
@@ -80,7 +81,7 @@ fn state(items: impl IntoIterator<Item = v1::TranscriptItem>) -> DaemonState {
         state.internal.missions.insert(mission.into(), meta);
     }
     for item in items {
-        state.tables.transcript.insert(ref_id(&item.r#ref), item);
+        seed(&mut state, sql, item);
     }
     state
 }
@@ -117,11 +118,14 @@ fn audience() -> [Actor; 3] {
 
 #[test]
 fn an_agreeing_import_is_shown_to_its_owner_creator_and_mission_only() {
-    let state = state([
-        item("1", THREAD, text(author("a", true))),
-        item("2", THREAD, text(author("a", true))),
-    ]);
     let sql = sql();
+    let state = state(
+        &sql,
+        [
+            item("1", THREAD, text(author("a", true))),
+            item("2", THREAD, text(author("a", true))),
+        ],
+    );
     let reader = Some(Transcripts::new(&state, &sql));
     for actor in audience() {
         assert_eq!(
@@ -149,11 +153,14 @@ fn conflicting_unscrubbed_non_text_and_empty_imports_stay_hidden() {
         ("non-text", marker),
         ("bodyless", None),
     ] {
-        let state = state([
-            item("1", THREAD, text(author("a", true))),
-            item("2", THREAD, bad),
-        ]);
         let sql = sql();
+        let state = state(
+            &sql,
+            [
+                item("1", THREAD, text(author("a", true))),
+                item("2", THREAD, bad),
+            ],
+        );
         let reader = Some(Transcripts::new(&state, &sql));
         for actor in audience() {
             let owner = actor.kind == ActorKind::Owner;
@@ -164,7 +171,8 @@ fn conflicting_unscrubbed_non_text_and_empty_imports_stay_hidden() {
             );
         }
     }
-    let (state, sql) = (state([]), sql());
+    let sql = sql();
+    let state = state(&sql, []);
     let reader = Some(Transcripts::new(&state, &sql));
     for actor in audience() {
         let owner = actor.kind == ActorKind::Owner;
@@ -178,8 +186,8 @@ fn conflicting_unscrubbed_non_text_and_empty_imports_stay_hidden() {
 
 #[test]
 fn a_missing_or_failing_reader_hides_every_import_and_is_not_remembered() {
-    let state = state([item("1", THREAD, text(author("a", true)))]);
     let sql = sql();
+    let state = state(&sql, [item("1", THREAD, text(author("a", true)))]);
     for reader in [None, Some(Transcripts::failing(&state, &sql))] {
         for actor in audience() {
             let owner = actor.kind == ActorKind::Owner;
@@ -219,7 +227,6 @@ fn link(id: &str, thread_id: &str) -> v1::TranscriptItem {
 
 #[test]
 fn an_unattributed_artifact_needs_links_from_exactly_one_mission() {
-    let sql = sql();
     for (threads, readers) in [
         (vec![], vec![]),
         (vec!["thread-m1"], vec!["m1"]),
@@ -229,7 +236,8 @@ fn an_unattributed_artifact_needs_links_from_exactly_one_mission() {
         (vec!["thread-gone", "thread-m1"], vec!["m1"]),
     ] {
         let rows = threads.iter().enumerate();
-        let mut state = state(rows.map(|(n, thread)| link(&n.to_string(), thread)));
+        let sql = sql();
+        let mut state = state(&sql, rows.map(|(n, thread)| link(&n.to_string(), thread)));
         for author in ["", "owner", "host"] {
             let artifact = artifact(author);
             state
@@ -251,12 +259,12 @@ fn an_unattributed_artifact_needs_links_from_exactly_one_mission() {
 
 #[test]
 fn an_unreadable_transcript_denies_a_linked_artifact_but_not_an_authored_one() {
-    let mut state = state([link("1", "thread-m1")]);
+    let sql = sql();
+    let mut state = state(&sql, [link("1", "thread-m1")]);
     state
         .tables
         .artifacts
         .insert("art".into(), artifact("owner"));
-    let sql = sql();
     let actor = root("m1");
     let scope = ReadScope::Artifacts {
         artifact_id: Some("art".into()),
@@ -277,13 +285,13 @@ fn an_unreadable_transcript_denies_a_linked_artifact_but_not_an_authored_one() {
 
 #[test]
 fn a_command_without_a_ledger_cannot_prove_an_artifact_link() {
-    let mut state = state([link("1", "thread-m1")]);
+    let mut conn = sql();
+    crate::storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
+    let mut state = state(&conn, [link("1", "thread-m1")]);
     state
         .tables
         .artifacts
         .insert("art".into(), artifact("owner"));
-    let mut conn = sql();
-    crate::storage::migrate_through(&mut conn, i64::MAX).expect("migrate");
     let agent = state.tables.agents.get_mut("root-m1").expect("agent");
     agent.role_key = "lead".into();
     let actor = Actor::agent("tok", "root-m1", "lead", "m1", 1, 1);

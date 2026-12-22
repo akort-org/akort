@@ -1275,16 +1275,7 @@ mod tests {
     }
 
     fn markers(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
-        daemon.read(|s| {
-            let mut items: Vec<_> = s
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|i| i.thread_id == THREAD)
-                .cloned()
-                .collect();
-            items.sort_by_key(|i| i.ordinal);
-            items
-        })
+        daemon.transcript_rows(THREAD).expect("rows")
     }
 
     fn label(item: &v1::TranscriptItem) -> &str {
@@ -1292,6 +1283,13 @@ mod tests {
             Some(v1::transcript_item::Body::Marker(m)) => &m.label,
             _ => "",
         }
+    }
+
+    fn seed_of(daemon: &AkortDaemon, rotation_gen: u64) -> Option<String> {
+        let marked = format!("rotation_seed:{rotation_gen}");
+        let mut rows = markers(daemon).into_iter();
+        let marker = rows.find(|i| label(i) == marked).unwrap();
+        daemon.read(|s| seed_line(s, &marker))
     }
 
     fn advisories(daemon: &AkortDaemon) -> usize {
@@ -1954,15 +1952,7 @@ mod tests {
         edit_meta(&daemon, |m| m.turn_settled = true).await;
         daemon.apply_rotation(LEAD, 1).await.unwrap();
 
-        let seed = daemon.read(|s| {
-            let marker = s
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .find(|i| label(i) == "rotation_seed:1")
-                .cloned()
-                .unwrap();
-            seed_line(s, &marker).unwrap()
-        });
+        let seed = seed_of(&daemon, 1).unwrap();
         assert!(
             estimate_tokens(&format!("{CRITICAL_ENVELOPE_HEAD}{seed}"))
                 <= MAX_DELTA_PREAMBLE_TOKENS
@@ -2010,15 +2000,7 @@ mod tests {
             DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(11, 0)))),
         )
         .unwrap();
-        let seed = reopened.read(|s| {
-            let marker = s
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .find(|i| label(i) == "rotation_seed:1")
-                .cloned()
-                .unwrap();
-            seed_line(s, &marker)
-        });
+        let seed = seed_of(&reopened, 1);
         assert!(seed.unwrap().contains("Objective: survive restart"));
         assert_eq!(
             meta(&reopened).rotation.unwrap().state,
@@ -2139,17 +2121,7 @@ mod tests {
         observe(&daemon, 195_000).await.recorded.unwrap();
         edit_meta(&daemon, |m| m.turn_settled = true).await;
         daemon.apply_rotation(LEAD, 1).await.unwrap();
-        let seed_of = |gen_: u64| {
-            daemon.read(|s| {
-                let marker = s
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .find(|i| label(i) == format!("rotation_seed:{gen_}"))
-                    .cloned()
-                    .unwrap();
-                seed_line(s, &marker).unwrap()
-            })
-        };
+        let seed_of = |gen_: u64| seed_of(&daemon, gen_).unwrap();
         let a_seed = seed_of(1);
 
         repin_to_b(&daemon, 2).await;

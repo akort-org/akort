@@ -53,6 +53,24 @@ pub fn open_plain(dir: &TestDir, env: &str, clock: Arc<ManualClock>) -> Arc<Akor
     .expect("open daemon")
 }
 
+/// Every transcript row of every agent's thread.
+pub fn agent_transcripts(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
+    let threads: std::collections::BTreeSet<String> = daemon.read(|s| {
+        let agents = s.rows::<v1::Agent>().values();
+        agents.map(|agent| agent.thread_id.clone()).collect()
+    });
+    threads
+        .iter()
+        .flat_map(|thread| daemon.transcript_rows(thread).expect("transcript rows"))
+        .collect()
+}
+
+/// The row `id` of some agent's thread.
+pub fn transcript_item(daemon: &AkortDaemon, id: &str) -> Option<v1::TranscriptItem> {
+    let mut rows = agent_transcripts(daemon).into_iter();
+    rows.find(|item| item.r#ref.as_ref().is_some_and(|r| r.id == id))
+}
+
 pub fn owner() -> Actor {
     Actor::owner()
 }

@@ -986,14 +986,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let markers = || {
-            daemon.read(|state| {
-                state
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .filter(|item| item.thread_id == "thread-agent-rs-lead")
-                    .filter(|item| matches!(&item.body, Some(v1::transcript_item::Body::Marker(_))))
-                    .count()
-            })
+            let rows = daemon.transcript_rows("thread-agent-rs-lead");
+            rows.expect("rows")
+                .iter()
+                .filter(|item| matches!(&item.body, Some(v1::transcript_item::Body::Marker(_))))
+                .count()
         };
 
         let before = AdvisoryTracker::new();

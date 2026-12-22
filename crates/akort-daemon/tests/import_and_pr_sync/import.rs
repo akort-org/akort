@@ -770,22 +770,15 @@ async fn session_import_is_an_inert_visible_transcript_and_creates_no_project() 
         "a session import creates no project"
     );
 
-    let texts = daemon.read(|s| {
-        let mut items: Vec<_> = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == thread.id)
-            .cloned()
-            .collect();
-        items.sort_by_key(|item| item.ordinal);
-        items
-            .into_iter()
-            .map(|item| match item.body {
-                Some(v1::transcript_item::Body::Text(text)) => (text.author_role, text.text),
-                other => panic!("non-text import item {other:?}"),
-            })
-            .collect::<Vec<_>>()
-    });
+    let texts = daemon
+        .transcript_rows(&thread.id)
+        .expect("rows")
+        .into_iter()
+        .map(|item| match item.body {
+            Some(v1::transcript_item::Body::Text(text)) => (text.author_role, text.text),
+            other => panic!("non-text import item {other:?}"),
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         texts,
         vec![
@@ -810,12 +803,7 @@ async fn session_import_is_an_inert_visible_transcript_and_creates_no_project() 
     );
 
     assert_accepted(&remove_as(&daemon, &owner(), Some(thread.clone()), 3).await);
-    let left = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == thread.id)
-            .count()
-    });
+    let left = daemon.transcript_rows(&thread.id).expect("rows").len();
     assert_eq!(left, 0, "remove undoes the imported transcript");
     assert!(transcript.is_file(), "the source file stays on disk");
     shutdown(daemon);
@@ -1231,23 +1219,16 @@ async fn session_import_scrubs_secrets_before_persisting() {
     assert_accepted(&committed);
     let thread = committed.result.expect("thread ref");
 
-    let combined: String = daemon.read(|s| {
-        let mut items: Vec<_> = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == thread.id)
-            .cloned()
-            .collect();
-        items.sort_by_key(|item| item.ordinal);
-        items
-            .into_iter()
-            .filter_map(|item| match item.body {
-                Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    });
+    let combined: String = daemon
+        .transcript_rows(&thread.id)
+        .expect("rows")
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
     assert!(combined.contains("keep this line"), "{combined}");
     assert!(combined.contains("[redacted]"), "{combined}");
@@ -1647,23 +1628,16 @@ async fn session_import_scrubs_env_assignments_and_structured_password_fields() 
     assert_accepted(&committed);
     let thread = committed.result.expect("thread ref");
 
-    let combined: String = daemon.read(|s| {
-        let mut items: Vec<_> = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == thread.id)
-            .cloned()
-            .collect();
-        items.sort_by_key(|item| item.ordinal);
-        items
-            .into_iter()
-            .filter_map(|item| match item.body {
-                Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    });
+    let combined: String = daemon
+        .transcript_rows(&thread.id)
+        .expect("rows")
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
     assert!(
         combined.contains("count=42"),
@@ -1765,13 +1739,12 @@ async fn session_import_scrubs_multiline_json_password_and_keeps_unparseable_sen
     let trunc_thread = trunc_committed.result.expect("truncated thread ref");
 
     // Stored text is still redacted, AND scrub status is false so transcript stays hidden from visibility.
-    let stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == trunc_thread.id)
-            .cloned()
-            .expect("stored truncated row")
-    });
+    let stored = daemon
+        .transcript_rows(&trunc_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored truncated row");
     let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -1884,13 +1857,12 @@ async fn session_import_yaml_empty_key_does_not_skip_sibling_password_and_indent
     assert_accepted(&block_committed);
     let block_thread = block_committed.result.expect("block thread ref");
 
-    let stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == block_thread.id)
-            .cloned()
-            .expect("stored block row")
-    });
+    let stored = daemon
+        .transcript_rows(&block_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored block row");
     let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -1946,13 +1918,12 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
         .result
         .expect("quoted block thread");
 
-    let q_stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == q_thread.id)
-            .cloned()
-            .expect("stored quoted block row")
-    });
+    let q_stored = daemon
+        .transcript_rows(&q_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored quoted block row");
     let Some(v1::transcript_item::Body::Text(q_seg)) = q_stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -2008,13 +1979,12 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
         .await
         .result
         .expect("fake redacted thread");
-    let f_stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == f_thread.id)
-            .cloned()
-            .expect("stored fake redacted row")
-    });
+    let f_stored = daemon
+        .transcript_rows(&f_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored fake redacted row");
     let Some(v1::transcript_item::Body::Text(f_seg)) = f_stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -2047,13 +2017,12 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
         .await
         .result
         .expect("trailing redacted thread");
-    let t_stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == t_thread.id)
-            .cloned()
-            .expect("stored trailing redacted row")
-    });
+    let t_stored = daemon
+        .transcript_rows(&t_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored trailing redacted row");
     let Some(v1::transcript_item::Body::Text(t_seg)) = t_stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -2148,13 +2117,12 @@ async fn session_import_quoted_yaml_block_incomplete_redacted_and_inline_comment
         .await
         .result
         .expect("comment block thread");
-    let cb_stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == cb_thread.id)
-            .cloned()
-            .expect("stored comment block row")
-    });
+    let cb_stored = daemon
+        .transcript_rows(&cb_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored comment block row");
     let Some(v1::transcript_item::Body::Text(cb_seg)) = cb_stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -2324,13 +2292,12 @@ async fn session_import_multiline_json_number_and_yaml_punctuation_never_leak() 
             .result
             .expect("redacted comma thread");
 
-        let stored = daemon.read(|s| {
-            s.rows::<v1::TranscriptItem>()
-                .values()
-                .find(|item| item.thread_id == r_thread.id)
-                .cloned()
-                .expect("stored redacted comma row")
-        });
+        let stored = daemon
+            .transcript_rows(&r_thread.id)
+            .expect("rows")
+            .into_iter()
+            .next()
+            .expect("stored redacted comma row");
         let Some(v1::transcript_item::Body::Text(seg)) = stored.body.as_ref() else {
             panic!("expected text body");
         };
@@ -2455,13 +2422,12 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
         .await
         .result
         .expect("fake json comma thread");
-    let f_stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == f_thread.id)
-            .cloned()
-            .expect("stored fake json comma row")
-    });
+    let f_stored = daemon
+        .transcript_rows(&f_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored fake json comma row");
     let Some(v1::transcript_item::Body::Text(f_seg)) = f_stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -2554,13 +2520,12 @@ async fn session_import_quoted_yaml_punctuation_and_json_whitespace_before_delim
         .await
         .result
         .expect("malformed json thread");
-    let m_stored = daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .find(|item| item.thread_id == m_thread.id)
-            .cloned()
-            .expect("stored malformed json row")
-    });
+    let m_stored = daemon
+        .transcript_rows(&m_thread.id)
+        .expect("rows")
+        .into_iter()
+        .next()
+        .expect("stored malformed json row");
     let Some(v1::transcript_item::Body::Text(m_seg)) = m_stored.body.as_ref() else {
         panic!("expected text body");
     };
@@ -2813,22 +2778,15 @@ fn dispositions(
 }
 
 fn thread_texts(daemon: &AkortDaemon, thread: &str) -> Vec<String> {
-    daemon.read(|s| {
-        let mut items: Vec<_> = s
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == thread)
-            .cloned()
-            .collect();
-        items.sort_by_key(|item| item.ordinal);
-        items
-            .into_iter()
-            .map(|item| match item.body {
-                Some(v1::transcript_item::Body::Text(text)) => text.text,
-                other => panic!("non-text import item {other:?}"),
-            })
-            .collect()
-    })
+    daemon
+        .transcript_rows(thread)
+        .expect("rows")
+        .into_iter()
+        .map(|item| match item.body {
+            Some(v1::transcript_item::Body::Text(text)) => text.text,
+            other => panic!("non-text import item {other:?}"),
+        })
+        .collect()
 }
 
 fn source_kind_column(daemon: &AkortDaemon, id: &str) -> String {
