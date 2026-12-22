@@ -179,6 +179,7 @@ async fn local_tip_rejections_name_the_way_out() {
     for (kind, way_out) in [
         ("local_tip_moved", "verify and approve the tip"),
         ("local_tip_unresolved", "bind its worktree"),
+        ("current_pr_unknown", "link the PR that lands it again"),
     ] {
         let payload = gate_blocked_payload(kind, LANE);
         let step = rail_payload(&daemon, LEAD, CanonicalRole::Lead, &payload);

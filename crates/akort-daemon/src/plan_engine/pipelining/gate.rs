@@ -51,7 +51,7 @@ fn unrecorded<'a>(state: &'a DaemonState, node_id: &'a str) -> impl Iterator<Ite
         .map(|(_, edge)| edge.prerequisite_id.as_str())
 }
 
-fn has_deps(state: &DaemonState, node_id: &str) -> bool {
+pub(super) fn has_deps(state: &DaemonState, node_id: &str) -> bool {
     state.internal.pipelining.deps_of(node_id).next().is_some()
 }
 

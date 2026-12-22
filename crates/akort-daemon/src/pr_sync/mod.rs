@@ -1843,7 +1843,7 @@ fn landing_pr(tx: &Tx, landing: &Landing) -> Option<v1::PullRequest> {
     .cloned()
 }
 
-/// Whether a lane with obligations now lands through another PR than `pr_id`, even one at the same head.
+/// Whether a lane with obligations lands through another PR than `pr_id`, even one at the same head, or through none that is known.
 fn superseded(tx: &Tx, landing: &Landing, pr_id: &str) -> bool {
     gate::has_obligations(tx.state(), &landing.lane_id)
         && lane_pr(tx.state(), &landing.lane_id).is_none_or(|pr| ref_id(&pr.r#ref) != pr_id)
@@ -1924,7 +1924,7 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
     let queued =
         states[1] == Some(S::Running) && pr.queue_state == Some(v1::MergeQueueState::Queued as i32);
     if !queued && superseded(tx, &landing, &pr_id) {
-        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane now lands through another PR; this landing never finishes it");
+        tracing::warn!(lane = %landing.lane_id, landing = %landing.key, merged, "the lane now lands through another PR, or its current PR is unknown; this landing never finishes it");
         if merged {
             set_stage(tx, &ids[1], S::Succeeded);
         }

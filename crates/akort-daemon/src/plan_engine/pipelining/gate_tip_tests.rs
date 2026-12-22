@@ -49,7 +49,7 @@ fn stage_takes_the_attempt(tx: &Tx) -> Result<(), Rejection> {
     crate::mission::control::bind_evidence(tx, &check, &stage, &evidence)
 }
 
-fn witnessed(at: &str) -> v1::MarkDoneRequest {
+pub(super) fn witnessed(at: &str) -> v1::MarkDoneRequest {
     let record = v1::RedBeforeGreen {
         test_command: "cargo test".to_owned(),
         red_at_sha: c1(),

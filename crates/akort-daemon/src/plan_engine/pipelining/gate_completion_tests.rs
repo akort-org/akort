@@ -7,7 +7,7 @@ use super::*;
 #[path = "gate_tip_tests.rs"]
 mod tip;
 use crate::plan_engine::review_gates::{
-    land_lane, mark_done, mark_done_admitted, mark_done_blockers,
+    CURRENT_PR_UNKNOWN, land_lane, mark_done, mark_done_admitted, mark_done_blockers,
 };
 
 #[tokio::test]
@@ -60,24 +60,6 @@ fn pr_id(tx: &Tx) -> Option<String> {
     lane_pr(tx.state(), LANE).map(|pr| crate::state::ref_id(&pr.r#ref))
 }
 
-#[tokio::test]
-async fn follow_up_pr_wins_over_a_merged_one_only_with_obligations() {
-    in_tx(|tx| {
-        landable(tx, true);
-        put_pr(tx, "pr-a", &head(), MergeQueueState::Merged);
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-a"));
-        put_pr(tx, "pr-b", &other(), MergeQueueState::Queued);
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-b"));
-        assert_eq!(
-            evidence_head(tx.state(), &node(tx, LANE)),
-            Some(other().as_str())
-        );
-        put_upstream(tx, LANE, UPSTREAM, Upstream::AfterDone).expect("upstream");
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-a"), "today's first PR");
-    })
-    .await;
-}
-
 fn link(tx: &mut Tx, number: u64) -> String {
     let request = v1::LinkPrRequest {
         meta: meta(LANE),
@@ -95,6 +77,54 @@ fn verify_at(tx: &mut Tx, head_sha: String) -> Result<(), Rejection> {
         head_sha,
     };
     crate::plan_engine::verify::plan_verify_lane(tx, &request).map(drop)
+}
+
+#[tokio::test]
+async fn an_unknown_current_pr_refuses_every_judgement_until_a_relink() {
+    in_tx(|tx| {
+        landable(tx, true);
+        tx.remove::<v1::PullRequest>("pr-a");
+        let (old, next) = (link(tx, 249), link(tx, 248));
+        for id in [&old, &next] {
+            put_pr(tx, id, &head(), MergeQueueState::Merged);
+        }
+        edit_meta(tx, LANE, |meta| {
+            meta.attestation.as_mut().expect("attested").attempt_id = "attempt".to_owned();
+        });
+        let stage = v1::Stage {
+            owner: Some(tx.make_ref("plan_nodes", LANE, 0)),
+            ..Default::default()
+        };
+        let check = v1::StageCheck {
+            expected_kind: "verification".to_owned(),
+            ..Default::default()
+        };
+        let evidence = tx.make_ref("attestations", "attempt", 0);
+        let stage_check =
+            |tx: &Tx| crate::mission::control::bind_evidence(tx, &check, &stage, &evidence);
+        stage_check(tx).expect("248 binds the evidence");
+
+        tx.internal().lane_pr_order.clear();
+        assert_eq!(reasons(tx, LANE), [CURRENT_PR_UNKNOWN, LINEAGE_UNPROVEN]);
+        let refusals = [
+            mark_done(tx, &mark_done_request(LANE)).map(drop),
+            mark_done(tx, &tip::witnessed(&head())).map(drop),
+            land_lane(tx, &land_request()).map(drop),
+            verify_at(tx, head()),
+            stage_check(tx),
+        ];
+        for (index, refused) in refusals.into_iter().enumerate() {
+            let refused = refused.expect_err("unknown");
+            assert_eq!(blocking_kind(&refused), Some(CURRENT_PR_UNKNOWN), "{index}");
+        }
+        assert!(!is_done(tx, LANE));
+
+        assert_eq!(link(tx, 248), next);
+        assert_eq!(pr_id(tx), Some(next));
+        stage_check(tx).expect("bound again");
+        assert!(mark_done(tx, &mark_done_request(LANE)).is_ok());
+    })
+    .await;
 }
 
 /// The old PR merged at `head()`, where all the evidence is; its follow-up merged outside akort, unverified, at `other()`.
@@ -176,8 +206,6 @@ async fn a_pr_not_observed_yet_has_no_head_to_judge_or_finish_on() {
             assert!(reasons(tx, LANE).contains(&LINEAGE_UNPROVEN.to_owned()));
             assert!(mark_done(tx, &mark_done_request(LANE)).is_err());
         }
-        put_pr(tx, "pr-7", &other(), MergeQueueState::Merged);
-        assert_eq!(pr_id(tx).as_deref(), Some("pr-7"), "covered by nothing");
         assert!(tx.rows::<v1::LandingStage>().is_empty() && !is_done(tx, LANE));
     })
     .await;

@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
 
-use super::{ReconcileState, SpeculativeDep, UnlockOn, Upstream, hooks, store};
+use super::{ReconcileState, SpeculativeDep, UnlockOn, Upstream, gate, hooks, store};
 use crate::error::{Rejection, gate_blocked};
 use crate::plan_engine::contracts::{contract_id, parse_requirement};
-use crate::plan_engine::{current_adoption, lane_pr};
+use crate::plan_engine::{current_adoption, pr_order};
 use crate::state::{DaemonState, ref_id};
 use crate::storage::Tx;
 
@@ -45,7 +45,7 @@ fn shows_work(state: &DaemonState, node_id: &str) -> bool {
         || reviewed
         || state.internal.pipelining.mark(node_id).is_some()
         || current_adoption(state, node_id).is_some()
-        || lane_pr(state, node_id).is_some()
+        || pr_order::any_linked(state, node_id)
 }
 
 /// Whether `edge` lets its dependent launch; the contract half is `contracts::required_outputs_met`.
@@ -133,6 +133,7 @@ pub(crate) fn record(tx: &mut Tx, node_id: &str, kind: LaunchKind) -> Result<(),
     } else {
         kind
     };
+    let had_deps = gate::has_deps(tx.state(), node_id);
     let mut finished_upstream = false;
     for (prerequisite_id, outputs) in missing {
         let done = is_done(tx.state(), &prerequisite_id);
@@ -163,6 +164,9 @@ pub(crate) fn record(tx: &mut Tx, node_id: &str, kind: LaunchKind) -> Result<(),
     }
     if finished_upstream {
         hooks::enqueue(tx, node_id, None);
+    }
+    if !had_deps && gate::has_deps(tx.state(), node_id) {
+        pr_order::on_obliged(tx, node_id);
     }
     hooks::drop_foreign_baseline(tx, node_id)
 }

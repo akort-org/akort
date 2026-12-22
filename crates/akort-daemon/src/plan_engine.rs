@@ -2744,9 +2744,7 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
         ));
     }
     let linked = tx.get::<v1::PullRequest>(&id).cloned();
-    if linked.is_none() {
-        pr_order::on_linked(tx, &lane_id, &id);
-    }
+    let relinked = linked.is_some();
     let mut pr = linked.unwrap_or_else(|| v1::PullRequest {
         r#ref: Some(tx.make_ref("prs", &id, 0)),
         forge_key: "github".to_owned(),
@@ -2760,6 +2758,11 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
     let rev = bump(&mut pr.r#ref);
     let result = pr.r#ref.clone();
     tx.put(pr);
+    if relinked {
+        pr_order::on_relinked(tx, &lane_id, &id);
+    } else {
+        pr_order::on_linked(tx, &lane_id, &id);
+    }
     Ok(Accepted::completed(rev, result))
 }
 

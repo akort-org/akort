@@ -15,6 +15,8 @@ mod forge;
 mod landing;
 #[path = "speculative_pipelining/launch.rs"]
 mod launch;
+#[path = "speculative_pipelining/legacy_prs.rs"]
+mod legacy_prs;
 #[path = "speculative_pipelining/mcp.rs"]
 mod mcp;
 #[path = "speculative_pipelining/merge_bases.rs"]

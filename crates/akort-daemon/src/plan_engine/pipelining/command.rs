@@ -348,16 +348,11 @@ fn decide_code_ready(
     store::put_mark(tx, &node_id, mark)?;
     let revision = put_node(tx, node);
     launch::record(tx, &node_id, LaunchKind::Late)?;
-    if has_deps(tx.state(), &node_id) {
+    if gate::has_deps(tx.state(), &node_id) {
         hooks::enqueue(tx, &node_id, None);
     }
     let result = tx.make_ref("plan_nodes", &node_id, revision);
     Ok(Accepted::completed(revision, Some(result)))
-}
-
-fn has_deps(state: &DaemonState, node_id: &str) -> bool {
-    let mut deps = state.internal.pipelining.deps_of(node_id);
-    deps.next().is_some()
 }
 
 fn bump_vector(state: &DaemonState, node_id: &str) -> BTreeMap<String, Vec<ContractBump>> {
@@ -390,7 +385,7 @@ fn decide_reconcile(
         TipAdmission::NotNeeded => return Err(unsupported()),
     };
     launch::record(tx, &node_id, LaunchKind::Late)?;
-    if !has_deps(tx.state(), &node_id) {
+    if !gate::has_deps(tx.state(), &node_id) {
         let result = tx.make_ref("plan_nodes", &node_id, node.revision);
         return Ok(Accepted::completed(node.revision, Some(result)));
     }

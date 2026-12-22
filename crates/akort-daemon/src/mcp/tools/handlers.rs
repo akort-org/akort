@@ -1320,7 +1320,10 @@ pub(super) async fn dispatch_lane_verify(
                             .get::<v1::PlanNode>(node_id)
                             .and_then(|node| node.reviewed_sha.as_deref())
                             .filter(|s| valid_sha(s));
-                        let pr_head = plan_engine::review_gates::bound_pr(state, node_id)
+                        // `plan_verify_lane` refuses an unknown PR itself.
+                        let bound = plan_engine::review_gates::bound_pr(state, node_id);
+                        let pr_head = bound
+                            .unwrap_or_default()
                             .map(|pr| pr.head_sha.as_str())
                             .filter(|s| valid_sha(s));
                         let mut deps = state.internal.pipelining.deps_of(node_id);

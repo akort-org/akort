@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use super::pipelining::{ReconcileBaseline, hooks};
-use super::{contracts, live_node, node_target};
+use super::pr_order::PrUnknown;
+use super::{contracts, live_node, node_target, review_gates};
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
 use crate::state::{Attestation, DaemonState, FailedEntry};
@@ -415,7 +416,7 @@ pub(crate) fn current_attempt(
         .ok_or_else(stale)?;
     let policy = lane_policy(tx.state(), lane_id);
     let holds = git::is_sha_pair(&attestation.baseline_id, &attestation.head_sha)
-        && pr_head_matches(tx.state(), lane_id, &attestation.head_sha)
+        && pr_head_matches(tx.state(), lane_id, &attestation.head_sha) == Ok(true)
         && attestation.scope_grant_version == node.ownership_version
         && attestation.policy_hash == policy_hash(policy.budget.as_ref())
         && attestation.commands_hash == commands_hash(&policy.commands)
@@ -429,11 +430,11 @@ pub(crate) fn current_attempt(
 }
 
 /// False when a linked PR with a different head binds the lane; decide and every recheck share it.
-fn pr_head_matches(state: &DaemonState, lane_id: &str, head_sha: &str) -> bool {
-    crate::plan_engine::review_gates::bound_pr(state, lane_id)
+fn pr_head_matches(state: &DaemonState, lane_id: &str, head_sha: &str) -> Result<bool, PrUnknown> {
+    Ok(review_gates::bound_pr(state, lane_id)?
         .map(|pr| pr.head_sha.as_str())
         .filter(|head| !head.is_empty())
-        .is_none_or(|head| head == head_sha)
+        .is_none_or(|head| head == head_sha))
 }
 
 /// `PlanVerifyLane`: mints a UUIDv7 attempt bound to the full tuple and enqueues `verify:<attempt_id>`.
@@ -460,7 +461,9 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     {
         return Err(invalid());
     }
-    if !pr_head_matches(tx.state(), &lane_id, &request.head_sha) {
+    if !pr_head_matches(tx.state(), &lane_id, &request.head_sha)
+        .map_err(|PrUnknown| review_gates::current_pr_unknown(tx, &lane_id))?
+    {
         return Err(stale());
     }
     let unmet = contracts::required_outputs_blockers(tx.state(), tx.env, &lane_id);

@@ -20,7 +20,8 @@ use crate::clock::ts;
 use crate::error::{
     Rejection, conflict_with, gate_blocked, invalid, issue, not_found, revision_conflict,
 };
-use crate::plan_engine::review_gates::bound_pr;
+use crate::plan_engine::pr_order::PrUnknown;
+use crate::plan_engine::review_gates::{bound_pr, current_pr_unknown};
 use crate::state::{DaemonState, ScopedMode, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -139,6 +140,7 @@ pub(crate) fn bind_evidence(
         return Err(issue(IssueCode::StaleTurn));
     }
     let head = bound_pr(tx.state(), lane_id)
+        .map_err(|PrUnknown| current_pr_unknown(tx, lane_id))?
         .map_or(attestation.head_sha.as_str(), |pr| pr.head_sha.as_str());
     if head != attestation.head_sha {
         return Err(issue(IssueCode::StaleTurn));

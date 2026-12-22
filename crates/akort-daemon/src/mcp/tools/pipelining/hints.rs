@@ -84,7 +84,11 @@ pub(super) fn verification(
         Some(dep.proof.as_ref().map_or(moved_to, |proof| &proof.tip))
     })?;
     let tip = marked_tip.unwrap_or(reconciled);
-    let pr_head = plan_engine::review_gates::bound_pr(state, node_id)
+    let Ok(bound) = plan_engine::review_gates::bound_pr(state, node_id) else {
+        let hint = crate::mcp::tools::next_step::current_pr_unknown_hint(node_id);
+        return Some((clip(hint), None));
+    };
+    let pr_head = bound
         .map(|pr| pr.head_sha.as_str())
         .filter(|head| !head.is_empty() && *head != tip);
     if let Some(pr_head) = pr_head {

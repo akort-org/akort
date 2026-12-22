@@ -5,9 +5,12 @@ use super::*;
 use crate::AkortDaemon;
 use crate::daemon::DaemonConfig;
 use crate::error::Rejection;
-use crate::plan_engine::pipelining::{ReconcileState, SpeculativeDep, Upstream, store};
+use crate::plan_engine::pipelining::launch::{LaunchKind, record};
+use crate::plan_engine::pipelining::{
+    CodeReady, ReconcileState, SpeculativeDep, UnlockOn, Upstream, store,
+};
 use crate::plan_engine::{lane_pr, link_pr};
-use crate::state::{Attestation, NodeMeta};
+use crate::state::NodeMeta;
 
 const LANE: &str = "n";
 const REPO: &str = "acme/app";
@@ -190,34 +193,97 @@ async fn unlinking_falls_back_to_the_previous_pr_and_forgets_a_lone_one() {
     assert!(!f.recorded());
 }
 
+/// The first speculative obligation of `n`, recorded by the production launch code.
+fn oblige(tx: &mut Tx) -> Result<(), Rejection> {
+    tx.put(v1::PlanNode {
+        id: "p".into(),
+        revision: 1,
+        ..Default::default()
+    });
+    tx.internal().nodes.insert("p".into(), NodeMeta::default());
+    let edge = crate::plan_engine::add_edge(tx, "p", LANE, "")?;
+    store::put_edge_policy(tx, &ref_id(&edge.r#ref), UnlockOn::CodeReady)?;
+    let mark = CodeReady {
+        code_ready: true,
+        sha: "1".repeat(40),
+        branch: None,
+        final_sha: None,
+    };
+    store::put_mark(tx, "p", mark)
+}
+
+/// `#249`, then `#248`, linked before the order was recorded; `n` then gains its first obligation.
 #[tokio::test]
-async fn prs_linked_before_the_order_go_by_merge_state_then_number_and_never_by_evidence() {
-    use v1::MergeQueueState::{Merged, NotQueued};
+async fn only_a_lone_open_pr_becomes_current_with_the_first_obligation() {
+    use v1::MergeQueueState::{Merged, NotQueued, Queued};
+    for (first, second, known) in [
+        (Merged, NotQueued, Some(248)),
+        (Merged, Merged, None),
+        (NotQueued, Queued, None),
+    ] {
+        let mut f = Fixture::new(false).await;
+        f.run(move |tx| {
+            row(tx, 249, first);
+            row(tx, 248, second);
+            Ok(())
+        })
+        .await;
+        assert_eq!(f.current(), Some(248), "today's first PR");
+        f.run(oblige).await;
+        assert_eq!(f.current(), None, "an edge alone settles nothing");
+        assert!(!f.recorded());
+        f.run(|tx| record(tx, LANE, LaunchKind::Late)).await;
+        for merged in [None, Some(248), Some(249)] {
+            if let Some(merged) = merged {
+                f.merge(merged).await;
+            }
+            f.run(|tx| record(tx, LANE, LaunchKind::Late)).await;
+            assert_eq!(f.current(), known, "{first:?} {second:?} {merged:?}");
+        }
+        f.reopen();
+        assert_eq!(f.current(), known);
+        assert_eq!(f.recorded(), known.is_some());
+
+        f.link(249).await;
+        assert_eq!(f.current(), known.or(Some(249)), "a relink is the choice");
+        f.link(248).await;
+        assert_eq!(f.current(), known.or(Some(249)), "made once");
+        f.reopen();
+        assert_eq!(f.current(), known.or(Some(249)));
+    }
+}
+
+#[tokio::test]
+async fn a_new_link_is_current_and_unlinking_it_brings_the_unknown_back() {
     let f = Fixture::new(true).await;
     f.run(|tx| {
-        for (number, queue) in [(3, NotQueued), (20, Merged), (100, Merged)] {
-            row(tx, number, queue);
-        }
-        let mut node = tx.get::<v1::PlanNode>(LANE).cloned().expect("node");
-        node.reviewed_sha = Some("20".into());
-        tx.put(node);
-        let attestation = Attestation {
-            head_sha: "20".into(),
-            passed: Some(true),
-            ..Default::default()
-        };
-        let nodes = &mut tx.internal().nodes;
-        nodes.modify(LANE, |meta| meta.attestation = Some(attestation));
+        row(tx, 249, v1::MergeQueueState::Merged);
+        row(tx, 248, v1::MergeQueueState::NotQueued);
         Ok(())
     })
     .await;
-    assert_eq!(f.current(), Some(3), "unmerged first");
-    f.merge(3).await;
-    assert_eq!(f.current(), Some(100), "then the highest number");
+    assert_eq!(f.current(), None);
     f.link(1).await;
-    assert_eq!(f.current(), Some(1), "from here on the order is recorded");
+    assert_eq!(f.current(), Some(1));
     f.unlink(1).await;
-    assert_eq!(f.current(), Some(100));
+    assert_eq!(f.current(), None);
+    f.unlink(248).await;
+    assert_eq!(f.current(), Some(249), "one PR is no question");
+    assert!(!f.recorded());
+}
+
+#[tokio::test]
+async fn relinking_on_a_lane_without_obligations_stores_nothing() {
+    let f = Fixture::new(false).await;
+    f.run(|tx| {
+        row(tx, 249, v1::MergeQueueState::NotQueued);
+        row(tx, 248, v1::MergeQueueState::NotQueued);
+        Ok(())
+    })
+    .await;
+    f.link(249).await;
+    assert_eq!(f.current(), Some(248));
+    assert!(!f.recorded());
 }
 
 #[tokio::test]
