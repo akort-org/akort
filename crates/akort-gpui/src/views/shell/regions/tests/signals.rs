@@ -8,6 +8,7 @@ use crate::views::agent_chat::overlays::open_lightbox_for_window;
 use crate::views::popout::PopoutView;
 use crate::views::scale_support::{coordinator_id, mission_id, put_row};
 use crate::views::shell::root::AGE_TICK;
+use crate::views::tree::hover::TreeWindowRegistry;
 
 const EVERY_REGION: [usize; 6] = [1; 6];
 const PANEL_ONLY: [usize; 6] = [0, 0, 0, 1, 0, 0];
@@ -165,4 +166,37 @@ fn a_pop_out_shows_a_store_change(cx: &mut TestAppContext) {
     let after = painted(false);
     assert_ne!(before, after);
     assert_eq!(after, painted(true));
+}
+
+#[gpui::test]
+fn a_reveal_asked_for_by_another_page_is_drawn(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    // A camera on the move follows the clock, so two pictures of it differ.
+    app.vcx.update(|_, cx| cx.set_reduce_motion(true));
+    app.act(|s, cx| {
+        s.pending_reveal_agent = Some("worker-0000".into());
+        cx.notify();
+    });
+    assert_fresh(&mut app, "reveal");
+}
+
+#[gpui::test]
+fn a_gliding_reveal_ends_on_a_fresh_picture(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let before = text_of(&picture(&mut app));
+    app.act(|s, cx| {
+        s.pending_reveal_agent = Some("worker-0000".into());
+        cx.notify();
+    });
+    let window_id = app.window_id();
+    app.vcx.update(|window, cx| {
+        let slot = cx
+            .default_global::<TreeWindowRegistry>()
+            .slot_mut(window_id);
+        let tween = slot.camera_tween.as_mut().expect("the camera glides");
+        tween.started_at -= std::time::Duration::from_secs(1);
+        assert!(window.simulate_next_frame(cx) > 0);
+    });
+    assert_ne!(before, text_of(&picture(&mut app)));
+    assert_fresh(&mut app, "reveal after the glide");
 }

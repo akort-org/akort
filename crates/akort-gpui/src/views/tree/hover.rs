@@ -7,6 +7,7 @@ use gpui::{
 
 use crate::perf::{Camera, CameraTween};
 use crate::session::{DesktopSession, PanelTab, WindowSlot};
+use crate::views::repaint;
 use crate::views::tree::TreeInteractionTarget;
 
 pub const TRAY_HEIGHT_PX: f32 = 30.0;
@@ -653,7 +654,8 @@ pub fn schedule_frame_if_animating(
         if reduce_motion {
             slot.hover.snap_animation_if_reduced(true);
             slot.frame_scheduled_gen = None;
-            window.refresh();
+            // The board calls this while it is drawn, when a repaint would be lost.
+            window.defer(cx, repaint::panel);
             return;
         }
         let generation = slot.hover.generation;
@@ -689,9 +691,9 @@ pub fn schedule_frame_if_animating(
                 (stepped, slot.hover.is_animating())
             }
         };
-        // Refresh only this window so hover glide never invalidates DesktopSession or sibling windows.
+        // Repaint only the panel so hover glide never invalidates DesktopSession or sibling windows.
         if stepped {
-            window.refresh();
+            repaint::panel(window, cx);
         }
         if still_animating {
             schedule_frame_if_animating(session, target, window, window_id, cx);

@@ -436,7 +436,7 @@ fn viewport_culling_margin_and_crossing_edges() {
 
 #[test]
 fn zero_hover_and_selection_layout_shift() {
-    let agents = make_atlas_126_agents();
+    let agents = Arc::new(make_atlas_126_agents());
     let layout_rect = compute_layout(1440.0, 900.0, false, false);
     let metrics = metrics_for_layout(&layout_rect);
 
@@ -445,7 +445,6 @@ fn zero_hover_and_selection_layout_shift() {
         "mission-live-courier",
         "agent-coordinator",
         &agents,
-        1,
         None,
         false,
         None,
@@ -470,7 +469,6 @@ fn zero_hover_and_selection_layout_shift() {
             "mission-live-courier",
             "agent-coordinator",
             &agents,
-            1,
             None,
             false,
             Some(&hovered_id),
@@ -534,7 +532,7 @@ fn folded_deck_and_board_metrics_parity() {
         "an explicit Canvas choice outranks the width default"
     );
 
-    let agents = make_atlas_126_agents();
+    let agents = Arc::new(make_atlas_126_agents());
     let laptop_folded = build_topology(
         &agents,
         "agent-coordinator",
@@ -604,7 +602,6 @@ fn folded_deck_and_board_metrics_parity() {
         "mission-live-courier",
         "agent-coordinator",
         &agents,
-        1,
         None,
         &empty_decks,
         false,
@@ -629,7 +626,6 @@ fn folded_deck_and_board_metrics_parity() {
         "mission-live-courier",
         "agent-coordinator",
         &agents,
-        1,
         None,
         &one_deck,
         false,
@@ -650,7 +646,6 @@ fn folded_deck_and_board_metrics_parity() {
         "mission-live-courier",
         "agent-coordinator",
         &agents,
-        1,
         None,
         &empty_decks,
         false,
@@ -666,13 +661,12 @@ fn folded_deck_and_board_metrics_parity() {
     );
     assert_eq!(cache.minimap.rebuilds, 3);
 
-    let mut updated = agents.clone();
+    let mut updated = BTreeMap::clone(&agents);
     updated.get_mut("agent-events").unwrap().state = Some(v1::AgentState::Done as i32);
     cache.sync_from_snapshot_with_decks(
         "mission-live-courier",
         "agent-coordinator",
-        &updated,
-        2,
+        &Arc::new(updated),
         None,
         &empty_decks,
         false,
@@ -835,13 +829,12 @@ fn curated_board_topologies_camera_framing_and_tray_clearance() {
 
 #[test]
 fn arc_cache_zero_clones_and_minimap_silhouette_links() {
-    let agents = make_atlas_126_agents();
+    let agents = Arc::new(make_atlas_126_agents());
     let mut cache = TreeCache::default();
     cache.sync_from_snapshot(
         "mission-live-courier",
         "agent-coordinator",
         &agents,
-        1,
         None,
         false,
         None,
@@ -861,7 +854,6 @@ fn arc_cache_zero_clones_and_minimap_silhouette_links() {
             "mission-live-courier",
             "agent-coordinator",
             &agents,
-            1,
             None,
             false,
             Some(id),

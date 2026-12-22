@@ -24,6 +24,7 @@ const EVERY_REGION_ONCE: [usize; REGIONS] = [1; REGIONS];
 const HOME_REGIONS: [usize; REGIONS] = [1, 1, 0, 0, 1, 1];
 /// Chat and Panel. A row of any thread draws both until the store keeps the rows of threads apart.
 const ROW_READERS: [usize; REGIONS] = [0, 0, 1, 1, 0, 0];
+const PANEL_ONLY: [usize; REGIONS] = [0, 0, 0, 1, 0, 0];
 /// Most short rows that fit in the viewport and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;
 /// Rows the coordinator list adds to the transcript: eight workers and "more in the tree".
@@ -213,12 +214,10 @@ fn transcript_scenarios(rows: usize, cx: &mut TestAppContext) {
     vcx.executor()
         .advance_clock(Duration::from_millis(ENTER_DELAY_MS + 10));
     let hover = report.step("hover in the tree");
-    // TARGET 0 renders of Chat, Rail and Header. Only the frame that opens the card is counted; each
-    // animation frame after it costs the same.
-    hover.assert_one_frame(EVERY_REGION_ONCE);
-    hover.assert_coordinator_built_is_bounded();
-    hover.assert_sidebar_rebuilt();
-    assert_eq!(hover.visited(Surface::Coordinator), 0);
+    // Only the frame that opens the card is counted; each animation frame after it costs the same.
+    hover.assert_one_frame(PANEL_ONLY);
+    hover.assert_sidebar_untouched();
+    assert_eq!(hover.counts.rows(Surface::Coordinator), Rows::default());
     assert_eq!(hover.turn_rows, 0);
 }
 
