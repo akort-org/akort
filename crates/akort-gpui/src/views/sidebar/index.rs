@@ -145,6 +145,10 @@ impl ProjectThreads {
         }
     }
 
+    pub(crate) fn thread_count(&self) -> usize {
+        self.thread_ids.len()
+    }
+
     fn holds(&self, index: &ProjectIndex, id: &str) -> bool {
         index
             .mission(id)

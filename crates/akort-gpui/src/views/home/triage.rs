@@ -16,7 +16,7 @@ use crate::v1::owner_request::Body;
 use crate::views::needs_you::{
     self, InboxFilter, NeedsYouUiState, build_decision_answer, request_id, request_question,
 };
-use crate::views::sidebar::{ProjectGroup, resolve_project_favicon};
+use crate::views::sidebar::{ProjectIndex, resolve_project_favicon};
 
 use super::pulse::now_unix_secs;
 use super::{GAP, col, row};
@@ -132,8 +132,9 @@ pub(super) fn render_caught_up(bump: f32) -> AnyElement {
 
 pub(super) fn render_triage(
     session: &DesktopSession,
-    groups: &[ProjectGroup],
-    requests: &[&v1::OwnerRequest],
+    index: &ProjectIndex,
+    shown: &[v1::OwnerRequest],
+    count: usize,
     two_column: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -143,9 +144,9 @@ pub(super) fn render_triage(
         .h(px(24.0))
         .gap(px(8.0))
         .child(components::section_label("NEEDS YOU"))
-        .child(components::count_pill(requests.len(), Tone::Warn))
+        .child(components::count_pill(count, Tone::Warn))
         .child(div().flex_1());
-    if requests.len() > MAX_TRIAGE_CARDS {
+    if count > MAX_TRIAGE_CARDS {
         header = header.child(
             components::ghost_button("home-needs-you-all", "View all")
                 .debug_selector(|| "home-needs-you-all".to_owned())
@@ -156,13 +157,12 @@ pub(super) fn render_triage(
                 })),
         );
     }
-    let shown = &requests[..requests.len().min(MAX_TRIAGE_CARDS)];
     let columns = if two_column && shown.len() > 1 { 2 } else { 1 };
     let mut section = col().gap(px(GAP)).child(header);
     for pair in shown.chunks(columns) {
         let mut line = div().flex().flex_row().items_stretch().gap(px(GAP));
         for req in pair {
-            line = line.child(render_card(session, groups, req, now, bump, cx));
+            line = line.child(render_card(session, index, req, now, bump, cx));
         }
         if pair.len() < columns {
             line = line.child(div().flex_1());
@@ -174,7 +174,7 @@ pub(super) fn render_triage(
 
 fn render_card(
     session: &DesktopSession,
-    groups: &[ProjectGroup],
+    index: &ProjectIndex,
     req: &v1::OwnerRequest,
     now: i64,
     bump: f32,
@@ -182,19 +182,21 @@ fn render_card(
 ) -> AnyElement {
     let req_id = request_id(req);
     let source = session.snapshot.needs_you_source(req);
-    let project = request_mission(session, req)
-        .and_then(|(_, mission)| groups.iter().find(|g| g.id == mission.project_id));
+    let project = request_mission(session, req).and_then(|(_, mission)| {
+        let mut projects = index.active.iter().map(|threads| &threads.project);
+        projects.find(|project| project.id == mission.project_id)
+    });
     let thread = source.mission_title.or(source.agent_title);
     let (kind_label, tone) = kind(req);
     let age = relative_age(req.created_at.as_ref().map(|t| t.seconds), now);
 
     let mut heading = row().flex_1().gap(px(8.0));
-    if let Some(group) = project {
-        let favicon = resolve_project_favicon(group, session, cx);
+    if let Some(project) = project {
+        let favicon = resolve_project_favicon(project, session, cx);
         heading = heading
             .child(render_project_icon(
-                &group.name,
-                group.settings.as_ref(),
+                &project.name,
+                project.settings.as_ref(),
                 favicon,
                 18.0,
             ))
@@ -202,7 +204,7 @@ fn render_card(
                 components::text(
                     theme::size::CHROME_SMALL + bump,
                     theme::MUTED,
-                    group.name.clone(),
+                    project.name.clone(),
                 )
                 .flex_none(),
             );

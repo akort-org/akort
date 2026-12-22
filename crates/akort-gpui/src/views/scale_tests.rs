@@ -31,6 +31,8 @@ const PANEL_ONLY: [usize; REGIONS] = [0, 0, 0, 1, 0, 0];
 const VISIBLE_AND_OVERDRAW: usize = 24;
 /// Most sidebar rows that fit in its part of the window and the list's overdraw.
 const SIDEBAR_ROWS: usize = 30;
+/// Most Home cards that fit in the window and the list's overdraw.
+const HOME_CARDS: usize = 5;
 /// Rows the coordinator list adds to the transcript: eight workers and "more in the tree".
 const WORKER_ROWS: usize = 9;
 
@@ -265,14 +267,19 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
     let home = report.step("home opened");
     report.app.publish(|_| {});
     report.step("home, unchanged frame").assert_nothing_drawn();
-    // TARGET rows built per frame <= visible + overdraw.
-    let every_card = Rows {
-        built: PROJECTS * (1 + super::home::MAX_THREADS_PER_PROJECT),
-        visited: PROJECTS + THREADS,
-    };
     home.assert_one_frame(HOME_REGIONS);
     home.assert_sidebar_drawn(0);
-    assert_eq!(home.counts.rows(Surface::Home), every_card);
+    // Budget: cards built per frame <= visible + overdraw, and only their threads read, to order them.
+    let cards = home.counts.rows(Surface::Home);
+    let card = 1 + super::home::MAX_THREADS_PER_PROJECT;
+    assert!(
+        (card..=HOME_CARDS * card).contains(&cards.built),
+        "{cards:?}"
+    );
+    assert!(
+        cards.visited <= HOME_CARDS * THREADS / PROJECTS,
+        "{cards:?}"
+    );
     assert_eq!(home.visited(Surface::Coordinator), 0);
     let last = scale.rows_in(1) - 1;
     report

@@ -1,7 +1,6 @@
-//! Active threads: one card per project, one row per thread.
+//! Active threads: one card per project, one line per thread.
 
-use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
@@ -13,8 +12,10 @@ use crate::project_icon::render_project_icon;
 use crate::session::DesktopSession;
 use crate::theme::{self, AgentState, Token, radius};
 use crate::v1;
-use crate::views::sidebar::{ProjectGroup, resolve_project_favicon};
+use crate::views::sidebar::{host_label, resolve_project_favicon};
 
+use super::cards::ThreadLine;
+use super::rows::Rows;
 use super::{GAP, col, row, state};
 
 pub const MAX_THREADS_PER_PROJECT: usize = 6;
@@ -118,82 +119,47 @@ pub fn thread_summary(counts: Option<&v1::AgentCounts>, needs_you: bool) -> Opti
     }
 }
 
-/// Projects with threads, narrowed to `project_id` when a filter is on.
-pub fn filter_groups(groups: &[ProjectGroup], project_id: Option<&str>) -> Vec<ProjectGroup> {
-    groups
-        .iter()
-        .filter(|g| !g.archived && !g.missions.is_empty())
-        .filter(|g| project_id.is_none_or(|id| g.id == id))
-        .cloned()
-        .collect()
-}
-
-/// Moves the project with the most threads first; the others keep their order.
-pub fn order_groups(mut groups: Vec<ProjectGroup>) -> Vec<ProjectGroup> {
-    groups.sort_by_key(|g| Reverse(g.missions.len()));
-    if groups.len() > 1 {
-        groups[1..].sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    }
-    groups
-}
-
-pub(super) fn render_threads(
-    session: &DesktopSession,
-    groups: Vec<ProjectGroup>,
-    asking: &HashSet<&str>,
-    two_column: bool,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let total = groups.iter().map(|g| g.missions.len()).sum();
-    let header = row()
+pub(super) fn render_threads_header(count: usize) -> AnyElement {
+    row()
         .h(px(24.0))
         .gap(px(8.0))
         .child(components::section_label("ACTIVE THREADS"))
-        .child(components::count_pill(total, Tone::Neutral));
+        .child(components::count_pill(count, Tone::Neutral))
+        .into_any_element()
+}
 
-    let mut cards = order_groups(groups)
-        .into_iter()
-        .map(|group| render_project(session, group, asking, bump, cx))
-        .collect::<Vec<_>>()
-        .into_iter();
-    let section = col().gap(px(GAP)).child(header).children(cards.next());
-    if !two_column || cards.len() < 2 {
-        return section.children(cards).into_any_element();
+/// One card, or two beside each other; `half` leaves the second column empty.
+pub(super) fn render_card_row(
+    session: &DesktopSession,
+    rows: &Rows,
+    projects: &[usize],
+    half: bool,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let mut line = div().flex().flex_row().items_start().gap(px(GAP));
+    for position in projects {
+        let card = render_project(session, rows, *position, cx);
+        line = line.child(col().flex_1().child(card));
     }
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    for (index, card) in cards.enumerate() {
-        if index % 2 == 0 {
-            left.push(card);
-        } else {
-            right.push(card);
-        }
-    }
-    section
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(GAP))
-                .child(col().flex_1().gap(px(GAP)).children(left))
-                .child(col().flex_1().gap(px(GAP)).children(right)),
-        )
+    line.children(half.then(|| div().flex_1()))
         .into_any_element()
 }
 
 fn render_project(
     session: &DesktopSession,
-    group: ProjectGroup,
-    asking: &HashSet<&str>,
-    bump: f32,
+    rows: &Rows,
+    position: usize,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
     crate::views::scale_counters::built(crate::views::scale_counters::Surface::Home);
-    let favicon = resolve_project_favicon(&group, session, cx);
-    let count = group.missions.len();
-    let local = group.env_id.is_empty() || group.env_id == session.snapshot.environment_id;
+    let (cards, bump) = (&rows.cards, rows.bump);
+    let project = &cards.project(position).project;
+    let favicon = resolve_project_favicon(project, session, cx);
+    let lines = cards.lines(position);
+    let env_id = cards.env_id(position, session);
+    let count = lines.len();
+    let local = env_id.is_empty() || env_id == session.snapshot.environment_id;
     let mut header = row()
         .h(px(44.0))
         .px(px(16.0))
@@ -201,13 +167,13 @@ fn render_project(
         .rounded_t(px(radius::CARD - 1.0))
         .bg(theme::RAISED)
         .child(render_project_icon(
-            &group.name,
-            group.settings.as_ref(),
+            &project.name,
+            project.settings.as_ref(),
             favicon,
             20.0,
         ))
         .child(
-            components::title(theme::size::NODE_TITLE + bump, group.name.clone())
+            components::title(theme::size::NODE_TITLE + bump, project.name.clone())
                 .min_w_0()
                 .truncate(),
         );
@@ -216,7 +182,7 @@ fn render_project(
             components::text(
                 theme::size::CHROME_SMALL + bump,
                 theme::TERTIARY,
-                format!("on {}", group.host),
+                format!("on {}", host_label(session, env_id)),
             )
             .flex_none(),
         );
@@ -230,39 +196,24 @@ fn render_project(
         .flex_none(),
     );
 
-    let mut rows: Vec<(ThreadState, String, String)> = group
-        .missions
-        .into_iter()
-        .map(|(id, title)| {
-            let state = session
-                .snapshot
-                .missions
-                .get(&id)
-                .map_or(ThreadState::Idle, |m| {
-                    thread_state(m, asking.contains(id.as_str()))
-                });
-            (state, id, title)
-        })
-        .collect();
-    rows.sort_by_key(|(state, _, _)| *state);
-
-    let expanded = state(cx).expanded_projects.contains(&group.id);
+    let expanded = rows.expanded.contains(&project.id);
     let limit = if expanded {
         count
     } else {
         MAX_THREADS_PER_PROJECT
     };
     let mut card = components::card().child(header);
-    for (index, (state, id, title)) in rows.into_iter().take(limit).enumerate() {
-        let mut thread = render_thread(session, state, id, title, bump, cx);
+    for (index, line) in lines.iter().take(limit).enumerate() {
+        let mission = cards.index.mission(&line.id);
+        let mut thread = render_thread(line, mission, bump, cx);
         if index + 1 == count && count <= MAX_THREADS_PER_PROJECT {
             thread = thread.rounded_b(px(radius::CARD - 1.0));
         }
         card = card.child(thread);
     }
     if count > MAX_THREADS_PER_PROJECT {
-        let project_id = group.id.clone();
-        let id = SharedString::from(format!("home-threads-more-{}", group.id));
+        let project_id = project.id.clone();
+        let id = SharedString::from(format!("home-threads-more-{}", project.id));
         let selector = id.to_string();
         card = card.child(
             row()
@@ -285,7 +236,7 @@ fn render_project(
                     },
                 ))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    let open = &mut state(cx).expanded_projects;
+                    let open = Rc::make_mut(&mut state(cx).expanded_projects);
                     if !open.remove(&project_id) {
                         open.insert(project_id.clone());
                     }
@@ -297,26 +248,23 @@ fn render_project(
 }
 
 fn render_thread(
-    session: &DesktopSession,
-    state: ThreadState,
-    id: String,
-    title: String,
+    line: &ThreadLine,
+    mission: Option<&v1::Mission>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Stateful<Div> {
     #[cfg(test)]
     crate::views::scale_counters::built(crate::views::scale_counters::Surface::Home);
-    let counts = session
-        .snapshot
-        .missions
-        .get(&id)
-        .and_then(|m| m.counts.as_ref());
+    let ThreadLine { state, id } = line;
+    let (state, id) = (*state, id.clone());
     let (fg, fill) = state.colors();
+    let title = mission.map_or("", |mission| mission.title.as_str());
     let title = if title.trim().is_empty() {
         "Untitled thread".to_owned()
     } else {
-        title
+        title.to_owned()
     };
+    let counts = mission.and_then(|mission| mission.counts.as_ref());
     let element_id = SharedString::from(format!("home-thread-{id}"));
     let selector = element_id.to_string();
     let mut text = col()

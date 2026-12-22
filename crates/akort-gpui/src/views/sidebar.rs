@@ -24,7 +24,7 @@ mod section;
 mod tiles;
 mod truncated_notice;
 
-pub(crate) use index::{ProjectFace, ProjectThreads, ThreadOrder, project_index};
+pub(crate) use index::{ProjectFace, ProjectIndex, ProjectThreads, ThreadOrder, project_index};
 pub(crate) use rows::{ContentMemo, RailContent, Shared};
 pub(crate) use scroll::RailScroll;
 pub(crate) use section::render_projects_section;
@@ -197,7 +197,7 @@ pub(crate) fn thread_state(session: &DesktopSession, id: &str) -> Option<AgentSt
     ThreadStatus::of(session.snapshot.missions.get(id)?).state()
 }
 
-fn host_label(session: &DesktopSession, env_id: &str) -> String {
+pub(crate) fn host_label(session: &DesktopSession, env_id: &str) -> String {
     let named = session.snapshot.environments.get(env_id);
     named
         .filter(|e| !is_local_env(session, env_id) && !e.name.trim().is_empty())
@@ -316,15 +316,15 @@ fn load_favicon_for(
 
 /// The icon of a project on Home.
 pub(crate) fn resolve_project_favicon(
-    group: &ProjectGroup,
+    project: &ProjectFace,
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> Option<Arc<RenderImage>> {
     load_favicon_for(
         FaviconSurface::Page,
-        &group.id,
-        group.settings.as_ref(),
-        group.revision,
+        &project.id,
+        project.settings.as_ref(),
+        project.revision,
         session,
         cx,
     )

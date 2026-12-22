@@ -1,17 +1,23 @@
 //! Home: what needs you and what is running, across every project.
 
+mod cards;
 mod composer;
 mod pulse;
+mod rows;
+#[cfg(test)]
+mod rows_tests;
 #[cfg(test)]
 mod tests;
 mod threads;
 mod triage;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, EntityId, Global, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, div, px,
+    AnyElement, ClickEvent, Context, Div, EntityId, Focusable as _, Global, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    div, px,
 };
 
 use crate::components;
@@ -19,15 +25,16 @@ use crate::favicon_cache::{FaviconCache, FaviconSurface};
 use crate::layout::{LayoutMode, LayoutRects};
 use crate::session::DesktopSession;
 use crate::theme;
+use crate::v1;
 use crate::views::needs_you;
 use crate::views::onboarding;
-use crate::views::sidebar::{ProjectGroup, grouped_projects};
+use crate::views::sidebar::{ProjectIndex, project_index};
 
+use cards::Cards;
 pub use composer::{composer_error, composer_input, composer_project_id};
 pub use pulse::{HostPulse, ProviderQuota, host_pulse, provider_quotas};
-pub use threads::{
-    MAX_THREADS_PER_PROJECT, ThreadState, filter_groups, order_groups, thread_state, thread_summary,
-};
+use rows::{Head, HomeList, Row, Rows, page_row};
+pub use threads::{MAX_THREADS_PER_PROJECT, ThreadState, thread_state, thread_summary};
 use triage::HomeRequests;
 pub use triage::{MAX_TRIAGE_CARDS, relative_age, requests_for_project};
 
@@ -44,7 +51,8 @@ struct HomeState {
     draft_project: Option<String>,
     shared_checkout: bool,
     error: Option<String>,
-    expanded_projects: HashSet<String>,
+    expanded_projects: Rc<HashSet<String>>,
+    cards: Option<Rc<Cards>>,
     input_sub: Option<(EntityId, Subscription)>,
 }
 
@@ -64,8 +72,8 @@ fn state<'a>(cx: &'a mut Context<DesktopSession>) -> &'a mut HomeState {
 }
 
 /// The selected filter, or `None` once its project is archived or gone.
-pub fn live_filter<'a>(groups: &[ProjectGroup], selected: Option<&'a str>) -> Option<&'a str> {
-    selected.filter(|id| groups.iter().any(|g| g.id == *id))
+fn live_filter<'a>(index: &ProjectIndex, selected: Option<&'a str>) -> Option<&'a str> {
+    selected.filter(|id| index.active.iter().any(|p| p.project.id == *id))
 }
 
 fn row() -> Div {
@@ -86,6 +94,141 @@ fn is_two_column(layout: &LayoutRects) -> bool {
     layout.mode != LayoutMode::Portrait && content_width(layout) >= TWO_COLUMN_MIN
 }
 
+fn page_column() -> Div {
+    components::page_column(PAGE_W + 2.0 * PAGE_PAD).px(px(PAGE_PAD))
+}
+
+/// Everything the rows of one frame are built from.
+struct HomePage {
+    layout: LayoutRects,
+    filter: Option<String>,
+    rows: Rows,
+    /// The requests shown as cards, and how many there are.
+    requests: Vec<v1::OwnerRequest>,
+    request_count: usize,
+}
+
+impl HomePage {
+    fn of(
+        session: &DesktopSession,
+        layout: &LayoutRects,
+        cx: &mut Context<DesktopSession>,
+    ) -> Self {
+        let index = project_index(session);
+        let state = state(cx);
+        let filter = live_filter(&index, state.project_filter.as_deref()).map(str::to_owned);
+        let HomeRequests { requests, asking } = HomeRequests::project(session, filter.as_deref());
+        let cards = Cards::refresh(
+            state.cards.take(),
+            index,
+            filter.as_deref(),
+            &asking,
+            session,
+        );
+        state.cards = Some(Rc::clone(&cards));
+
+        let has_projects = !cards.index.active.is_empty();
+        let has_threads = !cards.projects().is_empty();
+        let heads = [
+            (Head::Top, true),
+            (Head::Outcomes, !session.answer_outcomes().is_empty()),
+            (Head::Composer, has_projects),
+            (
+                Head::Requests,
+                has_projects && (has_threads || !requests.is_empty()),
+            ),
+            (Head::Threads, has_threads),
+        ];
+        Self {
+            layout: *layout,
+            filter,
+            rows: Rows {
+                heads: heads
+                    .into_iter()
+                    .filter_map(|(head, shown)| shown.then_some(head))
+                    .collect(),
+                cards,
+                two_column: is_two_column(layout),
+                expanded: Rc::clone(&state.expanded_projects),
+                bump: layout.type_bump,
+            },
+            request_count: requests.len(),
+            requests: requests
+                .into_iter()
+                .take(MAX_TRIAGE_CARDS)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn render_head(
+        &self,
+        head: Head,
+        session: &DesktopSession,
+        cx: &mut Context<DesktopSession>,
+    ) -> AnyElement {
+        let bump = self.rows.bump;
+        let index = &*self.rows.cards.index;
+        match head {
+            Head::Top => render_top_row(session, index, self.filter.as_deref(), bump, cx),
+            Head::Outcomes => col()
+                .gap(px(PAGE_PAD))
+                .children(needs_you::render_answer_outcomes(session, bump, cx))
+                .into_any_element(),
+            Head::Composer => composer::render_composer(session, index, &self.layout, cx),
+            Head::Requests if self.requests.is_empty() => triage::render_caught_up(bump),
+            Head::Requests => triage::render_triage(
+                session,
+                index,
+                &self.requests,
+                self.request_count,
+                self.rows.two_column,
+                bump,
+                cx,
+            ),
+            Head::Threads => threads::render_threads_header(self.rows.cards.thread_count),
+        }
+    }
+
+    fn render_row(
+        &self,
+        ix: usize,
+        session: &DesktopSession,
+        cx: &mut Context<DesktopSession>,
+    ) -> AnyElement {
+        match self.rows.at(ix) {
+            Row::Head(head) => page_row(PAGE_PAD, self.render_head(head, session, cx)),
+            Row::Cards { projects, half } => page_row(
+                GAP,
+                threads::render_card_row(session, &self.rows, projects, half, cx),
+            ),
+            Row::End => div().h(px(PAGE_PAD)).into_any_element(),
+        }
+    }
+
+    /// The page without requests or threads: a few blocks, the last one filling the rest.
+    fn render_quiet(
+        &self,
+        session: &DesktopSession,
+        cx: &mut Context<DesktopSession>,
+    ) -> AnyElement {
+        let index = &*self.rows.cards.index;
+        let mut page = page_column()
+            .min_h_full()
+            .py(px(PAGE_PAD))
+            .gap(px(PAGE_PAD));
+        for head in &self.rows.heads {
+            page = page.child(self.render_head(*head, session, cx));
+        }
+        page.child(if index.active.is_empty() {
+            render_no_projects(session, cx)
+        } else {
+            render_quiet_page(index, self.filter.as_deref())
+        })
+        .into_any_element()
+    }
+}
+
 /// Fills the management area; the chrome already owns the "Home" title.
 pub fn render_home(
     session: &DesktopSession,
@@ -98,65 +241,47 @@ pub fn render_home(
     );
     cx.default_global::<FaviconCache>()
         .begin_render_pass(FaviconSurface::Page);
-    let bump = layout.type_bump;
-    let two_column = is_two_column(layout);
-    let groups = grouped_projects(session, false).active;
-    let selected = state(cx).project_filter.clone();
-    let filter = live_filter(&groups, selected.as_deref());
-
-    let mut page = components::page_column(PAGE_W + 2.0 * PAGE_PAD)
-        .min_h_full()
-        .p(px(PAGE_PAD))
-        .gap(px(PAGE_PAD))
-        .child(render_top_row(session, &groups, filter, bump, cx));
-
-    page = page.children(needs_you::render_answer_outcomes(session, bump, cx));
-    if groups.is_empty() {
-        page = page.child(render_no_projects(session, cx));
-    } else {
-        page = page.child(composer::render_composer(session, &groups, layout, cx));
-        let shown = filter_groups(&groups, filter);
-        let HomeRequests { requests, asking } = HomeRequests::project(session, filter);
-        if requests.is_empty() && shown.is_empty() {
-            page = page.child(render_quiet_page(&groups, filter));
-        } else {
-            page = page.child(if requests.is_empty() {
-                triage::render_caught_up(bump)
-            } else {
-                triage::render_triage(session, &groups, &requests, two_column, bump, cx)
-            });
-            if !shown.is_empty() {
-                page = page.child(threads::render_threads(
-                    session, shown, &asking, two_column, bump, cx,
-                ));
-            }
-        }
-    }
-
-    div()
+    let page = HomePage::of(session, layout, cx);
+    let composer = composer_input(cx).focus_handle(cx);
+    let has_composer = page.rows.heads.contains(&Head::Composer);
+    let arrival = has_composer
+        .then(|| composer::focus_on_arrival(composer.clone(), !session.home_owns_input()));
+    let root = div()
         .id("home-scroll")
+        .relative()
         .size_full()
         .bg(theme::BG)
-        .overflow_y_scroll()
-        .child(page)
-        .into_any_element()
+        .children(arrival);
+    if !page.rows.heads.contains(&Head::Requests) {
+        return root
+            .overflow_y_scroll()
+            .child(page.render_quiet(session, cx))
+            .into_any_element();
+    }
+    root.child(HomeList {
+        page: Rc::new(page),
+        composer,
+        session: cx.entity(),
+    })
+    .into_any_element()
 }
 
 fn render_top_row(
     session: &DesktopSession,
-    groups: &[ProjectGroup],
+    index: &ProjectIndex,
     filter: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let mut pills = row().flex_1().flex_wrap().gap(px(6.0));
-    if groups.len() > 1 {
+    if index.active.len() > 1 {
         pills = pills.child(filter_pill("home-filter-all", "All", None, filter, cx));
-        for group in groups {
+        for threads in &index.active {
+            let project = &threads.project;
             pills = pills.child(filter_pill(
-                format!("home-filter-{}", group.id),
-                group.name.clone(),
-                Some(group.id.clone()),
+                format!("home-filter-{}", project.id),
+                project.name.clone(),
+                Some(project.id.clone()),
                 filter,
                 cx,
             ));
@@ -230,10 +355,13 @@ fn render_no_projects(session: &DesktopSession, cx: &mut Context<DesktopSession>
     .into_any_element()
 }
 
-fn render_quiet_page(groups: &[ProjectGroup], filter: Option<&str>) -> AnyElement {
-    let project = filter.and_then(|id| groups.iter().find(|g| g.id == id));
+fn render_quiet_page(index: &ProjectIndex, filter: Option<&str>) -> AnyElement {
+    let project = filter.and_then(|id| {
+        let mut projects = index.active.iter().map(|threads| &threads.project);
+        projects.find(|project| project.id == id)
+    });
     let body = match project {
-        Some(group) => format!("No threads in {} yet. Start one above.", group.name),
+        Some(project) => format!("No threads in {} yet. Start one above.", project.name),
         None => "No threads yet. Start one above.".to_owned(),
     };
     components::empty_state("check", "You're all caught up", body).into_any_element()
