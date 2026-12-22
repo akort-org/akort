@@ -1,4 +1,4 @@
-//! Periodic and boot-time housekeeping: staged GC, verify orphans, docs reconcile, watcher runs.
+//! Periodic and boot-time housekeeping: staged GC, verify orphans, lane reconcile recovery, docs reconcile, watcher runs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ pub async fn run_maintenance(
 ) -> Result<(), Status> {
     crate::staging::gc_staged(daemon, now).await?;
     crate::plan_engine::verify::sweep_orphans(daemon, verify, now).await?;
+    crate::plan_engine::pipelining::recover(daemon).await?;
     crate::docs::reconcile(daemon).await?;
     crate::mission::watchers::recover_stranded(daemon, now).await?;
     crate::mission::waves::rearm_released_wakes(daemon, now).await?;
@@ -30,10 +31,11 @@ pub async fn run_maintenance(
     crate::mission::watchers::run_due(daemon, now).await
 }
 
-/// Runs once after open, before serving: crash recovery for verify, docs and watchers.
+/// Runs once after open, before serving: crash recovery for verify, lane reconciles, docs and watchers.
 pub async fn boot_pass(daemon: &AkortDaemon, verify: &VerifyConfig) -> Result<(), Status> {
     let now = daemon.now();
     crate::plan_engine::verify::sweep_orphans(daemon, verify, now).await?;
+    crate::plan_engine::pipelining::recover(daemon).await?;
     crate::docs::reconcile(daemon).await?;
     crate::mission::watchers::recover_stranded(daemon, now).await
 }

@@ -216,7 +216,6 @@ pub struct PipeliningState {
 pub const MAX_PATHS: usize = 50;
 pub const MAX_DETAIL_BYTES: usize = 512;
 /// Outbox kind of every reconcile intent; its target is `("plan_nodes", dependent_id)`.
-#[allow(dead_code)]
 pub(crate) const RECONCILE_KIND: &str = "plan_reconcile";
 
 impl PipeliningState {

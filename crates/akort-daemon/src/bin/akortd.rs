@@ -2310,6 +2310,8 @@ async fn run(
         daemon.clone(),
         verify_config.clone(),
     );
+    let reconcile_worker =
+        akort_daemon::plan_engine::pipelining::spawn_reconcile_worker(daemon.clone());
     let revocation_worker = akort_daemon::process::revocation::spawn_scoped_effects_worker(
         daemon.clone(),
         Arc::new(akort_daemon::process::ProcfsHost),
@@ -2507,6 +2509,7 @@ async fn run(
     daemon.shutdown();
     let _ = tokio::join!(
         verify_worker,
+        reconcile_worker,
         revocation_worker,
         maintenance_task,
         pr_sync_task

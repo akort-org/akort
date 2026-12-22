@@ -1,5 +1,4 @@
 //! Decides how a lane absorbs its final upstreams; pure facts and git reads, no state writes.
-#![allow(dead_code)]
 
 mod baseline;
 mod bumps;
@@ -14,7 +13,6 @@ use super::{
 #[allow(unused_imports)]
 pub(super) use baseline::absorb;
 use bumps::Bump;
-#[allow(unused_imports)]
 pub(super) use bumps::new_observations;
 use upstream::{Standing, held_upstream, judge};
 

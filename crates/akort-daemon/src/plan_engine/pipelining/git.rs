@@ -1,5 +1,4 @@
 //! Pinned git invocations of the reconciler against the bound repository.
-#![allow(dead_code)]
 
 mod exec;
 mod parse;

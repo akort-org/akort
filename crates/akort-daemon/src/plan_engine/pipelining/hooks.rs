@@ -1,5 +1,4 @@
 //! Reconcile triggers and the evidence each event carries forward or drops.
-#![allow(dead_code)]
 
 use akort_proto::v1;
 

@@ -1,5 +1,4 @@
 //! Finds the branch, tip and worktree of a lane in the bound repository.
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 

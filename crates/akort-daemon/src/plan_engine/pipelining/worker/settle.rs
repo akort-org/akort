@@ -1,0 +1,146 @@
+//! The settle transaction: writes a plan's result and retires the evidence it outdates.
+
+use std::collections::BTreeMap;
+
+use super::super::git::needs;
+use super::super::reconcile::{self, Facts};
+use super::super::{
+    BumpObservation, ContractBump, NeedsReconcile, Plan, ReconcileReason, ReconcileState, Upstream,
+    gate, hooks, store,
+};
+use super::claim;
+use crate::error::Rejection;
+use crate::plan_engine::{live_node, put_node};
+use crate::storage::Tx;
+
+const SHOWN: usize = 3;
+
+pub(super) struct Settlement {
+    /// Where the lane is now; `None` when that is unknown.
+    pub tip: Option<String>,
+    pub moved: bool,
+    pub plan: Plan,
+    /// By prerequisite id, for bumps this run saw first.
+    pub observations: BTreeMap<String, BumpObservation>,
+}
+
+impl Settlement {
+    /// Records `record` on every dep.
+    pub(super) fn refusal(facts: &Facts, record: &NeedsReconcile) -> Self {
+        Self {
+            tip: None,
+            moved: false,
+            plan: reconcile::refuse(facts, record).plan,
+            observations: BTreeMap::new(),
+        }
+    }
+}
+
+fn bump_record(live: &[ContractBump], tip: Option<&str>) -> NeedsReconcile {
+    let shown: Vec<String> = live
+        .iter()
+        .take(SHOWN)
+        .map(|bump| format!("{} v{}->v{}", bump.name, bump.consumed, bump.published))
+        .collect();
+    let detail = format!(
+        "contract {}{} published during the reconcile: adapt the lane and commit on top of {} (git commit --allow-empty if it is compatible), then rerun reconcile_upstream",
+        shown.join(", "),
+        if live.len() > SHOWN { " and more" } else { "" },
+        tip.unwrap_or("its tip"),
+    );
+    NeedsReconcile {
+        bumped_contracts: live.to_vec(),
+        ..needs(ReconcileReason::ContractBumped, &detail, Vec::new())
+    }
+}
+
+/// Makes `state` report exactly the bumps that are live in this transaction.
+fn surface_bumps(state: &mut ReconcileState, live: &[ContractBump], tip: Option<&str>) {
+    let reported =
+        matches!(state, ReconcileState::NeedsReconcile(record) if record.bumped_contracts == live);
+    if !live.is_empty() && !reported {
+        *state = ReconcileState::NeedsReconcile(bump_record(live, tip));
+    }
+}
+
+/// Writes `settlement` for the node of `facts`, which this transaction has just read or compared.
+pub(super) fn apply(
+    tx: &mut Tx,
+    facts: &Facts,
+    mut settlement: Settlement,
+) -> Result<(), Rejection> {
+    let node_id = facts.node_id.as_str();
+    let revision = live_node(tx, node_id)?.revision;
+    let tip = settlement.tip.as_deref();
+    let mut renewed = settlement.moved;
+    for update in settlement.plan.updates {
+        let id = update.prerequisite_id.as_str();
+        let stored = tx.internal_ref().pipelining.upstream(node_id, id);
+        let Some(Upstream::Speculative(before)) = stored.cloned() else {
+            tracing::warn!(%node_id, prerequisite_id = id, "planned upstream is no longer recorded; its result is dropped");
+            continue;
+        };
+        let mut dep = before.clone();
+        dep.proof = update.proof;
+        dep.state = update.state;
+        if let Some(versions) = update.acknowledged {
+            dep.consumed_contracts = versions;
+            dep.bump = None;
+            renewed = true;
+        }
+        let live = gate::live_bumps(tx.state(), node_id, &dep);
+        surface_bumps(&mut dep.state, &live, tip);
+        let bumped = matches!(&dep.state, ReconcileState::NeedsReconcile(record) if record.reason == ReconcileReason::ContractBumped);
+        if bumped && !live.is_empty() {
+            let planned = settlement.observations.remove(id);
+            let known = planned.or(dep.bump.take());
+            dep.bump = known.filter(|seen| seen.bumps == live).or_else(|| {
+                tip.map(|tip| BumpObservation {
+                    bumps: live,
+                    observed_tip: tip.to_owned(),
+                })
+            });
+        }
+        renewed |= dep.state.settled() && !before.state.settled();
+        if dep != before {
+            store::put_upstream(tx, node_id, id, Upstream::Speculative(dep))?;
+        }
+    }
+    if let (true, Some(tip)) = (renewed, tip) {
+        hooks::drop_stale_evidence(tx, node_id, tip, settlement.moved)?;
+    }
+    if let Some(baseline) = settlement.plan.baseline {
+        let old = tx.internal_ref().pipelining.baselines.get(node_id);
+        let checked = |path: &String| old.is_some_and(|old| old.conflicts.contains(path));
+        let unchecked = !baseline.conflicts.iter().all(checked);
+        store::put_baseline(tx, node_id, baseline)?;
+        let attested = tx
+            .internal_ref()
+            .nodes
+            .get(node_id)
+            .is_some_and(|meta| meta.attestation.is_some());
+        // A passing attestation of an adopted lane covers only the baseline it was verified against.
+        if attested && (unchecked || facts.adopted_at.is_some()) {
+            hooks::drop_attestation(tx, node_id)?;
+        }
+    }
+    let node = live_node(tx, node_id)?;
+    if node.revision == revision {
+        put_node(tx, node);
+    }
+    Ok(())
+}
+
+/// Records on every dep that the reconciler stopped retrying; only a new trigger runs the lane again.
+pub(super) fn give_up(tx: &mut Tx, node_id: &str, why: &str) -> Result<(), Rejection> {
+    if claim::retired(tx.state(), node_id).is_some() {
+        return Ok(());
+    }
+    let facts = claim::gather(tx, node_id, None)?.facts;
+    let detail = format!(
+        "gave up after {} runs: {why}; let the lane settle, then rerun reconcile_upstream",
+        claim::MAX_CLAIMS
+    );
+    let record = needs(ReconcileReason::GitFailed, &detail, Vec::new());
+    apply(tx, &facts, Settlement::refusal(&facts, &record))
+}
