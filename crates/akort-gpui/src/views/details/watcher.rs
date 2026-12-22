@@ -49,19 +49,32 @@ pub(super) fn render_watcher(
     let watcher_agent = watcher_target
         .as_ref()
         .and_then(|target| session.snapshot.agents.get(&target.agent_id));
+    let live = !session.is_shadow();
+    if live && watcher_agent.is_none_or(|agent| agent.role_key != "watcher") {
+        return components::empty_state(
+            "radar",
+            "No watcher yet",
+            "This thread has no watcher agent reporting.",
+        )
+        .into_any_element();
+    }
     let watcher_paused = watcher_target
         .as_ref()
         .is_some_and(|target| session.is_watcher_agent_paused(&target.agent_id))
         || watcher_agent.is_some_and(is_watcher_paused);
+    let wire_state = watcher_agent.and_then(|agent| AgentState::from_wire(agent.state));
     let watcher_state = if watcher_paused {
-        watcher_agent
-            .and_then(|agent| AgentState::from_wire(agent.state))
+        wire_state
             .filter(|state| matches!(state, AgentState::Queued | AgentState::Stopped))
-            .unwrap_or(AgentState::Stopped)
+            .or(Some(AgentState::Stopped))
+    } else if live {
+        wire_state
     } else {
-        watcher_agent
-            .and_then(|agent| AgentState::from_wire(agent.state))
-            .unwrap_or(AgentState::Waiting)
+        wire_state.or(Some(AgentState::Waiting))
+    };
+    let heading = match watcher_agent {
+        Some(agent) if live => agent.title.clone(),
+        _ => "Pull request watch · every 30 min".to_owned(),
     };
     let toggle_target = watcher_target.clone();
     let toggle_icon = if watcher_paused { "play" } else { "pause" };
@@ -72,61 +85,78 @@ pub(super) fn render_watcher(
     };
     let next_enabled = watcher_paused;
 
-    let cadence = card()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(components::icon("radar", 14.0, theme::BODY))
-                        .child(components::title(
-                            theme::size::NODE_TITLE + bump,
-                            "Pull request watch · every 30 min",
-                        ))
-                        .child(components::status_badge(watcher_state)),
-                )
-                .child(
-                    components::secondary_button("watcher-toggle-pause", "")
-                        .gap(px(6.0))
-                        .child(components::icon(toggle_icon, 12.0, theme::MUTED))
-                        .child(toggle_label)
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            if let Some(target) = toggle_target.clone() {
-                                s.set_watcher_enabled(&target, next_enabled, cx);
-                            } else {
-                                set_error(s, "No watcher target available", cx);
-                            }
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(cadence_step("Observe", "Poll PRs #248, #193, #251", bump))
-                .child(components::icon("arrow-right", 12.0, theme::TERTIARY))
-                .child(cadence_step(
-                    "Compare",
-                    "Diff check status & head SHA",
-                    bump,
-                ))
-                .child(components::icon("arrow-right", 12.0, theme::TERTIARY))
-                .child(cadence_step(
-                    "Notify",
-                    "Wake the lead on failure only",
-                    bump,
-                )),
-        );
+    let cadence = card().child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(components::icon("radar", 14.0, theme::BODY))
+                    .child(components::title(theme::size::NODE_TITLE + bump, heading))
+                    .children(watcher_state.map(components::status_badge)),
+            )
+            .child(
+                components::secondary_button("watcher-toggle-pause", "")
+                    .debug_selector(|| "watcher-toggle-pause".to_owned())
+                    .gap(px(6.0))
+                    .child(components::icon(toggle_icon, 12.0, theme::MUTED))
+                    .child(toggle_label)
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        if let Some(target) = toggle_target.clone() {
+                            s.set_watcher_enabled(&target, next_enabled, cx);
+                        } else {
+                            set_error(s, "No watcher target available", cx);
+                        }
+                    })),
+            ),
+    );
 
+    let body = if live {
+        page_body().child(cadence).child(components::empty_state(
+            "radar",
+            "No watcher runs yet",
+            "This watcher isn't reporting its triggers or past runs.",
+        ))
+    } else {
+        page_body()
+            .child(cadence.child(demo_cadence_steps(bump)))
+            .children(demo_history(bump))
+    };
+    page("details-watcher-scroll")
+        .child(body)
+        .into_any_element()
+}
+
+/// Sample cadence for the shadow backend only.
+fn demo_cadence_steps(bump: f32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(cadence_step("Observe", "Poll PRs #248, #193, #251", bump))
+        .child(components::icon("arrow-right", 12.0, theme::TERTIARY))
+        .child(cadence_step(
+            "Compare",
+            "Diff check status & head SHA",
+            bump,
+        ))
+        .child(components::icon("arrow-right", 12.0, theme::TERTIARY))
+        .child(cadence_step(
+            "Notify",
+            "Wake the lead on failure only",
+            bump,
+        ))
+}
+
+/// Sample triggers and runs for the shadow backend only.
+fn demo_history(bump: f32) -> [gpui::Div; 2] {
     let trigger_items = [
         "Failing CI check on tracked PRs (#248, #193, #251)",
         "Review verdict change or head SHA drift",
@@ -203,9 +233,7 @@ pub(super) fn render_watcher(
         );
     }
 
-    page("details-watcher-scroll")
-        .child(page_body().child(cadence).child(triggers).child(last_runs))
-        .into_any_element()
+    [triggers, last_runs]
 }
 
 pub(super) fn cadence_step(title: &str, subtitle: &str, bump: f32) -> gpui::Div {

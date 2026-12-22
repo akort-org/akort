@@ -167,7 +167,11 @@ fn tab(
     label: impl Into<SharedString>,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    components::pill_chip(label, active).id(id).cursor_pointer()
+    let selector = id.clone();
+    components::pill_chip(label, active)
+        .id(id)
+        .debug_selector(move || selector.to_string())
+        .cursor_pointer()
 }
 
 pub(super) fn render_tabs(

@@ -8,10 +8,6 @@ pub(super) fn render_stages(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let acked = cx
-        .try_global::<DetailsUiState>()
-        .is_some_and(|s| s.escalation_acknowledged);
-
     let agent = selected_agent_id.and_then(|id| session.agent(id));
     let agent_title = agent
         .map(|a| a.title.clone())
@@ -22,6 +18,113 @@ pub(super) fn render_stages(
         .map(|t| t.thread_id)
         .or_else(|| agent.map(|a| a.thread_id.clone()));
 
+    let queued_todos: Vec<(String, String, theme::Token)> = thread_id
+        .as_deref()
+        .map(|tid| {
+            session
+                .snapshot
+                .queue_view(tid)
+                .into_iter()
+                .map(|item| {
+                    let label = item
+                        .text
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| format!("Queued item {}", item.item_id));
+                    let (state, color) = if item.held {
+                        ("Held".to_owned(), AgentState::NeedsYou.color())
+                    } else {
+                        ("Queued".to_owned(), AgentState::Waiting.color())
+                    };
+                    (label, state, color)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !session.is_shadow() && queued_todos.is_empty() {
+        return components::empty_state(
+            "list-checks",
+            "No stage data yet",
+            format!("This thread isn't reporting stages, and nothing is queued for {agent_title}."),
+        )
+        .into_any_element();
+    }
+
+    let mut agent_todos = card().child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(components::title(
+                theme::size::NODE_TITLE + bump,
+                format!("Queued for {agent_title}"),
+            ))
+            .when(session.is_shadow(), |row| row.child(ack_button(cx))),
+    );
+    if queued_todos.is_empty() {
+        agent_todos = agent_todos.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            "Nothing queued.",
+        ));
+    } else {
+        for (index, (title, state, color)) in queued_todos.into_iter().enumerate() {
+            if index > 0 {
+                agent_todos = agent_todos.child(components::hairline_h());
+            }
+            agent_todos = agent_todos.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(components::text(
+                        theme::size::CHROME + bump,
+                        theme::INK,
+                        title,
+                    ))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        color,
+                        state,
+                    )),
+            );
+        }
+    }
+
+    page("details-stages-scroll")
+        .child(
+            page_body()
+                .when(session.is_shadow(), |body| {
+                    body.children(demo_progress(bump))
+                })
+                .child(agent_todos),
+        )
+        .into_any_element()
+}
+
+fn ack_button(cx: &mut Context<DesktopSession>) -> gpui::Stateful<gpui::Div> {
+    let acked = cx
+        .try_global::<DetailsUiState>()
+        .is_some_and(|s| s.escalation_acknowledged);
+    components::primary_button(
+        "details-ack-escalation",
+        if acked {
+            "Escalation acknowledged"
+        } else {
+            "Acknowledge escalation"
+        },
+    )
+    .debug_selector(|| "details-ack-escalation".to_owned())
+    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+        let ui = cx.default_global::<DetailsUiState>();
+        ui.escalation_acknowledged = !ui.escalation_acknowledged;
+        cx.notify();
+    }))
+}
+
+/// Sample stages and checklist for the shadow backend only.
+fn demo_progress(bump: f32) -> [gpui::Div; 2] {
     let stages = [
         ("Research", true, false),
         ("Spec", true, false),
@@ -149,86 +252,5 @@ pub(super) fn render_stages(
         );
     }
 
-    let queued_todos: Vec<(String, String, theme::Token)> = thread_id
-        .as_deref()
-        .map(|tid| {
-            session
-                .snapshot
-                .queue_view(tid)
-                .into_iter()
-                .map(|item| {
-                    let label = item
-                        .text
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| format!("Queued item {}", item.item_id));
-                    let (state, color) = if item.held {
-                        ("Held".to_owned(), AgentState::NeedsYou.color())
-                    } else {
-                        ("Queued".to_owned(), AgentState::Waiting.color())
-                    };
-                    (label, state, color)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut agent_todos = card().child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(components::title(
-                theme::size::NODE_TITLE + bump,
-                format!("Queued for {agent_title}"),
-            ))
-            .child(
-                components::primary_button(
-                    "details-ack-escalation",
-                    if acked {
-                        "Escalation acknowledged"
-                    } else {
-                        "Acknowledge escalation"
-                    },
-                )
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    let ui = cx.default_global::<DetailsUiState>();
-                    ui.escalation_acknowledged = !ui.escalation_acknowledged;
-                    cx.notify();
-                })),
-            ),
-    );
-    if queued_todos.is_empty() {
-        agent_todos = agent_todos.child(components::metadata(
-            theme::size::CHROME_SMALL + bump,
-            "Nothing queued.",
-        ));
-    } else {
-        for (index, (title, state, color)) in queued_todos.into_iter().enumerate() {
-            if index > 0 {
-                agent_todos = agent_todos.child(components::hairline_h());
-            }
-            agent_todos = agent_todos.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(components::text(
-                        theme::size::CHROME + bump,
-                        theme::INK,
-                        title,
-                    ))
-                    .child(components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        color,
-                        state,
-                    )),
-            );
-        }
-    }
-
-    page("details-stages-scroll")
-        .child(page_body().child(track).child(checklist).child(agent_todos))
-        .into_any_element()
+    [track, checklist]
 }

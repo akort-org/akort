@@ -2,7 +2,19 @@
 
 use super::*;
 
-pub(super) fn render_resources(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+pub(super) fn render_resources(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    if !session.is_shadow() {
+        return components::empty_state(
+            "cpu",
+            "No resource data yet",
+            "This machine isn't reporting its load, running commands or build slots.",
+        )
+        .into_any_element();
+    }
     let (gpu_acquired, compile_released) = cx
         .try_global::<DetailsUiState>()
         .map(|s| (s.gpu_acquired, s.compile_released))
@@ -61,6 +73,7 @@ pub(super) fn render_resources(bump: f32, cx: &mut Context<DesktopSession>) -> A
             "Force release"
         },
     )
+    .debug_selector(|| "details-force-release".to_owned())
     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
         let ui = cx.default_global::<DetailsUiState>();
         ui.compile_released = !ui.compile_released;
@@ -74,6 +87,7 @@ pub(super) fn render_resources(bump: f32, cx: &mut Context<DesktopSession>) -> A
             "Reserve GPU"
         },
     )
+    .debug_selector(|| "details-acquire-lease".to_owned())
     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
         let ui = cx.default_global::<DetailsUiState>();
         ui.gpu_acquired = !ui.gpu_acquired;

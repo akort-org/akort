@@ -297,16 +297,17 @@ fn compact_content(
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(node_title(display.title, theme::size::CHROME + bump))
-                .children(deck_chip(ctx, agent_id, flags, cx)),
+                .child(node_title(display.title, theme::size::CHROME + bump)),
         )
         .child(
             div()
                 .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
                 .overflow_hidden()
-                .child(state_or_reconnecting(agent, state, bump)),
+                .child(state_or_reconnecting(agent, state, bump))
+                .children(deck_chip(ctx, agent_id, flags, cx)),
         )
 }
 
@@ -379,22 +380,27 @@ fn full_content(
             13.0 + bump,
             theme::TERTIARY,
         )))
-        .child(node_title(display.title, theme::size::NODE_TITLE + bump))
-        .children(deck_chip(ctx, agent_id, flags, cx));
+        .child(node_title(display.title, theme::size::NODE_TITLE + bump));
 
     let footer = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .min_w_0()
         .overflow_hidden()
+        // Wrapping inside a one-row box drops a token count that cannot fit whole.
+        .when(compact, |row| row.flex_wrap().h(px(20.0)))
         .child(pill)
+        .children(deck_chip(ctx, agent_id, flags, cx))
         .children(meta.map(|text| {
-            components::mono(theme::size::MONO_COUNTER + bump, theme::TERTIARY, text)
-                .min_w_0()
-                .truncate()
+            let meta = components::mono(theme::size::MONO_COUNTER + bump, theme::TERTIARY, text);
+            if compact {
+                meta.flex_none().whitespace_nowrap()
+            } else {
+                meta.min_w_0().truncate()
+            }
         }));
 
     div()
