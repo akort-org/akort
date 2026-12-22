@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
+use super::pipelining::{ReconcileBaseline, hooks};
 use super::{contracts, live_node, node_target};
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
@@ -243,7 +244,7 @@ pub(crate) struct AttemptBinding {
     pub project_id: String,
     pub repo_root: Option<String>,
     pub owner_epoch: u64,
-    /// The lane's live adoption baseline; a re-adoption or owner reassignment stales the attempt.
+    /// The baseline enforced on a live adoption; a reconcile, re-adoption or owner reassignment that changes it stales the attempt.
     #[serde(default)]
     pub adopted_at_sha: Option<String>,
     /// Paths already dirty in a shared workspace at adoption; they are not the lane's own edits.
@@ -295,10 +296,46 @@ impl AttemptBinding {
             project_id,
             repo_root,
             owner_epoch,
-            adopted_at_sha: adoption.and_then(|record| record.adopted_at_sha.clone()),
+            adopted_at_sha: adoption.and_then(|record| {
+                reconciled_baseline(tx.state(), lane_id)
+                    .map(|baseline| baseline.sha.clone())
+                    .or_else(|| record.adopted_at_sha.clone())
+            }),
             adopted_dirty: adoption.map_or_else(Vec::new, |record| record.dirty_snapshot.clone()),
         })
     }
+}
+
+/// The baseline the reconciler stored once an upstream of the lane settled.
+fn reconciled_baseline<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a ReconcileBaseline> {
+    state.internal.pipelining.baselines.get(lane_id)
+}
+
+/// The baseline of a lane whose caller names none: reconciled, then adopted, then the C1 of its only speculative dep.
+pub(crate) fn default_baseline(state: &DaemonState, lane_id: &str) -> Option<String> {
+    if let Some(baseline) = reconciled_baseline(state, lane_id) {
+        return Some(baseline.sha.clone());
+    }
+    if let Some(adoption) = crate::plan_engine::current_adoption(state, lane_id) {
+        return adoption.adopted_at_sha.clone();
+    }
+    let mut deps = state.internal.pipelining.deps_of(lane_id);
+    match (deps.next(), deps.next()) {
+        (Some((_, dep)), None) => Some(dep.base_sha.clone()),
+        _ => None,
+    }
+}
+
+/// Retires the lane's unclaimed attempts; a claimed one fails its settle once the attestation it names is gone.
+pub(crate) fn retire_pending_attempts(tx: &Tx, lane_id: &str) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done'
+             WHERE kind = ?1 AND target_kind = 'plan_nodes' AND target_id = ?2 AND state = 'pending'",
+            params![VERIFY_KIND, lane_id],
+        )
+        .map(|_| ())
+        .map_err(sql_error)
 }
 
 /// One `verify:<attempt_id>` outbox row: its immutable binding, state and claim generation.
@@ -403,12 +440,22 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     let lane_id = node_target(&request.meta)?;
     let mut node = live_node(tx, &lane_id)?;
     let binding = AttemptBinding::current(tx, &lane_id)?;
-    let baseline = request.baseline_ref.as_ref().ok_or_else(invalid)?;
-    if !git::is_sha_pair(&baseline.id, &request.head_sha)
+    let speculative = tx
+        .internal_ref()
+        .pipelining
+        .deps_of(&lane_id)
+        .next()
+        .is_some();
+    let baseline = match &request.baseline_ref {
+        Some(baseline) => baseline.id.clone(),
+        None if speculative => default_baseline(tx.state(), &lane_id).ok_or_else(invalid)?,
+        None => return Err(invalid()),
+    };
+    if !git::is_sha_pair(&baseline, &request.head_sha)
         || binding
             .adopted_at_sha
             .as_ref()
-            .is_some_and(|adopted| *adopted != baseline.id)
+            .is_some_and(|enforced| *enforced != baseline)
     {
         return Err(invalid());
     }
@@ -440,7 +487,7 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     let attempt_id = uuid::Uuid::now_v7().to_string();
     let attestation = Attestation {
         head_sha: key.head_sha,
-        baseline_id: baseline.id.clone(),
+        baseline_id: baseline,
         passed: None,
         attempt_id: attempt_id.clone(),
         repo_id: meta.repo_id.clone(),
@@ -456,13 +503,7 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
         .entry(lane_id.clone())
         .or_default()
         .attestation = Some(attestation);
-    tx.sql
-        .execute(
-            "UPDATE outbox SET state = 'done'
-             WHERE kind = ?1 AND target_kind = 'plan_nodes' AND target_id = ?2 AND state = 'pending'",
-            params![VERIFY_KIND, lane_id],
-        )
-        .map_err(sql_error)?;
+    retire_pending_attempts(tx, &lane_id)?;
     let payload =
         serde_json::to_vec(&binding).expect("string and integer binding always serializes");
     tx.enqueue(
@@ -560,6 +601,9 @@ pub(crate) fn settle(
         .get_mut(lane_id)
         .ok_or_else(not_found)?
         .attestation = Some(settled);
+    if passed {
+        hooks::on_attested(tx, lane_id)?;
+    }
     crate::mission::control::reopen_checks_for(tx, lane_id)?;
     crate::docs::stale::on_head_advanced(tx, lane_id, &head_sha)?;
     Ok(())

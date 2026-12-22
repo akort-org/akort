@@ -22,13 +22,13 @@ use super::git::{TempHome, pinned_git};
 use super::{
     DiffBudget, DiffCounts, DiffSink, LEASE_REQUIRED, MANIFEST_MEDIA_TYPE, ManifestRecord,
     RawEntry, Settlement, VERIFY_KIND, VerifyAbort, VerifyCommand, VerifyConfig, attempt_of,
-    attempt_row, current_attempt, git, intent_key, lane_policy, manifest_path,
+    attempt_row, current_attempt, git, intent_key, lane_policy, manifest_path, reconciled_baseline,
     require_verify_lease, settle,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
 use crate::plan_engine::{canonical_path, canonical_scope};
-use crate::state::FailedEntry;
+use crate::state::{DaemonState, FailedEntry};
 use crate::storage::Tx;
 
 type EntryStatus = v1::VerificationEntryStatus;
@@ -181,13 +181,12 @@ pub async fn run_one(
         return Ok(None);
     };
     let _flight = FlightGuard(claim.spec.attempt_id.clone());
-    let (spec, attempt_config, lease_blocked) =
-        (claim.spec.clone(), config.clone(), claim.lease_blocked);
+    let (spec, attempt_config, blocked) = (claim.spec.clone(), config.clone(), claim.blocked);
     let publish = stop != StopAt::Journaled;
     let outcome = tokio::task::spawn_blocking(move || {
-        if lease_blocked {
+        if let Some(reason) = blocked {
             persist_attempt(&spec, &attempt_config, publish, |_, _| {
-                Ok(Verdict::failed(LEASE_REQUIRED))
+                Ok(Verdict::failed(reason))
             })
         } else {
             persist_attempt(&spec, &attempt_config, publish, |snapshot_root, spool| {
@@ -215,8 +214,8 @@ struct Claim {
     lane_id: String,
     claim_generation: u64,
     spec: AttemptSpec,
-    /// Set when the node's `exclusive_resource` has no VERIFY lease; the attempt fails without running.
-    lease_blocked: bool,
+    /// Why the attempt fails without running: a missing VERIFY lease, or a baseline conflict path the lane does not hold.
+    blocked: Option<String>,
 }
 
 /// Writer-side claim: retires intents whose tuple no longer holds, then claims one and registers it in flight.
@@ -257,45 +256,63 @@ fn claim_next(tx: &mut Tx) -> Result<Option<Claim>, Rejection> {
             .map_err(sql_error)?;
         let claim_generation = bound.claim_generation + 1;
         let policy = lane_policy(tx.state(), &lane_id);
-        let scope = PathScope::Granted(
-            tx.rows::<v1::FileLock>()
-                .values()
-                .filter(|lock| {
-                    lock.holder_lane_id == lane_id
-                        && lock.repo_id == attestation.repo_id
-                        && lock.ownership_version <= attestation.scope_grant_version
-                })
-                .filter_map(|lock| canonical_scope(&lock.canonical_path))
-                // Paths dirty at adoption predate the lane's work, so they are exempt as exact files.
-                .chain(
-                    bound
-                        .binding
-                        .adopted_dirty
-                        .iter()
-                        .filter_map(|path| canonical_path(path)),
-                )
-                .collect(),
+        let mut granted: BTreeSet<String> = tx
+            .rows::<v1::FileLock>()
+            .values()
+            .filter(|lock| {
+                lock.holder_lane_id == lane_id
+                    && lock.repo_id == attestation.repo_id
+                    && lock.ownership_version <= attestation.scope_grant_version
+            })
+            .filter_map(|lock| canonical_scope(&lock.canonical_path))
+            .collect();
+        let held = PathScope::Granted(granted.clone());
+        // Paths dirty at adoption predate the lane's work, so the diff exempts them as exact files.
+        granted.extend(
+            bound
+                .binding
+                .adopted_dirty
+                .iter()
+                .filter_map(|path| canonical_path(path)),
         );
         let spec = AttemptSpec {
             attempt_id,
             repo: bound.binding.repo_root.map(PathBuf::from),
             base: attestation.baseline_id.clone(),
             head: attestation.head_sha.clone(),
-            scope,
+            scope: PathScope::Granted(granted),
             commands: policy.commands,
             budget: policy.budget,
         };
-        let lease_blocked = tx
+        let lease_missing = tx
             .get::<v1::PlanNode>(&lane_id)
             .is_some_and(|node| require_verify_lease(tx.state(), tx.env, node).is_err());
+        let blocked = if lease_missing {
+            Some(LEASE_REQUIRED.to_owned())
+        } else {
+            unheld_conflict(tx.state(), &lane_id, &held).map(out_of_scope)
+        };
         in_flight().insert(spec.attempt_id.clone());
         return Ok(Some(Claim {
             lane_id,
             claim_generation,
             spec,
-            lease_blocked,
+            blocked,
         }));
     }
+}
+
+/// The first path on which building the lane's baseline conflicted and which it holds no grant for.
+fn unheld_conflict<'a>(state: &'a DaemonState, lane_id: &str, held: &PathScope) -> Option<&'a str> {
+    reconciled_baseline(state, lane_id)?
+        .conflicts
+        .iter()
+        .map(String::as_str)
+        .find(|path| !held.allows(path))
+}
+
+fn out_of_scope(path: &str) -> String {
+    format!("OUT_OF_SCOPE:{path}")
 }
 
 fn sql_error(_: rusqlite::Error) -> Rejection {
@@ -516,7 +533,7 @@ fn abort_reason(abort: &VerifyAbort) -> String {
             DIFF_MEMORY_LIMIT_EXCEEDED.to_owned()
         }
         VerifyAbort::Status(_) => DIFF_UNAVAILABLE.to_owned(),
-        VerifyAbort::OutOfScope(path) => format!("OUT_OF_SCOPE:{path}"),
+        VerifyAbort::OutOfScope(path) => out_of_scope(path),
     }
 }
 
@@ -2496,6 +2513,183 @@ mod tests {
             settled.expect_err("re-adopted").code(),
             Some(v1::IssueCode::StaleTurn)
         );
+        daemon.shutdown();
+    }
+
+    fn owe(tx: &mut Tx, base: &str) -> Result<(), Rejection> {
+        use crate::plan_engine::pipelining::{ReconcileState, SpeculativeDep, Upstream, store};
+        let dep = SpeculativeDep {
+            base_sha: base.to_owned(),
+            consumed_contracts: Default::default(),
+            final_sha: None,
+            proof: None,
+            bump: None,
+            state: ReconcileState::None,
+        };
+        store::put_upstream(tx, LANE, "upstream", Upstream::Speculative(dep))
+    }
+
+    async fn store_baseline(daemon: &AkortDaemon, sha: &str, conflicts: &[&str]) {
+        let baseline = crate::plan_engine::pipelining::ReconcileBaseline {
+            sha: sha.to_owned(),
+            conflicts: conflicts.iter().map(|path| (*path).to_owned()).collect(),
+        };
+        daemon
+            .host(move |tx| crate::plan_engine::pipelining::store::put_baseline(tx, LANE, baseline))
+            .await
+            .expect("host")
+            .expect("baseline");
+    }
+
+    #[tokio::test]
+    async fn a_reconciled_baseline_replaces_the_adopted_one_and_stales_the_attempt_in_flight() {
+        let root = TempDir::new("reconciled-baseline");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        adopt(&daemon, "agent-adopter", &base, &[]).await;
+        let in_flight = verify(&daemon, &base, &head).await;
+        store_baseline(&daemon, &head, &[]).await;
+        let settled = daemon
+            .host(move |tx| settle_attempt(tx, LANE, &in_flight, true))
+            .await
+            .expect("host");
+        assert_eq!(
+            settled
+                .expect_err("verified against the old baseline")
+                .code(),
+            Some(v1::IssueCode::StaleTurn)
+        );
+        let stale = verify_request(&daemon, &base, &head);
+        let refused = daemon
+            .host(move |tx| plan_verify_lane(tx, &stale).map(drop))
+            .await
+            .expect("host");
+        assert_eq!(
+            refused
+                .expect_err("the adopted sha is no longer enforced")
+                .code(),
+            Some(v1::IssueCode::InvalidArgument)
+        );
+        verify(&daemon, &head, &head).await;
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_omitted_baseline_defaults_only_for_a_lane_with_deps() {
+        let root = TempDir::new("default-baseline");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let omitted = v1::PlanVerifyLaneRequest {
+            baseline_ref: None,
+            ..verify_request(&daemon, &base, &head)
+        };
+        let request = omitted.clone();
+        let refused = daemon
+            .host(move |tx| plan_verify_lane(tx, &request).map(drop))
+            .await
+            .expect("host");
+        assert_eq!(
+            refused.expect_err("no deps, no default").code(),
+            Some(v1::IssueCode::InvalidArgument)
+        );
+        let c1 = base.clone();
+        let request = omitted.clone();
+        daemon
+            .host(move |tx| {
+                owe(tx, &c1)?;
+                plan_verify_lane(tx, &request).map(drop)
+            })
+            .await
+            .expect("host")
+            .expect("C1 of the single dep");
+        assert_eq!(attestation(&daemon).baseline_id, base);
+
+        store_baseline(&daemon, &head, &[]).await;
+        daemon
+            .host(move |tx| plan_verify_lane(tx, &omitted).map(drop))
+            .await
+            .expect("host")
+            .expect("stored baseline");
+        assert_eq!(attestation(&daemon).baseline_id, head);
+        verify(&daemon, &base, &head).await;
+        assert_eq!(
+            attestation(&daemon).baseline_id,
+            base,
+            "a lane that was not adopted may still name its own baseline"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_baseline_conflict_path_needs_a_held_grant_not_a_dirty_exemption() {
+        let root = TempDir::new("conflict-ownership");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let config = config(&root.0);
+        adopt(&daemon, "agent-adopter", &base, &["logo.png"]).await;
+        store_baseline(&daemon, &base, &["a.txt", "logo.png"]).await;
+        verify(&daemon, &base, &head).await;
+        let outcome = run_one(&daemon, &config, StopAt::Settled)
+            .await
+            .expect("run")
+            .expect("claimed");
+        assert!(!outcome.passed);
+        assert_eq!(outcome.reason.as_deref(), Some("OUT_OF_SCOPE:logo.png"));
+
+        daemon
+            .host(|tx| {
+                tx.put(v1::FileLock {
+                    r#ref: Some(tx.make_ref("file_locks", &format!("{REPO_ID}:logo.png"), 1)),
+                    repo_id: REPO_ID.into(),
+                    canonical_path: "logo.png".into(),
+                    holder_lane_id: LANE.into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("grant");
+        verify(&daemon, &base, &head).await;
+        let outcome = run_one(&daemon, &config, StopAt::Settled)
+            .await
+            .expect("run")
+            .expect("claimed");
+        assert!(outcome.passed, "every conflict path is held: {outcome:?}");
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn only_a_passing_settlement_asks_the_reconciler_for_a_proof() {
+        let root = TempDir::new("attested-hook");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let c1 = base.clone();
+        daemon
+            .host(move |tx| owe(tx, &c1))
+            .await
+            .expect("host")
+            .expect("dep");
+        for (passed, intents) in [(false, 0_i64), (true, 1)] {
+            let attempt = verify(&daemon, &base, &head).await;
+            daemon
+                .host(move |tx| settle_attempt(tx, LANE, &attempt, passed))
+                .await
+                .expect("host")
+                .expect("settle");
+            let queued: i64 = daemon
+                .store
+                .read_sql(|sql| {
+                    Ok(sql.query_row(
+                        "SELECT count(*) FROM outbox WHERE kind = 'plan_reconcile'",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .expect("count");
+            assert_eq!(queued, intents);
+        }
         daemon.shutdown();
     }
 }
