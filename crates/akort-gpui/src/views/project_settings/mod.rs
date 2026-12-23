@@ -21,6 +21,7 @@ pub mod folders;
 pub mod icon_picker;
 mod inputs;
 mod patch;
+mod search_facts;
 
 pub(in crate::views) use draft::has_unsaved;
 pub use draft::{
@@ -29,6 +30,7 @@ pub use draft::{
 };
 use inputs::{InputSlot, field};
 pub use patch::{ProjectSettingsPatch, build_settings_patch, name_problem, validate_draft};
+pub(in crate::views) use search_facts::project_facts;
 
 /// Below this the wide controls go under their label.
 const NARROW_W: f32 = 640.0;

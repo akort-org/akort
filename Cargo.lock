@@ -303,6 +303,7 @@ dependencies = [
  "akort-proto",
  "chrono",
  "gpui",
+ "icu_normalizer",
  "jiff",
  "parking_lot",
  "rustix",

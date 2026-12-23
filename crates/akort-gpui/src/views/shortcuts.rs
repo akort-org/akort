@@ -122,11 +122,9 @@ pub struct DismissState {
     pub management_open: bool,
 }
 
-/// A settings search first, then overlays, the visible page and the state of the thread underneath.
+/// What is drawn on top first, then a settings search, the visible page and the state of the thread underneath.
 pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
-    if state.settings_search_active {
-        Some(DismissTarget::SettingsSearch)
-    } else if state.context_menu_open {
+    if state.context_menu_open {
         Some(DismissTarget::ContextMenu)
     } else if state.account_popover_open {
         Some(DismissTarget::AccountPopover)
@@ -146,6 +144,8 @@ pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
         Some(DismissTarget::QueueEditor)
     } else if state.settings_menu_open {
         Some(DismissTarget::SettingsMenu)
+    } else if state.settings_search_active {
+        Some(DismissTarget::SettingsSearch)
     } else if state.drawer_open {
         Some(DismissTarget::SidebarDrawer)
     } else if state.settings_open {
@@ -331,7 +331,6 @@ mod tests {
         assert_eq!(
             unwound,
             vec![
-                DismissTarget::SettingsSearch,
                 DismissTarget::ContextMenu,
                 DismissTarget::AccountPopover,
                 DismissTarget::NewThreadPopover,
@@ -342,6 +341,7 @@ mod tests {
                 DismissTarget::RecoveryDrawer,
                 DismissTarget::QueueEditor,
                 DismissTarget::SettingsMenu,
+                DismissTarget::SettingsSearch,
                 DismissTarget::SidebarDrawer,
                 DismissTarget::Settings,
                 DismissTarget::ManagementView,

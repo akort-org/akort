@@ -29,7 +29,7 @@ impl RuleSlot {
     }
 }
 
-fn keep_free_label(pct: Option<u32>) -> SharedString {
+pub(super) fn keep_free_label(pct: Option<u32>) -> SharedString {
     pct.map_or_else(|| "Off".into(), |pct| format!("{pct}%").into())
 }
 

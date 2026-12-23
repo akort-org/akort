@@ -2,7 +2,7 @@
 
 use gpui::{Action, KeyBinding};
 
-use super::parts::page_title;
+use super::parts::{anchor_target, page_title};
 use super::widgets::{col, row, rows_card, section, title_block};
 use super::*;
 use crate::views::shortcuts::{
@@ -10,10 +10,10 @@ use crate::views::shortcuts::{
     SwitchTab1, SwitchTab6, TogglePalette, TogglePanel, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 
-struct Shortcut {
-    label: &'static str,
+pub(super) struct Shortcut {
+    pub(super) label: &'static str,
     detail: Option<&'static str>,
-    keys: Vec<SharedString>,
+    pub(super) keys: Vec<SharedString>,
 }
 
 fn shortcut(label: &'static str, keys: Vec<SharedString>) -> Shortcut {
@@ -25,7 +25,7 @@ fn shortcut(label: &'static str, keys: Vec<SharedString>) -> Shortcut {
 }
 
 /// The keys `action` is bound to on this platform, read from the real bindings.
-fn keys_of(bindings: &[KeyBinding], action: &dyn Action) -> Option<SharedString> {
+pub(super) fn keys_of(bindings: &[KeyBinding], action: &dyn Action) -> Option<SharedString> {
     let strokes = bindings
         .iter()
         .filter(|binding| binding.action().partial_eq(action))
@@ -97,7 +97,7 @@ fn navigation_shortcuts(bindings: &[KeyBinding]) -> Vec<Shortcut> {
         },
         Shortcut {
             detail: Some(
-                "Clears a settings search first, then closes an open menu or window, then leaves Settings.",
+                "Closes an open menu or window first, then clears a settings search, then leaves Settings.",
             ),
             ..bound(bindings, "Close or go back", &[&DismissTopLayer])
         },
@@ -116,7 +116,21 @@ fn navigation_shortcuts(bindings: &[KeyBinding]) -> Vec<Shortcut> {
     ]
 }
 
-fn render_rows(rows: Vec<Shortcut>, bump: f32) -> Div {
+/// Every listed shortcut, for Settings search.
+pub(super) fn listed_shortcuts() -> Vec<Shortcut> {
+    let bindings = shortcuts::root_keybindings();
+    let mut listed = composer_shortcuts(&bindings);
+    listed.extend(navigation_shortcuts(&bindings));
+    listed
+}
+
+/// A link to one shortcut names its label.
+fn render_rows(
+    session: &DesktopSession,
+    rows: Vec<Shortcut>,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     rows_card(rows.into_iter().map(
         |Shortcut {
              label,
@@ -128,28 +142,28 @@ fn render_rows(rows: Vec<Shortcut>, bump: f32) -> Div {
                 .flex_none()
                 .gap(px(6.0))
                 .children(keys.into_iter().map(components::keycap));
-            row()
+            let line = row()
                 .gap(px(16.0))
                 .min_h(px(40.0))
                 .px(px(16.0))
                 .py(px(8.0))
                 .child(title_block(label, detail.map(Into::into), bump))
                 .child(keys)
-                .debug_selector(move || selector)
-                .into_any_element()
+                .debug_selector(move || selector);
+            anchor_target(session, &SettingsAnchor::Section(label), line, cx).into_any_element()
         },
     ))
 }
 
 pub(in crate::views) fn render_keyboard(
-    _session: &DesktopSession,
+    session: &DesktopSession,
     layout: &LayoutRects,
-    _cx: &mut Context<DesktopSession>,
+    cx: &mut Context<DesktopSession>,
 ) -> Div {
     let bump = layout.type_bump;
     let bindings = shortcuts::root_keybindings();
-    let composer = render_rows(composer_shortcuts(&bindings), bump);
-    let navigation = render_rows(navigation_shortcuts(&bindings), bump);
+    let composer = render_rows(session, composer_shortcuts(&bindings), bump, cx);
+    let navigation = render_rows(session, navigation_shortcuts(&bindings), bump, cx);
     col()
         .gap(px(24.0))
         .child(page_title("Keyboard", None, None, bump))
@@ -164,10 +178,7 @@ mod tests {
     use super::*;
 
     fn all() -> Vec<Shortcut> {
-        let bindings = shortcuts::root_keybindings();
-        let mut rows = composer_shortcuts(&bindings);
-        rows.extend(navigation_shortcuts(&bindings));
-        rows
+        listed_shortcuts()
     }
 
     #[test]

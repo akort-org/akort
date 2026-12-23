@@ -262,7 +262,7 @@ pub fn dismiss_mcp_toggle_error(session_id: EntityId) {
     edit_cache(session_id, |entry| entry.toggle_error = None);
 }
 
-fn ensure_mcp_servers_fetched(
+pub(in crate::views) fn ensure_mcp_servers_fetched(
     session: &DesktopSession,
     force: bool,
     cx: &mut Context<DesktopSession>,

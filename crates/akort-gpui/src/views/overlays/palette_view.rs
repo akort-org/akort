@@ -15,9 +15,9 @@ use crate::theme::{self, AgentState, radius};
 use crate::views::placed;
 
 use super::{
-    PaletteAction, SCOPE_CHIPS, activate_palette_action, active_scope, build_palette_sections,
-    cycle_palette_scope, move_palette_selection, overlay_keycap, palette_input, palette_rect,
-    palette_selected_index, set_palette_selected_index,
+    PaletteAction, SCOPE_CHIPS, activate_palette_action, active_scope, cycle_palette_scope,
+    move_palette_selection, overlay_keycap, palette_input, palette_rect, palette_selected_index,
+    palette_settings, set_palette_selected_index,
 };
 
 pub(super) fn render_command_palette(
@@ -33,7 +33,7 @@ pub(super) fn render_command_palette(
     let input_focus = input.focus_handle(cx);
     let (scope, _) = active_scope(&session.command_palette_query);
 
-    let (sections, running_count) = build_palette_sections(session);
+    let (sections, running_count) = palette_settings::sections(session, cx);
     let key_actions: Vec<PaletteAction> = sections
         .iter()
         .flat_map(|(_, items, _)| items.iter().map(|entry| entry.action.clone()))

@@ -11,6 +11,7 @@ use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
 use crate::session::{DesktopSession, SessionEvent};
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
+use crate::views::settings::search_field;
 use crate::views::shortcuts::ROOT_KEY_CONTEXT;
 use crate::views::{details, onboarding, repaint};
 
@@ -82,7 +83,11 @@ impl RootView {
         let focus = cx.focus_handle();
         let palette_focus = cx.focus_handle();
         let overlay_focus = cx.focus_handle();
-        focus.focus(window, cx);
+        if session.read(cx).settings_searching() {
+            search_field::focus_search(window, cx);
+        } else {
+            focus.focus(window, cx);
+        }
         let regions = Regions::open(
             &session,
             &shell_ui,
@@ -261,6 +266,7 @@ impl Render for RootView {
             self.prior_focus = None;
             self.focus.focus(window, cx);
         }
+        search_field::fold_when_done(&self.session, window, cx);
 
         let splitter = Splitter {
             root: Some(cx.weak_entity()),

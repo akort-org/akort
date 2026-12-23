@@ -39,6 +39,7 @@ mod role_save;
 mod roles;
 #[cfg(test)]
 mod safety_tests;
+pub(in crate::views) mod search_facts;
 mod sources;
 mod state;
 pub(in crate::views) mod usage;
@@ -77,6 +78,7 @@ pub(in crate::views) use providers::provider_name;
 pub(in crate::views) use role_draft::has_unsaved_roles;
 pub use role_draft::hydrate_role_fallback_chain;
 pub use roles::{MODELS_COLUMNS, ModelsRow, models_rows};
+pub use search_facts::UsageBy;
 pub use state::set_selected_harness;
 
 use std::collections::{HashMap, HashSet};

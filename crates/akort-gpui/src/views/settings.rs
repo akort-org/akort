@@ -14,6 +14,11 @@ pub(in crate::views) mod parts;
 #[cfg(test)]
 mod safety_tests;
 pub(in crate::views) mod search;
+pub(crate) mod search_field;
+pub(in crate::views) mod search_index;
+mod search_match;
+mod search_pages;
+mod search_routing;
 #[cfg(test)]
 pub(in crate::views) mod test_support;
 mod tools;
@@ -38,6 +43,7 @@ pub use forge_ref::{
     forge_ref_cli_command, forge_ref_helper_error, format_forge_cli_command,
     parse_forge_credential_ref, redact_forge_display,
 };
+pub use search_index::{SearchEntry, SearchGroup, SearchTarget, search_index, search_settings};
 pub use update_policy::{
     UpdatePolicyEdit, UpdatePolicyPatch, build_updated_policy, trigger_update_policy_edit,
     update_policy_edit,

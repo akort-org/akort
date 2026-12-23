@@ -14,6 +14,7 @@ akort-client.workspace = true
 akort-proto.workspace = true
 chrono.workspace = true
 gpui.workspace = true
+icu_normalizer.workspace = true
 jiff.workspace = true
 parking_lot.workspace = true
 serde_json.workspace = true

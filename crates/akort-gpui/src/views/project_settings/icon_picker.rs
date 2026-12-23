@@ -45,6 +45,13 @@ const MODE_OPTIONS: [(&str, &str, ProjectIconMode); 4] = [
     ),
 ];
 
+pub(super) fn mode_label(mode: ProjectIconMode) -> &'static str {
+    MODE_OPTIONS
+        .iter()
+        .find(|(_, _, option)| *option == mode)
+        .map_or("", |(_, label, _)| *label)
+}
+
 /// Builds the wire `ProjectIcon` from draft; pass `fallback_name` for live preview fallbacks.
 pub(super) fn draft_icon(
     draft: &ProjectSettingsDraft,

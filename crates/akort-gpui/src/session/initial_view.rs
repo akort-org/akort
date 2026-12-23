@@ -188,13 +188,18 @@ impl DesktopSession {
                 self.seed_shadow_role_rules();
                 self.settings_anchor = Some(SettingsAnchor::Role("implementer".to_owned()));
             }
+            "settings-search" => {
+                self.dev_mode = false;
+                self.capture_settings(SettingsPage::Accounts, "quota");
+                self.seed_shadow_role_rules();
+            }
             _ => match settings_stem(view_stem) {
-                Some((page, query)) => {
+                Some(page) => {
                     self.dev_mode &= view_stem.starts_with('1');
                     if view_stem == "settings-add-account" {
                         crate::views::routing::prefill_account_name(self.entity_id, "Client work");
                     }
-                    self.capture_settings(page, query);
+                    self.capture_settings(page, "");
                 }
                 None => (tab, management) = self.apply_page_stem(view_stem),
             },
@@ -206,10 +211,9 @@ impl DesktopSession {
     }
 }
 
-/// The Settings page and search text a stem captures; the older stems open what replaced their page.
-fn settings_stem(stem: &str) -> Option<(SettingsPage, &'static str)> {
-    let page = match stem {
-        "settings-search" => return Some((SettingsPage::Accounts, "quota")),
+/// The Settings page a stem captures; the older stems open what replaced their page.
+fn settings_stem(stem: &str) -> Option<SettingsPage> {
+    Some(match stem {
         "settings-accounts" => SettingsPage::Accounts,
         "settings-provider" | "105-pools" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
         "settings-add-account" => SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned())),
@@ -223,6 +227,5 @@ fn settings_stem(stem: &str) -> Option<(SettingsPage, &'static str)> {
         }
         "settings-project" => SettingsPage::Project(PROJECT_ATLAS.to_owned()),
         _ => return None,
-    };
-    Some((page, ""))
+    })
 }

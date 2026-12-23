@@ -116,7 +116,7 @@ fn drafts(session_id: EntityId, cx: &mut App) -> &mut SessionDrafts {
         .or_default()
 }
 
-fn hydrate_draft(
+pub(super) fn hydrate_draft(
     draft: &mut ProjectSettingsDraft,
     project_id: &str,
     project_name: &str,
@@ -275,6 +275,20 @@ pub(in crate::views) fn has_unsaved(session_id: EntityId, project_id: &str, cx: 
         .and_then(|all| all.sessions.get(&session_id))
         .and_then(|own| own.projects.get(project_id))
         .is_some_and(|entry| entry.draft.is_unsaved())
+}
+
+/// The unsaved draft of any project, on screen or not.
+pub(super) fn unsaved_draft<'a>(
+    session_id: EntityId,
+    project_id: &str,
+    cx: &'a App,
+) -> Option<&'a ProjectSettingsDraft> {
+    let own = cx
+        .try_global::<ProjectDrafts>()?
+        .sessions
+        .get(&session_id)?;
+    let draft = &own.projects.get(project_id)?.draft;
+    draft.is_unsaved().then_some(draft)
 }
 
 pub fn pending_save_attempt_id(

@@ -6,17 +6,19 @@ use super::widgets::{field, notice, row, rows_card, setting_row};
 use super::*;
 use crate::components::Tone;
 
+pub(super) const CREDENTIAL_NOTE: &str = "Credential stays on the host";
+
+pub(super) fn tracked_count(session: &DesktopSession) -> usize {
+    let prs = session.snapshot.prs.values();
+    prs.filter(|pr| pr.forge_key == "github").count()
+}
+
 pub(super) fn render_forge_card(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let tracked = session
-        .snapshot
-        .prs
-        .values()
-        .filter(|pr| pr.forge_key == "github")
-        .count();
+    let tracked = tracked_count(session);
     let tracked = components::text(theme::size::CHROME + bump, theme::BODY, tracked.to_string())
         .debug_selector(move || format!("settings-forge-tracked:{tracked}"));
     rows_card([
@@ -31,7 +33,7 @@ pub(super) fn render_forge_card(
             "settings-forge-advanced",
             "Advanced",
             None,
-            "Credential stays on the host",
+            CREDENTIAL_NOTE,
             bump,
             cx,
             |cx| render_command_helper(bump, cx),
