@@ -48,6 +48,7 @@ pub use chat_ux::*;
 
 pub mod account_name;
 pub mod onboarding;
+pub mod upstream_identity;
 
 mod limits;
 pub use limits::*;
