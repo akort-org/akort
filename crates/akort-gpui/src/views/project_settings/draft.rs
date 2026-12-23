@@ -6,6 +6,7 @@ use gpui::{App, Context, EntityId, Global, Subscription};
 
 use super::icon_picker;
 use super::inputs::InputSlot;
+use super::patch::build_settings_patch;
 use crate::project_icon::project_monogram;
 use crate::project_palette::ProjectColor;
 use crate::session::DesktopSession;
@@ -53,6 +54,8 @@ pub struct ProjectSettingsDraft {
     pub saving: bool,
     pub stale_remote_notice: Option<String>,
     pub error: Option<String>,
+    /// Why the typed folder was not added.
+    pub folder_error: Option<String>,
     baseline: ProjectSettingsBaseline,
 }
 
@@ -63,6 +66,11 @@ impl ProjectSettingsDraft {
         self.favicon_path_dirty = self.favicon_path.trim() != self.baseline.favicon_path.trim();
         self.archived_dirty = self.archived != self.baseline.archived;
         self.folders_dirty = self.tracked_folders != self.baseline.tracked_folders;
+    }
+
+    /// What the host stores, whatever the draft says.
+    pub(super) fn stored_archived(&self) -> bool {
+        self.baseline.archived
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -77,17 +85,6 @@ impl ProjectSettingsDraft {
     pub fn is_unsaved(&self) -> bool {
         self.is_dirty() || !self.new_folder_name.is_empty() || !self.new_folder_path.is_empty()
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProjectSettingsPatch {
-    pub name: Option<String>,
-    pub archived: Option<bool>,
-    pub set_icon: bool,
-    pub icon: Option<v1::ProjectIcon>,
-    pub favicon_path: Option<String>,
-    pub set_tracked_folders: bool,
-    pub tracked_folders: Vec<v1::TrackedFolder>,
 }
 
 #[derive(Default)]
@@ -221,7 +218,7 @@ pub(super) fn show(session: &DesktopSession, project_id: &str, cx: &mut App) -> 
             if moved && draft.is_unsaved() {
                 draft.last_seen_revision = revision;
                 draft.stale_remote_notice = Some(
-                    "Project updated remotely while editing. Save may conflict, or discard to reload."
+                    "This project changed somewhere else. Saving may fail. Discard to load the latest version."
                         .to_owned(),
                 );
             }
@@ -315,61 +312,6 @@ pub(super) fn keep_subscription(
         .insert(slot, (input_id, subscription));
 }
 
-pub fn build_settings_patch(
-    draft: &ProjectSettingsDraft,
-) -> Result<Option<ProjectSettingsPatch>, String> {
-    if !draft.is_dirty() {
-        return Ok(None);
-    }
-    let name = draft.name_dirty.then(|| draft.name.trim().to_owned());
-    let archived = draft.archived_dirty.then_some(draft.archived);
-    let set_icon = draft.icon_dirty;
-    let icon = if set_icon {
-        icon_picker::draft_icon(draft, None)
-    } else {
-        None
-    };
-    let favicon_path = draft
-        .favicon_path_dirty
-        .then(|| draft.favicon_path.trim().to_owned());
-    let set_tracked_folders = draft.folders_dirty;
-    let tracked_folders = if set_tracked_folders {
-        draft.tracked_folders.clone()
-    } else {
-        Vec::new()
-    };
-    akort_client::Command::update_project(
-        None,
-        name.clone(),
-        archived,
-        set_icon,
-        icon.clone(),
-        favicon_path.clone(),
-        set_tracked_folders,
-        tracked_folders.clone(),
-    )
-    .map_err(|err| err.to_string())?;
-    Ok(Some(ProjectSettingsPatch {
-        name,
-        archived,
-        set_icon,
-        icon,
-        favicon_path,
-        set_tracked_folders,
-        tracked_folders,
-    }))
-}
-
-pub fn validate_draft(draft: &ProjectSettingsDraft) -> Result<v1::ProjectSettings, String> {
-    let _ = build_settings_patch(draft)?;
-    Ok(v1::ProjectSettings {
-        archived: draft.archived,
-        icon: icon_picker::draft_icon(draft, None),
-        favicon_path: draft.favicon_path.trim().to_owned(),
-        tracked_folders: draft.tracked_folders.clone(),
-    })
-}
-
 /// Settles the save `attempt` of a project, whether or not the project is still on screen.
 fn apply_save_receipt(
     session: &DesktopSession,
@@ -431,7 +373,16 @@ pub fn save_project_settings(session: &mut DesktopSession, cx: &mut Context<Desk
         return;
     }
     let patch = match build_settings_patch(&draft) {
-        Ok(None) => return,
+        Ok(None) => {
+            if draft.is_unsaved() {
+                mutate_draft(session_id, cx, |d| {
+                    d.folder_error =
+                        Some("Add this folder first, or clear both fields.".to_owned());
+                });
+                cx.notify();
+            }
+            return;
+        }
         Ok(Some(patch)) => patch,
         Err(message) => {
             mutate_draft(session_id, cx, |d| d.error = Some(message));
@@ -446,6 +397,7 @@ pub fn save_project_settings(session: &mut DesktopSession, cx: &mut Context<Desk
         entry.pending_save = Some(attempt);
         entry.draft.saving = true;
         entry.draft.error = None;
+        entry.draft.folder_error = None;
     }
     cx.notify();
     session.update_project_settings_with_callback(
