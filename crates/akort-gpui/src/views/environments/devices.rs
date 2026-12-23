@@ -4,8 +4,6 @@ use super::*;
 use crate::components::Tone;
 use crate::views::settings::widgets::{notice, rows_card, setting_row, title_block};
 
-const COLUMN_W: f32 = 960.0;
-
 /// Last known devices of one machine; `rows` is `None` until a list has loaded.
 #[derive(Default)]
 pub(super) struct PairedDevices {
@@ -85,7 +83,7 @@ pub(super) fn render_paired_devices(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
     ensure_loaded(session, cx);
     let entry = ui_state(cx)
         .paired_devices
@@ -100,16 +98,14 @@ pub(super) fn render_paired_devices(
                 "This machine did not return its device list. Your paired devices still have access.",
             )
             .debug_selector(|| "env-devices-failed".to_owned())
-            .child(div().mt(px(8.0)).child(retry_button(cx)))
-            .into_any_element();
+            .child(div().mt(px(8.0)).child(retry_button(cx)));
         }
         return components::empty_state(
             "monitor",
             "Loading paired devices",
             "They appear here as soon as this machine answers.",
         )
-        .debug_selector(|| "env-devices-loading".to_owned())
-        .into_any_element();
+        .debug_selector(|| "env-devices-loading".to_owned());
     };
     let stale = failed.then(|| {
         notice(
@@ -136,7 +132,7 @@ pub(super) fn render_paired_devices(
         )
         .debug_selector(|| "env-devices-empty".to_owned());
         if !failed {
-            return empty.into_any_element();
+            return empty;
         }
         content = content.child(components::card().child(empty));
     } else {
@@ -146,7 +142,7 @@ pub(super) fn render_paired_devices(
             .map(|(idx, device)| render_device(idx, device, bump).into_any_element());
         content = content.child(rows_card(rows).debug_selector(|| "env-devices-list".to_owned()));
     }
-    page_scroll("env-paired-scroll", COLUMN_W, content).into_any_element()
+    content
 }
 
 fn render_device(idx: usize, device: &v1::Device, bump: f32) -> Div {

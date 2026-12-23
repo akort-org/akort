@@ -1,5 +1,6 @@
-//! Default route, handoff behaviour and model approval policies.
+//! The open thread's route, handoff behaviour and model approval policies.
 
+pub(in crate::views) use super::approval_rule::open_rule;
 use super::approval_rule::{
     edit_listed_rule, edit_rule_values, load_typed_rule, model_key_input, model_role_input,
     rule_editor, save_rule,
@@ -10,27 +11,31 @@ use super::widgets::{
 use super::*;
 use crate::components::Tone;
 
-pub(super) fn render_approvals_tab(
+pub(in crate::views) fn render_approvals(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
+    let thread_route = session.active_mission().map(|mission| {
+        value_row(
+            format!("{} runs on", mission.title.trim()),
+            active_thread_route(session),
+            bump,
+        )
+    });
     let route_card = rows_card(
-        [
-            value_row(
-                "New threads start on",
-                active_default_route_summary(session),
-                bump,
-            ),
-            value_row("Switching provider", "Hands over a summary", bump),
-            value_row("Switching account", "Keeps the full conversation", bump),
-            value_row("Switches happen", "After the current turn", bump),
-        ]
-        .map(IntoElement::into_any_element),
+        thread_route
+            .into_iter()
+            .chain([
+                value_row("Switching provider", "Hands over a summary", bump),
+                value_row("Switching account", "Keeps the full conversation", bump),
+                value_row("Switches happen", "After the current turn", bump),
+            ])
+            .map(IntoElement::into_any_element),
     );
     col()
         .gap(px(24.0))
-        .child(section("DEFAULT ROUTE AND HANDOFF", route_card))
+        .child(section("ROUTE AND HANDOFF", route_card))
         .child(section(
             "MODEL APPROVALS",
             col()

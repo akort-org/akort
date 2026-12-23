@@ -21,7 +21,7 @@ pub use layout::{
 };
 pub use session::{
     AgentRouteView, CoordinationAccountState, DesktopSession, HandoffContextMode, HandoffTiming,
-    PanelTab, RemoteConnectMode, SettingsTab, StagedHandoff, ToastItem, ToastKind, ToastUndoAction,
+    PanelTab, SettingsAnchor, SettingsPage, StagedHandoff, ToastItem, ToastKind, ToastUndoAction,
     VIEW_STEMS, WindowKey,
 };
 pub use text_input::{TextInput, TextInputConfig, TextInputEvent};

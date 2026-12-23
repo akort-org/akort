@@ -52,7 +52,6 @@ impl DesktopSession {
         self.clear_main_window_context_menu();
         self.set_new_thread_popover_open(false);
         self.new_thread_initial_project_id = None;
-        self.clear_project_settings_state(cx);
         self.account_popover_open = false;
         self.command_palette_open = false;
         self.command_palette_query.clear();

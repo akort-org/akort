@@ -2,7 +2,7 @@
 
 use gpui::Context;
 
-use super::{DesktopSession, ManagementView, PanelTab, SettingsTab};
+use super::{DesktopSession, ManagementView, PanelTab};
 use crate::v1;
 
 #[cfg(test)]
@@ -39,7 +39,6 @@ impl DesktopSession {
         self.account_popover_open = false;
         self.set_new_thread_popover_open(false);
         self.new_thread_initial_project_id = None;
-        self.clear_project_settings_state(cx);
         self.route_picker_open = false;
         self.route_picker_target_agent = None;
         self.command_palette_open = false;
@@ -94,12 +93,6 @@ impl DesktopSession {
             "w2-thread-focus" => {
                 self.dev_mode = false;
                 self.panel_collapsed = true;
-                return (PanelTab::Tree, None);
-            }
-            "w2-settings" => {
-                self.dev_mode = false;
-                self.settings_tab = SettingsTab::General;
-                self.settings_open = true;
                 return (PanelTab::Tree, None);
             }
             "w2-inspector" => {

@@ -69,6 +69,7 @@ fn thread(app: &ScaleApp) -> ThreadHeader {
     match header(app, &OpenRequests::default()).content {
         HeaderContent::Thread(thread) => *thread,
         HeaderContent::Page(page) => panic!("{} is open", page.title),
+        HeaderContent::Settings(header) => panic!("{:?} is open", header.crumbs),
     }
 }
 

@@ -11,7 +11,9 @@ use akort_gpui::layout::{
     LayoutMode, LayoutRects, PORTRAIT_SPLIT_MAX, PORTRAIT_SPLIT_MIN, PORTRAIT_TOP_FRACTION, Rect,
     compute_layout, compute_layout_with_split, portrait_fraction_from_pointer_y,
 };
-use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, SettingsTab};
+use akort_gpui::session::{
+    DesktopSession, ManagementView, OnboardingStep, SettingsAnchor, SettingsPage,
+};
 use akort_gpui::theme;
 use akort_gpui::v1;
 use akort_gpui::views::onboarding::reset_onboarding_ui_state;
@@ -591,7 +593,8 @@ fn footer_update_pill_reflects_live_phases_and_navigates_to_updates_settings(
     vcx.run_until_parked();
     session.read_with(&vcx, |s, _| {
         assert!(s.settings_open);
-        assert_eq!(s.settings_tab, SettingsTab::General);
+        assert_eq!(s.settings_page, SettingsPage::App);
+        assert_eq!(s.settings_anchor, Some(SettingsAnchor::Section("updates")));
         assert_eq!(s.active_management, None);
     });
 }

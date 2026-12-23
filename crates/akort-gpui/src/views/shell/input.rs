@@ -14,6 +14,7 @@ use crate::views::shortcuts::{
 use crate::views::{agent_chat, details, overlays};
 
 use super::chrome::panel_toggle_available;
+use super::settings_rail::focus_search;
 use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for};
 
 impl RootView {
@@ -153,8 +154,7 @@ impl RootView {
             }
         });
         self.session.update(cx, |s, cx| {
-            s.open_management(None, cx);
-            s.set_settings_open(true, cx);
+            s.reopen_settings(cx);
         });
     }
 
@@ -311,6 +311,40 @@ impl RootView {
         cx.notify();
     }
 
+    /// A plain slash, also where the layout needs Shift for it, that no field or overlay is taking.
+    fn is_settings_search_key(
+        &self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        let slash = ks.key == "/" || ks.key_char.as_deref() == Some("/");
+        let session = self.session.read(cx);
+        slash
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && session.settings_open
+            && !session.main_window_overlay_open()
+            && !crate::text_input::is_any_text_input_focused(window, cx)
+    }
+
+    /// Brings the field on screen first: it lives in the drawer in portrait and is hidden in a folded rail.
+    fn open_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
+        let portrait =
+            mode_for(f32::from(viewport.width), f32::from(viewport.height)) == LayoutMode::Portrait;
+        self.session.update(cx, |session, cx| {
+            if portrait {
+                session.set_drawer_open(true, cx);
+            } else if session.sidebar_collapsed {
+                session.toggle_sidebar(cx);
+            }
+        });
+        focus_search(window, cx);
+    }
+
     pub(super) fn handle_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -341,6 +375,11 @@ impl RootView {
             && !self.session.read(cx).main_window_overlay_open()
         {
             self.cycle_region(ks.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.is_settings_search_key(event, window, cx) {
+            self.open_settings_search(window, cx);
             cx.stop_propagation();
             return;
         }

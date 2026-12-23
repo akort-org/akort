@@ -51,22 +51,6 @@ pub enum DetailsSubView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RoutingTab {
-    Registry,
-    Matrix,
-    Pools,
-    Roles,
-    Usage,
-    Mcp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EnvTab {
-    Machines,
-    Connect,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OnboardingStep {
     Connect,
     Project,
@@ -127,24 +111,14 @@ pub enum WorkspaceImportOp {
     },
 }
 
-/// Management surfaces replace Coordinator + panel with a master list and detail.
+/// Full pages outside Settings that replace Coordinator + panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ManagementView {
     Home,
-    Routing(RoutingTab),
-    Environments(EnvTab),
+    Usage,
     Onboarding(OnboardingStep),
     Docs,
     Schedules,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SettingsTab {
-    #[default]
-    General,
-    Remote,
-    Routing,
-    Keyboard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,14 +142,6 @@ impl Default for CoordinationAccountState {
             sync_error: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum RemoteConnectMode {
-    #[default]
-    TailscalePairing,
-    CoordinationServer,
-    DirectPublicIp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

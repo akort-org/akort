@@ -8,8 +8,8 @@ use akort_client::shadow::atlas::{AGENT_MAP_VIEW, PR_248};
 use gpui::AppContext as _;
 
 use crate::session::{
-    DesktopSession, EnvTab, HandoffContextMode, HandoffTiming, ManagementView, PanelTab,
-    RemoteConnectMode, StagedHandoff, ToastKind, bootstrap_store,
+    DesktopSession, HandoffContextMode, HandoffTiming, PanelTab, SettingsPage, StagedHandoff,
+    ToastKind, bootstrap_store,
 };
 use crate::v1;
 
@@ -72,11 +72,8 @@ fn wave2_view_stems_toasts_and_staged_handoff_lifecycle(cx: &mut gpui::TestAppCo
         assert!(s.account_popover_open);
 
         s.apply_initial_view("w2-environments-3mode").unwrap();
-        assert_eq!(
-            s.active_management,
-            Some(ManagementView::Environments(EnvTab::Connect))
-        );
-        assert_eq!(s.remote_connect_mode, RemoteConnectMode::TailscalePairing);
+        assert!(s.settings_open && s.active_management.is_none());
+        assert_eq!(s.settings_page, SettingsPage::Machines);
 
         s.apply_initial_view("w2-portrait").unwrap();
         assert!((s.portrait_fraction - 0.45).abs() < f32::EPSILON);

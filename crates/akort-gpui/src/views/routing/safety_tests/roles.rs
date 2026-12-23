@@ -25,7 +25,7 @@ fn revision(h: &Harness) -> Option<u64> {
 fn role_rules_stay_unsaved_until_the_host_accepts_them(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
-    show(&mut h, RoutingTab::Roles);
+    show(&mut h, SettingsPage::Models);
     let before = role_draft(&h, |d| d.on_macro_quota);
     h.click("trig-macro");
     h.click("chain-save");
@@ -60,7 +60,7 @@ fn role_rules_stay_unsaved_until_the_host_accepts_them(cx: &mut TestAppContext) 
 fn a_refused_role_save_keeps_the_draft_and_shows_why(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
-    show(&mut h, RoutingTab::Roles);
+    show(&mut h, SettingsPage::Models);
     h.click("trig-macro");
     h.click("chain-save");
     h.drive();
@@ -112,7 +112,7 @@ fn a_refused_role_save_keeps_the_draft_and_shows_why(cx: &mut TestAppContext) {
 fn an_unanswered_role_save_keeps_the_draft(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
-    show(&mut h, RoutingTab::Roles);
+    show(&mut h, SettingsPage::Models);
     h.click("trig-macro");
     let wanted = role_draft(&h, |d| d.on_macro_quota);
     h.break_host();
@@ -175,7 +175,7 @@ fn role_rules_that_appear_while_editing_are_not_overwritten(cx: &mut TestAppCont
     let mut h = Harness::open(cx, true);
     let session_id = h.session.entity_id();
     let role = "implementer".to_owned();
-    show(&mut h, RoutingTab::Roles);
+    show(&mut h, SettingsPage::Models);
     let saves = h.sent("set_fallback_policy");
     let was_on = {
         let mut st = ui_state().lock();

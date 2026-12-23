@@ -1,70 +1,26 @@
 //! Accounts of one provider: quota, lifecycle, sign-in sources and pinned agents.
 
 use super::*;
-
-/// First-time setup: the user picks a provider, so nothing is preselected for them.
-fn render_first_account(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let snapshot = &session.snapshot;
-    let choices = account_setup::setup_choices(snapshot)
-        .into_iter()
-        .map(|choice| {
-            let selector = format!("first-account-{}", choice.provider);
-            components::secondary_button(
-                SharedString::from(selector.clone()),
-                providers::provider_label(snapshot, choice.provider),
-            )
-            .debug_selector(move || selector)
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                add_source::open_form(s, choice, cx);
-            }))
-        });
-    let choices = row()
-        .flex_wrap()
-        .justify_center()
-        .gap(px(8.0))
-        .mt(px(8.0))
-        .children(choices);
-    let mut empty = components::empty_state(
-        "user-round",
-        "Add your first account",
-        "Pick a provider to connect an account for. You can add others later.",
-    )
-    .child(choices);
-    if !snapshot.harnesses.is_empty() {
-        empty = empty.child(
-            components::ghost_button("pools-open-registry", "See all providers")
-                .debug_selector(|| "pools-open-registry".to_owned())
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| providers::open_registry(s, cx))),
-        );
-    }
-    col()
-        .flex_1()
-        .children(sources::render_login_state(bump, cx))
-        .child(empty)
-        .into_any_element()
-}
+use crate::session::SettingsAnchor;
+use crate::views::settings::parts::{anchor_target, page_title};
 
 pub(super) fn render_pools(
     session: &DesktopSession,
+    target: &account_setup::AccountTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let session_id = cx.entity_id();
-    let force_target = ui_state().lock().force_migrate_target.clone();
+) -> Div {
+    let harness = &target.harness;
+    let force_target = ui_state()
+        .lock()
+        .force_migrate_target
+        .clone()
+        .filter(|(owner, ..)| providers::same_provider(owner, harness));
     let snapshot = &session.snapshot;
-    let Some(target) = account_setup::page_target(snapshot, session_id) else {
-        return render_first_account(session, bump, cx);
-    };
-    let panel_open = add_source::is_open(session_id);
-    let harness = target.harness.clone();
     let mut accounts: Vec<&v1::Account> = snapshot
         .accounts
         .values()
-        .filter(|a| providers::same_provider(&a.harness_key, &harness))
+        .filter(|a| providers::same_provider(&a.harness_key, harness))
         .collect();
     accounts.sort_by(|a, b| {
         account_rank(&a.label)
@@ -75,37 +31,30 @@ pub(super) fn render_pools(
     let now_unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let mut content = col().gap(px(16.0)).child(render_header(
+    let accounts_card = render_accounts_card(session, target, &accounts, bump, cx);
+    let sources_card = sources::render_sources_card(
         session,
-        &target,
-        accounts.len(),
-        panel_open,
-        force_target.is_some(),
+        &normalize_account_harness(harness),
+        now_unix_secs,
         bump,
         cx,
-    ));
-    if let Some(strip) = sources::render_login_state(bump, cx) {
-        content = content.child(strip);
-    }
-    if let Some(binding) = target.binding.filter(|_| panel_open) {
-        content = content.child(add_source::render_add_source_panel(
-            session, binding, bump, cx,
-        ));
-    }
-    if let Some(target) = force_target {
-        content = content.child(render_force_confirm(target, bump, cx));
-    }
-    content = content
-        .child(render_accounts_card(session, &target, &accounts, bump, cx))
-        .child(sources::render_sources_card(
+    );
+    let sources_card = anchor_target(session, &SettingsAnchor::SignInOrder, sources_card, cx);
+    col()
+        .gap(px(16.0))
+        .child(render_header(
             session,
-            &normalize_account_harness(&harness),
-            now_unix_secs,
+            target,
+            accounts.len(),
+            force_target.is_some(),
             bump,
             cx,
         ))
-        .child(pins::render_pins(session, &harness, &accounts, bump, cx));
-    page_scroll("pools-detail-scroll", frame::PAGE_W, content).into_any_element()
+        .children(sources::render_login_state(bump, cx))
+        .children(force_target.map(|target| render_force_confirm(target, bump, cx)))
+        .child(accounts_card)
+        .child(sources_card)
+        .child(pins::render_pins(session, harness, &accounts, bump, cx))
 }
 
 fn account_rank(label: &str) -> usize {
@@ -119,7 +68,6 @@ fn render_header(
     session: &DesktopSession,
     target: &account_setup::AccountTarget,
     account_count: usize,
-    panel_open: bool,
     confirm_open: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -143,19 +91,13 @@ fn render_header(
                         }))
                 }
             };
-            let add = if panel_open {
-                components::secondary_button("pools-add-source", "Close form")
-            } else if confirm_open {
+            let add = if confirm_open {
                 components::secondary_button("pools-add-source", "Add account")
             } else {
                 components::primary_button("pools-add-source", "Add account")
             }
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                if panel_open {
-                    add_source::close_form(cx);
-                } else {
-                    add_source::open_form(s, binding, cx);
-                }
+                accounts::open_add_account(s, Some(binding.provider), cx);
             }));
             (sign_in, add)
         }
@@ -178,23 +120,15 @@ fn render_header(
         1 => "1 account".to_owned(),
         n => format!("{n} accounts"),
     };
-    row()
-        .justify_between()
-        .gap(px(16.0))
-        .child(
-            col()
-                .flex_1()
-                .gap(px(3.0))
-                .child(components::heading(theme::size::HEADING + bump, label).truncate())
-                .child(components::metadata(
-                    theme::size::CHROME_SMALL + bump,
-                    count,
-                )),
-        )
-        .child(row().flex_none().gap(px(8.0)).child(sign_in).child(add))
+    let actions = row()
+        .gap(px(8.0))
+        .child(sign_in)
+        .child(add)
+        .into_any_element();
+    page_title(label, Some(count.into()), Some(actions), bump)
 }
 
-fn unsupported_reason(label: &str) -> String {
+pub(super) fn unsupported_reason(label: &str) -> String {
     format!("Accounts for {label} cannot be added from Akort")
 }
 
@@ -220,7 +154,12 @@ fn render_accounts_card(
     }
     let mut rows: Vec<AnyElement> = accounts
         .iter()
-        .map(|account| pool_account::render_account(session, account, bump, cx).into_any_element())
+        .map(|account| {
+            let id = account.r#ref.as_ref().map_or("", |r| r.id.as_str());
+            let row = pool_account::render_account(session, account, bump, cx);
+            anchor_target(session, &SettingsAnchor::Account(id.to_owned()), row, cx)
+                .into_any_element()
+        })
         .collect();
     if session.is_shadow() {
         rows.push(render_handoff_preference(bump, cx).into_any_element());

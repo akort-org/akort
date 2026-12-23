@@ -89,15 +89,12 @@ fn closed_overlays_ignore_the_store(cx: &mut TestAppContext) {
 #[gpui::test]
 fn every_open_overlay_follows_the_store(cx: &mut TestAppContext) {
     type Show = fn(&mut DesktopSession, &mut gpui::Context<DesktopSession>);
-    let layers: [(&str, Show); 9] = [
+    let layers: [(&str, Show); 8] = [
         ("import", |s, _| s.import_modal_open = true),
         ("palette", |s, _| s.command_palette_open = true),
         ("route picker", |s, _| s.route_picker_open = true),
         ("new thread", |s, _| s.new_thread_popover_open = true),
         ("account", |s, _| s.account_popover_open = true),
-        ("project settings", |s, _| {
-            s.project_settings_project_id = Some("proj-000".to_owned());
-        }),
         ("toast", |s, cx| {
             s.push_error_toast("Something failed", None, cx);
         }),

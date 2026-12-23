@@ -1,4 +1,4 @@
-//! Which provider Accounts shows, and the provider an open account form is bound to.
+//! Which providers take accounts, and the provider an account form is bound to.
 
 use akort_proto::ACCOUNT_PROVIDERS;
 
@@ -50,6 +50,15 @@ pub(super) fn provider_title(harness_key: &str) -> Option<&'static str> {
     })
 }
 
+impl AccountTarget {
+    pub(super) fn of(snapshot: &StoreSnapshot, harness_key: &str) -> Self {
+        Self {
+            harness: harness_key.to_owned(),
+            binding: ProviderBinding::new(snapshot, harness_key),
+        }
+    }
+}
+
 impl ProviderBinding {
     pub(super) fn new(snapshot: &StoreSnapshot, harness_key: &str) -> Option<Self> {
         let provider = supported_provider(harness_key)?;
@@ -57,14 +66,6 @@ impl ProviderBinding {
             provider,
             registered: registry_row(snapshot, provider).is_some(),
         })
-    }
-
-    pub(super) fn target(self, snapshot: &StoreSnapshot) -> AccountTarget {
-        AccountTarget {
-            harness: registry_row(snapshot, self.provider)
-                .map_or_else(|| self.provider.to_owned(), |h| h.harness_key.clone()),
-            binding: Some(self),
-        }
     }
 
     /// Why nothing can be sent for this provider right now.
@@ -109,23 +110,7 @@ pub(super) fn resolve_account_target(
             .next()?
             .key
     };
-    Some(AccountTarget {
-        binding: ProviderBinding::new(snapshot, &harness),
-        harness,
-    })
-}
-
-/// What Accounts shows: the open form's own provider, whatever the snapshot says since.
-pub(super) fn page_target(snapshot: &StoreSnapshot, session_id: EntityId) -> Option<AccountTarget> {
-    let st = ui_state().lock();
-    match st
-        .add_source_forms
-        .get(&session_id)
-        .and_then(AddSourceForm::open_binding)
-    {
-        Some(binding) => Some(binding.target(snapshot)),
-        None => resolve_account_target(snapshot, &st.selected_harness),
-    }
+    Some(AccountTarget::of(snapshot, &harness))
 }
 
 /// Registered providers that take accounts; with none, every one the host supports without a row.
@@ -198,18 +183,12 @@ pub(super) fn next_source_priority(snapshot: &StoreSnapshot, provider: &str) -> 
         .map_or(0, |p| p.saturating_add(1))
 }
 
-/// Shows `harness` on Accounts; a form bound to another provider closes and keeps its draft.
-pub(super) fn select_provider(harness: &str, cx: &mut Context<DesktopSession>) {
-    let session_id = cx.entity_id();
+/// Records the provider on screen; what was open for another one closes.
+pub(super) fn show_provider(harness: &str) {
     let mut st = ui_state().lock();
-    st.selected_harness = harness.to_owned();
-    st.pools_show_all_pins = false;
-    st.force_migrate_target = None;
-    if let Some(form) = st.add_source_forms.get_mut(&session_id)
-        && form.open_binding().map(|bound| bound.provider) != supported_provider(harness)
-    {
-        form.close();
+    if st.selected_harness != harness {
+        st.selected_harness = harness.to_owned();
+        st.pools_show_all_pins = false;
+        st.force_migrate_target = None;
     }
-    drop(st);
-    cx.notify();
 }

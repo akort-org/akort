@@ -67,16 +67,17 @@ pub fn is_primary_mod(mods: &Modifiers) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DismissTarget {
+    SettingsSearch,
     ContextMenu,
     AccountPopover,
     NewThreadPopover,
-    ProjectSettings,
     RoutePicker,
     CommandPalette,
     ImportModal,
     ShellDropdown,
     RecoveryDrawer,
     QueueEditor,
+    SettingsMenu,
     SidebarDrawer,
     Settings,
     ManagementView,
@@ -93,7 +94,6 @@ impl DismissTarget {
             Self::ContextMenu
                 | Self::AccountPopover
                 | Self::NewThreadPopover
-                | Self::ProjectSettings
                 | Self::RoutePicker
                 | Self::CommandPalette
                 | Self::ImportModal
@@ -103,16 +103,17 @@ impl DismissTarget {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DismissState {
+    pub settings_search_active: bool,
     pub context_menu_open: bool,
     pub account_popover_open: bool,
     pub new_thread_popover_open: bool,
-    pub project_settings_open: bool,
     pub route_picker_open: bool,
     pub command_palette_open: bool,
     pub import_modal_open: bool,
     pub shell_dropdown_open: bool,
     pub recovery_drawer_open: bool,
     pub queue_editor_open: bool,
+    pub settings_menu_open: bool,
     pub drawer_open: bool,
     pub inline_agent_open: bool,
     pub focused_subtree_active: bool,
@@ -121,16 +122,16 @@ pub struct DismissState {
     pub management_open: bool,
 }
 
-/// Overlays first, then the visible page, then the state of the thread underneath.
+/// A settings search first, then overlays, the visible page and the state of the thread underneath.
 pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
-    if state.context_menu_open {
+    if state.settings_search_active {
+        Some(DismissTarget::SettingsSearch)
+    } else if state.context_menu_open {
         Some(DismissTarget::ContextMenu)
     } else if state.account_popover_open {
         Some(DismissTarget::AccountPopover)
     } else if state.new_thread_popover_open {
         Some(DismissTarget::NewThreadPopover)
-    } else if state.project_settings_open {
-        Some(DismissTarget::ProjectSettings)
     } else if state.route_picker_open {
         Some(DismissTarget::RoutePicker)
     } else if state.command_palette_open {
@@ -143,6 +144,8 @@ pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
         Some(DismissTarget::RecoveryDrawer)
     } else if state.queue_editor_open {
         Some(DismissTarget::QueueEditor)
+    } else if state.settings_menu_open {
+        Some(DismissTarget::SettingsMenu)
     } else if state.drawer_open {
         Some(DismissTarget::SidebarDrawer)
     } else if state.settings_open {
@@ -280,18 +283,19 @@ mod tests {
     }
 
     #[test]
-    fn escape_precedence_unwinds_all_sixteen_layers_in_order() {
+    fn escape_precedence_unwinds_all_seventeen_layers_in_order() {
         let mut state = DismissState {
+            settings_search_active: true,
             context_menu_open: true,
             account_popover_open: true,
             new_thread_popover_open: true,
-            project_settings_open: true,
             route_picker_open: true,
             command_palette_open: true,
             import_modal_open: true,
             shell_dropdown_open: true,
             recovery_drawer_open: true,
             queue_editor_open: true,
+            settings_menu_open: true,
             drawer_open: true,
             inline_agent_open: true,
             focused_subtree_active: true,
@@ -304,10 +308,11 @@ mod tests {
         while let Some(target) = resolve_dismiss_state(&state) {
             unwound.push(target);
             match target {
+                DismissTarget::SettingsSearch => state.settings_search_active = false,
+                DismissTarget::SettingsMenu => state.settings_menu_open = false,
                 DismissTarget::ContextMenu => state.context_menu_open = false,
                 DismissTarget::AccountPopover => state.account_popover_open = false,
                 DismissTarget::NewThreadPopover => state.new_thread_popover_open = false,
-                DismissTarget::ProjectSettings => state.project_settings_open = false,
                 DismissTarget::RoutePicker => state.route_picker_open = false,
                 DismissTarget::CommandPalette => state.command_palette_open = false,
                 DismissTarget::ImportModal => state.import_modal_open = false,
@@ -326,16 +331,17 @@ mod tests {
         assert_eq!(
             unwound,
             vec![
+                DismissTarget::SettingsSearch,
                 DismissTarget::ContextMenu,
                 DismissTarget::AccountPopover,
                 DismissTarget::NewThreadPopover,
-                DismissTarget::ProjectSettings,
                 DismissTarget::RoutePicker,
                 DismissTarget::CommandPalette,
                 DismissTarget::ImportModal,
                 DismissTarget::ShellDropdown,
                 DismissTarget::RecoveryDrawer,
                 DismissTarget::QueueEditor,
+                DismissTarget::SettingsMenu,
                 DismissTarget::SidebarDrawer,
                 DismissTarget::Settings,
                 DismissTarget::ManagementView,

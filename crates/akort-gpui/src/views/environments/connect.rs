@@ -2,24 +2,22 @@
 
 use super::*;
 use crate::components::Tone;
-use crate::views::settings::nav::{content_width, open_settings_tab};
 use crate::views::settings::widgets::{field, list_row, notice, switch, title_block};
 
-const COLUMN_W: f32 = 1040.0;
 const TWO_COLUMN_MIN: f32 = 720.0;
 
 pub(super) fn render_connect_panel(
     session: &DesktopSession,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
     let bump = layout.type_bump;
     let columns = if content_width(layout) >= TWO_COLUMN_MIN {
         2
     } else {
         1
     };
-    let content = col()
+    col()
         .gap(px(16.0))
         .child(title_block(
             "Connect a machine",
@@ -34,8 +32,7 @@ pub(super) fn render_connect_panel(
                 .child(render_tailscale(session, bump, cx))
                 .child(render_sync(session, bump, cx)),
         )
-        .child(render_direct(session, bump, cx));
-    page_scroll("env-connect-scroll", COLUMN_W, content).into_any_element()
+        .child(render_direct(bump, cx))
 }
 
 fn method_header(
@@ -145,34 +142,16 @@ fn render_sync(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSess
         );
     }
     if !coord.enabled || !coord.signed_in {
-        let (id, copy, label) = if coord.enabled {
-            (
-                "env-coord-signin",
-                "Sync is on. Sign in to see your machines.",
-                "Sign in",
-            )
+        let copy = if coord.enabled {
+            "Sync is on. Sign in above to see your machines."
         } else {
-            (
-                "env-coord-enable",
-                "Sync is off, so everything stays on this machine.",
-                "Set up sync",
-            )
+            "Sync is off, so everything stays on this machine."
         };
-        return card
-            .child(components::text(
-                theme::size::CHROME_SMALL + bump,
-                theme::BODY,
-                copy,
-            ))
-            .child(
-                row().child(
-                    components::secondary_button(id, label)
-                        .debug_selector(move || id.to_owned())
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            open_settings_tab(s, SettingsTab::Remote, cx);
-                        })),
-                ),
-            );
+        return card.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::BODY,
+            copy,
+        ));
     }
     let envs = live_environments(session, "");
     let mut list = col().gap(px(2.0)).child(components::metadata(
@@ -201,16 +180,16 @@ fn render_sync(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSess
                 env_summary(session, env),
             ))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                machines::open_machine(s, &env_id, cx);
+                s.open_settings(SettingsPage::Machine(env_id.clone()), cx);
             })),
         );
     }
     card.child(list)
 }
 
-fn render_direct(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let expanded = session.remote_connect_mode == RemoteConnectMode::DirectPublicIp;
+fn render_direct(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let st = ui_state(cx);
+    let expanded = st.direct_open;
     let (tls, firewall) = (st.direct_tls_verified, st.direct_firewall_configured);
     let toggle = row()
         .id("env-direct-ip-disclosure")
@@ -240,11 +219,9 @@ fn render_direct(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSe
             Tone::Warn.fg(),
             Tone::Warn.fill(),
         ))
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            s.remote_connect_mode = match s.remote_connect_mode {
-                RemoteConnectMode::DirectPublicIp => RemoteConnectMode::default(),
-                _ => RemoteConnectMode::DirectPublicIp,
-            };
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            let st = ui_state(cx);
+            st.direct_open = !st.direct_open;
             cx.notify();
         }));
     let card = components::card().child(toggle);

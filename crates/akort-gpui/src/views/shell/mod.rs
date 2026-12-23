@@ -11,6 +11,8 @@ mod page_header;
 mod rail;
 mod regions;
 mod root;
+mod settings_header;
+mod settings_rail;
 mod status;
 mod thread_header;
 
@@ -19,7 +21,9 @@ use std::collections::HashSet;
 use gpui::{AnyElement, Context, Entity, FocusHandle, Subscription, Task};
 
 use crate::layout::{LayoutRects, compute_layout_full};
-use crate::session::{DesktopSession, ManagementView, OnboardingStep, SettingsTab};
+use crate::session::{
+    DesktopSession, ManagementView, OnboardingStep, SettingsAnchor, SettingsPage,
+};
 use crate::views::shortcuts::DismissTarget;
 
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
@@ -63,9 +67,7 @@ impl ShellRegion {
 }
 
 pub fn open_update_settings(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
-    session.open_management(None, cx);
-    session.set_settings_tab(SettingsTab::General, cx);
-    session.set_settings_open(true, cx);
+    session.open_settings_at(SettingsPage::App, SettingsAnchor::Section("updates"), cx);
     session.refresh_update_status(cx);
 }
 

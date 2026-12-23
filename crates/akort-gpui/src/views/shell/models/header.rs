@@ -12,6 +12,7 @@ use crate::theme::AgentState;
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::views::shell::page_header::PageHeader;
+use crate::views::shell::settings_header::SettingsHeader;
 use crate::views::sidebar::{project_label_from_id, thread_state};
 
 #[derive(Clone, PartialEq)]
@@ -26,6 +27,7 @@ pub(crate) struct HeaderModel {
 pub(crate) enum HeaderContent {
     /// A page that replaces the chat and the Control Panel.
     Page(PageHeader),
+    Settings(SettingsHeader),
     Thread(Box<ThreadHeader>),
 }
 
@@ -177,6 +179,7 @@ impl HeaderModel {
     pub(crate) fn of(session: &DesktopSession, requests: &OpenRequests, cx: &App) -> Self {
         let content = match PageHeader::for_session(session) {
             Some(page) => HeaderContent::Page(page),
+            None if session.settings_open => HeaderContent::Settings(SettingsHeader::of(session)),
             None => HeaderContent::Thread(Box::new(ThreadHeader::of(session, requests, cx))),
         };
         Self {

@@ -11,25 +11,17 @@ use home_support::*;
 
 type Open = fn(&mut DesktopSession, &mut Context<DesktopSession>);
 
-fn first_project(session: &DesktopSession) -> String {
-    let projects = session.all_projects();
-    projects[0].r#ref.as_ref().expect("project ref").id.clone()
-}
-
 #[gpui::test]
 fn every_overlay_takes_the_keyboard_from_home_and_gives_it_back(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_home(cx, true, |_| {});
     vcx.simulate_input("Ship it");
-    let overlays: [(&str, bool, Open); 7] = [
+    let overlays: [(&str, bool, Open); 6] = [
         ("import", true, |s, cx| s.open_import_modal(cx)),
         ("palette", false, |s, cx| s.toggle_command_palette(cx)),
         ("new thread", false, |s, cx| s.open_new_thread_popover(cx)),
         ("account", true, |s, cx| s.toggle_account_popover(cx)),
         ("route picker", false, |s, cx| {
             s.open_route_picker_for(None, cx);
-        }),
-        ("project settings", true, |s, cx| {
-            s.open_project_settings(first_project(s), cx);
         }),
         ("agent menu", false, |s, cx| {
             s.open_context_menu(AGENT_CLIENT.to_owned(), (100.0, 100.0), cx);
@@ -120,7 +112,7 @@ fn escape_closes_the_page_and_leaves_the_thread_as_it_was(cx: &mut TestAppContex
     let (session, mut vcx) = open_home(cx, true, |_| {});
     let pages: [Open; 3] = [
         |s, cx| s.open_home(cx),
-        |s, cx| s.set_settings_open(true, cx),
+        |s, cx| s.reopen_settings(cx),
         |s, cx| s.open_management(Some(ManagementView::Docs), cx),
     ];
     for open in pages {

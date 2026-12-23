@@ -2,7 +2,7 @@ mod approvals_support;
 
 use akort_client::shadow::atlas::{AGENT_MAP_VIEW, MISSION_LIVE};
 use akort_client::{ScenarioInput, StoreSnapshot};
-use akort_gpui::session::{PanelTab, SettingsTab};
+use akort_gpui::session::{PanelTab, SettingsPage};
 use akort_gpui::v1;
 use akort_gpui::v1 as gpui_v1;
 use akort_gpui::views::needs_you::{
@@ -417,7 +417,7 @@ fn shadow_model_approval_deny_surfaces_standard_fallback_reverse_state(cx: &mut 
 }
 
 #[gpui::test]
-fn browser_origin_card_binding_reverse_state_and_settings_tabs_render(cx: &mut TestAppContext) {
+fn browser_origin_card_binding_reverse_state_and_settings_pages_render(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
     let binding = tab_binding("bind-1", "https://maps.example");
     let request = owner_request(
@@ -471,21 +471,26 @@ fn browser_origin_card_binding_reverse_state_and_settings_tabs_render(cx: &mut T
         );
     });
 
-    h.session.update(&mut h.vcx, |s, cx| {
-        s.set_settings_open(true, cx);
-        s.set_settings_tab(SettingsTab::General, cx);
-    });
-    h.vcx.run_until_parked();
-    for tab in [
-        SettingsTab::General,
-        SettingsTab::Remote,
-        SettingsTab::Routing,
-        SettingsTab::Keyboard,
+    let codex = || "codex".to_owned();
+    for page in [
+        SettingsPage::Accounts,
+        SettingsPage::Provider(codex()),
+        SettingsPage::AddAccount(None),
+        SettingsPage::AddAccount(Some(codex())),
+        SettingsPage::CompareProviders,
+        SettingsPage::OtherProviders,
+        SettingsPage::Models,
+        SettingsPage::App,
+        SettingsPage::Keyboard,
+        SettingsPage::Tools,
+        SettingsPage::Machines,
+        SettingsPage::Machine("env-gone".to_owned()),
+        SettingsPage::Project("proj-gone".to_owned()),
     ] {
-        h.session.update(&mut h.vcx, |s, cx| {
-            s.set_settings_tab(tab, cx);
-        });
+        h.session
+            .update(&mut h.vcx, |s, cx| s.open_settings(page.clone(), cx));
         h.vcx.run_until_parked();
+        assert!(h.vcx.debug_bounds("settings-scroll").is_some(), "{page:?}");
     }
 }
 

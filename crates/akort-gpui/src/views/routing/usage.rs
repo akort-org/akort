@@ -1,7 +1,7 @@
 //! Usage: scope switch, metric tiles and the token breakdown.
 
 use super::*;
-use crate::views::settings::nav::content_width;
+use crate::views::settings::page::usage_width;
 
 const FOUR_TILES_MIN: f32 = 880.0;
 const BAR_H: f32 = 10.0;
@@ -29,19 +29,19 @@ fn empty_scope(
     id: &'static str,
     title: &'static str,
     body: impl Into<SharedString>,
-) -> AnyElement {
+) -> Div {
     let empty = components::card()
         .id(id)
         .debug_selector(move || id.to_owned())
         .child(components::empty_state("user-round", title, body));
-    page_scroll("usage-scroll", frame::PAGE_W, content.child(empty)).into_any_element()
+    content.child(empty)
 }
 
-pub(super) fn render_usage(
+pub(in crate::views) fn render_usage(
     session: &DesktopSession,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
     let bump = layout.type_bump;
     let snapshot = &session.snapshot;
     let (scope, selected_harness, selected_account) = {
@@ -85,13 +85,13 @@ pub(super) fn render_usage(
         );
     }
 
-    let mut width = content_width(layout) - 40.0;
-    if matches!(scope, UsageScope::Account | UsageScope::Provider) {
-        width -= LIST_W;
-    }
-    let columns = if width >= FOUR_TILES_MIN { 4 } else { 2 };
+    let columns = if usage_width(layout) >= FOUR_TILES_MIN {
+        4
+    } else {
+        2
+    };
 
-    let content = if scope == UsageScope::Tree {
+    if scope == UsageScope::Tree {
         let (fingerprint, breakdown) = cached_roi_inputs(snapshot, &session.active_mission_id);
         ensure_roi_fetched(session, fingerprint, cx);
         let summary = snapshot.roi_summaries.get(&session.active_mission_id);
@@ -136,8 +136,7 @@ pub(super) fn render_usage(
                 bump,
             ))
             .child(usage_detail::render_efficiency_card(&eff, bump))
-    };
-    page_scroll("usage-scroll", frame::PAGE_W, content).into_any_element()
+    }
 }
 
 fn render_scopes(

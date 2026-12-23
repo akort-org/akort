@@ -3,7 +3,7 @@
 use gpui::{TestAppContext, WindowId};
 
 use super::*;
-use crate::session::{EnvTab, ManagementView, PanelTab, RoutingTab, SettingsTab};
+use crate::session::{ManagementView, PanelTab, SettingsPage};
 use crate::views::agent_chat::overlays::open_lightbox_for_window;
 use crate::views::scale_support::{coordinator_id, put_row, thread_id};
 
@@ -221,16 +221,14 @@ fn no_page_shows_an_old_transcript(cx: &mut TestAppContext) {
         ManagementView::Home,
         ManagementView::Docs,
         ManagementView::Schedules,
-        ManagementView::Routing(RoutingTab::Usage),
-        ManagementView::Environments(EnvTab::Machines),
+        ManagementView::Usage,
     ] {
         app.act(|session, cx| session.open_management(Some(view), cx));
         stream(&mut app, &format!("{view:?}"));
     }
     app.act(|session, cx| {
         session.open_management(None, cx);
-        session.set_settings_tab(SettingsTab::General, cx);
-        session.set_settings_open(true, cx);
+        session.open_settings(SettingsPage::App, cx);
     });
     stream(&mut app, "settings");
 }

@@ -14,8 +14,8 @@ use crate::views::shell::ShellUiState;
 use crate::views::shell::menus::render_shell_dropdowns;
 use crate::views::shell::models::header::MenuModel;
 use crate::views::{
-    agent_chat, details, docs, environments, grid, home, needs_you, onboarding, overlays, plan,
-    prs, routing, schedules, settings, tree,
+    agent_chat, details, docs, grid, home, needs_you, onboarding, overlays, plan, prs, schedules,
+    settings, tree,
 };
 
 pub(crate) struct Chat {
@@ -69,7 +69,7 @@ impl RegionBody for Panel {
                 onboarding::render_onboarding(session, &full, cx)
             }
             Page::Management(view) => render_management(view, session, layout, cx),
-            Page::Settings => settings::render_settings(session, layout, cx),
+            Page::Settings => settings::page::render_settings_page(session, layout, cx),
             Page::Inline(target) => {
                 #[cfg(test)]
                 crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Panel);
@@ -98,8 +98,7 @@ fn render_management(
 ) -> AnyElement {
     match view {
         ManagementView::Home => home::render_home(session, layout, cx),
-        ManagementView::Routing(_) => routing::render_routing(session, layout, cx),
-        ManagementView::Environments(_) => environments::render_environments(session, layout, cx),
+        ManagementView::Usage => settings::page::render_usage_page(session, layout, cx),
         ManagementView::Onboarding(_) => onboarding::render_onboarding(session, layout, cx),
         ManagementView::Docs => docs::render_docs(session, layout, cx),
         ManagementView::Schedules => schedules::render_schedules(session, layout, cx),
@@ -151,7 +150,6 @@ impl Overlays {
             || session.route_picker_open
             || session.new_thread_popover_open
             || session.account_popover_open
-            || session.project_settings_project_id.is_some()
             || !session.toasts.is_empty()
             || self
                 .shell_ui

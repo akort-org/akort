@@ -1,4 +1,4 @@
-//! Environments: 3-mode remote connect, sovereign machines and their real routes.
+//! Machines: where threads can run, how each machine is reached and which devices are paired.
 
 mod connect;
 mod detail;
@@ -15,13 +15,15 @@ use gpui::{
 };
 
 use crate::components;
-use crate::layout::{LayoutMode, LayoutRects};
-use crate::session::{DesktopSession, EnvTab, ManagementView, RemoteConnectMode, SettingsTab};
+use crate::layout::LayoutRects;
+use crate::session::{DesktopSession, SettingsAnchor, SettingsPage};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, Token};
 use crate::v1;
-use crate::views::settings::nav::{SettingsSection, settings_frame};
-use crate::views::settings::widgets::{col, page_scroll, row};
+use crate::views::settings::page::content_width;
+use crate::views::settings::parts::{anchor_target, page_title};
+use crate::views::settings::render_sync_card;
+use crate::views::settings::widgets::{col, row, section};
 
 const SEARCH_INPUT_KEY: &str = "env-machine-search";
 const TS_IP_INPUT_KEY: &str = "env-connect-ts-ip";
@@ -33,20 +35,10 @@ const HANDOFF_UNAVAILABLE: &str = "Moving a thread to another machine is not ava
 pub(in crate::views) const SYNC_UNAVAILABLE: &str =
     "Signing in to sync is not available in the app yet. Your workspace stays on this machine.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum MachinesSubTab {
-    #[default]
-    Machines,
-    PairedDevices,
-    Handoffs,
-}
-
 #[derive(Default)]
 struct EnvUiState {
-    sub_tab: MachinesSubTab,
-    selected_env: String,
     search_query: String,
-    portrait_picker_open: bool,
+    direct_open: bool,
     direct_tls_verified: bool,
     direct_firewall_configured: bool,
     ts_ip: String,
@@ -132,27 +124,6 @@ fn env_transport_label(session: &DesktopSession, env_id: &str) -> &'static str {
     } else {
         "Unconfigured"
     }
-}
-
-fn resolve_selected_environment<'a>(
-    session: &'a DesktopSession,
-    selected_env: &str,
-    envs: &[&'a v1::Environment],
-) -> Option<&'a v1::Environment> {
-    if !selected_env.is_empty()
-        && let Some(env) = session.snapshot.environments.get(selected_env)
-    {
-        return Some(env);
-    }
-    if !session.snapshot.environment_id.is_empty()
-        && let Some(env) = session
-            .snapshot
-            .environments
-            .get(&session.snapshot.environment_id)
-    {
-        return Some(env);
-    }
-    envs.first().copied()
 }
 
 fn format_proto_ts(seconds: i64, nanos: i32) -> String {
@@ -345,93 +316,40 @@ fn tailscale_fingerprint_copy(
     }
 }
 
-/// Machines, paired devices, handoffs and Connect inside the Settings frame.
-pub fn render_environments(
+pub(in crate::views) fn machine_name(session: &DesktopSession, env_id: &str) -> String {
+    let env = session.snapshot.environments.get(env_id);
+    env.map(|env| env.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Unknown machine")
+        .to_owned()
+}
+
+pub(in crate::views) fn render_machines(
     session: &DesktopSession,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let connect_open =
-        session.active_management == Some(ManagementView::Environments(EnvTab::Connect));
+) -> Div {
     let bump = layout.type_bump;
-    let sub_tab = ui_state(cx).sub_tab;
-    let shows_machine = !connect_open && sub_tab == MachinesSubTab::Machines;
-
-    let detail = if connect_open {
-        connect::render_connect_panel(session, layout, cx)
-    } else {
-        match sub_tab {
-            MachinesSubTab::Machines => detail::render_machine_detail(session, bump, cx),
-            MachinesSubTab::PairedDevices => devices::render_paired_devices(session, bump, cx),
-            MachinesSubTab::Handoffs => detail::render_handoffs(session),
-        }
-    };
-    let mut column = col().flex_1().h_full();
-    let mut body = div().flex().flex_row().flex_1().min_h_0().w_full();
-    if shows_machine && layout.mode == LayoutMode::Portrait {
-        column = column.child(machines::render_portrait_picker(session, bump, cx));
-    } else if shows_machine {
-        body = body.child(machines::render_machine_list(session, bump, cx));
-    }
-    let page = col()
-        .size_full()
-        .child(render_header(sub_tab, connect_open, cx))
-        .child(body.child(column.child(detail)));
-    settings_frame(SettingsSection::Environments, layout, page, cx)
+    let at = SettingsAnchor::Section;
+    let list = machines::render_machine_list(session, bump, cx);
+    let paired = devices::render_paired_devices(session, bump, cx);
+    let sync = section("SYNC", render_sync_card(session, bump, cx));
+    col()
+        .gap(px(24.0))
+        .child(page_title("Machines", None, None, bump))
+        .child(anchor_target(session, &at("machines"), list, cx))
+        .child(anchor_target(session, &at("devices"), paired, cx))
+        .child(sync)
+        .child(connect::render_connect_panel(session, layout, cx))
 }
 
-fn render_header(
-    sub_tab: MachinesSubTab,
-    connect_open: bool,
-    cx: &mut Context<DesktopSession>,
+pub(in crate::views) fn render_machine(
+    session: &DesktopSession,
+    env_id: &str,
+    layout: &LayoutRects,
+    _cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let tabs = components::segmented(
-        [
-            (MachinesSubTab::Machines, "Machines"),
-            (MachinesSubTab::PairedDevices, "Paired devices"),
-            (MachinesSubTab::Handoffs, "Handoffs"),
-        ]
-        .map(|(target, label)| {
-            components::segment(
-                SharedString::from(format!("env-tab-{label}")),
-                label,
-                !connect_open && sub_tab == target,
-            )
-            .debug_selector(move || format!("env-tab-{label}"))
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let st = ui_state(cx);
-                st.sub_tab = target;
-                st.portrait_picker_open = false;
-                s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
-            }))
-        }),
-    );
-    let (next_tab, button) = if connect_open {
-        (
-            EnvTab::Machines,
-            components::secondary_button("env-connect-toggle", "Back to machines"),
-        )
-    } else {
-        (
-            EnvTab::Connect,
-            components::primary_button("env-connect-toggle", "Connect a machine"),
-        )
-    };
-    row()
-        .flex_none()
-        .justify_between()
-        .gap(px(16.0))
-        .h(px(52.0))
-        .px(px(20.0))
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(tabs)
-        .child(
-            button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                ui_state(cx).portrait_picker_open = false;
-                s.open_management(Some(ManagementView::Environments(next_tab)), cx);
-            })),
-        )
+    detail::render_machine_detail(session, env_id, layout.type_bump)
 }
 
 /// Title of the open thread, once it is known.
@@ -490,13 +408,9 @@ mod tests {
     #[test]
     fn default_ui_state_keeps_direct_public_ip_collapsed_and_unchecked() {
         let state = EnvUiState::default();
-        assert_ne!(
-            RemoteConnectMode::default(),
-            RemoteConnectMode::DirectPublicIp
-        );
+        assert!(!state.direct_open);
         assert!(!state.direct_tls_verified);
         assert!(!state.direct_firewall_configured);
-        assert!(!state.portrait_picker_open);
     }
 
     #[test]
@@ -584,18 +498,6 @@ mod tests {
     }
 
     #[test]
-    fn default_ui_state_and_empty_snapshot_have_no_env_studio_or_atlas_defaults() {
-        let state = EnvUiState::default();
-        assert!(
-            state.selected_env.is_empty(),
-            "EnvUiState::default().selected_env must be empty, got {:?}",
-            state.selected_env
-        );
-        assert!(!state.selected_env.contains("studio"));
-        assert!(!state.selected_env.contains("ENV_STUDIO"));
-    }
-
-    #[test]
     fn environments_production_source_contains_no_atlas_or_env_studio_fixtures() {
         let src = include_str!("environments.rs");
         let prod = [
@@ -658,12 +560,11 @@ mod tests {
             DesktopSession::new(rt.clone(), store, shadow, "live", String::new(), false, cx)
         });
 
-        // Empty store returns zero environments and no fallback selection.
+        // An empty store lists no machine and names none.
         session.read_with(cx, |s, _| {
             let envs = live_environments(s, "");
             assert!(envs.is_empty());
-            assert!(resolve_selected_environment(s, "", &envs).is_none());
-            assert!(resolve_selected_environment(s, "env-studio", &envs).is_none());
+            assert_eq!(machine_name(s, "env-studio"), "Unknown machine");
         });
 
         // Adding live environments resolves only registered machines and threads.
@@ -697,8 +598,7 @@ mod tests {
         session.read_with(cx, |s, _| {
             let envs = live_environments(s, "");
             assert_eq!(envs.len(), 1);
-            let selected = resolve_selected_environment(s, "", &envs).expect("live env");
-            assert_eq!(selected.name, "Build Box");
+            assert_eq!(machine_name(s, "env-live-box"), "Build Box");
             assert_eq!(env_transport_label(s, "env-live-box"), "Local");
 
             let mission = v1::Mission {

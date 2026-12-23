@@ -1,6 +1,6 @@
 mod approvals_support;
 
-use akort_gpui::session::{DesktopSession, ManagementView, RoutingTab};
+use akort_gpui::session::{DesktopSession, SettingsPage};
 use akort_gpui::v1;
 use akort_gpui::views::routing::{
     AddSourceSubmissionState, COOLDOWN_TICK_INTERVAL, LocalLoginUiState,
@@ -8,8 +8,8 @@ use akort_gpui::views::routing::{
     clear_local_login_state, cooldown_remaining_secs, ensure_cooldown_ticker,
     format_cooldown_countdown, local_login_state, move_source_by_delta, open_add_source_form,
     reorder_source_ids, reset_add_source_submission_state, reset_cooldown_ticker_for_test,
-    rows_have_active_countdown, set_selected_harness, should_advance_cooldown_tick,
-    submit_add_account_source, trigger_local_account_login, unified_account_rows_for_harness,
+    rows_have_active_countdown, should_advance_cooldown_tick, submit_add_account_source,
+    trigger_local_account_login, unified_account_rows_for_harness,
 };
 use gpui::TestAppContext;
 use std::sync::Arc;
@@ -448,18 +448,18 @@ fn unified_accounts_render_pools_and_account_popover(cx: &mut TestAppContext) {
     assert_eq!(rows[0].source_id, "src-local");
     assert_eq!(rows[1].source_id, "src-proxy");
 
-    set_selected_harness("claude");
     h.session.update(&mut h.vcx, |s, cx| {
         open_add_source_form(s, "claude", cx);
-        s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
     });
     h.vcx.run_until_parked();
-    h.session.read_with(&h.vcx, |s, _| {
+    h.session.update(&mut h.vcx, |s, cx| {
         assert_eq!(
-            s.active_management,
-            Some(ManagementView::Routing(RoutingTab::Pools))
+            s.settings_page,
+            SettingsPage::AddAccount(Some("claude".to_owned()))
         );
+        s.open_settings(SettingsPage::Provider("claude".to_owned()), cx);
     });
+    h.vcx.run_until_parked();
 
     // Overlay a cooldown-bearing snapshot to exercise the <=1 Hz timer without an animation loop.
     let mut cool = build_new_account_source(&valid_custom_draft("src-cool", "cool-up"), 2)

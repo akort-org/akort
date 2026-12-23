@@ -10,13 +10,13 @@ use akort_gpui::favicon_cache::{
     favicon_cache_key,
 };
 use akort_gpui::project_palette::ProjectColor;
-use akort_gpui::session::{DesktopSession, bootstrap_store};
+use akort_gpui::session::{DesktopSession, SettingsPage, bootstrap_store};
 use akort_gpui::views::overlays::{
     new_thread_error, selected_new_thread_project_id, submit_new_thread,
 };
 use akort_gpui::views::project_settings::{
-    ProjectIconMode, draft_for_session, mutate_draft, pending_save_attempt_id,
-    project_settings_modal_instance_id, save_project_settings, sync_project_settings_lifecycle,
+    ProjectIconMode, discard_project_draft, draft_for_session, mutate_draft,
+    pending_save_attempt_id, save_project_settings,
 };
 use akort_gpui::views::shortcuts::DismissTopLayer;
 use akort_gpui::views::sidebar::grouped_projects;
@@ -161,26 +161,26 @@ fn make_1024_png() -> Vec<u8> {
     png
 }
 
-#[gpui::test]
-fn settings_save_cancel_reopen_ignores_stale_receipt_and_blocks_saving_edits(
-    cx: &mut TestAppContext,
-) {
-    let mut h = Harness::new(cx);
-    let sid = h.session.entity_id();
+fn open_project(h: &mut Harness, project_id: &str) {
     h.session.update(&mut h.vcx, |s, cx| {
-        s.open_project_settings(PROJECT_ATLAS.into(), cx)
+        s.open_project_settings(project_id.into(), cx)
     });
     h.vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_save_settles_for_its_own_project_and_blocks_edits_until_then(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx);
+    let sid = h.session.entity_id();
+    open_project(&mut h, PROJECT_ATLAS);
 
     h.session.update(&mut h.vcx, |s, cx| {
-        let inst = project_settings_modal_instance_id(sid, cx);
-        assert!(inst > 0);
         mutate_draft(sid, cx, |d| {
             d.mode = ProjectIconMode::Emoji;
             d.emoji = "🔥".into();
         });
         save_project_settings(s, cx);
-        assert!(pending_save_attempt_id(sid, cx).is_some() && draft_for_session(sid, cx).saving);
+        assert!(pending_save_attempt_id(sid, PROJECT_ATLAS, cx).is_some());
 
         // Mutations attempted while saving must be ignored so no edit is silently discarded.
         mutate_draft(sid, cx, |d| {
@@ -194,34 +194,45 @@ fn settings_save_cancel_reopen_ignores_stale_receipt_and_blocks_saving_edits(
         assert_eq!(frozen.mode, ProjectIconMode::Emoji);
         assert_eq!(frozen.emoji, "🔥");
         assert!(!frozen.archived);
+        discard_project_draft(s, cx);
+        assert!(draft_for_session(sid, cx).saving, "a sent save stays sent");
+    });
 
-        // Cancel and reopen the SAME project before the first receipt arrives.
-        s.close_project_settings(cx);
-        sync_project_settings_lifecycle(s, cx);
-        s.open_project_settings(PROJECT_ATLAS.into(), cx);
-        sync_project_settings_lifecycle(s, cx);
-        assert!(project_settings_modal_instance_id(sid, cx) > inst);
-        assert!(pending_save_attempt_id(sid, cx).is_none() && !draft_for_session(sid, cx).saving);
+    // Another project is edited before the receipt of the first one arrives.
+    open_project(&mut h, PROJECT_BEACON);
+    h.session.update(&mut h.vcx, |_, cx| {
+        assert_eq!(draft_for_session(sid, cx).project_id, PROJECT_BEACON);
         mutate_draft(sid, cx, |d| {
             d.mode = ProjectIconMode::Emoji;
             d.emoji = "🎯".into();
         });
     });
-
-    h.wait_until("first save landed", |h| {
-        psettings(&h.store.snapshot(), PROJECT_ATLAS)
+    h.wait_until("the first save settles", |h| {
+        let stored = psettings(&h.store.snapshot(), PROJECT_ATLAS)
             .and_then(|st| st.icon.as_ref())
             .and_then(|i| i.kind.as_ref())
-            .is_some_and(|k| matches!(k, v1::project_icon::Kind::Emoji(e) if e.emoji == "🔥"))
+            .is_some_and(|k| matches!(k, v1::project_icon::Kind::Emoji(e) if e.emoji == "🔥"));
+        stored
+            && h.session.update(&mut h.vcx, |_, cx| {
+                pending_save_attempt_id(sid, PROJECT_ATLAS, cx).is_none()
+            })
     });
-    h.session.update(&mut h.vcx, |s, cx| {
-        assert_eq!(
-            s.project_settings_project_id.as_deref(),
-            Some(PROJECT_ATLAS)
-        );
+    h.session.update(&mut h.vcx, |_, cx| {
         let draft = draft_for_session(sid, cx);
+        assert_eq!(draft.project_id, PROJECT_BEACON);
         assert_eq!(draft.emoji, "🎯");
-        assert!(!draft.saving && draft.error.is_none());
+        assert!(draft.is_unsaved() && !draft.saving && draft.error.is_none());
+    });
+
+    open_project(&mut h, PROJECT_ATLAS);
+    h.session.update(&mut h.vcx, |_, cx| {
+        let draft = draft_for_session(sid, cx);
+        assert_eq!(draft.emoji, "🔥");
+        assert!(!draft.saving && !draft.is_unsaved() && draft.error.is_none());
+    });
+    open_project(&mut h, PROJECT_BEACON);
+    h.session.update(&mut h.vcx, |_, cx| {
+        assert_eq!(draft_for_session(sid, cx).emoji, "🎯", "its draft is kept");
     });
     h.store.close();
 }
@@ -329,7 +340,8 @@ fn sidebar_archived_empty_row_opens_settings_and_new_thread_preserves_unavailabl
         Box::leak(format!("rail-project-empty-{empty_pid}").into_boxed_str());
     click_id(&mut h, row_id);
     h.session.read_with(&h.vcx, |s, _| {
-        assert_eq!(s.project_settings_project_id.as_deref(), Some(empty_pid));
+        assert_eq!(s.settings_page, SettingsPage::Project(empty_pid.into()));
+        assert!(s.settings_open);
         assert!(!s.new_thread_popover_open);
     });
 
@@ -367,68 +379,45 @@ fn sidebar_archived_empty_row_opens_settings_and_new_thread_preserves_unavailabl
 }
 
 #[gpui::test]
-fn settings_escape_close_and_immediate_reopen_without_render_ignores_stale_receipt(
-    cx: &mut TestAppContext,
-) {
+fn leaving_and_reopening_during_a_save_neither_repeats_nor_loses_it(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx);
     let sid = h.session.entity_id();
-    h.session.update(&mut h.vcx, |s, cx| {
-        s.open_project_settings(PROJECT_ATLAS.into(), cx);
-    });
-    h.vcx.run_until_parked();
-
-    let (first_inst, seq_before_close) = h.session.update(&mut h.vcx, |s, cx| {
-        let inst = project_settings_modal_instance_id(sid, cx);
-        let seq = s.project_settings_session_seq;
-        assert!(inst > 0 && seq > 0);
+    open_project(&mut h, PROJECT_ATLAS);
+    let attempt = h.session.update(&mut h.vcx, |s, cx| {
         mutate_draft(sid, cx, |d| {
             d.mode = ProjectIconMode::Emoji;
             d.emoji = "🔥".into();
         });
         save_project_settings(s, cx);
-        assert!(pending_save_attempt_id(sid, cx).is_some() && draft_for_session(sid, cx).saving);
-        (inst, seq)
+        pending_save_attempt_id(sid, PROJECT_ATLAS, cx)
     });
+    assert!(attempt.is_some());
 
-    // Escape close via production RootView::handle_dismiss_top_layer + immediate reopen with ZERO renders.
+    // Escape through the production handler and an immediate reopen with zero renders between.
     h.vcx.update(|window, cx| {
         window.dispatch_action(Box::new(DismissTopLayer), cx);
     });
     h.session.update(&mut h.vcx, |s, cx| {
-        assert!(s.project_settings_project_id.is_none());
-        assert_eq!(project_settings_modal_instance_id(sid, cx), 0);
-        assert!(pending_save_attempt_id(sid, cx).is_none());
+        assert!(!s.settings_open);
         s.open_project_settings(PROJECT_ATLAS.into(), cx);
-        assert_eq!(
-            s.project_settings_project_id.as_deref(),
-            Some(PROJECT_ATLAS)
-        );
-        assert!(s.project_settings_session_seq > seq_before_close);
-        assert_eq!(project_settings_modal_instance_id(sid, cx), 0);
-        assert!(pending_save_attempt_id(sid, cx).is_none());
-        assert!(!draft_for_session(sid, cx).saving);
+        save_project_settings(s, cx);
+        assert_eq!(pending_save_attempt_id(sid, PROJECT_ATLAS, cx), attempt);
+        assert!(draft_for_session(sid, cx).saving);
     });
 
-    h.wait_until("stale save receipt delivered", |h| {
-        psettings(&h.store.snapshot(), PROJECT_ATLAS)
-            .and_then(|st| st.icon.as_ref())
-            .and_then(|i| i.kind.as_ref())
-            .is_some_and(|k| matches!(k, v1::project_icon::Kind::Emoji(e) if e.emoji == "🔥"))
+    h.wait_until("the save settles", |h| {
+        h.session.update(&mut h.vcx, |_, cx| {
+            pending_save_attempt_id(sid, PROJECT_ATLAS, cx).is_none()
+        })
     });
-
     h.session.update(&mut h.vcx, |s, cx| {
-        assert_eq!(
-            s.project_settings_project_id.as_deref(),
-            Some(PROJECT_ATLAS)
-        );
-        assert!(s.project_settings_session_seq > seq_before_close);
-        assert!(project_settings_modal_instance_id(sid, cx) > first_inst);
-        assert!(pending_save_attempt_id(sid, cx).is_none());
+        assert_eq!(s.settings_page, SettingsPage::Project(PROJECT_ATLAS.into()));
         let draft = draft_for_session(sid, cx);
-        assert!(draft.was_open);
-        assert_eq!(draft.project_id, PROJECT_ATLAS);
-        assert!(!draft.saving);
-        assert!(draft.error.is_none());
+        assert_eq!(
+            (draft.project_id.as_str(), draft.emoji.as_str()),
+            (PROJECT_ATLAS, "🔥")
+        );
+        assert!(!draft.saving && !draft.is_unsaved() && draft.error.is_none());
     });
     h.store.close();
 }

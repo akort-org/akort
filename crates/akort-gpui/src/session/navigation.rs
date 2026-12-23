@@ -3,7 +3,7 @@
 use gpui::Context;
 
 use super::{
-    AgentTarget, COORDINATOR_TRANSCRIPT, DesktopSession, ManagementView, PanelTab, SettingsTab,
+    AgentTarget, COORDINATOR_TRANSCRIPT, DesktopSession, ManagementView, PanelTab,
     close_coordinator_thread_interests, close_inline_interest_pair, drafts::join_drafts,
     interests::COORDINATOR_QUEUE, open_coordinator_thread_interests, open_inline_interest_pair,
     open_mission_tree_interest,
@@ -38,7 +38,7 @@ impl DesktopSession {
             self.active_tab = PanelTab::Tree;
         }
         self.active_management = None;
-        self.settings_open = false;
+        self.leave_settings();
         self.panel_collapsed = false;
         self.drawer_open = false;
         self.clear_main_window_context_menu();
@@ -90,7 +90,7 @@ impl DesktopSession {
         self.active_tab = PanelTab::Tree;
         self.threadless_tab_open = false;
         self.active_management = None;
-        self.settings_open = false;
+        self.leave_settings();
         self.clear_main_window_context_menu();
         cx.notify();
     }
@@ -116,35 +116,6 @@ impl DesktopSession {
 
     pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
         self.set_drawer_open(!self.drawer_open, cx);
-    }
-
-    pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.settings_open != open {
-            self.note_navigation();
-            self.settings_open = open;
-            if open {
-                self.threadless_tab_open = false;
-                self.drawer_open = false;
-                self.clear_main_window_context_menu();
-                self.command_palette_open = false;
-                self.command_palette_query.clear();
-                self.reset_palette_search_state();
-                self.import_modal_open = false;
-                self.route_picker_open = false;
-            }
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.set_settings_open(!self.settings_open, cx);
-    }
-
-    pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        if self.settings_tab != tab {
-            self.settings_tab = tab;
-            cx.notify();
-        }
     }
 
     pub fn toggle_tree_deck(&mut self, deck_id: &str, cx: &mut Context<Self>) {
@@ -187,7 +158,7 @@ impl DesktopSession {
         self.threadless_tab_open = tab != PanelTab::Tree && self.active_mission().is_none();
         self.panel_collapsed = false;
         self.active_management = None;
-        self.settings_open = false;
+        self.leave_settings();
         self.drawer_open = false;
         cx.notify();
     }
@@ -207,11 +178,10 @@ impl DesktopSession {
         self.active_mission_id = mission_id;
         self.threadless_tab_open = false;
         self.active_management = None;
-        self.settings_open = false;
+        self.leave_settings();
         self.drawer_open = false;
         self.set_new_thread_popover_open(false);
         self.new_thread_initial_project_id = None;
-        self.clear_project_settings_state(cx);
         self.account_popover_open = false;
         self.import_modal_open = false;
         self.route_picker_target_agent = None;
@@ -287,7 +257,7 @@ impl DesktopSession {
         self.active_management = view;
         self.threadless_tab_open = false;
         if view.is_some() {
-            self.settings_open = false;
+            self.leave_settings();
             self.drawer_open = false;
         }
         cx.notify();

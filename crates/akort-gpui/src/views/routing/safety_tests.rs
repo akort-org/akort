@@ -38,10 +38,9 @@ fn registry(rows: &[(&str, v1::HarnessConnection)]) -> StoreSnapshot {
     snapshot
 }
 
-fn show(h: &mut Harness, tab: RoutingTab) {
-    h.session.update(&mut h.vcx, |s, cx| {
-        s.open_management(Some(ManagementView::Routing(tab)), cx);
-    });
+fn show(h: &mut Harness, page: SettingsPage) {
+    h.session
+        .update(&mut h.vcx, |s, cx| s.open_settings(page, cx));
     h.vcx.run_until_parked();
 }
 
@@ -97,9 +96,9 @@ fn live_users_see_no_controls_that_only_change_the_page(cx: &mut TestAppContext)
     let _ui = fresh_ui();
     for live in [true, false] {
         let mut h = Harness::open(cx, live);
-        show(&mut h, RoutingTab::Pools);
+        show(&mut h, SettingsPage::Provider("codex".to_owned()));
         assert_eq!(h.shows("pools-handoff-preference"), !live);
-        show(&mut h, RoutingTab::Roles);
+        show(&mut h, SettingsPage::Models);
         assert_eq!(h.shows("roles-pool-rules"), !live);
         assert_eq!(h.shows("roles-guideline-scope"), !live);
     }
@@ -110,7 +109,10 @@ fn agent_usage_names_its_agent_or_says_none_is_selected(cx: &mut TestAppContext)
     let _ui = fresh_ui();
     ui_state().lock().usage_scope = UsageScope::Thread;
     let mut h = Harness::open(cx, true);
-    show(&mut h, RoutingTab::Usage);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.open_management(Some(ManagementView::Usage), cx);
+    });
+    h.vcx.run_until_parked();
     assert!(!h.shows("usage-agent-empty"));
     h.session.read_with(&h.vcx, |s, _| {
         let (id, title) = usage::measured_agent(s).expect("coordinator is measured");

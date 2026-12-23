@@ -1,10 +1,12 @@
 //! Deterministic boards the capture harness opens by view stem.
 
-use akort_client::shadow::atlas::{AGENT_MAP_VIEW, PR_248, THREAD_MAP_VIEW};
+use akort_client::shadow::atlas::{
+    AGENT_MAP_VIEW, HARNESS_CODEX, PR_248, PROJECT_ATLAS, THREAD_MAP_VIEW,
+};
 
 use super::{
-    AgentTarget, ContextMenuState, DesktopSession, DetailsSubView, EnvTab, ManagementView,
-    OnboardingStep, PanelTab, PlanSubView, PrSubTab, RemoteConnectMode, RoutingTab, VIEW_STEMS,
+    AgentTarget, ContextMenuState, DesktopSession, DetailsSubView, ManagementView, OnboardingStep,
+    PanelTab, PlanSubView, PrSubTab, SettingsPage, VIEW_STEMS,
 };
 
 impl DesktopSession {
@@ -15,11 +17,11 @@ impl DesktopSession {
         if !VIEW_STEMS.contains(&view_stem) {
             return Err(format!("unknown view `{view_stem}`"));
         }
-        use ManagementView::{Environments, Onboarding, Routing};
+        use ManagementView::Onboarding;
         let mut tab = PanelTab::Tree;
         let mut management = None;
         self.release_inline_agent();
-        self.settings_open = false;
+        self.leave_settings();
         self.drawer_open = false;
         self.set_new_thread_popover_open(false);
         self.new_thread_submitting = false;
@@ -57,8 +59,6 @@ impl DesktopSession {
                 tab = PanelTab::Plan;
                 self.plan_sub_view = PlanSubView::Canvas;
             }
-            "105-pools" => management = Some(Routing(RoutingTab::Pools)),
-            "106-matrix" => management = Some(Routing(RoutingTab::Matrix)),
             "108-prs" => {
                 tab = PanelTab::Prs;
                 self.selected_pr_id = PR_248.to_owned();
@@ -87,21 +87,15 @@ impl DesktopSession {
                 self.pr_sub_tab = PrSubTab::Changes;
                 self.pr_diff_open = true;
             }
-            "116-mcp" => management = Some(Routing(RoutingTab::Mcp)),
-            "117-machines" => management = Some(Environments(EnvTab::Machines)),
             "118-launch" => management = Some(Onboarding(OnboardingStep::Launch)),
             "123-findings" => {
                 tab = PanelTab::Plan;
                 self.plan_sub_view = PlanSubView::Findings;
             }
-            "124-registry" => management = Some(Routing(RoutingTab::Registry)),
             "125-route-picker" => {
                 self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
                 self.route_picker_open = true;
             }
-            "126-role-routing" => management = Some(Routing(RoutingTab::Roles)),
-            "127-connect" => management = Some(Environments(EnvTab::Connect)),
-            "128-usage" => management = Some(Routing(RoutingTab::Usage)),
             "129-command-palette" => self.command_palette_open = true,
             "130-agent-menu" => {
                 self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
@@ -157,11 +151,6 @@ impl DesktopSession {
                 tab = PanelTab::Tree;
                 self.account_popover_open = true;
             }
-            "w2-environments-3mode" => {
-                self.dev_mode = false;
-                management = Some(Environments(EnvTab::Connect));
-                self.remote_connect_mode = RemoteConnectMode::TailscalePairing;
-            }
             "w2-portrait" => {
                 self.dev_mode = false;
                 tab = PanelTab::Tree;
@@ -188,11 +177,43 @@ impl DesktopSession {
                 self.active_mission_id.clear();
                 management = Some(Onboarding(OnboardingStep::Launch));
             }
-            _ => (tab, management) = self.apply_page_stem(view_stem),
+            "128-usage" => management = Some(ManagementView::Usage),
+            "usage" => {
+                self.dev_mode = false;
+                management = Some(ManagementView::Usage);
+            }
+            _ => match settings_stem(view_stem) {
+                Some((page, query)) => {
+                    self.dev_mode &= view_stem.starts_with('1');
+                    self.capture_settings(page, query);
+                }
+                None => (tab, management) = self.apply_page_stem(view_stem),
+            },
         }
         self.previous_tab = PanelTab::Tree;
         self.active_tab = tab;
         self.active_management = management;
         Ok(())
     }
+}
+
+/// The Settings page and search text a stem captures; the older stems open what replaced their page.
+fn settings_stem(stem: &str) -> Option<(SettingsPage, &'static str)> {
+    let page = match stem {
+        "settings-search" => return Some((SettingsPage::Accounts, "quota")),
+        "settings-accounts" => SettingsPage::Accounts,
+        "settings-provider" | "105-pools" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
+        "settings-add-account" => SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned())),
+        "106-matrix" => SettingsPage::CompareProviders,
+        "124-registry" => SettingsPage::OtherProviders,
+        "settings-models" | "126-role-routing" => SettingsPage::Models,
+        "settings-app" | "w2-settings" => SettingsPage::App,
+        "settings-tools" | "116-mcp" => SettingsPage::Tools,
+        "settings-machines" | "117-machines" | "127-connect" | "w2-environments-3mode" => {
+            SettingsPage::Machines
+        }
+        "settings-project" => SettingsPage::Project(PROJECT_ATLAS.to_owned()),
+        _ => return None,
+    };
+    Some((page, ""))
 }

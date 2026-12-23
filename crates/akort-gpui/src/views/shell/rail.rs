@@ -1,8 +1,9 @@
 //! The expanded sidebar and its shared icon buttons.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ListState, ParentElement, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, Context, Div, ElementId, Entity, FontWeight, InteractiveElement,
+    IntoElement, ListState, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, div, px,
 };
 
 use crate::brand;
@@ -15,6 +16,7 @@ use crate::views::sidebar;
 
 use super::folded_rail::render_folded_rail;
 use super::models::rail::RailModel;
+use super::settings_rail::render_settings_rail;
 use super::{ProjectGroup, ShellUiState};
 
 pub(super) fn render_rail(
@@ -26,13 +28,16 @@ pub(super) fn render_rail(
 ) -> AnyElement {
     #[cfg(test)]
     crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Rail);
+    if let Some(settings) = &model.settings {
+        return render_settings_rail(model, settings, layout, cx);
+    }
     if model.folded {
         return render_folded_rail(model, list, cx);
     }
-    render_expanded_rail_content(model, list, layout, shell_ui, cx)
+    render_expanded_rail(model, list, layout, shell_ui, cx)
 }
 
-pub(super) fn render_expanded_rail_content(
+fn render_expanded_rail(
     model: &RailModel,
     list: ListState,
     layout: &LayoutRects,
@@ -40,73 +45,10 @@ pub(super) fn render_expanded_rail_content(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let RailModel {
-        in_drawer,
-        open_requests: requests,
-        ..
-    } = *model;
-
-    let collapse_btn = components::icon_button(
-        if in_drawer {
-            "drawer-close"
-        } else {
-            "rail-collapse"
-        },
-        "panel-left",
-        false,
-    )
-    .tooltip(components::tooltip_with_shortcut(
-        if in_drawer {
-            "Close sidebar"
-        } else {
-            "Collapse sidebar"
-        },
-        chord("B"),
-    ))
-    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-        if in_drawer {
-            s.set_drawer_open(false, cx);
-        } else {
-            s.toggle_sidebar(cx);
-        }
-    }));
-
-    let brand_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_none()
-        .h(px(crate::layout::CHROME_H))
-        .px(px(12.0))
-        .mb(px(12.0))
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .id("rail-brand")
-                .debug_selector(|| "rail-brand".to_owned())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .h(px(28.0))
-                .px(px(6.0))
-                .rounded(px(radius::BTN))
-                .hover(|s| s.bg(theme::RAISED))
-                .cursor_pointer()
-                .child(brand::pin_block_mark(20.0))
-                .child(
-                    components::text(theme::size::HEADING + bump, theme::INK, "Akort")
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .tooltip(components::text_tooltip("Home"))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
-        )
-        .child(collapse_btn);
-
+    let in_drawer = model.in_drawer;
     let new_thread_btn = div()
         .id("rail-new-mission")
+        .debug_selector(|| "rail-new-mission".to_owned())
         .flex()
         .flex_row()
         .flex_none()
@@ -145,17 +87,110 @@ pub(super) fn render_expanded_rail_content(
             s.toggle_command_palette(cx);
         }));
 
-    let needs_active = model.needs_you_active;
+    let projects_list =
+        sidebar::render_projects_section(&model.projects, list, shell_ui, in_drawer, bump, cx);
+
+    rail_frame()
+        .child(brand_row(model, bump, cx))
+        .child(new_thread_btn)
+        .child(home_row)
+        .child(search_row)
+        .child(needs_row(model, bump, cx))
+        .child(projects_list)
+        .child(bottom_bar(model, cx))
+        .into_any_element()
+}
+
+pub(super) fn rail_frame() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(theme::NAV)
+        .border_r_1()
+        .border_color(theme::HAIRLINE)
+}
+
+pub(super) fn brand_row(model: &RailModel, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let in_drawer = model.in_drawer;
+    let collapse_btn = components::icon_button(
+        if in_drawer {
+            "drawer-close"
+        } else {
+            "rail-collapse"
+        },
+        "panel-left",
+        false,
+    )
+    .tooltip(components::tooltip_with_shortcut(
+        if in_drawer {
+            "Close sidebar"
+        } else {
+            "Collapse sidebar"
+        },
+        chord("B"),
+    ))
+    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        if in_drawer {
+            s.set_drawer_open(false, cx);
+        } else {
+            s.toggle_sidebar(cx);
+        }
+    }));
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .h(px(crate::layout::CHROME_H))
+        .px(px(12.0))
+        .mb(px(12.0))
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .child(
+            div()
+                .id("rail-brand")
+                .debug_selector(|| "rail-brand".to_owned())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(28.0))
+                .px(px(6.0))
+                .rounded(px(radius::BTN))
+                .hover(|s| s.bg(theme::RAISED))
+                .cursor_pointer()
+                .child(brand::pin_block_mark(20.0))
+                .child(
+                    components::text(theme::size::HEADING + bump, theme::INK, "Akort")
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .tooltip(components::text_tooltip("Home"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
+        )
+        .child(collapse_btn)
+}
+
+pub(super) fn needs_row(
+    model: &RailModel,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Stateful<Div> {
+    let (needs_active, requests) = (model.needs_you_active, model.open_requests);
     let mut needs_row = rail_nav_row("rail-needs-you", "inbox", "Needs you", needs_active, bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)));
     if requests > 0 {
         needs_row = needs_row.child(components::count_pill(requests, Tone::Warn));
     }
+    needs_row
+}
 
-    let projects_list =
-        sidebar::render_projects_section(&model.projects, list, shell_ui, in_drawer, bump, cx);
-
+/// The icons below both the app and the Settings sidebar.
+pub(super) fn bottom_bar(model: &RailModel, cx: &mut Context<DesktopSession>) -> Div {
     let RailModel {
+        in_drawer,
         import_active,
         docs_active,
         schedules_active,
@@ -173,7 +208,7 @@ pub(super) fn render_expanded_rail_content(
         .then_some(AgentState::Running.color());
     let usage_dot = model.has_sync_error.then_some(theme::RECONNECT);
 
-    let bottom_bar = div()
+    div()
         .flex()
         .flex_row()
         .items_center()
@@ -245,44 +280,42 @@ pub(super) fn render_expanded_rail_content(
                     if in_drawer {
                         s.set_drawer_open(false, cx);
                     }
-                    s.open_management(None, cx);
-                    s.set_settings_open(true, cx);
+                    s.reopen_settings(cx);
                 })),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .bg(theme::NAV)
-        .border_r_1()
-        .border_color(theme::HAIRLINE)
-        .child(brand_row)
-        .child(new_thread_btn)
-        .child(home_row)
-        .child(search_row)
-        .child(needs_row)
-        .child(projects_list)
-        .child(bottom_bar)
-        .into_any_element()
+        )
 }
 
 /// A sidebar destination; append a keycap or count as its trailing child.
-fn rail_nav_row(
-    id: &'static str,
+pub(super) fn rail_nav_row(
+    id: impl Into<SharedString>,
     icon_name: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     bump: f32,
-) -> gpui::Stateful<gpui::Div> {
+) -> Stateful<Div> {
+    let color = if active { theme::INK } else { theme::MUTED };
+    let icon = components::icon(icon_name, 14.0, color).into_any_element();
+    rail_row(id, icon, label, active, bump)
+}
+
+/// As [`rail_nav_row`], with any leading picture.
+pub(super) fn rail_row(
+    id: impl Into<SharedString>,
+    lead: AnyElement,
+    label: impl Into<SharedString>,
+    active: bool,
+    bump: f32,
+) -> Stateful<Div> {
+    let id = id.into();
     let row = div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
+        .id(ElementId::from(id.clone()))
+        .debug_selector(move || id.to_string())
         .flex()
         .flex_row()
         .flex_none()
         .items_center()
         .justify_between()
+        .gap(px(8.0))
         .h(px(34.0))
         .mx(px(8.0))
         .px(px(10.0))
@@ -293,14 +326,12 @@ fn rail_nav_row(
             div()
                 .flex()
                 .flex_row()
+                .flex_1()
+                .min_w_0()
                 .items_center()
                 .gap(px(10.0))
-                .child(components::icon(
-                    icon_name,
-                    14.0,
-                    if active { theme::INK } else { theme::MUTED },
-                ))
-                .child(label),
+                .child(lead)
+                .child(div().min_w_0().truncate().child(label.into())),
         );
     if active {
         row.bg(theme::SURFACE_ACTIVE)
@@ -358,6 +389,7 @@ fn rail_footer_icon_button(
     };
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .flex()
         .flex_1()
         .min_w_0()

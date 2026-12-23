@@ -1,21 +1,25 @@
-//! Routing & accounts: pools, 9-column capability matrix, registry, roles/fallback, usage and MCP.
+//! Accounts, Models and Usage: accounts, capability matrix, registry, roles, usage and MCP servers.
 
 mod account_rows;
 mod account_setup;
+pub(in crate::views) mod accounts;
+pub(in crate::views) mod add_account;
 mod add_source;
 mod add_source_draft;
 mod add_source_submit;
 mod cooldown;
 mod frame;
 mod local_login;
-mod matrix;
+pub(in crate::views) mod matrix;
 mod matrix_data;
-mod mcp;
+pub(in crate::views) mod mcp;
+pub(in crate::views) mod models;
 mod pins;
 mod pool_account;
 mod pools;
+pub(in crate::views) mod provider;
 mod providers;
-mod registry;
+pub(in crate::views) mod registry;
 mod roi_cards;
 mod roi_usage;
 mod role_chain;
@@ -27,7 +31,7 @@ mod roles;
 mod safety_tests;
 mod sources;
 mod state;
-mod usage;
+pub(in crate::views) mod usage;
 mod usage_detail;
 mod usage_metrics;
 
@@ -46,8 +50,6 @@ pub use cooldown::{
     format_cooldown_countdown, reset_cooldown_ticker_for_test, rows_have_active_countdown,
     should_advance_cooldown_tick,
 };
-pub use frame::render_routing;
-pub(in crate::views) use frame::render_sub_tabs;
 pub use local_login::{
     LocalLoginUiState, clear_local_login_state, local_login_state, trigger_local_account_login,
 };
@@ -57,6 +59,8 @@ pub use mcp::{
     mcp_toggle_error_for_session, reset_mcp_cache_for_test, toggle_mcp_server_state,
 };
 pub use pins::{RouteHistoryRow, build_route_history_rows};
+pub(in crate::views) use providers::provider_name;
+pub(in crate::views) use role_draft::has_unsaved_roles;
 pub use role_draft::hydrate_role_fallback_chain;
 pub use state::set_selected_harness;
 
@@ -113,15 +117,13 @@ use usage_metrics::{
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{
-    DesktopSession, ManagementView, PanelTab, ReceiptOutcome, RoutingTab, SettingsTab,
-    classify_receipt,
+    DesktopSession, ManagementView, PanelTab, ReceiptOutcome, SettingsPage, classify_receipt,
 };
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, Token};
 use crate::v1;
 use crate::views::settings::widgets::{
-    LIST_W, card_header, col, divided, list_column, list_label, list_row, notice, page_scroll, row,
-    rows_card, setting_row, title_block,
+    card_header, col, divided, notice, row, rows_card, setting_row, title_block,
 };
 
 // Matches `akort_proto::MIN_OUTAGE_FAILOVER_SECS`.

@@ -4,34 +4,24 @@ use super::*;
 use crate::components::Tone;
 use crate::views::settings::widgets::{card_header, code_row, divided, setting_row, title_block};
 
-pub(super) const COLUMN_W: f32 = 860.0;
-
 fn state_pill(label: &'static str, tone: Tone) -> Div {
     components::state_pill(label, tone.fg(), tone.fill())
 }
 
-pub(super) fn render_machine_detail(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let selected = ui_state(cx).selected_env.clone();
-    let envs = live_environments(session, "");
-    let Some(env) = resolve_selected_environment(session, &selected, &envs) else {
-        return components::empty_state(
+pub(super) fn render_machine_detail(session: &DesktopSession, env_id: &str, bump: f32) -> Div {
+    let Some(env) = session.snapshot.environments.get(env_id) else {
+        return components::card().child(components::empty_state(
             "monitor",
-            "No machines yet",
-            "Connect a machine to run threads there and pick them up anywhere.",
-        )
-        .into_any_element();
+            "Machine not found",
+            "This workspace no longer lists it.",
+        ));
     };
-    let content = col()
+    col()
         .gap(px(16.0))
         .child(render_heading(session, env, bump))
         .child(render_threads(session, env, bump))
         .child(render_handoff(session, bump))
-        .child(render_connection(session, env, bump));
-    page_scroll("env-detail-scroll", COLUMN_W, content).into_any_element()
+        .child(render_connection(session, env, bump))
 }
 
 fn render_heading(session: &DesktopSession, env: &v1::Environment, bump: f32) -> Div {
@@ -227,14 +217,4 @@ fn render_handoff(session: &DesktopSession, bump: f32) -> Div {
         .debug_selector(|| "env-handoff-unavailable".to_owned()),
         bump,
     ))
-}
-
-pub(super) fn render_handoffs(session: &DesktopSession) -> AnyElement {
-    let body = active_thread_title(session).map_or_else(
-        || "Threads stay on the machine where they started.".to_owned(),
-        |title| format!("{title} keeps running on the machine where it started."),
-    );
-    components::empty_state("arrow-left-right", HANDOFF_UNAVAILABLE, body)
-        .debug_selector(|| "env-handoffs-unavailable".to_owned())
-        .into_any_element()
 }

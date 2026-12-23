@@ -1,9 +1,9 @@
-//! Project management session actions: project settings modal, archiving, and folder-scoped threads.
+//! Project management session actions: project settings, archiving, and folder-scoped threads.
 
 use gpui::Context;
 
 use crate::favicon_cache::FaviconCache;
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, SettingsPage};
 use crate::v1;
 
 impl DesktopSession {
@@ -27,40 +27,9 @@ impl DesktopSession {
             .unwrap_or_else(|| crate::views::overlays::project_display_name(project_id))
     }
 
-    pub(crate) fn clear_project_settings_state(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.project_settings_project_id.take().is_some() {
-            self.project_settings_session_seq =
-                self.project_settings_session_seq.wrapping_add(1).max(1);
-            crate::views::project_settings::reset_closed_modal_state(cx.entity_id(), cx);
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn open_project_settings(&mut self, project_id: String, cx: &mut Context<Self>) {
-        if project_id.trim().is_empty() {
-            return;
-        }
-        self.clear_main_window_context_menu();
-        self.account_popover_open = false;
-        self.set_new_thread_popover_open(false);
-        self.new_thread_initial_project_id = None;
-        self.route_picker_open = false;
-        self.command_palette_open = false;
-        self.command_palette_query.clear();
-        self.reset_palette_search_state();
-        self.import_modal_open = false;
-        self.project_settings_session_seq =
-            self.project_settings_session_seq.wrapping_add(1).max(1);
-        crate::views::project_settings::reset_closed_modal_state(cx.entity_id(), cx);
-        self.project_settings_project_id = Some(project_id);
-        cx.notify();
-    }
-
-    pub fn close_project_settings(&mut self, cx: &mut Context<Self>) {
-        if self.clear_project_settings_state(cx) {
-            cx.notify();
+        if !project_id.trim().is_empty() {
+            self.open_settings(SettingsPage::Project(project_id), cx);
         }
     }
 
@@ -74,7 +43,6 @@ impl DesktopSession {
         self.route_picker_open = false;
         self.command_palette_open = false;
         self.command_palette_query.clear();
-        self.clear_project_settings_state(cx);
         self.new_thread_initial_project_id = project_id.filter(|id| !id.trim().is_empty());
         self.set_new_thread_popover_open(true);
         cx.notify();

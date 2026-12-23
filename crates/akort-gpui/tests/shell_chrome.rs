@@ -3,7 +3,9 @@ use std::sync::Arc;
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, connect};
 use akort_gpui::RootView;
-use akort_gpui::session::{DesktopSession, ManagementView, PanelTab, bootstrap_store};
+use akort_gpui::session::{
+    DesktopSession, ManagementView, PanelTab, SettingsPage, bootstrap_store,
+};
 use akort_gpui::text_input::{TextInputConfig, input_for};
 use akort_gpui::views::shortcuts::register_keybindings;
 use gpui::{
@@ -241,7 +243,7 @@ fn project_actions_appear_on_hover_only(cx: &mut TestAppContext) {
     shell.vcx.run_until_parked();
     shell.click(settings);
     assert_eq!(
-        shell.read(|s| s.project_settings_project_id.clone()),
-        Some(pid)
+        shell.read(|s| (s.settings_open, s.settings_page.clone())),
+        (true, SettingsPage::Project(pid))
     );
 }

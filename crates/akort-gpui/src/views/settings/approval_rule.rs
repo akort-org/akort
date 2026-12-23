@@ -274,6 +274,32 @@ pub(super) fn edit_listed_rule(policy: &v1::ModelApprovalPolicy, cx: &mut Contex
     cx.notify();
 }
 
+/// Shows the rule of `role` and `model` in the form, asking the host for it when it is not known yet.
+pub(in crate::views) fn open_rule(
+    session: &DesktopSession,
+    role: &str,
+    model: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    let (role, model) = (role.trim(), model.trim());
+    if role.is_empty() || model.is_empty() {
+        tracing::warn!(role, model, "a link to an approval rule names no rule");
+        return;
+    }
+    if let Some(policy) = session.model_approval_policy(role, model) {
+        edit_listed_rule(policy, cx);
+        return;
+    }
+    rule_editor(cx.entity_id(), cx).type_keys(|editor| {
+        editor.role = role.to_owned();
+        editor.model = model.to_owned();
+    });
+    let (role_input, model_input) = (model_role_input(cx), model_key_input(cx));
+    role_input.update(cx, |field, cx| field.sync_external(role, cx));
+    model_input.update(cx, |field, cx| field.sync_external(model, cx));
+    load_typed_rule(session, cx);
+}
+
 /// "Load current rule": the form shows the rule's values once the host returns them.
 pub(super) fn load_typed_rule(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let editor = rule_editor(cx.entity_id(), cx);

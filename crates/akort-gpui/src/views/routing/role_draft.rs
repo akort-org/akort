@@ -55,6 +55,15 @@ impl Default for PolicyDraft {
     }
 }
 
+/// True while a role's edits are not stored by the host.
+pub(in crate::views) fn has_unsaved_roles(session_id: EntityId) -> bool {
+    ui_state()
+        .lock()
+        .role_drafts
+        .iter()
+        .any(|((owner, _), draft)| *owner == session_id && draft.dirty)
+}
+
 pub fn hydrate_role_fallback_chain(
     snapshot: &StoreSnapshot,
     role_key: &str,

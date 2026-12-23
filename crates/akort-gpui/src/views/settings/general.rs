@@ -1,24 +1,25 @@
-//! General: layout, connected workspace and updates.
+//! The sections of App: layout, connected workspace and updates.
 
+use super::parts::anchor_target;
 use super::widgets::{row, rows_card, section, setting_row, switch, value_row};
 use super::*;
 
-pub(super) fn render_general_tab(
+pub(super) fn render_sections(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
+    let at = SettingsAnchor::Section;
+    let layout = section("LAYOUT", render_layout_card(session, bump, cx));
+    let updates = section("UPDATES", updates::render_updates_card(session, bump, cx));
     widgets::col()
         .gap(px(24.0))
-        .child(section("LAYOUT", render_layout_card(session, bump, cx)))
+        .child(anchor_target(session, &at("layout"), layout, cx))
         .child(section(
             "WORKSPACE",
             render_workspace_card(session, bump, cx),
         ))
-        .child(section(
-            "UPDATES",
-            updates::render_updates_card(session, bump, cx),
-        ))
+        .child(anchor_target(session, &at("updates"), updates, cx))
 }
 
 fn render_layout_card(
@@ -103,7 +104,7 @@ fn render_workspace_card(
             Some(connection.into()),
             components::secondary_button("settings-open-envs", "Manage machines").on_click(
                 cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
+                    s.open_settings(SettingsPage::Machines, cx);
                 }),
             ),
             bump,
@@ -121,7 +122,7 @@ fn render_workspace_card(
             ),
             components::secondary_button("settings-open-routing", "Manage accounts").on_click(
                 cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
+                    s.open_settings(SettingsPage::Accounts, cx);
                 }),
             ),
             bump,

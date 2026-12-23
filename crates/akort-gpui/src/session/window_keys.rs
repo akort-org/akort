@@ -100,7 +100,7 @@ pub enum WindowSlot {
 }
 
 /// Every view stem the capture harness accepts, matching board numbers without `-dark`.
-pub const VIEW_STEMS: [&str; 47] = [
+pub const VIEW_STEMS: [&str; 57] = [
     "101-focused",
     "102-veteran",
     "103-grid",
@@ -148,4 +148,14 @@ pub const VIEW_STEMS: [&str; 47] = [
     "w2-schedules",
     "w2-docs",
     "w2-inspector",
+    "settings-accounts",
+    "settings-provider",
+    "settings-add-account",
+    "settings-models",
+    "settings-search",
+    "settings-project",
+    "settings-app",
+    "settings-tools",
+    "settings-machines",
+    "usage",
 ];

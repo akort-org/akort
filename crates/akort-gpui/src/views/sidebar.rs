@@ -330,7 +330,7 @@ pub(crate) fn resolve_project_favicon(
     )
 }
 
-fn rail_favicon(
+pub(crate) fn rail_favicon(
     group: &ProjectFace,
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,

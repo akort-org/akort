@@ -4,7 +4,6 @@ use gpui::TestAppContext;
 
 use super::approval_rule::{edit_listed_rule, model_key_input, model_role_input, rule_editor};
 use super::bridge::confirm_token_for_test;
-use super::nav::open_settings_tab;
 use super::test_support::Harness;
 use super::*;
 
@@ -12,9 +11,9 @@ const ROLE: &str = "builder";
 const OPEN: &str = "model-open";
 const STRICT: &str = "model-strict";
 
-fn open_tab(h: &mut Harness, tab: SettingsTab) {
+fn open_page(h: &mut Harness, page: SettingsPage) {
     h.session
-        .update(&mut h.vcx, |s, cx| open_settings_tab(s, tab, cx));
+        .update(&mut h.vcx, |s, cx| s.open_settings(page, cx));
     h.vcx.run_until_parked();
 }
 
@@ -49,7 +48,7 @@ fn seed_rules(h: &mut Harness) {
     for (model, require, quota) in [(OPEN, false, None), (STRICT, true, Some(50))] {
         put_rule(h, model, require, quota);
     }
-    open_tab(h, SettingsTab::Routing);
+    open_page(h, SettingsPage::Models);
 }
 
 fn values(h: &mut Harness) -> (bool, Option<u32>) {
@@ -64,6 +63,26 @@ fn blocked(h: &mut Harness) -> Option<&'static str> {
     h.session.update(&mut h.vcx, |s, cx| {
         rule_editor(cx.entity_id(), cx).blocked(s)
     })
+}
+
+#[gpui::test]
+fn a_link_to_a_rule_shows_its_stored_values_and_writes_nothing(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    seed_rules(&mut h);
+    let writes = h.sent("set_model_approval_policy");
+    for (model, stored) in [(STRICT, (true, Some(50))), (OPEN, (false, None))] {
+        h.session.update(&mut h.vcx, |s, cx| {
+            let anchor = SettingsAnchor::RoleModel {
+                role: ROLE.to_owned(),
+                model: model.to_owned(),
+            };
+            s.open_settings_at(SettingsPage::Models, anchor, cx);
+        });
+        h.drive();
+        assert_eq!(values(&mut h), stored, "{model}");
+        assert_eq!(blocked(&mut h), None, "{model} can be changed right away");
+    }
+    assert_eq!(h.sent("set_model_approval_policy"), writes);
 }
 
 #[gpui::test]
@@ -203,7 +222,7 @@ fn two_windows_keep_separate_rule_drafts(cx: &mut TestAppContext) {
 fn removing_bridge_access_locks_both_token_actions(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     let id = h.session.entity_id();
-    open_tab(&mut h, SettingsTab::Remote);
+    open_page(&mut h, SettingsPage::Tools);
     h.click("settings-bridge-mint");
     h.drive();
     let ui = h.vcx.read(|cx| bridge_token_ui_state(id, cx));
@@ -229,7 +248,7 @@ fn removing_bridge_access_locks_both_token_actions(cx: &mut TestAppContext) {
 fn a_failed_bridge_removal_keeps_the_token_and_shows_why(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     let id = h.session.entity_id();
-    open_tab(&mut h, SettingsTab::Remote);
+    open_page(&mut h, SettingsPage::Tools);
     let token = BridgeTokenDisplay {
         token_id: "btok-unknown".to_owned(),
         token_path: "/state/bridge.token".to_owned(),
@@ -261,7 +280,7 @@ fn shown_policy(h: &mut Harness) -> v1::UpdatePolicy {
 #[gpui::test]
 fn quick_update_policy_edits_do_not_overwrite_each_other(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
-    open_tab(&mut h, SettingsTab::General);
+    open_page(&mut h, SettingsPage::App);
     h.session
         .update(&mut h.vcx, |s, cx| s.refresh_update_status(cx));
     h.drive();
@@ -303,7 +322,7 @@ fn quick_update_policy_edits_do_not_overwrite_each_other(cx: &mut TestAppContext
 fn a_failed_update_policy_edit_keeps_the_confirmed_policy(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     let id = h.session.entity_id();
-    open_tab(&mut h, SettingsTab::General);
+    open_page(&mut h, SettingsPage::App);
     h.session
         .update(&mut h.vcx, |s, cx| s.refresh_update_status(cx));
     h.drive();

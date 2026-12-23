@@ -1,4 +1,4 @@
-//! Icon & favicon editor section for the Project Settings modal.
+//! Icon & favicon editor section of the project page.
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, EntityId, Focusable as _, FontWeight,
@@ -18,8 +18,8 @@ use crate::theme;
 use crate::v1;
 
 use super::{
-    InputSlot, ProjectIconMode, ProjectSettingsDraft, draft_for_session, hrow, modal_input,
-    mutate_draft, vcol,
+    InputSlot, ProjectIconMode, ProjectSettingsDraft, draft_for_session, hrow, mutate_draft,
+    page_input, vcol,
 };
 
 pub const QUICK_EMOJI_PRESETS: [&str; 8] = ["🚀", "⚡", "🔥", "📦", "🛠️", "🌐", "🧪", "🎯"];
@@ -138,7 +138,7 @@ fn render_mode_controls(
         ProjectIconMode::AutoFavicon => {
             let field = input_box(
                 "project-settings-favicon-path",
-                modal_input(InputSlot::FaviconPath, cx),
+                page_input(InputSlot::FaviconPath, cx),
                 disabled,
                 cx,
             );
@@ -215,7 +215,7 @@ fn render_mode_controls(
                 .into_any_element()
         }
         ProjectIconMode::Emoji => {
-            let input = modal_input(InputSlot::Emoji, cx);
+            let input = page_input(InputSlot::Emoji, cx);
             let field =
                 input_box("project-settings-emoji-input", input.clone(), disabled, cx).w(px(160.0));
             let presets: Vec<_> = QUICK_EMOJI_PRESETS
@@ -268,7 +268,7 @@ fn render_mode_controls(
         ProjectIconMode::Monogram => {
             let field = input_box(
                 "project-settings-monogram-input",
-                modal_input(InputSlot::Monogram, cx),
+                page_input(InputSlot::Monogram, cx),
                 disabled,
                 cx,
             )

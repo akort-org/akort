@@ -311,20 +311,20 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
 
 #[test]
 fn view_stems_and_overlay_geometry_contracts() {
-    assert_eq!(VIEW_STEMS.len(), 47);
+    assert_eq!(VIEW_STEMS.len(), 57);
     let unique: BTreeSet<&str> = VIEW_STEMS.iter().copied().collect();
-    assert_eq!(unique.len(), 47, "all 47 view stems must be unique");
+    assert_eq!(unique.len(), 57, "all 57 view stems must be unique");
     for stem in VIEW_STEMS {
         assert!(!stem.ends_with("-dark"), "stem `{stem}` must omit -dark");
-        if stem == "imports" {
+        if matches!(stem, "imports" | "usage") {
             continue;
         }
         let (prefix, suffix) = stem.split_once('-').expect("each stem has prefix and slug");
         let is_board_num = prefix.len() == 3 && prefix.chars().all(|c| c.is_ascii_digit());
-        let is_wave2 = prefix == "w2";
+        let is_family = matches!(prefix, "w2" | "settings");
         assert!(
-            is_board_num || is_wave2,
-            "stem `{stem}` prefix must be 3 digits or `w2`"
+            is_board_num || is_family,
+            "stem `{stem}` prefix must be 3 digits, `w2` or `settings`"
         );
         assert!(!suffix.is_empty());
     }

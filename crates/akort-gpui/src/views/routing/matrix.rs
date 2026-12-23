@@ -1,15 +1,17 @@
 //! Capability matrix: what each provider supports, with one legend and one search box.
 
 use super::*;
+use crate::views::settings::parts::page_title;
 
 const COLLAPSED_ROWS: usize = 12;
 const NAME_W: f32 = 168.0;
 
-pub(super) fn render_matrix(
+pub(in crate::views) fn render_compare(
     session: &DesktopSession,
-    bump: f32,
+    layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
+    let bump = layout.type_bump;
     ensure_capabilities_fetched(session, cx);
     let search = search_input(bump, cx);
     let query = search.read(cx).text().to_owned();
@@ -70,6 +72,7 @@ pub(super) fn render_matrix(
 
     let mut content = col()
         .gap(px(16.0))
+        .child(page_title("Compare providers", None, None, bump))
         .child(render_toolbar(&all_rows, filter, &search, &query, cx))
         .child(col().gap(px(10.0)).child(render_legend(bump)).child(table));
     if filtered.len() > COLLAPSED_ROWS && needle.is_empty() {
@@ -91,8 +94,7 @@ pub(super) fn render_matrix(
             ),
         );
     }
-    content = content.children(render_selected(&all_rows, &selected_cell, bump));
-    page_scroll("matrix-scroll", frame::PAGE_W, content).into_any_element()
+    content.children(render_selected(&all_rows, &selected_cell, bump))
 }
 
 fn search_input(bump: f32, cx: &mut Context<DesktopSession>) -> Entity<TextInput> {

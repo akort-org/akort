@@ -7,9 +7,7 @@ use gpui::{
 
 use crate::components;
 use crate::layout::LayoutRects;
-use crate::session::{
-    DesktopSession, DetailsSubView, EnvTab, ManagementView, PanelTab, RoutingTab,
-};
+use crate::session::{DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsPage};
 use crate::theme::{self, AgentState, radius};
 use crate::v1;
 
@@ -129,6 +127,7 @@ fn strip_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .rounded(px(radius::CHIP))
         .hover(|s| s.bg(theme::RAISED))
         .cursor_pointer()
+        .debug_selector(move || id.to_owned())
 }
 
 pub(super) fn render_status(
@@ -168,9 +167,9 @@ pub(super) fn render_status(
         .gap(px(8.0))
         .child(
             connection
-                .tooltip(components::text_tooltip("Open environments"))
+                .tooltip(components::text_tooltip("Open machines"))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
+                    s.open_settings(SettingsPage::Machines, cx);
                 })),
         )
         .child(
@@ -213,6 +212,7 @@ pub(super) fn render_status(
         right = right.child(
             div()
                 .id("status-update-pill")
+                .debug_selector(|| "status-update-pill".to_owned())
                 .flex()
                 .flex_row()
                 .flex_none()
@@ -258,7 +258,7 @@ pub(super) fn render_status(
         usage
             .tooltip(components::text_tooltip("Open usage"))
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                s.open_management(Some(ManagementView::Routing(RoutingTab::Usage)), cx);
+                s.open_management(Some(ManagementView::Usage), cx);
             })),
     );
 

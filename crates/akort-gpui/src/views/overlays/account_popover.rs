@@ -11,9 +11,7 @@ use gpui::{
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
-use crate::session::{
-    DesktopSession, EnvTab, ManagementView, RoutingTab, SettingsTab, sorted_account_sources,
-};
+use crate::session::{DesktopSession, SettingsPage, sorted_account_sources};
 use crate::theme::{self, AgentState, radius};
 use crate::v1;
 use crate::views::routing::{
@@ -49,10 +47,7 @@ pub(super) fn open_remote_account_settings(
     session: &mut DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) {
-    session.set_settings_tab(SettingsTab::Remote, cx);
-    session.open_management(None, cx);
-    session.set_settings_open(true, cx);
-    session.close_account_popover(cx);
+    session.open_settings(SettingsPage::Machines, cx);
 }
 
 pub(super) fn display_server_host(url: &str) -> String {
@@ -558,8 +553,7 @@ pub(super) fn render_account_popover(
             )
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                s.close_account_popover(cx);
-                s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
+                s.open_settings(SettingsPage::Accounts, cx);
             })),
         )
         .child(
@@ -583,8 +577,7 @@ pub(super) fn render_account_popover(
             )
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                s.close_account_popover(cx);
-                s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
+                s.open_settings(SettingsPage::Machines, cx);
             })),
         );
 

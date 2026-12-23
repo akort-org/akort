@@ -10,16 +10,19 @@ use super::model::display_effort;
 use super::selection::CardMark;
 use super::{format_model_approval_labels, request_id};
 use crate::components::{self, Tone};
-use crate::session::{DesktopSession, SettingsTab};
+use crate::session::{DesktopSession, SettingsAnchor, SettingsPage};
 use crate::theme;
 use crate::v1;
 
-pub(super) fn open_settings_routing(
+/// The rule the request was judged by, in Models.
+pub(super) fn open_approval_rule(
     session: &mut DesktopSession,
+    role: String,
+    model: String,
     cx: &mut Context<DesktopSession>,
 ) {
-    session.set_settings_open(true, cx);
-    session.set_settings_tab(SettingsTab::Routing, cx);
+    let anchor = SettingsAnchor::RoleModel { role, model };
+    session.open_settings_at(SettingsPage::Models, anchor, cx);
 }
 
 fn route_details(
@@ -132,11 +135,14 @@ pub(super) fn model_approval_card(
         )
         .into_any_element()
     };
+    let rule = (role_key.clone(), model_key.clone());
     let edit_policy = components::ghost_button(
         SharedString::from(format!("model-approval-edit-policy-{req_id}")),
         "Edit policy",
     )
-    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_settings_routing(s, cx)));
+    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        open_approval_rule(s, rule.0.clone(), rule.1.clone(), cx);
+    }));
 
     let model = if model_key.trim().is_empty() {
         "this model"

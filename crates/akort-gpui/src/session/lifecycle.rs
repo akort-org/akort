@@ -11,8 +11,8 @@ use gpui::{App, Context};
 
 use super::{
     COORDINATOR_TRANSCRIPT, CoordinationAccountState, DesktopSession, DetailsSubView,
-    OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, RemoteConnectMode, SchedulesUi,
-    SessionEvent, SettingsTab, WindowSlot, chat_ux, interests::COORDINATOR_QUEUE, pr_guides,
+    OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, SchedulesUi, SessionEvent, SettingsPage,
+    WindowSlot, chat_ux, interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
 
@@ -85,6 +85,7 @@ impl DesktopSession {
             Arc::default()
         };
         let mut session = Self {
+            entity_id: cx.entity_id(),
             rt,
             store,
             shadow,
@@ -121,11 +122,14 @@ impl DesktopSession {
             portrait_fraction: crate::layout::PORTRAIT_TOP_FRACTION,
             drawer_open: false,
             settings_open: false,
-            settings_tab: SettingsTab::General,
+            settings_page: SettingsPage::default(),
+            settings_anchor: None,
+            settings_query: String::new(),
+            settings_menu: None,
+            settings_return: None,
+            settings_visit_seq: 0,
             new_thread_popover_open: false,
             new_thread_initial_project_id: None,
-            project_settings_project_id: None,
-            project_settings_session_seq: 0,
             new_thread_submitting: false,
             new_thread_submit_seq: 0,
             new_thread_open_seq: 0,
@@ -138,7 +142,6 @@ impl DesktopSession {
             outgoing: chat_ux::outgoing::OutgoingMessages::default(),
             older: super::older_pages::OlderPages::default(),
             coordination_account: CoordinationAccountState::default(),
-            remote_connect_mode: RemoteConnectMode::default(),
             tree_expanded_decks: HashSet::new(),
             pending_reveal_agent: None,
             recovery_drawer_open: false,

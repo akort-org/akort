@@ -22,6 +22,8 @@ pub(crate) struct ProjectFace {
 
 pub(crate) struct ProjectThreads {
     pub(crate) project: Arc<ProjectFace>,
+    /// False for a group that only its threads name.
+    pub(crate) recorded: bool,
     /// The host the project record names; empty when there is no record.
     env_id: String,
     /// Threads that are not archived, in id order.
@@ -81,7 +83,7 @@ impl ProjectIndex {
                 settings: project.settings,
                 revision: r.revision,
             };
-            groups.insert(id, ProjectThreads::new(face, r.environment_id));
+            groups.insert(id, ProjectThreads::new(face, r.environment_id, true));
         }
         let missions = Arc::clone(&session.snapshot.missions);
         for (id, mission) in missions.iter() {
@@ -101,7 +103,7 @@ impl ProjectIndex {
                 };
                 groups.insert(
                     project_id.to_owned(),
-                    ProjectThreads::new(face, String::new()),
+                    ProjectThreads::new(face, String::new(), false),
                 );
             }
             if let Some(group) = groups.get_mut(project_id) {
@@ -136,8 +138,9 @@ impl ProjectIndex {
 }
 
 impl ProjectThreads {
-    fn new(project: ProjectFace, env_id: String) -> Self {
+    fn new(project: ProjectFace, env_id: String, recorded: bool) -> Self {
         Self {
+            recorded,
             project: Arc::new(project),
             env_id,
             thread_ids: Vec::new(),

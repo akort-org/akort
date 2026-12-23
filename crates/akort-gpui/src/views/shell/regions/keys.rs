@@ -354,7 +354,8 @@ pub(crate) struct RootModel {
     pub(crate) page: Page,
     pub(crate) inline_target: Option<AgentTarget>,
     pub(crate) active_tab: PanelTab,
-    pub(crate) settings_open: bool,
+    /// Changes with every page of Settings that opens; `None` while it is closed.
+    pub(crate) settings_visit: Option<u64>,
     pub(crate) mission_id: String,
     pub(crate) drawer_open: bool,
     pub(crate) top_overlay: Option<DismissTarget>,
@@ -366,7 +367,7 @@ impl RootModel {
             page: Page::of(session),
             inline_target: session.inline_agent.clone(),
             active_tab: session.active_tab,
-            settings_open: session.settings_open,
+            settings_visit: session.settings_open.then(|| session.settings_visit_seq()),
             mission_id: session.active_mission_id.clone(),
             drawer_open: session.drawer_open,
             top_overlay: session.top_overlay(),

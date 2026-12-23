@@ -81,7 +81,7 @@ fn open_home_closes_other_layers_and_escape_returns_to_the_thread(cx: &mut TestA
         s.active_mission_id.clone()
     });
     session.update(&mut vcx, |s, cx| {
-        s.set_settings_open(true, cx);
+        s.reopen_settings(cx);
         s.set_drawer_open(true, cx);
         s.toggle_account_popover(cx);
         s.open_route_picker_for(None, cx);
@@ -156,7 +156,7 @@ fn boot_and_closed_pages_without_a_thread_show_home(cx: &mut TestAppContext) {
     vcx.simulate_keystrokes("escape");
     session.read_with(&vcx, |s, _| assert_eq!(s.visible_management(), HOME));
 
-    session.update(&mut vcx, |s, cx| s.set_settings_open(true, cx));
+    session.update(&mut vcx, |s, cx| s.reopen_settings(cx));
     session.read_with(&vcx, |s, _| {
         assert_eq!(s.visible_management(), None, "settings replaces Home");
         assert!(s.full_page_open());
@@ -248,7 +248,7 @@ fn settings_is_a_full_page_in_both_orientations(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_root(cx, true, |_| {});
     session.update(&mut vcx, |s, cx| {
         s.set_panel_collapsed(true, cx);
-        s.set_settings_open(true, cx);
+        s.reopen_settings(cx);
     });
     for (w, h) in [(1440.0, 900.0), (1080.0, 1920.0)] {
         vcx.simulate_resize(size(px(w), px(h)));

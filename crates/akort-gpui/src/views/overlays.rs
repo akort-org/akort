@@ -10,7 +10,9 @@ use gpui::{
 
 use crate::components;
 use crate::layout::{LayoutRects, Rect};
-use crate::session::{DesktopSession, DetailsSubView, ManagementView, PanelTab, RoutingTab};
+use crate::session::{
+    DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
+};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, AgentState};
 use crate::v1;
@@ -295,7 +297,6 @@ pub fn render_overlays_for_window(
         sync_palette_lifecycle(session, cx);
         new_thread::sync_new_thread_lifecycle(session, cx);
         route_picker::sync_route_picker_lifecycle(session, cx);
-        crate::views::project_settings::sync_project_settings_lifecycle(session, cx);
         let account_open_gen = sync_account_popover_lifecycle(session, cx);
 
         if let Some(banner) = session
@@ -364,13 +365,6 @@ pub fn render_overlays_for_window(
                 account_open_gen,
                 cx,
             ));
-        }
-
-        if session.project_settings_project_id.is_some() {
-            any = true;
-            layers = layers.child(
-                crate::views::project_settings::render_project_settings_modal(session, layout, cx),
-            );
         }
 
         if !session.toasts.is_empty() {
@@ -496,7 +490,12 @@ pub enum PaletteAction {
     OpenAgentInline(String),
     OpenPr(String),
     OpenNeedsYou,
-    OpenRoutingRegistry,
+    /// By harness key.
+    OpenProvider(String),
+    /// By account id.
+    OpenAccount(String),
+    OpenAccounts,
+    OpenModels,
     OpenNewThread,
     OpenNewThreadForProject(String),
     OpenProjectSettings(String),
@@ -988,8 +987,8 @@ pub fn build_palette_sections(
                 status: None,
                 shortcut: None,
                 metric: format!("{pins} pins"),
-                breadcrumb: "Routing & Accounts".to_owned(),
-                action: PaletteAction::OpenRoutingRegistry,
+                breadcrumb: "Settings / Accounts".to_owned(),
+                action: PaletteAction::OpenAccount(id.clone()),
             });
         }
         sections.push(("HARNESSES".to_owned(), harness_entries, false));
@@ -1409,7 +1408,12 @@ fn palette_entry_from_search_hit(
             "cpu",
             theme::MUTED,
             "Route",
-            PaletteAction::OpenRoutingRegistry,
+            match kind {
+                v1::SearchKind::Harness => PaletteAction::OpenProvider(ref_id.clone()),
+                v1::SearchKind::Account => PaletteAction::OpenAccount(ref_id.clone()),
+                v1::SearchKind::Model => PaletteAction::OpenModels,
+                _ => PaletteAction::OpenAccounts,
+            },
         ),
         v1::SearchKind::Command => {
             let action = match ref_id.as_str() {
@@ -1504,9 +1508,21 @@ pub fn activate_palette_action(
         PaletteAction::OpenNeedsYou => {
             session.set_tab(PanelTab::NeedsYou, cx);
         }
-        PaletteAction::OpenRoutingRegistry => {
-            session.open_management(Some(ManagementView::Routing(RoutingTab::Registry)), cx);
+        PaletteAction::OpenProvider(harness_key) => {
+            session.open_settings(SettingsPage::Provider(harness_key), cx);
         }
+        PaletteAction::OpenAccount(id) => match session.snapshot.accounts.get(&id) {
+            Some(account) => {
+                let provider = SettingsPage::Provider(account.harness_key.clone());
+                session.open_settings_at(provider, SettingsAnchor::Account(id), cx);
+            }
+            None => {
+                tracing::warn!(account = %id, "a found account is not in this workspace");
+                session.open_settings(SettingsPage::Accounts, cx);
+            }
+        },
+        PaletteAction::OpenAccounts => session.open_settings(SettingsPage::Accounts, cx),
+        PaletteAction::OpenModels => session.open_settings(SettingsPage::Models, cx),
         PaletteAction::OpenNewThread => {
             session.open_new_thread_popover(cx);
         }
@@ -1538,8 +1554,7 @@ pub fn activate_palette_action(
             crate::views::details::open_design_inspector(session, None, cx);
         }
         PaletteAction::OpenSettings => {
-            session.open_management(None, cx);
-            session.set_settings_open(true, cx);
+            session.reopen_settings(cx);
         }
         PaletteAction::OpenDetailsStages => {
             session.active_details = DetailsSubView::Stages;
@@ -2634,7 +2649,7 @@ mod tests {
         session.read_with(&vcx, |s, _| {
             assert!(!s.account_popover_open);
             assert!(s.settings_open);
-            assert_eq!(s.settings_tab, crate::session::SettingsTab::Remote);
+            assert_eq!(s.settings_page, SettingsPage::Machines);
             assert!(!s.coordination_account.signed_in);
             assert_eq!(s.coordination_account.user_email, None);
         });

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Global, Image, ImageFormat, RenderImage};
 
-use crate::session::{DesktopSession, ManagementView};
+use crate::session::{DesktopSession, ManagementView, SettingsPage};
 use crate::views::agent_chat::decode::{
     self, MAX_FAVICON_DIMENSION, MAX_FAVICON_PIXELS, SupportedImageFormat, ValidatedImage,
     decode_validated_image_with_limits, validate_image_bytes_with_limits,
@@ -59,7 +59,9 @@ impl FaviconSurface {
             Self::Page => session.visible_management() == Some(ManagementView::Home),
             Self::Palette => session.command_palette_open,
             Self::NewThread => session.new_thread_popover_open,
-            Self::ProjectSettings => session.project_settings_project_id.is_some(),
+            Self::ProjectSettings => {
+                session.settings_open && matches!(session.settings_page, SettingsPage::Project(_))
+            }
         }
     }
 

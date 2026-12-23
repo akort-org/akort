@@ -1,9 +1,6 @@
-//! Title and exit of the full-width pages.
+//! Title and exit of the full-width pages outside Settings.
 
 use crate::session::{DesktopSession, ManagementView};
-
-/// Every page inside the Settings frame; its section nav shows which one is open.
-const SETTINGS_TITLE: &str = "Settings";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageExit {
@@ -20,39 +17,18 @@ pub(crate) struct PageHeader {
 }
 
 impl PageHeader {
+    /// `None` for Settings, which has its own header, and while a thread is on screen.
     pub(super) fn for_session(session: &DesktopSession) -> Option<Self> {
         let has_thread = session.active_mission().is_some();
-        if let Some(view) = session.visible_management() {
-            return Some(Self {
-                title: management_header_title(view),
-                exit: management_exit_copy(view, has_thread).map(|(icon, label)| PageExit {
-                    id: "chrome-back-mission",
-                    icon,
-                    label,
-                }),
-            });
-        }
-        session.settings_open.then(|| {
-            let (icon, label) = page_exit_copy(has_thread);
-            Self {
-                title: SETTINGS_TITLE,
-                exit: Some(PageExit {
-                    id: "settings-close",
-                    icon,
-                    label,
-                }),
-            }
+        let view = session.visible_management()?;
+        Some(Self {
+            title: view.label(),
+            exit: management_exit_copy(view, has_thread).map(|(icon, label)| PageExit {
+                id: "chrome-back-mission",
+                icon,
+                label,
+            }),
         })
-    }
-}
-
-fn management_header_title(view: ManagementView) -> &'static str {
-    match view {
-        ManagementView::Home => "Home",
-        ManagementView::Routing(_) | ManagementView::Environments(_) => SETTINGS_TITLE,
-        ManagementView::Onboarding(_) => "Onboarding",
-        ManagementView::Docs => "Docs",
-        ManagementView::Schedules => "Schedules",
     }
 }
 
@@ -78,20 +54,7 @@ fn management_exit_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{EnvTab, OnboardingStep, RoutingTab};
-
-    #[test]
-    fn every_page_in_the_settings_frame_is_titled_settings() {
-        for view in [
-            ManagementView::Routing(RoutingTab::Pools),
-            ManagementView::Environments(EnvTab::Machines),
-            ManagementView::Environments(EnvTab::Connect),
-        ] {
-            assert_eq!(management_header_title(view), SETTINGS_TITLE);
-        }
-        assert_eq!(SETTINGS_TITLE, "Settings");
-        assert_eq!(management_header_title(ManagementView::Home), "Home");
-    }
+    use crate::session::OnboardingStep;
 
     #[test]
     fn management_exit_copy_matches_context() {
@@ -103,7 +66,7 @@ mod tests {
             Some(("x", "Skip setup"))
         );
         assert_eq!(
-            management_exit_copy(ManagementView::Routing(RoutingTab::Registry), false),
+            management_exit_copy(ManagementView::Usage, false),
             Some(("x", "Close"))
         );
         assert_eq!(management_exit_copy(ManagementView::Home, true), back);

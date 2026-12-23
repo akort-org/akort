@@ -1,7 +1,7 @@
 mod approvals_support;
 
 use akort_client::StoreSnapshot;
-use akort_gpui::session::{ManagementView, RoutingTab, SettingsTab};
+use akort_gpui::session::SettingsPage;
 use akort_gpui::v1;
 use akort_gpui::v1 as gpui_v1;
 use akort_gpui::views::routing::{
@@ -297,7 +297,7 @@ fn shadow_routing_renders_live_mcp_servers_and_empty_states_without_fakes(cx: &m
     reset_mcp_cache_for_test(session_id);
 
     h.session.update(&mut h.vcx, |s, cx| {
-        s.open_management(Some(ManagementView::Routing(RoutingTab::Mcp)), cx);
+        s.open_settings(SettingsPage::Tools, cx);
     });
     h.settle_session(cx, "live mcp servers fetched", |_| {
         cached_mcp_servers_for_session(session_id).is_some_and(|rows| !rows.is_empty())
@@ -375,11 +375,11 @@ fn shadow_routing_renders_live_mcp_servers_and_empty_states_without_fakes(cx: &m
 
     h.session.update(&mut h.vcx, |s, cx| {
         s.snapshot = Arc::new(StoreSnapshot::default());
-        s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
+        s.open_settings(SettingsPage::Accounts, cx);
     });
     h.vcx.run_until_parked();
     h.session.update(&mut h.vcx, |s, cx| {
-        s.open_management(Some(ManagementView::Routing(RoutingTab::Roles)), cx);
+        s.open_settings(SettingsPage::Models, cx);
     });
     h.vcx.run_until_parked();
     reset_mcp_cache_for_test(session_id);
@@ -394,8 +394,7 @@ fn shadow_settings_bridge_token_mints_rotates_and_handles_errors_without_secrets
     h.vcx
         .update(|_, cx| reset_bridge_token_ui_state(session_id, cx));
     h.session.update(&mut h.vcx, |s, cx| {
-        s.set_settings_open(true, cx);
-        s.set_settings_tab(SettingsTab::Remote, cx);
+        s.open_settings(SettingsPage::Tools, cx);
     });
     h.vcx.run_until_parked();
 

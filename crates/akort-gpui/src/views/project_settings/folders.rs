@@ -1,4 +1,4 @@
-//! Multirepo tracked folders manager section for the Project Settings modal.
+//! Multirepo tracked folders manager section of the project page.
 
 use gpui::{
     AnyElement, ClickEvent, Context, EntityId, Focusable as _, FontWeight, InteractiveElement,
@@ -10,7 +10,7 @@ use crate::session::DesktopSession;
 use crate::theme;
 use crate::v1;
 
-use super::{InputSlot, ProjectSettingsDraft, draft_for_session, modal_input, mutate_draft};
+use super::{InputSlot, ProjectSettingsDraft, draft_for_session, mutate_draft, page_input};
 
 pub fn normalize_folder_path(path: &str) -> String {
     let trimmed = path.trim();
@@ -88,8 +88,8 @@ pub(crate) fn add_draft_folder(session_id: EntityId, cx: &mut Context<DesktopSes
                 d.new_folder_path.clear();
                 d.error = None;
             });
-            let name_in = modal_input(InputSlot::FolderName, cx);
-            let path_in = modal_input(InputSlot::FolderPath, cx);
+            let name_in = page_input(InputSlot::FolderName, cx);
+            let path_in = page_input(InputSlot::FolderPath, cx);
             name_in.update(cx, |i, cx| i.sync_external("", cx));
             path_in.update(cx, |i, cx| i.sync_external("", cx));
             cx.notify();
@@ -108,8 +108,8 @@ pub fn render_tracked_folders_section(
 ) -> AnyElement {
     let session_id = cx.entity_id();
     let disabled = draft.saving;
-    let name_in = modal_input(InputSlot::FolderName, cx);
-    let path_in = modal_input(InputSlot::FolderPath, cx);
+    let name_in = page_input(InputSlot::FolderName, cx);
+    let path_in = page_input(InputSlot::FolderPath, cx);
     let name_focus = name_in.focus_handle(cx);
     let path_focus = path_in.focus_handle(cx);
 

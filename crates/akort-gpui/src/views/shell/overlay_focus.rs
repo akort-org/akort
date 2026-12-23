@@ -6,6 +6,7 @@ use crate::layout::{LayoutMode, mode_for};
 use crate::views::shortcuts::DismissTarget;
 
 use super::RootView;
+use super::settings_rail::is_search_focused;
 
 impl RootView {
     /// The overlay covering the page; the sidebar drawer covers it only in portrait.
@@ -58,6 +59,11 @@ impl RootView {
         match (previous, overlay) {
             (None, None) => return false,
             (None, Some(top)) => {
+                if top == DismissTarget::SidebarDrawer && is_search_focused(window, cx) {
+                    // Opened to search: the field in the drawer already has the keyboard.
+                    self.focused_overlay = Some(top);
+                    return true;
+                }
                 if !surface_transitioned {
                     self.prior_focus = focused;
                 }

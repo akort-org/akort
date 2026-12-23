@@ -38,6 +38,7 @@ mod request_answers;
 mod route_handoffs;
 mod schedules;
 mod send;
+mod settings_nav;
 mod targets;
 #[cfg(test)]
 mod tests;
@@ -77,18 +78,20 @@ pub use interests::{bootstrap_store, settled, sync_mission_interests};
 pub use pr_guides::GuideLoad;
 pub(crate) use request_answers::AnswerNotice;
 pub use schedules::SchedulesUi;
+pub use settings_nav::{SettingsAnchor, SettingsPage};
 pub use thread_launch::ThreadLaunch;
 pub use types::{
-    ContextMenuState, CoordinationAccountState, DetailsSubView, EnvTab, ManagementView,
+    ContextMenuState, CoordinationAccountState, DetailsSubView, ManagementView,
     OnboardingBatchPhase, OnboardingBatchState, OnboardingStep, PanelTab, PlanSubView, PrSubTab,
-    RemoteConnectMode, RoutingTab, SCHEDULE_CREATE_BUSY_KEY, SettingsTab, ToastItem, ToastKind,
-    ToastUndoAction, WorkspaceImportOp,
+    SCHEDULE_CREATE_BUSY_KEY, ToastItem, ToastKind, ToastUndoAction, WorkspaceImportOp,
 };
 pub use window_keys::{PopoutSurface, VIEW_STEMS, WindowKey, WindowSlot};
 
 use crate::v1;
 
 pub struct DesktopSession {
+    /// Its own entity, for view state kept per session outside it.
+    pub(crate) entity_id: gpui::EntityId,
     pub rt: Arc<tokio::runtime::Runtime>,
     pub store: AkortStore,
     pub shadow: Option<ShadowControls>,
@@ -126,11 +129,17 @@ pub struct DesktopSession {
     pub portrait_fraction: f32,
     pub drawer_open: bool,
     pub settings_open: bool,
-    pub settings_tab: SettingsTab,
+    pub settings_page: SettingsPage,
+    pub settings_anchor: Option<SettingsAnchor>,
+    /// Non-empty: search results replace the page body.
+    pub settings_query: String,
+    /// The open menu of a Settings page, by its control's id.
+    pub settings_menu: Option<gpui::SharedString>,
+    /// The full page Settings was opened from; `None` returns to the thread, or Home without one.
+    settings_return: Option<ManagementView>,
+    settings_visit_seq: u64,
     pub new_thread_popover_open: bool,
     pub new_thread_initial_project_id: Option<String>,
-    pub project_settings_project_id: Option<String>,
-    pub project_settings_session_seq: u64,
     pub new_thread_submitting: bool,
     pub new_thread_submit_seq: u64,
     new_thread_open_seq: u64,
@@ -143,7 +152,6 @@ pub struct DesktopSession {
     outgoing: chat_ux::outgoing::OutgoingMessages,
     older: older_pages::OlderPages,
     pub coordination_account: CoordinationAccountState,
-    pub remote_connect_mode: RemoteConnectMode,
     pub tree_expanded_decks: HashSet<String>,
     pub pending_reveal_agent: Option<String>,
     pub recovery_drawer_open: bool,

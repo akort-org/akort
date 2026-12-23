@@ -11,9 +11,6 @@ use crate::session::DesktopSession;
 use crate::text_input::TextInput;
 use crate::theme::{self, Token};
 
-/// Width of the master list beside a detail pane.
-pub(in crate::views) const LIST_W: f32 = 240.0;
-
 pub(in crate::views) fn row() -> Div {
     div().flex().flex_row().items_center().min_w_0()
 }
@@ -227,6 +224,13 @@ pub(in crate::views) fn is_open(key: &str, cx: &mut Context<DesktopSession>) -> 
         .contains(key)
 }
 
+pub(in crate::views) fn toggle_open(key: SharedString, cx: &mut Context<DesktopSession>) {
+    let details = &mut cx.default_global::<SettingsUiState>().open_details;
+    if !details.remove(&key) {
+        details.insert(key);
+    }
+}
+
 /// Collapsed-by-default technical detail; `body` is built only while open.
 pub(in crate::views) fn disclosure(
     key: &'static str,
@@ -257,10 +261,7 @@ pub(in crate::views) fn disclosure(
             label,
         ))
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-            let details = &mut cx.default_global::<SettingsUiState>().open_details;
-            if !details.remove(key) {
-                details.insert(key);
-            }
+            toggle_open(key.into(), cx);
             cx.notify();
         }));
     let mut wrap = col().child(toggle);
@@ -307,18 +308,7 @@ pub(in crate::views) fn card_header(
         )
 }
 
-/// Group heading inside a master list.
-pub(in crate::views) fn list_label(label: &str, count: usize) -> Div {
-    row()
-        .gap(px(6.0))
-        .px(px(12.0))
-        .pt(px(12.0))
-        .pb(px(6.0))
-        .child(components::section_label(label.to_owned()))
-        .child(components::section_label(count.to_string()).text_color(theme::DISABLED))
-}
-
-/// Selectable master-list row; append its content.
+/// Selectable list row; append its content.
 pub(in crate::views) fn list_row(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     let base = row()
         .id(id)
@@ -334,37 +324,4 @@ pub(in crate::views) fn list_row(id: impl Into<ElementId>, active: bool) -> Stat
     } else {
         base.hover(|s| s.bg(theme::RAISED))
     }
-}
-
-/// Scrolling master list column.
-pub(in crate::views) fn list_column(id: impl Into<ElementId>) -> Stateful<Div> {
-    col()
-        .id(id)
-        .flex_none()
-        .w(px(LIST_W))
-        .h_full()
-        .px(px(8.0))
-        .pb(px(12.0))
-        .gap(px(2.0))
-        .bg(theme::NAV)
-        .border_r_1()
-        .border_color(theme::HAIRLINE)
-        .overflow_y_scroll()
-}
-
-/// Scrolling page body with its content centred in `max_w`.
-pub(in crate::views) fn page_scroll(
-    id: impl Into<ElementId>,
-    max_w: f32,
-    content: Div,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .px(px(20.0))
-        .pt(px(20.0))
-        .pb(px(32.0))
-        .child(components::page_column(max_w).gap(px(16.0)).child(content))
 }

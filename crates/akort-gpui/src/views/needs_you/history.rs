@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use super::card::{history_row, row, section_heading};
-use super::model_approval::open_settings_routing;
+use super::model_approval::open_approval_rule;
 use super::{
     MAX_VISIBLE_REVERSE_ITEMS, NeedsYouUiState, format_model_approval_labels, request_id,
     resolved_model_approvals, visible_slice_len,
@@ -31,9 +31,17 @@ fn outcome(resolution: &v1::RequestResolution) -> (&'static str, Tone) {
     }
 }
 
-fn edit_policy_button(id: String, cx: &mut Context<DesktopSession>) -> AnyElement {
+fn edit_policy_button(
+    id: String,
+    role: &str,
+    model: &str,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let (role, model) = (role.to_owned(), model.to_owned());
     components::ghost_button(SharedString::from(id), "Edit policy")
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_settings_routing(s, cx)))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            open_approval_rule(s, role.clone(), model.clone(), cx);
+        }))
         .into_any_element()
 }
 
@@ -120,7 +128,12 @@ pub(super) fn render_model_history(
             let (label, tone) = outcome(resolution);
             let mut controls = vec![
                 components::state_pill(label, tone.fg(), tone.fill()).into_any_element(),
-                edit_policy_button(format!("recent-model-edit-{id}"), cx),
+                edit_policy_button(
+                    format!("recent-model-edit-{id}"),
+                    &body.role_key,
+                    &model_key,
+                    cx,
+                ),
             ];
             if let Some(policy) = current.filter(|p| !p.require_owner_approval) {
                 let policy_revision = if policy.policy_revision > 0 {
@@ -170,7 +183,12 @@ pub(super) fn render_model_history(
         for (idx, policy) in relaxed.into_iter().take(shown).enumerate() {
             let key = format!("{}-{}", policy.role_key, policy.model_key);
             let controls = vec![
-                edit_policy_button(format!("relaxed-policy-edit-{key}"), cx),
+                edit_policy_button(
+                    format!("relaxed-policy-edit-{key}"),
+                    &policy.role_key,
+                    &policy.model_key,
+                    cx,
+                ),
                 require_approval_button(
                     format!("relaxed-policy-require-{key}"),
                     v1::ModelApprovalPolicy {

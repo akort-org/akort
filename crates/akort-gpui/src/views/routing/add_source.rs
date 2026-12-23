@@ -9,7 +9,8 @@ use account_setup::ProviderBinding;
 /// One window's account draft; its provider changes only through [`AddSourceForm::bind`].
 #[derive(Debug, Clone)]
 pub(super) struct AddSourceForm {
-    open: bool,
+    /// The visit of Add account the binding was made in.
+    visit: u64,
     binding: Option<ProviderBinding>,
     pub(super) kind: v1::AccountSourceKind,
     pub(super) id: String,
@@ -23,7 +24,7 @@ pub(super) struct AddSourceForm {
 impl Default for AddSourceForm {
     fn default() -> Self {
         Self {
-            open: false,
+            visit: 0,
             binding: None,
             kind: v1::AccountSourceKind::Local,
             id: String::new(),
@@ -37,12 +38,9 @@ impl Default for AddSourceForm {
 }
 
 impl AddSourceForm {
-    pub(super) fn open_binding(&self) -> Option<ProviderBinding> {
-        self.binding.filter(|_| self.open)
-    }
-
-    pub(super) fn close(&mut self) {
-        self.open = false;
+    #[cfg(test)]
+    pub(super) fn binding(&self) -> Option<ProviderBinding> {
+        self.binding
     }
 
     /// Endpoint, identity and secret belong to one provider and never follow the draft to another.
@@ -57,7 +55,6 @@ impl AddSourceForm {
             self.secret_scheme = None;
         }
         self.binding = Some(binding);
-        self.open = true;
     }
 
     fn clear_text(&mut self) {
@@ -155,14 +152,6 @@ fn sync_inputs(cx: &mut Context<DesktopSession>) {
     }
 }
 
-pub(super) fn is_open(session_id: EntityId) -> bool {
-    ui_state()
-        .lock()
-        .add_source_forms
-        .get(&session_id)
-        .is_some_and(|form| form.open)
-}
-
 /// Forgets the last outcome; a request still running keeps its slot so its result is handled.
 fn drop_settled_outcome(session_id: EntityId) {
     let pending = matches!(
@@ -174,38 +163,48 @@ fn drop_settled_outcome(session_id: EntityId) {
     }
 }
 
-/// Opens the form for `binding`, or moves an open form there; only ever a user's choice.
-pub(super) fn open_form(
-    session: &DesktopSession,
-    binding: ProviderBinding,
-    cx: &mut Context<DesktopSession>,
-) {
-    let session_id = cx.entity_id();
-    with_form(session_id, |form| form.bind(binding));
-    let harness = binding.target(&session.snapshot).harness;
-    account_setup::select_provider(&harness, cx);
-    drop_settled_outcome(session_id);
-    sync_inputs(cx);
-    cx.notify();
-}
-
-/// Opens the account form for a provider the host takes accounts for.
-pub fn open_add_source_form(
+/// The binding of the form on screen. Opening the page binds it anew; the registry changing under it does not.
+pub(super) fn bind_for_visit(
     session: &DesktopSession,
     provider_key: &str,
     cx: &mut Context<DesktopSession>,
-) {
-    match ProviderBinding::new(&session.snapshot, provider_key) {
-        Some(binding) => open_form(session, binding, cx),
-        None => tracing::warn!(provider_key, "no account form for this provider"),
+) -> Option<ProviderBinding> {
+    let (session_id, visit) = (cx.entity_id(), session.settings_visit_seq());
+    let provider = account_setup::supported_provider(provider_key)?;
+    let kept = with_form(session_id, |form| {
+        form.binding
+            .filter(|bound| form.visit == visit && bound.provider == provider)
+    });
+    if kept.is_some() {
+        return kept;
     }
+    let binding = ProviderBinding::new(&session.snapshot, provider)?;
+    with_form(session_id, |form| {
+        form.bind(binding);
+        form.visit = visit;
+    });
+    drop_settled_outcome(session_id);
+    sync_inputs(cx);
+    Some(binding)
 }
 
-pub(super) fn close_form(cx: &mut Context<DesktopSession>) {
-    let session_id = cx.entity_id();
-    with_form(session_id, AddSourceForm::close);
-    drop_settled_outcome(session_id);
-    cx.notify();
+/// Opens Add account for a provider the host takes accounts for.
+pub fn open_add_source_form(
+    session: &mut DesktopSession,
+    provider_key: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if account_setup::supported_provider(provider_key).is_none() {
+        tracing::warn!(provider_key, "no account form for this provider");
+        return;
+    }
+    accounts::open_add_account(session, Some(provider_key), cx);
+}
+
+/// Leaves the form with its draft kept.
+fn close_form(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    drop_settled_outcome(cx.entity_id());
+    session.open_settings(SettingsPage::Accounts, cx);
 }
 
 /// Empties the form after `sent` was stored, unless the user changed anything since sending it.
@@ -227,7 +226,7 @@ pub(super) fn clear_sent_draft(sent: &AddSourceDraft, cx: &mut Context<DesktopSe
 /// Sends the draft for the provider it is bound to, if that provider still takes accounts.
 fn submit_form(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     let form = with_form(cx.entity_id(), |form| form.clone());
-    let Some(binding) = form.open_binding() else {
+    let Some(binding) = form.binding else {
         return;
     };
     if let Some(reason) = binding.refusal(&session.snapshot) {
@@ -298,7 +297,9 @@ pub(super) fn render_add_source_panel(
         if active {
             return segment;
         }
-        segment.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| open_form(s, choice, cx)))
+        segment.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            accounts::open_add_account(s, Some(choice.provider), cx);
+        }))
     }));
 
     let [id_input, label_input, upstream_input, endpoint_input] =
@@ -455,6 +456,7 @@ fn render_actions(
         )
         .child(
             components::ghost_button("add-source-cancel", "Cancel")
-                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| close_form(cx))),
+                .debug_selector(|| "add-source-cancel".to_owned())
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| close_form(s, cx))),
         )
 }

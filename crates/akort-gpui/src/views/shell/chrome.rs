@@ -1,4 +1,4 @@
-//! The 40px header: page title and exit, or the thread header.
+//! The 40px header: page title and exit, the Settings breadcrumb, or the thread header.
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -15,6 +15,7 @@ use crate::views::shortcuts::chord;
 use super::ShellUiState;
 use super::models::header::{HeaderContent, HeaderModel};
 use super::page_header::PageExit;
+use super::settings_header::{render_crumbs, render_scope};
 use super::thread_header::{render_thread_controls, render_thread_title};
 
 /// The panel toggle acts only where a landscape thread shows a Control Panel.
@@ -87,6 +88,10 @@ pub(super) fn render_chrome(
                 exit.map(|exit| render_page_exit(exit, cx)),
             )
         }
+        HeaderContent::Settings(header) => (
+            left.child(render_crumbs(header, layout, cx)),
+            Some(render_scope(header, chrome_rect.w, bump)),
+        ),
         HeaderContent::Thread(thread) => (
             left.child(render_thread_title(thread, layout, chrome_rect.w, cx)),
             Some(render_thread_controls(
@@ -119,11 +124,7 @@ fn render_page_exit(exit: &PageExit, cx: &mut Context<DesktopSession>) -> AnyEle
         .flex_row_reverse()
         .child(components::icon(exit.icon, 13.0, theme::MUTED))
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            if s.active_management.is_some() {
-                s.open_management(None, cx);
-            } else {
-                s.set_settings_open(false, cx);
-            }
+            s.open_management(None, cx);
         }))
         .into_any_element()
 }

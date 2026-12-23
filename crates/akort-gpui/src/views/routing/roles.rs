@@ -3,7 +3,7 @@
 use super::*;
 use crate::views::settings::widgets::switch;
 
-const ROLES: [&str; 12] = [
+pub(super) const ROLES: [&str; 12] = [
     "Coordinator",
     "Lead",
     "Implementer",
@@ -17,13 +17,12 @@ const ROLES: [&str; 12] = [
     "Docs",
     "Security",
 ];
-const COLUMN_W: f32 = 860.0;
 
 pub(super) fn render_roles(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
     let role = ui_state().lock().selected_role.clone();
     let role_key = role.to_ascii_lowercase();
     if let Some(policy) = find_policy_for_role(&session.snapshot, &role_key) {
@@ -31,8 +30,9 @@ pub(super) fn render_roles(
     }
     let (draft, fetching) = hydrated_draft(session, &role_key, cx.entity_id());
 
-    let content = col()
+    col()
         .gap(px(16.0))
+        .child(render_role_picker(&role, cx))
         .child(role_chain::render_role_header(
             session, &role, &role_key, &draft, fetching, bump, cx,
         ))
@@ -52,20 +52,7 @@ pub(super) fn render_roles(
         .children(
             (session.dev_mode && session.is_shadow())
                 .then(|| role_chain::render_fault_simulator(bump, cx)),
-        );
-    div()
-        .flex()
-        .flex_row()
-        .flex_1()
-        .min_h_0()
-        .child(render_role_list(&role, bump, cx))
-        .child(
-            col()
-                .flex_1()
-                .h_full()
-                .child(page_scroll("roles-editor-scroll", COLUMN_W, content)),
         )
-        .into_any_element()
 }
 
 /// The role's draft, refreshed from the snapshot unless it has unsaved edits.
@@ -115,27 +102,16 @@ fn hydrated_draft(
     (draft, fetching)
 }
 
-fn render_role_list(
-    selected: &str,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Stateful<Div> {
-    list_column("role-list")
-        .child(list_label("Roles", ROLES.len()))
+fn render_role_picker(selected: &str, cx: &mut Context<DesktopSession>) -> Div {
+    row()
+        .flex_wrap()
+        .gap(px(6.0))
         .children(ROLES.into_iter().map(|role| {
-            let active = selected == role;
-            list_row(SharedString::from(format!("role-item-{role}")), active)
-                .gap(px(10.0))
-                .child(components::icon(
-                    theme::role_icon_name(&role.to_ascii_lowercase()),
-                    14.0,
-                    if active { theme::INK } else { theme::TERTIARY },
-                ))
-                .child(components::text(
-                    theme::size::NODE_TITLE + bump,
-                    if active { theme::INK } else { theme::BODY },
-                    role,
-                ))
+            let id = format!("role-item-{role}");
+            components::pill_chip(role, selected == role)
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id)
+                .cursor_pointer()
                 .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                     ui_state().lock().selected_role = role.to_owned();
                     cx.notify();

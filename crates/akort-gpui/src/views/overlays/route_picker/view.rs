@@ -10,7 +10,7 @@ use gpui::{
 use super::*;
 use crate::components;
 use crate::perf::ease_out_quint;
-use crate::session::{ManagementView, RoutingTab};
+use crate::session::SettingsPage;
 use crate::views::overlays::{AutoFocusSlot, auto_focus_hook, footer_hint, overlay_keycap};
 use crate::views::placed;
 
@@ -288,11 +288,7 @@ pub(in crate::views::overlays) fn render_route_picker(
                                 ))
                                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
-                                    s.route_picker_open = false;
-                                    s.route_picker_target_agent = None;
-                                    s.active_management =
-                                        Some(ManagementView::Routing(RoutingTab::Registry));
-                                    cx.notify();
+                                    s.open_settings(SettingsPage::Accounts, cx);
                                 })),
                         ),
                 )

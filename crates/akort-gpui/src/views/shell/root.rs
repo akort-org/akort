@@ -242,7 +242,7 @@ impl Render for RootView {
         let surface_transitioned = !same_mission
             || drawn.inline_target.is_some() && drawn.inline_target != model.inline_target
             || drawn.active_tab != model.active_tab
-            || drawn.settings_open != model.settings_open
+            || drawn.settings_visit != model.settings_visit
             || drawn.full_page_open() != model.full_page_open();
         self.drawn_model = model.clone();
 

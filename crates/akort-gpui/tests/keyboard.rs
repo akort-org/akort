@@ -10,7 +10,7 @@ use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use akort_gpui::perf::{cull, layout_tree};
 use akort_gpui::session::{
     DesktopSession, HandoffContextMode, HandoffTiming, ManagementView, MenuAnchor, PanelTab,
-    RoutingTab, StagedHandoff, bootstrap_store, default_context_mode,
+    StagedHandoff, bootstrap_store, default_context_mode,
 };
 use akort_gpui::text_input::input_for;
 use akort_gpui::v1;
@@ -342,9 +342,8 @@ fn escape_unwinds_one_layer_per_press(cx: &mut TestAppContext) {
     );
 
     h.session.update(&mut h.vcx, |s, cx| {
-        s.active_management = Some(ManagementView::Routing(RoutingTab::Pools));
-        s.settings_open = true;
-        cx.notify();
+        s.open_management(Some(ManagementView::Usage), cx);
+        s.reopen_settings(cx);
     });
     h.vcx.run_until_parked();
     h.vcx.simulate_keystrokes("escape");

@@ -62,11 +62,12 @@ pub(super) fn nothing_to_connect(snapshot: &StoreSnapshot) -> (&'static str, Str
     }
 }
 
-pub(super) fn render_registry(
+pub(in crate::views) fn render_other_providers(
     session: &DesktopSession,
-    bump: f32,
+    layout: &LayoutRects,
     _cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
+    let bump = layout.type_bump;
     let harnesses = &session.snapshot.harnesses;
     let with_connection = |wanted: v1::HarnessConnection| {
         harnesses
@@ -97,12 +98,8 @@ pub(super) fn render_registry(
     let mut content = col().gap(px(16.0)).child(header);
     if available.is_empty() && custom.is_empty() && local.is_empty() {
         let (title, body) = nothing_to_connect(&session.snapshot);
-        return page_scroll(
-            "registry-scroll",
-            frame::PAGE_W,
-            content.child(components::card().child(components::empty_state("blocks", title, body))),
-        )
-        .into_any_element();
+        return content
+            .child(components::card().child(components::empty_state("blocks", title, body)));
     }
 
     if !available.is_empty() {
@@ -152,5 +149,5 @@ pub(super) fn render_registry(
             .collect();
         content = content.child(group("Local models", local.len(), rows, bump));
     }
-    page_scroll("registry-scroll", frame::PAGE_W, content).into_any_element()
+    content
 }

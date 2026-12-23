@@ -1,32 +1,13 @@
-//! Account & remote: sync account, ways to connect, GitHub and the browser extension.
+//! The sync account card, and the header its sibling credential cards share.
 
 use super::widgets::{
-    col, disclosure, field, notice, row, rows_card, section, setting_row, switch, title_block,
+    col, disclosure, field, notice, row, rows_card, setting_row, switch, title_block,
 };
 use super::*;
 use gpui::InteractiveElement as _;
 
 use crate::components::Tone;
 use crate::views::environments::SYNC_UNAVAILABLE;
-
-pub(super) fn render_remote_tab(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    col()
-        .gap(px(24.0))
-        .child(section("SYNC", render_sync_card(session, bump, cx)))
-        .child(section("CONNECT A MACHINE", render_connect_card(bump, cx)))
-        .child(section(
-            "GITHUB",
-            forge::render_forge_card(session, bump, cx),
-        ))
-        .child(section(
-            "BROWSER EXTENSION",
-            bridge::render_bridge_card(session, bump, cx),
-        ))
-}
 
 fn toggle_sync(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     let next = !s.coordination_account.enabled;
@@ -74,7 +55,11 @@ fn push_signin_notice(s: &mut DesktopSession, cx: &mut Context<DesktopSession>) 
     s.push_info_toast(title, Some(detail.into()), cx);
 }
 
-fn render_sync_card(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+pub(in crate::views) fn render_sync_card(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     if !session.is_shadow() {
         let pill = components::state_pill(
             "Not available yet",
@@ -144,63 +129,6 @@ fn render_sync_card(session: &DesktopSession, bump: f32, cx: &mut Context<Deskto
         .into_any_element(),
     );
     rows_card(rows)
-}
-
-fn render_connect_card(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let mode_row = |id: &'static str,
-                    title: &'static str,
-                    pill: Div,
-                    detail: &'static str,
-                    mode: RemoteConnectMode,
-                    cx: &mut Context<DesktopSession>| {
-        row()
-            .justify_between()
-            .gap(px(16.0))
-            .px(px(16.0))
-            .py(px(12.0))
-            .child(
-                col()
-                    .flex_1()
-                    .gap(px(3.0))
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(components::title(theme::size::NODE_TITLE + bump, title))
-                            .child(pill),
-                    )
-                    .child(components::metadata(
-                        theme::size::CHROME_SMALL + bump,
-                        detail,
-                    )),
-            )
-            .child(
-                components::secondary_button(id, "Set up")
-                    .debug_selector(move || id.to_owned())
-                    .flex_none()
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.remote_connect_mode = mode;
-                        s.open_management(Some(ManagementView::Environments(EnvTab::Connect)), cx);
-                    })),
-            )
-            .into_any_element()
-    };
-    let tailscale = mode_row(
-        "settings-goto-tailscale",
-        "Tailscale and a pairing code",
-        components::state_pill("Recommended", Tone::Positive.fg(), Tone::Positive.fill()),
-        "Machines talk directly over your private network. No account needed.",
-        RemoteConnectMode::TailscalePairing,
-        cx,
-    );
-    let direct = mode_row(
-        "settings-goto-direct",
-        "Public IP address",
-        components::state_pill("Less secure", Tone::Warn.fg(), Tone::Warn.fill()),
-        "For servers you already protect with a certificate and a firewall allowlist.",
-        RemoteConnectMode::DirectPublicIp,
-        cx,
-    );
-    rows_card([tailscale, direct])
 }
 
 /// Header row of a credential card: title, explanation and one state pill.

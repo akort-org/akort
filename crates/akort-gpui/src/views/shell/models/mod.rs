@@ -1,6 +1,7 @@
 //! What the rail, header and status draw, computed ahead of rendering. The models join with their regions' `&Model` render functions.
 
 pub(crate) mod rail;
+pub(crate) mod settings_rail;
 
 pub(crate) mod header;
 pub(crate) mod status;

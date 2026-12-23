@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use gpui::{App, Entity, ListState};
 
+use super::settings_rail::{ProjectFaces, SettingsRailModel};
 use super::{ArcMemo, OpenRequests};
 use crate::session::{DesktopSession, ManagementView, PanelTab};
 use crate::v1;
@@ -31,6 +32,8 @@ pub(crate) struct RailModel {
     /// Shown on the account button; `None` when signed out.
     pub(crate) initials: Option<String>,
     pub(crate) projects: ProjectsModel,
+    /// Replaces New thread, Search and the project list while Settings is open.
+    pub(crate) settings: Option<SettingsRailModel>,
 }
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ pub(crate) struct RailState {
     requests: OpenRequests,
     has_running_schedule: ArcMemo<BTreeMap<String, v1::ScheduledTask>, bool>,
     memo: RefCell<Memo>,
+    settings_projects: ProjectFaces,
 }
 
 impl RailState {
@@ -56,6 +60,7 @@ impl RailState {
             requests: OpenRequests::default(),
             has_running_schedule: ArcMemo::default(),
             memo: RefCell::default(),
+            settings_projects: ProjectFaces::default(),
         }
     }
 
@@ -91,7 +96,7 @@ impl RailState {
             schedules_active: management == Some(ManagementView::Schedules),
             has_running_schedule,
             account_open: session.account_popover_open,
-            settings_active: session.settings_open && management.is_none(),
+            settings_active: session.settings_open,
             has_sync_error: account.sync_error.is_some(),
             initials,
             projects: ProjectsModel::of(
@@ -101,6 +106,7 @@ impl RailState {
                 &mut self.memo.borrow_mut().content,
                 cx,
             ),
+            settings: SettingsRailModel::of(session, &self.settings_projects, cx),
         }
     }
 

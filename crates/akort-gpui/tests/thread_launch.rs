@@ -42,8 +42,7 @@ fn a_late_receipt_never_pulls_the_user_off_another_page(cx: &mut TestAppContext)
     let routes: [(&str, Leave); 4] = [
         ("Tab", |s, cx| s.set_tab(PanelTab::Plan, cx)),
         ("Settings", |s, cx| {
-            s.open_management(None, cx);
-            s.set_settings_open(true, cx);
+            s.reopen_settings(cx);
         }),
         ("Round trip", |s, cx| {
             s.open_management(Some(ManagementView::Docs), cx);
@@ -85,8 +84,7 @@ fn a_failed_launch_keeps_the_draft_after_the_user_left_home(cx: &mut TestAppCont
     vcx.simulate_keystrokes("enter");
     session.update(&mut vcx, |s, cx| {
         assert!(s.new_thread_submitting);
-        s.set_settings_open(true, cx);
-        s.active_management = None;
+        s.reopen_settings(cx);
     });
     settle(&session, &mut vcx, |s| !s.new_thread_submitting);
     session.update(&mut vcx, |s, cx| {

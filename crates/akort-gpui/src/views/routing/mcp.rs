@@ -4,11 +4,11 @@ use super::*;
 use crate::components::Tone;
 use crate::views::settings::widgets::switch;
 
-pub(super) fn render_mcp(
+pub(in crate::views) fn render_mcp(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
     ensure_mcp_servers_fetched(session, false, cx);
     let session_id = cx.entity_id();
     let (servers, loading, fetch_error, toggle_error, pending) = {
@@ -85,7 +85,7 @@ pub(super) fn render_mcp(
             .collect();
         content = content.child(rows_card(rows));
     }
-    page_scroll("mcp-scroll", frame::PAGE_W, content).into_any_element()
+    content
 }
 
 fn render_server(

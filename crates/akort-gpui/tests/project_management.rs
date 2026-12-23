@@ -15,8 +15,8 @@ use akort_gpui::views::overlays::{
 };
 use akort_gpui::views::project_settings::folders::validate_candidate_folder;
 use akort_gpui::views::project_settings::{
-    ProjectIconMode, build_settings_patch, draft_for_session, mutate_draft, save_project_settings,
-    validate_draft,
+    ProjectIconMode, build_settings_patch, discard_project_draft, draft_for_session, mutate_draft,
+    save_project_settings, validate_draft,
 };
 use akort_gpui::views::sidebar::{ProjectGroup, grouped_projects};
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
@@ -335,7 +335,7 @@ fn archive_and_unarchive_project_preserves_missions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn project_settings_modal_validation_and_round_trip(cx: &mut TestAppContext) {
+fn project_settings_validation_and_round_trip(cx: &mut TestAppContext) {
     let dir_api = TempDir::new("settings-api");
     let dir_web = TempDir::new("settings-web");
     let api_path = dir_api.path_str();
@@ -388,9 +388,11 @@ fn project_settings_modal_validation_and_round_trip(cx: &mut TestAppContext) {
     h.wait_for("Atlas settings saved", |s| {
         psettings(s, PROJECT_ATLAS).is_some_and(|st| st.archived && st.tracked_folders.len() == 2)
     });
-    h.pump_until("settings modal closed after acceptance", |h| {
-        h.session
-            .read_with(&h.vcx, |s, _| s.project_settings_project_id.is_none())
+    h.pump_until("the page shows the saved settings", |h| {
+        h.session.update(&mut h.vcx, |s, cx| {
+            let draft = draft_for_session(sid, cx);
+            s.settings_open && !draft.saving && !draft.is_unsaved()
+        })
     });
 
     let persisted = h.store.snapshot().projects[PROJECT_ATLAS]
@@ -410,7 +412,7 @@ fn project_settings_modal_validation_and_round_trip(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn project_settings_dirty_draft_partial_patch_and_conflict_keeps_modal_open(
+fn project_settings_dirty_draft_partial_patch_and_conflict_keeps_the_draft(
     cx: &mut TestAppContext,
 ) {
     let dir_keep = TempDir::new("keep-folder");
@@ -500,7 +502,7 @@ fn project_settings_dirty_draft_partial_patch_and_conflict_keeps_modal_open(
         assert!(draft.stale_remote_notice.is_some());
     });
 
-    // Saving with stale base_revision must be rejected, keep modal open, and preserve draft.
+    // Saving with stale base_revision must be rejected and keep the draft, also while another page is open.
     h.session.update(&mut h.vcx, save_project_settings);
     h.pump_until("conflict rejection settles", |h| {
         h.session.update(&mut h.vcx, |_, cx| {
@@ -509,18 +511,27 @@ fn project_settings_dirty_draft_partial_patch_and_conflict_keeps_modal_open(
         })
     });
     h.session.update(&mut h.vcx, |s, cx| {
-        assert_eq!(
-            s.project_settings_project_id.as_deref(),
-            Some(PROJECT_ATLAS)
-        );
         let d = draft_for_session(sid, cx);
         assert_eq!(d.lucide_name, "orbit");
         assert!(d.error.is_some());
-        s.close_project_settings(cx);
+        s.close_settings(cx);
     });
     h.vcx.run_until_parked();
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.open_project_settings(PROJECT_ATLAS.into(), cx);
+    });
+    h.vcx.run_until_parked();
+    h.session.update(&mut h.vcx, |s, cx| {
+        let d = draft_for_session(sid, cx);
+        assert_eq!(d.lucide_name, "orbit", "leaving keeps the draft");
+        assert_eq!(d.base_revision, base_rev, "and the revision it is based on");
+        assert!(d.stale_remote_notice.is_some());
+        discard_project_draft(s, cx);
+        let d = draft_for_session(sid, cx);
+        assert!(!d.is_unsaved() && d.archived && d.base_revision > base_rev);
+    });
 
-    // Reopen fresh, make an icon-only edit, save at current revision, and verify folders untouched.
+    // Reopen, make an icon-only edit, save at current revision, and verify folders untouched.
     h.session.update(&mut h.vcx, |s, cx| {
         s.open_project_settings(PROJECT_ATLAS.into(), cx);
     });
@@ -532,9 +543,11 @@ fn project_settings_dirty_draft_partial_patch_and_conflict_keeps_modal_open(
         });
     });
     h.session.update(&mut h.vcx, save_project_settings);
-    h.pump_until("icon-only save closes modal", |h| {
-        h.session
-            .read_with(&h.vcx, |s, _| s.project_settings_project_id.is_none())
+    h.pump_until("icon-only save is stored", |h| {
+        h.session.update(&mut h.vcx, |_, cx| {
+            let draft = draft_for_session(sid, cx);
+            !draft.saving && !draft.is_unsaved() && draft.error.is_none()
+        })
     });
     let final_settings = h.store.snapshot().projects[PROJECT_ATLAS]
         .settings
