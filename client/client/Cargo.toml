@@ -16,6 +16,7 @@ test-support = ["akort-client-core/test-support"]
 
 [dependencies]
 akort-client-core.workspace = true
+akort-client-shadow.workspace = true
 akort-proto.workspace = true
 akort-mesh.workspace = true
 tonic.workspace = true
@@ -29,7 +30,6 @@ tower = { version = "0.5.3", features = ["util"] }
 parking_lot.workspace = true
 uuid.workspace = true
 chrono.workspace = true
-jiff.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 rand.workspace = true
@@ -41,9 +41,6 @@ webpki-roots = "1"
 ed25519-dalek.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

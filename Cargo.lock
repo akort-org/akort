@@ -171,6 +171,7 @@ name = "akort-client"
 version = "0.1.0"
 dependencies = [
  "akort-client-core",
+ "akort-client-shadow",
  "akort-daemon",
  "akort-mesh",
  "akort-proto",
@@ -181,13 +182,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "jiff",
  "parking_lot",
  "prost",
  "prost-types",
  "rand 0.9.5",
  "rcgen",
- "rustix",
  "rustls",
  "serde_json",
  "sha2 0.11.3",
@@ -230,6 +229,28 @@ version = "0.1.0"
 [[package]]
 name = "akort-client-shadow"
 version = "0.1.0"
+dependencies = [
+ "akort-client-core",
+ "akort-daemon",
+ "akort-mesh",
+ "akort-proto",
+ "chrono",
+ "ed25519-dalek",
+ "jiff",
+ "parking_lot",
+ "prost",
+ "prost-types",
+ "rand 0.9.5",
+ "rustix",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-daemon"

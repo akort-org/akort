@@ -1543,10 +1543,8 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
 mod tests {
     use akort_daemon::{AkortDaemon, DaemonConfig};
 
-    use crate::shadow::ShadowBackend;
-    use crate::shadow::atlas::{
-        AGENT_COORDINATOR, AGENT_EVENTS, AGENT_QUALITY, ENV_LOCAL, MISSION_LIVE,
-    };
+    use crate::ShadowBackend;
+    use crate::atlas::{AGENT_COORDINATOR, AGENT_EVENTS, AGENT_QUALITY, ENV_LOCAL, MISSION_LIVE};
     use crate::{AkortClient, v1};
 
     fn call(

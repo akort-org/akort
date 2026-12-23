@@ -1,12 +1,12 @@
 //! Project folders the demo shows without having them on disk.
 
 use super::PROJECTS_KIND;
-use crate::shadow::world::{World, ref_rev};
 use crate::v1;
 use crate::v1::event::Change;
+use crate::world::{World, ref_rev};
 
 /// False when the demo has no such project.
-pub(in crate::shadow) fn seed_tracked_folders(
+pub(crate) fn seed_tracked_folders(
     w: &mut World,
     project_id: &str,
     folders: &[(&str, &str)],

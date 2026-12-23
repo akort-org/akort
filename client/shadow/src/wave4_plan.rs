@@ -4433,8 +4433,8 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shadow::ShadowBackend;
-    use crate::shadow::atlas::{MISSION_LIVE, NODE_MAP_VIEW};
+    use crate::ShadowBackend;
+    use crate::atlas::{MISSION_LIVE, NODE_MAP_VIEW};
 
     fn meta(target: v1::Target, expected_revision: u64) -> Option<v1::CommandMeta> {
         Some(v1::CommandMeta {

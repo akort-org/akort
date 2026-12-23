@@ -1070,8 +1070,8 @@ mod tests {
     use akort_mesh::canon::ForwardedCommandFields;
 
     use super::*;
+    use crate::ShadowBackend;
     use crate::client::{AkortClient, RouteHop, RouteKind};
-    use crate::shadow::ShadowBackend;
     use crate::test_support::sign_forwarded_fields;
 
     fn backend() -> ShadowBackend {
@@ -1181,7 +1181,7 @@ mod tests {
         let fields = ForwardedCommandFields {
             device_id: client.caller_device_id(),
             principal_id: OWNER_PRINCIPAL,
-            target_env_id: crate::shadow::atlas::ENV_LOCAL,
+            target_env_id: crate::atlas::ENV_LOCAL,
             method: "/akort.v1.MissionService/Send",
             payload: &payload,
             client_request_id: "req-1",
@@ -1208,7 +1208,7 @@ mod tests {
     /// Parity with the daemon's `check_fences`: the mission's current `owner_epoch`, and fence 0 on an undispatched lane.
     #[tokio::test]
     async fn forward_requires_the_current_owner_epoch_and_dispatch_fence() {
-        use crate::shadow::atlas::{ENV_LOCAL, MISSION_LIVE};
+        use crate::atlas::{ENV_LOCAL, MISSION_LIVE};
         let client = backend();
         let created = offer(&client).await;
         client
@@ -1273,7 +1273,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_needs_the_scope_its_method_requires_and_stops_on_revoke() {
-        use crate::shadow::atlas::{ENV_LOCAL, MISSION_LIVE};
+        use crate::atlas::{ENV_LOCAL, MISSION_LIVE};
         let client = backend();
         let created = offer(&client).await;
         client
@@ -1347,7 +1347,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_revoke_keeps_the_mesh_cert_and_forwarding() {
-        use crate::shadow::atlas::{ENV_LOCAL, MISSION_LIVE};
+        use crate::atlas::{ENV_LOCAL, MISSION_LIVE};
         let client = backend();
         let created = offer(&client).await;
         client
@@ -1415,7 +1415,7 @@ mod tests {
         assert_eq!(client.remote_route("env-remote"), Some(route.clone()));
         let own = client
             .set_remote_route(RemoteRoute {
-                env_id: crate::shadow::atlas::ENV_LOCAL.into(),
+                env_id: crate::atlas::ENV_LOCAL.into(),
                 hops: route.hops.clone(),
             })
             .await;
@@ -1522,7 +1522,7 @@ mod tests {
             client_request_id: request_id.into(),
             device_id: client.caller_device_id().into(),
             target: Some(v1::Target {
-                environment_id: crate::shadow::atlas::ENV_LOCAL.into(),
+                environment_id: crate::atlas::ENV_LOCAL.into(),
                 ..target
             }),
             ..Default::default()
@@ -1541,7 +1541,7 @@ mod tests {
         let fields = ForwardedCommandFields {
             device_id: client.caller_device_id(),
             principal_id: OWNER_PRINCIPAL,
-            target_env_id: crate::shadow::atlas::ENV_LOCAL,
+            target_env_id: crate::atlas::ENV_LOCAL,
             method: &method,
             payload,
             client_request_id: request_id,
@@ -1570,7 +1570,7 @@ mod tests {
             .get_receipt(v1::ReceiptQuery {
                 client_request_id: request_id.into(),
                 device_id: client.caller_device_id().into(),
-                environment_id: crate::shadow::atlas::ENV_LOCAL.into(),
+                environment_id: crate::atlas::ENV_LOCAL.into(),
             })
             .await
             .expect("receipt lookup");
@@ -1651,7 +1651,7 @@ mod tests {
 
     /// Makes `NODE_MAP_VIEW` adoptable: an unlaunched, lock-free node and a running depth-1 lead.
     fn seed_adoptable(client: &ShadowBackend) -> (String, String, u64) {
-        use crate::shadow::atlas::{NODE_MAP_VIEW, PROJECT_ATLAS};
+        use crate::atlas::{NODE_MAP_VIEW, PROJECT_ATLAS};
         let mut w = client.shared.world.lock();
         let mission_id = w.nodes[NODE_MAP_VIEW].mission_id.clone();
         let root = w
@@ -1675,29 +1675,23 @@ mod tests {
             .retain(|_, lock| lock.holder_lane_id != NODE_MAP_VIEW);
         let project = w.missions[&mission_id].mission.project_id.clone();
         assert_eq!(project, PROJECT_ATLAS);
-        crate::shadow::wave4_plan::inject_set_project_root(&mut w, project, "/repo".into())
-            .unwrap();
+        crate::wave4_plan::inject_set_project_root(&mut w, project, "/repo".into()).unwrap();
         let owner_epoch = w.missions[&mission_id].owner_epoch;
         (lead_id, mission_id, owner_epoch)
     }
 
     #[tokio::test]
     async fn forwardable_wave4_commands_dispatch_full_payloads() {
-        use crate::shadow::atlas::NODE_MAP_VIEW;
+        use crate::atlas::NODE_MAP_VIEW;
         let client = paired().await;
         let (lead_id, mission_id, owner_epoch) = seed_adoptable(&client);
         let path = "web/map.akort.design.json".to_owned();
         let digest = "d".repeat(64);
         {
             let mut w = client.shared.world.lock();
-            crate::shadow::wave4_plan::inject_seed_design_file(
-                &mut w,
-                path.clone(),
-                digest.clone(),
-                true,
-            )
-            .unwrap();
-            crate::shadow::wave4_plan::inject_seed_import_source(
+            crate::wave4_plan::inject_seed_design_file(&mut w, path.clone(), digest.clone(), true)
+                .unwrap();
+            crate::wave4_plan::inject_seed_import_source(
                 &mut w,
                 "repo".into(),
                 "/src/forwarded".into(),

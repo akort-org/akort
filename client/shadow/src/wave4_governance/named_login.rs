@@ -3,12 +3,12 @@
 use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path, named_account};
 
 use super::{ACCOUNTS_ROOT, Binding, SOURCE_REF_KIND, stored_source};
-use crate::shadow::world::World;
-use crate::shadow::{Rejection, issue};
 use crate::v1;
+use crate::world::World;
+use crate::{Rejection, issue};
 
 /// The daemon's `admit_named_login` and `add_in_tx` in one step; the result is the new account source.
-pub(in crate::shadow) fn add_named_account(
+pub(crate) fn add_named_account(
     w: &mut World,
     provider: &str,
     name: &str,

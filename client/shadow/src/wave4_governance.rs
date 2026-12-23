@@ -1839,9 +1839,9 @@ pub(crate) fn inject_set_account_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atlas::ENV_LOCAL;
     use crate::client::AkortClient;
-    use crate::shadow::atlas::ENV_LOCAL;
-    use crate::shadow::{ScenarioInput, ShadowBackend, ShadowControls};
+    use crate::{ScenarioInput, ShadowBackend, ShadowControls};
 
     const ROLE: &str = "builder";
     const MODEL: &str = "gpt-6.3-astra";

@@ -3,11 +3,11 @@
 use akort_proto::account_name::account_home_path;
 
 use super::{ACCOUNTS_ROOT, Binding, stored_source};
-use crate::shadow::world::World;
 use crate::v1;
+use crate::world::World;
 
 /// Accounts that take agents come first in the sign-in order; one that already has a source is left as it is.
-pub(in crate::shadow) fn seed_account_homes(w: &mut World, harness_key: &str) {
+pub(crate) fn seed_account_homes(w: &mut World, harness_key: &str) {
     let active = Some(v1::AccountLifecycleStatus::AccountStatusActive as i32);
     let mut accounts: Vec<(bool, String, String)> = w
         .accounts
@@ -57,9 +57,9 @@ pub(in crate::shadow) fn seed_account_homes(w: &mut World, harness_key: &str) {
 
 #[cfg(test)]
 mod tests {
+    use crate::ShadowBackend;
+    use crate::atlas::HARNESS_CODEX;
     use crate::client::AkortClient;
-    use crate::shadow::ShadowBackend;
-    use crate::shadow::atlas::HARNESS_CODEX;
     use crate::v1;
 
     async fn homes(client: &ShadowBackend) -> Vec<(String, String)> {
@@ -78,9 +78,9 @@ mod tests {
         let root = super::ACCOUNTS_ROOT;
         let path = |id: &str| super::account_home_path(root, HARNESS_CODEX, id);
         let expected = [
-            ("North", crate::shadow::atlas::ACCOUNT_NORTH),
-            ("Team", crate::shadow::atlas::ACCOUNT_CODEX_TEAM),
-            ("Studio", crate::shadow::atlas::ACCOUNT_CODEX_STUDIO),
+            ("North", crate::atlas::ACCOUNT_NORTH),
+            ("Team", crate::atlas::ACCOUNT_CODEX_TEAM),
+            ("Studio", crate::atlas::ACCOUNT_CODEX_STUDIO),
         ]
         .map(|(label, id)| (label.to_owned(), path(id)));
         assert_eq!(homes(&client).await, expected);

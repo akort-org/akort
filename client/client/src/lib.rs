@@ -1,14 +1,14 @@
 //! Akort client SDK: one transport-neutral `AkortClient`, the shared `AkortStore` reducer, `GrpcTransport` and the Shadow peer.
 
 pub use akort_client_core::{staging, transcripts};
+pub use akort_client_shadow as shadow;
 pub use akort_proto::v1;
 
-use akort_client_core::{client, command, identity, pairing, sync};
+use akort_client_core::{client, identity, pairing, sync};
 
 mod grpc;
 pub mod mesh;
 mod relay_pairing;
-pub mod shadow;
 #[cfg(test)]
 mod tests;
 mod transport;
