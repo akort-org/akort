@@ -153,6 +153,28 @@ fn unified_account_rows_build_5h_and_7d_quota_bars_without_fabrication() {
 }
 
 #[test]
+fn an_unnamed_sign_in_shows_a_typed_identity_and_never_a_made_up_one() {
+    let label_of = |identity: &str| {
+        let mut source = build_new_account_source(&valid_local_draft("src-local", identity), 0)
+            .expect("valid local source");
+        source.label = String::new();
+        let snap = accounts_sources_snapshot([source.clone()], [], []);
+        build_unified_account_row(&snap, &source, 0).label
+    };
+    assert_eq!(label_of("you@example.com"), "Local · you@example.com");
+    assert_eq!(label_of("local-up"), "Local · local-up");
+    for made_up in [
+        "local:claude:work",
+        "claude-acct:0f8fad5b-d9cb-469f-a165-70867728950e",
+        "codex-email:0123456789abcdef0123456789abcdef",
+        "legacy:src-local",
+        "proxy:src-local",
+    ] {
+        assert_eq!(label_of(made_up), "Local", "{made_up}");
+    }
+}
+
+#[test]
 fn cooldown_tick_clamps_to_one_hz_and_formats_countdowns() {
     assert_eq!(COOLDOWN_TICK_INTERVAL, Duration::from_secs(1));
     let base = Instant::now();

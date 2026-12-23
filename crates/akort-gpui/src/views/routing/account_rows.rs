@@ -1,5 +1,7 @@
 //! Account rows: quota bars, cooldown and labels built from the snapshot.
 
+use akort_proto::upstream_identity::{is_derived_identity, is_placeholder_identity};
+
 use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +53,18 @@ pub(super) fn is_stand_in(source: &v1::AccountSource) -> bool {
         v1::AccountSourceKind::Cliproxy => false,
     };
     made_up && source.upstream_identity == format!("legacy:{id}")
+}
+
+/// The identity a person typed for a sign-in; `None` for the keys the host and this app make up.
+pub(super) fn typed_identity<'a>(source_id: &str, identity: &'a str) -> Option<&'a str> {
+    let identity = identity.trim();
+    let made_up = identity.is_empty()
+        || is_placeholder_identity(identity)
+        || is_derived_identity(identity)
+        || ["proxy", "custom", "legacy"]
+            .iter()
+            .any(|kind| identity == format!("{kind}:{source_id}"));
+    (!made_up).then_some(identity)
 }
 
 fn account_source_kind_label(kind: v1::AccountSourceKind) -> &'static str {
@@ -158,11 +172,11 @@ pub fn build_unified_account_row(
         .filter(|id| !id.is_empty())
         .map_or_else(|| snapshot.pins_on(&source_id), |id| snapshot.pins_on(&id));
     let label = if source.label.trim().is_empty() {
-        format!(
-            "{} · {}",
-            account_source_kind_label(kind),
-            source.upstream_identity
-        )
+        let kind = account_source_kind_label(kind);
+        match typed_identity(&source_id, &source.upstream_identity) {
+            Some(identity) => format!("{kind} · {identity}"),
+            None => kind.to_owned(),
+        }
     } else {
         source.label.clone()
     };

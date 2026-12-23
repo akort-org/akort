@@ -143,6 +143,13 @@ fn quota_cell(label: &'static str, model: &QuotaBarModel, bump: f32) -> Div {
         ))
 }
 
+fn source_meta(source: &UnifiedAccountRow) -> String {
+    match account_rows::typed_identity(&source.source_id, &source.upstream_identity) {
+        Some(identity) => format!("{}, {identity}", source.kind_label),
+        None => source.kind_label.to_owned(),
+    }
+}
+
 fn render_source(
     session: &DesktopSession,
     source: &UnifiedAccountRow,
@@ -167,10 +174,7 @@ fn render_source(
             "no secret reference"
         }
     );
-    let mut meta = source.kind_label.to_owned();
-    if !source.upstream_identity.is_empty() {
-        meta = format!("{meta}, {}", source.upstream_identity);
-    }
+    let meta = source_meta(source);
     let pill = if source.in_cooldown {
         Some((
             source
@@ -336,4 +340,28 @@ fn render_source_actions(
 struct SourceDragItem {
     source_id: String,
     harness_key: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_shows_a_typed_identity_and_no_machine_key() {
+        let meta = |identity: &str| {
+            let source = v1::AccountSource {
+                kind: Some(v1::AccountSourceKind::Local as i32),
+                upstream_identity: identity.to_owned(),
+                ..Default::default()
+            };
+            let snapshot = StoreSnapshot::default();
+            source_meta(&build_unified_account_row(&snapshot, &source, 0))
+        };
+        assert_eq!(meta("you@example.com"), "Local, you@example.com");
+        assert_eq!(meta("local:claude:work"), "Local");
+        assert_eq!(
+            meta("claude-token:0123456789abcdef0123456789abcdef"),
+            "Local"
+        );
+    }
 }
