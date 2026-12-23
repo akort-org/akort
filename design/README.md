@@ -8,7 +8,7 @@ Compares `akort-design` (primary) or OpenPencil (fallback) `.akd` (legacy `.akde
 - `design/akdesign.toml` — workspace manifest; `use` paths in every source are relative to `design/`.
 - `design/tokens/` — `akort.akdesign` (colour, `space` and `radius` tokens and the text styles the sources use) and `akort-oled.akdesign` (mirrors `theme.rs`, checked by `design_token_parity`).
 - `design/components/` — shared parts: `primitives`, `chrome` (rail, headers, status bar), `home`, `conversation` (turns, worker cards, composer, coordinator pane), `workspace` (request, tree and plan cards, outline row) and the onboarding parts. Change these, not a screen's copy.
-- `design/screens/<id>.akdesign` — one artboard per file, 1512x960: `home-triage`, `home-zero`, `thread-tree`, `thread-focus`, `thread-chat`, `needs-you`, `plan`, `onboarding-providers`, `onboarding-import`. `.akd` and `.fig` sources also work.
+- `design/screens/<id>.akdesign` — one artboard per file, 1512x960: `home-triage`, `home-zero`, `thread-tree`, `thread-focus`, `thread-chat`, `needs-you`, `plan`, `onboarding-providers` (setup step 1, Accounts), `onboarding-no-accounts` and `onboarding-add-account` (states of that step, without a parity entry), `onboarding-import`. `.akd` and `.fig` sources also work.
 - `design/pages/` — pages used to build a `.fig`: `components` holds every shared part, and each `<screen>` page adds one screen to it.
 - `design/.parity-out/` — default output directory for generated PNGs and JSON reports (gitignored).
 

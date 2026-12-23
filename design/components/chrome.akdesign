@@ -319,7 +319,7 @@ component "OnboardingTopBar" id="chrome.onboarding-top-bar" w=1512 h=56 layout=r
   }
   frame "Onboarding Step Pill" id="chrome.onboarding-top-bar.step-pill" w=hug h=26 layout=row justify=center items=center px=$tok.space.md fill=$tok.bg.card radius=$tok.radius.pill {
     stroke $tok.border.line
-    text "Step 01 / 04" id="chrome.onboarding-top-bar.step-text" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
+    text "Step 1 of 4" id="chrome.onboarding-top-bar.step-text" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.mono-sm
   }
   frame "Onboarding Skip Pill" id="chrome.onboarding-top-bar.skip" w=hug h=30 layout=row justify=center items=center px=$tok.space.md fill=$tok.bg.card radius=$tok.radius.btn {
     stroke $tok.border.line
@@ -333,8 +333,8 @@ component-set "OnboardingStepItem" id="chrome.onboarding-step-item" w=228 h=hug 
       text "1" id="chrome.onboarding-step-item.active.num" font="Inter" color=$tok.text.on-primary auto-resize=width-and-height text-style=@tok.mono-md
     }
     frame "Step Active Copy" id="chrome.onboarding-step-item.active.copy" w=hug h=hug layout=column gap=$tok.space.xs {
-      text "Providers" id="chrome.onboarding-step-item.active.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-sm
-      text "Connect model CLIs" id="chrome.onboarding-step-item.active.sub" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.body-sm
+      text "Accounts" id="chrome.onboarding-step-item.active.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-sm
+      text "What your agents run on" id="chrome.onboarding-step-item.active.sub" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.body-sm
     }
   }
   component "StepDone" id="chrome.onboarding-step-item.done" w=228 h=58 layout=row items=center gap=$tok.space.md px=$tok.space.md py=$tok.space.compact fill=$tok.bg.sidebar radius=$tok.radius.input {
@@ -343,8 +343,8 @@ component-set "OnboardingStepItem" id="chrome.onboarding-step-item" w=228 h=hug 
       icon "check" id="chrome.onboarding-step-item.done.icon" size=12 color=$tok.state.running
     }
     frame "Step Done Copy" id="chrome.onboarding-step-item.done.copy" w=hug h=hug layout=column gap=$tok.space.xs {
-      text "Providers" id="chrome.onboarding-step-item.done.title" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.label-sm
-      text "3 CLIs connected" id="chrome.onboarding-step-item.done.sub" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.body-sm
+      text "Accounts" id="chrome.onboarding-step-item.done.title" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.label-sm
+      text "What your agents run on" id="chrome.onboarding-step-item.done.sub" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.body-sm
     }
   }
   component "StepPending" id="chrome.onboarding-step-item.pending" w=228 h=58 layout=row items=center gap=$tok.space.md px=$tok.space.md py=$tok.space.compact fill=$tok.bg.sidebar radius=$tok.radius.input {
@@ -353,8 +353,8 @@ component-set "OnboardingStepItem" id="chrome.onboarding-step-item" w=228 h=hug 
       text "2" id="chrome.onboarding-step-item.pending.num" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.mono-sm
     }
     frame "Step Pending Copy" id="chrome.onboarding-step-item.pending.copy" w=hug h=hug layout=column gap=$tok.space.xs {
-      text "Import history" id="chrome.onboarding-step-item.pending.title" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.label-sm
-      text "Bring existing chats" id="chrome.onboarding-step-item.pending.sub" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.body-sm
+      text "Workspaces" id="chrome.onboarding-step-item.pending.title" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.label-sm
+      text "Choose repos to open" id="chrome.onboarding-step-item.pending.sub" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.body-sm
     }
   }
 }

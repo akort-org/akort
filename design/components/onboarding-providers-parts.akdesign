@@ -1,50 +1,50 @@
+use "components/chrome.akdesign" as chrome
 use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
-component "GlyphCursor" id="obpp.glyph-cursor" w=28 h=28 layout=row justify=center items=center fill=$tok.status.rose radius=$tok.radius.btn {
-  stroke $tok.border.rose
-  text "Cu" id="obpp.glyph-cursor.label" font="Inter" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.mono-md
-}
-component "NamedSubChip" id="obpp.named-sub-chip" w=hug h=30 layout=row items=center gap=$tok.space.snug px=$tok.space.compact fill=$tok.bg.sidebar radius=$tok.radius.btn {
-  stroke $tok.border.subtle
-  ellipse "Named Sub Dot" id="obpp.named-sub-chip.dot" w=6 h=6 fill=$tok.state.running
-  text "name: personal" id="obpp.named-sub-chip.name" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.mono-sm
-  text "· from ~/.claude" id="obpp.named-sub-chip.meta" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.body-sm
-}
-component "NamePill" id="obpp.name-pill" w=hug h=26 layout=row items=center gap=$tok.space.snug px=$tok.space.compact fill=$tok.bg.sidebar radius=$tok.radius.squircle {
-  stroke $tok.border.subtle
-  icon "pencil" id="obpp.name-pill.icon" size=11 color=$tok.text.muted
-  text "name: primary" id="obpp.name-pill.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.mono-sm
-}
-component "AddNamedSubBtn" id="obpp.btn-add-named-sub" w=hug h=26 layout=row justify=center items=center px=$tok.space.compact fill=$tok.bg.card radius=$tok.radius.btn {
-  stroke $tok.border.subtle
-  text "+ Add named sub" id="obpp.btn-add-named-sub.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.label-sm
-}
-component "AddSubShortBtn" id="obpp.btn-add-short" w=hug h=26 layout=row justify=center items=center px=$tok.space.compact fill=$tok.bg.card radius=$tok.radius.btn {
-  stroke $tok.border.subtle
-  text "+ Add" id="obpp.btn-add-short.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.label-sm
-}
-component "DetectedCredRow" id="obpp.detected-row" w=737 h=56 layout=row justify=between items=center gap=$tok.space.md px=$tok.space.md fill=$tok.bg.elevated radius=$tok.radius.input {
+component "ProviderTile" id="oba.tile" w=162 h=64 layout=column gap=$tok.space.xs p=$tok.space.md strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
   stroke $tok.border.card
-  frame "Detected Cred Left" id="obpp.detected-row.left" w=hug h=hug layout=row items=center gap=$tok.space.compact {
-    slot "checkbox" {
-      instance "prim::CheckOn" id="obpp.detected-row.check"
-    }
-    slot "glyph" {
-      instance "prim::GlyphCodex" id="obpp.detected-row.glyph" w=28 h=28
-    }
-    frame "Detected Cred Copy" id="obpp.detected-row.copy" w=hug h=hug layout=column gap=$tok.space.hair {
-      text "Codex" id="obpp.detected-row.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-sm
-      text "~/.akort/accounts/codex/personal" id="obpp.detected-row.path" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.body-sm
-    }
+  text "Claude" id="oba.tile.name" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-md
+  text "1 account" id="oba.tile.count" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+}
+component "AccountRow" id="oba.row" w=770 h=64 layout=row items=center gap=$tok.space.md px=$tok.space.lg fill=$tok.bg.sidebar {
+  slot "lead" {
+    instance "prim::CheckOn" id="oba.row.check"
   }
-  frame "Detected Cred Right" id="obpp.detected-row.right" w=hug h=30 layout=row items=center gap=$tok.space.sm {
-    slot "pill" {
-      frame "Inline Name Pill" id="obpp.detected-row.name-pill" w=hug h=26 layout=row items=center gap=$tok.space.snug px=$tok.space.compact fill=$tok.bg.sidebar radius=$tok.radius.squircle {
-        stroke $tok.border.subtle
-        icon "pencil" id="obpp.detected-row.name-icon" size=11 color=$tok.text.muted
-        text "name: primary" id="obpp.detected-row.name-label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.mono-sm
+  slot "glyph" {
+    instance "prim::GlyphClaude" id="oba.row.glyph" w=32 h=32
+  }
+  frame "Account Copy" id="oba.row.copy" w=fill h=hug layout=column gap=$tok.space.hair {
+    text "Claude" id="oba.row.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-md
+    text "Signed in on this computer" id="oba.row.detail" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+  }
+  slot "trailing" {
+    icon "chevron-right" id="oba.row.chevron" size=14 color=$tok.text.tertiary
+  }
+}
+component "SetupRail" id="oba.rail" w=276 h=680 layout=column justify=between p=$tok.space.xxl fill=$tok.bg.sidebar {
+  frame "Rail Top" id="oba.rail-top-3" w=fill h=hug layout=column gap=$tok.space.xl {
+    text "Set up Akort" id="oba.text-1" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-lg
+    frame "Rail Steps" id="oba.rail-steps-2" w=fill h=hug layout=column gap=$tok.space.sm {
+      instance "chrome::StepActive" id="oba.rail.s1"
+      instance "chrome::StepPending" id="oba.rail.s2"
+      instance "chrome::StepPending" id="oba.rail.s3" {
+        override "chrome.onboarding-step-item.pending.num" text="3"
+        override "chrome.onboarding-step-item.pending.title" text="Workflow"
+        override "chrome.onboarding-step-item.pending.sub" text="How new threads start"
+      }
+      instance "chrome::StepPending" id="oba.rail.s4" {
+        override "chrome.onboarding-step-item.pending.num" text="4"
+        override "chrome.onboarding-step-item.pending.title" text="Start"
+        override "chrome.onboarding-step-item.pending.sub" text="Launch your first thread"
       }
     }
-    slot "extra"
+  }
+  frame "Trust Card" id="oba.trust-card-6" w=fill h=hug layout=column gap=$tok.space.snug p=$tok.space.inset strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.input {
+    stroke $tok.border.line
+    frame "Trust Head" id="oba.trust-head-5" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+      icon "shield-check" id="oba.icon-4" size=14 color=$tok.state.running
+      text "Originals stay as they are" id="oba.rail.trust.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-sm
+    }
+    text "Akort keeps its own private copy on this computer." id="oba.rail.trust.body" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta-row
   }
 }

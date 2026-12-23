@@ -1,0 +1,3 @@
+use "pages/components.akdesign" as components
+use "screens/onboarding-add-account.akdesign" as screen
+page "Onboarding Add Account" id="page.onboarding-add-account" {}

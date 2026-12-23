@@ -1,0 +1,93 @@
+use "components/chrome.akdesign" as chrome
+use "components/onboarding-providers-parts.akdesign" as oba
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Onboarding Add Account" id="screen.onboarding-add-account" w=1512 h=960 layout=column fill=$tok.bg.canvas {
+  instance "chrome::OnboardingTopBar" id="add.top-47"
+  frame "Stage" id="add.stage-49" w=1512 h=904 layout=column justify=center items=center {
+    frame "Setup Card" id="add.setup-card-48" clip=true w=1120 h=680 layout=row fill=$tok.bg.card radius=$tok.radius.card {
+      stroke $tok.border.card
+      instance "oba::SetupRail" id="add.rail-43" {
+        override "oba.rail.trust.title" text="Kept apart"
+        override "oba.rail.trust.body" text="This sign-in does not replace the Codex login you already have."
+      }
+      frame "Step Content" id="add.step-content-45" w=844 h=680 layout=column justify=between px=36 py=$tok.space.xxl {
+        frame "Step Body" id="add.step-body-44" w=fill h=hug layout=column gap=$tok.space.xl {
+          frame "Back Link" id="add.back-link-3" w=hug h=hug layout=row items=center gap=$tok.space.snug {
+            icon "arrow-left" id="add.icon-1" size=14 color=$tok.text.muted
+            text "Back to your accounts" id="add.text-2" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-note
+          }
+          frame "Title Block" id="add.title-block-6" w=fill h=hug layout=column gap=$tok.space.sm {
+            text "Add another account" id="add.text-4" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.display-sm
+            text "Each account signs in separately, so you can use several from one provider." id="add.text-5" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-note
+          }
+          frame "Step 1" id="add.step-1-19" w=fill h=hug layout=row gap=$tok.space.lg {
+            frame "Step Number" id="add.step-number-15" w=24 h=24 layout=row justify=center items=center strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.pill {
+              stroke $tok.border.card
+              text "1" id="add.text-14" font="JetBrains Mono" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+            }
+            frame "Step Fields" id="add.step-fields-18" w=fill h=hug layout=column gap=$tok.space.md {
+              frame "Step Title" id="add.step-title-17" w=hug h=24 layout=row items=center {
+                text "Provider" id="add.text-16" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-md
+              }
+              frame "Provider Tiles" id="add.provider-tiles-13" w=fill h=hug layout=row items=center gap=$tok.space.compact {
+                instance "oba::ProviderTile" id="add.tile-7" w=fill {
+                  override "oba.tile.name" text="Claude"
+                  override "oba.tile.count" text="1 account"
+                }
+                frame "Codex Tile" id="add.codex-tile-12" w=fill h=64 layout=column gap=$tok.space.xs p=$tok.space.md strokes-in-layout=true fill=$tok.bg.selected-tint radius=$tok.radius.input {
+                  stroke $tok.border.primary
+                  frame "Tile Head" id="add.tile-head-10" w=fill h=hug layout=row items=center gap=$tok.space.md {
+                    text "Codex" id="add.text-8" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.label-md
+                    icon "circle-check" id="add.icon-9" size=14 color=$tok.state.waiting
+                  }
+                  text "1 account" id="add.text-11" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+                }
+              }
+            }
+          }
+          frame "Step 2" id="add.step-2-28" w=fill h=hug layout=row gap=$tok.space.lg {
+            frame "Step Number" id="add.step-number-24" w=24 h=24 layout=row justify=center items=center strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.pill {
+              stroke $tok.border.card
+              text "2" id="add.text-23" font="JetBrains Mono" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+            }
+            frame "Step Fields" id="add.step-fields-27" w=fill h=hug layout=column gap=$tok.space.md {
+              frame "Step Title" id="add.step-title-26" w=hug h=24 layout=row items=center {
+                text "Name" id="add.text-25" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-md
+              }
+              frame "Input" id="add.input-22" w=fill h=36 layout=row items=center gap=$tok.space.hair px=$tok.space.md strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
+                stroke $tok.border.focus
+                text "Client work" id="add.text-20" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-note
+                rect "Caret" id="add.caret-21" w=1 h=16 fill=$tok.brand.accent
+              }
+            }
+          }
+          frame "Step 3" id="add.step-3-40" w=fill h=hug layout=row gap=$tok.space.lg {
+            frame "Step Number" id="add.step-number-36" w=24 h=24 layout=row justify=center items=center strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.pill {
+              stroke $tok.border.card
+              text "3" id="add.text-35" font="JetBrains Mono" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-counter
+            }
+            frame "Step Fields" id="add.step-fields-39" w=fill h=hug layout=column gap=$tok.space.md {
+              frame "Step Title" id="add.step-title-38" w=hug h=24 layout=row items=center {
+                text "Sign in" id="add.text-37" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-md
+              }
+              text "Opens Codex's own sign-in in your browser. The account is added once you finish." id="add.text-29" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-note
+              frame "Sign In Actions" id="add.sign-in-actions-34" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+                frame "Sign in to Codex Button" id="add.sign-in-to-codex-button-31" w=hug h=28 layout=row justify=center items=center gap=$tok.space.snug px=$tok.space.md strokes-in-layout=true fill=$tok.brand.primary radius=$tok.radius.btn {
+                  text "Sign in to Codex" id="add.text-30" font="Inter" color=$tok.text.on-primary auto-resize=width-and-height text-style=@tok.app-chrome
+                }
+                frame "Cancel Button" id="add.cancel-button-33" w=hug h=28 layout=row justify=center items=center gap=$tok.space.snug px=$tok.space.sm strokes-in-layout=true radius=$tok.radius.btn {
+                  text "Cancel" id="add.text-32" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+                }
+              }
+            }
+          }
+        }
+        frame "Footer" id="add.footer-42" w=fill h=hug layout=row justify=between items=center pt=$tok.space.lg strokes-in-layout=true stroke-weights=[1, 0, 0, 0] {
+          stroke $tok.border.hairline
+          text "Your 2 found accounts are still selected." id="add.text-41" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+        }
+      }
+    }
+  }
+}

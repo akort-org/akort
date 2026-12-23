@@ -63,7 +63,7 @@ source = "design/screens/onboarding-providers.akdesign"
 view = "w2-onboarding-connect"
 size = "1512x960"
 mode = "guided"
-enabled = false # design source predates the shipped onboarding copy and rows: 3.53% diff, SSIM 0.724
+enabled = false # design source is the approved accounts step; not yet compared with an app capture of it
 
 [[screen]]
 id = "onboarding-project"

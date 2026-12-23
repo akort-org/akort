@@ -4,7 +4,7 @@ use "components/primitives.akdesign" as prim
 use "tokens/akort.akdesign" as tok
 artboard "Onboarding Import" id="screen.onboarding-import" w=1512 h=960 layout=column fill=$tok.bg.canvas {
   instance "chrome::OnboardingTopBar" id="ob-import.top-bar" {
-    override "chrome.onboarding-top-bar.step-text" text="Step 02 / 04"
+    override "chrome.onboarding-top-bar.step-text" text="Step 2 of 4"
   }
   frame "Center Stage" id="ob-import.stage" w=1512 h=904 layout=column justify=center items=center fill=$tok.bg.canvas {
     frame "Onboarding Shell Card" id="ob-import.shell" clip=true w=1120 h=780 layout=row fill=$tok.bg.card radius=$tok.radius.card {
@@ -16,24 +16,21 @@ artboard "Onboarding Import" id="screen.onboarding-import" w=1512 h=960 layout=c
             text "Set up Akort" id="ob-import.rail.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-lg
           }
           frame "Rail Steps List" id="ob-import.rail.steps" w=228 h=hug layout=column gap=$tok.space.sm {
-            instance "chrome::StepDone" id="ob-import.step.providers" {
-              override "chrome.onboarding-step-item.done.title" text="Providers"
-              override "chrome.onboarding-step-item.done.sub" text="6 named accounts in ~/.akort"
-            }
+            instance "chrome::StepDone" id="ob-import.step.accounts"
             instance "chrome::StepActive" id="ob-import.step.project" {
-              override "chrome.onboarding-step-item.active.num" text="02"
+              override "chrome.onboarding-step-item.active.num" text="2"
               override "chrome.onboarding-step-item.active.title" text="Workspaces"
               override "chrome.onboarding-step-item.active.sub" text="Choose repos to open"
             }
             instance "chrome::StepPending" id="ob-import.step.workflow" {
-              override "chrome.onboarding-step-item.pending.num" text="03"
+              override "chrome.onboarding-step-item.pending.num" text="3"
               override "chrome.onboarding-step-item.pending.title" text="Workflow"
-              override "chrome.onboarding-step-item.pending.sub" text="Layout & defaults"
+              override "chrome.onboarding-step-item.pending.sub" text="How new threads start"
             }
             instance "chrome::StepPending" id="ob-import.step.start" {
-              override "chrome.onboarding-step-item.pending.num" text="04"
+              override "chrome.onboarding-step-item.pending.num" text="4"
               override "chrome.onboarding-step-item.pending.title" text="Start"
-              override "chrome.onboarding-step-item.pending.sub" text="Launch first thread"
+              override "chrome.onboarding-step-item.pending.sub" text="Launch your first thread"
             }
           }
         }

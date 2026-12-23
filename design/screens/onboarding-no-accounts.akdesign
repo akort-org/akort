@@ -1,0 +1,77 @@
+use "components/chrome.akdesign" as chrome
+use "components/onboarding-providers-parts.akdesign" as oba
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Onboarding No Accounts" id="screen.onboarding-no-accounts" w=1512 h=960 layout=column fill=$tok.bg.canvas {
+  instance "chrome::OnboardingTopBar" id="none.top-38"
+  frame "Stage" id="none.stage-40" w=1512 h=904 layout=column justify=center items=center {
+    frame "Setup Card" id="none.setup-card-39" clip=true w=1120 h=680 layout=row fill=$tok.bg.card radius=$tok.radius.card {
+      stroke $tok.border.card
+      instance "oba::SetupRail" id="none.rail-34" {
+        override "oba.rail.trust.title" text="Your own sign-in"
+        override "oba.rail.trust.body" text="Akort opens the provider's page. It never sees your password."
+      }
+      frame "Step Content" id="none.step-content-36" w=844 h=680 layout=column justify=between px=36 py=$tok.space.xxl {
+        frame "Step Body" id="none.step-body-35" w=fill h=hug layout=column gap=$tok.space.xl {
+          frame "Title Block" id="none.title-block-3" w=fill h=hug layout=column gap=$tok.space.sm {
+            text "Connect your first account" id="none.text-1" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.display-sm
+            text "Akort runs agents on a subscription you already have. One account is enough to start." id="none.text-2" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-note
+          }
+          frame "Choices" id="none.choices-20" w=fill h=hug layout=row items=center gap=$tok.space.md {
+            frame "Claude Choice" id="none.claude-choice-11" w=fill h=hug layout=column gap=$tok.space.lg p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.card {
+              stroke $tok.border.card
+              frame "Row" id="none.row-8" w=fill h=hug layout=row items=center gap=$tok.space.md {
+                instance "prim::GlyphClaude" id="none.glyph-4" w=32 h=32
+                frame "Choice Copy" id="none.choice-copy-7" w=fill h=hug layout=column gap=$tok.space.hair {
+                  text "Claude" id="none.text-5" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-md
+                  text "Claude subscription" id="none.text-6" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+                }
+              }
+              frame "Sign in to Claude Button" id="none.sign-in-to-claude-button-10" w=hug h=28 layout=row justify=center items=center gap=$tok.space.snug px=$tok.space.md strokes-in-layout=true fill=$tok.brand.primary radius=$tok.radius.btn {
+                text "Sign in to Claude" id="none.text-9" font="Inter" color=$tok.text.on-primary auto-resize=width-and-height text-style=@tok.app-chrome
+              }
+            }
+            frame "Codex Choice" id="none.codex-choice-19" w=fill h=hug layout=column gap=$tok.space.lg p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.card {
+              stroke $tok.border.card
+              frame "Row" id="none.row-16" w=fill h=hug layout=row items=center gap=$tok.space.md {
+                instance "prim::GlyphCodex" id="none.glyph-12" w=32 h=32
+                frame "Choice Copy" id="none.choice-copy-15" w=fill h=hug layout=column gap=$tok.space.hair {
+                  text "Codex" id="none.text-13" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.title-md
+                  text "ChatGPT subscription" id="none.text-14" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+                }
+              }
+              frame "Sign in to Codex Button" id="none.sign-in-to-codex-button-18" w=hug h=28 layout=row justify=center items=center gap=$tok.space.snug px=$tok.space.md strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
+                stroke $tok.border.card
+                text "Sign in to Codex" id="none.text-17" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+              }
+            }
+          }
+          frame "Accounts Card" id="none.accounts-card-28" clip=true w=fill h=hug layout=column strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.card {
+            stroke $tok.border.card
+            frame "Terminal Row" id="none.terminal-row-27" w=fill h=hug layout=row items=center gap=$tok.space.md px=$tok.space.lg py=$tok.space.inset {
+              icon "code-xml" id="none.icon-21" size=16 color=$tok.text.muted
+              frame "Terminal Copy" id="none.terminal-copy-24" w=fill h=hug layout=column gap=$tok.space.hair {
+                text "Prefer the terminal?" id="none.text-22" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-md
+                text "Sign in with the claude or codex command, then check again." id="none.text-23" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+              }
+              frame "Check again Button" id="none.check-again-button-26" w=hug h=28 layout=row justify=center items=center gap=$tok.space.snug px=$tok.space.md strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
+                stroke $tok.border.card
+                text "Check again" id="none.text-25" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+              }
+            }
+          }
+        }
+        frame "Footer" id="none.footer-33" w=fill h=hug layout=row justify=between items=center pt=$tok.space.lg strokes-in-layout=true stroke-weights=[1, 0, 0, 0] {
+          stroke $tok.border.hairline
+          text "Agents cannot run until an account is connected." id="none.text-31" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+          frame "Footer Actions" id="none.footer-actions-32" w=hug h=hug layout=row items=center gap=$tok.space.md {
+            frame "Continue without one Button" id="none.continue-without-one-button-30" w=hug h=36 layout=row justify=center items=center gap=$tok.space.snug px=$tok.space.page strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
+              stroke $tok.border.card
+              text "Continue without one" id="none.text-29" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.label-md
+            }
+          }
+        }
+      }
+    }
+  }
+}

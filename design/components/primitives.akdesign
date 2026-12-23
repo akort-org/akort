@@ -130,17 +130,6 @@ component "BrandMark" id="prim.brand-mark" w=20 h=20 layout=none {
   vector "Lower Half" id="prim.brand-mark.lower" path="M7.5 5.5H0V0H3.75V1.75H11.25V0.5H14.571A7.5 7.5 0 0 1 7.5 5.5Z" x=2.5 y=12 w=15 h=5.5 fill=$tok.text.ink
   rect "Brand Mark Pin" id="prim.brand-mark.pin" x=8.75 y=8.75 w=2.5 h=2.5 fill=$tok.brand.mark
 }
-component-set "StatusPill" id="prim.status-pill" w=hug h=hug layout=row gap=$tok.space.md {
-  component "PillDetected" id="prim.status-pill.detected" w=hug h=24 layout=row items=center gap=$tok.space.xs px=$tok.space.compact fill=$tok.status.positive radius=$tok.radius.pill {
-    stroke $tok.border.positive
-    ellipse "Detected Dot" id="prim.status-pill.detected.dot" w=6 h=6 fill=$tok.state.running
-    text "Detected" id="prim.status-pill.detected.label" font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.mono-sm
-  }
-  component "PillDone" id="prim.status-pill.done" w=hug h=24 layout=row items=center gap=$tok.space.xs px=$tok.space.compact fill=$tok.bg.tonal radius=$tok.radius.pill {
-    ellipse "Done Dot" id="prim.status-pill.done.dot" w=6 h=6 fill=$tok.state.done
-    text "Done" id="prim.status-pill.done.label" font="Inter" color=$tok.state.done auto-resize=width-and-height text-style=@tok.mono-sm
-  }
-}
 component-set "ProjectBadge" id="prim.project-badge" w=hug h=hug layout=row gap=$tok.space.md {
   component "BadgeAkort" id="prim.project-badge.akort" w=20 h=20 layout=row justify=center items=center fill=$tok.status.purple radius=$tok.radius.squircle {
     icon "orbit" id="prim.project-badge.akort.icon" size=12 color=$tok.brand.accent
@@ -163,18 +152,6 @@ component-set "ProviderGlyph" id="prim.provider-glyph" w=hug h=hug layout=row ga
   component "GlyphCodex" id="prim.provider-glyph.codex" w=34 h=34 layout=row justify=center items=center fill=$tok.status.positive radius=$tok.radius.btn {
     stroke $tok.border.positive
     text "Cx" id="prim.provider-glyph.codex.label" font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.mono-md
-  }
-  component "GlyphAntigravity" id="prim.provider-glyph.antigravity" w=34 h=34 layout=row justify=center items=center fill=$tok.status.purple radius=$tok.radius.btn {
-    stroke $tok.border.purple
-    text "Ag" id="prim.provider-glyph.antigravity.label" font="Inter" color=$tok.brand.accent auto-resize=width-and-height text-style=@tok.mono-md
-  }
-  component "GlyphOpenCode" id="prim.provider-glyph.opencode" w=34 h=34 layout=row justify=center items=center fill=$tok.status.blue radius=$tok.radius.btn {
-    stroke $tok.border.primary
-    text "Oc" id="prim.provider-glyph.opencode.label" font="Inter" color=$tok.state.waiting auto-resize=width-and-height text-style=@tok.mono-md
-  }
-  component "GlyphOllama" id="prim.provider-glyph.ollama" w=34 h=34 layout=row justify=center items=center fill=$tok.bg.tonal radius=$tok.radius.btn {
-    stroke $tok.border.subtle
-    text "Ol" id="prim.provider-glyph.ollama.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.mono-md
   }
 }
 component-set "CheckBox" id="prim.checkbox" w=hug h=hug layout=row gap=$tok.space.md {
