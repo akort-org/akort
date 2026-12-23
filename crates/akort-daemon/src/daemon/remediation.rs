@@ -251,6 +251,6 @@ pub(super) fn launch_local_account_login(
     let session_id = tx.next_id("local-login");
     Ok(Accepted::intent(
         1,
-        Some(tx.make_ref("local_account_login", &session_id, 1)),
+        Some(tx.make_ref(crate::routing::accounts::LOGIN_SESSION_KIND, &session_id, 1)),
     ))
 }

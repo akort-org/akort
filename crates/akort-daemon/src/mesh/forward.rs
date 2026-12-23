@@ -333,7 +333,7 @@ async fn execute<C: Command + Default>(
         .admit_authorized(&request, &admitting, authorize.clone())
         .await?;
     let guard: PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
-    let settled = request.settled_hook(daemon);
+    let settled = request.settled_hook(daemon, &admitting);
     let receipt = daemon
         .store
         .run(move |writer| {

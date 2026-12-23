@@ -12,7 +12,6 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-#[cfg(unix)]
 use zeroize::Zeroizing;
 
 use super::accounts::AccountError;
@@ -20,6 +19,8 @@ use super::accounts::AccountError;
 use super::accounts::{CASE_INSENSITIVE_PATHS, paths_nest};
 
 pub const MAX_CREDENTIAL_FILE_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
+const MAX_ACCOUNT_FILE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(unix))]
 const UNSUPPORTED_PLATFORM: &str =
     "local credential import cannot be verified as private on this platform";
@@ -36,10 +37,18 @@ pub fn provider_credential_allowlist(provider: &str) -> Option<&'static [&'stati
 #[cfg(unix)]
 type StagedFiles = Vec<(&'static str, Zeroizing<Vec<u8>>)>;
 
-#[derive(Debug)]
 pub(crate) struct StagedCredentials {
     #[cfg(unix)]
     files: StagedFiles,
+}
+
+impl StagedCredentials {
+    pub(crate) fn credentials(&self) -> Option<&[u8]> {
+        #[cfg(unix)]
+        return self.files.first().map(|(_, bytes)| bytes.as_slice());
+        #[cfg(not(unix))]
+        None
+    }
 }
 
 fn bad_import(reason: impl Into<String>) -> AccountError {
@@ -253,6 +262,74 @@ pub fn validate_provider_auth_json(provider: &str, bytes: &[u8]) -> Result<(), &
     if valid { Ok(()) } else { Err(missing) }
 }
 
+/// Opens a CLI home that is a real directory of `expected_uid`, never through a symlink.
+#[cfg(unix)]
+fn open_owned_dir(
+    home: &Path,
+    expected_uid: u32,
+) -> Result<(rustix::fd::OwnedFd, rustix::fs::Stat), AccountError> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let dflags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir_fd = rustix::fs::open(home, dflags, Mode::empty()).map_err(|e| match e {
+        Errno::LOOP => bad_import("source directory must not be a symlink"),
+        other => bad_import(format!("cannot open source directory: {other}")),
+    })?;
+    let dstat = rustix::fs::fstat(&dir_fd)
+        .map_err(|e| bad_import(format!("cannot stat source directory: {e}")))?;
+    if FileType::from_raw_mode(dstat.st_mode) != FileType::Directory {
+        return Err(bad_import("source path must be a directory"));
+    }
+    if dstat.st_uid != expected_uid {
+        return Err(bad_import("source directory owner uid mismatch"));
+    }
+    Ok((dir_fd, dstat))
+}
+
+/// Reads a regular file of `expected_uid` up to `max` bytes, never through a symlink; `None` when it does not exist.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn read_owned_file(
+    dir_fd: impl rustix::fd::AsFd,
+    path: &Path,
+    name: &str,
+    expected_uid: u32,
+    max: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>, AccountError> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let fflags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = match rustix::fs::openat(dir_fd, path, fflags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(bad_import(format!("{name} must not be a symlink"))),
+        Err(e) => return Err(bad_import(format!("cannot open {name}: {e}"))),
+    };
+    let st = rustix::fs::fstat(&fd).map_err(|e| bad_import(format!("cannot stat {name}: {e}")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(bad_import(format!("{name} must be a regular file")));
+    }
+    if st.st_uid != expected_uid {
+        return Err(bad_import(format!("{name} owner uid mismatch")));
+    }
+    let too_big = || bad_import(format!("{name} exceeds {max} bytes"));
+    if st.st_size < 0 || st.st_size as usize > max {
+        return Err(too_big());
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(st.st_size as usize + 1));
+    fs::File::from(fd)
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| bad_import(format!("cannot read {name}: {e}")))?;
+    if bytes.len() > max {
+        return Err(too_big());
+    }
+    Ok(Some(bytes))
+}
+
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 fn read_allowlisted_files(
@@ -262,65 +339,70 @@ fn read_allowlisted_files(
     allowlist: &[&'static str],
     expected_uid: u32,
 ) -> Result<StagedFiles, AccountError> {
-    use rustix::fs::{FileType, Mode, OFlags};
-    use rustix::io::Errno;
-
-    let dflags =
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let dir_fd = rustix::fs::open(source_home, dflags, Mode::empty()).map_err(|e| match e {
-        Errno::LOOP => bad_import("source directory must not be a symlink"),
-        other => bad_import(format!("cannot open source directory: {other}")),
-    })?;
-    let dstat = rustix::fs::fstat(&dir_fd)
-        .map_err(|e| bad_import(format!("cannot stat source directory: {e}")))?;
-    if FileType::from_raw_mode(dstat.st_mode) != FileType::Directory {
-        return Err(bad_import("source path must be a directory"));
-    }
+    let (dir_fd, dstat) = open_owned_dir(source_home, expected_uid)?;
     if (dstat.st_dev as u64, dstat.st_ino as u64) != (lstat.dev(), lstat.ino()) {
         return Err(bad_import("source directory changed during open"));
     }
-    if dstat.st_uid != expected_uid {
-        return Err(bad_import("source directory owner uid mismatch"));
-    }
-
-    let fflags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let mut staged = Vec::new();
     for &name in allowlist {
-        let fd = match rustix::fs::openat(&dir_fd, name, fflags, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => continue,
-            Err(Errno::LOOP) => return Err(bad_import(format!("{name} must not be a symlink"))),
-            Err(e) => return Err(bad_import(format!("cannot open {name}: {e}"))),
+        let max = MAX_CREDENTIAL_FILE_BYTES;
+        let Some(bytes) = read_owned_file(&dir_fd, Path::new(name), name, expected_uid, max)?
+        else {
+            continue;
         };
-        let st =
-            rustix::fs::fstat(&fd).map_err(|e| bad_import(format!("cannot stat {name}: {e}")))?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-            return Err(bad_import(format!("{name} must be a regular file")));
-        }
-        if st.st_uid != expected_uid {
-            return Err(bad_import(format!("{name} owner uid mismatch")));
-        }
-        if st.st_size < 0 || st.st_size as usize > MAX_CREDENTIAL_FILE_BYTES {
-            return Err(bad_import(format!(
-                "{name} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
-            )));
-        }
-        let cap = (st.st_size as usize).min(MAX_CREDENTIAL_FILE_BYTES) + 1;
-        let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
-        fs::File::from(fd)
-            .take(MAX_CREDENTIAL_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| bad_import(format!("cannot read {name}: {e}")))?;
-        if bytes.len() > MAX_CREDENTIAL_FILE_BYTES {
-            return Err(bad_import(format!(
-                "{name} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
-            )));
-        }
         validate_provider_auth_json(provider, &bytes)
             .map_err(|reason| bad_import(format!("{name}: {reason}")))?;
         staged.push((name, bytes));
     }
     Ok(staged)
+}
+
+/// The credentials a CLI left in `home`, under the import's own read rules; `None` when there are none.
+#[cfg(unix)]
+pub(crate) fn read_home_credentials(
+    provider: &str,
+    home: &Path,
+    expected_uid: u32,
+) -> Result<Option<Zeroizing<Vec<u8>>>, AccountError> {
+    let Some(names) = provider_credential_allowlist(provider) else {
+        return Ok(None);
+    };
+    let (dir_fd, _) = open_owned_dir(home, expected_uid)?;
+    for &name in names {
+        let max = MAX_CREDENTIAL_FILE_BYTES;
+        let found = read_owned_file(&dir_fd, Path::new(name), name, expected_uid, max)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_home_credentials(
+    _: &str,
+    _: &Path,
+    _: u32,
+) -> Result<Option<Zeroizing<Vec<u8>>>, AccountError> {
+    Err(bad_import(UNSUPPORTED_PLATFORM))
+}
+
+/// Claude's account file, which also holds its whole project history; read to identify a login, never copied.
+#[cfg(unix)]
+pub(crate) fn read_account_file(
+    path: &Path,
+    expected_uid: u32,
+) -> Result<Option<Zeroizing<Vec<u8>>>, AccountError> {
+    let max = MAX_ACCOUNT_FILE_BYTES;
+    read_owned_file(rustix::fs::CWD, path, "the account file", expected_uid, max)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_account_file(
+    _: &Path,
+    _: u32,
+) -> Result<Option<Zeroizing<Vec<u8>>>, AccountError> {
+    Err(bad_import(UNSUPPORTED_PLATFORM))
 }
 
 #[cfg(unix)]

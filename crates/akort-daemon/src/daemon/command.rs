@@ -41,7 +41,8 @@ pub trait Command: Message + Clone + Send + Sync + 'static {
         Self::decide(tx, request)
     }
     /// A non-blocking hook the writer runs with the committed receipt, even when the submitting future is dropped.
-    fn settled_hook(&self, _daemon: &AkortDaemon) -> Option<SettledHook> {
+    /// `actor` is the one the receipt is stored under.
+    fn settled_hook(&self, _daemon: &AkortDaemon, _actor: &Actor) -> Option<SettledHook> {
         None
     }
 }
@@ -53,6 +54,7 @@ pub type SettledHook = Box<dyn FnOnce(&v1::Receipt) + Send + 'static>;
 pub(super) fn apply_update_settled(
     request: &v1::ApplyUpdateRequest,
     daemon: &AkortDaemon,
+    _actor: &Actor,
 ) -> Option<SettledHook> {
     if request.apply_target != Some(v1::UpdateApplyTarget::Daemon as i32) {
         return None;
@@ -68,6 +70,7 @@ pub(super) fn apply_update_settled(
 pub(super) fn schedule_command_settled<T>(
     _request: &T,
     daemon: &AkortDaemon,
+    _actor: &Actor,
 ) -> Option<SettledHook> {
     let notify = daemon.schedule_notify();
     Some(Box::new(move |receipt| {
@@ -80,6 +83,7 @@ pub(super) fn schedule_command_settled<T>(
 pub(super) fn send_auto_title_hook(
     _request: &v1::SendRequest,
     daemon: &AkortDaemon,
+    _actor: &Actor,
 ) -> Option<SettledHook> {
     mission::title::send_auto_title_settled(daemon)
 }
@@ -87,6 +91,7 @@ pub(super) fn send_auto_title_hook(
 pub(super) fn send_with_attachments_auto_title_hook(
     _request: &v1::SendWithAttachmentsRequest,
     daemon: &AkortDaemon,
+    _actor: &Actor,
 ) -> Option<SettledHook> {
     mission::title::send_auto_title_settled(daemon)
 }

@@ -360,7 +360,7 @@ async fn a_symlinked_home_is_refused_and_its_target_kept() {
     assert_eq!(
         status.outcome,
         LocalLoginOutcome::Refused {
-            reason: "isolated home unavailable"
+            reason: "isolated home unavailable".into()
         }
     );
     assert!(outside.join("file").is_file());
@@ -386,7 +386,7 @@ async fn a_home_swapped_during_the_login_adds_no_account_and_is_not_followed() {
     assert_eq!(
         status.outcome,
         LocalLoginOutcome::Refused {
-            reason: "account could not be added"
+            reason: "account could not be added".into()
         }
     );
     assert!(outside.join("file").is_file());
@@ -439,16 +439,16 @@ async fn a_replay_after_a_restart_never_signs_in_over_the_account_it_added() {
     };
     accounts::set_local_login_config(restarted.state_dir(), config);
     let replay = restarted.submit(&owner(), request).await.unwrap();
-    assert_eq!(replay.result, first.result);
-    let session = &replay.result.as_ref().unwrap().id;
-    let status = accounts::wait_local_login(restarted.state_dir(), session, LIMIT)
-        .await
-        .expect("the replayed login has a status");
+    assert_eq!(common::phase(&replay), v1::ReceiptPhase::Completed);
+    let added = replay.result.as_ref().expect("the added account");
+    assert_eq!(added.kind, "account_sources");
+    assert_eq!(added.id, "claude-work");
+    restarted.host(|_| Ok(())).await.unwrap().unwrap();
+    let session = &first.result.as_ref().unwrap().id;
     assert_eq!(
-        status.outcome,
-        LocalLoginOutcome::Refused {
-            reason: "account already exists"
-        }
+        accounts::local_login_status(restarted.state_dir(), session),
+        None,
+        "the settled receipt starts no login"
     );
     let rows = restarted
         .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })

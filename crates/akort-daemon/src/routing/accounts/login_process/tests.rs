@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use super::*;
+
+const SECRET: &str = "secret-value-never-passed";
+const SECRET_VARS: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GH_TOKEN",
+    "SSH_AUTH_SOCK",
+];
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        Self::named("akort-login")
+    }
+
+    fn named(prefix: &str) -> Self {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let root = std::env::temp_dir().join(format!("{prefix}-{id}"));
+        for path in ["state/login-home", "real home", "tools"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        Self(root.canonicalize().unwrap())
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.join("state")
+    }
+
+    fn home(&self) -> PathBuf {
+        self.state().join("login-home")
+    }
+
+    fn tool(&self, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.0.join("tools").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A daemon environment full of secrets, with its own home, desktop and tools.
+    fn daemon_env(&self) -> HashMap<String, OsString> {
+        let path = format!("{}:/usr/bin:/bin", self.0.join("tools").display());
+        let mut env: HashMap<String, OsString> = SECRET_VARS
+            .iter()
+            .map(|key| (*key).to_owned())
+            .map(|key| (key, SECRET.into()))
+            .collect();
+        env.insert("PATH".into(), path.into());
+        env.insert("HOME".into(), self.0.join("real home").into());
+        env.insert("XDG_CONFIG_HOME".into(), "/it's/config".into());
+        for key in LOGIN_DISPLAY_ENV {
+            env.insert((*key).into(), format!("desktop-{key}").into());
+        }
+        env
+    }
+
+    fn vars(&self, file: &str) -> HashMap<String, String> {
+        let text = std::fs::read_to_string(self.0.join(file)).unwrap();
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn run(command: &LocalLoginCommand, env: LoginEnv, home: &Path) -> LocalLoginOutcome {
+    let login = spawn_login(command, env, home, Duration::from_secs(15));
+    tokio::time::timeout(Duration::from_secs(20), login)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn p1_6_the_login_cli_sees_only_its_isolated_home_and_allowlisted_env() {
+    let dir = Dir::new();
+    let home = dir.home();
+    let parent = dir.daemon_env();
+    let env = login_env(
+        &|key| parent.get(key).cloned(),
+        "claude",
+        &home,
+        &dir.state(),
+    );
+    let command = LocalLoginCommand {
+        binary: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                r#"printf '%s\n' "$@" > argv; env > '{}'; exit 3"#,
+                dir.0.join("cli.env").display()
+            ),
+            "sh".into(),
+            "auth".into(),
+            "login".into(),
+        ],
+    };
+    let outcome = run(&command, env, &home).await;
+    assert_eq!(outcome, LocalLoginOutcome::Failed { exit_code: Some(3) });
+    assert_eq!(
+        std::fs::read_to_string(home.join("argv")).unwrap(),
+        "auth\nlogin\n"
+    );
+    let vars = dir.vars("cli.env");
+    let shown = |path: PathBuf| path.to_str().unwrap().to_owned();
+    assert_eq!(vars["HOME"], shown(home.clone()));
+    assert_eq!(vars["CLAUDE_CONFIG_DIR"], shown(home.clone()));
+    assert_eq!(vars["XDG_CONFIG_HOME"], shown(home.join(".xdg/config")));
+    for key in LOGIN_DISPLAY_ENV {
+        assert_eq!(vars[*key], format!("desktop-{key}"));
+    }
+    let own = [
+        "HOME",
+        "CLAUDE_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+    ];
+    let allowed = |key: &str| {
+        LOGIN_ENV_ALLOWLIST.contains(&key)
+            || LOGIN_DISPLAY_ENV.contains(&key)
+            || own.contains(&key)
+            || (cfg!(target_os = "linux") && key == "BROWSER")
+    };
+    let leaked: Vec<_> = vars.keys().filter(|key| !allowed(key)).collect();
+    assert!(leaked.is_empty(), "the login CLI inherited {leaked:?}");
+}
+
+#[cfg(target_os = "linux")]
+mod browser {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const URL: &str = "https://login.test/authorize?a=1&b=2;c=$(id)&d='x y'&e=*";
+    const LOG_CALL: &str = r#"
+out=$(dirname "$0")/../$(basename "$0")
+env > "$out.env"
+printf '%s\n' "$#" "$@" > "$out.args"
+read -r _ _ _ _ _ session _ < /proc/$$/stat
+[ "$session" = "$$" ] && echo own > "$out.session"
+exit 0"#;
+
+    fn launcher(dir: &Dir, parent: &HashMap<String, OsString>) -> Option<OsString> {
+        let home = dir.home();
+        let env = login_env(
+            &|key| parent.get(key).cloned(),
+            "claude",
+            &home,
+            &dir.state(),
+        );
+        env.into_iter()
+            .find_map(|(key, value)| (key == "BROWSER").then_some(value))
+    }
+
+    fn open(dir: &Dir, parent: &HashMap<String, OsString>, url: &str) -> Option<i32> {
+        std::process::Command::new("timeout")
+            .args(["10"])
+            .arg(launcher(dir, parent).unwrap())
+            .arg(url)
+            .env_clear()
+            .env("PATH", &parent["PATH"])
+            .status()
+            .unwrap()
+            .code()
+    }
+
+    fn args(dir: &Dir, tool: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(dir.0.join(format!("{tool}.args"))).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    #[tokio::test]
+    async fn the_cli_opens_the_exact_url_in_the_users_own_browser() {
+        let dir = Dir::new();
+        dir.tool("xdg-open", LOG_CALL);
+        let seen = dir.0.join("cli.env");
+        let body = format!("env > '{}'\n\"$BROWSER\" \"$1\"", seen.display());
+        let command = LocalLoginCommand {
+            binary: dir.tool("fake-cli", &body),
+            args: vec![URL.into()],
+        };
+        let parent = dir.daemon_env();
+        let home = dir.home();
+        make_login_dirs(&home).unwrap();
+        let env = login_env(
+            &|key| parent.get(key).cloned(),
+            "claude",
+            &home,
+            &dir.state(),
+        );
+        let outcome = run(&command, env, &home).await;
+        assert_eq!(outcome, LocalLoginOutcome::Succeeded);
+
+        assert_eq!(args(&dir, "xdg-open"), ["1", URL]);
+        let browser = dir.vars("xdg-open.env");
+        assert_eq!(browser["HOME"], dir.0.join("real home").to_str().unwrap());
+        assert_eq!(browser["XDG_CONFIG_HOME"], "/it's/config");
+        assert_eq!(browser["DISPLAY"], "desktop-DISPLAY");
+        for unset in ["XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "BROWSER"] {
+            assert!(!browser.contains_key(unset), "{unset}");
+        }
+        assert!(
+            dir.0.join("xdg-open.session").exists(),
+            "the browser outlives the login's process group"
+        );
+        let cli = dir.vars("cli.env");
+        assert_eq!(cli["HOME"], home.to_str().unwrap());
+        for vars in [&cli, &browser] {
+            assert!(SECRET_VARS.iter().all(|key| !vars.contains_key(*key)));
+            assert!(vars.values().all(|value| value != SECRET));
+        }
+    }
+
+    #[test]
+    fn the_launcher_is_private_and_outside_the_account_home() {
+        let dir = Dir::new();
+        let path = PathBuf::from(launcher(&dir, &dir.daemon_env()).unwrap());
+        assert_eq!(path, dir.state().join("login-browser/open-url"));
+        for level in [path.as_path(), path.parent().unwrap()] {
+            let mode = std::fs::symlink_metadata(level)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", level.display());
+        }
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(SECRET));
+        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "no staged script is left behind");
+    }
+
+    #[test]
+    fn the_users_browser_comes_first_and_only_a_web_address_opens() {
+        for (choice, tool, expected) in [
+            ("mine", "mine", vec!["1", URL]),
+            ("absent:mine --new-tab", "mine", vec!["2", "--new-tab", URL]),
+            ("mine --app=%s -x", "mine", vec!["2", "--app=", "-x"]),
+            ("absent:", "xdg-open", vec!["1", URL]),
+        ] {
+            let dir = Dir::new();
+            dir.tool("mine", LOG_CALL);
+            dir.tool("xdg-open", LOG_CALL);
+            let mut parent = dir.daemon_env();
+            parent.insert("BROWSER".into(), choice.into());
+            assert_eq!(open(&dir, &parent, URL), Some(0), "{choice}");
+            let placed = format!("--app={URL}");
+            let expected: Vec<&str> = expected
+                .into_iter()
+                .map(|arg| if arg == "--app=" { &placed } else { arg })
+                .collect();
+            assert_eq!(args(&dir, tool), expected, "{choice}");
+        }
+        let dir = Dir::new();
+        dir.tool("xdg-open", LOG_CALL);
+        for refused in ["", "--help", "file:///etc/passwd"] {
+            assert_eq!(open(&dir, &dir.daemon_env(), refused), Some(2));
+        }
+        assert!(!dir.0.join("xdg-open.args").exists());
+    }
+
+    #[test]
+    fn without_a_launcher_the_users_own_browser_is_passed() {
+        let spaced = Dir::named("akort login");
+        let mut parent = spaced.daemon_env();
+        assert_eq!(launcher(&spaced, &parent), None);
+        parent.insert("BROWSER".into(), "firefox".into());
+        assert_eq!(launcher(&spaced, &parent), Some("firefox".into()));
+
+        let linked = Dir::new();
+        std::os::unix::fs::symlink(&linked.0, linked.state().join("login-browser")).unwrap();
+        assert_eq!(launcher(&linked, &parent), Some("firefox".into()));
+        assert!(!linked.0.join("open-url").exists());
+        parent.remove("HOME");
+        assert_eq!(launcher(&Dir::new(), &parent), Some("firefox".into()));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn p1_6_a_timed_out_login_kills_its_whole_process_group() {
+    let dir = Dir::new();
+    let home = dir.home();
+    let env = login_env(&|key| std::env::var_os(key), "codex", &home, &dir.state());
+    let fifo = dir.0.join("held");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let reader_fifo = fifo.clone();
+    let closed = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut held = std::fs::File::open(reader_fifo).unwrap();
+        let mut sink = Vec::new();
+        held.read_to_end(&mut sink).unwrap();
+    });
+    let command = LocalLoginCommand {
+        binary: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"exec 3>"$1"; sleep 60 & wait"#.into(),
+            "sh".into(),
+            fifo.to_string_lossy().into_owned(),
+        ],
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        spawn_login(&command, env, &home, Duration::from_millis(300)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, LocalLoginOutcome::TimedOut);
+    tokio::time::timeout(Duration::from_secs(20), closed)
+        .await
+        .expect("every process holding the fifo died with the group")
+        .unwrap();
+}

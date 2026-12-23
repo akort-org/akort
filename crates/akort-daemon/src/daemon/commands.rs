@@ -53,8 +53,8 @@ macro_rules! commands {
                         None => Err(unsupported()),
                     }
                 })?
-                $(fn settled_hook(&self, daemon: &AkortDaemon) -> Option<SettledHook> {
-                    $settled(self, daemon)
+                $(fn settled_hook(&self, daemon: &AkortDaemon, actor: &Actor) -> Option<SettledHook> {
+                    $settled(self, daemon, actor)
                 })?
             }
         )*

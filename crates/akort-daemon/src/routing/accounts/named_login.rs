@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A first sign-in that carries a name: its home exists while the login runs, its account source only once that succeeded.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use akort_proto::account_name::{NamedAccount, named_account};
 use rusqlite::{Connection, params};
 
+use super::identity::{self, LoginIdentity};
+use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::{
     AccountError, AccountPool, AccountSource, Binding, LocalLoginOutcome, NewAccount, ProxyReads,
-    atomic, cache_dir_key, load, local_logins, login_config, open_login_database, rejection,
-    sync_routable_account_in_tx, verify_isolated_cli_home, write_label,
+    atomic, cache_dir_key, get, load, local_logins, login_config, open_login_database, rejection,
+    sync_routable_account_in_tx, verify_isolated_cli_home, write_label, writer_read,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
@@ -110,6 +113,10 @@ impl NamedLogin {
         &self.account.account_id
     }
 
+    pub(super) fn daemon(&self) -> Weak<AkortDaemon> {
+        self.daemon.clone()
+    }
+
     /// Blocking: checks the id again, as a replayed request can outlive the account it added, then makes the home.
     pub(super) fn prepare_home(
         &self,
@@ -117,7 +124,9 @@ impl NamedLogin {
         database: &Path,
         provider: &str,
     ) -> Result<NamedHome, LocalLoginOutcome> {
-        let refused = |reason| LocalLoginOutcome::Refused { reason };
+        let refused = |reason: &'static str| LocalLoginOutcome::Refused {
+            reason: reason.into(),
+        };
         let taken = open_login_database(database)
             .and_then(|sql| source_exists(&sql, self.account_id()))
             .map_err(|error| {
@@ -166,26 +175,27 @@ impl NamedHome {
     }
 
     /// Adds the account once its login succeeded; on any other end the home is gone before the outcome shows.
-    pub(super) async fn settle(mut self, outcome: LocalLoginOutcome) -> LocalLoginOutcome {
-        let outcome = match outcome {
-            LocalLoginOutcome::Succeeded => self.add_account().await,
-            other => other,
+    pub(super) async fn settle(
+        mut self,
+        outcome: LocalLoginOutcome,
+        receipt: LoginReceipt,
+    ) -> (LocalLoginOutcome, LoginEnd) {
+        let ended = match outcome {
+            LocalLoginOutcome::Succeeded => self.add_account(receipt).await,
+            other => (other, LoginEnd::failed()),
         };
         if let Err(error) = tokio::task::spawn_blocking(move || drop(self)).await {
             tracing::warn!(%error, "sign-in cleanup did not finish");
         }
-        outcome
+        ended
     }
 
-    async fn add_account(&mut self) -> LocalLoginOutcome {
-        let refused = LocalLoginOutcome::Refused {
-            reason: "account could not be added",
-        };
+    async fn add_account(&mut self, receipt: LoginReceipt) -> (LocalLoginOutcome, LoginEnd) {
+        const NOT_ADDED: &str = "account could not be added";
         let Some(daemon) = self.daemon.upgrade() else {
-            return refused;
+            return refused(NOT_ADDED, LoginEnd::failed());
         };
-        let pool = Arc::clone(&self.pool);
-        let new = NewAccount {
+        let mut new = NewAccount {
             account_id: self.account.account_id.clone(),
             provider: self.provider.clone(),
             provider_account_id: self.account.upstream_identity.clone(),
@@ -194,26 +204,65 @@ impl NamedHome {
                 home_path: self.home.clone(),
             },
         };
-        let label = self.account.label.clone();
+        let _provider = identity::lock_provider(&self.provider).await;
+        let active = match self.identify(&daemon, &mut new).await {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::warn!(account_id = %new.account_id, %error, "signed-in account not checked for a duplicate; not added");
+                return refused(NOT_ADDED, LoginEnd::failed());
+            }
+        };
+        let (pool, label) = (Arc::clone(&self.pool), self.account.label.clone());
+        // Kept while the commit is in flight: this future may be dropped after the account was stored.
+        let created = std::mem::take(&mut self.remove_on_drop);
         let added = daemon
-            .host(move |tx| add_in_tx(tx, &pool, new, &label))
+            .host(move |tx| add_in_tx(tx, &pool, new, &label, active, &receipt))
             .await;
         match added {
-            Ok(Ok(())) => {
-                self.remove_on_drop = false;
-                LocalLoginOutcome::Succeeded
-            }
+            Ok(Ok(())) => (LocalLoginOutcome::Succeeded, LoginEnd::Settled),
             Ok(Err(rejection)) => {
+                self.remove_on_drop = created;
                 tracing::warn!(account_id = %self.account.account_id, issue = ?rejection.issue(), "signed-in account refused");
-                refused
+                let reason = match &rejection.issue().blockers {
+                    Some(active) => {
+                        let name = account_name(&daemon, active.id.clone()).await;
+                        Cow::from(format!("Already connected as {name}"))
+                    }
+                    None => NOT_ADDED.into(),
+                };
+                refused(reason, LoginEnd::Refused(rejection))
             }
             Err(status) => {
-                // The commit may have landed, so the home stays.
-                self.remove_on_drop = false;
                 tracing::warn!(account_id = %self.account.account_id, %status, "signed-in account not confirmed; its home is kept");
-                refused
+                refused(NOT_ADDED, LoginEnd::failed())
             }
         }
+    }
+
+    /// Gives `account` the identity its new home proves, and finds the unproven account that already holds that login.
+    async fn identify(
+        &self,
+        daemon: &AkortDaemon,
+        account: &mut NewAccount,
+    ) -> Result<Option<String>, AccountError> {
+        let failed = |error: tokio::task::JoinError| AccountError::Invalid {
+            field: "home_path",
+            reason: format!("reading the signed-in home failed: {error}"),
+        };
+        let owner_uid = self.pool.owner_uid;
+        let (provider, home) = (self.provider.clone(), self.home.clone());
+        let read = move || identity::identify_home(&provider, &home, owner_uid);
+        let login = tokio::task::spawn_blocking(read).await.map_err(failed)?;
+        LoginIdentity::apply(login.as_ref(), account);
+        let Some(login) = login else {
+            return Ok(None);
+        };
+        let provider = self.provider.clone();
+        let homes =
+            writer_read(daemon, move |sql| identity::unproven_homes(sql, &provider)).await?;
+        let provider = self.provider.clone();
+        let find = move || identity::find_same_login(&provider, &login, homes, owner_uid);
+        tokio::task::spawn_blocking(find).await.map_err(failed)
     }
 
     fn remove(&self) -> Result<(), AccountError> {
@@ -235,13 +284,31 @@ impl Drop for NamedHome {
     }
 }
 
-/// Adds the account last in its provider's sign-in order.
+/// The label of an account, or its id when it has none.
+async fn account_name(daemon: &AkortDaemon, account_id: String) -> String {
+    let id = account_id.clone();
+    match writer_read(daemon, move |sql| get(sql, &id)).await {
+        Ok(Some(row)) if !row.label.is_empty() => row.label,
+        Ok(_) => account_id,
+        Err(error) => {
+            tracing::warn!(%error, "label lookup failed; the account is named by its id");
+            account_id
+        }
+    }
+}
+
+/// Adds the account last in its provider's sign-in order and completes the sign-in's receipt with it.
 fn add_in_tx(
     tx: &mut Tx,
     pool: &AccountPool,
     mut account: NewAccount,
     label: &str,
+    active: Option<String>,
+    receipt: &LoginReceipt,
 ) -> Result<(), Rejection> {
+    if let Some(active) = active {
+        return Err(rejection(identity::already_active(&account, active)));
+    }
     ensure_id_free(tx, &account.account_id)?;
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let row = atomic(sql, || -> Result<AccountSource, AccountError> {
@@ -255,6 +322,7 @@ fn add_in_tx(
         load(sql, &account.account_id)
     })
     .map_err(rejection)?;
+    receipt.complete_in_tx(tx, &row)?;
     sync_routable_account_in_tx(tx, &row);
     Ok(())
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unified priority-ordered provider account pool over `account_sources` (migration 0012); every call nests a savepoint in the caller's transaction.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -32,7 +33,15 @@ use crate::storage::validate_account_home;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 
+#[cfg(target_os = "linux")]
+mod browser_launcher;
+mod identity;
+mod login_process;
+mod login_receipt;
 mod named_login;
+use login_process::{LoginEnv, login_env, make_login_dirs, spawn_login};
+pub(crate) use login_receipt::LOGIN_SESSION_KIND;
+use login_receipt::{LoginEnd, LoginReceipt};
 use named_login::{NamedHome, NamedLogin, login_pending};
 pub(crate) use named_login::{accounts_root, admit_named_login};
 
@@ -2809,7 +2818,7 @@ enum Admitted {
         label: String,
         enabled: bool,
         reads: ProxyReads,
-        staged_credentials: Option<super::local_import::StagedCredentials>,
+        import: Option<identity::AdmittedImport>,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
     },
@@ -2843,9 +2852,20 @@ async fn admit_add(
 ) -> Result<Admitted, AccountError> {
     let source = wire_source(request.source.as_ref())?;
     let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
-    let account = new_account_from_wire_with_pool(source, true, Some(&pool))?;
+    let mut account = new_account_from_wire_with_pool(source, true, Some(&pool))?;
     validate_label(&source.label)?;
     let admission = account_admission_locks().lock(&account.account_id).await;
+    let import_path = request
+        .import_source_path
+        .as_deref()
+        .filter(|path| !path.is_empty());
+    // Staged first: the insert checks below need the identity the login itself proves.
+    let import = match import_path {
+        Some(path) => {
+            Some(identity::admit_import(daemon, &pool, &mut account, path, source.enabled).await?)
+        }
+        None => None,
+    };
     let (checked, enabled) = (account.clone(), source.enabled);
     writer_read(daemon, move |sql| ensure_insertable(sql, &checked, enabled)).await?;
     if pool.wants_new_local_home(&account) {
@@ -2853,39 +2873,6 @@ async fn admit_add(
     } else {
         pool.checked_binding(&account)?;
     }
-    let staged_credentials = match request
-        .import_source_path
-        .as_deref()
-        .filter(|path| !path.is_empty())
-    {
-        Some(src) => {
-            if !matches!(account.binding, Binding::Local { .. }) {
-                return Err(AccountError::Invalid {
-                    field: "import_source_path",
-                    reason: "only supported for Local account sources".into(),
-                });
-            }
-            let state_dir = pool.state_dir.clone();
-            let provider = account.provider.clone();
-            let source_home = PathBuf::from(src);
-            let owner_uid = pool.owner_uid;
-            let staged = tokio::task::spawn_blocking(move || {
-                super::local_import::stage_detected_credentials(
-                    &state_dir,
-                    &provider,
-                    &source_home,
-                    owner_uid,
-                )
-            })
-            .await
-            .map_err(|error| AccountError::Invalid {
-                field: "import_source_path",
-                reason: format!("credential staging failed: {error}"),
-            })??;
-            Some(staged)
-        }
-        None => None,
-    };
     let reads = match source.enabled {
         true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
         false => ProxyReads::new(),
@@ -2896,7 +2883,7 @@ async fn admit_add(
         label: source.label.clone(),
         enabled: source.enabled,
         reads,
-        staged_credentials,
+        import,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
     })
@@ -2913,7 +2900,7 @@ pub(crate) fn add_account_source(
         label,
         enabled,
         reads,
-        staged_credentials,
+        import,
         state_dir,
         _admission,
     } = admitted.admitted()?
@@ -2946,12 +2933,12 @@ pub(crate) fn add_account_source(
             write_label(sql, &account.account_id, &label, false, now_ms)?;
         }
         let row = load(sql, &account.account_id)?;
-        if let (Some(staged), Binding::Local { home_path }) = (&staged_credentials, &row.binding) {
+        if let (Some(import), Binding::Local { home_path }) = (&import, &row.binding) {
             super::local_import::write_staged_credentials(
                 &pool.state_dir,
                 home_path,
                 pool.owner_uid,
-                staged,
+                &import.credentials,
                 &mut written_files,
             )?;
         }
@@ -3915,7 +3902,7 @@ pub enum LocalLoginOutcome {
     Failed { exit_code: Option<i32> },
     TimedOut,
     SpawnFailed,
-    Refused { reason: &'static str },
+    Refused { reason: Cow<'static, str> },
 }
 
 /// One login session; it never carries any byte the CLI printed.
@@ -4034,6 +4021,16 @@ fn claim_login(dir_key: PathBuf, status: LocalLoginStatus) -> bool {
     claimed
 }
 
+/// Ends a claimed session, keeping what it already recorded.
+fn end_login(dir_key: &Path, session_id: &str, outcome: LocalLoginOutcome) {
+    let (logins, notify) = local_logins();
+    let key = (dir_key.to_path_buf(), session_id.to_owned());
+    if let Some(slot) = logins.lock().statuses.get_mut(&key) {
+        slot.outcome = outcome;
+    }
+    notify.notify_waiters();
+}
+
 /// Advances a claimed session; an unclaimed one is ignored.
 fn update_login(dir_key: &Path, status: LocalLoginStatus) {
     let (logins, notify) = local_logins();
@@ -4057,6 +4054,7 @@ struct PreparedLogin {
     provider: String,
     home: PathBuf,
     command: LocalLoginCommand,
+    env: LoginEnv,
     named: Option<NamedHome>,
 }
 
@@ -4065,8 +4063,11 @@ struct PreparedLogin {
 pub(crate) fn local_login_settled(
     request: &v1::LaunchLocalAccountLoginRequest,
     daemon: &crate::daemon::AkortDaemon,
+    actor: &crate::daemon::Actor,
 ) -> Option<crate::daemon::SettledHook> {
-    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let runtime = tokio::runtime::Handle::try_current()
+        .inspect_err(|error| tracing::warn!(%error, "sign-in not started: no runtime"))
+        .ok()?;
     let dir_key = cache_dir_key(daemon.state_dir());
     let named = match request.account_name.as_deref() {
         Some(name) => Some(NamedLogin::new(daemon, &request.provider_key, name)?),
@@ -4079,16 +4080,16 @@ pub(crate) fn local_login_settled(
         provider: request.provider_key.clone(),
         named,
     };
+    let actor = actor.clone();
     Some(Box::new(move |receipt| {
-        if !matches!(
-            receipt.phase.map(v1::ReceiptPhase::try_from),
-            Some(Ok(v1::ReceiptPhase::Accepted | v1::ReceiptPhase::Completed))
-        ) {
-            return;
-        }
-        let Some(session_id) = receipt.result.as_ref().map(|r| r.id.clone()) else {
+        // A named sign-in that already ended replays its settled receipt, which names no session to run.
+        let Some(session_id) = login_receipt::open_session(receipt) else {
             return;
         };
+        let pending = target
+            .named
+            .as_ref()
+            .map(|named| LoginReceipt::new(named.daemon(), &actor, receipt));
         let status = LocalLoginStatus {
             source_id: match (&target.named, target.source_id.is_empty()) {
                 (Some(named), _) => named.account_id().to_owned(),
@@ -4100,45 +4101,85 @@ pub(crate) fn local_login_settled(
             isolated_home: PathBuf::new(),
             outcome: LocalLoginOutcome::Running,
         };
+        let session_id = status.session_id.clone();
         if claim_login(dir_key.clone(), status.clone()) {
-            runtime.spawn(run_local_login(dir_key, target, status));
+            runtime.spawn(run_local_login(dir_key, target, status, pending));
+        } else if local_logins()
+            .0
+            .lock()
+            .statuses
+            .contains_key(&(dir_key, session_id.clone()))
+        {
+            tracing::debug!(%session_id, "local login already claimed; not relaunched");
         } else {
-            tracing::debug!(session_id = %status.session_id, "local login already claimed or at capacity; not relaunched");
+            tracing::warn!(%session_id, "too many sign-ins are running; not started");
+            if let Some(pending) = pending {
+                runtime.spawn(async move { pending.settle(LoginEnd::failed()).await });
+            }
         }
     }))
 }
 
-async fn run_local_login(dir_key: PathBuf, target: LoginTarget, mut status: LocalLoginStatus) {
+async fn run_local_login(
+    dir_key: PathBuf,
+    target: LoginTarget,
+    status: LocalLoginStatus,
+    pending: Option<LoginReceipt>,
+) {
+    let session_id = status.session_id.clone();
+    // Its own task, so a panic anywhere in it still ends the session and settles the receipt.
+    let login = tokio::spawn(finish_local_login(
+        dir_key.clone(),
+        target,
+        status,
+        pending.clone(),
+    ));
+    let (outcome, end) = login.await.unwrap_or_else(|error| {
+        tracing::warn!(%session_id, panicked = error.is_panic(), "sign-in stopped unexpectedly");
+        let reason = "sign-in stopped unexpectedly".into();
+        (LocalLoginOutcome::Refused { reason }, LoginEnd::failed())
+    });
+    // The session ends first: a client that retries on the receipt must find the name free.
+    end_login(&dir_key, &session_id, outcome);
+    if let Some(pending) = pending {
+        pending.settle(end).await;
+    }
+}
+
+async fn finish_local_login(
+    dir_key: PathBuf,
+    target: LoginTarget,
+    mut status: LocalLoginStatus,
+    pending: Option<LoginReceipt>,
+) -> (LocalLoginOutcome, LoginEnd) {
     let config = login_config(&dir_key);
     let timeout = config.timeout;
     let session_id = status.session_id.clone();
     let prepared =
         tokio::task::spawn_blocking(move || prepare_login(&target, &session_id, &config))
             .await
-            .unwrap_or(Err(LocalLoginOutcome::SpawnFailed));
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "sign-in preparation did not finish");
+                Err(LocalLoginOutcome::SpawnFailed)
+            });
     let prepared = match prepared {
         Ok(prepared) => prepared,
-        Err(outcome) => {
-            status.outcome = outcome;
-            update_login(&dir_key, status);
-            return;
-        }
+        Err(outcome) => return (outcome, LoginEnd::failed()),
     };
     status.provider = prepared.provider;
     status.isolated_home = prepared.home;
     update_login(&dir_key, status.clone());
     let outcome = spawn_login(
         &prepared.command,
-        &status.provider,
+        prepared.env,
         &status.isolated_home,
         timeout,
     )
     .await;
-    status.outcome = match prepared.named {
-        Some(named) => named.settle(outcome).await,
-        None => outcome,
-    };
-    update_login(&dir_key, status);
+    match (prepared.named, pending) {
+        (Some(named), Some(pending)) => named.settle(outcome, pending).await,
+        _ => (outcome, LoginEnd::failed()),
+    }
 }
 
 /// Blocking: resolves the login CLI and its isolated home; a fresh login creates the home, a relogin never does.
@@ -4147,7 +4188,9 @@ fn prepare_login(
     session_id: &str,
     config: &LocalLoginConfig,
 ) -> Result<PreparedLogin, LocalLoginOutcome> {
-    let refused = |reason| LocalLoginOutcome::Refused { reason };
+    let refused = |reason: &'static str| LocalLoginOutcome::Refused {
+        reason: reason.into(),
+    };
     let relogin = match target.source_id.is_empty() {
         true => None,
         false => Some(relogin_source(&target.database, &target.source_id)?),
@@ -4185,13 +4228,18 @@ fn prepare_login(
             home
         }
     };
-    for (_, dir) in LOGIN_XDG_DIRS {
-        std::fs::create_dir_all(home.join(dir)).map_err(|_| LocalLoginOutcome::SpawnFailed)?;
-    }
+    make_login_dirs(&home).map_err(|_| LocalLoginOutcome::SpawnFailed)?;
+    let env = login_env(
+        &|key| std::env::var_os(key),
+        &provider,
+        &home,
+        &cache_dir_key(&target.state_dir),
+    );
     Ok(PreparedLogin {
         provider,
         home,
         command,
+        env,
         named,
     })
 }
@@ -4212,7 +4260,7 @@ fn relogin_source(
     let lookup_failed = |error: &dyn std::fmt::Display| {
         tracing::warn!(%error, "local relogin lookup failed");
         LocalLoginOutcome::Refused {
-            reason: "relogin lookup failed",
+            reason: "relogin lookup failed".into(),
         }
     };
     let sql = open_login_database(database).map_err(|e| lookup_failed(&e))?;
@@ -4221,7 +4269,7 @@ fn relogin_source(
         Err(error @ AccountError::Sql(_)) => return Err(lookup_failed(&error)),
         Ok(_) | Err(_) => {
             return Err(LocalLoginOutcome::Refused {
-                reason: "not a Local account source",
+                reason: "not a Local account source".into(),
             });
         }
     };
@@ -4230,7 +4278,7 @@ fn relogin_source(
     match fenced {
         Ok(()) => Ok((row, sql)),
         Err(AccountError::MoveInProgress { .. }) => Err(LocalLoginOutcome::Refused {
-            reason: "account source has a pending move",
+            reason: "account source has a pending move".into(),
         }),
         Err(error) => Err(lookup_failed(&error)),
     }
@@ -4246,109 +4294,15 @@ fn relogin_home(
         if *home_path == pool.local_home(&row.provider, &row.account_id))
     {
         return Err(LocalLoginOutcome::Refused {
-            reason: "unmanaged local home",
+            reason: "unmanaged local home".into(),
         });
     }
     pool.verify_pinned_local_home(sql, row)
         .ok()
         .filter(|home| verify_isolated_cli_home(home, &[]).is_ok())
         .ok_or(LocalLoginOutcome::Refused {
-            reason: "local home failed isolation or pin check",
+            reason: "local home failed isolation or pin check".into(),
         })
-}
-
-/// The only parent variables a login CLI inherits; credentials and display/session buses never pass.
-const LOGIN_ENV_ALLOWLIST: [&str; 6] = ["PATH", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR"];
-
-/// Each XDG base dir a login CLI writes under its isolated home.
-const LOGIN_XDG_DIRS: [(&str, &str); 4] = [
-    ("XDG_CONFIG_HOME", ".xdg/config"),
-    ("XDG_DATA_HOME", ".xdg/data"),
-    ("XDG_STATE_HOME", ".xdg/state"),
-    ("XDG_CACHE_HOME", ".xdg/cache"),
-];
-
-async fn spawn_login(
-    command: &LocalLoginCommand,
-    provider: &str,
-    home: &Path,
-    timeout: Duration,
-) -> LocalLoginOutcome {
-    let mut cli = tokio::process::Command::new(&command.binary);
-    cli.args(&command.args)
-        .current_dir(home)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .env_clear();
-    for key in LOGIN_ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(key) {
-            cli.env(key, value);
-        }
-    }
-    cli.env("HOME", home);
-    if let Some(var) = home_env(provider) {
-        cli.env(var, home);
-    }
-    for (var, dir) in LOGIN_XDG_DIRS {
-        cli.env(var, home.join(dir));
-    }
-    #[cfg(unix)]
-    cli.process_group(0);
-    let Ok(mut child) = cli.spawn() else {
-        return LocalLoginOutcome::SpawnFailed;
-    };
-    let mut group = ProcessGroupGuard(child.id());
-    let outcome = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(exit)) if exit.success() => LocalLoginOutcome::Succeeded,
-        Ok(Ok(exit)) => LocalLoginOutcome::Failed {
-            exit_code: exit.code(),
-        },
-        Ok(Err(_)) => {
-            if matches!(child.try_wait(), Ok(None)) {
-                group.kill();
-                let _ = child.wait().await;
-            }
-            LocalLoginOutcome::Failed { exit_code: None }
-        }
-        Err(_) => {
-            group.kill();
-            let _ = child.wait().await;
-            LocalLoginOutcome::TimedOut
-        }
-    };
-    group.disarm();
-    outcome
-}
-
-/// SIGKILLs a login CLI's whole process group (it leads it) only while the leader is unreaped, so its pgid cannot be recycled.
-struct ProcessGroupGuard(Option<u32>);
-
-impl ProcessGroupGuard {
-    fn kill(&self) {
-        #[cfg(unix)]
-        if let Some(group) = self
-            .0
-            .and_then(|pid| i32::try_from(pid).ok())
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        }
-        #[cfg(not(unix))]
-        let _ = self.0;
-    }
-
-    /// The leader was reaped (or may have been), so its pid is no longer ours to signal.
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill();
-    }
 }
 
 #[cfg(test)]
@@ -5644,7 +5598,9 @@ mod tests {
     #[cfg(unix)]
     fn refusal(prepared: Result<PreparedLogin, LocalLoginOutcome>) -> Option<&'static str> {
         match prepared {
-            Err(LocalLoginOutcome::Refused { reason }) => Some(reason),
+            Err(LocalLoginOutcome::Refused {
+                reason: Cow::Borrowed(reason),
+            }) => Some(reason),
             _ => None,
         }
     }
@@ -5804,95 +5760,6 @@ mod tests {
         assert!(!logins.claim(key(next + 2), status(next + 2, LocalLoginOutcome::Running)));
         assert_eq!(logins.statuses.len(), MAX_LOCAL_LOGIN_ENTRIES);
         assert_eq!(logins.order.len(), MAX_LOCAL_LOGIN_ENTRIES);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn p1_6_the_login_cli_sees_only_its_isolated_home_and_allowlisted_env() {
-        let dir = Dir::new();
-        let home = dir.0.join("state").join("login-home");
-        std::fs::create_dir_all(&home).unwrap();
-        let command = LocalLoginCommand {
-            binary: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                r#"printf '%s\n' "$@" > argv; env > env.out; exit 3"#.into(),
-                "sh".into(),
-                "auth".into(),
-                "login".into(),
-            ],
-        };
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(20),
-            spawn_login(&command, "claude", &home, Duration::from_secs(15)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, LocalLoginOutcome::Failed { exit_code: Some(3) });
-        assert_eq!(
-            std::fs::read_to_string(home.join("argv")).unwrap(),
-            "auth\nlogin\n"
-        );
-        let env = std::fs::read_to_string(home.join("env.out")).unwrap();
-        let vars: HashMap<&str, &str> = env
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .collect();
-        let shown = home.to_string_lossy();
-        assert_eq!(vars.get("HOME"), Some(&&*shown));
-        assert_eq!(vars.get("CLAUDE_CONFIG_DIR"), Some(&&*shown));
-        assert_eq!(
-            vars.get("XDG_CONFIG_HOME").copied(),
-            Some(&*home.join(".xdg/config").to_string_lossy())
-        );
-        let allowed = |key: &str| {
-            LOGIN_ENV_ALLOWLIST.contains(&key)
-                || key.starts_with("XDG_")
-                || ["HOME", "CLAUDE_CONFIG_DIR", "PWD", "OLDPWD", "SHLVL", "_"].contains(&key)
-        };
-        let leaked: Vec<_> = vars.keys().filter(|key| !allowed(key)).collect();
-        assert!(leaked.is_empty(), "the login CLI inherited {leaked:?}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn p1_6_a_timed_out_login_kills_its_whole_process_group() {
-        let dir = Dir::new();
-        let home = dir.0.join("state").join("login-home");
-        std::fs::create_dir_all(&home).unwrap();
-        let fifo = dir.0.join("held");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        let reader_fifo = fifo.clone();
-        let closed = tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut held = std::fs::File::open(reader_fifo).unwrap();
-            let mut sink = Vec::new();
-            held.read_to_end(&mut sink).unwrap();
-        });
-        let command = LocalLoginCommand {
-            binary: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                r#"exec 3>"$1"; sleep 60 & wait"#.into(),
-                "sh".into(),
-                fifo.to_string_lossy().into_owned(),
-            ],
-        };
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(20),
-            spawn_login(&command, "codex", &home, Duration::from_millis(300)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, LocalLoginOutcome::TimedOut);
-        tokio::time::timeout(Duration::from_secs(20), closed)
-            .await
-            .expect("every process holding the fifo died with the group")
-            .unwrap();
     }
 
     #[cfg(unix)]

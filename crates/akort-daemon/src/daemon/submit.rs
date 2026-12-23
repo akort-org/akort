@@ -116,7 +116,7 @@ impl AkortDaemon {
             .admit_authorized(&request, actor, authorize.clone())
             .await?;
         let guard: storage::PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
-        let settled = request.settled_hook(self);
+        let settled = request.settled_hook(self, actor);
         #[cfg(test)]
         if let Some(probe) = self.enqueue_probe.lock().take() {
             let _ = probe.send(());

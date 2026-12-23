@@ -1226,7 +1226,12 @@ mod local_login {
     use super::{add_source, managed_home, start_pending_move, wire_local, wire_meta};
 
     const SECRET: &str = "SECRET_OAUTH_TOKEN_NEVER_ECHO_999";
-    const SAFE_VARS: [&str; 11] = [
+    const SAFE_VARS: [&str; 16] = [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "BROWSER",
         "PATH",
         "LANG",
         "LC_ALL",
@@ -1239,14 +1244,7 @@ mod local_login {
         "SHLVL",
         "_",
     ];
-    const FORBIDDEN_VARS: [&str; 6] = [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "SSH_AUTH_SOCK",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ];
+    const FORBIDDEN_VARS: [&str; 3] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK"];
 
     fn write_script(path: &Path, body: &str) {
         std::fs::write(path, body).unwrap();
@@ -1563,7 +1561,7 @@ exit 0
         assert_eq!(
             settled(&daemon, &tampered).await.outcome,
             LocalLoginOutcome::Refused {
-                reason: "local home failed isolation or pin check"
+                reason: "local home failed isolation or pin check".into()
             }
         );
         assert!(
@@ -1576,7 +1574,7 @@ exit 0
         assert_eq!(
             settled(&daemon, &moving).await.outcome,
             LocalLoginOutcome::Refused {
-                reason: "account source has a pending move"
+                reason: "account source has a pending move".into()
             }
         );
         assert_eq!(

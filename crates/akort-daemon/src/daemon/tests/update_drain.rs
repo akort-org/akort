@@ -143,14 +143,15 @@ async fn only_an_accepted_daemon_apply_wakes_the_activation_dispatcher() {
         phase: Some(phase as i32),
         ..Default::default()
     };
+    let actor = Actor::owner();
     let desktop = v1::ApplyUpdateRequest {
         apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
         ..Default::default()
     };
-    assert!(desktop.settled_hook(&daemon).is_none());
+    assert!(desktop.settled_hook(&daemon, &actor).is_none());
     assert!(
         v1::ApplyUpdateRequest::default()
-            .settled_hook(&daemon)
+            .settled_hook(&daemon, &actor)
             .is_none()
     );
     let to_daemon = v1::ApplyUpdateRequest {
@@ -165,9 +166,13 @@ async fn only_an_accepted_daemon_apply_wakes_the_activation_dispatcher() {
         .await
         .is_ok()
     };
-    to_daemon.settled_hook(&daemon).expect("daemon target")(&receipt(v1::ReceiptPhase::Rejected));
+    to_daemon
+        .settled_hook(&daemon, &actor)
+        .expect("daemon target")(&receipt(v1::ReceiptPhase::Rejected));
     assert!(!woke().await, "a rejected apply never dispatches");
-    to_daemon.settled_hook(&daemon).expect("daemon target")(&receipt(v1::ReceiptPhase::Accepted));
+    to_daemon
+        .settled_hook(&daemon, &actor)
+        .expect("daemon target")(&receipt(v1::ReceiptPhase::Accepted));
     assert!(woke().await, "an accepted intent wakes the dispatcher");
     daemon.shutdown();
 }
