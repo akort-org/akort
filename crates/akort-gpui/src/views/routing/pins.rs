@@ -1,23 +1,23 @@
 //! Agents pinned to a provider's accounts and its context handoffs.
 
+use super::pools::PoolAccount;
+use super::provider::{AGENTS, HANDOFFS, named};
 use super::*;
+use crate::views::settings::parts::anchor_target;
 
-const COLLAPSED_PINS: usize = 4;
+const COLLAPSED_PINS: usize = 3;
 
 pub(super) fn render_pins(
     session: &DesktopSession,
     harness: &str,
-    accounts: &[&v1::Account],
+    accounts: &[PoolAccount<'_>],
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let sub_tab = ui_state().lock().pools_sub_tab;
-    let account_labels: HashMap<&str, &v1::Account> = accounts
+    let account_labels: HashMap<&str, &str> = accounts
         .iter()
-        .map(|a| {
-            let id = a.r#ref.as_ref().map_or(a.label.as_str(), |r| r.id.as_str());
-            (id, *a)
-        })
+        .map(|a| (a.row.id.as_str(), a.row.label.as_str()))
         .collect();
     let mut live_pins: Vec<&v1::Pin> = session
         .snapshot
@@ -51,15 +51,16 @@ pub(super) fn render_pins(
         ]
         .into_iter()
         .map(|(target, label)| {
-            components::segment(
-                SharedString::from(format!("pools-subtab-{target:?}")),
-                label,
-                sub_tab == target,
-            )
-            .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                ui_state().lock().pools_sub_tab = target;
-                cx.notify();
-            }))
+            let id = match target {
+                PoolsSubTab::PinnedSubagents => "provider-tab-agents",
+                PoolsSubTab::HandoffLog => "provider-tab-handoffs",
+            };
+            named(id, |id| components::segment(id, label, sub_tab == target)).on_click(cx.listener(
+                move |_s, _: &ClickEvent, _, cx| {
+                    ui_state().lock().pools_sub_tab = target;
+                    cx.notify();
+                },
+            ))
         }),
     ));
     let body = match sub_tab {
@@ -81,7 +82,12 @@ pub(super) fn render_pins(
                 .collect::<Vec<_>>(),
         ),
     };
-    col().gap(px(12.0)).pt(px(8.0)).child(tabs).child(body)
+    let anchor = match sub_tab {
+        PoolsSubTab::PinnedSubagents => AGENTS,
+        PoolsSubTab::HandoffLog => HANDOFFS,
+    };
+    let body = anchor_target(session, &anchor, body, cx);
+    col().gap(px(12.0)).child(tabs).child(body)
 }
 
 /// Opens the agent inline, or reveals it in the tree when it has no conversation to show.
@@ -94,18 +100,17 @@ fn open_agent(s: &mut DesktopSession, agent_id: &str, cx: &mut Context<DesktopSe
 }
 
 fn agent_row(id: String) -> gpui::Stateful<Div> {
-    row()
-        .id(SharedString::from(id))
+    named(id, |id| row().id(id))
         .gap(px(12.0))
-        .min_h(px(44.0))
+        .min_h(px(40.0))
         .px(px(16.0))
-        .py(px(8.0))
+        .py(px(6.0))
 }
 
 fn render_pin_rows(
     session: &DesktopSession,
     live_pins: &[&v1::Pin],
-    accounts: &HashMap<&str, &v1::Account>,
+    accounts: &HashMap<&str, &str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
@@ -130,16 +135,13 @@ fn render_pin_rows(
             .agents
             .get(&pin.agent_id)
             .map_or_else(|| pin.agent_id.clone(), |a| a.title.clone());
-        let account = accounts.get(pin.account_key.as_str());
-        let label = account.map_or(pin.account_key.as_str(), |a| a.label.as_str());
-        let mut meta = if handed_off {
+        let key = pin.account_key.as_str();
+        let label = accounts.get(key).copied().unwrap_or(key);
+        let meta = if handed_off {
             format!("Moved to {label}")
         } else {
             label.to_owned()
         };
-        if let Some(rate) = account.and_then(|a| a.cache_rate) {
-            meta = format!("{meta}, {}% cached", (rate * 100.0).round() as u32);
-        }
         let target_id = pin.agent_id.clone();
         let mut item = agent_row(format!("pinned-row-{}", pin.agent_id))
             .cursor_pointer()
@@ -154,10 +156,9 @@ fn render_pin_rows(
         if handed_off {
             let agent_id = pin.agent_id.clone();
             item = item.child(
-                components::secondary_button(
-                    SharedString::from(format!("pin-switch-back-{}", pin.agent_id)),
-                    "Switch back",
-                )
+                named(format!("pin-switch-back-{}", pin.agent_id), |id| {
+                    components::secondary_button(id, "Switch back")
+                })
                 .flex_none()
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
@@ -176,17 +177,17 @@ fn render_pin_rows(
     if live_pins.len() > COLLAPSED_PINS {
         rows.push(
             row()
-                .px(px(6.0))
-                .py(px(6.0))
+                .px(px(5.0))
+                .py(px(4.0))
                 .child(
-                    components::ghost_button(
-                        "pools-toggle-all-pins",
-                        if show_all {
+                    named("pools-toggle-all-pins", |id| {
+                        let label = if show_all {
                             "Show fewer".to_owned()
                         } else {
                             format!("Show all {} agents", live_pins.len())
-                        },
-                    )
+                        };
+                        components::ghost_button(id, label)
+                    })
                     .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                         let mut st = ui_state().lock();
                         st.pools_show_all_pins = !st.pools_show_all_pins;

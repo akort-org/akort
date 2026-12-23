@@ -278,32 +278,70 @@ pub(super) fn ensure_capabilities_fetched(
     }
     let client = session.store.client();
     let handle = session.rt.spawn(async move {
-        let mut fetched = HashMap::with_capacity(harness_keys.len());
+        let mut results = Vec::with_capacity(harness_keys.len());
         for key in harness_keys {
             let request = v1::ListCapabilitiesRequest {
                 harness_key: key.clone(),
                 ..Default::default()
             };
-            match client.list_capabilities(request).await {
-                Ok(resp) => {
-                    fetched.insert(key, resp.rows);
-                }
-                Err(error) => {
-                    tracing::warn!(provider = %key, %error, "capabilities were not read; the table shows built-in values");
-                }
-            }
+            let rows = client.list_capabilities(request).await.map(|r| r.rows);
+            results.push((key, rows.map_err(|error| error.to_string())));
         }
-        fetched
+        results
     });
     cx.spawn(async move |this, cx| {
-        if let Ok(fetched) = handle.await
-            && !fetched.is_empty()
-        {
-            ui_state().lock().capabilities_cache = fetched;
-            let _ = this.update(cx, |_, cx| cx.notify());
+        match handle.await {
+            Ok(results) => record_capabilities(results),
+            Err(error) => {
+                tracing::warn!(%error, "the capability read stopped; the last values stay on screen");
+                return;
+            }
         }
+        let _ = this.update(cx, |_, cx| cx.notify());
     })
     .detach();
+}
+
+/// Keeps what the host answered; a provider without an answer shows built-in values and is named in the notice.
+pub(super) fn record_capabilities(results: Vec<(String, Result<Vec<v1::Capability>, String>)>) {
+    let mut cache = HashMap::with_capacity(results.len());
+    let mut unread = HashSet::new();
+    for (key, result) in results {
+        match result {
+            Ok(rows) if !rows.is_empty() => {
+                cache.insert(key, rows);
+            }
+            other => {
+                let error = other.err().unwrap_or_else(|| "no rows".to_owned());
+                tracing::warn!(provider = %key, %error, "capabilities were not read; showing built-in values");
+                unread.insert(key);
+            }
+        }
+    }
+    let mut st = ui_state().lock();
+    st.capabilities_cache = cache;
+    st.capabilities_unread = unread;
+}
+
+/// What to say when `rows` show built-in values because the host did not answer.
+pub(super) fn built_in_notice(rows: &[MatrixRowData], unread: &HashSet<String>) -> Option<String> {
+    let checked = |row: &&MatrixRowData| row.caps.iter().any(|c| c.level != CapLevel::Unverified);
+    let shown: Vec<&MatrixRowData> = rows.iter().filter(checked).collect();
+    let built_in: Vec<&str> = shown
+        .iter()
+        .filter(|row| unread.contains(&row.harness_key))
+        .map(|row| row.label.as_str())
+        .collect();
+    match built_in.as_slice() {
+        [] => None,
+        all if all.len() == shown.len() => {
+            Some("Could not read live capabilities. Showing Akort's built-in list.".to_owned())
+        }
+        some => Some(format!(
+            "Could not read live capabilities for {}. Showing Akort's built-in list there.",
+            some.join(", ")
+        )),
+    }
 }
 
 #[cfg(test)]

@@ -97,7 +97,8 @@ fn live_users_see_no_controls_that_only_change_the_page(cx: &mut TestAppContext)
     for live in [true, false] {
         let mut h = Harness::open(cx, live);
         show(&mut h, SettingsPage::Provider("codex".to_owned()));
-        assert_eq!(h.shows("pools-handoff-preference"), !live);
+        assert!(h.shows("provider-tab-agents"));
+        assert!(!h.shows("pools-handoff-preference"));
         show(&mut h, SettingsPage::Models);
         assert_eq!(h.shows("roles-pool-rules"), !live);
         assert_eq!(h.shows("roles-guideline-scope"), !live);
@@ -158,4 +159,53 @@ fn an_empty_registry_says_why_it_is_empty() {
     );
     let (off, _) = registry::nothing_to_connect(&registry(&[("claude", Disabled)]));
     assert_eq!(off, "Every provider is turned off");
+}
+
+#[gpui::test]
+fn built_in_capabilities_are_named_as_such_until_the_host_answers(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, SettingsPage::CompareProviders);
+    h.drive();
+    assert!(!h.shows("matrix-built-in"));
+    let answered = ui_state().lock().capabilities_cache.clone();
+    let codex_fails = || {
+        answered
+            .iter()
+            .map(|(key, rows)| match key.as_str() {
+                "codex" => (key.clone(), Err("link down".to_owned())),
+                _ => (key.clone(), Ok(rows.clone())),
+            })
+            .collect()
+    };
+
+    matrix_data::record_capabilities(codex_fails());
+    show(&mut h, SettingsPage::CompareProviders);
+    assert!(h.shows("matrix-built-in"));
+    let supports = crate::session::SettingsAnchor::Section("supports");
+    for (key, built_in) in [("codex", true), ("claude", false)] {
+        let page = SettingsPage::Provider(key.to_owned());
+        h.session.update(&mut h.vcx, |s, cx| {
+            s.open_settings_at(page, supports.clone(), cx);
+        });
+        h.vcx.run_until_parked();
+        assert!(h.shows("provider-supports-tools"), "{key}");
+        assert_eq!(h.shows("provider-supports-built-in"), built_in, "{key}");
+    }
+
+    let rows = h.session.read_with(&h.vcx, |s, _| {
+        build_matrix_rows(&s.snapshot, &ui_state().lock().capabilities_cache)
+    });
+    let unread = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect();
+    assert_eq!(built_in_notice(&rows, &unread(&[])), None);
+    assert!(built_in_notice(&rows, &unread(&["codex"])).is_some_and(|t| t.contains("for Codex.")));
+    let all: HashSet<String> = rows.iter().map(|row| row.harness_key.clone()).collect();
+    assert_eq!(
+        built_in_notice(&rows, &all).as_deref(),
+        Some("Could not read live capabilities. Showing Akort's built-in list.")
+    );
+
+    matrix_data::record_capabilities(answered.into_iter().map(|(k, r)| (k, Ok(r))).collect());
+    show(&mut h, SettingsPage::CompareProviders);
+    assert!(!h.shows("matrix-built-in"));
 }

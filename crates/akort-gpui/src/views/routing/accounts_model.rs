@@ -65,6 +65,12 @@ pub(super) struct AccountRow {
     pub(super) state: AccountState,
 }
 
+impl AccountRow {
+    pub(super) fn counts_down(&self, now: i64) -> bool {
+        self.resets_at.is_some_and(|at| at > now)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ProviderRows {
     pub(super) key: String,
@@ -197,7 +203,17 @@ fn account_row(
     }
 }
 
-fn provider_accounts(snapshot: &StoreSnapshot, harness_key: &str, now: i64) -> Vec<AccountRow> {
+/// The id of the row a sign-in source belongs to.
+pub(super) fn row_id(source: &UnifiedAccountRow) -> &str {
+    source.account_id.as_deref().unwrap_or(&source.source_id)
+}
+
+/// The accounts of one provider, in the order and with the state every page shows.
+pub(super) fn provider_accounts(
+    snapshot: &StoreSnapshot,
+    harness_key: &str,
+    now: i64,
+) -> Vec<AccountRow> {
     let mut sources: HashMap<String, Vec<UnifiedAccountRow>> = HashMap::new();
     let own_sources = snapshot
         .account_sources
@@ -205,10 +221,7 @@ fn provider_accounts(snapshot: &StoreSnapshot, harness_key: &str, now: i64) -> V
         .filter(|s| providers::same_provider(&s.harness_key, harness_key));
     for source in own_sources {
         let row = build_unified_account_row(snapshot, source, now);
-        let id = row
-            .account_id
-            .clone()
-            .unwrap_or_else(|| row.source_id.clone());
+        let id = row_id(&row).to_owned();
         sources.entry(id).or_default().push(row);
     }
     for rows in sources.values_mut() {
@@ -234,7 +247,18 @@ fn provider_accounts(snapshot: &StoreSnapshot, harness_key: &str, now: i64) -> V
             .then_with(|| a.label.cmp(&b.label))
             .then_with(|| a.id.cmp(&b.id))
     });
-    rows.into_iter().map(|(_, row)| row).collect()
+    let off = snapshot.harnesses.values().any(|h| {
+        providers::same_provider(&h.harness_key, harness_key)
+            && h.connection == Some(v1::HarnessConnection::Disabled as i32)
+    });
+    rows.into_iter()
+        .map(|(_, mut row)| {
+            if off {
+                row.state = AccountState::TurnedOff;
+            }
+            row
+        })
+        .collect()
 }
 
 /// Every provider with accounts, then the ones an account can be added for.
@@ -258,26 +282,12 @@ pub(super) fn table_rows(snapshot: &StoreSnapshot, now: i64) -> Vec<ProviderRows
             keys.push(choice.provider.to_owned());
         }
     }
-    let off = |key: &str| {
-        snapshot
-            .harnesses
-            .get(key)
-            .is_some_and(|h| h.connection == Some(v1::HarnessConnection::Disabled as i32))
-    };
     let mut rows: Vec<ProviderRows> = keys
         .into_iter()
-        .map(|key| {
-            let mut accounts = provider_accounts(snapshot, &key, now);
-            if off(&key) {
-                for account in &mut accounts {
-                    account.state = AccountState::TurnedOff;
-                }
-            }
-            ProviderRows {
-                label: providers::provider_label(snapshot, &key),
-                accounts,
-                key,
-            }
+        .map(|key| ProviderRows {
+            label: providers::provider_label(snapshot, &key),
+            accounts: provider_accounts(snapshot, &key, now),
+            key,
         })
         .filter(|row| !row.accounts.is_empty() || can_add(&row.key))
         .collect();
@@ -341,7 +351,7 @@ pub(super) fn summary(rows: &[ProviderRows], now: i64) -> Option<String> {
 pub(super) fn counts_down(rows: &[ProviderRows], now: i64) -> bool {
     rows.iter()
         .flat_map(|provider| &provider.accounts)
-        .any(|row| row.resets_at.is_some_and(|at| at > now))
+        .any(|row| row.counts_down(now))
 }
 
 #[derive(Default)]
