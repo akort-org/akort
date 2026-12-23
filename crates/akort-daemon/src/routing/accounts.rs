@@ -32,6 +32,10 @@ use crate::storage::validate_account_home;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 
+mod named_login;
+use named_login::{NamedHome, NamedLogin, login_pending};
+pub(crate) use named_login::{accounts_root, admit_named_login};
+
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";
 pub const MOVE_REASON: &str = "account_source_move";
@@ -2916,6 +2920,9 @@ pub(crate) fn add_account_source(
     else {
         return Err(crate::error::invalid());
     };
+    if login_pending(&pool.state_dir, &account.account_id) {
+        return Err(named_login::sign_in_running(&account.account_id));
+    }
     if tx
         .get::<v1::Account>(&account.account_id)
         .is_some_and(|existing| existing.harness_key != harness_for_provider(&account.provider))
@@ -3240,6 +3247,7 @@ pub fn list_account_sources(
         }),
         rows: out,
         at: None,
+        accounts_root: None,
     })
 }
 
@@ -4042,12 +4050,14 @@ struct LoginTarget {
     database: PathBuf,
     source_id: String,
     provider: String,
+    named: Option<NamedLogin>,
 }
 
 struct PreparedLogin {
     provider: String,
     home: PathBuf,
     command: LocalLoginCommand,
+    named: Option<NamedHome>,
 }
 
 /// P1-6: once a `LaunchLocalAccountLogin` commits, runs the provider's official login CLI in an isolated home.
@@ -4058,11 +4068,16 @@ pub(crate) fn local_login_settled(
 ) -> Option<crate::daemon::SettledHook> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;
     let dir_key = cache_dir_key(daemon.state_dir());
+    let named = match request.account_name.as_deref() {
+        Some(name) => Some(NamedLogin::new(daemon, &request.provider_key, name)?),
+        None => None,
+    };
     let target = LoginTarget {
         state_dir: daemon.state_dir().to_path_buf(),
         database: daemon.database_path().to_path_buf(),
         source_id: request.source_id.clone(),
         provider: request.provider_key.clone(),
+        named,
     };
     Some(Box::new(move |receipt| {
         if !matches!(
@@ -4075,9 +4090,10 @@ pub(crate) fn local_login_settled(
             return;
         };
         let status = LocalLoginStatus {
-            source_id: match target.source_id.is_empty() {
-                true => session_id.clone(),
-                false => target.source_id.clone(),
+            source_id: match (&target.named, target.source_id.is_empty()) {
+                (Some(named), _) => named.account_id().to_owned(),
+                (None, true) => session_id.clone(),
+                (None, false) => target.source_id.clone(),
             },
             session_id,
             provider: target.provider.clone(),
@@ -4111,13 +4127,17 @@ async fn run_local_login(dir_key: PathBuf, target: LoginTarget, mut status: Loca
     status.provider = prepared.provider;
     status.isolated_home = prepared.home;
     update_login(&dir_key, status.clone());
-    status.outcome = spawn_login(
+    let outcome = spawn_login(
         &prepared.command,
         &status.provider,
         &status.isolated_home,
         timeout,
     )
     .await;
+    status.outcome = match prepared.named {
+        Some(named) => named.settle(outcome).await,
+        None => outcome,
+    };
     update_login(&dir_key, status);
 }
 
@@ -4149,9 +4169,14 @@ fn prepare_login(
         relogin.is_none(),
     )
     .map_err(|_| refused("account pool unavailable"))?;
-    let home = match &relogin {
-        Some((row, sql)) => relogin_home(&pool, sql, row)?,
-        None => {
+    let mut named = None;
+    let home = match (&relogin, &target.named) {
+        (Some((row, sql)), _) => relogin_home(&pool, sql, row)?,
+        (None, Some(login)) => named
+            .insert(login.prepare_home(pool, &target.database, &provider)?)
+            .path()
+            .to_path_buf(),
+        (None, None) => {
             let home = pool
                 .prepare_local_home(&provider, session_id)
                 .map_err(|_| refused("isolated home unavailable"))?;
@@ -4167,7 +4192,16 @@ fn prepare_login(
         provider,
         home,
         command,
+        named,
     })
+}
+
+fn open_login_database(database: &Path) -> rusqlite::Result<Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let sql = Connection::open_with_flags(database, flags)?;
+    sql.busy_timeout(Duration::from_secs(5))?;
+    Ok(sql)
 }
 
 /// The relogin's Local source, read on its own read-only connection; a source under a pending move is refused.
@@ -4181,11 +4215,7 @@ fn relogin_source(
             reason: "relogin lookup failed",
         }
     };
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let sql = Connection::open_with_flags(database, flags).map_err(|e| lookup_failed(&e))?;
-    sql.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| lookup_failed(&e))?;
+    let sql = open_login_database(database).map_err(|e| lookup_failed(&e))?;
     let row = match get(&sql, source_id) {
         Ok(Some(row)) if matches!(row.binding, Binding::Local { .. }) => row,
         Err(error @ AccountError::Sql(_)) => return Err(lookup_failed(&error)),
@@ -5607,6 +5637,7 @@ mod tests {
             database: dir.0.join("state").join("accounts-test.sqlite"),
             source_id: source_id.into(),
             provider: provider.into(),
+            named: None,
         }
     }
 

@@ -1,3 +1,4 @@
+use akort_proto::account_name::named_account;
 use prost::Message;
 
 use crate::ClientError;
@@ -1321,8 +1322,25 @@ impl Command {
                 provider_key,
                 login_profile,
                 callback_uri,
+                account_name: None,
             },
         ))
+    }
+
+    /// Signs in a new account called `account_name`; the host adds it once the provider's login succeeds.
+    pub fn launch_named_account_login(
+        meta: Option<v1::CommandMeta>,
+        provider_key: impl Into<String>,
+        account_name: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let account_name = account_name.into();
+        let mut command = Self::launch_local_account_login(meta, "", provider_key, None, None)?;
+        if let Self::LaunchLocalAccountLogin(request) = &mut command {
+            named_account(&request.provider_key, &account_name)
+                .map_err(|reason| ClientError::InvalidArgument(reason.into()))?;
+            request.account_name = Some(account_name);
+        }
+        Ok(command)
     }
 
     pub fn upsert_scheduled_task(

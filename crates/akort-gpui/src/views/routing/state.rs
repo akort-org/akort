@@ -28,7 +28,6 @@ pub(super) enum PoolsSubTab {
 pub(super) struct RoutingUiState {
     pub(super) selected_harness: String,
     pub(super) selected_account: Option<String>,
-    pub(super) handoff_mode: &'static str,
     pub(super) pools_sub_tab: PoolsSubTab,
     pub(super) pools_show_all_pins: bool,
     pub(super) expanded_account_actions: Option<String>,
@@ -37,6 +36,8 @@ pub(super) struct RoutingUiState {
     pub(super) matrix_show_all: bool,
     pub(super) matrix_search_subscribed: Option<EntityId>,
     pub(super) capabilities_cache: HashMap<String, Vec<v1::Capability>>,
+    /// Providers the host gave no capabilities for, so built-in values stand in.
+    pub(super) capabilities_unread: HashSet<String>,
     pub(super) capabilities_fetched_rev: Option<u64>,
     pub(super) selected_cell: (String, usize),
     pub(super) usage_scope: UsageScope,
@@ -55,7 +56,6 @@ impl Default for RoutingUiState {
         Self {
             selected_harness: HARNESS_CODEX.to_owned(),
             selected_account: None,
-            handoff_mode: "Handoff by headroom",
             pools_sub_tab: PoolsSubTab::PinnedSubagents,
             pools_show_all_pins: false,
             expanded_account_actions: None,
@@ -64,6 +64,7 @@ impl Default for RoutingUiState {
             matrix_show_all: false,
             matrix_search_subscribed: None,
             capabilities_cache: HashMap::new(),
+            capabilities_unread: HashSet::new(),
             capabilities_fetched_rev: None,
             selected_cell: (HARNESS_CLAUDE.to_owned(), 8),
             usage_scope: UsageScope::Tree,

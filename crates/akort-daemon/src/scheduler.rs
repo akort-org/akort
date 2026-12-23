@@ -191,7 +191,7 @@ pub fn ranked_accounts(state: &DaemonState, pool_key: &str, now_ms: i64) -> Vec<
 }
 
 /// The state dir of a disk-backed writer: `akortd.sqlite3` sits directly in it.
-fn tx_state_dir<'t>(tx: &'t Tx) -> Option<&'t std::path::Path> {
+pub(crate) fn tx_state_dir<'t>(tx: &'t Tx) -> Option<&'t std::path::Path> {
     tx.sql
         .path()
         .filter(|path| !path.is_empty())

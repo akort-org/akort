@@ -51,7 +51,8 @@ pub fn validate_account_slug(raw: &str) -> Result<String, &'static str> {
     }
 }
 
-pub fn normalize_account_slug_hint(raw: &str) -> String {
+/// Lowercase ASCII letters, digits and `_`, every other run as one `-`, trimmed and cut to the longest slug.
+pub(crate) fn slug_body(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_ACCOUNT_SLUG_LEN));
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -63,11 +64,15 @@ pub fn normalize_account_slug_hint(raw: &str) -> String {
         }
     }
     let trimmed = out.trim_start_matches(['-', '_']).trim_end_matches('-');
-    let bounded = trimmed
+    trimmed
         .get(..MAX_ACCOUNT_SLUG_LEN)
         .unwrap_or(trimmed)
-        .trim_end_matches('-');
-    validate_account_slug(bounded).unwrap_or_else(|_| "primary".to_owned())
+        .trim_end_matches('-')
+        .to_owned()
+}
+
+pub fn normalize_account_slug_hint(raw: &str) -> String {
+    validate_account_slug(&slug_body(raw)).unwrap_or_else(|_| "primary".to_owned())
 }
 
 pub fn provider_account_id(provider: &str, slug: &str) -> Result<String, &'static str> {

@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use crate::client::{Rpc, get_model_approval_policy_request, list_account_sources_request};
+use crate::client::{Rpc, get_model_approval_policy_request};
 use crate::command::Command;
-use crate::store::bounded::{BoundedRow, check_row, rid, rrev, upsert};
+use crate::store::account_listing::list_account_sources;
+use crate::store::bounded::{check_row, rid, rrev, upsert};
 use crate::store::listing::{ListReport, ListSource, MAX_LIST_PAGES, collect_pages};
 use crate::store::{AkortStore, PagedList};
 use crate::{staging, v1};
@@ -133,18 +134,9 @@ impl AkortStore {
         let window = self.list_window();
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
-            let client = inner.client.clone();
-            let listed = collect_pages(
-                MAX_LIST_PAGES,
-                v1::AccountSource::MAX_ROWS,
-                start.as_deref(),
-                |token, size| {
-                    let call = client
-                        .list_account_sources(list_account_sources_request(window(token, size)));
-                    async move { call.await.map(|r| (r.rows, r.page)) }
-                },
-            )
-            .await?;
+            let (listed, accounts_root) =
+                list_account_sources(inner.client.as_ref(), start.as_deref(), window).await?;
+            inner.state.lock().view.set_accounts_root(accounts_root);
             Ok(inner.install_listed(
                 "account_sources",
                 generation,
@@ -257,6 +249,20 @@ impl AkortStore {
             provider_key,
             login_profile,
             callback_uri,
+        ))
+    }
+
+    /// Signs in a new account called `account_name`. It joins `account_sources` as
+    /// [`akort_proto::account_name::named_account`]'s id only after the provider's login succeeds.
+    pub fn launch_named_account_login(
+        &self,
+        provider_key: &str,
+        account_name: &str,
+    ) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::launch_named_account_login(
+            self.meta(self.target(), 0),
+            provider_key,
+            account_name,
         ))
     }
 }

@@ -1277,6 +1277,7 @@ mod local_login {
                     provider_key: "claude".into(),
                     login_profile: None,
                     callback_uri: None,
+                    account_name: None,
                 },
             )
             .await
@@ -1502,6 +1503,7 @@ exit 0
             provider_key: "claude".into(),
             login_profile: None,
             callback_uri: None,
+            account_name: None,
         };
         let first = daemon
             .submit(&owner(), request.clone())

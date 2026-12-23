@@ -1,39 +1,36 @@
-//! Icon & favicon editor section of the project page.
+//! The icon of a project page: what to show, the row that sets it, and its color.
 
+use akort_proto::MAX_ICON_MONOGRAM_CHARS;
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, EntityId, Focusable as _, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, px, svg,
+    AnyElement, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, div, px, svg,
 };
 
+use super::inputs::{InputSlot, field};
+use super::{ProjectIconMode, ProjectSettingsDraft, editable, setting};
 use crate::components;
-use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
+use crate::favicon_cache::{FaviconCache, FaviconState, FaviconSurface, favicon_cache_key};
 use crate::project_icon::{
     PROJECT_ICON_NAMES, icon_path_safe, project_monogram, render_project_icon,
 };
 use crate::project_palette::ProjectColor;
 use crate::session::DesktopSession;
-use crate::text_input::TextInput;
 use crate::theme;
 use crate::v1;
-
-use super::{
-    InputSlot, ProjectIconMode, ProjectSettingsDraft, draft_for_session, hrow, mutate_draft,
-    page_input, vcol,
-};
+use crate::views::settings::widgets::{row, rows_card, section};
 
 pub const QUICK_EMOJI_PRESETS: [&str; 8] = ["🚀", "⚡", "🔥", "📦", "🛠️", "🌐", "🧪", "🎯"];
-pub const AUTO_FAVICON_HELP: &str = "Auto-detected paths: favicon.svg, favicon.png, favicon.ico, brand/app-icon.svg, public/favicon.*, app/icon.*";
+const FAVICON_HELP: &str = "Leave this empty to look for favicon.svg, favicon.png, favicon.ico, brand/app-icon.svg, public/favicon.* and app/icon.*";
 
 const MODE_OPTIONS: [(&str, &str, ProjectIconMode); 4] = [
     (
         "project-settings-mode-auto",
-        "Auto Favicon",
+        "Favicon",
         ProjectIconMode::AutoFavicon,
     ),
     (
         "project-settings-mode-lucide",
-        "Lucide",
+        "Icon",
         ProjectIconMode::Lucide,
     ),
     (
@@ -43,13 +40,13 @@ const MODE_OPTIONS: [(&str, &str, ProjectIconMode); 4] = [
     ),
     (
         "project-settings-mode-monogram",
-        "Monogram",
+        "Letters",
         ProjectIconMode::Monogram,
     ),
 ];
 
 /// Builds the wire `ProjectIcon` from draft; pass `fallback_name` for live preview fallbacks.
-pub(crate) fn draft_icon(
+pub(super) fn draft_icon(
     draft: &ProjectSettingsDraft,
     fallback_name: Option<&str>,
 ) -> Option<v1::ProjectIcon> {
@@ -84,362 +81,198 @@ pub(crate) fn draft_icon(
     Some(v1::ProjectIcon { kind: Some(kind) })
 }
 
-pub fn preview_settings(draft: &ProjectSettingsDraft, project_name: &str) -> v1::ProjectSettings {
-    v1::ProjectSettings {
-        archived: draft.archived,
-        icon: draft_icon(draft, Some(project_name)),
-        favicon_path: draft.favicon_path.clone(),
-        tracked_folders: draft.tracked_folders.clone(),
-    }
-}
-
-fn input_box(
-    id: &'static str,
-    input: Entity<TextInput>,
-    disabled: bool,
-    cx: &mut Context<DesktopSession>,
-) -> Stateful<gpui::Div> {
-    let focus = input.focus_handle(cx);
-    let base = div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(theme::radius::BTN))
-        .bg(theme::NAV)
-        .border_1()
-        .border_color(theme::INPUT_EDGE)
-        .child(input);
-    if disabled {
-        base.opacity(0.55).cursor_not_allowed()
-    } else {
-        base.cursor_text()
-            .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                window.focus(&focus, cx);
-            }))
-    }
-}
-
-fn tile_btn(id: SharedString) -> Stateful<gpui::Div> {
-    hrow()
-        .id(id)
-        .justify_center()
-        .rounded(px(theme::radius::BTN))
-}
-
-fn render_mode_controls(
-    sid: EntityId,
-    draft: &ProjectSettingsDraft,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let disabled = draft.saving;
-    match draft.mode {
-        ProjectIconMode::AutoFavicon => {
-            let field = input_box(
-                "project-settings-favicon-path",
-                page_input(InputSlot::FaviconPath, cx),
-                disabled,
-                cx,
-            );
-            let mut col = vcol()
-                .gap(px(6.0))
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::MUTED,
-                    "Custom relative favicon path",
-                ))
-                .child(field)
-                .child(components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::TERTIARY,
-                    AUTO_FAVICON_HELP,
-                ));
-            if draft.favicon_path_dirty {
-                col = col.child(components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::MUTED,
-                    "Preview shows the saved favicon until changes are saved.",
-                ));
-            }
-            col.into_any_element()
-        }
-        ProjectIconMode::Lucide => {
-            let color = draft.color;
-            let items = PROJECT_ICON_NAMES.iter().copied().map(|name| {
-                let selected = draft.lucide_name == name;
-                let (bg, edge, glyph) = if selected {
-                    (
-                        color.tile_bg(),
-                        color.swatch().hsla(),
-                        color.swatch().hsla(),
-                    )
-                } else {
-                    (
-                        theme::RAISED.hsla(),
-                        theme::CARD_EDGE.hsla(),
-                        theme::BODY.hsla(),
-                    )
-                };
-                let icon_el = svg()
-                    .path(icon_path_safe(name))
-                    .size(px(15.0))
-                    .text_color(glyph)
-                    .flex_none();
-                let btn = tile_btn(format!("project-settings-lucide-{name}").into())
-                    .size(px(30.0))
-                    .bg(bg)
-                    .border_1()
-                    .border_color(edge)
-                    .tooltip(components::text_tooltip(name))
-                    .child(icon_el);
-                if disabled {
-                    btn.opacity(0.55).cursor_not_allowed()
-                } else {
-                    btn.cursor_pointer()
-                        .hover(|s| s.border_color(theme::HOVER_EDGE))
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            mutate_draft(sid, cx, |d| {
-                                d.lucide_name = name.to_owned();
-                                d.error = None;
-                            });
-                            cx.notify();
-                        }))
-                }
-            });
-            hrow()
-                .flex_wrap()
-                .gap(px(6.0))
-                .children(items)
-                .into_any_element()
-        }
-        ProjectIconMode::Emoji => {
-            let input = page_input(InputSlot::Emoji, cx);
-            let field =
-                input_box("project-settings-emoji-input", input.clone(), disabled, cx).w(px(160.0));
-            let presets: Vec<_> = QUICK_EMOJI_PRESETS
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(idx, preset)| {
-                    let selected = draft.emoji.trim() == preset;
-                    let (bg, edge) = if selected {
-                        (theme::TINT, theme::PRIMARY)
-                    } else {
-                        (theme::RAISED, theme::CARD_EDGE)
-                    };
-                    let handle = input.clone();
-                    let btn = tile_btn(format!("project-settings-emoji-preset-{idx}").into())
-                        .h(px(28.0))
-                        .min_w(px(32.0))
-                        .px(px(8.0))
-                        .bg(bg)
-                        .border_1()
-                        .border_color(edge)
-                        .text_size(px(14.0))
-                        .child(preset);
-                    if disabled {
-                        btn.opacity(0.55).cursor_not_allowed()
-                    } else {
-                        btn.cursor_pointer()
-                            .hover(|s| s.border_color(theme::HOVER_EDGE))
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                if draft_for_session(sid, cx).saving {
-                                    return;
-                                }
-                                handle.update(cx, |i, cx| i.sync_external(preset, cx));
-                                mutate_draft(sid, cx, |d| {
-                                    d.emoji = preset.to_owned();
-                                    d.error = None;
-                                });
-                                cx.notify();
-                            }))
-                    }
-                })
-                .collect();
-            vcol()
-                .gap(px(8.0))
-                .child(field)
-                .child(hrow().flex_wrap().gap(px(6.0)).children(presets))
-                .into_any_element()
-        }
-        ProjectIconMode::Monogram => {
-            let field = input_box(
-                "project-settings-monogram-input",
-                page_input(InputSlot::Monogram, cx),
-                disabled,
-                cx,
-            )
-            .w(px(180.0));
-            let count = format!("{}/3 chars", draft.monogram.trim().chars().count());
-            hrow()
-                .gap(px(10.0))
-                .child(field)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    count,
-                ))
-                .into_any_element()
-        }
-    }
-}
-
-pub fn render_icon_picker_section(
+/// The icon as the draft has it, and what to know when it is not the chosen favicon.
+pub(super) fn live_icon(
     session: &DesktopSession,
-    project_id: &str,
-    project_name: &str,
+    project: &v1::Project,
+    name: &str,
     draft: &ProjectSettingsDraft,
-    bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let sid = cx.entity_id();
-    let preview = preview_settings(draft, project_name);
-    let saved_project = session.project_by_id(project_id);
-    let saved_revision = saved_project
-        .as_ref()
-        .and_then(|p| p.r#ref.as_ref())
-        .map_or(draft.base_revision, |r| r.revision);
-    let saved_favicon_path = saved_project
-        .as_ref()
-        .and_then(|p| p.settings.as_ref())
-        .map_or("", |s| s.favicon_path.as_str());
-    // Key the cache strictly by the saved project revision/path so unsaved edits never thrash the sidebar.
-    let cached = if draft.mode == ProjectIconMode::AutoFavicon {
-        let key = favicon_cache_key(saved_revision, saved_favicon_path);
-        FaviconCache::ensure_loaded(
+) -> (Div, Option<&'static str>) {
+    let preview = v1::ProjectSettings {
+        icon: draft_icon(draft, Some(name)),
+        ..Default::default()
+    };
+    let (mut favicon, mut note) = (None, None);
+    if draft.mode == ProjectIconMode::AutoFavicon {
+        // Keyed by the stored revision and path, so typing never reloads the sidebar's icons.
+        let key = favicon_cache_key(
+            project.r#ref.as_ref().map_or(0, |r| r.revision),
+            project
+                .settings
+                .as_ref()
+                .map_or("", |s| s.favicon_path.as_str()),
+        );
+        favicon = FaviconCache::ensure_loaded(
             FaviconSurface::ProjectSettings,
-            project_id,
+            &draft.project_id,
             &key,
             session,
             cx,
-        )
-    } else {
-        None
-    };
-    let summary = match draft.mode {
-        ProjectIconMode::AutoFavicon if draft.favicon_path.trim().is_empty() => {
-            "Auto Favicon · workspace auto-detect".into()
-        }
-        ProjectIconMode::AutoFavicon => format!("Auto Favicon · {}", draft.favicon_path.trim()),
-        ProjectIconMode::Lucide => {
-            format!("Lucide · {} · {}", draft.lucide_name, draft.color.label())
-        }
-        ProjectIconMode::Emoji => format!("Emoji · {}", draft.color.label()),
-        ProjectIconMode::Monogram => format!("Monogram · {}", draft.color.label()),
-    };
+        );
+        let state = cx
+            .try_global::<FaviconCache>()
+            .and_then(|cache| cache.state(&draft.project_id, &key));
+        note = match state {
+            _ if draft.favicon_path_dirty => Some("The new favicon shows after you save."),
+            Some(FaviconState::Empty) => Some("No favicon found, so a letter is shown."),
+            Some(FaviconState::Failed) => {
+                Some("The favicon could not be loaded, so a letter is shown.")
+            }
+            _ => None,
+        };
+    }
+    let tile = render_project_icon(name, Some(&preview), favicon, 40.0);
+    (tile, note)
+}
 
-    let preview_row = hrow()
-        .gap(px(12.0))
-        .p(px(10.0))
-        .rounded(px(theme::radius::INPUT))
+/// `chosen` is the edge of the picked tile.
+fn tile_button(id: String, chosen: Option<Hsla>) -> Stateful<Div> {
+    let selector = id.clone();
+    let edge = chosen.unwrap_or(theme::CARD_EDGE.hsla());
+    let hover_edge = chosen.unwrap_or(theme::HOVER_EDGE.hsla());
+    row()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector)
+        .flex_none()
+        .justify_center()
+        .rounded(px(theme::radius::BTN))
         .bg(theme::RAISED)
         .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(render_project_icon(
-            project_name,
-            Some(&preview),
-            cached,
-            40.0,
-        ))
-        .child(
-            vcol()
-                .gap(px(2.0))
-                .min_w_0()
-                .child(
-                    components::text(
-                        theme::size::NODE_TITLE + bump,
-                        theme::INK,
-                        project_name.to_owned(),
-                    )
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate(),
-                )
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, summary)
-                        .truncate(),
-                ),
-        );
+        .border_color(edge)
+        .hover(move |s| s.border_color(hover_edge))
+}
 
-    let disabled = draft.saving;
-    let mode_row = hrow()
-        .flex_wrap()
-        .gap(px(6.0))
-        .children(MODE_OPTIONS.into_iter().map(|(id, label, mode)| {
-            let chip = components::pill_chip(label, draft.mode == mode).id(id);
-            if disabled {
-                chip.opacity(0.55).cursor_not_allowed()
-            } else {
-                chip.cursor_pointer()
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        mutate_draft(sid, cx, |d| {
-                            d.mode = mode;
-                            d.error = None;
-                        });
-                        cx.notify();
-                    }))
-            }
+fn favicon_row(
+    draft: &ProjectSettingsDraft,
+    note: Option<&'static str>,
+    narrow: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let input = field(InputSlot::FaviconPath, false, draft.saving, cx);
+    let input = if narrow {
+        input.w_full()
+    } else {
+        input.w(px(320.0))
+    };
+    let detail = match note {
+        Some(note) => format!("{FAVICON_HELP}\n{note}"),
+        None => FAVICON_HELP.to_owned(),
+    };
+    setting("Favicon path", Some(detail.into()), input, narrow, bump)
+}
+
+fn icon_row(draft: &ProjectSettingsDraft, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let color = draft.color;
+    let mut grid = row().flex_wrap().gap(px(6.0));
+    for name in PROJECT_ICON_NAMES.iter().copied() {
+        let selected = draft.lucide_name == name;
+        let chosen = selected.then(|| color.swatch().hsla());
+        let mut tile = tile_button(format!("project-settings-lucide-{name}"), chosen)
+            .size(px(30.0))
+            .tooltip(components::text_tooltip(name))
+            .child(
+                svg()
+                    .path(icon_path_safe(name))
+                    .size(px(15.0))
+                    .text_color(chosen.unwrap_or(theme::BODY.hsla()))
+                    .flex_none(),
+            );
+        if selected {
+            tile = tile.bg(color.tile_bg()).border_color(color.swatch().hsla());
+        }
+        grid = grid.child(editable(tile, draft.saving, cx, move |d| {
+            d.lucide_name = name.to_owned();
         }));
+    }
+    setting("Icon", None, grid, true, bump)
+}
 
-    let swatches = ProjectColor::ALL.into_iter().map(|color| {
-        let selected = draft.color == color;
-        let edge = if selected {
-            theme::INK.hsla()
-        } else {
-            color.tile_border()
-        };
-        let mut btn = tile_btn(format!("project-settings-color-{}", color.key()).into())
+fn emoji_row(
+    draft: &ProjectSettingsDraft,
+    narrow: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let mut choices = row().flex_wrap().gap(px(6.0));
+    for (idx, preset) in QUICK_EMOJI_PRESETS.into_iter().enumerate() {
+        let selected = draft.emoji.trim() == preset;
+        let chosen = selected.then(|| theme::INK.hsla());
+        let mut tile = tile_button(format!("project-settings-emoji-preset-{idx}"), chosen)
+            .size(px(32.0))
+            .text_size(px(14.0))
+            .text_color(theme::INK)
+            .child(preset);
+        if selected {
+            tile = tile.bg(theme::SURFACE_ACTIVE);
+        }
+        choices = choices.child(editable(tile, draft.saving, cx, move |d| {
+            d.emoji = preset.to_owned();
+        }));
+    }
+    let input = field(InputSlot::Emoji, false, draft.saving, cx).w(px(80.0));
+    setting("Emoji", None, choices.child(input), narrow, bump)
+}
+
+fn letters_row(draft: &ProjectSettingsDraft, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let count = draft.monogram.trim().chars().count();
+    let control = row()
+        .gap(px(12.0))
+        .child(
+            components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                format!("{count} of {MAX_ICON_MONOGRAM_CHARS}"),
+            )
+            .flex_none(),
+        )
+        .child(field(InputSlot::Monogram, false, draft.saving, cx).w(px(80.0)));
+    setting("Letters", None, control, false, bump)
+}
+
+fn color_row(
+    draft: &ProjectSettingsDraft,
+    narrow: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let mut swatches = row().flex_wrap().gap(px(6.0));
+    for color in ProjectColor::ALL {
+        let chosen = (draft.color == color).then(|| theme::INK.hsla());
+        let tile = tile_button(format!("project-settings-color-{}", color.key()), chosen)
             .size(px(24.0))
-            .bg(color.tile_bg())
-            .border_color(edge)
             .tooltip(components::text_tooltip(color.label()))
             .child(div().size(px(12.0)).rounded_full().bg(color.swatch()));
-        btn = if selected {
-            btn.border_2()
-        } else {
-            btn.border_1()
-        };
-        if disabled {
-            btn.opacity(0.55).cursor_not_allowed()
-        } else {
-            btn.cursor_pointer()
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    mutate_draft(sid, cx, |d| {
-                        d.color = color;
-                        d.error = None;
-                    });
-                    cx.notify();
-                }))
-        }
-    });
-    let swatch_row = vcol()
-        .gap(px(6.0))
-        .child(
-            hrow()
-                .justify_between()
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::MUTED,
-                    "Palette color",
-                ))
-                .child(components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::TERTIARY,
-                    draft.color.label(),
-                )),
-        )
-        .child(hrow().flex_wrap().gap(px(6.0)).children(swatches));
+        swatches = swatches.child(editable(tile, draft.saving, cx, move |d| d.color = color));
+    }
+    setting("Color", None, swatches, narrow, bump)
+}
 
-    vcol()
-        .gap(px(10.0))
-        .child(components::section_label("ICON & FAVICON"))
-        .child(preview_row)
-        .child(mode_row)
-        .child(swatch_row)
-        .child(render_mode_controls(sid, draft, bump, cx))
-        .into_any_element()
+pub(super) fn render_icon(
+    draft: &ProjectSettingsDraft,
+    favicon_note: Option<&'static str>,
+    narrow: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let modes = MODE_OPTIONS.map(|(id, label, mode)| {
+        let segment = components::segment(id, label, draft.mode == mode)
+            .debug_selector(move || id.to_owned());
+        editable(segment, draft.saving, cx, move |d| d.mode = mode)
+    });
+    let mut rows: Vec<AnyElement> = vec![
+        setting("Show", None, components::segmented(modes), false, bump).into_any_element(),
+        match draft.mode {
+            ProjectIconMode::AutoFavicon => favicon_row(draft, favicon_note, narrow, bump, cx),
+            ProjectIconMode::Lucide => icon_row(draft, bump, cx),
+            ProjectIconMode::Emoji => emoji_row(draft, narrow, bump, cx),
+            ProjectIconMode::Monogram => letters_row(draft, bump, cx),
+        }
+        .into_any_element(),
+    ];
+    // A favicon keeps its own colors, so there is nothing to pick for it.
+    if draft.mode != ProjectIconMode::AutoFavicon {
+        rows.push(color_row(draft, narrow, bump, cx).into_any_element());
+    }
+    section("ICON", rows_card(rows))
 }

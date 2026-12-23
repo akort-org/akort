@@ -1,305 +1,210 @@
-//! Multirepo tracked folders manager section of the project page.
+//! The folders of a project page: the list, and a row that adds one.
 
+use akort_proto::MAX_TRACKED_FOLDERS;
 use gpui::{
-    AnyElement, ClickEvent, Context, EntityId, Focusable as _, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, Context, Div, EntityId, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, px,
 };
 
+pub use akort_proto::{normalize_folder_path, normalize_tracked_folder_name};
+
+use super::inputs::{self, InputSlot, field};
+use super::patch::plain_error;
+use super::{ProjectSettingsDraft, draft_for_session, editable, mutate_draft};
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme;
 use crate::v1;
+use crate::views::settings::widgets::{col, row, rows_card};
 
-use super::{InputSlot, ProjectSettingsDraft, draft_for_session, mutate_draft, page_input};
+const NAME_W: f32 = 140.0;
 
-pub fn normalize_folder_path(path: &str) -> String {
-    let trimmed = path.trim();
-    let stripped = trimmed.trim_end_matches(['/', '\\']);
-    if stripped.is_empty() {
-        if trimmed.starts_with('/') {
-            return "/".to_owned();
-        }
-        return trimmed.to_owned();
-    }
-    let bytes = stripped.as_bytes();
-    if bytes.len() == 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && let Some(&sep) = trimmed.as_bytes().get(2)
-    {
-        return format!("{stripped}{}", sep as char);
-    }
-    stripped.to_owned()
-}
-
-pub fn normalize_tracked_folder_name(path: &str, name: &str) -> String {
-    let trimmed = name.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_owned();
-    }
-    let normalized = normalize_folder_path(path);
-    if normalized.ends_with(['/', '\\']) {
-        return normalized;
-    }
-    normalized
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(normalized.as_str())
-        .to_owned()
-}
-
-/// Validates and constructs a tracked folder via `akort_client::Command::update_project` (which calls `akort_proto::validate_tracked_folders`).
+/// The folder to add, or why the host would not take it next to `existing`.
 pub fn validate_candidate_folder(
     existing: &[v1::TrackedFolder],
     raw_name: &str,
     raw_path: &str,
 ) -> Result<v1::TrackedFolder, String> {
-    let path_trimmed = raw_path.trim();
-    let raw_candidate = v1::TrackedFolder {
-        path: path_trimmed.to_owned(),
-        name: normalize_tracked_folder_name(path_trimmed, raw_name),
+    let typed = v1::TrackedFolder {
+        path: raw_path.trim().to_owned(),
+        name: normalize_tracked_folder_name(raw_path, raw_name),
     };
-    let mut check_list = existing.to_vec();
-    check_list.push(raw_candidate);
-    akort_client::Command::update_project(None, None, None, false, None, None, true, check_list)
-        .map_err(|err| err.to_string())?;
-
-    let normalized_path = normalize_folder_path(path_trimmed);
-    Ok(v1::TrackedFolder {
-        name: normalize_tracked_folder_name(&normalized_path, raw_name),
-        path: normalized_path,
-    })
+    akort_proto::validate_tracked_folder(&typed).map_err(|error| plain_error(&error))?;
+    let folder = v1::TrackedFolder {
+        path: normalize_folder_path(&typed.path),
+        ..typed
+    };
+    if existing
+        .iter()
+        .any(|known| normalize_folder_path(&known.path) == folder.path)
+    {
+        return Err("This folder is already in the list.".to_owned());
+    }
+    let mut all = existing.to_vec();
+    all.push(folder.clone());
+    akort_proto::validate_tracked_folders(&all).map_err(|error| plain_error(&error))?;
+    Ok(folder)
 }
 
-pub(crate) fn add_draft_folder(session_id: EntityId, cx: &mut Context<DesktopSession>) {
+pub(super) fn add_draft_folder(session_id: EntityId, cx: &mut Context<DesktopSession>) {
     let draft = draft_for_session(session_id, cx);
-    if draft.saving {
-        return;
-    }
-    match validate_candidate_folder(
+    let checked = validate_candidate_folder(
         &draft.tracked_folders,
         &draft.new_folder_name,
         &draft.new_folder_path,
-    ) {
+    );
+    mutate_draft(session_id, cx, |d| match checked {
         Ok(folder) => {
-            mutate_draft(session_id, cx, |d| {
-                d.tracked_folders.push(folder);
-                d.new_folder_name.clear();
-                d.new_folder_path.clear();
-                d.error = None;
-            });
-            let name_in = page_input(InputSlot::FolderName, cx);
-            let path_in = page_input(InputSlot::FolderPath, cx);
-            name_in.update(cx, |i, cx| i.sync_external("", cx));
-            path_in.update(cx, |i, cx| i.sync_external("", cx));
-            cx.notify();
+            d.tracked_folders.push(folder);
+            d.new_folder_name.clear();
+            d.new_folder_path.clear();
+            d.error = None;
+            d.folder_error = None;
         }
-        Err(msg) => {
-            mutate_draft(session_id, cx, |d| d.error = Some(msg));
-            cx.notify();
-        }
-    }
+        Err(problem) => d.folder_error = Some(problem),
+    });
+    inputs::fill(session_id, cx);
+    cx.notify();
 }
 
-pub fn render_tracked_folders_section(
-    draft: &ProjectSettingsDraft,
+fn folder_row(
+    idx: usize,
+    folder: &v1::TrackedFolder,
+    saving: bool,
+    narrow: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Div {
+    let name = components::title(
+        theme::size::NODE_TITLE + bump,
+        normalize_tracked_folder_name(&folder.path, &folder.name),
+    )
+    .truncate();
+    let path = components::mono(
+        theme::size::MONO_COUNTER + bump,
+        theme::MUTED,
+        folder.path.clone(),
+    )
+    .truncate();
+    let text = if narrow {
+        col().gap(px(2.0)).child(name).child(path)
+    } else {
+        row()
+            .gap(px(12.0))
+            .child(name.flex_none().w(px(NAME_W)))
+            .child(path.flex_1().min_w_0())
+    };
+    let remove_id = SharedString::from(format!("project-settings-folder-remove-{idx}"));
+    let selector = remove_id.clone();
+    let remove = components::icon_button(remove_id, "x", false)
+        .debug_selector(move || selector.to_string())
+        .tooltip(components::text_tooltip("Remove folder"));
+    row()
+        .debug_selector(move || format!("project-settings-folder-row-{idx}"))
+        .gap(px(12.0))
+        .min_h(px(44.0))
+        .pl(px(16.0))
+        .pr(px(9.0))
+        .py(px(6.0))
+        .child(components::icon("folder-git-2", 14.0, theme::ACCENT))
+        .child(text.flex_1())
+        .child(editable(remove, saving, cx, move |d| {
+            if idx < d.tracked_folders.len() {
+                d.tracked_folders.remove(idx);
+                d.folder_error = None;
+            }
+        }))
+}
+
+fn add_row(
+    draft: &ProjectSettingsDraft,
+    narrow: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    const ADD: &str = "project-settings-folder-add";
     let session_id = cx.entity_id();
-    let disabled = draft.saving;
-    let name_in = page_input(InputSlot::FolderName, cx);
-    let path_in = page_input(InputSlot::FolderPath, cx);
-    let name_focus = name_in.focus_handle(cx);
-    let path_focus = path_in.focus_handle(cx);
-
-    let mut list = div().flex().flex_col().gap(px(6.0));
-    if draft.tracked_folders.is_empty() {
-        list = list.child(
-            div()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(theme::radius::BTN))
-                .bg(theme::RAISED)
-                .border_1()
-                .border_color(theme::HAIRLINE)
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::TERTIARY,
-                    "No extra tracked folders. New threads default to the project workspace root.",
-                )),
-        );
+    let saving = draft.saving;
+    let wrong = draft.folder_error.is_some();
+    let name = field(InputSlot::FolderName, false, saving, cx);
+    let path = field(InputSlot::FolderPath, wrong, saving, cx);
+    let add = if saving {
+        components::disabled_cta(ADD, "Add folder", "Waiting for the host to save")
     } else {
-        for (idx, folder) in draft.tracked_folders.iter().enumerate() {
-            let display_name = normalize_tracked_folder_name(&folder.path, &folder.name);
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "project-settings-folder-row-{idx}"
-                    )))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(theme::radius::BTN))
-                    .bg(theme::RAISED)
-                    .border_1()
-                    .border_color(theme::CARD_EDGE)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_1()
-                            .min_w_0()
-                            .child(components::icon("folder-git-2", 13.0, theme::ACCENT))
-                            .child(
-                                components::text(
-                                    theme::size::CHROME_SMALL + bump,
-                                    theme::INK,
-                                    display_name,
-                                )
-                                .font_weight(FontWeight::MEDIUM)
-                                .flex_none(),
-                            )
-                            .child(
-                                components::mono(
-                                    theme::size::MONO_COUNTER + bump,
-                                    theme::MUTED,
-                                    folder.path.clone(),
-                                )
-                                .min_w_0()
-                                .truncate(),
-                            ),
-                    )
-                    .child({
-                        let remove_btn = div()
-                            .id(SharedString::from(format!(
-                                "project-settings-folder-remove-{idx}"
-                            )))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(px(22.0))
-                            .rounded(px(theme::radius::CHIP))
-                            .tooltip(components::text_tooltip("Remove folder"))
-                            .child(components::icon("x", 12.0, theme::MUTED));
-                        if disabled {
-                            remove_btn.opacity(0.45).cursor_not_allowed()
-                        } else {
-                            remove_btn
-                                .hover(|s| s.bg(theme::STATUS_RED))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    mutate_draft(session_id, cx, |d| {
-                                        if idx < d.tracked_folders.len() {
-                                            d.tracked_folders.remove(idx);
-                                            d.error = None;
-                                        }
-                                    });
-                                    cx.notify();
-                                }))
-                        }
-                    }),
-            );
-        }
-    }
-
-    let name_box = {
-        let base = div()
-            .id("project-settings-folder-name-input")
-            .w(px(160.0))
-            .flex_none()
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(theme::radius::BTN))
-            .bg(theme::NAV)
-            .border_1()
-            .border_color(theme::INPUT_EDGE)
-            .child(name_in);
-        if disabled {
-            base.opacity(0.55).cursor_not_allowed()
-        } else {
-            base.cursor_text()
-                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    window.focus(&name_focus, cx);
-                }))
-        }
-    };
-    let path_box = {
-        let base = div()
-            .id("project-settings-folder-path-input")
-            .flex_1()
-            .min_w_0()
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(theme::radius::BTN))
-            .bg(theme::NAV)
-            .border_1()
-            .border_color(theme::INPUT_EDGE)
-            .child(path_in);
-        if disabled {
-            base.opacity(0.55).cursor_not_allowed()
-        } else {
-            base.cursor_text()
-                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    window.focus(&path_focus, cx);
-                }))
-        }
-    };
-    let add_btn = if disabled {
-        components::disabled_cta(
-            "project-settings-folder-add",
-            "Add Folder",
-            "Saving project settings…",
-        )
-        .flex_none()
-        .opacity(0.55)
-        .into_any_element()
-    } else {
-        components::secondary_button("project-settings-folder-add", "Add Folder")
-            .flex_none()
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+        components::secondary_button(ADD, "Add folder").on_click(cx.listener(
+            move |_, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 add_draft_folder(session_id, cx);
-            }))
-            .into_any_element()
+            },
+        ))
+    }
+    .debug_selector(|| ADD.to_owned())
+    .flex_none();
+    let form = if narrow {
+        col()
+            .gap(px(8.0))
+            .child(name)
+            .child(path)
+            .child(row().child(add))
+    } else {
+        row()
+            .gap(px(8.0))
+            .child(name.flex_none().w(px(180.0)))
+            .child(path.flex_1())
+            .child(add)
     };
-    let add_form = div()
-        .flex()
-        .flex_row()
-        .items_center()
+    col()
         .gap(px(8.0))
-        .child(name_box)
-        .child(path_box)
-        .child(add_btn);
+        .px(px(16.0))
+        .py(px(10.0))
+        .child(form)
+        .children(draft.folder_error.clone().map(|problem| {
+            components::text(theme::size::CHROME_SMALL + bump, theme::DANGER, problem)
+                .debug_selector(|| "project-settings-folder-error".to_owned())
+        }))
+}
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
+pub(super) fn render_folders(
+    draft: &ProjectSettingsDraft,
+    narrow: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let mut rows: Vec<AnyElement> = draft
+        .tracked_folders
+        .iter()
+        .enumerate()
+        .map(|(idx, folder)| {
+            folder_row(idx, folder, draft.saving, narrow, bump, cx).into_any_element()
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(
+            row()
+                .min_h(px(44.0))
+                .px(px(16.0))
+                .py(px(8.0))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "No extra folders. New threads work in the project's own folder.",
+                ))
+                .into_any_element(),
+        );
+    }
+    rows.push(add_row(draft, narrow, bump, cx).into_any_element());
+    col()
+        .gap(px(10.0))
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
+            row()
                 .justify_between()
                 .child(components::section_label("FOLDERS"))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    format!("{}/128", draft.tracked_folders.len()),
-                )),
+                .child(
+                    components::metadata(
+                        theme::size::CHROME_SMALL + bump,
+                        format!("{} of {MAX_TRACKED_FOLDERS}", draft.tracked_folders.len()),
+                    )
+                    .debug_selector(|| "project-settings-folder-count".to_owned()),
+                ),
         )
-        .child(list)
-        .child(add_form)
-        .into_any_element()
+        .child(rows_card(rows))
 }

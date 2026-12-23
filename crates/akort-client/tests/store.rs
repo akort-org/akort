@@ -1593,15 +1593,18 @@ mod wave4 {
         let (client, state) = mock_with_state();
         state.responses.lock().list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
             rows: vec![account_source("src-1", 1, 1), account_source("src-2", 1, 0)],
+            accounts_root: Some("/srv/akort/accounts".into()),
             ..Default::default()
         }));
         let store = AkortStore::new(client, scope());
+        assert_eq!(store.snapshot().accounts_root, None);
 
         let listed = store.refresh_account_sources().await.unwrap();
         assert_eq!(listed.rows.len(), 2);
         assert!(listed.complete);
         assert_eq!(listed.next_page_token, None);
         let s = store.snapshot();
+        assert_eq!(s.accounts_root.as_deref(), Some("/srv/akort/accounts"));
         assert_eq!(s.account_sources.len(), 2);
         let order: Vec<&str> = s
             .account_sources_for_harness("claude")
@@ -1629,6 +1632,8 @@ mod wave4 {
                 .collect::<Vec<_>>(),
             vec!["src-2"]
         );
+        let root = &store.snapshot().accounts_root;
+        assert_eq!(*root, None, "a host that reports no folder shows none");
 
         let added = account_source("src-3", 1, 2);
         done(store.add_account_source(added.clone())).await;
@@ -4302,7 +4307,20 @@ mod wave4 {
                 .await
                 .is_err()
         );
+        assert_eq!(request.account_name, None);
         assert_eq!(state.call_count("launch_local_account_login"), 2);
+
+        done(store.launch_named_account_login("codex", "Client work")).await;
+        let request: v1::LaunchLocalAccountLoginRequest =
+            last_decoded(&state, "launch_local_account_login");
+        assert_eq!(request.account_name.as_deref(), Some("Client work"));
+        assert_eq!(request.provider_key, "codex");
+        assert!(request.source_id.is_empty());
+        for (provider, name) in [("codex", "a/b"), ("codex", " "), ("", "Work")] {
+            let refused = store.launch_named_account_login(provider, name).await;
+            assert!(matches!(refused, Err(ClientError::InvalidArgument(_))));
+        }
+        assert_eq!(state.call_count("launch_local_account_login"), 3);
         store.close();
     }
 

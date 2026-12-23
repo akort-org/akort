@@ -11435,6 +11435,7 @@ async fn wave_scope_remediation_scenario(b: Backend) -> WaveScopeRemediationObs 
             provider_key: "codex".into(),
             login_profile: Some("default".into()),
             callback_uri: Some("http://127.0.0.1:4321/cb".into()),
+            account_name: None,
         })
         .await,
     );
@@ -11445,6 +11446,7 @@ async fn wave_scope_remediation_scenario(b: Backend) -> WaveScopeRemediationObs 
             provider_key: "codex".into(),
             login_profile: None,
             callback_uri: Some("https://evil.example/cb".into()),
+            account_name: None,
         })
         .await);
     let login_empty = w4(c
@@ -11454,6 +11456,7 @@ async fn wave_scope_remediation_scenario(b: Backend) -> WaveScopeRemediationObs 
             provider_key: String::new(),
             login_profile: None,
             callback_uri: None,
+            account_name: None,
         })
         .await);
 

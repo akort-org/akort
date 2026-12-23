@@ -40,7 +40,7 @@ pub(super) enum Loaded {
     FileLock(v1::FileLock),
     UsageSample(v1::UsageSample),
     UsagePagesComplete(bool),
-    AccountSources(Vec<v1::AccountSource>, bool),
+    AccountSources(Vec<v1::AccountSource>, bool, Option<String>),
     ImportManifests(Vec<v1::ImportManifest>, bool),
     ThreadReadGrants(Vec<v1::ThreadReadGrant>, bool),
     TabBindings(Vec<v1::BrowserTabBinding>, bool),
@@ -261,7 +261,8 @@ impl Inner {
                     Loaded::UsagePagesComplete(complete) => {
                         state.view.usage_pages_complete = complete;
                     }
-                    Loaded::AccountSources(rows, complete) => {
+                    Loaded::AccountSources(rows, complete, root) => {
+                        state.view.set_accounts_root(root);
                         if state.accept_listing(
                             "account_sources",
                             &interest_id,

@@ -1,5 +1,6 @@
 use parking_lot::Mutex;
 
+use super::account_listing::list_account_sources;
 use super::bounded::BoundedRow;
 use super::limits::MAX_USAGE_SAMPLES;
 use super::listing::{
@@ -10,10 +11,9 @@ use super::publish::dispatch;
 use super::transcript_tail::TranscriptTail;
 use super::{Inner, listing};
 use crate::client::{
-    get_update_status_request, list_account_sources_request, list_changes_request,
-    list_hunks_request, list_markers_request, list_pr_checks_request, list_project_records_request,
-    list_scheduled_tasks_request, list_tab_bindings_request, list_thread_read_grants_request,
-    list_threads_request,
+    get_update_status_request, list_changes_request, list_hunks_request, list_markers_request,
+    list_pr_checks_request, list_project_records_request, list_scheduled_tasks_request,
+    list_tab_bindings_request, list_thread_read_grants_request, list_threads_request,
 };
 use crate::sync::{Collection, InterestSpec};
 use crate::v1::event::Change;
@@ -416,23 +416,14 @@ impl Inner {
                         rows.push(Loaded::List(ListReport::new("usage_samples", &usage)));
                         rows.extend(usage.rows.into_iter().map(Loaded::UsageSample));
                         rows.push(Loaded::UsagePagesComplete(usage.complete));
-                        if let Some(listed) = optional(
-                            collect_pages(
-                                MAX_LIST_PAGES,
-                                v1::AccountSource::MAX_ROWS,
-                                None,
-                                |token, size| {
-                                    let call =
-                                        client.list_account_sources(list_account_sources_request(
-                                            with_page(fwd(), token, size).unwrap_or_default(),
-                                        ));
-                                    async move { call.await.map(|r| (r.rows, r.page)) }
-                                },
-                            )
+                        if let Some((listed, root)) = optional(
+                            list_account_sources(client.as_ref(), None, |token, size| {
+                                with_page(fwd(), token, size).unwrap_or_default()
+                            })
                             .await,
                         )? {
                             rows.push(Loaded::List(ListReport::new("account_sources", &listed)));
-                            rows.push(Loaded::AccountSources(listed.rows, listed.complete));
+                            rows.push(Loaded::AccountSources(listed.rows, listed.complete, root));
                         }
                     }
                 }

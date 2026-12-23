@@ -78,6 +78,23 @@ pub fn add_account_source(request: &v1::AddAccountSourceRequest) -> Result<(), S
     admitted(akort_proto::validate_account_source(source))
 }
 
+/// Only the name is vetted here, so its refusal reaches the client with a reason.
+pub fn launch_local_account_login(
+    request: &v1::LaunchLocalAccountLoginRequest,
+) -> Result<(), Status> {
+    let Some(name) = request.account_name.as_deref() else {
+        return Ok(());
+    };
+    if !request.source_id.is_empty() {
+        return Err(Status::invalid_argument(
+            "account_name names a new account, so source_id must be empty",
+        ));
+    }
+    akort_proto::account_name::named_account(&request.provider_key, name)
+        .map(drop)
+        .map_err(Status::invalid_argument)
+}
+
 pub fn update_account_source(request: &v1::UpdateAccountSourceRequest) -> Result<(), Status> {
     admitted(present(&request.source, "source").and_then(akort_proto::validate_account_source))
 }

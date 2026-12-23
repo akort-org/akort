@@ -190,5 +190,6 @@ pub(super) fn show_provider(harness: &str) {
         st.selected_harness = harness.to_owned();
         st.pools_show_all_pins = false;
         st.force_migrate_target = None;
+        st.expanded_account_actions = None;
     }
 }

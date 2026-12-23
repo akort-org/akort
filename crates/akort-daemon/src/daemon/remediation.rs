@@ -244,6 +244,10 @@ pub(super) fn launch_local_account_login(
                 && (request.provider_key.is_empty() || provider == request.provider_key),
         )?;
     }
+    if let Some(name) = request.account_name.as_deref() {
+        require(request.source_id.is_empty())?;
+        crate::routing::accounts::admit_named_login(tx, &request.provider_key, name)?;
+    }
     let session_id = tx.next_id("local-login");
     Ok(Accepted::intent(
         1,

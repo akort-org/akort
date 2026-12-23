@@ -10,6 +10,7 @@ use crate::sync::{InterestStatus, InterestTable};
 use crate::transcripts::{ThreadSummaries, Transcripts};
 use crate::v1;
 
+mod account_listing;
 mod api;
 mod bounded;
 mod bounded_rows;
@@ -114,6 +115,8 @@ pub struct StoreSnapshot {
     pub drafts: Arc<BTreeMap<String, String>>,
     pub stale: Arc<BTreeSet<String>>,
     pub account_sources: Arc<BTreeMap<String, v1::AccountSource>>,
+    /// The host's folder of account homes; `None` until listed, or when the host reports none.
+    pub accounts_root: Option<Arc<str>>,
     pub model_approval_policies: Arc<BTreeMap<(String, String), v1::ModelApprovalPolicy>>,
     pub tab_bindings: Arc<BTreeMap<String, v1::BrowserTabBinding>>,
     pub thread_read_grants: Arc<BTreeMap<String, v1::ThreadReadGrant>>,

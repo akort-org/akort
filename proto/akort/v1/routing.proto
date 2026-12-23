@@ -614,6 +614,8 @@ message ListAccountSourcesResponse {
   repeated AccountSource rows = 1;
   PageInfo page = 2;
   Cursor at = 3;
+  // Absolute folder on this host that holds every account home, as <accounts_root>/<harness_key>/<account id>.
+  optional string accounts_root = 4;
 }
 
 message AddAccountSourceRequest {
