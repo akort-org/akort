@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui::{App, Context, Entity, EntityId, Global};
+use gpui::{App, BackgroundExecutor, Context, Entity, EntityId, Global};
 
 use crate::session::DesktopSession;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for, prune_text_inputs};
@@ -80,7 +80,8 @@ fn ensure_search(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
         }
         return;
     }
-    let home = step.home.clone().or_else(user_home_dir);
+    let told = step.home.clone();
+    let home = home_to_search(told, cx.background_executor(), user_home_dir);
     let search = cx
         .background_executor()
         .spawn(async move { detect_logins(home.as_deref()) });
@@ -99,6 +100,18 @@ fn ensure_search(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
         .ok();
     })
     .detach();
+}
+
+/// A test finds logins only in a folder it names, never those of whoever runs it.
+fn home_to_search(
+    told: Option<PathBuf>,
+    executor: &BackgroundExecutor,
+    own: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if told.is_none() && !executor.is_test() {
+        return own();
+    }
+    told
 }
 
 fn take_detection(detection: Detection, step: &mut AccountsStep) -> Vec<String> {
