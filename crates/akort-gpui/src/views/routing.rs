@@ -18,6 +18,7 @@ mod pins;
 mod pool_account;
 mod pools;
 pub(in crate::views) mod provider;
+mod provider_supports;
 mod providers;
 pub(in crate::views) mod registry;
 mod roi_cards;

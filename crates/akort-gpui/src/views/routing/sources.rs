@@ -1,8 +1,12 @@
 //! Sign-in sources in the order they are tried, with reorder, pause and removal.
 
 use super::frame::quota_color;
+use super::provider::named;
 use super::*;
 use crate::components::Tone;
+use crate::session::SettingsAnchor;
+use crate::views::import_wizard::shorten_home_path;
+use crate::views::settings::parts::anchor_target;
 use crate::views::settings::widgets::switch;
 
 /// Outcome of the last CLI sign-in, shown until dismissed.
@@ -43,53 +47,43 @@ pub(super) fn render_login_state(bump: f32, cx: &mut Context<DesktopSession>) ->
     )
 }
 
-pub(super) fn render_sources_card(
+/// The list behind "Sign-in order"; `highlighted` names the source a deep link points at.
+pub(super) fn render_sources(
     session: &DesktopSession,
-    harness: &str,
-    now_unix_secs: i64,
+    rows: &[UnifiedAccountRow],
+    highlighted: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let own = unified_account_rows_for_harness(&session.snapshot, harness, now_unix_secs);
-    let (rows, all_providers) = if own.is_empty() {
-        let all: Vec<UnifiedAccountRow> = session
-            .account_sources()
-            .into_iter()
-            .map(|source| build_unified_account_row(&session.snapshot, source, now_unix_secs))
-            .collect();
-        (all, true)
-    } else {
-        (own, false)
-    };
-    ensure_cooldown_ticker(rows_have_active_countdown(&rows), cx);
-
-    let refresh = components::icon_button("unified-sources-refresh", "rotate-cw", false)
-        .tooltip(components::text_tooltip("Refresh sign-in sources"))
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.refresh_account_sources(cx)));
+    ensure_cooldown_ticker(rows_have_active_countdown(rows), cx);
+    let refresh = named("unified-sources-refresh", |id| {
+        components::icon_button(id, "rotate-cw", false)
+    })
+    .tooltip(components::text_tooltip("Check sign-ins again"))
+    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.refresh_account_sources(cx)));
     let note = if rows.is_empty() {
-        "None added yet. Add an account to set the order they are used in."
-    } else if all_providers {
-        "None for this provider. Showing every provider."
+        "None added yet. Add an account to set the order."
     } else {
         "Used from top to bottom."
     };
-    let header = setting_row("Sign-in sources", Some(note.into()), refresh, bump);
+    let header = row()
+        .justify_between()
+        .gap(px(12.0))
+        .min_h(px(40.0))
+        .px(px(16.0))
+        .child(components::metadata(theme::size::CHROME_SMALL + bump, note).flex_1())
+        .child(refresh.mr(px(-7.0)));
     let mut items = vec![header.into_any_element()];
     for (idx, source) in rows.iter().enumerate() {
-        items.push(
-            render_source(
-                session,
-                source,
-                idx > 0 && !all_providers,
-                idx + 1 < rows.len() && !all_providers,
-                all_providers,
-                bump,
-                cx,
-            )
-            .into_any_element(),
-        );
+        let item = render_source(session, source, idx > 0, idx + 1 < rows.len(), bump, cx);
+        items.push(if highlighted == Some(source.source_id.as_str()) {
+            let anchor = SettingsAnchor::Account(source.source_id.clone());
+            anchor_target(session, &anchor, item, cx).into_any_element()
+        } else {
+            item.into_any_element()
+        });
     }
-    rows_card(items)
+    divided(items)
 }
 
 fn source_order(s: &DesktopSession, harness: &str) -> Vec<String> {
@@ -110,13 +104,15 @@ fn move_button(
     } else {
         ("down", "arrow-down", "Move down")
     };
-    let id = SharedString::from(format!("source-move-{name}-{}", source.source_id));
+    let id = format!("source-move-{name}-{}", source.source_id);
     if !enabled {
-        return frame::disabled_icon_button(id, icon_name, "Already at this end of the list")
-            .into_any_element();
+        return named(id, |id| {
+            frame::disabled_icon_button(id, icon_name, "Already at this end of the list")
+        })
+        .into_any_element();
     }
     let (harness, source_id) = (source.harness_key.clone(), source.source_id.clone());
-    components::icon_button(id, icon_name, false)
+    named(id, |id| components::icon_button(id, icon_name, false))
         .tooltip(components::text_tooltip(tip))
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             if let Some(next) = move_source_by_delta(&source_order(s, &harness), &source_id, delta)
@@ -160,14 +156,18 @@ fn render_source(
     source: &UnifiedAccountRow,
     can_up: bool,
     can_down: bool,
-    show_harness: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<Div> {
     let source_id = source.source_id.clone();
+    let stored = session.snapshot.account_sources.get(&source_id);
+    let address = source
+        .endpoint_or_home
+        .as_deref()
+        .filter(|_| !stored.is_some_and(account_rows::is_stand_in))
+        .map(shorten_home_path);
     let technical = format!(
-        "{}, refreshed by {}, {}",
-        source.endpoint_or_home.as_deref().unwrap_or("No address"),
+        "Refreshed by {}, {}",
         source.refresh_owner_label,
         if source.secret_ref_configured {
             "secret reference set"
@@ -178,12 +178,6 @@ fn render_source(
     let mut meta = source.kind_label.to_owned();
     if !source.upstream_identity.is_empty() {
         meta = format!("{meta}, {}", source.upstream_identity);
-    }
-    if show_harness {
-        meta = format!(
-            "{}, {meta}",
-            providers::provider_label(&session.snapshot, &source.harness_key)
-        );
     }
     let pill = if source.in_cooldown {
         Some((
@@ -196,8 +190,7 @@ fn render_source(
     } else {
         (!source.enabled).then(|| ("Turned off".to_owned(), Tone::Neutral))
     };
-    let handle = div()
-        .id(SharedString::from(format!("source-drag-{source_id}")))
+    let handle = named(format!("source-drag-{source_id}"), |id| div().id(id))
         .flex()
         .flex_none()
         .items_center()
@@ -215,19 +208,13 @@ fn render_source(
             },
             |_, _, _, cx| cx.new(|_| EmptyView),
         );
-    let toggled = session
-        .snapshot
-        .account_sources
-        .get(&source_id)
-        .cloned()
-        .map(|mut next| {
-            next.enabled = !next.enabled;
-            next
-        });
-    let toggle = switch(
-        SharedString::from(format!("source-toggle-{source_id}")),
-        source.enabled,
-    )
+    let toggled = stored.cloned().map(|mut next| {
+        next.enabled = !next.enabled;
+        next
+    });
+    let toggle = named(format!("source-toggle-{source_id}"), |id| {
+        switch(id, source.enabled)
+    })
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         if let Some(next) = toggled.clone() {
             s.update_account_source(next, cx);
@@ -246,6 +233,10 @@ fn render_source(
         )
         .child(
             title_block(source.label.clone(), Some(meta.into()), bump)
+                .children(address.map(|address| {
+                    components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, address)
+                        .truncate()
+                }))
                 .id(SharedString::from(format!("source-title-{source_id}")))
                 .tooltip(components::text_tooltip(technical)),
         )
@@ -266,8 +257,7 @@ fn render_source(
 
     let drop_target = source_id.clone();
     let drop_harness = source.harness_key.clone();
-    col()
-        .id(SharedString::from(format!("unified-drop-{source_id}")))
+    named(format!("unified-drop-{source_id}"), |id| col().id(id))
         .gap(px(8.0))
         .px(px(12.0))
         .py(px(12.0))
@@ -299,10 +289,9 @@ fn render_source_actions(
     if source.kind == v1::AccountSourceKind::Local {
         let (login_id, provider) = (source_id.clone(), source.harness_key.clone());
         actions = actions.child(
-            components::ghost_button(
-                SharedString::from(format!("source-cli-login-{source_id}")),
-                "Sign in via CLI",
-            )
+            named(format!("source-cli-login-{source_id}"), |id| {
+                components::ghost_button(id, "Sign in again")
+            })
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 trigger_local_account_login(s, &login_id, &provider, None, None, cx);
             })),
@@ -317,10 +306,9 @@ fn render_source_actions(
             (Status::AccountStatusDraining, "Stop new agents")
         };
         actions = actions.child(
-            components::ghost_button(
-                SharedString::from(format!("source-drain-{source_id}")),
-                label,
-            )
+            named(format!("source-drain-{source_id}"), |id| {
+                components::ghost_button(id, label)
+            })
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 s.set_account_status(
                     &harness,
@@ -337,12 +325,10 @@ fn render_source_actions(
         .child(move_button(source, -1, can_up, cx))
         .child(move_button(source, 1, can_down, cx))
         .child(
-            components::icon_button(
-                SharedString::from(format!("source-remove-{source_id}")),
-                "trash",
-                false,
-            )
-            .tooltip(components::text_tooltip("Remove this source"))
+            named(format!("source-remove-{source_id}"), |id| {
+                components::icon_button(id, "trash", false)
+            })
+            .tooltip(components::text_tooltip("Remove this sign-in"))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 s.remove_account_source(&remove_id, cx);
             })),

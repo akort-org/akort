@@ -40,6 +40,19 @@ pub(super) fn account_source_kind(source: &v1::AccountSource) -> v1::AccountSour
         .unwrap_or(v1::AccountSourceKind::Local)
 }
 
+/// True for the row the host makes up for an account that has no sign-in of its own; its folder does not exist.
+pub(super) fn is_stand_in(source: &v1::AccountSource) -> bool {
+    let id = source.r#ref.as_ref().map_or("", |r| r.id.as_str());
+    let made_up = match account_source_kind(source) {
+        v1::AccountSourceKind::Local => {
+            source.home_path.as_deref() == Some(&format!("/legacy/accounts/{id}"))
+        }
+        v1::AccountSourceKind::Custom => source.harness_key == "local_v1",
+        v1::AccountSourceKind::Cliproxy => false,
+    };
+    made_up && source.upstream_identity == format!("legacy:{id}")
+}
+
 fn account_source_kind_label(kind: v1::AccountSourceKind) -> &'static str {
     match kind {
         v1::AccountSourceKind::Local => "Local",

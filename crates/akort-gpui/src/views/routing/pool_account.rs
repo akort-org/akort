@@ -1,6 +1,8 @@
 //! One account row: quota, status and lifecycle actions.
 
 use super::frame::quota_color;
+use super::pools::PoolAccount;
+use super::provider::{count, named};
 use super::*;
 use crate::components::Tone;
 
@@ -35,157 +37,149 @@ fn reset_phrase(resets: &str) -> Option<String> {
     }
 }
 
-pub(super) fn render_account(
-    session: &DesktopSession,
-    account: &v1::Account,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let account_id = account
-        .r#ref
-        .as_ref()
-        .map_or_else(|| account.label.clone(), |r| r.id.clone());
-    let pins = session.snapshot.pins_on(&account_id);
-    let status = account
-        .status
-        .and_then(|s| v1::AccountLifecycleStatus::try_from(s).ok())
-        .unwrap_or(v1::AccountLifecycleStatus::AccountStatusActive);
-    let pending = account
-        .pending_status
-        .and_then(|s| v1::AccountLifecycleStatus::try_from(s).ok());
-    let disconnected = status == v1::AccountLifecycleStatus::AccountStatusDisconnected;
-    let (quota, resets, cache) = account_quota_display(&session.snapshot, account, &account_id);
-    let menu_open =
-        ui_state().lock().expanded_account_actions.as_deref() == Some(account_id.as_str());
+/// Narrowest page that fits a row's columns side by side.
+pub(super) const WIDE_ROW_W: f32 = 840.0;
 
-    let mut meta = match pins {
-        0 => "No agents".to_owned(),
-        1 => "1 agent".to_owned(),
-        n => format!("{n} agents"),
-    };
-    if cache != "—" {
-        meta = format!("{meta}, {cache} cached");
-    }
-    let quota_text = match quota {
+fn lifecycle(raw: Option<i32>) -> Option<v1::AccountLifecycleStatus> {
+    raw.and_then(|s| v1::AccountLifecycleStatus::try_from(s).ok())
+}
+
+fn render_quota(session: &DesktopSession, row_data: &PoolAccount<'_>, bump: f32) -> Div {
+    let (quota, resets, _) =
+        account_quota_display(&session.snapshot, row_data.account, row_data.id);
+    let size = theme::size::CHROME_SMALL + bump;
+    let used = match quota {
         Some(pct) => format!("{}% used", (pct * 100.0).round() as u32),
         None => "Quota not reported".to_owned(),
     };
-    let quota_cell = col()
-        .flex_1()
-        .gap(px(7.0))
+    col()
+        .gap(px(6.0))
         .child(
             row()
                 .justify_between()
                 .gap(px(8.0))
-                .child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::BODY, quota_text)
-                        .flex_none(),
-                )
-                .children(reset_phrase(&resets).map(|text| {
-                    components::metadata(theme::size::CHROME_SMALL + bump, text).truncate()
-                })),
+                .child(components::text(size, theme::BODY, used).flex_none())
+                .children(
+                    reset_phrase(&resets).map(|text| components::metadata(size, text).truncate()),
+                ),
         )
-        .children(quota.map(|pct| components::progress_bar(pct, quota_color(pct))));
-
-    let action = if disconnected {
-        reconnect_button(
-            session,
-            account,
-            &account_id,
-            format!("reconnect-{account_id}"),
-            cx,
-        )
-        .into_any_element()
-    } else {
-        let toggle_id = account_id.clone();
-        components::icon_button(
-            SharedString::from(format!("acct-menu-{account_id}")),
-            if menu_open { "x" } else { "ellipsis" },
-            menu_open,
-        )
-        .tooltip(components::text_tooltip(if menu_open {
-            "Close account actions"
-        } else {
-            "Account actions"
-        }))
-        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-            let mut st = ui_state().lock();
-            st.selected_account = Some(toggle_id.clone());
-            st.expanded_account_actions = if menu_open {
-                None
-            } else {
-                Some(toggle_id.clone())
-            };
-            cx.notify();
-        }))
-        .into_any_element()
-    };
-
-    let line = row()
-        .gap(px(16.0))
-        .min_h(px(60.0))
-        .px(px(16.0))
-        .py(px(10.0))
-        .child(
-            col()
-                .flex_none()
-                .w(px(120.0))
-                .gap(px(3.0))
-                .child(
-                    components::title(theme::size::NODE_TITLE + bump, account.label.clone())
-                        .truncate(),
-                )
-                .child(components::metadata(theme::size::CHROME_SMALL + bump, meta).truncate()),
-        )
-        .child(quota_cell)
-        .child(
-            row()
-                .flex_none()
-                .w(px(112.0))
-                .justify_end()
-                .child(status_pill(status, pending)),
-        )
-        .child(row().flex_none().child(action));
-    let mut block = col().child(line);
-    if menu_open && !disconnected {
-        block = block.child(render_account_actions(
-            account,
-            &account_id,
-            status,
-            pins,
-            cx,
-        ));
-    }
-    block
+        .children(quota.map(|pct| components::progress_bar(pct, quota_color(pct)).h(px(4.0))))
 }
 
-fn reconnect_button(
-    session: &DesktopSession,
-    account: &v1::Account,
+fn render_menu_button(
     account_id: &str,
-    element_id: String,
+    open: bool,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<Div> {
-    let harness = account.harness_key.clone();
-    let pool = account_pool_key(&session.snapshot, &harness);
-    let id = account_id.to_owned();
-    components::secondary_button(SharedString::from(element_id), "Reconnect").on_click(cx.listener(
-        move |s, _: &ClickEvent, _, cx| {
-            ui_state().lock().expanded_account_actions = None;
-            s.reconnect_account(&harness, &id, pool.clone(), cx);
-        },
-    ))
+    let toggle_id = account_id.to_owned();
+    named(format!("acct-menu-{account_id}"), |id| {
+        components::icon_button(id, if open { "x" } else { "ellipsis" }, false)
+    })
+    .tooltip(components::text_tooltip(if open {
+        "Close account actions"
+    } else {
+        "Account actions"
+    }))
+    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+        let mut st = ui_state().lock();
+        st.selected_account = Some(toggle_id.clone());
+        st.force_migrate_target = None;
+        st.expanded_account_actions = (!open).then(|| toggle_id.clone());
+        cx.notify();
+    }))
+}
+
+pub(super) fn render_account(
+    session: &DesktopSession,
+    data: &PoolAccount<'_>,
+    narrow: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let (id, account) = (data.id, data.account);
+    let status =
+        lifecycle(account.status).unwrap_or(v1::AccountLifecycleStatus::AccountStatusActive);
+    let (open, confirming) = {
+        let st = ui_state().lock();
+        let confirming = st
+            .force_migrate_target
+            .as_ref()
+            .is_some_and(|(_, target, ..)| target == id);
+        (
+            st.expanded_account_actions.as_deref() == Some(id),
+            confirming && data.agents > 0,
+        )
+    };
+    let agents = match data.agents {
+        0 => "No agents".to_owned(),
+        n => count(n, "agent", "agents"),
+    };
+    let agents = components::metadata(theme::size::CHROME_SMALL + bump, agents).flex_none();
+    let name = col()
+        .gap(px(3.0))
+        .child(components::title(theme::size::NODE_TITLE + bump, account.label.clone()).truncate())
+        .children(data.home().map(|path| {
+            let full = path.clone();
+            named(format!("acct-path-{id}"), |id| {
+                components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, path).id(id)
+            })
+            .truncate()
+            .text_ellipsis_start()
+            .tooltip(components::text_tooltip(full))
+        }));
+    let quota = render_quota(session, data, bump);
+    let pill = status_pill(status, lifecycle(account.pending_status));
+    let menu = render_menu_button(id, open, cx).mx(px(-7.0));
+
+    let line = if narrow {
+        col()
+            .gap(px(8.0))
+            .child(
+                row()
+                    .gap(px(12.0))
+                    .child(name.flex_1())
+                    .child(pill)
+                    .child(menu),
+            )
+            .child(
+                row()
+                    .items_end()
+                    .gap(px(16.0))
+                    .child(quota.flex_1())
+                    .child(agents.w(px(56.0)).flex().justify_end()),
+            )
+    } else {
+        row()
+            .gap(px(16.0))
+            .child(name.flex_none().w(px(248.0)))
+            .child(quota.flex_none().w(px(280.0)))
+            .child(agents.w(px(72.0)))
+            .child(row().flex_1().justify_end().child(pill))
+            .child(menu)
+    };
+    let selector = format!("acct-row-{id}");
+    let block = col()
+        .debug_selector(move || selector)
+        .child(line.min_h(px(60.0)).px(px(16.0)).py(px(10.0)));
+    if !open {
+        return block;
+    }
+    let body = if confirming {
+        render_force_confirm(data, bump, cx)
+    } else {
+        render_actions(session, data, status, bump, cx)
+    };
+    block.bg(theme::RAISED).child(body)
 }
 
 /// Applies `next` while leaving pinned agents in place.
-fn on_click_set_status(
+fn status_button(
     button: gpui::Stateful<Div>,
-    account: &v1::Account,
-    account_id: &str,
+    data: &PoolAccount<'_>,
     next: v1::AccountLifecycleStatus,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<Div> {
-    let (harness, id) = (account.harness_key.clone(), account_id.to_owned());
+    let (harness, id) = (data.account.harness_key.clone(), data.id.to_owned());
     button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         ui_state().lock().expanded_account_actions = None;
         s.set_account_status(
@@ -198,67 +192,129 @@ fn on_click_set_status(
     }))
 }
 
-fn render_account_actions(
-    account: &v1::Account,
-    account_id: &str,
+fn danger(id: SharedString, label: &'static str) -> gpui::Stateful<Div> {
+    components::danger_button(id, label)
+        .text_color(theme::DANGER)
+        .border_color(theme::DANGER.alpha(0.3))
+}
+
+fn render_actions(
+    session: &DesktopSession,
+    data: &PoolAccount<'_>,
     status: v1::AccountLifecycleStatus,
-    pins: usize,
+    bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     use v1::AccountLifecycleStatus as Status;
-    let draining = status == Status::AccountStatusDraining;
-    let drain_next = if draining {
-        Status::AccountStatusActive
-    } else {
-        Status::AccountStatusDraining
-    };
-    let force_target = (
-        account.harness_key.clone(),
-        account_id.to_owned(),
-        account.label.clone(),
-        pins,
-    );
-    row()
-        .flex_wrap()
-        .gap(px(8.0))
-        .px(px(16.0))
-        .pb(px(14.0))
-        .child(on_click_set_status(
-            components::secondary_button(
-                SharedString::from(format!("drain-{account_id}")),
-                if draining {
-                    "Resume"
-                } else {
-                    "Stop new agents"
-                },
-            ),
-            account,
-            account_id,
-            drain_next,
-            cx,
-        ))
-        .child(on_click_set_status(
-            components::secondary_button(
-                SharedString::from(format!("disconnect-{account_id}")),
-                "Disconnect",
-            ),
-            account,
-            account_id,
-            Status::AccountStatusDisconnected,
-            cx,
-        ))
-        .child(
-            components::danger_button(
-                SharedString::from(format!("force-migrate-{account_id}")),
-                "Move agents off now",
-            )
-            .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                let mut st = ui_state().lock();
-                st.expanded_account_actions = None;
-                st.force_migrate_target = Some(force_target.clone());
+    let id = data.id;
+    let disconnected = status == Status::AccountStatusDisconnected;
+    let mut safe = row().flex_1().flex_wrap().gap(px(8.0));
+    if !disconnected {
+        let (next, label) = if status == Status::AccountStatusDraining {
+            (Status::AccountStatusActive, "Resume")
+        } else {
+            (Status::AccountStatusDraining, "Stop new agents")
+        };
+        let drain = named(format!("drain-{id}"), |id| {
+            components::secondary_button(id, label)
+        });
+        safe = safe.child(status_button(drain, data, next, cx));
+    }
+    if !disconnected && data.agents > 0 {
+        let target = (
+            data.account.harness_key.clone(),
+            id.to_owned(),
+            data.account.label.clone(),
+            data.agents,
+        );
+        let label = format!("Move {} off now", count(data.agents, "agent", "agents"));
+        safe = safe.child(
+            named(format!("force-migrate-{id}"), |id| {
+                components::secondary_button(id, label)
+            })
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                ui_state().lock().force_migrate_target = Some(target.clone());
                 cx.notify();
             })),
-        )
+        );
+    }
+    let (_, _, cached) = account_quota_display(&session.snapshot, data.account, id);
+    if cached != "—" {
+        safe = safe.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            format!("{cached} cached"),
+        ));
+    }
+    let connection = if disconnected {
+        let harness = data.account.harness_key.clone();
+        let pool = account_pool_key(&session.snapshot, &harness);
+        let account_id = id.to_owned();
+        named(format!("reconnect-{id}"), |id| danger(id, "Reconnect")).on_click(cx.listener(
+            move |s, _: &ClickEvent, _, cx| {
+                ui_state().lock().expanded_account_actions = None;
+                s.reconnect_account(&harness, &account_id, pool.clone(), cx);
+            },
+        ))
+    } else {
+        let button = named(format!("disconnect-{id}"), |id| danger(id, "Disconnect"));
+        status_button(button, data, Status::AccountStatusDisconnected, cx)
+    };
+    row()
+        .gap(px(8.0))
+        .px(px(16.0))
+        .pb(px(12.0))
+        .child(safe)
+        .child(connection.flex_none())
+}
+
+fn render_force_confirm(
+    data: &PoolAccount<'_>,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let (harness, id) = (data.account.harness_key.clone(), data.id.to_owned());
+    let question = format!(
+        "Move {} off {} now?",
+        count(data.agents, "agent", "agents"),
+        data.account.label
+    );
+    let cancel = named("force-cancel", |id| {
+        components::secondary_button(id, "Cancel")
+    })
+    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+        ui_state().lock().force_migrate_target = None;
+        cx.notify();
+    }));
+    let confirm = named("force-confirm", |id| {
+        components::primary_button(id, "Move agents")
+    })
+    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        {
+            let mut st = ui_state().lock();
+            st.force_migrate_target = None;
+            st.expanded_account_actions = None;
+        }
+        s.set_account_status(
+            &harness,
+            &id,
+            v1::AccountLifecycleStatus::AccountStatusDraining,
+            v1::AccountDrainPolicy::AccountDrainForceMigratePins,
+            cx,
+        );
+    }));
+    row()
+        .gap(px(16.0))
+        .px(px(16.0))
+        .pb(px(12.0))
+        .child(title_block(
+            question,
+            Some(
+                "They continue on another account and may lose their warm prompt cache, which makes the next turn cost more."
+                    .into(),
+            ),
+            bump,
+        ))
+        .child(row().flex_none().gap(px(8.0)).child(cancel).child(confirm))
 }
 
 #[cfg(test)]

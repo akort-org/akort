@@ -97,7 +97,8 @@ fn live_users_see_no_controls_that_only_change_the_page(cx: &mut TestAppContext)
     for live in [true, false] {
         let mut h = Harness::open(cx, live);
         show(&mut h, SettingsPage::Provider("codex".to_owned()));
-        assert_eq!(h.shows("pools-handoff-preference"), !live);
+        assert!(h.shows("provider-tab-agents"));
+        assert!(!h.shows("pools-handoff-preference"));
         show(&mut h, SettingsPage::Models);
         assert_eq!(h.shows("roles-pool-rules"), !live);
         assert_eq!(h.shows("roles-guideline-scope"), !live);

@@ -35,7 +35,6 @@ pub(super) enum PoolsSubTab {
 pub(super) struct RoutingUiState {
     pub(super) selected_harness: String,
     pub(super) selected_account: Option<String>,
-    pub(super) handoff_mode: &'static str,
     pub(super) pools_sub_tab: PoolsSubTab,
     pub(super) pools_show_all_pins: bool,
     pub(super) expanded_account_actions: Option<String>,
@@ -70,7 +69,6 @@ impl Default for RoutingUiState {
         Self {
             selected_harness: HARNESS_CODEX.to_owned(),
             selected_account: None,
-            handoff_mode: "Handoff by headroom",
             pools_sub_tab: PoolsSubTab::PinnedSubagents,
             pools_show_all_pins: false,
             expanded_account_actions: None,
