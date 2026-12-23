@@ -59,10 +59,10 @@ targets:
         CURRENT_PROJECT_VERSION: "10000"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: "$(inherited) -lc++ -lakort_mobile_ffi"
-        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
-        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../client/mobile-ffi/bindings/swift"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../client/mobile-ffi/bindings/swift"
         FRAMEWORK_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../target/xcframework"
-        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../client/mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
       configs:
         Debug:
           ENABLE_TESTABILITY: true
@@ -76,18 +76,18 @@ targets:
     type: library.static
     platform: iOS
     sources:
-      - path: ../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFI.swift
-      - path: ../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.h
+      - path: ../../client/mobile-ffi/bindings/swift/AkortMobileFFI.swift
+      - path: ../../client/mobile-ffi/bindings/swift/AkortMobileFFIFFI.h
         buildPhase: none
-      - path: ../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap
+      - path: ../../client/mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap
         buildPhase: none
     settings:
       base:
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
-        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
-        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift"
-        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../crates/akort-mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../client/mobile-ffi/bindings/swift"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../client/mobile-ffi/bindings/swift"
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/../../client/mobile-ffi/bindings/swift/AkortMobileFFIFFI.modulemap"
 
   AkortUITests:
     # Hosted unit-test bundle so the 4 `@testable import Akort` SwiftUI/Store suites link against the Akort app target.

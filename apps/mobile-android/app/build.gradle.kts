@@ -44,15 +44,15 @@ android {
         getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs", generatedJniLibsDir)
             java.srcDirs(
-                "../../../crates/akort-mobile-ffi/bindings/kotlin",
-                "../../../crates/akort-mobile-ffi/android-adapter"
+                "../../../client/mobile-ffi/bindings/kotlin",
+                "../../../client/mobile-ffi/android-adapter"
             )
         }
     }
 }
 
 val workspaceRoot = rootProject.projectDir.resolve("../..").canonicalFile
-val ffiCrateDir = workspaceRoot.resolve("crates/akort-mobile-ffi")
+val ffiCrateDir = workspaceRoot.resolve("client/mobile-ffi")
 val rustAbis = ((findProperty("akort.rustAbis") as? String) ?: "arm64-v8a,x86_64")
     .split(',')
     .map { it.trim() }

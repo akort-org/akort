@@ -211,10 +211,32 @@ mod tests {
         assert_eq!(role_name(""), "");
     }
 
-    /// The quoted words of the daemon's source between `from` and `to`.
+    /// Reads every file named `file` below `dir`.
+    fn read_named(dir: &std::path::Path, file: &str, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                read_named(&path, file, found);
+            } else if path.file_name().is_some_and(|name| name == file) {
+                let source = std::fs::read_to_string(&path);
+                found.push(source.unwrap_or_else(|e| panic!("{}: {e}", path.display())));
+            }
+        }
+    }
+
+    /// The quoted words between `from` and `to` in the one daemon source named `file` that has `from`.
     fn quoted(file: &str, from: &str, to: &str) -> std::collections::BTreeSet<String> {
-        let path = format!("{}/../akort-daemon/src/{file}", env!("CARGO_MANIFEST_DIR"));
-        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let daemon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../daemon");
+        let mut sources = Vec::new();
+        for entry in std::fs::read_dir(&daemon).expect("daemon folder") {
+            let src = entry.expect("directory entry").path().join("src");
+            if src.is_dir() {
+                read_named(&src, file, &mut sources);
+            }
+        }
+        sources.retain(|source| source.contains(from));
+        assert_eq!(sources.len(), 1, "daemon/*/src/**/{file} with `{from}`");
+        let source = &sources[0];
         let (_, body) = source.split_once(from).expect(from);
         let (body, _) = body.split_once(to).expect(to);
         body.lines()

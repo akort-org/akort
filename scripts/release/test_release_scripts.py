@@ -176,7 +176,7 @@ class VersionGateTests(unittest.TestCase):
     def test_schema_version_reads_highest_migration(self) -> None:
         result = run(["bash", str(SCHEMA_VERSION)])
         self.assertEqual(result.returncode, 0, result.stderr)
-        latest = sorted((REPO_ROOT / "crates/akort-daemon/migrations").glob("[0-9]*_*.sql"))[-1]
+        latest = sorted((REPO_ROOT / "daemon/daemon/migrations").glob("[0-9]*_*.sql"))[-1]
         self.assertEqual(int(result.stdout.strip()), int(latest.name[:4]))
 
 
@@ -595,7 +595,7 @@ class WorkflowTests(unittest.TestCase):
             "release-manifest.json",
             "attest-build-provenance",
             "AKORT_RELEASE_SIGNING_KEY",
-            "crates/akort-daemon/src/updater/manifest.rs",
+            "daemon/daemon/src/updater/manifest.rs",
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, serialized)
@@ -682,7 +682,7 @@ class WorkflowTests(unittest.TestCase):
             "sha256sum -c ../artifacts.sha256",
             "one-to-one",
             "scripts/release/manifest.py verify",
-            "--pubkey-from-rust crates/akort-daemon/src/updater/manifest.rs",
+            "--pubkey-from-rust daemon/daemon/src/updater/manifest.rs",
             "--verify-files candidate/artifacts",
             '--expect-source-sha "$CERTIFIED_SOURCE_SHA"',
             '--min-schema-version "$MIN_SCHEMA"',

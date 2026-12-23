@@ -79,7 +79,7 @@ keyring.workspace = true
 nix = { version = "0.29", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
-akort-test-alloc = { path = "../akort-test-alloc" }
+akort-test-alloc.workspace = true
 akort-client.workspace = true
 snow.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

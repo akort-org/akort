@@ -48,7 +48,13 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../rust-toolchain.toml
-      ../crates
+      ../core
+      ../client
+      ../providers
+      ../daemon
+      ../ui
+      ../apps/mcp-bridge
+      ../apps/browser-host
       ../apps/desktop
       ../proto
       ../assets
@@ -63,7 +69,7 @@ rustPlatform.buildRustPackage {
       --replace-fail 'features = ["wayland", "x11"]' 'features = ["wayland", "x11", "runtime_shaders"]'
   ''
   + lib.optionalString isLinux ''
-    substituteInPlace crates/akort-daemon/src/containment/mod.rs \
+    substituteInPlace daemon/daemon/src/containment/mod.rs \
       --replace-fail '"/usr/bin/bwrap"' '"${lib.getExe bubblewrap}"'
   '';
 

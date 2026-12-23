@@ -361,7 +361,7 @@ jobs:
           test -n "$AKORT_RELEASE_SIGNING_KEY"
           python3 scripts/release/manifest.py sign \
             --manifest dist/unsigned-manifest.json \
-            --pubkey-from-rust crates/akort-daemon/src/updater/manifest.rs \
+            --pubkey-from-rust daemon/daemon/src/updater/manifest.rs \
             --output dist/release-manifest.json
       - name: Verify manifest fail-closed against embedded key
         env:
@@ -371,7 +371,7 @@ jobs:
         run: |
           python3 scripts/release/manifest.py verify \
             --manifest dist/release-manifest.json \
-            --pubkey-from-rust crates/akort-daemon/src/updater/manifest.rs \
+            --pubkey-from-rust daemon/daemon/src/updater/manifest.rs \
             --verify-files artifacts \
             --expect-version "$VERSION" \
             --expect-source-sha "$SOURCE_SHA" \
@@ -461,7 +461,7 @@ jobs:
           done
           python3 scripts/release/manifest.py verify \
             --manifest candidate/release-manifest.json \
-            --pubkey-from-rust crates/akort-daemon/src/updater/manifest.rs \
+            --pubkey-from-rust daemon/daemon/src/updater/manifest.rs \
             --verify-files candidate/artifacts \
             --expect-version "$VERSION" \
             --expect-source-sha "$CERTIFIED_SOURCE_SHA" \

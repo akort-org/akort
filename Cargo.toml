@@ -1,18 +1,18 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/akort-proto",
-    "crates/akort-mesh",
-    "crates/akort-client",
-    "crates/akort-daemon",
-    "crates/akort-mcp-bridge",
-    "crates/akort-test-alloc",
-    "crates/akort-mobile-ffi",
-    "crates/akort-gpui",
+    "core/proto",
+    "core/mesh",
+    "client/client",
+    "daemon/daemon",
+    "apps/mcp-bridge",
+    "core/test-alloc",
+    "client/mobile-ffi",
+    "ui/gpui",
     "apps/desktop",
-    "crates/akort-evals",
-    "crates/akort-browser-host",
-    "crates/akort-shim",
+    "daemon/evals",
+    "apps/browser-host",
+    "core/shim",
 ]
 
 [workspace.package]
@@ -25,12 +25,13 @@ homepage = "https://akort.dev"
 publish = false
 
 [workspace.dependencies]
-akort-proto = { path = "crates/akort-proto" }
-akort-mesh = { path = "crates/akort-mesh" }
-akort-client = { path = "crates/akort-client" }
-akort-daemon = { path = "crates/akort-daemon" }
-akort-shim = { path = "crates/akort-shim" }
-akort-gpui = { path = "crates/akort-gpui" }
+akort-proto = { path = "core/proto" }
+akort-mesh = { path = "core/mesh" }
+akort-client = { path = "client/client" }
+akort-daemon = { path = "daemon/daemon" }
+akort-shim = { path = "core/shim" }
+akort-gpui = { path = "ui/gpui" }
+akort-test-alloc = { path = "core/test-alloc" }
 
 tonic = "0.14.10"
 tonic-prost = "0.14.10"
