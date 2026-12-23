@@ -23,6 +23,12 @@ impl StoreSnapshot {
         upsert_bounded(&mut self.account_sources, source)
     }
 
+    pub(in crate::store) fn set_accounts_root(&mut self, root: Option<String>) {
+        if self.accounts_root.as_deref() != root.as_deref() {
+            self.accounts_root = root.map(Arc::from);
+        }
+    }
+
     pub fn replace_account_sources(
         &mut self,
         rows: Vec<v1::AccountSource>,

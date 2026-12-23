@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use akort_proto::account_name::named_account;
 use prost::Message;
 
 use super::wave4_plan::{StoredLaneWitness, StoredPairingCode, StoredScope, StoredWaveMeta};
@@ -3193,6 +3194,15 @@ impl Shared {
         &self,
         req: v1::LaunchLocalAccountLoginRequest,
     ) -> R<v1::Receipt> {
+        if let Some(name) = req.account_name.as_deref() {
+            if !req.source_id.is_empty() {
+                return Err(ClientError::InvalidArgument(
+                    "account_name names a new account, so source_id must be empty".into(),
+                ));
+            }
+            named_account(&req.provider_key, name)
+                .map_err(|reason| ClientError::InvalidArgument(reason.into()))?;
+        }
         let matched_source = if !req.source_id.is_empty() {
             let mut found = None;
             let mut token = String::new();
@@ -3254,6 +3264,9 @@ impl Shared {
                     {
                         return Err(issue(v1::IssueCode::InvalidArgument));
                     }
+                }
+                if let Some(name) = req.account_name.as_deref() {
+                    super::wave4_governance::add_named_account(w, &req.provider_key, name)?;
                 }
                 let session_id = w.next_id("local-login");
                 Ok(Committed::accepted(w.r(
