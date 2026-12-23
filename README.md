@@ -25,7 +25,10 @@ Website: [akort.dev](https://akort.dev)
 | `proto/akort/v1/` | Canonical Protobuf wire contracts (`Mission`, `Tree`, `Plan`, `Pr`, `Routing`, `Environment`, `Search`, `EventStream`, `PeerMesh`, `Docs`) |
 | `core/proto` | Generated Rust protobuf types and contract smoke tests |
 | `daemon/daemon` | `akortd` daemon, SQLite migrations (`0001`–`0008`), MCP gateway, containment, harness pool, verification engine, docs index |
-| `client/client` | Shared Rust client SDK, `AkortStore`, reconnect/rebase logic, and `ShadowBackend` parity harness |
+| `client/client` | Client SDK facade over the three crates below, plus the backend parity tests |
+| `client/core` | `AkortClient` trait, `AkortStore`, reconnect/rebase logic, device identity and pairing |
+| `client/shadow` | `ShadowBackend`, the deterministic in-memory backend |
+| `client/grpc` | gRPC, mesh and relay transports |
 | `ui/gpui` | Native GPUI desktop UI library and views |
 | `client/mobile-ffi` | UniFFI Rust bridge for iOS and Android thin clients |
 | `daemon/evals` | Deterministic structural contract evals across all 11 roles |

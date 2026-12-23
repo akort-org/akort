@@ -4,7 +4,7 @@
 
 ## Public Rust contract
 
-Under `client/client/src/`, `lib.rs` re-exports `akort_proto::v1` and the types below. `client.rs` defines the object-safe asynchronous trait. `grpc.rs` adapts tonic. `store.rs` owns state and subscriptions, `sync.rs` owns transport recovery, `outbox.rs` owns local pending intent, `shadow/mod.rs` and `shadow/atlas.rs` implement the deterministic in-memory peer and fixture. Keep GPUI, UniFFI and daemon runtime dependencies outside the SDK.
+`client/client/src/lib.rs` is the facade: it re-exports `akort_proto::v1` and the types below. Under `client/core/src/`, `client.rs` defines the object-safe asynchronous trait, `store.rs` owns state and subscriptions, `sync.rs` owns transport recovery and `outbox.rs` owns local pending intent. `client/grpc/src/grpc.rs` adapts tonic. Under `client/shadow/src/`, `lib.rs` and `atlas.rs` implement the deterministic in-memory peer and fixture. Keep GPUI, UniFFI and daemon runtime dependencies outside the SDK.
 
 | Name | Exact signature or expansion |
 | --- | --- |

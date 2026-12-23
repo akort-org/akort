@@ -6,9 +6,6 @@ pub use akort_client_shadow as shadow;
 pub use akort_proto::v1;
 
 #[cfg(test)]
-use akort_client_core::client;
-
-#[cfg(test)]
 mod tests;
 
 #[cfg(feature = "test-support")]

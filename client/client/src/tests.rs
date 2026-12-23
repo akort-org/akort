@@ -1,4 +1,4 @@
-use crate::client::{for_each_unary_rpc, grpc_path};
+use akort_client_core::client::{for_each_unary_rpc, grpc_path};
 
 /// The client signs exactly the path the daemon's forward handler dispatches on.
 #[test]
