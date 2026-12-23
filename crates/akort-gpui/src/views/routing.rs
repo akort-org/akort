@@ -94,7 +94,6 @@ use matrix_data::{
     CapLevel, MATRIX_COLS, MatrixRowData, build_matrix_rows, cap_level_glyph,
     ensure_capabilities_fetched,
 };
-use mcp::CachedMcpServers;
 use roi_cards::{ROI_COUNTERFACTUAL_NOTE, RoiCard, RoiDrawer, roi_cards, roi_drawer};
 use roi_usage::{
     RoiFetch, RoiFingerprint, UsageBreakdown, UsageSegment, cached_roi_inputs, ensure_roi_fetched,

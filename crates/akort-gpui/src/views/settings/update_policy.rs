@@ -90,9 +90,9 @@ async fn write_patch(store: AkortStore, patch: UpdatePolicyPatch) -> Result<(), 
             "The host did not confirm your change. Refresh to see its current settings.".to_owned()
         })?;
     if let ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) =
-        classify_receipt("update policy", &receipt)
+        classify_receipt("Your change was not saved", &receipt)
     {
-        return Err(format!("Your change was not saved: {message}."));
+        return Err(format!("{message}."));
     }
     store.refresh_update_status().await.map_err(|error| {
         tracing::warn!(%error, "update policy was not read back after an edit");

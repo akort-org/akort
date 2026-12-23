@@ -1,12 +1,13 @@
 //! Settings: the page host, its shared parts, and the App, Tools and Keyboard pages.
 
 mod app;
+mod app_advanced;
+mod app_update_status;
 mod approval_rule;
 pub(in crate::views) mod approvals;
 mod bridge;
 mod forge;
 mod forge_ref;
-mod general;
 mod keyboard;
 pub(in crate::views) mod page;
 pub(in crate::views) mod parts;
@@ -17,6 +18,7 @@ pub(in crate::views) mod search;
 #[cfg(test)]
 pub(in crate::views) mod test_support;
 mod tools;
+mod tools_rows;
 mod update_policy;
 mod update_summary;
 mod updates;
@@ -33,9 +35,9 @@ pub use bridge::{
     trigger_revoke_bridge_token,
 };
 pub use forge_ref::{
-    FORGE_VAULT_MANAGED_BADGE, ForgeCredentialDisplay, ForgeCredentialSourceView,
-    ForgeCredentialStatusView, forge_ref_cli_command, forge_ref_helper_error,
-    format_forge_cli_command, parse_forge_credential_ref, redact_forge_display,
+    ForgeCredentialDisplay, ForgeCredentialSourceView, ForgeCredentialStatusView,
+    forge_ref_cli_command, forge_ref_helper_error, format_forge_cli_command,
+    parse_forge_credential_ref, redact_forge_display,
 };
 pub(in crate::views) use remote::render_sync_card;
 pub use update_policy::{
@@ -46,7 +48,6 @@ pub use update_summary::{UpdateBannerSummary, update_banner_summary};
 
 use std::collections::HashSet;
 
-use akort_client::shadow::atlas::ENV_LOCAL;
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, Global,
@@ -57,13 +58,12 @@ use gpui::{
 use crate::components;
 use crate::layout::{LayoutRects, PORTRAIT_TOP_FRACTION};
 use crate::session::{
-    CoordinationAccountState, DesktopSession, ReceiptOutcome, SettingsAnchor, SettingsPage,
-    classify_receipt, resolve_agent_route_view,
+    CoordinationAccountState, DesktopSession, ReceiptOutcome, SettingsAnchor, classify_receipt,
+    resolve_agent_route_view,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
 use crate::v1;
-use crate::views::shortcuts;
 
 const SETTINGS_COORD_URL_KEY: &str = "settings-coord-url";
 const SETTINGS_FORGE_REF_KEY: &str = "settings-forge-ref";
@@ -82,7 +82,7 @@ const BRIDGE_TTL_PRESETS: [(Option<u32>, &str); 5] = [
 fn format_utc_timestamp(seconds: i64, nanos: i32) -> String {
     DateTime::from_timestamp(seconds, nanos.max(0) as u32)
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-        .unwrap_or_else(|| "Unknown".to_owned())
+        .unwrap_or_else(|| "at an unknown time".to_owned())
 }
 
 #[derive(Debug, Clone, Default)]
