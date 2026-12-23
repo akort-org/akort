@@ -277,6 +277,7 @@ pub(super) fn render_repo_card(
                     st.selected_paths.insert(toggle_path.clone());
                 }
                 st.selection_initialized = true;
+                st.user_edited_selection = true;
                 cx.notify();
             }))
             .child(top)

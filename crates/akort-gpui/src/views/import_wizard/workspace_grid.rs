@@ -13,8 +13,8 @@ use crate::theme::{self, Token};
 use super::model::build_import_source_ref;
 use super::scan::{SCANNING_COPY, ensure_discovery_scan, scan_pending};
 use super::state::{
-    bind_session_scope, ensure_initial_hydration, ensure_session_selection, ui_state,
-    workspace_filter_input,
+    bind_session_scope, ensure_auto_source_previews, ensure_initial_hydration,
+    ensure_session_selection, ui_state, workspace_filter_input,
 };
 use super::workspace_card::{
     bucket_pill, bulk_btn, render_opt_in_row, render_primary_footer, render_repo_card,
@@ -39,6 +39,7 @@ fn render_top_bar(
     let query = filter_input.read(cx).text().trim().to_ascii_lowercase();
     let open_input = filter_input.clone();
     let unpreviewed = unpreviewed_local_sources(session, cx);
+    ensure_auto_source_previews(session, &unpreviewed, cx);
 
     let mut bar = div()
         .flex()
@@ -234,6 +235,7 @@ pub fn render_workspace_picker(
                             let st = ui_state(cx);
                             st.selected_paths.extend(all_paths.iter().cloned());
                             st.selection_initialized = true;
+                            st.user_edited_selection = true;
                             cx.notify();
                         }),
                     ),
@@ -246,6 +248,7 @@ pub fn render_workspace_picker(
                                 st.selected_paths.remove(p);
                             }
                             st.selection_initialized = true;
+                            st.user_edited_selection = true;
                             cx.notify();
                         }),
                     ),

@@ -225,9 +225,31 @@ pub(super) fn discover_workspaces_from_parts<'a>(
             });
         }
     }
+    #[cfg(unix)]
+    let manifest_inodes: HashMap<(u64, u64), String> = {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut map = HashMap::new();
+        for c in &candidates {
+            if let Ok(meta) = std::fs::metadata(&c.canonical_path) {
+                map.entry((meta.dev(), meta.ino()))
+                    .or_insert_with(|| c.canonical_path.clone());
+            }
+        }
+        map
+    };
     for repo in local_repos {
+        #[cfg(unix)]
+        let canonical_path = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&repo.canonical_path)
+                .ok()
+                .and_then(|meta| manifest_inodes.get(&(meta.dev(), meta.ino())).cloned())
+                .unwrap_or_else(|| repo.canonical_path.clone())
+        };
+        #[cfg(not(unix))]
+        let canonical_path = repo.canonical_path.clone();
         candidates.push(WorkspaceCandidate {
-            canonical_path: repo.canonical_path.clone(),
+            canonical_path,
             display_name: Some(repo.display_name.clone()),
             source: WorkspaceSourceKind::LocalRepo,
             thread_count: 0,
@@ -345,6 +367,7 @@ pub(super) fn try_add_folder_path(
     }
     st.selected_paths.insert(canonical);
     st.selection_initialized = true;
+    st.user_edited_selection = true;
     st.active_bucket = RecencyBucket::Active14d;
     session.last_error = None;
     true

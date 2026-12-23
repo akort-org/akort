@@ -6,8 +6,8 @@ use akort_proto::onboarding::normalize_workspace_key;
 
 use super::model::ImportSourceKind;
 
-const MAX_SCAN_ENTRIES: usize = 256;
-const MAX_LOCAL_REPOS: usize = 128;
+const MAX_SCAN_ENTRIES: usize = 4096;
+const MAX_LOCAL_REPOS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedImportSource {
@@ -67,10 +67,13 @@ fn system_time_ms(ts: SystemTime) -> Option<i64> {
 }
 
 fn git_repo_recency_ms(dir: &Path) -> Option<i64> {
+    let git_dir = dir.join(".git");
     let candidates = [
-        dir.join(".git").join("index"),
-        dir.join(".git").join("HEAD"),
-        dir.join(".git"),
+        git_dir.join("index"),
+        git_dir.join("logs").join("HEAD"),
+        git_dir.join("FETCH_HEAD"),
+        git_dir.join("HEAD"),
+        git_dir,
         dir.to_path_buf(),
     ];
     candidates
@@ -81,28 +84,41 @@ fn git_repo_recency_ms(dir: &Path) -> Option<i64> {
 }
 
 pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<DetectedLocalRepo> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+
     let mut seen_roots = HashSet::new();
+    #[cfg(unix)]
+    let mut seen_root_inodes = HashSet::new();
     let mut seen_repos = HashSet::new();
     let mut repos = Vec::new();
     let mut visited = 0usize;
 
     for root in roots {
-        if repos.len() >= MAX_LOCAL_REPOS || visited >= MAX_SCAN_ENTRIES {
+        if visited >= MAX_SCAN_ENTRIES {
             break;
         }
-        let is_dir = std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_dir());
-        if !is_dir {
+        let Ok(meta) = std::fs::symlink_metadata(root) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
             continue;
         }
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
         if !seen_roots.insert(canon_root.clone()) {
             continue;
         }
+        #[cfg(unix)]
+        if let Ok(canon_meta) = std::fs::metadata(&canon_root)
+            && !seen_root_inodes.insert((canon_meta.dev(), canon_meta.ino()))
+        {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&canon_root) else {
             continue;
         };
         for entry in entries.flatten() {
-            if repos.len() >= MAX_LOCAL_REPOS || visited >= MAX_SCAN_ENTRIES {
+            if visited >= MAX_SCAN_ENTRIES {
                 break;
             }
             visited += 1;
@@ -136,6 +152,7 @@ pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<Detected
                 .cmp(&b.display_name.to_ascii_lowercase())
         })
     });
+    repos.truncate(MAX_LOCAL_REPOS);
     repos
 }
 

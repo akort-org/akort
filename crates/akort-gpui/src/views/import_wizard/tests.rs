@@ -346,3 +346,78 @@ fn unpreviewed_local_sources_checks_active_status_kind_and_canonical_path() {
         vec![ImportSourceKind::ClaudeCode, ImportSourceKind::T3Code]
     );
 }
+
+#[test]
+fn detect_local_git_repos_scans_past_old_128_cap_and_picks_recent_logs_head() {
+    let root = std::env::temp_dir().join(format!("akort-git-scan-many-{}", uuid::Uuid::now_v7()));
+    let _ = std::fs::remove_dir_all(&root);
+    for i in 0..270 {
+        std::fs::create_dir_all(root.join(format!("repo-{i:03}/.git"))).unwrap();
+    }
+    let newest = root.join("zzz-newest");
+    std::fs::create_dir_all(newest.join(".git/logs")).unwrap();
+    std::fs::write(newest.join(".git/logs/HEAD"), b"commit\n").unwrap();
+
+    let found = detect_local_git_repos_in_roots(std::slice::from_ref(&root));
+    assert_eq!(found.len(), 271);
+    assert!(found.iter().any(|r| r.display_name == "zzz-newest"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn late_arriving_active_workspaces_auto_select_until_user_edits_selection(
+    cx: &mut gpui::TestAppContext,
+) {
+    let now_ms: i64 = 1_800_000_000_000;
+    let first = discover_workspaces_from_parts(
+        &[],
+        |_| vec![],
+        &[DetectedLocalRepo {
+            canonical_path: "/projects/first".to_owned(),
+            display_name: "first".to_owned(),
+            modified_at_ms: Some(now_ms - 60_000),
+        }],
+        &[],
+        now_ms,
+    );
+    let both = discover_workspaces_from_parts(
+        &[],
+        |_| vec![],
+        &[
+            DetectedLocalRepo {
+                canonical_path: "/projects/first".to_owned(),
+                display_name: "first".to_owned(),
+                modified_at_ms: Some(now_ms - 60_000),
+            },
+            DetectedLocalRepo {
+                canonical_path: "/projects/from-t3".to_owned(),
+                display_name: "from-t3".to_owned(),
+                modified_at_ms: Some(now_ms - 30_000),
+            },
+        ],
+        &[],
+        now_ms,
+    );
+    let third = discover_workspaces_from_parts(
+        &[],
+        |_| vec![],
+        &[DetectedLocalRepo {
+            canonical_path: "/projects/after-edit".to_owned(),
+            display_name: "after-edit".to_owned(),
+            modified_at_ms: Some(now_ms - 10_000),
+        }],
+        &[],
+        now_ms,
+    );
+
+    cx.update(|cx| {
+        ensure_selection_initialized(&first, cx);
+        assert!(ui_state(cx).selected_paths.contains("/projects/first"));
+        ensure_selection_initialized(&both, cx);
+        assert!(ui_state(cx).selected_paths.contains("/projects/from-t3"));
+        ui_state(cx).user_edited_selection = true;
+        ensure_selection_initialized(&third, cx);
+        assert!(!ui_state(cx).selected_paths.contains("/projects/after-edit"));
+    });
+}

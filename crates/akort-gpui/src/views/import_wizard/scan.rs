@@ -27,8 +27,13 @@ impl LocalDiscovery {
 }
 
 /// Starts a scan unless one runs or the cached result is current.
+/// Under the test scheduler, never scans the real user's home or `/projects`.
 pub(crate) fn ensure_discovery_scan(cx: &mut Context<DesktopSession>) {
-    ensure_scan_with(LocalDiscovery::detect, cx);
+    if cx.background_executor().is_test() {
+        ensure_scan_with(LocalDiscovery::default, cx);
+    } else {
+        ensure_scan_with(LocalDiscovery::detect, cx);
+    }
 }
 
 pub(super) fn ensure_scan_with(

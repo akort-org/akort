@@ -52,6 +52,17 @@ impl DesktopSession {
         self.run("refresh imports", rpc, cx, |_, _, _| {});
     }
 
+    pub fn refresh_imports_then(
+        &mut self,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let rpc = self.store.refresh_imports();
+        self.run("refresh imports", rpc, cx, move |s, _, cx| {
+            on_done(s, cx);
+        });
+    }
+
     pub fn refresh_import_items(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
         let rpc = self.store.import_items(manifest_ref);
         self.run("refresh import items", rpc, cx, |_, _, _| {});
