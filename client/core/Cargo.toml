@@ -9,3 +9,22 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Test doubles, fixtures and probes for other crates' tests; not part of the public API.
+test-support = []
+
+[dependencies]
+akort-proto.workspace = true
+akort-mesh.workspace = true
+tonic.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+ed25519-dalek.workspace = true

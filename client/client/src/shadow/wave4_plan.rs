@@ -4016,8 +4016,8 @@ impl Shared {
             ]
             .iter()
             .any(|v| v.trim().is_empty())
-                || crate::store::estimate_tab_binding_row_bytes(binding)
-                    > crate::store::MAX_TAB_BINDING_ROW_BYTES
+                || akort_client_core::estimate_tab_binding_row_bytes(binding)
+                    > akort_client_core::MAX_TAB_BINDING_ROW_BYTES
             {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }

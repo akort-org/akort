@@ -65,7 +65,8 @@ pub fn validate_transcript_attachments(attachments: &[v1::Attachment]) -> Result
 }
 
 /// Per-attachment encoded-size cap shared by the raw wire guard and post-decode validation.
-pub(crate) fn check_raw_attachment_len(len: usize) -> Result<(), String> {
+#[doc(hidden)]
+pub fn check_raw_attachment_len(len: usize) -> Result<(), String> {
     if len > MAX_ATTACHMENT_METADATA_BYTES {
         return Err(format!(
             "attachment metadata is {len} bytes; maximum is {MAX_ATTACHMENT_METADATA_BYTES}"
@@ -75,7 +76,8 @@ pub(crate) fn check_raw_attachment_len(len: usize) -> Result<(), String> {
 }
 
 /// Per-item attachment count cap shared by the raw wire guard and post-decode validation.
-pub(crate) fn check_attachment_count(count: usize) -> Result<(), String> {
+#[doc(hidden)]
+pub fn check_attachment_count(count: usize) -> Result<(), String> {
     if count > MAX_ATTACHMENTS_PER_ITEM {
         return Err(format!(
             "transcript item has {count} attachments; maximum is {MAX_ATTACHMENTS_PER_ITEM}"
@@ -85,7 +87,8 @@ pub(crate) fn check_attachment_count(count: usize) -> Result<(), String> {
 }
 
 /// Per-item total encoded attachment cap shared by the raw wire guard and post-decode validation.
-pub(crate) fn check_attachments_total(total: usize) -> Result<(), String> {
+#[doc(hidden)]
+pub fn check_attachments_total(total: usize) -> Result<(), String> {
     if total > MAX_TRANSCRIPT_ATTACHMENTS_BYTES {
         return Err(format!(
             "transcript attachments exceed {MAX_TRANSCRIPT_ATTACHMENTS_BYTES} encoded bytes"

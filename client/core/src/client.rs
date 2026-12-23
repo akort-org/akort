@@ -121,6 +121,8 @@ fn unsupported<T: Send + 'static>(method: &'static str) -> Rpc<T> {
 }
 
 /// Calls `$callback!` with every unary RPC of the `akort.v1` services, grouped by generated client.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! for_each_unary_rpc {
     ($callback:ident) => {
         $callback! {
@@ -322,10 +324,13 @@ macro_rules! for_each_unary_rpc {
         }
     };
 }
-pub(crate) use for_each_unary_rpc;
+#[doc(hidden)]
+pub use for_each_unary_rpc;
 
 /// Like `for_each_unary_rpc!`, for RPCs whose trait method (`$trait_method`) differs from the generated
 /// client method (`$rpc_method`) so it cannot collide with another service's RPC of the same name.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! for_each_extended_unary_rpc {
     ($callback:ident) => {
         $callback! {
@@ -374,7 +379,8 @@ macro_rules! for_each_extended_unary_rpc {
         }
     };
 }
-pub(crate) use for_each_extended_unary_rpc;
+#[doc(hidden)]
+pub use for_each_extended_unary_rpc;
 
 /// The daemon's unary upload cap (`MAX_FETCH_ARTIFACT_BYTES`).
 pub const MAX_UPLOAD_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;

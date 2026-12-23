@@ -91,7 +91,8 @@ impl OriginContext {
 
 /// The Mode 2 addressing a QR carries: the relay to ask, the locator whose `handle` and `k_rdv` find and
 /// unwrap the offer, and the pins the unwrapped offer must repeat. The QR secret feeds only `w`.
-pub(crate) struct QrRendezvous {
+#[doc(hidden)]
+pub struct QrRendezvous {
     pub coordination_url: String,
     pub origin_node_pub: [u8; 32],
     pub handle: String,
@@ -102,7 +103,8 @@ pub(crate) struct QrRendezvous {
 
 /// `None` for a direct-only QR. `coordination_url`, `origin_node_pub` and `locator` travel together
 /// (Mode 2 on) or not at all; a QR with only some of them is malformed and refused.
-pub(crate) fn qr_rendezvous(qr: &v1::PairingQr) -> Result<Option<QrRendezvous>, ClientError> {
+#[doc(hidden)]
+pub fn qr_rendezvous(qr: &v1::PairingQr) -> Result<Option<QrRendezvous>, ClientError> {
     let (Some(url), Some(node), Some(locator)) = (
         qr.coordination_url.as_ref(),
         qr.origin_node_pub.as_ref(),
@@ -167,7 +169,8 @@ impl QrRendezvous {
 }
 
 /// The channel a pairing runs over, which fixes its AAD `path_binding` and `tls_spki_sha256`.
-pub(crate) enum PairingPath {
+#[doc(hidden)]
+pub enum PairingPath {
     /// Pinned or observed TLS: the exporter, and the leaf this client saw.
     Direct(ObservedConnection),
     /// A relay session: the session `path_binding`; the SPKI is the origin-asserted direct one, authenticated by `cB`.
@@ -181,20 +184,23 @@ impl From<ObservedConnection> for PairingPath {
 }
 
 /// A joiner between `PairStart` and the origin's reply.
-pub(crate) struct Joiner {
+#[doc(hidden)]
+pub struct Joiner {
     spake: Spake2,
     /// The pins a scanned QR carries; the origin's context must reproduce them exactly. `None` for typed codes.
     qr_pins: Option<Box<OriginContext>>,
 }
 
 /// A joiner whose `cB` verified and whose `PairFinish` is in flight.
-pub(crate) struct Awaiting {
+#[doc(hidden)]
+pub struct Awaiting {
     keys: PakeKeys,
     origin: OriginContext,
 }
 
 impl Joiner {
-    pub(crate) fn start(input: &PairingInput) -> Result<(Self, v1::PairStartRequest), ClientError> {
+    #[doc(hidden)]
+    pub fn start(input: &PairingInput) -> Result<(Self, v1::PairStartRequest), ClientError> {
         let (offer, qr_pins, secret, salt) = match input {
             PairingInput::Qr(qr) => {
                 qr_rendezvous(qr)?;
@@ -243,7 +249,8 @@ impl Joiner {
 
     /// Rebuilds the AAD from this joiner's own observation of the channel, verifies `cB`, and only then
     /// seals the join message and returns `PairFinish`.
-    pub(crate) fn finish_start(
+    #[doc(hidden)]
+    pub fn finish_start(
         self,
         response: &v1::PairStartResponse,
         path: impl Into<PairingPath>,
@@ -400,7 +407,8 @@ impl Awaiting {
 
 /// Where a Mode 2 joiner finds its offer: a Mode 2 QR, or a typed code whose address is the `https://`
 /// coordination URL. Either way the locator names and unwraps the one rendezvous blob.
-pub(crate) enum Mode2Target {
+#[doc(hidden)]
+pub enum Mode2Target {
     Qr(QrRendezvous),
     Typed {
         coordination_url: String,
@@ -410,7 +418,8 @@ pub(crate) enum Mode2Target {
 }
 
 impl Mode2Target {
-    pub(crate) fn resolve(input: &PairingInput) -> Result<Self, ClientError> {
+    #[doc(hidden)]
+    pub fn resolve(input: &PairingInput) -> Result<Self, ClientError> {
         match input {
             PairingInput::Qr(qr) => qr_rendezvous(qr)?
                 .map(Self::Qr)
@@ -432,7 +441,8 @@ impl Mode2Target {
         }
     }
 
-    pub(crate) fn coordination_url(&self) -> &str {
+    #[doc(hidden)]
+    pub fn coordination_url(&self) -> &str {
         match self {
             Self::Qr(qr) => &qr.coordination_url,
             Self::Typed {
@@ -441,7 +451,8 @@ impl Mode2Target {
         }
     }
 
-    pub(crate) fn handle(&self) -> &str {
+    #[doc(hidden)]
+    pub fn handle(&self) -> &str {
         match self {
             Self::Qr(qr) => &qr.handle,
             Self::Typed { handle, .. } => handle,
@@ -449,7 +460,8 @@ impl Mode2Target {
     }
 
     /// A typed code cannot check the offer; a substituted origin then gets one guess and fails `cB`.
-    pub(crate) fn open_offer(&self, wrapped: &[u8]) -> Result<v1::RendezvousOffer, ClientError> {
+    #[doc(hidden)]
+    pub fn open_offer(&self, wrapped: &[u8]) -> Result<v1::RendezvousOffer, ClientError> {
         match self {
             Self::Qr(qr) => qr.open_offer(wrapped),
             Self::Typed {
@@ -472,16 +484,18 @@ pub struct PendingContext {
 }
 
 /// Sends the sealed `PairFinish` and returns the origin's reply; a retry resends the same bytes.
-pub(crate) type FinishSender =
+#[doc(hidden)]
+pub type FinishSender =
     Box<dyn FnMut(v1::PairFinishRequest) -> crate::Rpc<v1::PairFinishResponse> + Send>;
 
 /// Ends a Mode 2 pairing session: `true` once the result authenticated (ack and close), `false` to abandon it.
-pub(crate) type SessionEnd =
+#[doc(hidden)]
+pub type SessionEnd =
     Box<dyn FnOnce(bool) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
 /// Keeps [`PendingPair::with_relay_session`] uncallable outside the SDK.
 #[doc(hidden)]
-pub(crate) struct RelaySessionEnd(pub(crate) SessionEnd);
+pub struct RelaySessionEnd(pub SessionEnd);
 
 /// A pairing whose `cB` verified but whose `PairFinish` is unsent: the device is not enrolled yet.
 /// [`PendingPair::finish`] enrols it; dropping the value rejects the offer without sending anything.
@@ -514,7 +528,8 @@ impl Drop for PendingPair {
 
 impl PendingPair {
     /// Any route (direct, Mode 2, Shadow) builds one from `Joiner::finish_start` plus its own sender.
-    pub(crate) fn new(
+    #[doc(hidden)]
+    pub fn new(
         (request, awaiting): (v1::PairFinishRequest, Awaiting),
         signer: DeviceSigner,
         send: FinishSender,
@@ -534,7 +549,7 @@ impl PendingPair {
 
     /// Mode 2: the relay `(tunnel_url, origin node key)` this pair ran over and how its session ends.
     #[doc(hidden)]
-    pub(crate) fn with_relay_session(
+    pub fn with_relay_session(
         mut self,
         route: (String, [u8; 32]),
         RelaySessionEnd(end): RelaySessionEnd,
@@ -592,13 +607,15 @@ impl PendingPair {
 }
 
 /// A host-pins record whose signatures verified; `rotation_*` is what `MeshPins` and `RotationPolicy` consume.
-pub(crate) struct VerifiedHostPins {
+#[doc(hidden)]
+pub struct VerifiedHostPins {
     pub rotation_record: Vec<u8>,
     pub rotation_signature: Vec<u8>,
 }
 
 /// The one check for signed `HostPins` (pairing and `GetHostPins`): env, origin key, and both signatures.
-pub(crate) fn verify_host_pins(
+#[doc(hidden)]
+pub fn verify_host_pins(
     pins: &v1::HostPins,
     origin_pub: &[u8; 32],
     env_id: &str,

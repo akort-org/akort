@@ -170,6 +170,7 @@ dependencies = [
 name = "akort-client"
 version = "0.1.0"
 dependencies = [
+ "akort-client-core",
  "akort-daemon",
  "akort-mesh",
  "akort-proto",
@@ -190,7 +191,6 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -207,6 +207,21 @@ dependencies = [
 [[package]]
 name = "akort-client-core"
 version = "0.1.0"
+dependencies = [
+ "akort-mesh",
+ "akort-proto",
+ "ed25519-dalek",
+ "parking_lot",
+ "prost",
+ "prost-types",
+ "rand 0.9.5",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-client-grpc"

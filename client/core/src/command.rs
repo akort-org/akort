@@ -205,7 +205,8 @@ define_commands! {
 
 pub(crate) const MIN_SCHEDULED_TASK_INTERVAL_MS: u64 = 60_000;
 
-pub(crate) fn validate_scheduled_task_trigger(
+#[doc(hidden)]
+pub fn validate_scheduled_task_trigger(
     trigger: Option<&v1::ScheduledTaskTrigger>,
 ) -> Result<(), ClientError> {
     if let Some(v1::ScheduledTaskTrigger {
@@ -260,10 +261,8 @@ pub(crate) fn require_ref_kind(
 
 pub(crate) const IMPORT_SOURCE_PROVIDERS: [&str; 2] = ["claude", "codex"];
 
-pub(crate) fn validate_single_path_component(
-    field: &'static str,
-    value: &str,
-) -> Result<(), ClientError> {
+#[doc(hidden)]
+pub fn validate_single_path_component(field: &'static str, value: &str) -> Result<(), ClientError> {
     if value.is_empty() || value.contains(['/', '\\', '\0']) {
         return Err(ClientError::InvalidArgument(format!(
             "{field} must be a single path component"
@@ -278,7 +277,8 @@ pub(crate) fn validate_single_path_component(
     }
 }
 
-pub(crate) fn validate_import_source_path(
+#[doc(hidden)]
+pub fn validate_import_source_path(
     is_local: bool,
     harness_key: &str,
     raw: &str,

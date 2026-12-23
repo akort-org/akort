@@ -12,9 +12,10 @@ workspace = true
 
 [features]
 # Test doubles for other crates' tests (`ShutdownProbe`); not part of the public API.
-test-support = []
+test-support = ["akort-client-core/test-support"]
 
 [dependencies]
+akort-client-core.workspace = true
 akort-proto.workspace = true
 akort-mesh.workspace = true
 tonic.workspace = true
@@ -29,7 +30,6 @@ parking_lot.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 jiff.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 rand.workspace = true
@@ -49,6 +49,7 @@ rustix.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+akort-client-core = { workspace = true, features = ["test-support"] }
 akort-daemon.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
