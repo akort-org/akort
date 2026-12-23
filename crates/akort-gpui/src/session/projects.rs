@@ -6,6 +6,23 @@ use crate::favicon_cache::FaviconCache;
 use crate::session::{DesktopSession, SettingsPage};
 use crate::v1;
 
+/// The project's own revision after the command, read from the entity the receipt names.
+fn committed_revision(receipt: &v1::Receipt, project_id: &str) -> Option<u64> {
+    let revision = receipt
+        .result
+        .as_ref()
+        .filter(|result| result.kind == "projects" && result.id == project_id)
+        .map(|result| result.revision)
+        .filter(|&revision| revision > 0);
+    if revision.is_none() {
+        tracing::warn!(
+            project_id,
+            "project saved, but the receipt does not name its new revision"
+        );
+    }
+    revision
+}
+
 impl DesktopSession {
     pub fn project_by_id(&self, project_id: &str) -> Option<v1::Project> {
         if self.projects_hydrated {
@@ -77,6 +94,7 @@ impl DesktopSession {
         );
     }
 
+    /// Hands `on_done` the revision the save gave the project, `None` when the host did not name it.
     #[allow(clippy::too_many_arguments)]
     pub fn update_project_settings_with_callback(
         &mut self,
@@ -90,7 +108,7 @@ impl DesktopSession {
         tracked_folders: Vec<v1::TrackedFolder>,
         expected_revision: Option<u64>,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+        on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
     ) {
         let rpc = self.store.update_project(
             &project_id,
@@ -105,11 +123,12 @@ impl DesktopSession {
         );
         self.run_receipt_with_result("update project", rpc, cx, move |session, result, cx| {
             let outcome = match result {
-                Ok(_) => {
+                Ok(receipt) => {
+                    let committed = committed_revision(&receipt, &project_id);
                     cx.default_global::<FaviconCache>().invalidate(&project_id);
                     session.apply_store_snapshot(session.store.snapshot(), cx);
                     session.refresh_projects(cx);
-                    Ok(())
+                    Ok(committed)
                 }
                 Err(err) => Err(err),
             };

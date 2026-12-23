@@ -274,21 +274,17 @@ pub fn build_route_history_rows(
         .filter(|ev| match harness_filter {
             None => true,
             Some(harness) => {
-                ev.from_route
-                    .as_ref()
-                    .is_some_and(|r| r.harness_key == harness)
-                    || ev
-                        .to_route
-                        .as_ref()
-                        .is_some_and(|r| r.harness_key == harness)
+                let own = |key: &str| providers::same_provider(key, harness);
+                ev.from_route.as_ref().is_some_and(|r| own(&r.harness_key))
+                    || ev.to_route.as_ref().is_some_and(|r| own(&r.harness_key))
                     || snapshot
                         .accounts
                         .get(&ev.from_account_key)
-                        .is_some_and(|a| a.harness_key == harness)
+                        .is_some_and(|a| own(&a.harness_key))
                     || snapshot
                         .accounts
                         .get(&ev.to_account_key)
-                        .is_some_and(|a| a.harness_key == harness)
+                        .is_some_and(|a| own(&a.harness_key))
             }
         })
         .collect();

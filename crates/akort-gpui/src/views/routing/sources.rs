@@ -245,7 +245,7 @@ fn render_source(
         .gap(px(12.0))
         .pl(px(51.0))
         .child(quotas)
-        .child(render_source_actions(source, can_up, can_down, cx));
+        .child(render_source_actions(session, source, can_up, can_down, cx));
 
     let drop_target = source_id.clone();
     let drop_harness = source.harness_key.clone();
@@ -271,6 +271,7 @@ fn render_source(
 }
 
 fn render_source_actions(
+    session: &DesktopSession,
     source: &UnifiedAccountRow,
     can_up: bool,
     can_down: bool,
@@ -289,9 +290,13 @@ fn render_source_actions(
             })),
         );
     }
-    if let Some(account_id) = source.account_id.clone() {
+    let account = source
+        .account_id
+        .as_ref()
+        .and_then(|id| Some((id, session.snapshot.accounts.get(id)?)));
+    if let Some((account_id, account)) = account {
+        let (harness, account_id) = (account.harness_key.clone(), account_id.clone());
         use v1::AccountLifecycleStatus as Status;
-        let harness = source.harness_key.clone();
         let (next, label) = if source.account_status == Some(Status::AccountStatusDraining) {
             (Status::AccountStatusActive, "Resume")
         } else {

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use akort_client::ScenarioInput;
 use akort_client::shadow::atlas::{
-    ACCOUNT_CODEX_STUDIO, ACCOUNT_CODEX_TEAM, ACCOUNT_NORTH, AGENT_MAP_VIEW,
+    ACCOUNT_CODEX_STUDIO, ACCOUNT_CODEX_TEAM, ACCOUNT_NORTH, ACCOUNT_STUDIO_GPU, AGENT_MAP_VIEW,
+    HARNESS_LOCAL_V1,
 };
 use akort_gpui::session::{SettingsAnchor, SettingsPage};
 use akort_gpui::v1::{self, AccountLifecycleStatus as Status};
@@ -373,6 +374,83 @@ fn a_sign_in_stops_and_resumes_the_account_it_belongs_to(cx: &mut TestAppContext
         s.accounts[ACCOUNT_CODEX_TEAM].status == Some(Status::AccountStatusDraining as i32)
     });
     assert_eq!(page.status(ACCOUNT_NORTH), north);
+}
+
+#[gpui::test]
+fn a_local_sign_in_stops_and_resumes_its_account(cx: &mut TestAppContext) {
+    let _serial = PAGE_STATE.lock();
+    let mut page = Page::open(cx);
+    page.visit(HARNESS_LOCAL_V1, Some(SettingsAnchor::SignInOrder));
+    for next in [Status::AccountStatusDraining, Status::AccountStatusActive] {
+        // The host spells the provider "local_v1" on sign-ins and "local-v1" on accounts.
+        page.overlay(|s| {
+            Arc::make_mut(&mut s.account_sources).insert(
+                ACCOUNT_STUDIO_GPU.to_owned(),
+                v1::AccountSource {
+                    harness_key: "local_v1".to_owned(),
+                    kind: Some(v1::AccountSourceKind::Custom as i32),
+                    home_path: None,
+                    base_url: Some("http://127.0.0.1:8000/v1".to_owned()),
+                    ..local_source(ACCOUNT_STUDIO_GPU)
+                },
+            );
+        });
+        page.click(format!("source-drain-{ACCOUNT_STUDIO_GPU}"));
+        page.settle("the local account changes", |s| {
+            s.accounts[ACCOUNT_STUDIO_GPU].status == Some(next as i32)
+        });
+    }
+    assert_eq!(page.sent("set_account_status"), 2);
+}
+
+#[gpui::test]
+fn local_handoffs_are_listed(cx: &mut TestAppContext) {
+    let _serial = PAGE_STATE.lock();
+    let mut page = Page::open(cx);
+    let route = |harness: &str| {
+        Some(v1::RouteTarget {
+            harness_key: harness.to_owned(),
+            ..Default::default()
+        })
+    };
+    let blank = v1::RouteEvent::default();
+    let events = [
+        v1::RouteEvent {
+            from_route: route(HARNESS_LOCAL_V1),
+            ..blank.clone()
+        },
+        v1::RouteEvent {
+            to_route: route(HARNESS_LOCAL_V1),
+            ..blank.clone()
+        },
+        v1::RouteEvent {
+            from_account_key: ACCOUNT_STUDIO_GPU.to_owned(),
+            ..blank.clone()
+        },
+        v1::RouteEvent {
+            to_account_key: ACCOUNT_STUDIO_GPU.to_owned(),
+            ..blank
+        },
+    ];
+    page.overlay(|s| {
+        s.route_events = Arc::new(
+            (0..)
+                .zip(events)
+                .map(|(n, event)| {
+                    let id = format!("local-{n}");
+                    let r#ref = source_ref(&id);
+                    (id, v1::RouteEvent { r#ref, ..event })
+                })
+                .collect(),
+        );
+    });
+    let handoffs = SettingsAnchor::Section("handoffs");
+    page.visit(HARNESS_LOCAL_V1, Some(handoffs.clone()));
+    for (row, event) in (0..4).rev().enumerate() {
+        assert!(page.has(format!("pools-handoff-local-{event}-{row}")));
+    }
+    page.visit("codex", Some(handoffs));
+    assert!(!page.has("pools-handoff-local-3-0"), "not Codex handoffs");
 }
 
 #[gpui::test]

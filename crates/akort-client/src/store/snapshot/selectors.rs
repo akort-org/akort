@@ -15,6 +15,14 @@ fn is_7d_window(key: &str) -> bool {
         .any(|k| key.eq_ignore_ascii_case(k))
 }
 
+/// The spelling sign-in sources use for a provider; the registry and accounts call the local one "local-v1".
+pub fn account_provider(harness_key: &str) -> &str {
+    match harness_key {
+        "local-v1" => "local_v1",
+        other => other,
+    }
+}
+
 impl StoreSnapshot {
     pub fn account_sources_for_harness(&self, harness_key: &str) -> Vec<&v1::AccountSource> {
         let mut sources: Vec<&v1::AccountSource> = self
@@ -30,7 +38,7 @@ impl StoreSnapshot {
         sources
     }
 
-    /// Joins the runtime account by exact source id or `{harness}:{upstream}` key, of the same harness only.
+    /// Joins the runtime account by exact source id or `{harness}:{upstream}` key, of the same provider only.
     pub fn account_source_status(&self, source_id: &str) -> Option<AccountSourceStatus<'_>> {
         let source = self.account_sources.get(source_id)?;
         let source_key = rid(&source.r#ref);
@@ -41,9 +49,9 @@ impl StoreSnapshot {
             .into_iter()
             .flatten()
             .find_map(|key| {
-                self.accounts
-                    .get_key_value(key)
-                    .filter(|(_, account)| account.harness_key == source.harness_key)
+                self.accounts.get_key_value(key).filter(|(_, account)| {
+                    account_provider(&account.harness_key) == account_provider(&source.harness_key)
+                })
             })
             .map_or((source_id, None), |(key, account)| {
                 (key.as_str(), Some(account))

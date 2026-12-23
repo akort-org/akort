@@ -50,7 +50,7 @@ pub use store::{
     MAX_TAB_BINDING_ROW_BYTES, MAX_TAB_BINDINGS, MAX_THREAD_READ_GRANT_ROW_BYTES,
     MAX_THREAD_READ_GRANTS, MAX_UPDATE_STATUS_ROW_BYTES, NeedsYouKind, NeedsYouSource, PagedList,
     PendingCommand, PendingPhase, PendingPreview, QueueEdit, QueueEntry, RecoveryBanner,
-    RequestRows, SendOptions, StoreIndexes, StoreSnapshot, ThreadPin,
+    RequestRows, SendOptions, StoreIndexes, StoreSnapshot, ThreadPin, account_provider,
     estimate_account_source_row_bytes, estimate_design_artifact_row_bytes,
     estimate_design_gate_row_bytes, estimate_import_item_row_bytes,
     estimate_import_manifest_row_bytes, estimate_model_approval_policy_row_bytes,

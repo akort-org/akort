@@ -177,6 +177,27 @@ fn account_source_status_joins_account_cooldown_and_quota_windows() {
 }
 
 #[test]
+fn account_source_status_joins_the_local_provider_under_both_spellings() {
+    let mut view = StoreSnapshot::default();
+    view.apply_account_source(v1::AccountSource {
+        harness_key: "local_v1".into(),
+        ..account_source("gpu", 1, 0)
+    })
+    .unwrap();
+    for (revision, harness, joins) in [(1, "codex", false), (2, "local-v1", true)] {
+        view.apply_change(Change::Account(v1::Account {
+            r#ref: reference("account", "gpu", revision),
+            harness_key: harness.into(),
+            status: Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32),
+            ..Default::default()
+        }));
+        let status = view.account_source_status("gpu").unwrap();
+        assert_eq!(status.account.is_some(), joins, "{harness}");
+        assert_eq!(status.in_cooldown, joins.then_some(true), "{harness}");
+    }
+}
+
+#[test]
 fn needs_you_selectors_split_model_and_browser_approvals() {
     let mut view = StoreSnapshot::default();
     view.try_apply_change(Change::OwnerRequest(model_request("m")))

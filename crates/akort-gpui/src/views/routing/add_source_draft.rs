@@ -16,12 +16,7 @@ pub struct AddSourceDraft {
 }
 
 pub(super) fn normalize_account_harness(harness_key: &str) -> String {
-    let trimmed = harness_key.trim();
-    if trimmed == HARNESS_LOCAL_V1 {
-        "local_v1".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    akort_client::account_provider(harness_key.trim()).to_owned()
 }
 
 fn single_path_component(value: &str) -> bool {

@@ -91,6 +91,14 @@ impl ProjectSettingsDraft {
 struct ProjectEntry {
     draft: ProjectSettingsDraft,
     pending_save: Option<u64>,
+    /// True while the snapshot is still older than our last save.
+    awaiting_snapshot: bool,
+}
+
+impl ProjectEntry {
+    fn is_behind(&self, stored_revision: u64) -> bool {
+        self.awaiting_snapshot && stored_revision < self.draft.last_seen_revision
+    }
 }
 
 #[derive(Default)]
@@ -184,7 +192,7 @@ fn stored_project(
     (session.project_name(project_id), revision, project)
 }
 
-/// Replaces the project's draft with what the host stores.
+/// Replaces the project's draft with what the host stores: our last save while the snapshot is older.
 pub(super) fn load(session: &DesktopSession, project_id: &str, cx: &mut App) {
     let (name, revision, project) = stored_project(session, project_id);
     let entry = drafts(session.entity_id, cx)
@@ -192,6 +200,24 @@ pub(super) fn load(session: &DesktopSession, project_id: &str, cx: &mut App) {
         .entry(project_id.to_owned())
         .or_default();
     entry.pending_save = None;
+    if entry.is_behind(revision) {
+        let (saved, revision) = (entry.draft.baseline.clone(), entry.draft.base_revision);
+        let settings = v1::ProjectSettings {
+            icon: saved.icon,
+            favicon_path: saved.favicon_path,
+            archived: saved.archived,
+            tracked_folders: saved.tracked_folders,
+        };
+        hydrate_draft(
+            &mut entry.draft,
+            project_id,
+            &saved.name,
+            revision,
+            Some(&settings),
+        );
+        return;
+    }
+    entry.awaiting_snapshot = false;
     hydrate_draft(
         &mut entry.draft,
         project_id,
@@ -208,13 +234,20 @@ pub(super) fn show(session: &DesktopSession, project_id: &str, cx: &mut App) -> 
     let switched = own.shown.as_deref() != Some(project_id);
     if switched {
         own.shown = Some(project_id.to_owned());
-        own.projects
-            .retain(|id, entry| id == project_id || entry.draft.saving || entry.draft.is_unsaved());
+        own.projects.retain(|id, entry| {
+            id == project_id
+                || entry.draft.saving
+                || entry.awaiting_snapshot
+                || entry.draft.is_unsaved()
+        });
     }
     let reload = match own.projects.get_mut(project_id) {
         None => true,
-        Some(ProjectEntry { draft, .. }) => {
-            let moved = draft.last_seen_revision != revision && !draft.saving;
+        Some(entry) if entry.draft.saving || entry.is_behind(revision) => false,
+        Some(entry) => {
+            let caught_up = std::mem::take(&mut entry.awaiting_snapshot);
+            let draft = &mut entry.draft;
+            let moved = draft.last_seen_revision != revision;
             if moved && draft.is_unsaved() {
                 draft.last_seen_revision = revision;
                 draft.stale_remote_notice = Some(
@@ -222,7 +255,7 @@ pub(super) fn show(session: &DesktopSession, project_id: &str, cx: &mut App) -> 
                         .to_owned(),
                 );
             }
-            moved && !draft.is_unsaved()
+            (moved || caught_up) && !draft.is_unsaved()
         }
     };
     if reload {
@@ -331,7 +364,7 @@ fn apply_save_receipt(
     session: &DesktopSession,
     project_id: &str,
     attempt: u64,
-    result: Result<(), String>,
+    result: Result<Option<u64>, String>,
     cx: &mut Context<DesktopSession>,
 ) {
     let (_, revision, _) = stored_project(session, project_id);
@@ -347,7 +380,7 @@ fn apply_save_receipt(
     let draft = &mut entry.draft;
     draft.saving = false;
     match result {
-        Ok(()) if revision > draft.base_revision => {
+        Ok(committed) if revision >= committed.unwrap_or(draft.base_revision + 1) => {
             // A folder still being typed was not part of the save.
             let typed = (draft.new_folder_name.clone(), draft.new_folder_path.clone());
             load(session, project_id, cx);
@@ -358,7 +391,12 @@ fn apply_save_receipt(
                 super::inputs::fill(session.entity_id, cx);
             }
         }
-        Ok(()) => {
+        Ok(committed) => {
+            if let Some(committed) = committed {
+                draft.base_revision = committed;
+                draft.last_seen_revision = committed;
+                entry.awaiting_snapshot = true;
+            }
             draft.error = None;
             draft.stale_remote_notice = None;
             draft.baseline = ProjectSettingsBaseline {

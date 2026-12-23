@@ -6,3 +6,5 @@ mod replace;
 mod scoped;
 mod selectors;
 mod transcript;
+
+pub use selectors::account_provider;

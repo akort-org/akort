@@ -43,6 +43,7 @@ pub use hot_tail::ThreadPin;
 pub use limits::*;
 pub use request_rows::RequestRows;
 pub use row_bytes::*;
+pub use snapshot::account_provider;
 pub use types::*;
 
 use cursor_flush::CursorLedger;
