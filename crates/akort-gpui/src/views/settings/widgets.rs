@@ -75,26 +75,7 @@ pub(in crate::views) fn title_block(
         }))
 }
 
-pub(in crate::views) fn value_row(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    bump: f32,
-) -> Div {
-    row()
-        .justify_between()
-        .gap(px(16.0))
-        .min_h(px(40.0))
-        .px(px(16.0))
-        .py(px(8.0))
-        .child(components::text(theme::size::CHROME + bump, theme::MUTED, label).flex_none())
-        .child(
-            components::text(theme::size::CHROME + bump, theme::BODY, value)
-                .min_w_0()
-                .truncate(),
-        )
-}
-
-/// As [`value_row`], for ids, paths and SHAs.
+/// A label and its value, for ids, paths and SHAs.
 pub(in crate::views) fn code_row(
     label: impl Into<SharedString>,
     value: impl Into<SharedString>,
@@ -277,51 +258,4 @@ pub(in crate::views) fn disclosure(
         );
     }
     wrap
-}
-
-/// Bar above a card's rows: title, quiet count or note, actions.
-pub(in crate::views) fn card_header(
-    title: impl Into<SharedString>,
-    note: Option<SharedString>,
-    bump: f32,
-) -> Div {
-    row()
-        .justify_between()
-        .gap(px(12.0))
-        .min_h(px(44.0))
-        .px(px(16.0))
-        .py(px(8.0))
-        .rounded_t(px(theme::radius::CARD - 1.0))
-        .bg(theme::RAISED)
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            row()
-                .flex_1()
-                .gap(px(8.0))
-                .child(components::title(theme::size::NODE_TITLE + bump, title).flex_none())
-                .children(note.map(|text| {
-                    components::metadata(theme::size::CHROME_SMALL + bump, text)
-                        .min_w_0()
-                        .truncate()
-                })),
-        )
-}
-
-/// Selectable list row; append its content.
-pub(in crate::views) fn list_row(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
-    let base = row()
-        .id(id)
-        .flex_none()
-        .gap(px(8.0))
-        .min_h(px(36.0))
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(theme::radius::BTN))
-        .cursor_pointer();
-    if active {
-        base.bg(theme::SURFACE_ACTIVE)
-    } else {
-        base.hover(|s| s.bg(theme::RAISED))
-    }
 }

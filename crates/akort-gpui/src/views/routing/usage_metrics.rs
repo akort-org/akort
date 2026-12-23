@@ -43,8 +43,11 @@ fn format_spend_metric(eff: &DelegationEfficiency, scope_sub: &str) -> (String, 
     if let Some(partial) = partial_pricing_label(eff) {
         return ("—".to_owned(), partial);
     }
+    if !eff.has_cost_data {
+        return ("—".to_owned(), "No priced usage yet".to_owned());
+    }
     (
-        format_optional_cost_micros(eff.has_cost_data, eff.actual_cost_micros),
+        format_cost_micros(eff.actual_cost_micros),
         scope_sub.to_owned(),
     )
 }
@@ -62,9 +65,9 @@ fn format_savings_metric(eff: &DelegationEfficiency) -> (String, String) {
         "—".to_owned()
     };
     let sub = if eff.input_token_savings_pct > 0 {
-        format!("~{}% fewer input (est.)", eff.input_token_savings_pct)
+        format!("~{}% fewer input tokens", eff.input_token_savings_pct)
     } else {
-        "Counterfactual baseline".to_owned()
+        "Nothing to compare yet".to_owned()
     };
     (value, sub)
 }
@@ -129,113 +132,65 @@ pub(super) const fn usage_scope_label(scope: UsageScope) -> &'static str {
     }
 }
 
-pub(super) fn resolve_selected_account_key(
-    snapshot: &StoreSnapshot,
-    selected_harness: &str,
-    selected_account: Option<&str>,
-) -> Option<String> {
-    if let Some(id) = selected_account
-        && let Some(acct) = snapshot.accounts.get(id)
-        && (selected_harness.is_empty() || acct.harness_key == selected_harness)
-    {
-        return Some(id.to_owned());
-    }
-    let mut matching: Vec<(&String, &v1::Account)> = snapshot
-        .accounts
-        .iter()
-        .filter(|(_, a)| selected_harness.is_empty() || a.harness_key == selected_harness)
-        .collect();
-    matching.sort_by(|(_, a), (_, b)| {
-        let rank = |label: &str| match label {
-            "North" => 0,
-            "Team" => 1,
-            "Studio" => 2,
-            _ => 3,
-        };
-        rank(&a.label)
-            .cmp(&rank(&b.label))
-            .then_with(|| a.label.cmp(&b.label))
-    });
-    matching.first().map(|(id, _)| (*id).clone())
-}
-
+/// Usage of one agent, account or provider; an empty key measures nothing, never everything.
 pub(super) fn scoped_delegation_efficiency(
     snapshot: &StoreSnapshot,
     scope: UsageScope,
-    active_agent_id: Option<&str>,
-    selected_account_key: Option<&str>,
-    selected_harness: &str,
+    key: &str,
 ) -> DelegationEfficiency {
+    if key.is_empty() {
+        return DelegationEfficiency::default();
+    }
     match scope {
-        UsageScope::Thread => match active_agent_id.filter(|id| !id.is_empty()) {
-            Some(agent_id) => {
-                snapshot.delegation_efficiency_scoped(None, Some(agent_id), None, None)
-            }
-            None => DelegationEfficiency::default(),
-        },
+        UsageScope::Thread => snapshot.delegation_efficiency_scoped(None, Some(key), None, None),
+        UsageScope::Account => snapshot.delegation_efficiency_scoped(None, None, Some(key), None),
+        UsageScope::Provider => snapshot.delegation_efficiency_scoped(None, None, None, Some(key)),
         // The Tree page renders the ROI cards instead, so it never pays for the usage scan.
         UsageScope::Tree => DelegationEfficiency::default(),
-        UsageScope::Account => match selected_account_key {
-            Some(account_key) => {
-                snapshot.delegation_efficiency_scoped(None, None, Some(account_key), None)
-            }
-            None => DelegationEfficiency::default(),
-        },
-        UsageScope::Provider if selected_harness.is_empty() => DelegationEfficiency::default(),
-        UsageScope::Provider => {
-            snapshot.delegation_efficiency_scoped(None, None, None, Some(selected_harness))
-        }
+    }
+}
+
+/// What a tile says while it has no number: nothing was used, or older pages are still on their way.
+fn no_usage_note(eff: &DelegationEfficiency) -> String {
+    if eff.usage_pages_complete {
+        "No usage recorded yet".to_owned()
+    } else {
+        "Still loading usage".to_owned()
     }
 }
 
 pub(super) fn scoped_usage_metrics(eff: &DelegationEfficiency, scope_sub: &str) -> [RoiCard; 4] {
-    let total_tokens = eff.actual_total_tokens;
-    let cached_pct = if total_tokens > 0 {
-        (eff.actual_cached_tokens as f32 / total_tokens as f32).clamp(0.0, 1.0) * 100.0
+    let total = eff.actual_total_tokens;
+    let (spend, spend_sub) = format_spend_metric(eff, scope_sub);
+    let (saved, saved_sub) = format_savings_metric(eff);
+    let (tokens, tokens_sub, cached, cached_sub) = if total == 0 {
+        let note = no_usage_note(eff);
+        ("—".to_owned(), note.clone(), "—".to_owned(), note)
     } else {
-        0.0
-    }
-    .round() as u32;
-    let (spend_val, spend_sub) = format_spend_metric(eff, scope_sub);
-    let (savings_val, savings_sub) = format_savings_metric(eff);
+        let share = (eff.actual_cached_tokens as f64 * 100.0 / total as f64).round();
+        let noun = if eff.active_agent_count == 1 {
+            "agent"
+        } else {
+            "agents"
+        };
+        (
+            format!("{} total", format_tokens(total)),
+            format!("{} {noun}", eff.active_agent_count),
+            format!("{share}% cached"),
+            format!("{} tokens", format_tokens(eff.actual_cached_tokens)),
+        )
+    };
     [
-        RoiCard {
-            label: "Tokens",
-            value: if total_tokens > 0 {
-                format!("{} total", format_tokens(total_tokens))
-            } else {
-                "0 total".to_owned()
-            },
-            sub: vec![format!(
-                "{} {}",
-                eff.active_agent_count,
-                if eff.active_agent_count == 1 {
-                    "agent"
-                } else {
-                    "agents"
-                }
-            )],
-        },
-        RoiCard {
-            label: "Prompt cache",
-            value: if total_tokens > 0 {
-                format!("{cached_pct}% cached")
-            } else {
-                "—".to_owned()
-            },
-            sub: vec![format_tokens(eff.actual_cached_tokens)],
-        },
-        RoiCard {
-            label: "Spend",
-            value: spend_val,
-            sub: vec![spend_sub],
-        },
-        RoiCard {
-            label: "Saved by delegating (estimate)",
-            value: savings_val,
-            sub: vec![savings_sub],
-        },
+        ("Tokens", tokens, tokens_sub),
+        ("Prompt cache", cached, cached_sub),
+        ("Spend", spend, spend_sub),
+        ("Saved by delegating (estimate)", saved, saved_sub),
     ]
+    .map(|(label, value, sub)| RoiCard {
+        label,
+        value,
+        sub: vec![sub],
+    })
 }
 
 #[cfg(test)]

@@ -56,31 +56,23 @@ fn register_only(h: &mut Harness, rows: &[(&str, v1::HarnessConnection)]) {
 }
 
 #[test]
-fn one_resolver_picks_the_selection_then_connected_then_supported() {
+fn an_account_form_is_offered_only_where_the_host_takes_accounts() {
     use v1::HarnessConnection::{Available, Connected, Disabled};
-    let resolve = |rows: &[(&str, v1::HarnessConnection)], selected: &str| {
-        account_setup::resolve_account_target(&registry(rows), selected)
-            .map(|target| (target.harness, target.binding.map(|b| b.provider)))
-    };
     let mixed = [
         ("cursor", Available),
         ("claude", Available),
         ("grok", Connected),
+        ("local-v1", Available),
     ];
-    assert_eq!(resolve(&mixed, "gone"), Some(("grok".to_owned(), None)));
-    assert_eq!(
-        resolve(&mixed, "claude"),
-        Some(("claude".to_owned(), Some("claude")))
-    );
-    assert_eq!(
-        resolve(&mixed[..2], "gone"),
-        Some(("claude".to_owned(), Some("claude")))
-    );
-    assert_eq!(resolve(&mixed[..1], "gone"), None);
-    assert_eq!(
-        resolve(&[("local-v1", Available)], "gone"),
-        Some(("local-v1".to_owned(), Some("local_v1")))
-    );
+    let bound = |key: &str| {
+        let target = account_setup::AccountTarget::of(&registry(&mixed), key);
+        assert_eq!(target.harness, key, "the target is never swapped");
+        target.binding.map(|binding| binding.provider)
+    };
+    assert_eq!(bound("grok"), None);
+    assert_eq!(bound("cursor"), None);
+    assert_eq!(bound("claude"), Some("claude"));
+    assert_eq!(bound("local-v1"), Some("local_v1"));
     let providers = |rows: &[(&str, v1::HarnessConnection)]| {
         account_setup::setup_choices(&registry(rows))
             .into_iter()
@@ -88,7 +80,7 @@ fn one_resolver_picks_the_selection_then_connected_then_supported() {
             .collect::<Vec<_>>()
     };
     assert_eq!(providers(&[]), akort_proto::ACCOUNT_PROVIDERS);
-    assert_eq!(providers(&mixed), ["claude"]);
+    assert_eq!(providers(&mixed), ["claude", "local_v1"]);
     assert!(!providers(&[("claude", Disabled)]).contains(&"claude"));
 }
 
@@ -110,31 +102,25 @@ fn live_users_see_no_controls_that_only_change_the_page(cx: &mut TestAppContext)
 #[gpui::test]
 fn agent_usage_names_its_agent_or_says_none_is_selected(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
-    ui_state().lock().usage_scope = UsageScope::Thread;
     let mut h = Harness::open(cx, true);
     h.session.update(&mut h.vcx, |s, cx| {
+        usage_subject::pick_scope(s, UsageScope::Thread, cx);
         s.open_management(Some(ManagementView::Usage), cx);
     });
     h.vcx.run_until_parked();
     assert!(!h.shows("usage-agent-empty"));
     h.session.read_with(&h.vcx, |s, _| {
-        let (id, title) = usage::measured_agent(s).expect("coordinator is measured");
+        let (id, title) = usage_subject::measured_agent(s).expect("coordinator is measured");
         assert_eq!(s.coordinator_agent_id(), Some(id.clone()));
         assert_eq!(s.snapshot.agents[&id].title, title);
         assert!(!s.snapshot.usage_samples.is_empty());
-        for nobody in [None, Some("")] {
+        for scope in [UsageScope::Thread, UsageScope::Provider] {
             assert_eq!(
-                scoped_delegation_efficiency(&s.snapshot, UsageScope::Thread, nobody, None, "")
-                    .actual_total_tokens,
+                scoped_delegation_efficiency(&s.snapshot, scope, "").actual_total_tokens,
                 0,
                 "no agent never means the whole workspace"
             );
         }
-        assert_eq!(
-            scoped_delegation_efficiency(&s.snapshot, UsageScope::Provider, None, None, "")
-                .actual_total_tokens,
-            0
-        );
     });
 
     h.session.update(&mut h.vcx, |s, cx| {

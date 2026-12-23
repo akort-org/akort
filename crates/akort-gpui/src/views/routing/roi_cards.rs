@@ -4,7 +4,7 @@ use super::*;
 
 const ROI_NO_DATA: &str = "—";
 const ROI_MIN_STRATUM_N: u64 = 10;
-pub(super) const ROI_COUNTERFACTUAL_NOTE: &str = "Estimates only. They assume no rework after compaction and show — until per-call usage is recorded.";
+pub(super) const ROI_COUNTERFACTUAL_NOTE: &str = "Estimates only. They assume no rework after compaction and stay empty until per-call usage is recorded.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RoiCard {
@@ -41,6 +41,11 @@ fn format_positive_cost_or_dash(micros: i64) -> String {
         .ok()
         .filter(|m| *m > 0)
         .map_or_else(|| ROI_NO_DATA.to_owned(), format_cost_micros)
+}
+
+/// Without a caught problem or any spend on specs, nothing was measured, which is not the same as zero.
+fn specs_measured(s: &v1::MissionRoiSummary) -> bool {
+    s.spec_catches > 0 || s.spec_spend_micros > 0
 }
 
 pub(super) fn roi_cards(
@@ -93,21 +98,23 @@ pub(super) fn roi_cards(
 
     let spend = match summary.filter(|s| s.observed_cost_micros > 0) {
         Some(s) => {
-            let workers = s
-                .observed_cost_micros
-                .saturating_sub(s.coordinator_cost_micros);
-            RoiCard {
-                label: "Spend",
-                value: format_cost_micros(s.observed_cost_micros),
-                sub: [format!(
+            let split = if s.coordinator_cost_micros == 0 {
+                "Coordinator share not reported".to_owned()
+            } else {
+                format!(
                     "Coordinator {} ({}), agents {}",
                     format_cost_micros(s.coordinator_cost_micros),
                     format_pct(s.coordinator_cost_micros, s.observed_cost_micros),
-                    format_cost_micros(workers)
-                )]
-                .into_iter()
-                .chain(partial_note)
-                .collect(),
+                    format_cost_micros(
+                        s.observed_cost_micros
+                            .saturating_sub(s.coordinator_cost_micros)
+                    )
+                )
+            };
+            RoiCard {
+                label: "Spend",
+                value: format_cost_micros(s.observed_cost_micros),
+                sub: [split].into_iter().chain(partial_note).collect(),
             }
         }
         None => RoiCard {
@@ -188,11 +195,15 @@ pub(super) fn roi_cards(
                 .flatten()
                 .collect();
             if sub.is_empty() {
-                sub.push("No estimates for this thread yet".to_owned());
+                sub.push("No reviews or specs measured yet".to_owned());
             }
             RoiCard {
                 label: "Context and specs",
-                value: format!("{} {catches}{spend}", s.spec_catches),
+                value: if specs_measured(s) {
+                    format!("{} {catches}{spend}", s.spec_catches)
+                } else {
+                    ROI_NO_DATA.to_owned()
+                },
                 sub,
             }
         }
@@ -250,19 +261,27 @@ pub(super) fn roi_drawer(summary: Option<&v1::MissionRoiSummary>) -> RoiDrawer {
         Some(s) => {
             guardrails.push((
                 "Problems caught in specs".to_owned(),
-                format!(
-                    "{} · {} spec spend",
-                    s.spec_catches,
-                    format_cost_micros(s.spec_spend_micros)
-                ),
+                if specs_measured(s) {
+                    format!(
+                        "{} · {} spec spend",
+                        s.spec_catches,
+                        format_cost_micros(s.spec_spend_micros)
+                    )
+                } else {
+                    ROI_NO_DATA.to_owned()
+                },
             ));
             guardrails.push((
                 "Median fix-round cost".to_owned(),
-                format!(
-                    "{} (n={})",
-                    s.repo_median_fix_round_micros
-                        .map_or_else(|| ROI_NO_DATA.to_owned(), format_cost_micros),
-                    s.repo_fix_round_sample_count
+                s.repo_median_fix_round_micros.map_or_else(
+                    || ROI_NO_DATA.to_owned(),
+                    |median| {
+                        format!(
+                            "{} (n={})",
+                            format_cost_micros(median),
+                            s.repo_fix_round_sample_count
+                        )
+                    },
                 ),
             ));
             guardrails.push((

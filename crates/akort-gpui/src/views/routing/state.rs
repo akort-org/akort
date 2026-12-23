@@ -11,9 +11,12 @@ pub(super) enum MatrixFilter {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum UsageScope {
+    /// The open agent.
     Thread,
+    /// The whole thread.
+    #[default]
     Tree,
     Account,
     Provider,
@@ -27,7 +30,6 @@ pub(super) enum PoolsSubTab {
 
 pub(super) struct RoutingUiState {
     pub(super) selected_harness: String,
-    pub(super) selected_account: Option<String>,
     pub(super) pools_sub_tab: PoolsSubTab,
     pub(super) pools_show_all_pins: bool,
     pub(super) expanded_account_actions: Option<String>,
@@ -40,7 +42,6 @@ pub(super) struct RoutingUiState {
     pub(super) capabilities_unread: HashSet<String>,
     pub(super) capabilities_fetched_rev: Option<u64>,
     pub(super) selected_cell: (String, usize),
-    pub(super) usage_scope: UsageScope,
     pub(super) roi_fetch: Option<RoiFetch>,
     pub(super) roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
     pub(super) usage_breakdown_cache: Option<(String, RoiFingerprint, UsageBreakdown)>,
@@ -54,7 +55,6 @@ impl Default for RoutingUiState {
     fn default() -> Self {
         Self {
             selected_harness: HARNESS_CODEX.to_owned(),
-            selected_account: None,
             pools_sub_tab: PoolsSubTab::PinnedSubagents,
             pools_show_all_pins: false,
             expanded_account_actions: None,
@@ -66,7 +66,6 @@ impl Default for RoutingUiState {
             capabilities_unread: HashSet::new(),
             capabilities_fetched_rev: None,
             selected_cell: (HARNESS_CLAUDE.to_owned(), 8),
-            usage_scope: UsageScope::Tree,
             roi_fetch: None,
             roi_fingerprint_cache: None,
             usage_breakdown_cache: None,

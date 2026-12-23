@@ -25,7 +25,7 @@ impl DesktopSession {
             recovery_drawer_open: self.recovery_drawer_open,
             queue_editor_open: self.queue_editor_open && thread_visible,
             drawer_open: self.drawer_open,
-            settings_menu_open: self.settings_open && self.settings_menu.is_some(),
+            settings_menu_open: self.full_page_open() && self.settings_menu.is_some(),
             settings_open: self.settings_open,
             management_open: self.active_management.is_some(),
             inline_agent_open: self.inline_agent.is_some() && thread_visible,

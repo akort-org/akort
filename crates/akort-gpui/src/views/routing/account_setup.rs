@@ -84,35 +84,6 @@ impl ProviderBinding {
     }
 }
 
-/// The selected provider, else the first one in use, else the first registered one that takes accounts.
-pub(super) fn resolve_account_target(
-    snapshot: &StoreSnapshot,
-    selected: &str,
-) -> Option<AccountTarget> {
-    let known = snapshot.harnesses.contains_key(selected)
-        || snapshot
-            .accounts
-            .values()
-            .any(|a| a.harness_key == selected);
-    let harness = if known {
-        selected.to_owned()
-    } else {
-        let groups = providers::provider_groups(snapshot);
-        groups
-            .connected
-            .into_iter()
-            .chain(
-                groups
-                    .available
-                    .into_iter()
-                    .filter(|entry| supported_provider(&entry.key).is_some()),
-            )
-            .next()?
-            .key
-    };
-    Some(AccountTarget::of(snapshot, &harness))
-}
-
 /// Registered providers that take accounts; with none, every one the host supports without a row.
 pub(super) fn setup_choices(snapshot: &StoreSnapshot) -> Vec<ProviderBinding> {
     let registered: Vec<ProviderBinding> = ACCOUNT_PROVIDERS

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::components::Tone;
-use crate::views::settings::widgets::{notice, rows_card, setting_row, title_block};
+use crate::views::settings::widgets::{notice, setting_row};
 
 /// Last known devices of one machine; `rows` is `None` until a list has loaded.
 #[derive(Default)]
@@ -84,6 +84,17 @@ pub(super) fn render_paired_devices(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
+    section(
+        "DEVICES THAT CAN OPEN THIS WORKSPACE",
+        render_list(session, bump, cx),
+    )
+}
+
+fn message(id: &'static str, title: &'static str, detail: &'static str) -> Div {
+    components::empty_state("monitor", title, detail).debug_selector(move || id.to_owned())
+}
+
+fn render_list(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     ensure_loaded(session, cx);
     let entry = ui_state(cx)
         .paired_devices
@@ -91,21 +102,21 @@ pub(super) fn render_paired_devices(
         .or_default();
     let (devices, failed) = (entry.rows.clone(), entry.failed);
     let Some(devices) = devices else {
-        if failed {
-            return components::empty_state(
-                "monitor",
+        let state = if failed {
+            message(
+                "env-devices-failed",
                 "Couldn't load paired devices",
-                "This machine did not return its device list. Your paired devices still have access.",
+                "This machine did not return its device list. Paired devices still have access.",
             )
-            .debug_selector(|| "env-devices-failed".to_owned())
-            .child(div().mt(px(8.0)).child(retry_button(cx)));
-        }
-        return components::empty_state(
-            "monitor",
-            "Loading paired devices",
-            "They appear here as soon as this machine answers.",
-        )
-        .debug_selector(|| "env-devices-loading".to_owned());
+            .child(div().mt(px(8.0)).child(retry_button(cx)))
+        } else {
+            message(
+                "env-devices-loading",
+                "Loading paired devices",
+                "They appear here as soon as this machine answers.",
+            )
+        };
+        return components::card().child(state);
     };
     let stale = failed.then(|| {
         notice(
@@ -116,74 +127,50 @@ pub(super) fn render_paired_devices(
         .debug_selector(|| "env-devices-stale".to_owned())
         .child(retry_button(cx))
     });
-    let mut content = col()
-        .gap(px(16.0))
-        .child(title_block(
-            "Devices that can open this workspace",
-            None,
-            bump,
-        ))
-        .children(stale);
-    if devices.is_empty() {
-        let empty = components::empty_state(
-            "monitor",
+    let list = if devices.is_empty() {
+        components::card().child(message(
+            "env-devices-empty",
             "No paired devices",
-            "Phones and computers you pair with this machine appear here.",
-        )
-        .debug_selector(|| "env-devices-empty".to_owned());
-        if !failed {
-            return empty;
-        }
-        content = content.child(components::card().child(empty));
+            "No phone or other computer is paired with this machine.",
+        ))
     } else {
+        let now = now_unix_secs(session, cx);
         let rows = devices
             .iter()
             .enumerate()
-            .map(|(idx, device)| render_device(idx, device, bump).into_any_element());
-        content = content.child(rows_card(rows).debug_selector(|| "env-devices-list".to_owned()));
-    }
-    content
+            .map(|(idx, device)| render_device(idx, device, now, bump).into_any_element());
+        rows_card(rows).debug_selector(|| "env-devices-list".to_owned())
+    };
+    col().gap(px(12.0)).children(stale).child(list)
 }
 
-fn render_device(idx: usize, device: &v1::Device, bump: f32) -> Div {
-    let label = Some(device.label.trim())
-        .filter(|l| !l.is_empty())
-        .or_else(|| {
-            device
-                .r#ref
-                .as_ref()
-                .map(|r| r.id.as_str())
-                .filter(|id| !id.is_empty())
-        })
-        .map_or_else(|| format!("Device {}", idx + 1), ToOwned::to_owned);
+fn platform_name(key: &str) -> &str {
+    match key {
+        "macos" => "macOS",
+        "ios" => "iOS",
+        "android" => "Android",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        "" => "Unknown platform",
+        other => other,
+    }
+}
+
+fn render_device(idx: usize, device: &v1::Device, now: i64, bump: f32) -> Div {
+    let id = device.r#ref.as_ref().map_or("", |r| r.id.as_str());
+    let label = [device.label.trim(), id]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .map_or_else(|| format!("Device {}", idx + 1), str::to_owned);
     let seen = device.last_seen.as_ref().map_or_else(
-        || "Never connected".to_owned(),
-        |ts| format!("Last seen {}", format_proto_ts(ts.seconds, ts.nanos)),
+        || "never connected".to_owned(),
+        |at| format!("last seen {}", time_ago(at.seconds, now)),
     );
-    let platform = device.platform_key.trim();
-    let detail = if platform.is_empty() {
-        seen
-    } else {
-        let platform = match platform {
-            "macos" => "macOS",
-            "ios" => "iOS",
-            "android" => "Android",
-            "linux" => "Linux",
-            "windows" => "Windows",
-            other => other,
-        };
-        format!("{platform}, {}", seen.to_lowercase().replace("utc", "UTC"))
-    };
-    let control = if device.revoked {
+    let detail = format!("{}, {seen}", platform_name(device.platform_key.trim()));
+    let removed = device.revoked.then(|| {
         components::state_pill("Access removed", Tone::Neutral.fg(), Tone::Neutral.fill())
-            .into_any_element()
-    } else {
-        components::disabled_cta(
-            SharedString::from(format!("revoke-disabled-{idx}-{label}")),
-            "Remove access",
-            LINK_UNAVAILABLE,
-        )
-        .into_any_element()
-    };
-    setting_row(label, Some(detail.into()), control, bump)
+    });
+    let selector = format!("env-device-{id}:{detail}");
+    setting_row(label, Some(detail.into()), row().children(removed), bump)
+        .debug_selector(move || selector)
 }

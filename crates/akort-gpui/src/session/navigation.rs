@@ -255,6 +255,7 @@ impl DesktopSession {
             self.fresh_onboarding_dismissed = true;
         }
         self.active_management = view;
+        self.settings_menu = None;
         self.threadless_tab_open = false;
         if view.is_some() {
             self.leave_settings();

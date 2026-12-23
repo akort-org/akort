@@ -56,7 +56,6 @@ fn render_menu_button(
     }))
     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
         let mut st = ui_state().lock();
-        st.selected_account = Some(toggle_id.clone());
         st.force_migrate_target = None;
         st.expanded_account_actions = (!open).then(|| toggle_id.clone());
         cx.notify();

@@ -82,9 +82,9 @@ pub use schedules::SchedulesUi;
 pub use settings_nav::{SettingsAnchor, SettingsPage};
 pub use thread_launch::ThreadLaunch;
 pub use types::{
-    ContextMenuState, CoordinationAccountState, DetailsSubView, ManagementView,
-    OnboardingBatchPhase, OnboardingBatchState, OnboardingStep, PanelTab, PlanSubView, PrSubTab,
-    SCHEDULE_CREATE_BUSY_KEY, ToastItem, ToastKind, ToastUndoAction, WorkspaceImportOp,
+    ContextMenuState, DetailsSubView, ManagementView, OnboardingBatchPhase, OnboardingBatchState,
+    OnboardingStep, PanelTab, PlanSubView, PrSubTab, SCHEDULE_CREATE_BUSY_KEY, ToastItem,
+    ToastKind, ToastUndoAction, WorkspaceImportOp,
 };
 pub use window_keys::{PopoutSurface, VIEW_STEMS, WindowKey, WindowSlot};
 
@@ -152,7 +152,6 @@ pub struct DesktopSession {
     grid_turns: chat_ux::grid_turns::GridTurns,
     outgoing: chat_ux::outgoing::OutgoingMessages,
     older: older_pages::OlderPages,
-    pub coordination_account: CoordinationAccountState,
     pub tree_expanded_decks: HashSet<String>,
     pub pending_reveal_agent: Option<String>,
     pub recovery_drawer_open: bool,

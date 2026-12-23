@@ -4,8 +4,7 @@ use akort_client::StoreSnapshot;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, ClickEvent, Context, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, anchored, deferred, div, point,
-    prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement, Styled, anchored, deferred, div, point, px,
 };
 
 use crate::components;
@@ -41,26 +40,6 @@ pub(super) fn format_compact_quota(model: Option<&QuotaBarModel>) -> String {
         ),
         None => "—".to_owned(),
     }
-}
-
-pub(super) fn open_remote_account_settings(
-    session: &mut DesktopSession,
-    cx: &mut Context<DesktopSession>,
-) {
-    session.open_settings(SettingsPage::Machines, cx);
-}
-
-pub(super) fn display_server_host(url: &str) -> String {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return "Not configured".to_owned();
-    }
-    trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed)
-        .trim_end_matches('/')
-        .to_owned()
 }
 
 fn sorted_environments(session: &DesktopSession) -> Vec<(&str, &v1::Environment)> {
@@ -104,21 +83,6 @@ pub(super) fn render_account_popover(
         (layout.status.y - 12.0).max(layout.chrome.bottom() + 48.0)
     };
 
-    // No client reaches a coordination service yet, so live users get no sync controls or claims.
-    let sync_available = session.is_shadow();
-    let account = &session.coordination_account;
-    let initials = account
-        .user_initials
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            account
-                .user_email
-                .as_deref()
-                .and_then(|email| email.chars().next())
-                .map(|c| c.to_ascii_uppercase().to_string())
-        });
-
     let avatar = div()
         .flex()
         .flex_none()
@@ -126,42 +90,10 @@ pub(super) fn render_account_popover(
         .justify_center()
         .size(px(32.0))
         .rounded_full()
-        .bg(if account.signed_in {
-            theme::TINT
-        } else {
-            theme::RAISED
-        })
+        .bg(theme::RAISED)
         .border_1()
-        .border_color(if account.signed_in {
-            theme::PRIMARY
-        } else {
-            theme::LIP
-        })
-        .child(if let Some(text) = initials.filter(|_| account.signed_in) {
-            components::text(theme::size::CHROME + bump, theme::INK, text)
-                .font_weight(FontWeight::SEMIBOLD)
-                .into_any_element()
-        } else {
-            components::icon("user-round", 15.0, theme::MUTED).into_any_element()
-        });
-
-    let (header_title, header_subtitle) = if account.signed_in {
-        (
-            account
-                .user_email
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Signed in".to_owned()),
-            "Syncing across your devices",
-        )
-    } else if sync_available {
-        ("Signed out".to_owned(), "Local and direct connections only")
-    } else {
-        (
-            "This device".to_owned(),
-            "Local and direct connections only",
-        )
-    };
+        .border_color(theme::LIP)
+        .child(components::icon("user-round", 15.0, theme::MUTED));
 
     let header = div()
         .flex()
@@ -178,140 +110,15 @@ pub(super) fn render_account_popover(
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(components::title(theme::size::NODE_TITLE + bump, header_title).truncate())
+                .child(components::title(theme::size::NODE_TITLE + bump, "This device").truncate())
                 .child(
-                    components::metadata(theme::size::TRAY_LABEL + bump, header_subtitle)
-                        .truncate(),
-                ),
-        );
-
-    let host_label = display_server_host(&account.server_url);
-    let mut coord_section = div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .min_w_0()
-                        .child(
-                            components::text(
-                                theme::size::CHROME_SMALL + bump,
-                                theme::INK,
-                                "Device sync",
-                            )
-                            .font_weight(FontWeight::MEDIUM),
-                        )
-                        .child(
-                            components::mono(
-                                theme::size::MONO_COUNTER + bump,
-                                theme::MUTED,
-                                host_label,
-                            )
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    components::pill_chip(
-                        if account.enabled { "Enabled" } else { "Off" },
-                        account.enabled,
+                    components::metadata(
+                        theme::size::TRAY_LABEL + bump,
+                        "Local and direct connections only",
                     )
-                    .id("account-popover-coord-toggle")
-                    .debug_selector(|| "account-popover-coord-toggle".into())
-                    .cursor_pointer()
-                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        s.coordination_account.enabled = !s.coordination_account.enabled;
-                        if !s.coordination_account.enabled {
-                            s.coordination_account.sync_error = None;
-                        }
-                        cx.notify();
-                    })),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(radius::BTN))
-                .bg(theme::PANEL)
-                .border_1()
-                .border_color(theme::HAIRLINE)
-                .child(components::icon(
-                    "shield-check",
-                    13.0,
-                    AgentState::Running.color(),
-                ))
-                .child(components::text(
-                    theme::size::TRAY_LABEL + bump,
-                    theme::BODY,
-                    "End-to-end encrypted",
-                )),
-        );
-
-    if let Some(err) = account.sync_error.clone() {
-        coord_section = coord_section.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .px(px(8.0))
-                .py(px(7.0))
-                .rounded(px(radius::BTN))
-                .bg(theme::STATUS_WARN)
-                .border_1()
-                .border_color(theme::RECONNECT.alpha(0.5))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w_0()
-                        .child(components::icon("info", 13.0, theme::RECONNECT))
-                        .child(
-                            components::text(theme::size::TRAY_LABEL + bump, theme::INK, err)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    div().flex().flex_row().justify_end().child(
-                        components::secondary_button("account-retry-sync", "Retry sync")
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .border_color(theme::RECONNECT)
-                            .text_color(theme::RECONNECT)
-                            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                s.coordination_account.enabled = true;
-                                s.coordination_account.sync_error = None;
-                                s.push_info_toast(
-                                    "Retrying coordination sync",
-                                    Some(SharedString::from(display_server_host(
-                                        &s.coordination_account.server_url,
-                                    ))),
-                                    cx,
-                                );
-                            })),
-                    ),
+                    .truncate(),
                 ),
         );
-    }
 
     let envs = sorted_environments(session);
     let online_count = envs.iter().filter(|(_, e)| e.stale_since.is_none()).count();
@@ -558,18 +365,6 @@ pub(super) fn render_account_popover(
         )
         .child(
             popover_action_row(
-                "account-open-remote-settings",
-                "settings",
-                "Account settings",
-                bump,
-            )
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                open_remote_account_settings(s, cx);
-            })),
-        )
-        .child(
-            popover_action_row(
                 "account-manage-environments",
                 "monitor",
                 "Manage devices",
@@ -580,37 +375,6 @@ pub(super) fn render_account_popover(
                 s.open_settings(SettingsPage::Machines, cx);
             })),
         );
-
-    let auth_footer = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .px(px(12.0))
-        .py(px(8.0))
-        .child(if account.signed_in {
-            components::secondary_button("account-sign-out", "Sign out")
-                .h(px(26.0))
-                .px(px(10.0))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    s.coordination_account.signed_in = false;
-                    s.coordination_account.user_email = None;
-                    s.coordination_account.user_initials = None;
-                    s.coordination_account.sync_error = None;
-                    s.push_info_toast("Signed out", Some("Switched to local-only mode".into()), cx);
-                    s.close_account_popover(cx);
-                }))
-        } else {
-            components::primary_button("account-sign-in", "Sign in")
-                .debug_selector(|| "account-sign-in".into())
-                .h(px(26.0))
-                .px(px(12.0))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    open_remote_account_settings(s, cx);
-                }))
-        });
 
     let card_inner = components::l5_surface()
         .rounded(px(radius::CARD))
@@ -625,17 +389,11 @@ pub(super) fn render_account_popover(
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(header)
         .child(components::hairline_h())
-        .when(sync_available, |card| {
-            card.child(coord_section).child(components::hairline_h())
-        })
         .child(unified_section)
         .child(components::hairline_h())
         .child(devices_section)
         .child(components::hairline_h())
-        .child(quick_links)
-        .when(sync_available, |card| {
-            card.child(components::hairline_h()).child(auth_footer)
-        });
+        .child(quick_links);
 
     // Keep zero margin on direct anchored() child so GPUI measures bounds cleanly.
     let card_element = if cx.reduce_motion() {

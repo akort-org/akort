@@ -20,9 +20,8 @@ pub use layout::{
     LayoutMode, LayoutRects, Rect, compute_layout, compute_layout_full, compute_layout_with_split,
 };
 pub use session::{
-    AgentRouteView, CoordinationAccountState, DesktopSession, HandoffContextMode, HandoffTiming,
-    PanelTab, SettingsAnchor, SettingsPage, StagedHandoff, ToastItem, ToastKind, ToastUndoAction,
-    VIEW_STEMS, WindowKey,
+    AgentRouteView, DesktopSession, HandoffContextMode, HandoffTiming, PanelTab, SettingsAnchor,
+    SettingsPage, StagedHandoff, ToastItem, ToastKind, ToastUndoAction, VIEW_STEMS, WindowKey,
 };
 pub use text_input::{TextInput, TextInputConfig, TextInputEvent};
 pub use views::shell::RootView;
