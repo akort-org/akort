@@ -244,8 +244,8 @@ pub(crate) struct World {
     pub agents: BTreeMap<String, AgentRec>,
     /// Agent → its accepted Send awaiting dispatch authorization and the runtime ack.
     pub unacked_sends: BTreeMap<String, UnackedSend>,
-    /// Acked Sends' receipt keys and revisions, completed once the receipt is stored.
-    pub acked_receipts: Vec<(String, u64)>,
+    /// Key, revision and own result, if any, of accepted receipts to complete once they are stored.
+    pub acked_receipts: Vec<(String, u64, Option<v1::Ref>)>,
     pub waves: BTreeMap<String, v1::Wave>,
     pub wave_members: BTreeMap<String, v1::Member>,
     pub transcript: BTreeMap<String, v1::TranscriptItem>,

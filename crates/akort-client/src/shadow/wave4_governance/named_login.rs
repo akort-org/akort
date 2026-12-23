@@ -1,4 +1,4 @@
-//! The demo host's named sign-in: the provider's login succeeds at once, so the account is there with the receipt.
+//! The demo host's named sign-in: the provider's login succeeds at once, so the account is there when its receipt completes.
 
 use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path, named_account};
 
@@ -7,12 +7,12 @@ use crate::shadow::world::World;
 use crate::shadow::{Rejection, issue};
 use crate::v1;
 
-/// The daemon's `admit_named_login` and `add_in_tx` in one step.
+/// The daemon's `admit_named_login` and `add_in_tx` in one step; the result is the new account source.
 pub(in crate::shadow) fn add_named_account(
     w: &mut World,
     provider: &str,
     name: &str,
-) -> Result<(), Rejection> {
+) -> Result<v1::Ref, Rejection> {
     let named = named_account(provider, name).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
     if !CLI_LOGIN_PROVIDERS.contains(&provider) {
         return Err(issue(v1::IssueCode::Unsupported));
@@ -49,10 +49,11 @@ pub(in crate::shadow) fn add_named_account(
     };
     let binding = Binding::checked(&source, &id)?;
     let row = stored_source(&source, &binding, &id, 1);
+    let added = row.r#ref.clone().unwrap_or_default();
     w.governance.sources.insert(id.clone(), row);
     let pool = w.pools.values().find(|pool| pool.harness_key == provider);
     let pool_key = pool.map_or_else(|| format!("pool-{provider}"), |pool| pool.pool_key.clone());
     w.insert_account(provider, &pool_key, &id, &named.label);
     w.activate_account(&id)?;
-    Ok(())
+    Ok(added)
 }

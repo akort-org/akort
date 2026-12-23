@@ -136,8 +136,8 @@ async fn observe(client: Arc<dyn AkortClient>, live: Option<&Live>) -> Observed 
             .await
             .expect("sign in");
         phases.push((phase(&receipt), issue_code(&receipt)));
+        let request_id = receipt.client_request_id.clone();
         if let Some(live) = live {
-            let request_id = receipt.client_request_id.clone();
             let session = receipt.result.expect("session").id;
             let dir = live.daemon.state_dir();
             let status = accounts::wait_local_login(dir, &session, Duration::from_secs(10)).await;
@@ -145,13 +145,13 @@ async fn observe(client: Arc<dyn AkortClient>, live: Option<&Live>) -> Observed 
                 status.expect("status").outcome,
                 LocalLoginOutcome::Succeeded
             );
-            let account_id = named_account("codex", name).unwrap().account_id;
-            let added = NamedLoginOutcome::Added { account_id };
-            until(&store, move |snapshot| {
-                named_login_outcome(snapshot, &request_id) == added
-            })
-            .await;
         }
+        let account_id = named_account("codex", name).unwrap().account_id;
+        let added_outcome = NamedLoginOutcome::Added { account_id };
+        until(&store, move |snapshot| {
+            named_login_outcome(snapshot, &request_id) == added_outcome
+        })
+        .await;
         let id = named_account("codex", name).unwrap().account_id;
         until(&store, move |snapshot| snapshot.accounts.contains_key(&id)).await;
         within(store.refresh_account_sources()).await.expect("list");

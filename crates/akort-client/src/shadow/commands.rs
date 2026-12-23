@@ -604,22 +604,25 @@ impl World {
             rec.agent.state = Some(v1::AgentState::Running as i32);
         });
         let revision = self.agents[agent_id].turn_generation;
-        self.acked_receipts.push((receipt_key, revision));
+        self.acked_receipts.push((receipt_key, revision, None));
         self.complete_acked_receipts();
     }
 
-    /// Completes each acked Send's stored receipt as the daemon's settlement does; unstored ones wait.
+    /// Completes each acked Send's or finished sign-in's stored receipt as the daemon's settlement does; unstored ones wait.
     pub(crate) fn complete_acked_receipts(&mut self) {
         let committed_at = self.cursor(self.head + 1);
         let pending = std::mem::take(&mut self.acked_receipts);
-        for (key, revision) in pending {
+        for (key, revision, result) in pending {
             let Some(stored) = self.receipts.get_mut(&key) else {
-                self.acked_receipts.push((key, revision));
+                self.acked_receipts.push((key, revision, result));
                 continue;
             };
             let receipt = &mut stored.receipt;
             receipt.phase = Some(v1::ReceiptPhase::Completed as i32);
             receipt.revision = revision;
+            if result.is_some() {
+                receipt.result = result;
+            }
             receipt.issue = None;
             receipt.committed_at = Some(committed_at.clone());
             let receipt = receipt.clone();
@@ -3234,7 +3237,7 @@ impl Shared {
             "launch_local_account_login",
             &req,
             req.meta.as_ref(),
-            |w, _| {
+            |w, ctx| {
                 let profile = req.login_profile.as_deref().unwrap_or_default();
                 let callback = req.callback_uri.as_deref().unwrap_or_default();
                 if !bounded_text(&req.source_id, MAX_ID_BYTES)
@@ -3266,7 +3269,10 @@ impl Shared {
                     }
                 }
                 if let Some(name) = req.account_name.as_deref() {
-                    super::wave4_governance::add_named_account(w, &req.provider_key, name)?;
+                    let source =
+                        super::wave4_governance::add_named_account(w, &req.provider_key, name)?;
+                    let key = super::receipt_key(&ctx.device_id, &ctx.request_id);
+                    w.acked_receipts.push((key, source.revision, Some(source)));
                 }
                 let session_id = w.next_id("local-login");
                 Ok(Committed::accepted(w.r(
