@@ -6,6 +6,8 @@ pub(in crate::views) mod accounts;
 mod accounts_model;
 mod accounts_table;
 pub(in crate::views) mod add_account;
+mod add_account_sign_in;
+mod add_account_ways;
 mod add_source;
 mod add_source_draft;
 mod add_source_submit;
@@ -42,7 +44,8 @@ pub use account_rows::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, move_source_by_delta,
     reorder_source_ids, unified_account_rows_for_harness,
 };
-pub use add_source::open_add_source_form;
+pub(crate) use add_source::prefill_account_name;
+pub use add_source::{open_add_source_form, reset_add_account_for_test};
 pub use add_source_draft::{AddSourceDraft, build_new_account_source};
 pub use add_source_submit::{
     AddSourceSubmissionState, add_source_submission_state, reset_add_source_submission_state,

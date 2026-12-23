@@ -102,10 +102,11 @@ pub fn submit_add_account_source(
                                         source_id: source_id.clone(),
                                         harness_key,
                                         kind,
-                                        message: format!("Added source {source_id}."),
+                                        message: format!("{} is added.", draft.label.trim()),
                                     };
                                 }
-                                add_source::clear_sent_draft(&draft, cx);
+                                let root = session.snapshot.accounts_root.clone();
+                                add_source::clear_sent_draft(&draft, root.as_deref(), cx);
                                 session.refresh_account_sources(cx);
                             }
                             ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {

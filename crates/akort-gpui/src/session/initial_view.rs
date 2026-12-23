@@ -185,6 +185,9 @@ impl DesktopSession {
             _ => match settings_stem(view_stem) {
                 Some((page, query)) => {
                     self.dev_mode &= view_stem.starts_with('1');
+                    if view_stem == "settings-add-account" {
+                        crate::views::routing::prefill_account_name(self.entity_id, "Client work");
+                    }
                     self.capture_settings(page, query);
                 }
                 None => (tab, management) = self.apply_page_stem(view_stem),
