@@ -77,6 +77,80 @@ pub struct OnboardingBatchState {
     pub errors: Vec<String>,
 }
 
+/// One found login to copy into a new account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountCopyRequest {
+    /// The row of Step 01 it belongs to.
+    pub row_id: String,
+    pub source: v1::AccountSource,
+    pub import_source_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountCopyFailure {
+    /// The host found no usable login where it was told to copy one.
+    NoLogin,
+    NameTaken,
+    NotAllowed,
+    Unsupported,
+    NoAnswer,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountCopyState {
+    Copying,
+    Added { account_id: String },
+    AlreadyConnected { account_id: String },
+    Failed(AccountCopyFailure),
+}
+
+/// How the copy of one row of Step 01 stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountCopy {
+    pub row_id: String,
+    pub state: AccountCopyState,
+}
+
+/// Every copy of Step 01 so far; trying one row again replaces only its own entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountsBatch {
+    /// Stays set until the new accounts are read back.
+    pub running: bool,
+    pub copies: Vec<AccountCopy>,
+}
+
+impl AccountsBatch {
+    pub fn state(&self, row_id: &str) -> Option<&AccountCopyState> {
+        self.copies
+            .iter()
+            .find(|copy| copy.row_id == row_id)
+            .map(|copy| &copy.state)
+    }
+
+    pub fn finished(&self) -> usize {
+        self.copies
+            .iter()
+            .filter(|copy| copy.state != AccountCopyState::Copying)
+            .count()
+    }
+
+    /// Drops the result of a row that now stands for something else.
+    pub fn forget(&mut self, row_id: &str) {
+        self.copies.retain(|copy| copy.row_id != row_id);
+    }
+
+    pub(super) fn set(&mut self, row_id: &str, state: AccountCopyState) {
+        match self.copies.iter_mut().find(|copy| copy.row_id == row_id) {
+            Some(copy) => copy.state = state,
+            None => self.copies.push(AccountCopy {
+                row_id: row_id.to_owned(),
+                state,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkspaceImportOp {
     /// Previewed manifest: stage selected_item_ids -> commit.

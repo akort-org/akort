@@ -1,36 +1,35 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px,
+    ClickEvent, Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingStep};
-use crate::theme;
 use crate::views::import_wizard::{
     WorkspacePickerOptions, render_workspace_picker, trigger_workspace_import_with_advance,
 };
 
 use super::chrome::{
-    BG_SELECTED_TINT, BORDER_PRIMARY, STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_INK, TEXT_MUTED,
-    footer_bar, ghost_link_btn, primary_cta_btn, secondary_btn,
+    BG_SELECTED_TINT, BORDER_PRIMARY, STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_INK, footer_bar,
+    ghost_link_btn, primary_cta_btn, secondary_btn,
 };
+use super::shell::{OnboardingStageGeometry, StepContent, step_head};
 
 pub(super) fn render_step_workspaces(
     session: &DesktopSession,
     layout: &LayoutRects,
-    compact: bool,
+    geometry: OnboardingStageGeometry,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> Div {
+) -> StepContent {
     let (picker, summary) = render_workspace_picker(
         session,
         layout,
         WorkspacePickerOptions {
             show_primary_action: false,
-            max_grid_height_px: 332.0,
-            compact,
+            max_grid_height_px: geometry.workspace_grid_h(),
+            compact: geometry.compact,
         },
         cx,
     );
@@ -46,19 +45,11 @@ pub(super) fn render_step_workspaces(
     });
     let notice = session.status_notice.clone();
 
-    let header = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            components::text(22.0 + bump, TEXT_INK, "Choose your workspaces")
-                .font_weight(FontWeight::SEMIBOLD),
-        )
-        .child(components::text(
-            theme::size::CHROME + bump,
-            TEXT_MUTED,
-            "Akort merged repos found across T3 Code, Claude Code, and Codex — pick what to open now, or add any folder.",
-        ));
+    let header = step_head(
+        "Choose your workspaces",
+        "Akort merged repos found across T3 Code, Claude Code, and Codex — pick what to open now, or add any folder.",
+        bump,
+    );
 
     let count = summary.selected_count;
     let ready = !running && !summary.scanning;
@@ -110,13 +101,11 @@ pub(super) fn render_step_workspaces(
         )
         .into_any_element();
 
-    div()
+    let body = div()
         .flex()
         .flex_col()
-        .flex_1()
         .min_w_0()
         .gap(px(14.0))
-        .child(header)
         .when_some(notice, |el, msg| {
             el.child(
                 div()
@@ -159,7 +148,11 @@ pub(super) fn render_step_workspaces(
                     ),
             )
         })
-        .child(picker)
-        .child(div().flex_1())
-        .child(footer_bar(footer_left, footer_right))
+        .child(picker);
+    StepContent {
+        head: header,
+        body,
+        foot: footer_bar(footer_left, footer_right),
+        scroll_id: "onboarding-scroll",
+    }
 }

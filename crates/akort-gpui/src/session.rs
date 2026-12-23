@@ -73,7 +73,7 @@ use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
 #[cfg(test)]
 pub(crate) use home::OWNER_REQUEST_READS;
-use import_ops::{execute_workspace_import_op, require_completed_receipt};
+use import_ops::execute_workspace_import_op;
 use interests::{
     COORDINATOR_TRANSCRIPT, close_coordinator_thread_interests, interest_live_at_least,
     open_coordinator_thread_interests, open_mission_tree_interest,
@@ -86,6 +86,7 @@ pub use schedules::SchedulesUi;
 pub use settings_nav::{SettingsAnchor, SettingsPage};
 pub use thread_launch::ThreadLaunch;
 pub use types::{
+    AccountCopy, AccountCopyFailure, AccountCopyRequest, AccountCopyState, AccountsBatch,
     ContextMenuState, DetailsSubView, ManagementView, OnboardingBatchPhase, OnboardingBatchState,
     OnboardingStep, PanelTab, PlanSubView, PrSubTab, SCHEDULE_CREATE_BUSY_KEY, ToastItem,
     ToastKind, ToastUndoAction, WorkspaceImportOp,
@@ -112,7 +113,7 @@ pub struct DesktopSession {
     pub previous_tab: PanelTab,
     pub active_details: DetailsSubView,
     pub active_management: Option<ManagementView>,
-    pub onboarding_accounts_batch: OnboardingBatchState,
+    pub onboarding_accounts_batch: AccountsBatch,
     pub onboarding_workspaces_batch: OnboardingBatchState,
     onboarding_accounts_batch_seq: u64,
     named_sign_ins: Vec<NamedSignIn>,

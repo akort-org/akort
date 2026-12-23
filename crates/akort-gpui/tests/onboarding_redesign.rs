@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::shadow::{ScenarioInput, ShadowControls};
-use akort_client::{AkortStore, BackendMode, DeviceScope, StoreSnapshot, connect, v1};
+use akort_client::{AkortStore, BackendMode, DeviceScope, connect, v1};
 use akort_gpui::RootView;
 use akort_gpui::session::{
-    DesktopSession, ManagementView::Onboarding as Onb, OnboardingBatchPhase as Phase,
-    OnboardingStep as Step, WorkspaceImportOp as Op, bootstrap_store,
+    AccountCopyRequest, AccountCopyState, DesktopSession, ManagementView::Onboarding as Onb,
+    OnboardingBatchPhase as Phase, OnboardingStep as Step, WorkspaceImportOp as Op,
+    bootstrap_store,
 };
 use akort_gpui::views::import_wizard::*;
 use akort_gpui::views::onboarding::*;
@@ -92,26 +93,6 @@ fn seed_src(rt: &Rt, sh: &ShadowControls, kind: &str, path: &str, fp: &str, item
     .unwrap();
 }
 
-fn mk_src(env: &str, key: &str, slug: &str, priority: u32) -> v1::AccountSource {
-    v1::AccountSource {
-        r#ref: Some(v1::Ref {
-            kind: "account_sources".into(),
-            id: format!("{key}-{slug}"),
-            revision: 1,
-            environment_id: env.into(),
-        }),
-        kind: Some(v1::AccountSourceKind::Local as i32),
-        harness_key: key.into(),
-        label: slug.into(),
-        priority,
-        enabled: true,
-        upstream_identity: format!("local:{key}:{slug}"),
-        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
-        generation: 1,
-        ..Default::default()
-    }
-}
-
 #[gpui::test]
 fn renders_all_four_onboarding_stems_and_imports_across_desktop_and_portrait(
     cx: &mut TestAppContext,
@@ -137,124 +118,71 @@ fn renders_all_four_onboarding_stems_and_imports_across_desktop_and_portrait(
     }
 }
 
+fn copy_of(store: &AkortStore, slug: &str) -> AccountCopyRequest {
+    let source = v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: format!("codex-{slug}"),
+            revision: 1,
+            environment_id: store.snapshot().environment_id.clone(),
+        }),
+        kind: Some(v1::AccountSourceKind::Local as i32),
+        harness_key: "codex".into(),
+        label: slug.into(),
+        enabled: true,
+        upstream_identity: format!("local:codex:{slug}"),
+        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+        generation: 1,
+        ..Default::default()
+    };
+    AccountCopyRequest {
+        row_id: format!("row-{slug}"),
+        source,
+        import_source_path: None,
+    }
+}
+
 #[gpui::test]
-fn step_01_filtering_validation_batch_failure_and_esc_nav_guard(cx: &mut TestAppContext) {
+fn step_01_keeps_a_result_per_row_and_never_reopens_a_closed_setup(cx: &mut TestAppContext) {
     let (rt, store, _, sess, mut vcx) = build_shadow_root(cx);
     sess.update(&mut vcx, |s, cx| {
         s.apply_initial_view("w2-onboarding-connect").unwrap();
         cx.notify();
     });
     vcx.run_until_parked();
-
-    sess.read_with(&vcx, |s, _| {
-        let u = onboarding_provider_summary(s);
-        assert_eq!(
-            [u.total_providers, u.detected_providers, u.other_providers],
-            [14, 6, 8]
-        );
-        assert_eq!([u.checked_providers, u.named_accounts], [5, 6]);
-        for (f, n) in [(ProviderFilter::Detected, 6), (ProviderFilter::Other, 8)] {
-            set_provider_filter(f);
-            assert_eq!(filtered_provider_ids(s).len(), n);
-        }
-        set_provider_filter(ProviderFilter::All);
-        set_provider_search_query("bedrock");
-        assert_eq!(filtered_provider_ids(s), vec!["bedrock"]);
-        set_provider_search_query("");
-        assert_eq!(
-            add_named_sub_for_provider(s, "codex", Some("team-eu"))
-                .unwrap()
-                .1,
-            "team-eu"
-        );
-        for bad in ["../etc", "UPPER", "con", "has space", "-leading", ""] {
-            assert!(set_named_sub_slug(s, "codex", 1, bad).is_err());
-            assert!(validate_selected_onboarding_accounts(s).is_err());
-        }
-        assert!(set_named_sub_slug(s, "codex", 1, "team_eu").is_ok());
-        assert_eq!(validate_selected_onboarding_accounts(s).unwrap(), 7);
-        assert!(!toggle_provider_checked(s, "cursor") && !toggle_provider_checked(s, "opencode"));
-        assert!(toggle_provider_checked(s, "opencode"));
-        for bad_url in ["ftp://bad", "https://user:pass@host/v1"] {
-            assert!(validate_custom_v1_url(bad_url).is_err());
-        }
-        assert!(add_custom_v1_provider(s, "../bad", "http://127.0.0.1:8080/v1").is_err());
-        let cid = add_custom_v1_provider(s, "vllm-box", "http://127.0.0.1:8080/v1").unwrap();
-        assert_eq!(cid, "local_v1-vllm-box");
-    });
-
-    let env = store.snapshot().environment_id.clone();
-    let run_acct = |vcx: &mut VisualTestContext, items, esc, want| {
+    let copy = |vcx: &mut VisualTestContext, requests, close| {
         sess.update(vcx, |s, cx| {
-            s.add_named_account_sources_batch(items, Some(Step::Project), cx);
-            if esc {
+            s.copy_onboarding_accounts(requests, Some(Step::Project), cx);
+            if close {
                 s.open_management(None, cx);
             }
         });
         pump_until(&rt, vcx, |v| {
-            sess.read_with(v, |s, _| s.onboarding_accounts_batch.phase == want)
+            sess.read_with(v, |s, _| !s.onboarding_accounts_batch.running)
         });
     };
-    run_acct(
-        &mut vcx,
-        vec![
-            (
-                "Codex/ok".into(),
-                mk_src(&env, "codex", "probeok", 98),
-                None,
-            ),
-            (
-                "OpenCode/bad".into(),
-                mk_src(&env, "opencode", "bad", 99),
-                Some("/tmp/nope".into()),
-            ),
-        ],
-        false,
-        Phase::Failed,
-    );
+    let mut bad = copy_of(&store, "bad");
+    bad.import_source_path = Some("not/absolute".into());
+    copy(&mut vcx, vec![copy_of(&store, "ok"), bad], false);
     sess.read_with(&vcx, |s, _| {
-        let b = &s.onboarding_accounts_batch;
+        let batch = &s.onboarding_accounts_batch;
+        let account_id = "codex-ok".to_owned();
+        assert_eq!(s.active_management, Some(Onb(Step::Connect)));
         assert_eq!(
-            (s.active_management, b.succeeded, b.failed),
-            (Some(Onb(Step::Connect)), 1, 1)
+            batch.state("row-ok"),
+            Some(&AccountCopyState::Added { account_id })
         );
-        assert!(!b.errors.is_empty());
+        assert!(matches!(
+            batch.state("row-bad"),
+            Some(AccountCopyState::Failed(_))
+        ));
     });
-    // Pressing Esc while batch runs must NOT reopen onboarding on completion.
-    run_acct(
-        &mut vcx,
-        vec![(
-            "Codex/esc".into(),
-            mk_src(&env, "codex", "escguard", 97),
-            None,
-        )],
-        true,
-        Phase::Succeeded,
-    );
-    sess.read_with(&vcx, |s, _| assert_eq!(s.active_management, None));
-    sess.update(&mut vcx, |s, cx| {
-        s.open_management(Some(Onb(Step::Connect)), cx)
-    });
-    let n = sess.update(&mut vcx, |s, cx| {
-        import_selected_onboarding_accounts_with_advance(s, Some(Step::Project), cx).unwrap()
-    });
-    assert!(n >= 8);
-    pump_until(&rt, &mut vcx, |v| {
-        sess.read_with(v, |s, _| {
-            s.onboarding_accounts_batch.phase == Phase::Succeeded
-        })
-    });
+    copy(&mut vcx, vec![copy_of(&store, "bad")], true);
     sess.read_with(&vcx, |s, _| {
-        assert_eq!(s.active_management, Some(Onb(Step::Project)))
+        assert_eq!(s.active_management, None, "Esc closed setup meanwhile");
+        assert_eq!(s.onboarding_accounts_batch.copies.len(), 2);
     });
-    let snap = store.snapshot();
-    for id in "claude-personal,claude-work,antigravity-primary,codex-personal,codex-team_eu,opencode-default-cli,local_v1-local-gpu,local_v1-vllm-box".split(',') {
-        assert!(snap.account_sources.contains_key(id), "missing `{id}`");
-    }
-    let second = sess.update(&mut vcx, |s, cx| {
-        import_selected_onboarding_accounts(s, cx).unwrap()
-    });
-    assert_eq!(second, 0);
+    assert!(store.snapshot().account_sources.contains_key("codex-bad"));
 }
 
 #[gpui::test]
@@ -462,34 +390,18 @@ fn step_03_workflow_reaches_create_thread_and_step_04_redirects_without_project(
 }
 
 #[test]
-fn probe_rejects_dummy_claude_json_and_copy_has_no_banned_terms() {
-    let dir = std::env::temp_dir().join(format!("akort-redesign-probe-{}", uuid::Uuid::now_v7()));
-    fs::create_dir_all(dir.join(".claude")).unwrap();
-    let (snap, mut uid) = (StoreSnapshot::default(), 1);
-    let cred = dir.join(".claude/.credentials.json");
-    let mut det = || {
-        probe_local_providers_in(Some(&dir), &snap, &mut uid)
-            .into_iter()
-            .any(|p| p.id == "claude" && p.detected)
-    };
-    assert!(!det());
-    fs::write(&cred, br#"{"hello":"world"}"#).unwrap();
-    assert!(!det());
-    fs::write(
-        &cred,
-        br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test"}}"#,
-    )
-    .unwrap();
-    assert!(det());
-    let _ = fs::remove_dir_all(&dir);
+fn copy_has_no_banned_terms() {
     let copy = all_onboarding_user_facing_copy()
         .join(" ")
         .to_ascii_lowercase();
     assert!(!"mission|shift+enter|snooze|settled|unsettle|barrier armed|hand-up|launch 4 + acp|origin wal".split('|').any(|t| copy.contains(t)));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views/onboarding");
-    for e in fs::read_dir(&root).unwrap() {
+    let files = [root.clone(), root.join("accounts")]
+        .into_iter()
+        .flat_map(|dir| fs::read_dir(dir).unwrap());
+    for e in files {
         let p = e.unwrap().path();
-        if !p.ends_with("tests.rs") {
+        if p.is_file() && !p.ends_with("tests.rs") {
             let s = fs::read_to_string(&p).unwrap();
             assert!(
                 !s.contains("\"Mission") && !s.contains("Mission "),

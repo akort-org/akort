@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use akort_client::{AkortStore, Command, StoreSnapshot, v1};
 use gpui::Context;
@@ -12,20 +11,6 @@ use super::state::ui_state;
 
 pub const RESERVED_WORKSPACE_KIND: &str = "repo_binding";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedLocalRepo {
-    pub name: String,
-    pub full_path: String,
-    pub display_path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedImportSource {
-    pub label: &'static str,
-    pub display_path: &'static str,
-    pub icon: &'static str,
-}
-
 #[derive(Default)]
 pub(super) struct EnvProjectsCache {
     pub fetched: bool,
@@ -35,117 +20,11 @@ pub(super) struct EnvProjectsCache {
     pub create_feedback: Option<(bool, String)>,
 }
 
-pub fn workspace_kind_label(kind: &str) -> &'static str {
-    match kind {
-        "local_repo" => "Local repository",
-        "workspace" => "Workspace folder",
-        RESERVED_WORKSPACE_KIND => "Imported repository",
-        _ => "Workspace",
-    }
-}
-
-#[cfg(test)]
-pub(super) fn workspace_kind_short_label(kind: &str) -> &'static str {
-    match kind {
-        "local_repo" => "Local repo",
-        "workspace" => "Workspace",
-        RESERVED_WORKSPACE_KIND => "Imported",
-        _ => "Workspace",
-    }
-}
-
 pub(super) fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-}
-
-pub fn discover_local_git_repos_in(
-    roots: &[PathBuf],
-    home: Option<&Path>,
-    limit: usize,
-) -> Vec<DetectedLocalRepo> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-
-    if limit == 0 {
-        return Vec::new();
-    }
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    #[cfg(unix)]
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut found = Vec::new();
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || !path.is_dir() || !path.join(".git").exists() {
-                continue;
-            }
-            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !seen_paths.insert(canonical) {
-                continue;
-            }
-            // Deduplicate Linux bind mounts (e.g. ~/projects <-> /projects) by device + inode.
-            #[cfg(unix)]
-            if let Ok(meta) = std::fs::metadata(&path)
-                && !seen_inodes.insert((meta.dev(), meta.ino()))
-            {
-                continue;
-            }
-            let full_path = path.to_string_lossy().into_owned();
-            let display_path = match home.and_then(|h| path.strip_prefix(h).ok()) {
-                Some(rel) if !rel.as_os_str().is_empty() => format!("~/{}", rel.display()),
-                Some(_) => "~".to_owned(),
-                None => full_path.clone(),
-            };
-            found.push(DetectedLocalRepo {
-                name: name.to_owned(),
-                full_path,
-                display_path,
-            });
-        }
-    }
-    found.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.full_path.cmp(&b.full_path))
-    });
-    found.truncate(limit);
-    found
-}
-
-pub fn discover_local_import_sources_in(home: &Path) -> Vec<DetectedImportSource> {
-    let mut sources = Vec::new();
-    if home.join(".t3/userdata/statev2.sqlite").is_file() {
-        sources.push(DetectedImportSource {
-            label: "T3 Code",
-            display_path: "~/.t3/userdata",
-            icon: "layers",
-        });
-    }
-    if home.join(".claude").is_dir() {
-        sources.push(DetectedImportSource {
-            label: "Claude Code",
-            display_path: "~/.claude",
-            icon: "code-xml",
-        });
-    }
-    if home.join(".codex").is_dir() {
-        sources.push(DetectedImportSource {
-            label: "Codex CLI",
-            display_path: "~/.codex",
-            icon: "cpu",
-        });
-    }
-    sources
 }
 
 pub fn cached_projects_for_env(env_id: &str) -> Vec<v1::Project> {

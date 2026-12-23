@@ -12,14 +12,14 @@ use crate::views::import_wizard::{
     WorkspacePickerSummary, ensure_discovery_scan, workspace_picker_summary,
 };
 
-use super::catalog::OnboardingProviderSummary;
+use super::accounts::StepView;
 use super::chrome::{
     BG_ELEVATED, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE, STATE_RUNNING,
     STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
     primary_cta_btn, secondary_btn,
 };
-use super::probe::CHECKING_PROVIDERS_COPY;
 use super::projects_cache::last_created_project_id_for_env;
+use super::shell::{StepContent, step_head};
 use super::state::{WORKFLOW_STAGES, sync_workflow_to_session, ui_state};
 
 pub const PICK_WORKSPACE_NOTICE: &str =
@@ -134,52 +134,6 @@ pub fn launch_first_thread_from_onboarding(
     }
 }
 
-fn providers_summary_value(
-    session: &DesktopSession,
-    providers: &OnboardingProviderSummary,
-) -> String {
-    let saved_count = session.snapshot.account_sources.len();
-    let batch = &session.onboarding_accounts_batch;
-    if batch.phase == OnboardingBatchPhase::Failed {
-        return format!(
-            "Import incomplete ({}/{} succeeded, {} failed) · {} saved",
-            batch.succeeded, batch.total, batch.failed, saved_count
-        );
-    }
-    if batch.phase == OnboardingBatchPhase::Running {
-        return format!("Importing accounts ({}/{})…", batch.completed, batch.total);
-    }
-    if saved_count > 0 {
-        let mut labels: Vec<String> = session
-            .snapshot
-            .account_sources
-            .values()
-            .map(|s| format!("{}/{}", s.harness_key, s.label))
-            .collect();
-        labels.sort();
-        let preview = if labels.len() > 3 {
-            format!("{} +{} more", labels[..3].join(", "), labels.len() - 3)
-        } else {
-            labels.join(", ")
-        };
-        return format!(
-            "{saved_count} saved account{} · {preview}",
-            if saved_count == 1 { "" } else { "s" }
-        );
-    }
-    if providers.checking {
-        return CHECKING_PROVIDERS_COPY.to_owned();
-    }
-    if providers.named_accounts > 0 {
-        format!(
-            "{} selected on Step 01 (not imported yet)",
-            providers.named_accounts
-        )
-    } else {
-        "None connected yet — configure anytime in Routing & Accounts".to_owned()
-    }
-}
-
 fn workspaces_summary_value(session: &DesktopSession, picker: &WorkspacePickerSummary) -> String {
     let selected_count = picker.selected_count;
     let all_projects = session.all_projects();
@@ -218,7 +172,7 @@ fn workspaces_summary_value(session: &DesktopSession, picker: &WorkspacePickerSu
     }
     if selected_count > 0 {
         format!(
-            "{selected_count} repo{} selected on Step 02 (not imported yet)",
+            "{selected_count} repo{} selected in step 2, not imported yet",
             if selected_count == 1 { "" } else { "s" }
         )
     } else {
@@ -228,17 +182,16 @@ fn workspaces_summary_value(session: &DesktopSession, picker: &WorkspacePickerSu
 
 pub(super) fn render_step_start(
     session: &DesktopSession,
-    providers: &OnboardingProviderSummary,
+    accounts: &StepView,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> Div {
+) -> StepContent {
     let (workflow_mode, enabled_stages) = {
         let st = ui_state().lock();
         (st.workflow_mode, st.enabled_stages)
     };
     ensure_discovery_scan(cx);
     let ws_summary = workspace_picker_summary(session, cx);
-    let providers_value = providers_summary_value(session, providers);
     let workspaces_value = workspaces_summary_value(session, &ws_summary);
 
     let enabled_names: Vec<&'static str> = WORKFLOW_STAGES
@@ -253,7 +206,7 @@ pub(super) fn render_step_start(
         enabled_names.join(" → ")
     );
 
-    let any_failed = session.onboarding_accounts_batch.phase == OnboardingBatchPhase::Failed
+    let any_failed = accounts.has_failed()
         || session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed;
     let subtitle = if any_failed {
         "Some imports did not finish cleanly — review the rows below or retry before starting."
@@ -261,10 +214,7 @@ pub(super) fn render_step_start(
         "Your isolated accounts, workspaces, and workflow defaults are configured."
     };
 
-    let mut failed_msgs = Vec::new();
-    if session.onboarding_accounts_batch.phase == OnboardingBatchPhase::Failed {
-        failed_msgs.extend(session.onboarding_accounts_batch.errors.iter().cloned());
-    }
+    let mut failed_msgs = accounts.failures();
     if session.onboarding_workspaces_batch.phase == OnboardingBatchPhase::Failed {
         failed_msgs.extend(session.onboarding_workspaces_batch.errors.iter().cloned());
     }
@@ -276,20 +226,10 @@ pub(super) fn render_step_start(
         }
     });
 
-    let header = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            components::text(22.0 + bump, TEXT_INK, "Ready to start")
-                .font_weight(FontWeight::SEMIBOLD),
-        )
-        .child(components::text(
-            theme::size::CHROME + bump,
-            TEXT_MUTED,
-            subtitle,
-        ));
+    let header = step_head("Ready to start", subtitle, bump);
 
+    let accounts_summary = accounts.summary();
+    let accounts_selector = format!("onboard-summary-accounts:{accounts_summary}");
     let summary_card = div()
         .flex()
         .flex_col()
@@ -299,15 +239,18 @@ pub(super) fn render_step_start(
         .border_1()
         .border_color(BORDER_CARD)
         .overflow_hidden()
-        .child(summary_row(
-            "sliders-horizontal",
-            "Providers",
-            providers_value,
-            "onboard-summary-edit-providers",
-            OnboardingStep::Connect,
-            bump,
-            cx,
-        ))
+        .child(
+            summary_row(
+                "sliders-horizontal",
+                "Accounts",
+                accounts_summary,
+                "onboard-summary-edit-accounts",
+                OnboardingStep::Connect,
+                bump,
+                cx,
+            )
+            .debug_selector(move || accounts_selector),
+        )
         .child(div().w_full().h(px(1.0)).bg(BORDER_HAIRLINE))
         .child(summary_row(
             "folder-git-2",
@@ -384,16 +327,16 @@ pub(super) fn render_step_start(
         )
         .into_any_element();
 
-    div()
+    let body = div()
         .flex()
         .flex_col()
-        .flex_1()
         .min_w_0()
         .gap(px(16.0))
-        .child(header)
         .when_some(failure_banner, |el, msg| {
+            let selector = format!("onboard-start-failures:{msg}");
             el.child(
                 div()
+                    .debug_selector(move || selector)
                     .flex()
                     .flex_row()
                     .items_start()
@@ -413,7 +356,11 @@ pub(super) fn render_step_start(
             )
         })
         .child(summary_card)
-        .child(reassurance)
-        .child(div().flex_1())
-        .child(footer_bar(footer_left, footer_right))
+        .child(reassurance);
+    StepContent {
+        head: header,
+        body,
+        foot: footer_bar(footer_left, footer_right),
+        scroll_id: "onboarding-scroll",
+    }
 }

@@ -14,6 +14,7 @@ use super::chrome::{
     TEXT_MUTED, TEXT_TERTIARY, checkbox_box, footer_bar, ghost_link_btn, primary_cta_btn,
     secondary_btn,
 };
+use super::shell::{StepContent, step_head};
 use super::state::{
     WORKFLOW_STAGES, WorkflowMode, sync_workflow_to_session, toggle_workflow_stage, ui_state,
 };
@@ -116,7 +117,7 @@ pub(super) fn render_step_workflow(
     narrow: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> Div {
+) -> StepContent {
     let (mode, enabled) = {
         let st = ui_state().lock();
         (st.workflow_mode, st.enabled_stages)
@@ -129,19 +130,11 @@ pub(super) fn render_step_workflow(
         .collect::<Vec<_>>()
         .join(" → ");
 
-    let header = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            components::text(22.0 + bump, TEXT_INK, "Choose your workflow")
-                .font_weight(FontWeight::SEMIBOLD),
-        )
-        .child(components::text(
-            theme::size::CHROME + bump,
-            TEXT_MUTED,
-            "Pick how Akort starts new threads — you can switch anytime.",
-        ));
+    let header = step_head(
+        "Choose your workflow",
+        "Pick how Akort starts new threads — you can switch anytime.",
+        bump,
+    );
 
     let mode_cards = div()
         .flex()
@@ -311,15 +304,17 @@ pub(super) fn render_step_workflow(
         )
         .into_any_element();
 
-    div()
+    let body = div()
         .flex()
         .flex_col()
-        .flex_1()
         .min_w_0()
         .gap(px(16.0))
-        .child(header)
         .child(mode_cards)
-        .child(stages_panel)
-        .child(div().flex_1())
-        .child(footer_bar(footer_left, footer_right))
+        .child(stages_panel);
+    StepContent {
+        head: header,
+        body,
+        foot: footer_bar(footer_left, footer_right),
+        scroll_id: "onboarding-scroll",
+    }
 }

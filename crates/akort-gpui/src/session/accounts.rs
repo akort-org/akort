@@ -4,10 +4,47 @@ use akort_client::Rpc;
 use gpui::Context;
 
 use super::{
-    DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
-    require_completed_receipt, sorted_account_sources,
+    AccountCopyFailure, AccountCopyRequest, AccountCopyState, DesktopSession, ManagementView,
+    OnboardingStep, ReceiptOutcome, classify_receipt, sorted_account_sources,
 };
 use crate::v1;
+
+/// What the host's answer to one copied login means for its row; the raw reason only goes to the log.
+fn copy_result(provider: &str, requested_id: String, receipt: &v1::Receipt) -> AccountCopyState {
+    let account_of = |row: Option<&v1::Ref>| {
+        row.filter(|r| matches!(r.kind.as_str(), "account_source" | "account_sources"))
+            .map(|r| r.id.clone())
+            .filter(|id| !id.is_empty())
+    };
+    let reason = match classify_receipt("copy login", receipt) {
+        ReceiptOutcome::Completed => {
+            return AccountCopyState::Added {
+                account_id: account_of(receipt.result.as_ref()).unwrap_or(requested_id),
+            };
+        }
+        ReceiptOutcome::Accepted => "accepted without completion".to_owned(),
+        ReceiptOutcome::Rejected(reason) | ReceiptOutcome::Failed(reason) => reason,
+    };
+    tracing::warn!(provider, %reason, "a login was not copied");
+    let issue = receipt.issue.as_ref();
+    let code = issue
+        .and_then(|issue| issue.code)
+        .and_then(|code| v1::IssueCode::try_from(code).ok());
+    let failure = match code {
+        Some(v1::IssueCode::GateBlocked) => {
+            if let Some(account_id) = account_of(issue.and_then(|i| i.blockers.as_ref())) {
+                return AccountCopyState::AlreadyConnected { account_id };
+            }
+            AccountCopyFailure::Unknown
+        }
+        Some(v1::IssueCode::InvalidArgument) => AccountCopyFailure::NoLogin,
+        Some(v1::IssueCode::RevisionConflict) => AccountCopyFailure::NameTaken,
+        Some(v1::IssueCode::PermissionDenied) => AccountCopyFailure::NotAllowed,
+        Some(v1::IssueCode::Unsupported) => AccountCopyFailure::Unsupported,
+        _ => AccountCopyFailure::Unknown,
+    };
+    AccountCopyState::Failed(failure)
+}
 
 impl DesktopSession {
     pub fn reconnect_account(
@@ -80,121 +117,99 @@ impl DesktopSession {
         self.run("refresh harnesses", rpc, cx, |_, _, _| {});
     }
 
-    pub fn reset_onboarding_batches(&mut self) {
-        self.onboarding_accounts_batch_seq = self.onboarding_accounts_batch_seq.wrapping_add(1);
-        self.onboarding_workspaces_batch_seq = self.onboarding_workspaces_batch_seq.wrapping_add(1);
-        self.onboarding_accounts_batch = OnboardingBatchState::default();
-        self.onboarding_workspaces_batch = OnboardingBatchState::default();
-    }
-
-    pub fn add_named_account_sources_batch(
+    /// Copies the logins one after another and keeps a result per row.
+    /// `advance` opens once all of them are added and no earlier row is left failed.
+    pub fn copy_onboarding_accounts(
         &mut self,
-        items: Vec<(String, v1::AccountSource, Option<String>)>,
-        advance_on_success: Option<OnboardingStep>,
+        requests: Vec<AccountCopyRequest>,
+        advance: Option<OnboardingStep>,
         cx: &mut Context<Self>,
     ) {
-        if self.onboarding_accounts_batch.phase == OnboardingBatchPhase::Running {
+        if self.onboarding_accounts_batch.running || requests.is_empty() {
             return;
         }
-        let origin_step = match self.active_management {
-            Some(ManagementView::Onboarding(step)) => Some(step),
-            _ => None,
-        };
+        let origin = self.active_management;
         self.onboarding_accounts_batch_seq = self.onboarding_accounts_batch_seq.wrapping_add(1);
         let batch_seq = self.onboarding_accounts_batch_seq;
-        if items.is_empty() {
-            self.onboarding_accounts_batch = OnboardingBatchState {
-                phase: OnboardingBatchPhase::Succeeded,
-                total: 0,
-                completed: 0,
-                succeeded: 0,
-                failed: 0,
-                errors: Vec::new(),
-            };
-            if let (Some(origin), Some(step)) = (origin_step, advance_on_success)
-                && self.active_management == Some(ManagementView::Onboarding(origin))
-            {
-                self.active_management = Some(ManagementView::Onboarding(step));
-            }
-            cx.notify();
-            return;
+        self.onboarding_accounts_batch.running = true;
+        let row_ids: Vec<String> = requests.iter().map(|r| r.row_id.clone()).collect();
+        for row_id in &row_ids {
+            self.onboarding_accounts_batch
+                .set(row_id, AccountCopyState::Copying);
         }
-        self.onboarding_accounts_batch = OnboardingBatchState {
-            phase: OnboardingBatchPhase::Running,
-            total: items.len(),
-            completed: 0,
-            succeeded: 0,
-            failed: 0,
-            errors: Vec::new(),
-        };
         cx.notify();
 
         let store = self.store.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
-            for (label, source, import_source_path) in items {
-                let item_store = store.clone();
-                let item_label = label.clone();
-                let outcome = rt
-                    .spawn(async move {
-                        let receipt = item_store
-                            .add_account_source_with_import(source, import_source_path)
-                            .await
-                            .map_err(|e| format!("{item_label}: {e}"))?;
-                        require_completed_receipt(&item_label, &receipt)
-                    })
-                    .await;
-                let step_result = match outcome {
-                    Ok(res) => res,
-                    Err(join) => Err(format!("{label}: {join}")),
+            for request in requests {
+                let AccountCopyRequest {
+                    row_id,
+                    source,
+                    import_source_path,
+                } = request;
+                let provider = source.harness_key.clone();
+                let account_id = source.r#ref.as_ref().map_or_else(String::new, |r| r.id.clone());
+                let rpc = store.add_account_source_with_import(source, import_source_path);
+                let state = match rt.spawn(rpc).await {
+                    Ok(Ok(receipt)) => copy_result(&provider, account_id, &receipt),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%provider, %error, "a login was not copied");
+                        AccountCopyState::Failed(if error.is_transport() {
+                            AccountCopyFailure::NoAnswer
+                        } else {
+                            AccountCopyFailure::Unknown
+                        })
+                    }
+                    Err(error) => {
+                        tracing::warn!(%provider, %error, "a login was not copied");
+                        AccountCopyState::Failed(AccountCopyFailure::Unknown)
+                    }
                 };
                 let alive = this.update(cx, |session, cx| {
-                    if session.onboarding_accounts_batch_seq != batch_seq {
-                        return false;
+                    let current = session.onboarding_accounts_batch_seq == batch_seq;
+                    if current {
+                        session.onboarding_accounts_batch.set(&row_id, state);
+                        cx.notify();
                     }
-                    session.onboarding_accounts_batch.completed += 1;
-                    match step_result {
-                        Ok(()) => session.onboarding_accounts_batch.succeeded += 1,
-                        Err(reason) => {
-                            tracing::warn!(%reason, "onboarding account batch item failed");
-                            session.onboarding_accounts_batch.failed += 1;
-                            session.onboarding_accounts_batch.errors.push(reason);
-                        }
-                    }
-                    cx.notify();
-                    true
+                    current
                 });
                 if !matches!(alive, Ok(true)) {
                     return;
                 }
             }
 
-            let refresh_store = store.clone();
-            let _ = rt
-                .spawn(async move {
-                    if let Err(error) = refresh_store.refresh_account_sources().await {
-                        tracing::warn!(%error, "onboarding account batch refresh_account_sources failed");
-                    }
-                    if let Err(error) = refresh_store.refresh_harnesses().await {
-                        tracing::warn!(%error, "onboarding account batch refresh_harnesses failed");
-                    }
-                })
-                .await;
+            let refreshed = rt.spawn(async move {
+                if let Err(error) = store.refresh_account_sources().await {
+                    tracing::warn!(%error, "the new accounts were not read back");
+                }
+                if let Err(error) = store.refresh_harnesses().await {
+                    tracing::warn!(%error, "the providers were not read back after adding accounts");
+                }
+            });
+            if let Err(error) = refreshed.await {
+                tracing::warn!(%error, "reading back the new accounts stopped early");
+            }
 
             this.update(cx, |session, cx| {
                 if session.onboarding_accounts_batch_seq != batch_seq {
                     return;
                 }
                 session.apply_store_snapshot(session.store.snapshot(), cx);
-                let ok = session.onboarding_accounts_batch.failed == 0;
-                session.onboarding_accounts_batch.phase = if ok {
-                    OnboardingBatchPhase::Succeeded
-                } else {
-                    OnboardingBatchPhase::Failed
+                let batch = &mut session.onboarding_accounts_batch;
+                batch.running = false;
+                let added = |id: &String| {
+                    matches!(batch.state(id), Some(AccountCopyState::Added { .. }))
                 };
-                if ok
-                    && let (Some(origin), Some(step)) = (origin_step, advance_on_success)
-                    && session.active_management == Some(ManagementView::Onboarding(origin))
+                let any_failed = batch
+                    .copies
+                    .iter()
+                    .any(|copy| matches!(copy.state, AccountCopyState::Failed(_)));
+                if let Some(step) = advance
+                    && row_ids.iter().all(added)
+                    && !any_failed
+                    && session.active_management == origin
+                    && matches!(origin, Some(ManagementView::Onboarding(_)))
                 {
                     session.active_management = Some(ManagementView::Onboarding(step));
                 }
@@ -296,5 +311,58 @@ impl DesktopSession {
             callback_uri,
         );
         self.run_account_source_receipt("launch local account login", rpc, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(code: v1::IssueCode, blocker: Option<&str>) -> AccountCopyState {
+        let receipt = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Rejected as i32),
+            issue: Some(v1::Issue {
+                code: Some(code as i32),
+                blockers: blocker.map(|kind| v1::Ref {
+                    kind: kind.to_owned(),
+                    id: "claude-work".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        copy_result("claude", String::new(), &receipt)
+    }
+
+    #[test]
+    fn a_login_that_is_already_an_account_is_not_a_failure() {
+        use v1::IssueCode::GateBlocked;
+        let connected = AccountCopyState::AlreadyConnected {
+            account_id: "claude-work".to_owned(),
+        };
+        assert_eq!(refused(GateBlocked, Some("account_sources")), connected);
+        let unknown = AccountCopyState::Failed(AccountCopyFailure::Unknown);
+        assert_eq!(refused(GateBlocked, None), unknown);
+        assert_eq!(refused(GateBlocked, Some("lease")), unknown);
+    }
+
+    #[test]
+    fn every_refusal_has_its_own_reason() {
+        for (code, failure) in [
+            (v1::IssueCode::InvalidArgument, AccountCopyFailure::NoLogin),
+            (
+                v1::IssueCode::RevisionConflict,
+                AccountCopyFailure::NameTaken,
+            ),
+            (
+                v1::IssueCode::PermissionDenied,
+                AccountCopyFailure::NotAllowed,
+            ),
+            (v1::IssueCode::Unsupported, AccountCopyFailure::Unsupported),
+            (v1::IssueCode::ProviderFailure, AccountCopyFailure::Unknown),
+        ] {
+            assert_eq!(refused(code, None), AccountCopyState::Failed(failure));
+        }
     }
 }
