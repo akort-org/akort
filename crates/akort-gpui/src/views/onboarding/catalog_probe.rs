@@ -17,11 +17,13 @@ use super::catalog_ops::validate_custom_v1_url;
 
 const MAX_AUTH_FILE_BYTES: u64 = 1_048_576;
 const MAX_JSON_DEPTH: usize = 129;
+const MAX_T3_ANTIGRAVITY_PROFILES: usize = 64;
 
 #[derive(Clone, Copy)]
 enum AuthShape {
     Claude,
     Codex,
+    AntigravityToken,
     NonEmptyObject,
 }
 
@@ -221,6 +223,9 @@ fn validate_auth_json(bytes: &[u8], shape: AuthShape) -> bool {
             (AuthShape::Codex, Some("tokens")) => {
                 Some((&["access_token", "refresh_token", "id_token"], true))
             }
+            (AuthShape::AntigravityToken, Some("token")) => {
+                Some((&["access_token", "refresh_token"], false))
+            }
             _ => None,
         };
         if let Some((keys, require_all)) = nested {
@@ -252,6 +257,8 @@ fn validate_auth_json(bytes: &[u8], shape: AuthShape) -> bool {
             (AuthShape::Claude, Some("accessToken")) => Some(0u8),
             (AuthShape::Claude, Some("apiKey")) => Some(1u8),
             (AuthShape::Codex, Some("OPENAI_API_KEY")) => Some(0u8),
+            (AuthShape::AntigravityToken, Some("refresh_token")) => Some(0u8),
+            (AuthShape::AntigravityToken, Some("access_token")) => Some(1u8),
             _ => None,
         } {
             if s.non_empty_str()? {
@@ -267,7 +274,9 @@ fn validate_auth_json(bytes: &[u8], shape: AuthShape) -> bool {
     s.ws();
     let valid = match shape {
         AuthShape::NonEmptyObject => any_key,
-        AuthShape::Claude | AuthShape::Codex => nested_ok || top_mask != 0,
+        AuthShape::Claude | AuthShape::Codex | AuthShape::AntigravityToken => {
+            nested_ok || top_mask != 0
+        }
     };
     ok.is_some() && valid && s.pos == s.src.len()
 }
@@ -356,13 +365,85 @@ fn unique_hydrated_slug(subs: &[NamedSubscription], base: String) -> String {
         .unwrap_or(base)
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn has_usable_antigravity_auth_dir(dir: &Path) -> bool {
+    const FILES: &[(&str, AuthShape)] = &[
+        ("acp_token.json", AuthShape::AntigravityToken),
+        ("antigravity-oauth-token", AuthShape::AntigravityToken),
+        ("auth.json", AuthShape::NonEmptyObject),
+        ("credentials.json", AuthShape::NonEmptyObject),
+    ];
+    is_real_dir(dir)
+        && FILES
+            .iter()
+            .any(|&(file, shape)| has_usable_json_auth_file(dir, file, shape))
+}
+
+fn probe_antigravity_auth(home: &Path) -> Option<(String, Option<String>)> {
+    const STATIC_DIRS: &[&[&str]] = &[
+        &[".gemini", "antigravity-cli"],
+        &[".gemini", "antigravity-acp"],
+        &[".gemini", "antigravity"],
+        &[".antigravity"],
+        &[".config", "antigravity"],
+    ];
+    for segments in STATIC_DIRS {
+        let mut dir = home.to_path_buf();
+        let mut ok = true;
+        for seg in *segments {
+            dir.push(seg);
+            if !is_real_dir(&dir) {
+                ok = false;
+                break;
+            }
+        }
+        if ok && has_usable_antigravity_auth_dir(&dir) {
+            return Some((ISOLATED_CLI_LOGIN_HINT.to_owned(), None));
+        }
+    }
+
+    let mut t3_root = home.to_path_buf();
+    for seg in [".t3", "userdata", "providers", "antigravity"] {
+        t3_root.push(seg);
+        if !is_real_dir(&t3_root) {
+            return None;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&t3_root) else {
+        return None;
+    };
+    let mut profiles = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_real_dir(&path) {
+            profiles.push(path);
+            if profiles.len() >= MAX_T3_ANTIGRAVITY_PROFILES {
+                break;
+            }
+        }
+    }
+    profiles.sort();
+    for profile in profiles {
+        for sub in ["antigravity-acp", "antigravity-cli"] {
+            if has_usable_antigravity_auth_dir(&profile.join(sub)) {
+                return Some((ISOLATED_CLI_LOGIN_HINT.to_owned(), None));
+            }
+        }
+    }
+    None
+}
+
 fn probe_builtin_auth(id: &str, home: Option<&Path>) -> Option<(String, Option<String>)> {
-    const AF: &[&str] = &["auth.json", "credentials.json"];
     let h = home?;
+    if id == "antigravity" {
+        return probe_antigravity_auth(h);
+    }
     let (rels, files): (&[&str], &[&str]) = match id {
         "claude" => (&[".claude"], &[".credentials.json"]),
         "codex" => (&[".codex"], &["auth.json"]),
-        "antigravity" => (&[".antigravity", ".config/antigravity"], AF),
         "opencode" => (
             &[".local/share/opencode", ".config/opencode"],
             &["auth.json"],

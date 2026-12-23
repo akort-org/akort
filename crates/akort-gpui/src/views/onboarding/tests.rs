@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use akort_client::StoreSnapshot;
 
@@ -358,4 +358,104 @@ fn probe_preserves_distinct_legacy_account_ids_normalizing_to_same_slug() {
         .collect();
     assert_eq!(ids, vec!["claude-Personal", "claude_personal"]);
     assert_eq!(validate_selected_accounts(&probed).expect("valid"), 2);
+}
+
+#[test]
+fn probe_detects_antigravity_in_t3_and_gemini_paths_and_rejects_dummy_or_symlink() {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "akort-onboarding-antigravity-{}",
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let _guard = TempDirGuard(root.clone());
+
+    let snapshot = StoreSnapshot::default();
+    let mut uid = 1;
+    let detected = |home: &Path, uid: &mut u64| {
+        let probed = probe_local_providers_with_env(Some(home), None, &snapshot, uid);
+        let ag = probed.into_iter().find(|p| p.id == "antigravity").unwrap();
+        assert!(ag.import_source_path.is_none());
+        ag.detected
+    };
+
+    // Empty .gemini/antigravity-cli and tokenless T3 profile must not trigger detection.
+    std::fs::create_dir_all(root.join(".gemini/antigravity-cli")).unwrap();
+    let empty_profile = root.join(".t3/userdata/providers/antigravity/1111empty/antigravity-acp");
+    std::fs::create_dir_all(&empty_profile).unwrap();
+    assert!(!detected(&root, &mut uid));
+
+    // Invalid/empty JSON in acp_token.json and antigravity-oauth-token must be rejected.
+    let active_profile = root.join(".t3/userdata/providers/antigravity/2222active/antigravity-acp");
+    std::fs::create_dir_all(&active_profile).unwrap();
+    for (file, body) in [
+        ("acp_token.json", &b"{}"[..]),
+        ("acp_token.json", br#"{"refresh_token":"   "}"#),
+        ("antigravity-oauth-token", br#"{"token":{}}"#),
+        (
+            "antigravity-oauth-token",
+            br#"{"token":{"access_token":"  "}}"#,
+        ),
+    ] {
+        std::fs::write(active_profile.join(file), body).unwrap();
+        assert!(!detected(&root, &mut uid), "{file} should be rejected");
+        let _ = std::fs::remove_file(active_profile.join(file));
+    }
+
+    // Valid T3 antigravity-oauth-token is detected even with an empty sibling profile.
+    std::fs::write(
+        active_profile.join("antigravity-oauth-token"),
+        br#"{"auth_method":"oauth","token":{"access_token":"ya29.test","refresh_token":"1//test"}}"#,
+    )
+    .unwrap();
+    let probed = probe_local_providers_with_env(Some(&root), None, &snapshot, &mut uid);
+    let ag = probed.iter().find(|p| p.id == "antigravity").unwrap();
+    assert!(ag.detected && ag.checked);
+    assert!(ag.import_source_path.is_none());
+    assert_eq!(ag.subs[0].origin_tag, "Isolated home · CLI login required");
+    let _ = std::fs::remove_file(active_profile.join("antigravity-oauth-token"));
+
+    // Valid T3 acp_token.json is detected.
+    std::fs::write(
+        active_profile.join("acp_token.json"),
+        br#"{"client_id":"cid","refresh_token":"1//test-refresh"}"#,
+    )
+    .unwrap();
+    assert!(detected(&root, &mut uid));
+    let _ = std::fs::remove_dir_all(root.join(".t3"));
+    assert!(!detected(&root, &mut uid));
+
+    // Standalone ~/.gemini/antigravity-cli/acp_token.json is detected.
+    std::fs::write(
+        root.join(".gemini/antigravity-cli/acp_token.json"),
+        br#"{"refresh_token":"1//standalone"}"#,
+    )
+    .unwrap();
+    assert!(detected(&root, &mut uid));
+    let _ = std::fs::remove_file(root.join(".gemini/antigravity-cli/acp_token.json"));
+
+    #[cfg(unix)]
+    {
+        // Symlinked T3 profile dir or auth file must be refused.
+        let outside = root.join("outside-ag");
+        std::fs::create_dir_all(outside.join("antigravity-acp")).unwrap();
+        std::fs::write(
+            outside.join("antigravity-acp/acp_token.json"),
+            br#"{"refresh_token":"1//outside"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".t3/userdata/providers/antigravity")).unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            root.join(".t3/userdata/providers/antigravity/linked"),
+        )
+        .unwrap();
+        assert!(!detected(&root, &mut uid));
+    }
 }
