@@ -9,10 +9,11 @@ use crate::v1;
 use super::detect::DetectedImportSource;
 use super::items::item_id;
 use super::model::ImportSourceKind;
-use super::scan::cached_detected_sources;
+use super::scan::{cached_detected_sources, cached_root_aliases};
 use super::state::{ensure_session_selection, ui_state};
 use super::workspace_data::{
-    canonical_source_path, discover_workspaces_from_session, manifest_covers_local_source,
+    apply_root_aliases, canonical_source_path, discover_workspaces_from_session,
+    manifest_covers_local_source,
 };
 
 pub(super) fn unpreviewed_local_sources_from_parts<'a>(
@@ -93,12 +94,14 @@ pub fn build_workspace_import_ops(
 
     let mut manifest_selected: BTreeMap<String, (v1::Ref, BTreeSet<String>)> = BTreeMap::new();
     let mut local_repos: Vec<(String, String)> = Vec::new();
+    let root_aliases = cached_root_aliases(cx);
     let existing_projects: HashSet<String> = session
         .all_projects()
         .into_iter()
         .filter_map(|p| {
             let raw = p.workspace_ref.as_ref()?.id.as_str();
-            normalize_workspace_key(raw).or_else(|| Some(raw.to_owned()))
+            let norm = normalize_workspace_key(raw).unwrap_or_else(|| raw.to_owned());
+            Some(apply_root_aliases(&norm, &root_aliases))
         })
         .collect();
 

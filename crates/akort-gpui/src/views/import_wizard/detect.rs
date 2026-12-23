@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -83,13 +83,20 @@ fn git_repo_recency_ms(dir: &Path) -> Option<i64> {
         .max()
 }
 
-pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<DetectedLocalRepo> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct LocalRepoScan {
+    pub repos: Vec<DetectedLocalRepo>,
+    pub root_aliases: Vec<(String, String)>,
+}
+
+pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) -> LocalRepoScan {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
 
     let mut seen_roots = HashSet::new();
     #[cfg(unix)]
-    let mut seen_root_inodes = HashSet::new();
+    let mut seen_root_inodes: HashMap<(u64, u64), String> = HashMap::new();
+    let mut root_aliases = Vec::new();
     let mut seen_repos = HashSet::new();
     let mut repos = Vec::new();
     let mut visited = 0usize;
@@ -108,11 +115,18 @@ pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<Detected
         if !seen_roots.insert(canon_root.clone()) {
             continue;
         }
+        let norm_root = normalize_workspace_key(&canon_root.to_string_lossy())
+            .unwrap_or_else(|| canon_root.to_string_lossy().into_owned());
         #[cfg(unix)]
-        if let Ok(canon_meta) = std::fs::metadata(&canon_root)
-            && !seen_root_inodes.insert((canon_meta.dev(), canon_meta.ino()))
-        {
-            continue;
+        if let Ok(canon_meta) = std::fs::metadata(&canon_root) {
+            let inode = (canon_meta.dev(), canon_meta.ino());
+            if let Some(primary) = seen_root_inodes.get(&inode) {
+                if *primary != norm_root {
+                    root_aliases.push((norm_root, primary.clone()));
+                }
+                continue;
+            }
+            seen_root_inodes.insert(inode, norm_root);
         }
         let Ok(entries) = std::fs::read_dir(&canon_root) else {
             continue;
@@ -153,10 +167,17 @@ pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<Detected
         })
     });
     repos.truncate(MAX_LOCAL_REPOS);
-    repos
+    LocalRepoScan {
+        repos,
+        root_aliases,
+    }
 }
 
-pub fn detect_local_git_repos() -> Vec<DetectedLocalRepo> {
+pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<DetectedLocalRepo> {
+    detect_local_git_repos_with_aliases_in_roots(roots).repos
+}
+
+pub(super) fn detect_local_git_repos_with_aliases() -> LocalRepoScan {
     let mut roots = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         let home = canonical_home_dir(Path::new(&home));
@@ -165,7 +186,11 @@ pub fn detect_local_git_repos() -> Vec<DetectedLocalRepo> {
         }
     }
     roots.push(PathBuf::from("/projects"));
-    detect_local_git_repos_in_roots(&roots)
+    detect_local_git_repos_with_aliases_in_roots(&roots)
+}
+
+pub fn detect_local_git_repos() -> Vec<DetectedLocalRepo> {
+    detect_local_git_repos_with_aliases().repos
 }
 
 pub fn shorten_home_path(path: &str) -> String {

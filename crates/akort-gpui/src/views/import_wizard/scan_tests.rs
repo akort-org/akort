@@ -31,6 +31,7 @@ fn found(name: &str) -> LocalDiscovery {
             display_name: name.to_owned(),
             modified_at_ms: Some(i64::MAX / 2),
         }],
+        root_aliases: Vec::new(),
     }
 }
 

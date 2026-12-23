@@ -9,7 +9,9 @@ use super::detect::{
 };
 use super::model::removable_copy;
 use super::state::{ensure_selection_initialized, ui_state};
-use super::workspace_data::discover_workspaces_from_parts;
+use super::workspace_data::{
+    apply_root_aliases, discover_workspaces_from_parts, discover_workspaces_from_parts_with_aliases,
+};
 use super::workspace_ops::unpreviewed_local_sources_from_parts;
 use super::*;
 use crate::v1;
@@ -419,5 +421,115 @@ fn late_arriving_active_workspaces_auto_select_until_user_edits_selection(
         ui_state(cx).user_edited_selection = true;
         ensure_selection_initialized(&third, cx);
         assert!(!ui_state(cx).selected_paths.contains("/projects/after-edit"));
+    });
+}
+
+#[gpui::test]
+fn root_aliases_merge_manifests_and_preserve_user_edited_selection(cx: &mut gpui::TestAppContext) {
+    let now_ms: i64 = 1_800_000_000_000;
+    let mk_ts = |ms: i64| {
+        akort_proto::utc_to_timestamp(chrono::DateTime::from_timestamp_millis(ms).unwrap())
+    };
+    let aliases = vec![("/projects".to_owned(), "/home/dev/projects".to_owned())];
+    assert_eq!(
+        apply_root_aliases("/projects/akort", &aliases),
+        "/home/dev/projects/akort"
+    );
+    assert_eq!(
+        apply_root_aliases("/projects-other/akort", &aliases),
+        "/projects-other/akort"
+    );
+
+    let local_repos = vec![DetectedLocalRepo {
+        canonical_path: "/home/dev/projects/akort".to_owned(),
+        display_name: "akort".to_owned(),
+        modified_at_ms: Some(now_ms - 60_000),
+    }];
+    let initial = discover_workspaces_from_parts_with_aliases(
+        &[],
+        |_| vec![],
+        &local_repos,
+        &[],
+        &aliases,
+        now_ms,
+    );
+    cx.update(|cx| {
+        ensure_selection_initialized(&initial, cx);
+        ui_state(cx).user_edited_selection = true;
+        assert!(
+            ui_state(cx)
+                .selected_paths
+                .contains("/home/dev/projects/akort")
+        );
+    });
+
+    // Two manifests spelling the same repo via `/projects` and `/home/dev/projects` arrive later.
+    let m_t3 = v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: "imp-t3".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: "t3_code".to_owned(),
+            id: "/home/dev/.t3/userdata".to_owned(),
+            revision: 0,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        item_count: 1,
+        ..Default::default()
+    };
+    let m_cl = v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: "imp-cl".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: "claude_code".to_owned(),
+            id: "/home/dev/.claude".to_owned(),
+            revision: 0,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        item_count: 1,
+        ..Default::default()
+    };
+    let mut t3_thread = make_item("t1", Some("thread"), v1::ImportItemDisposition::New);
+    t3_thread.manifest_id = "imp-t3".to_owned();
+    t3_thread.workspace_root = Some("/projects/akort".to_owned());
+    t3_thread.updated_at = Some(mk_ts(now_ms - 30_000));
+
+    let mut cl_thread = make_item("c1", Some("thread"), v1::ImportItemDisposition::New);
+    cl_thread.manifest_id = "imp-cl".to_owned();
+    cl_thread.workspace_root = Some("/home/dev/projects/akort".to_owned());
+    cl_thread.updated_at = Some(mk_ts(now_ms - 10_000));
+
+    let merged = discover_workspaces_from_parts_with_aliases(
+        &[&m_t3, &m_cl],
+        |id| match id {
+            "imp-t3" => vec![&t3_thread],
+            "imp-cl" => vec![&cl_thread],
+            _ => vec![],
+        },
+        &local_repos,
+        &[],
+        &aliases,
+        now_ms,
+    );
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].canonical_path, "/home/dev/projects/akort");
+    assert_eq!(merged[0].thread_count, 2);
+    assert_eq!(merged[0].manifest_bindings.len(), 2);
+    // Selection made before the manifests arrived still matches the merged workspace key.
+    cx.update(|cx| {
+        assert!(
+            ui_state(cx)
+                .selected_paths
+                .contains(&merged[0].canonical_path)
+        );
     });
 }

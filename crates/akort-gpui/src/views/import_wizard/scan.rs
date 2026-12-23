@@ -5,7 +5,8 @@ use gpui::{App, Context};
 use crate::session::DesktopSession;
 
 use super::detect::{
-    DetectedImportSource, DetectedLocalRepo, detect_local_git_repos, detect_local_sources,
+    DetectedImportSource, DetectedLocalRepo, detect_local_git_repos_with_aliases,
+    detect_local_sources,
 };
 use super::state::ui_state;
 
@@ -15,13 +16,16 @@ pub(super) const SCANNING_COPY: &str = "Scanning…";
 pub(super) struct LocalDiscovery {
     pub sources: Vec<DetectedImportSource>,
     pub repos: Vec<DetectedLocalRepo>,
+    pub root_aliases: Vec<(String, String)>,
 }
 
 impl LocalDiscovery {
     fn detect() -> Self {
+        let repo_scan = detect_local_git_repos_with_aliases();
         Self {
             sources: detect_local_sources(),
-            repos: detect_local_git_repos(),
+            repos: repo_scan.repos,
+            root_aliases: repo_scan.root_aliases,
         }
     }
 }
@@ -70,6 +74,14 @@ pub(super) fn cached_local_git_repos(cx: &mut App) -> Vec<DetectedLocalRepo> {
     st.discovered
         .as_ref()
         .map(|found| found.repos.clone())
+        .unwrap_or_default()
+}
+
+pub(super) fn cached_root_aliases(cx: &mut App) -> Vec<(String, String)> {
+    let st = ui_state(cx);
+    st.discovered
+        .as_ref()
+        .map(|found| found.root_aliases.clone())
         .unwrap_or_default()
 }
 

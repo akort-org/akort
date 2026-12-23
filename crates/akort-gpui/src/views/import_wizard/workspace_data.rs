@@ -14,7 +14,7 @@ use super::items::{
     ImportItemGroup, classify_import_item_group, item_id, parse_skipped_cap_summary,
 };
 use super::model::{ImportSourceKind, expand_leading_tilde};
-use super::scan::{cached_local_git_repos, first_scan_pending};
+use super::scan::{cached_local_git_repos, cached_root_aliases, first_scan_pending};
 use super::state::{ensure_session_selection, ui_state};
 
 #[derive(Debug, Clone)]
@@ -139,11 +139,49 @@ pub(super) fn reference_now_ms(session: &DesktopSession) -> i64 {
     }
 }
 
+pub(super) fn apply_root_aliases(path: &str, aliases: &[(String, String)]) -> String {
+    for (alias, primary) in aliases {
+        let alias = alias.trim_end_matches('/');
+        let primary = primary.trim_end_matches('/');
+        if alias.is_empty() || alias == primary {
+            continue;
+        }
+        if path == alias {
+            return primary.to_owned();
+        }
+        if let Some(rest) = path.strip_prefix(alias)
+            && rest.starts_with('/')
+        {
+            return format!("{primary}{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+#[cfg(test)]
 pub(super) fn discover_workspaces_from_parts<'a>(
     manifests: &[&'a v1::ImportManifest],
     items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
     local_repos: &[DetectedLocalRepo],
     manual_folders: &[String],
+    now_ms: i64,
+) -> Vec<DiscoveredWorkspace> {
+    discover_workspaces_from_parts_with_aliases(
+        manifests,
+        items_for,
+        local_repos,
+        manual_folders,
+        &[],
+        now_ms,
+    )
+}
+
+pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
+    manifests: &[&'a v1::ImportManifest],
+    items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
+    local_repos: &[DetectedLocalRepo],
+    manual_folders: &[String],
+    root_aliases: &[(String, String)],
     now_ms: i64,
 ) -> Vec<DiscoveredWorkspace> {
     let mut candidates = Vec::new();
@@ -204,6 +242,7 @@ pub(super) fn discover_workspaces_from_parts<'a>(
             let Some(canonical_path) = canonical_path else {
                 continue;
             };
+            let canonical_path = apply_root_aliases(&canonical_path, root_aliases);
             let display_name = if group == ImportItemGroup::Projects {
                 item.title.clone().or_else(|| item.project_key.clone())
             } else {
@@ -225,31 +264,9 @@ pub(super) fn discover_workspaces_from_parts<'a>(
             });
         }
     }
-    #[cfg(unix)]
-    let manifest_inodes: HashMap<(u64, u64), String> = {
-        use std::os::unix::fs::MetadataExt as _;
-        let mut map = HashMap::new();
-        for c in &candidates {
-            if let Ok(meta) = std::fs::metadata(&c.canonical_path) {
-                map.entry((meta.dev(), meta.ino()))
-                    .or_insert_with(|| c.canonical_path.clone());
-            }
-        }
-        map
-    };
     for repo in local_repos {
-        #[cfg(unix)]
-        let canonical_path = {
-            use std::os::unix::fs::MetadataExt as _;
-            std::fs::metadata(&repo.canonical_path)
-                .ok()
-                .and_then(|meta| manifest_inodes.get(&(meta.dev(), meta.ino())).cloned())
-                .unwrap_or_else(|| repo.canonical_path.clone())
-        };
-        #[cfg(not(unix))]
-        let canonical_path = repo.canonical_path.clone();
         candidates.push(WorkspaceCandidate {
-            canonical_path,
+            canonical_path: apply_root_aliases(&repo.canonical_path, root_aliases),
             display_name: Some(repo.display_name.clone()),
             source: WorkspaceSourceKind::LocalRepo,
             thread_count: 0,
@@ -261,7 +278,7 @@ pub(super) fn discover_workspaces_from_parts<'a>(
     }
     for folder in manual_folders {
         candidates.push(WorkspaceCandidate {
-            canonical_path: folder.clone(),
+            canonical_path: apply_root_aliases(folder, root_aliases),
             display_name: None,
             source: WorkspaceSourceKind::LocalRepo,
             thread_count: 0,
@@ -279,18 +296,19 @@ pub fn discover_workspaces_from_session(
     cx: &mut App,
 ) -> Vec<DiscoveredWorkspace> {
     let manifests = session.import_manifests();
-    let local_repos = if session.is_shadow() {
-        Vec::new()
+    let (local_repos, root_aliases) = if session.is_shadow() {
+        (Vec::new(), Vec::new())
     } else {
-        cached_local_git_repos(cx)
+        (cached_local_git_repos(cx), cached_root_aliases(cx))
     };
     let manual_folders = ui_state(cx).manual_folders.clone();
     let now_ms = reference_now_ms(session);
-    discover_workspaces_from_parts(
+    discover_workspaces_from_parts_with_aliases(
         &manifests,
         |id| session.import_items(id),
         &local_repos,
         &manual_folders,
+        &root_aliases,
         now_ms,
     )
 }
@@ -361,6 +379,7 @@ pub(super) fn try_add_folder_path(
         cx.notify();
         return false;
     };
+    let canonical = apply_root_aliases(&canonical, &cached_root_aliases(cx));
     let st = ui_state(cx);
     if !st.manual_folders.contains(&canonical) {
         st.manual_folders.push(canonical.clone());
