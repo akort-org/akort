@@ -17,7 +17,7 @@ pub(super) fn render_pins(
     let sub_tab = ui_state().lock().pools_sub_tab;
     let account_labels: HashMap<&str, &str> = accounts
         .iter()
-        .map(|a| (a.id, a.account.label.as_str()))
+        .map(|a| (a.row.id.as_str(), a.row.label.as_str()))
         .collect();
     let mut live_pins: Vec<&v1::Pin> = session
         .snapshot

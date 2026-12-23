@@ -43,6 +43,8 @@ pub(super) struct RoutingUiState {
     pub(super) matrix_show_all: bool,
     pub(super) matrix_search_subscribed: Option<EntityId>,
     pub(super) capabilities_cache: HashMap<String, Vec<v1::Capability>>,
+    /// Providers the host gave no capabilities for, so built-in values stand in.
+    pub(super) capabilities_unread: HashSet<String>,
     pub(super) capabilities_fetched_rev: Option<u64>,
     pub(super) selected_cell: (String, usize),
     pub(super) selected_role: String,
@@ -77,6 +79,7 @@ impl Default for RoutingUiState {
             matrix_show_all: false,
             matrix_search_subscribed: None,
             capabilities_cache: HashMap::new(),
+            capabilities_unread: HashSet::new(),
             capabilities_fetched_rev: None,
             selected_cell: (HARNESS_CLAUDE.to_owned(), 8),
             selected_role: "Implementer".to_owned(),

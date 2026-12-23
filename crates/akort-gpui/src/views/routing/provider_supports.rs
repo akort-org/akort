@@ -15,7 +15,11 @@ pub(super) fn summary(row: Option<&MatrixRowData>) -> String {
     format!("{full} of {}", row.caps.len())
 }
 
-pub(super) fn render_list(row: Option<&MatrixRowData>, bump: f32) -> Div {
+pub(super) fn render_list(
+    row: Option<&MatrixRowData>,
+    notice_text: Option<String>,
+    bump: f32,
+) -> Div {
     let Some(data) = row else {
         return col().px(px(16.0)).py(px(12.0)).child(components::metadata(
             theme::size::CHROME_SMALL + bump,
@@ -31,7 +35,13 @@ pub(super) fn render_list(row: Option<&MatrixRowData>, bump: f32) -> Div {
                 .debug_selector(move || selector)
                 .into_any_element()
         });
-    divided(items)
+    let warning = notice_text.map(|text| {
+        notice(components::Tone::Warn, text, bump)
+            .mx(px(16.0))
+            .my(px(10.0))
+            .debug_selector(|| "provider-supports-built-in".to_owned())
+    });
+    col().children(warning).child(divided(items))
 }
 
 fn row_line(name: &'static str, cap: &matrix_data::MatrixCellData, bump: f32) -> Div {

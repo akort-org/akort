@@ -70,7 +70,7 @@ pub use state::set_selected_harness;
 use std::collections::{HashMap, HashSet};
 use std::path::Component;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{
     ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, HARNESS_CLAUDE, HARNESS_CODEX,
@@ -92,7 +92,7 @@ use add_source_submit::{AddSourceSubmissionEntry, fail_add_source};
 use cooldown::CooldownTickerState;
 use local_login::{LocalLoginEntry, fail_local_login};
 use matrix_data::{
-    CapLevel, MATRIX_COLS, MatrixRowData, build_matrix_rows, cap_level_glyph,
+    CapLevel, MATRIX_COLS, MatrixRowData, build_matrix_rows, built_in_notice, cap_level_glyph,
     ensure_capabilities_fetched,
 };
 use mcp::CachedMcpServers;

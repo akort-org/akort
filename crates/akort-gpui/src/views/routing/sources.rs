@@ -4,9 +4,7 @@ use super::frame::quota_color;
 use super::provider::named;
 use super::*;
 use crate::components::Tone;
-use crate::session::SettingsAnchor;
 use crate::views::import_wizard::shorten_home_path;
-use crate::views::settings::parts::anchor_target;
 use crate::views::settings::widgets::switch;
 
 /// Outcome of the last CLI sign-in, shown until dismissed.
@@ -47,11 +45,10 @@ pub(super) fn render_login_state(bump: f32, cx: &mut Context<DesktopSession>) ->
     )
 }
 
-/// The list behind "Sign-in order"; `highlighted` names the source a deep link points at.
+/// The list behind "Sign-in order".
 pub(super) fn render_sources(
     session: &DesktopSession,
     rows: &[UnifiedAccountRow],
-    highlighted: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
@@ -76,12 +73,7 @@ pub(super) fn render_sources(
     let mut items = vec![header.into_any_element()];
     for (idx, source) in rows.iter().enumerate() {
         let item = render_source(session, source, idx > 0, idx + 1 < rows.len(), bump, cx);
-        items.push(if highlighted == Some(source.source_id.as_str()) {
-            let anchor = SettingsAnchor::Account(source.source_id.clone());
-            anchor_target(session, &anchor, item, cx).into_any_element()
-        } else {
-            item.into_any_element()
-        });
+        items.push(item.into_any_element());
     }
     divided(items)
 }

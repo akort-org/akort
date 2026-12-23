@@ -1,13 +1,15 @@
 //! The accounts of one provider and the card that lists them.
 
+use super::accounts_model::{AccountRow, provider_accounts, row_id};
 use super::*;
 use crate::session::SettingsAnchor;
 use crate::views::settings::parts::anchor_target;
 
 pub(super) struct PoolAccount<'a> {
-    /// The host's own id, which every action is sent for.
-    pub(super) id: &'a str,
-    pub(super) account: &'a v1::Account,
+    /// The row the Accounts table shows for it; its id is what every action is sent for.
+    pub(super) row: AccountRow,
+    /// `None` while the host reports only a sign-in source.
+    pub(super) account: Option<&'a v1::Account>,
     pub(super) agents: usize,
     sources: Vec<&'a v1::AccountSource>,
 }
@@ -17,9 +19,9 @@ fn source_id(source: &v1::AccountSource) -> &str {
 }
 
 impl PoolAccount<'_> {
-    /// True for the account's id and for the id of a sign-in source it runs on.
+    /// True for the row's id and for the id of a sign-in source it runs on.
     pub(super) fn answers_to(&self, id: &str) -> bool {
-        self.id == id || self.sources.iter().any(|source| source_id(source) == id)
+        self.row.id == id || self.sources.iter().any(|source| source_id(source) == id)
     }
 
     /// The sign-in folder the host reports, if it reports one.
@@ -32,81 +34,65 @@ impl PoolAccount<'_> {
     }
 }
 
-/// Accounts of `harness` in the order they are listed.
+/// Accounts of `harness` in the order the Accounts table lists them.
 pub(super) fn pool_accounts<'a>(
     snapshot: &'a StoreSnapshot,
     harness: &str,
+    now: i64,
 ) -> Vec<PoolAccount<'a>> {
-    let joined: Vec<(&v1::AccountSource, &v1::Account)> = snapshot
+    let sources: Vec<(UnifiedAccountRow, &v1::AccountSource)> = snapshot
         .account_sources
-        .iter()
-        .filter_map(|(id, source)| {
-            let account = snapshot.account_source_status(id)?.account?;
-            Some((source, account))
-        })
+        .values()
+        .filter(|source| providers::same_provider(&source.harness_key, harness))
+        .map(|source| (build_unified_account_row(snapshot, source, now), source))
         .collect();
-    let mut accounts: Vec<PoolAccount<'a>> = snapshot
-        .accounts
-        .iter()
-        .filter(|(_, account)| providers::same_provider(&account.harness_key, harness))
-        .map(|(id, account)| PoolAccount {
-            id,
-            account,
-            agents: snapshot.pins_on(id),
-            sources: joined
+    provider_accounts(snapshot, harness, now)
+        .into_iter()
+        .map(|row| PoolAccount {
+            account: snapshot.accounts.get(&row.id),
+            agents: snapshot.pins_on(&row.id),
+            sources: sources
                 .iter()
-                .filter(|(_, owner)| std::ptr::eq(*owner, account))
-                .map(|(source, _)| *source)
+                .filter(|(source, _)| row_id(source) == row.id)
+                .map(|(_, source)| *source)
                 .collect(),
+            row,
         })
-        .collect();
-    accounts.sort_by(|a, b| {
-        let key =
-            |row: &PoolAccount<'a>| (account_rank(&row.account.label), row.account.label.clone());
-        key(a).cmp(&key(b)).then_with(|| a.id.cmp(b.id))
-    });
-    accounts
-}
-
-fn account_rank(label: &str) -> usize {
-    ["North", "Team", "Studio"]
-        .iter()
-        .position(|known| *known == label)
-        .unwrap_or(3)
+        .collect()
 }
 
 pub(super) fn unsupported_reason(label: &str) -> String {
     format!("Accounts for {label} cannot be added from Akort")
 }
 
+pub(super) fn render_empty(target: &account_setup::AccountTarget, label: &str) -> Div {
+    let body = if target.binding.is_some() {
+        "Add an account so agents can run on this provider.".to_owned()
+    } else {
+        format!("{}.", unsupported_reason(label))
+    };
+    components::card().child(components::empty_state(
+        "user-round",
+        "No accounts connected",
+        body,
+    ))
+}
+
 pub(super) fn render_accounts_card(
     session: &DesktopSession,
-    target: &account_setup::AccountTarget,
-    label: &str,
     accounts: &[PoolAccount<'_>],
     narrow: bool,
+    now: i64,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    if accounts.is_empty() {
-        let body = if target.binding.is_some() {
-            "Add an account so agents can run on this provider.".to_owned()
-        } else {
-            format!("{}.", unsupported_reason(label))
-        };
-        return components::card().child(components::empty_state(
-            "user-round",
-            "No accounts connected",
-            body,
-        ));
-    }
     let rows: Vec<AnyElement> = accounts
         .iter()
         .map(|account| {
-            let row = pool_account::render_account(session, account, narrow, bump, cx);
+            let row = pool_account::render_account(session, account, narrow, now, bump, cx);
             let anchor = match &session.settings_anchor {
                 Some(SettingsAnchor::Account(id)) if account.answers_to(id) => id.clone(),
-                _ => account.id.to_owned(),
+                _ => account.row.id.clone(),
             };
             anchor_target(session, &SettingsAnchor::Account(anchor), row, cx).into_any_element()
         })
@@ -154,10 +140,10 @@ mod tests {
         snapshot
     }
 
-    fn homes(snapshot: &StoreSnapshot) -> Vec<(&str, Option<String>)> {
-        pool_accounts(snapshot, "codex")
+    fn homes(snapshot: &StoreSnapshot) -> Vec<(String, Option<String>)> {
+        pool_accounts(snapshot, "codex", 0)
             .iter()
-            .map(|a| (a.id, a.home()))
+            .map(|a| (a.row.id.clone(), a.home()))
             .collect()
     }
 
@@ -168,8 +154,11 @@ mod tests {
         assert_eq!(
             homes(&snapshot(Some(&path), "me@example.com")),
             [
-                ("one", Some("~/state/accounts/codex/one".to_owned())),
-                ("two", None)
+                (
+                    "one".to_owned(),
+                    Some("~/state/accounts/codex/one".to_owned())
+                ),
+                ("two".to_owned(), None)
             ]
         );
         assert_eq!(homes(&snapshot(None, "me"))[0].1, None);

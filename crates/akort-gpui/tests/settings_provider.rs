@@ -11,7 +11,7 @@ use akort_client::shadow::atlas::{
 use akort_gpui::session::{SettingsAnchor, SettingsPage};
 use akort_gpui::v1::{self, AccountLifecycleStatus as Status};
 use akort_gpui::views::routing::{LocalLoginUiState, local_login_state};
-use approvals_support::{Harness, account_ref, open_harness, source_ref};
+use approvals_support::{Harness, open_harness, source_ref};
 use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, point, px, size};
 use parking_lot::Mutex;
 
@@ -417,24 +417,79 @@ fn links_open_and_mark_what_they_point_at(cx: &mut TestAppContext) {
     page.visit("codex", Some(SettingsAnchor::SignInOrder));
     marked(&mut page, "unified-sources-refresh".to_owned());
 
-    page.click("provider-sign-in-order");
     page.add_sources();
     let lone = SettingsAnchor::Account(SOURCES[1].to_owned());
     page.visit("codex", Some(lone));
-    marked(&mut page, format!("source-drag-{}", SOURCES[1]));
+    marked(
+        &mut page,
+        format!("acct-state-{}:Not checked yet", SOURCES[1]),
+    );
+    assert!(
+        !page.has(format!("acct-menu-{}", SOURCES[1])),
+        "nothing can be sent for it yet"
+    );
+}
 
+#[gpui::test]
+fn an_account_looks_the_same_here_and_in_the_accounts_table(cx: &mut TestAppContext) {
+    let _serial = PAGE_STATE.lock();
+    let mut page = Page::open(cx);
     page.overlay(|s| {
-        Arc::make_mut(&mut s.accounts).insert(
-            SOURCES[1].to_owned(),
-            v1::Account {
-                r#ref: account_ref(SOURCES[1]),
-                harness_key: "codex".to_owned(),
-                label: "Second".to_owned(),
-                ..Default::default()
-            },
-        );
+        let team = Arc::make_mut(&mut s.accounts)
+            .get_mut(ACCOUNT_CODEX_TEAM)
+            .expect("Team is seeded");
+        team.health = Some(v1::AccountHealth::Unhealthy as i32);
+        Arc::make_mut(&mut s.account_sources)
+            .insert(SOURCES[0].to_owned(), local_source(SOURCES[0]));
     });
-    marked(&mut page, format!("acct-menu-{}", SOURCES[1]));
+    let accounts = [
+        (SOURCES[0], "Not checked yet", "Not reported", "—"),
+        (ACCOUNT_NORTH, "Active", "38% used", "in 3h 13m"),
+        (
+            ACCOUNT_CODEX_STUDIO,
+            "Out of quota",
+            "100% used",
+            "in 2h 25m",
+        ),
+        (
+            ACCOUNT_CODEX_TEAM,
+            "Not responding",
+            "62% used",
+            "in 2h 43m",
+        ),
+    ];
+    let mut last = px(0.0);
+    for (id, state, quota, resets) in accounts {
+        assert!(page.has(format!("acct-state-{id}:{state}")), "{id}");
+        let shown = match resets {
+            "—" => "Quota not reported, no reset".to_owned(),
+            resets => format!("{quota}, Resets {resets}"),
+        };
+        assert!(
+            page.has(format!("acct-quota-{id}:{shown}")),
+            "{id}: {shown}"
+        );
+        let top = page.bounds(format!("acct-row-{id}")).top();
+        assert!(top > last, "{id} keeps its place");
+        last = top;
+    }
+    page.h.session.update(&mut page.h.vcx, |s, cx| {
+        s.open_settings(SettingsPage::Accounts, cx);
+    });
+    page.h.vcx.run_until_parked();
+    last = px(0.0);
+    for (id, state, quota, resets) in accounts {
+        for cell in [
+            format!("accounts-state-{id}:{state}"),
+            format!("accounts-quota-{id}:{quota}"),
+            format!("accounts-resets-{id}:{resets}"),
+        ] {
+            assert!(page.has(cell.clone()), "{cell}");
+        }
+        let top = page.bounds(format!("accounts-row-{id}")).top();
+        assert!(top > last, "{id} keeps its place in the table");
+        last = top;
+    }
 }
 
 #[gpui::test]

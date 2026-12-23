@@ -19,13 +19,14 @@ pub(in crate::views) fn render_compare(
     ensure_capabilities_fetched(session, cx);
     let search = search_input(bump, cx);
     let query = search.read(cx).text().to_owned();
-    let (filter, show_all, selected_cell, cache) = {
+    let (filter, show_all, selected_cell, cache, unread) = {
         let st = ui_state().lock();
         (
             st.matrix_filter,
             st.matrix_show_all,
             st.selected_cell.clone(),
             st.capabilities_cache.clone(),
+            st.capabilities_unread.clone(),
         )
     };
     let all_rows = build_matrix_rows(&session.snapshot, &cache);
@@ -89,6 +90,10 @@ pub(in crate::views) fn render_compare(
             None,
             bump,
         ))
+        .children(built_in_notice(&all_rows, &unread).map(|text| {
+            notice(components::Tone::Warn, text, bump)
+                .debug_selector(|| "matrix-built-in".to_owned())
+        }))
         .child(render_toolbar(&all_rows, filter, &search, &query, cx))
         .child(col().gap(px(10.0)).child(render_legend(bump)).child(table));
     if filtered.len() > COLLAPSED_ROWS && needle.is_empty() {

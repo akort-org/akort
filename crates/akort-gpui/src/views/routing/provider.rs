@@ -57,21 +57,25 @@ pub(in crate::views) fn render_provider(
     account_setup::show_provider(harness_key);
     let target = account_setup::AccountTarget::of(snapshot, harness_key);
     let harness = normalize_account_harness(harness_key);
-    let accounts = pools::pool_accounts(snapshot, &harness);
-    let lone_source = lone_anchored_source(session, &accounts);
+    let now = accounts_model::now_unix_secs(session, cx);
+    let accounts = pools::pool_accounts(snapshot, &harness, now);
+    ensure_cooldown_ticker(accounts.iter().any(|a| a.row.counts_down(now)), cx);
     follow_anchor(session, &accounts, cx);
 
     let label = providers::provider_label(snapshot, harness_key);
-    let order = render_sign_in_order(session, &harness, &label, lone_source, bump, cx);
+    let order = render_sign_in_order(session, &harness, &label, now, bump, cx);
     let supports = render_supports(session, harness_key, &label, bump, cx);
     let narrow = content_width(layout) < pool_account::WIDE_ROW_W;
+    let list = if accounts.is_empty() {
+        pools::render_empty(&target, &label)
+    } else {
+        pools::render_accounts_card(session, &accounts, narrow, now, bump, cx)
+    };
     col()
         .gap(px(24.0))
         .child(render_header(session, &target, &label, &accounts, bump, cx))
         .children(sources::render_login_state(bump, cx))
-        .child(pools::render_accounts_card(
-            session, &target, &label, &accounts, narrow, bump, cx,
-        ))
+        .child(list)
         .child(pins::render_pins(session, &harness, &accounts, bump, cx))
         .child(section(
             "ADVANCED",
@@ -99,19 +103,6 @@ fn render_unknown(harness_key: &str, bump: f32, cx: &mut Context<DesktopSession>
         )
 }
 
-/// The source a deep link names when no account row stands for it.
-fn lone_anchored_source<'a>(
-    session: &'a DesktopSession,
-    accounts: &[PoolAccount<'_>],
-) -> Option<&'a str> {
-    match &session.settings_anchor {
-        Some(SettingsAnchor::Account(id)) if !accounts.iter().any(|a| a.answers_to(id)) => {
-            Some(id.as_str())
-        }
-        _ => None,
-    }
-}
-
 /// Each visit starts with every row closed, except what its link points at.
 fn follow_anchor(
     session: &DesktopSession,
@@ -129,7 +120,7 @@ fn follow_anchor(
         Some(SettingsAnchor::Account(id)) => accounts
             .iter()
             .find(|a| a.answers_to(id))
-            .map(|a| a.id.to_owned()),
+            .map(|a| a.row.id.clone()),
         _ => None,
     };
     if session.settings_anchor == Some(AGENTS) {
@@ -176,6 +167,9 @@ fn render_header(
     let add = target.binding.map(|binding| {
         named("pools-add-source", |id| {
             components::primary_button(id, "Add account")
+                .flex_row_reverse()
+                .gap(px(6.0))
+                .child(components::icon("plus", 12.0, theme::ON_PRIMARY))
         })
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             accounts::open_add_account(s, Some(binding.provider), cx);
@@ -189,23 +183,12 @@ fn render_sign_in_order(
     session: &DesktopSession,
     harness: &str,
     label: &str,
-    lone_source: Option<&str>,
+    now: i64,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let now_unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let rows = unified_account_rows_for_harness(&session.snapshot, harness, now_unix_secs);
+    let rows = unified_account_rows_for_harness(&session.snapshot, harness, now);
     open_at_anchor(session, &SettingsAnchor::SignInOrder, ORDER_KEY, cx);
-    if let Some(id) = lone_source.filter(|id| rows.iter().any(|row| row.source_id == *id)) {
-        open_at_anchor(
-            session,
-            &SettingsAnchor::Account(id.to_owned()),
-            ORDER_KEY,
-            cx,
-        );
-    }
     let value = match rows.len() {
         0 => "None added".to_owned(),
         n => format!("{n} added"),
@@ -217,7 +200,7 @@ fn render_sign_in_order(
         value,
         bump,
         cx,
-        |cx| sources::render_sources(session, &rows, lone_source, bump, cx),
+        |cx| sources::render_sources(session, &rows, bump, cx),
     );
     anchor_target(session, &SettingsAnchor::SignInOrder, body, cx)
 }
@@ -236,9 +219,14 @@ fn render_supports(
         ensure_capabilities_fetched(session, cx);
     }
     open_at_anchor(session, &SUPPORTS, SUPPORTS_KEY, cx);
-    let row = build_matrix_rows(&session.snapshot, &ui_state().lock().capabilities_cache)
-        .into_iter()
-        .find(|row| providers::same_provider(&row.harness_key, harness));
+    let (row, notice) = {
+        let st = ui_state().lock();
+        let row = build_matrix_rows(&session.snapshot, &st.capabilities_cache)
+            .into_iter()
+            .find(|row| providers::same_provider(&row.harness_key, harness));
+        let notice = built_in_notice(row.as_slice(), &st.capabilities_unread);
+        (row, notice)
+    };
     let value = provider_supports::summary(row.as_ref());
     let body = disclosure_row(
         SUPPORTS_KEY,
@@ -247,7 +235,7 @@ fn render_supports(
         value,
         bump,
         cx,
-        |_| provider_supports::render_list(row.as_ref(), bump),
+        |_| provider_supports::render_list(row.as_ref(), notice, bump),
     );
     anchor_target(session, &SUPPORTS, body, cx)
 }
