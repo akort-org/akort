@@ -241,3 +241,23 @@ fn the_order_shown_starts_with_the_model_the_host_tries_first() {
     assert_eq!(shown("b", &["a", "b"]), ["b", "a"]);
     assert_eq!(shown("a", &[]), ["a"]);
 }
+
+#[test]
+fn rules_without_triggers_are_shown_off_as_the_host_reads_them() {
+    let policy = v1::FallbackPolicy {
+        scope: Some(v1::fallback_policy::Scope::RoleKey("tester".to_owned())),
+        ..Default::default()
+    };
+    let snapshot = StoreSnapshot {
+        policies: Arc::new(BTreeMap::from([("policy-role-tester".to_owned(), policy)])),
+        ..StoreSnapshot::default()
+    };
+    let draft = hydrate_policy_draft_with_entries(&snapshot, "tester", None);
+    assert!(!draft.on_macro_quota && draft.outage_after_secs.is_none());
+    assert!(!draft.on_model_error && !draft.on_offline_use_local);
+    let unset = PolicyDraft::default();
+    assert!(
+        !unset.on_model_error && !unset.on_offline_use_local,
+        "a choice nobody was shown is not stored as on"
+    );
+}

@@ -2,8 +2,8 @@
 
 use super::approval_rule::{RuleValues, RuleView, approval_rule, edit_rule};
 pub(in crate::views) use super::approval_rule::{
-    abandon_save, begin_save, discard_rules, finish_save, has_unsaved, load_rules, other_rules,
-    roles_with_rules, rules_state, send_rules, unread_rules,
+    all_saved, begin_save, discard_rules, finish_save, has_unsaved, is_stored, load_rules,
+    other_rules, roles_with_rules, rules_state, send_rules, unread_rules,
 };
 use super::parts::select;
 use super::widgets::{row, switch, switch_locked};

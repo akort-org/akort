@@ -19,6 +19,7 @@ pub(super) struct SessionModels {
     pub(super) entries: HashMap<String, CachedFallbackEntries>,
     pub(super) entries_fetching: HashSet<(String, u64)>,
     pub(super) entries_failed: HashSet<(String, u64)>,
+    pub(super) lookup: roles::RuleLookup,
 }
 
 pub(super) fn models_ui(session_id: EntityId, cx: &mut App) -> &mut SessionModels {

@@ -6,8 +6,8 @@ use crate::views::settings::widgets::switch;
 
 const OUTAGE_CHOICES: [Option<u64>; 4] =
     [None, Some(MIN_OUTAGE_FAILOVER_SECS), Some(60), Some(120)];
-/// Below this content width the rules stand under each other.
-const TWO_COLUMNS_MIN_W: f32 = 520.0;
+/// Below this content width the recovery choices become a menu.
+const SEGMENTS_MIN_W: f32 = 520.0;
 
 fn outage_label(after_secs: Option<u64>) -> SharedString {
     after_secs.map_or_else(|| "Off".into(), |secs| format!("After {secs} s").into())
@@ -66,22 +66,7 @@ pub(super) fn render_rules(
         bump,
         cx,
     );
-    let errors = toggle(
-        ("trig-model-err", "The model returns errors"),
-        role_key,
-        draft.on_model_error,
-        |d| &mut d.on_model_error,
-        bump,
-        cx,
-    );
-    let offline = toggle(
-        ("trig-offline", "You are offline"),
-        role_key,
-        draft.on_offline_use_local,
-        |d| &mut d.on_offline_use_local,
-        bump,
-        cx,
-    );
+    // `on_model_error` and `on_offline_use_local` get their `toggle` here once the daemon's scheduler acts on them.
     let edited = role_key.to_owned();
     let outage = rule_line(
         "The provider is down",
@@ -98,17 +83,6 @@ pub(super) fn render_rules(
         ),
         bump,
     );
-    let rules = if width >= TWO_COLUMNS_MIN_W {
-        row()
-            .items_start()
-            .gap(px(32.0))
-            .child(col().flex_1().gap(px(4.0)).child(quota).child(outage))
-            .child(col().flex_1().gap(px(4.0)).child(errors).child(offline))
-    } else {
-        col()
-            .gap(px(4.0))
-            .children([quota, outage, errors, offline])
-    };
     col()
         .gap(px(12.0))
         .child(
@@ -118,7 +92,7 @@ pub(super) fn render_rules(
                     theme::size::CHROME_SMALL + bump,
                     "Move to the next model when",
                 ))
-                .child(rules),
+                .children([quota, outage]),
         )
         .child(render_recovery(
             session,
@@ -156,7 +130,7 @@ fn render_recovery(
         ),
     ];
     let title = "When the first model recovers";
-    if width < TWO_COLUMNS_MIN_W {
+    if width < SEGMENTS_MIN_W {
         let label = choices
             .iter()
             .find(|(policy, ..)| *policy == current)

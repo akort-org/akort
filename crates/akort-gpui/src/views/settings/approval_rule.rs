@@ -153,6 +153,11 @@ fn revision_of(policy: &v1::ModelApprovalPolicy) -> u64 {
     policy.policy_revision.max(1)
 }
 
+/// Whether the owner ever stored this rule; the host answers with a default at revision 1 otherwise.
+pub(in crate::views) fn is_stored(policy: &v1::ModelApprovalPolicy) -> bool {
+    revision_of(policy) > 1
+}
+
 /// The newest confirmed rule: read for this page, or changed elsewhere in the app.
 fn confirmed<'a>(
     session: &'a DesktopSession,
@@ -172,7 +177,9 @@ fn view(session: &DesktopSession, key: &RuleKey, entry: Option<&RuleEntry>) -> R
         return RuleView::Known {
             values: draft.values,
             outdated: !entry.is_some_and(|entry| entry.sending)
-                && known.is_some_and(|policy| revision_of(policy) > draft.base),
+                && known.is_some_and(|policy| {
+                    revision_of(policy) > draft.base && RuleValues::of(policy) != draft.values
+                }),
         };
     }
     if entry.is_some_and(|entry| entry.load == Load::Failed) {
@@ -270,10 +277,21 @@ async fn read_rule(
 }
 
 impl RuleEntry {
+    /// Unsaved, or refused by the host.
+    fn is_edited(&self) -> bool {
+        self.draft.is_some() || self.error.is_some()
+    }
+
     fn settle_load(&mut self, read: Option<v1::ModelApprovalPolicy>) {
         match read {
             Some(policy) => {
                 self.load = Load::Idle;
+                // An edit the host already has was saved, even if its answer got lost.
+                let is_saved = |draft: RuleDraft| draft.values == RuleValues::of(&policy);
+                if !self.sending && self.draft.is_some_and(is_saved) {
+                    self.draft = None;
+                    self.error = None;
+                }
                 self.loaded = Some(policy);
             }
             None => self.load = Load::Failed,
@@ -305,6 +323,7 @@ pub fn edit_rule(
     edit(&mut values);
     let entry = rules_mut(session.entity_id, cx).entry(key).or_default();
     let base = match (entry.draft, stored) {
+        (Some(draft), Some((values, revision))) if draft.values == values => revision,
         (Some(draft), _) => draft.base,
         (None, Some((_, revision))) => revision,
         (None, None) => return false,
@@ -368,10 +387,9 @@ pub(in crate::views) fn other_rules(
         .filter(|(owner, model)| owner == role && !chain.contains(model))
         .filter(|key| {
             let entry = entries.and_then(|entries| entries.get(*key));
-            // A rule the owner never touched reads as revision 1 without conditions.
             confirmed(session, key, entry)
-                .is_some_and(|policy| revision_of(policy) > 1 || RuleValues::of(policy).can_ask())
-                || entry.is_some_and(|entry| entry.draft.is_some() || entry.error.is_some())
+                .is_some_and(|policy| is_stored(policy) || RuleValues::of(policy).can_ask())
+                || entry.is_some_and(RuleEntry::is_edited)
         })
         .map(|(_, model)| model.clone())
         .chain(linked.map(str::to_owned))
@@ -382,22 +400,21 @@ pub(in crate::views) fn other_rules(
     models
 }
 
-/// Roles that have a rule of their own, or unsaved changes to one.
+/// Roles that have a stored rule, or unsaved changes to one.
 pub(in crate::views) fn roles_with_rules(session: &DesktopSession, cx: &App) -> Vec<String> {
-    let mut roles: Vec<String> = session
-        .snapshot
-        .model_approval_policies
-        .keys()
-        .chain(
-            rules(session.entity_id, cx)
-                .into_iter()
-                .flat_map(BTreeMap::keys),
-        )
+    let entries = rules(session.entity_id, cx);
+    let stored = session.snapshot.model_approval_policies.keys();
+    let mut roles: Vec<String> = stored
+        .chain(entries.into_iter().flat_map(BTreeMap::keys))
+        .filter(|key| {
+            let entry = entries.and_then(|entries| entries.get(*key));
+            confirmed(session, key, entry).is_some_and(is_stored)
+                || entry.is_some_and(RuleEntry::is_edited)
+        })
         .map(|(role, _)| role.clone())
         .collect();
     roles.sort();
     roles.dedup();
-    roles.retain(|role| !other_rules(session, role, &[], None, cx).is_empty());
     roles
 }
 
@@ -480,6 +497,15 @@ pub(in crate::views) async fn send_rules(
             }
         };
         let read = read_rule(&store, &key).await;
+        // The host has these very values: an earlier try got through and only its answer was lost.
+        let outcome = outcome.or_else(|reason| {
+            let same =
+                |rule: &&v1::ModelApprovalPolicy| RuleValues::of(rule) == RuleValues::of(&sent);
+            read.as_ref()
+                .filter(same)
+                .map(|stored| Some(revision_of(stored)))
+                .ok_or(reason)
+        });
         results.push(SentRule {
             sent,
             outcome,
@@ -489,8 +515,29 @@ pub(in crate::views) async fn send_rules(
     results
 }
 
-/// Settles what was sent; a refused rule stays unsaved with its reason.
-pub(in crate::views) fn finish_save(session_id: EntityId, results: Vec<SentRule>, cx: &mut App) {
+/// Whether the host has every rule that was sent.
+pub(in crate::views) fn all_saved(sent: &Result<Vec<SentRule>, tokio::task::JoinError>) -> bool {
+    sent.as_ref()
+        .is_ok_and(|results| results.iter().all(|rule| rule.outcome.is_ok()))
+}
+
+/// Settles what was sent for `role`; a refused rule stays unsaved with its reason.
+pub(in crate::views) fn finish_save(
+    session: &DesktopSession,
+    role: &str,
+    sent: Result<Vec<SentRule>, tokio::task::JoinError>,
+    cx: &mut Context<DesktopSession>,
+) {
+    match sent {
+        Ok(results) => settle_sent(session.entity_id, results, cx),
+        Err(join) => {
+            tracing::warn!(error = %join, "saving approval rules stopped");
+            abandon_save(session, role, cx);
+        }
+    }
+}
+
+fn settle_sent(session_id: EntityId, results: Vec<SentRule>, cx: &mut App) {
     for SentRule {
         sent,
         outcome,
@@ -537,14 +584,17 @@ pub(in crate::views) fn finish_save(session_id: EntityId, results: Vec<SentRule>
     }
 }
 
-/// Ends a save whose task stopped before the host answered.
-pub(in crate::views) fn abandon_save(session_id: EntityId, role: &str, cx: &mut App) {
-    for ((owner, _), entry) in rules_mut(session_id, cx).iter_mut() {
+/// Ends a save whose task stopped before the host answered, and reads which rules were stored until then.
+fn abandon_save(session: &DesktopSession, role: &str, cx: &mut Context<DesktopSession>) {
+    let mut unknown = Vec::new();
+    for ((owner, model), entry) in rules_mut(session.entity_id, cx).iter_mut() {
         if owner == role && entry.sending {
             entry.sending = false;
             entry.error = Some("saving stopped before the host answered".to_owned());
+            unknown.push(model.clone());
         }
     }
+    load_rules(session, role, unknown, true, cx);
 }
 
 #[cfg(test)]
