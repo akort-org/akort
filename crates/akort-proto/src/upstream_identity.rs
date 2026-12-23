@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 const CLAUDE_ACCOUNT_FILE: &str = ".claude.json";
 const MAX_WORKSPACE_ID_BYTES: usize = 128;
+const HASH_HEX_DIGITS: usize = 32;
 
 /// How well a key survives time: an account or an API key stays the same, a token changes on refresh or a new login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,19 +30,32 @@ pub struct UpstreamIdentity {
     pub strength: IdentityStrength,
 }
 
-/// The identity behind a CLI login. `credentials` is `.credentials.json`, `auth.json` or `antigravity-oauth-token`;
-/// `account_file` is Claude's `.claude.json`. The JWT signature is not checked: this finds duplicates, it grants no trust.
+/// The strongest identity behind a CLI login: the first of [`upstream_identity_keys`].
 pub fn upstream_identity(
     provider: &str,
     credentials: &[u8],
     account_file: Option<&[u8]>,
 ) -> Option<UpstreamIdentity> {
-    match provider {
+    upstream_identity_keys(provider, credentials, account_file)
+        .into_iter()
+        .next()
+}
+
+/// Every key a CLI login yields, strongest first; two logins that share any key are the same one.
+/// `credentials` is `.credentials.json`, `auth.json` or `antigravity-oauth-token`; `account_file` is Claude's
+/// `.claude.json`. The JWT signature is not checked: this finds duplicates, it grants no trust.
+pub fn upstream_identity_keys(
+    provider: &str,
+    credentials: &[u8],
+    account_file: Option<&[u8]>,
+) -> Vec<UpstreamIdentity> {
+    let keys = match provider {
         "claude" => claude(credentials, account_file),
         "codex" => codex(credentials),
         "antigravity" => antigravity(credentials),
         _ => None,
-    }
+    };
+    keys.map(|keys| keys.found).unwrap_or_default()
 }
 
 /// The Claude account file candidates for a config folder, in order; the default `~/.claude` keeps its file next to it.
@@ -61,6 +75,108 @@ pub fn is_placeholder_identity(key: &str) -> bool {
         .and_then(|rest| rest.split_once(':'))
         .is_some_and(|(provider, _)| !provider.is_empty())
 }
+
+/// Whether `key` is one this module makes, not a placeholder or a name a person typed.
+pub fn is_derived_identity(key: &str) -> bool {
+    KINDS.iter().any(|kind| {
+        key.strip_prefix(kind.provider)
+            .and_then(|rest| {
+                rest.strip_prefix('-')?
+                    .strip_prefix(kind.name)?
+                    .strip_prefix(':')
+            })
+            .is_some_and(|value| kind.form.is_well_formed(value))
+    })
+}
+
+/// How a kind writes its value into the key.
+#[derive(Clone, Copy)]
+enum Form {
+    Uuid,
+    Workspace,
+    HashedEmail,
+    Hashed,
+}
+
+impl Form {
+    fn encode(self, provider: &str, value: &str) -> Option<String> {
+        match self {
+            Self::Uuid => {
+                let uuid = uuid::Uuid::try_parse(value).ok()?;
+                Some(uuid.hyphenated().to_string())
+            }
+            Self::Workspace => (!value.is_empty()
+                && value.len() <= MAX_WORKSPACE_ID_BYTES
+                && value.bytes().all(|b| b.is_ascii_graphic()))
+            .then(|| value.to_ascii_lowercase()),
+            Self::HashedEmail => Some(hash(provider, &value.to_lowercase())),
+            Self::Hashed => Some(hash(provider, value)),
+        }
+    }
+
+    fn is_well_formed(self, value: &str) -> bool {
+        match self {
+            Self::Uuid | Self::Workspace => self.encode("", value).as_deref() == Some(value),
+            Self::HashedEmail | Self::Hashed => {
+                value.len() == HASH_HEX_DIGITS
+                    && value
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }
+        }
+    }
+}
+
+/// One `<provider>-<name>:<value>` key.
+struct Kind {
+    provider: &'static str,
+    name: &'static str,
+    form: Form,
+    strength: IdentityStrength,
+}
+
+const fn kind(
+    provider: &'static str,
+    name: &'static str,
+    form: Form,
+    strength: IdentityStrength,
+) -> Kind {
+    Kind {
+        provider,
+        name,
+        form,
+        strength,
+    }
+}
+
+/// Every key there is; [`Keys::add`] takes only these.
+static KINDS: [Kind; 10] = [
+    kind("claude", "acct", Form::Uuid, IdentityStrength::Account),
+    kind(
+        "claude",
+        "email",
+        Form::HashedEmail,
+        IdentityStrength::Account,
+    ),
+    kind("claude", "key", Form::Hashed, IdentityStrength::ApiKey),
+    kind("claude", "token", Form::Hashed, IdentityStrength::Token),
+    kind(
+        "codex",
+        "email",
+        Form::HashedEmail,
+        IdentityStrength::Account,
+    ),
+    kind("codex", "sub", Form::Hashed, IdentityStrength::Account),
+    kind("codex", "acct", Form::Workspace, IdentityStrength::Account),
+    kind("codex", "key", Form::Hashed, IdentityStrength::ApiKey),
+    kind("codex", "token", Form::Hashed, IdentityStrength::Token),
+    kind(
+        "antigravity",
+        "email",
+        Form::HashedEmail,
+        IdentityStrength::Account,
+    ),
+];
 
 /// A value of another JSON type counts as missing instead of hiding every other field.
 #[derive(Deserialize)]
@@ -106,8 +222,22 @@ struct ClaudeAccount<'a> {
 
 impl ClaudeAccount<'_> {
     fn uuid(&self) -> Option<String> {
-        let uuid = uuid::Uuid::try_parse(text(&self.account_uuid)?).ok()?;
-        Some(uuid.hyphenated().to_string())
+        Form::Uuid.encode("claude", text(&self.account_uuid)?)
+    }
+
+    fn email(&self) -> Option<String> {
+        text(&self.email_address).map(str::to_lowercase)
+    }
+
+    /// Whether both name an account and it is not the same one.
+    fn is_someone_else(&self, other: &ClaudeAccount<'_>) -> bool {
+        match (self.uuid(), other.uuid()) {
+            (Some(own), Some(other)) => own != other,
+            _ => self
+                .email()
+                .zip(other.email())
+                .is_some_and(|(own, other)| own != other),
+        }
     }
 }
 
@@ -147,30 +277,33 @@ struct ClaudeAccountFile<'a> {
     oauth_account: Lenient<ClaudeAccount<'a>>,
 }
 
-fn claude(credentials: &[u8], account_file: Option<&[u8]>) -> Option<UpstreamIdentity> {
-    const PROVIDER: &str = "claude";
+fn claude(credentials: &[u8], account_file: Option<&[u8]>) -> Option<Keys> {
     let credentials: ClaudeCredentials = serde_json::from_slice(credentials).ok()?;
     let file: ClaudeAccountFile = account_file
         .and_then(|bytes| serde_json::from_slice(bytes).ok())
         .unwrap_or_default();
     let login = credentials.claude_ai_oauth.get();
-    let accounts = [login.map(|login| &login.account), file.oauth_account.get()];
+    let own = login.map(|login| &login.account);
+    // Left over from another sign-in when it names someone else.
+    let from_file = file
+        .oauth_account
+        .get()
+        .filter(|file| own.is_none_or(|own| !own.is_someone_else(file)));
+    let accounts = [own, from_file];
     let accounts = || accounts.into_iter().flatten();
-    if let Some(uuid) = accounts().find_map(ClaudeAccount::uuid) {
-        return account(format!("claude-acct:{uuid}"));
-    }
-    if let Some(email) = accounts().find_map(|account| text(&account.email_address)) {
-        return account(hashed_email(PROVIDER, email));
-    }
     let tokens = [login.map(|login| &login.tokens), Some(&credentials.top)];
     let tokens = || tokens.into_iter().flatten();
-    if let Some(key) = tokens().find_map(|tokens| text(&tokens.api_key)) {
-        return api_key(PROVIDER, key);
-    }
-    let value = tokens()
-        .find_map(|tokens| text(&tokens.refresh_token))
-        .or_else(|| tokens().find_map(|tokens| text(&tokens.access_token)))?;
-    token(PROVIDER, value)
+
+    let mut keys = Keys::new("claude");
+    keys.add("acct", accounts().find_map(ClaudeAccount::uuid).as_deref());
+    keys.add(
+        "email",
+        accounts().find_map(ClaudeAccount::email).as_deref(),
+    );
+    tokens().for_each(|tokens| keys.add("key", text(&tokens.api_key)));
+    tokens().for_each(|tokens| keys.add("token", text(&tokens.refresh_token)));
+    tokens().for_each(|tokens| keys.add("token", text(&tokens.access_token)));
+    Some(keys)
 }
 
 #[derive(Default, Deserialize)]
@@ -204,8 +337,7 @@ struct IdClaims<'a> {
     sub: Field<'a>,
 }
 
-fn codex(credentials: &[u8]) -> Option<UpstreamIdentity> {
-    const PROVIDER: &str = "codex";
+fn codex(credentials: &[u8]) -> Option<Keys> {
     let auth: CodexAuth = serde_json::from_slice(credentials).ok()?;
     let tokens = auth.tokens.get();
     let payload = tokens
@@ -215,26 +347,24 @@ fn codex(credentials: &[u8]) -> Option<UpstreamIdentity> {
         .as_deref()
         .and_then(|payload| serde_json::from_slice(payload).ok())
         .unwrap_or_default();
-    if let Some(email) = text(&claims.email) {
-        return account(hashed_email(PROVIDER, email));
+
+    let mut keys = Keys::new("codex");
+    keys.add("email", text(&claims.email));
+    keys.add("sub", text(&claims.sub));
+    // Several people share a workspace, so it only counts when nothing names the person.
+    if keys.found.is_empty() {
+        keys.add("acct", tokens.and_then(|tokens| text(&tokens.account_id)));
     }
-    if let Some(sub) = text(&claims.sub) {
-        return account(format!("codex-sub:{}", hash(PROVIDER, sub)));
-    }
-    if let Some(workspace) = tokens
-        .and_then(|tokens| text(&tokens.account_id))
-        .filter(|id| id.len() <= MAX_WORKSPACE_ID_BYTES && id.bytes().all(|b| b.is_ascii_graphic()))
-    {
-        return account(format!("codex-acct:{}", workspace.to_ascii_lowercase()));
-    }
-    if let Some(key) = text(&auth.api_key) {
-        return api_key(PROVIDER, key);
-    }
-    let tokens = tokens?;
-    token(
-        PROVIDER,
-        text(&tokens.refresh_token).or_else(|| text(&tokens.access_token))?,
-    )
+    keys.add("key", text(&auth.api_key));
+    keys.add(
+        "token",
+        tokens.and_then(|tokens| text(&tokens.refresh_token)),
+    );
+    keys.add(
+        "token",
+        tokens.and_then(|tokens| text(&tokens.access_token)),
+    );
+    Some(keys)
 }
 
 #[derive(Default, Deserialize)]
@@ -253,10 +383,12 @@ struct AntigravityToken<'a> {
     token: Lenient<AntigravityEmail<'a>>,
 }
 
-fn antigravity(credentials: &[u8]) -> Option<UpstreamIdentity> {
+fn antigravity(credentials: &[u8]) -> Option<Keys> {
     let file: AntigravityToken = serde_json::from_slice(credentials).ok()?;
-    let email = text(&file.id_token_email).or_else(|| text(&file.token.get()?.id_token_email))?;
-    account(hashed_email("antigravity", email))
+    let nested = || text(&file.token.get()?.id_token_email);
+    let mut keys = Keys::new("antigravity");
+    keys.add("email", text(&file.id_token_email).or_else(nested));
+    Some(keys)
 }
 
 fn jwt_payload(jwt: &str) -> Option<Vec<u8>> {
@@ -269,27 +401,44 @@ fn jwt_payload(jwt: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()
 }
 
-fn account(key: String) -> Option<UpstreamIdentity> {
-    let strength = IdentityStrength::Account;
-    Some(UpstreamIdentity { key, strength })
+/// The keys of one login, in the order they were added.
+struct Keys {
+    provider: &'static str,
+    found: Vec<UpstreamIdentity>,
 }
 
-fn api_key(provider: &str, value: &str) -> Option<UpstreamIdentity> {
-    Some(UpstreamIdentity {
-        key: format!("{provider}-key:{}", hash(provider, value)),
-        strength: IdentityStrength::ApiKey,
-    })
-}
+impl Keys {
+    fn new(provider: &'static str) -> Self {
+        Self {
+            provider,
+            found: Vec::new(),
+        }
+    }
 
-fn token(provider: &str, value: &str) -> Option<UpstreamIdentity> {
-    Some(UpstreamIdentity {
-        key: format!("{provider}-token:{}", hash(provider, value)),
-        strength: IdentityStrength::Token,
-    })
-}
-
-fn hashed_email(provider: &str, email: &str) -> String {
-    format!("{provider}-email:{}", hash(provider, &email.to_lowercase()))
+    /// A missing or malformed value adds nothing, and neither does a key already there.
+    fn add(&mut self, name: &str, value: Option<&str>) {
+        let kind = KINDS
+            .iter()
+            .find(|kind| kind.provider == self.provider && kind.name == name);
+        debug_assert!(
+            kind.is_some(),
+            "{}-{name} is not a listed kind",
+            self.provider
+        );
+        let Some((kind, value)) = kind.zip(value) else {
+            return;
+        };
+        let Some(value) = kind.form.encode(kind.provider, value) else {
+            return;
+        };
+        let identity = UpstreamIdentity {
+            key: format!("{}-{}:{value}", kind.provider, kind.name),
+            strength: kind.strength,
+        };
+        if !self.found.contains(&identity) {
+            self.found.push(identity);
+        }
+    }
 }
 
 /// The first 32 hex digits of SHA-256 over `<provider>\0<value>`.
@@ -299,7 +448,7 @@ fn hash(provider: &str, value: &str) -> String {
         .chain_update([0])
         .chain_update(value)
         .finalize();
-    digest[..16]
+    digest[..HASH_HEX_DIGITS / 2]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()

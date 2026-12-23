@@ -100,8 +100,16 @@ fn the_claude_account_file_is_the_fallback_and_credentials_win() {
     let from_credentials = (format!("claude-acct:{OTHER_UUID}"), Account);
     assert_eq!(found("claude", &nested, Some(&file)), from_credentials);
 
-    let email_only = r#"{"claudeAiOauth":{"emailAddress":"b@x.test"}}"#;
+    let email_only = r#"{"claudeAiOauth":{"emailAddress":"A@x.test"}}"#;
     assert_eq!(found("claude", email_only, Some(&file)), from_file);
+
+    let someone_else = r#"{"claudeAiOauth":{"emailAddress":"b@x.test"}}"#;
+    let by_own_email = (hashed("claude-email", "claude", "b@x.test"), Account);
+    assert_eq!(
+        found("claude", someone_else, Some(&file)),
+        by_own_email,
+        "a file left by another account does not name this login"
+    );
 
     let file_email = r#"{"oauthAccount":{"emailAddress":"A@x.test"}}"#;
     let by_email = (hashed("claude-email", "claude", "a@x.test"), Account);
@@ -263,4 +271,135 @@ fn placeholders_are_the_local_keys_only() {
     ] {
         assert!(!is_placeholder_identity(key), "{key}");
     }
+}
+
+fn keys(provider: &str, credentials: &str, account_file: Option<&str>) -> Vec<String> {
+    let file = account_file.map(str::as_bytes);
+    let keys = upstream_identity_keys(provider, credentials.as_bytes(), file);
+    let first = upstream_identity(provider, credentials.as_bytes(), file);
+    assert_eq!(keys.first(), first.as_ref());
+    for identity in &keys {
+        assert!(is_derived_identity(&identity.key), "{identity:?}");
+        assert!(!is_placeholder_identity(&identity.key), "{identity:?}");
+    }
+    keys.into_iter().map(|identity| identity.key).collect()
+}
+
+#[test]
+fn a_claude_login_yields_every_key_strongest_first() {
+    let uuid = format!("claude-acct:{}", UUID.to_lowercase());
+    let email = hashed("claude-email", "claude", "a@x.test");
+    let token = |value| hashed("claude-token", "claude", value);
+    let key = |value| hashed("claude-key", "claude", value);
+    let file =
+        format!(r#"{{"oauthAccount":{{"accountUuid":"{UUID}","emailAddress":"A@x.test"}}}}"#);
+    let inline = format!(
+        r#"{{"claudeAiOauth":{{"accountUuid":"{UUID}","refreshToken":"r","accessToken":"t"}},"apiKey":"k"}}"#
+    );
+    let all = [
+        uuid.clone(),
+        email.clone(),
+        key("k"),
+        token("r"),
+        token("t"),
+    ];
+    assert_eq!(keys("claude", &inline, Some(&file)), all);
+
+    let bare = r#"{"claudeAiOauth":{"refreshToken":"r","accessToken":"r"},"accessToken":"t"}"#;
+    assert_eq!(keys("claude", bare, None), [token("r"), token("t")]);
+    let with_file = [uuid.clone(), email, token("r"), token("t")];
+    assert_eq!(keys("claude", bare, Some(&file)), with_file);
+
+    let stale =
+        format!(r#"{{"oauthAccount":{{"accountUuid":"{OTHER_UUID}","emailAddress":"b@x.test"}}}}"#);
+    let own = [uuid, key("k"), token("r"), token("t")];
+    assert_eq!(keys("claude", &inline, Some(&stale)), own);
+}
+
+#[test]
+fn a_codex_login_leaves_the_shared_workspace_out_when_it_names_a_person() {
+    let auth = |claims: &str| {
+        let id_token = jwt(claims);
+        format!(
+            r#"{{"tokens":{{"id_token":"{id_token}","account_id":"ws","refresh_token":"r","access_token":"t"}},"OPENAI_API_KEY":"k"}}"#
+        )
+    };
+    let hashed = |kind, value| hashed(&format!("codex-{kind}"), "codex", value);
+    let rest = [
+        hashed("key", "k"),
+        hashed("token", "r"),
+        hashed("token", "t"),
+    ];
+    let (email, sub) = (hashed("email", "a@x.test"), hashed("sub", "s"));
+    for (claims, person) in [
+        (
+            r#"{"email":"a@x.test","sub":"s"}"#,
+            vec![email.clone(), sub.clone()],
+        ),
+        (r#"{"email":"a@x.test"}"#, vec![email]),
+        (r#"{"sub":"s"}"#, vec![sub]),
+        ("{}", vec!["codex-acct:ws".to_owned()]),
+    ] {
+        let expected = [person, rest.to_vec()].concat();
+        assert_eq!(keys("codex", &auth(claims), None), expected, "{claims}");
+    }
+    assert!(keys("codex", "{}", None).is_empty());
+}
+
+#[test]
+fn every_listed_kind_is_produced_and_recognised() {
+    let claude = format!(
+        r#"{{"claudeAiOauth":{{"accountUuid":"{UUID}","emailAddress":"a@x.test","apiKey":"k","refreshToken":"r"}}}}"#
+    );
+    let person = jwt(r#"{"email":"a@x.test","sub":"s"}"#);
+    let codex = |id_token: &str| {
+        format!(
+            r#"{{"tokens":{{"id_token":"{id_token}","account_id":"WS","refresh_token":"r"}},"OPENAI_API_KEY":"k"}}"#
+        )
+    };
+    let produced = [
+        keys("claude", &claude, None),
+        keys("codex", &codex(&person), None),
+        keys("codex", &codex(""), None),
+        keys("antigravity", r#"{"id_token_email":"a@x.test"}"#, None),
+    ]
+    .concat();
+    for kind in &KINDS {
+        let prefix = format!("{}-{}:", kind.provider, kind.name);
+        assert!(
+            produced.iter().any(|key| key.starts_with(&prefix)),
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn only_keys_in_their_exact_form_are_derived() {
+    let hash = hash("claude", "x");
+    let uuid = UUID.to_lowercase();
+    for typed in [
+        String::new(),
+        "work".into(),
+        "me@x.test".into(),
+        "local:claude:work".into(),
+        format!("local:claude-token:{hash}"),
+        "claude-acct:".into(),
+        "claude-acct:work".into(),
+        format!("claude-acct:{UUID}"),
+        format!("claude-acct:{}", uuid.replace('-', "")),
+        format!("claude-sub:{hash}"),
+        format!("antigravity-token:{hash}"),
+        format!("opencode-token:{hash}"),
+        format!("claude-token:{}", hash.to_uppercase()),
+        format!("claude-token:{}", &hash[1..]),
+        format!("claude-token:{hash}0"),
+        format!(" claude-token:{hash}"),
+        "codex-email:me@x.test".into(),
+        "codex-acct:my work".into(),
+        "codex-acct:WS".into(),
+        format!("codex-acct:{}", "w".repeat(MAX_WORKSPACE_ID_BYTES + 1)),
+    ] {
+        assert!(!is_derived_identity(&typed), "{typed}");
+    }
+    assert!(is_derived_identity(&format!("claude-acct:{uuid}")));
 }
