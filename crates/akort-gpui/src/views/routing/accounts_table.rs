@@ -4,6 +4,7 @@ use super::accounts_model::{AccountRow, ProviderRows, Quota, reset_text};
 use super::frame::quota_color;
 use super::*;
 use crate::session::SettingsAnchor;
+use crate::views::settings::parts::hoverable;
 
 const PROVIDER_W: f32 = 172.0;
 const ACCOUNT_W: f32 = 112.0;
@@ -120,15 +121,14 @@ fn provider_cell(label: Option<&str>, columns: Columns, bump: f32) -> Option<Div
 
 fn line(id: String, height: f32) -> gpui::Stateful<Div> {
     let selector = id.clone();
-    row()
+    let line = row()
         .id(SharedString::from(id))
         .debug_selector(move || selector)
         .min_h(px(height))
         .px(px(PAD))
         .py(px(6.0))
-        .gap(px(GAP))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED))
+        .gap(px(GAP));
+    hoverable(line)
 }
 
 fn account_line(

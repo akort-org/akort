@@ -3,7 +3,7 @@
 use super::pools::PoolAccount;
 use super::provider::{AGENTS, HANDOFFS, named};
 use super::*;
-use crate::views::settings::parts::anchor_target;
+use crate::views::settings::parts::{anchor_target, hoverable};
 
 const COLLAPSED_PINS: usize = 3;
 
@@ -143,9 +143,7 @@ fn render_pin_rows(
             label.to_owned()
         };
         let target_id = pin.agent_id.clone();
-        let mut item = agent_row(format!("pinned-row-{}", pin.agent_id))
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::RAISED))
+        let mut item = hoverable(agent_row(format!("pinned-row-{}", pin.agent_id)))
             .child(
                 components::title(theme::size::NODE_TITLE + bump, name)
                     .flex_1()
@@ -225,7 +223,13 @@ fn render_history_row(
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<Div> {
     let (sentence, reason) = history_copy(entry);
-    let item = agent_row(format!("pools-handoff-{}-{idx}", entry.event_id))
+    let item = agent_row(format!("pools-handoff-{}-{idx}", entry.event_id));
+    let item = if entry.agent_id.is_empty() {
+        item
+    } else {
+        hoverable(item)
+    };
+    let item = item
         .child(
             components::title(theme::size::NODE_TITLE + bump, sentence)
                 .flex_1()
@@ -243,14 +247,12 @@ fn render_history_row(
         return item;
     }
     let target = entry.agent_id.clone();
-    item.cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED))
-        .tooltip(components::text_tooltip(format!(
-            "Open {}",
-            entry.agent_label
-        )))
-        .child(components::icon("chevron-right", 13.0, theme::TERTIARY))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| open_agent(s, &target, cx)))
+    item.tooltip(components::text_tooltip(format!(
+        "Open {}",
+        entry.agent_label
+    )))
+    .child(components::icon("chevron-right", 13.0, theme::TERTIARY))
+    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| open_agent(s, &target, cx)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

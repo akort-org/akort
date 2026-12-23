@@ -63,7 +63,7 @@ fn card_corners(row: Bounds<Pixels>, clip: Bounds<Pixels>) -> Corners<Pixels> {
 }
 
 /// A clickable row's hover background; GPUI clips to rectangles only, so it follows the card's corners itself.
-fn hoverable(row: Stateful<Div>) -> Stateful<Div> {
+pub(in crate::views) fn hoverable(row: Stateful<Div>) -> Stateful<Div> {
     let background = canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         |bounds, hitbox, window, _| {

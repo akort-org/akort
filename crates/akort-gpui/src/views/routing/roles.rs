@@ -10,7 +10,7 @@ use super::models_text::{ROLES, join_fitting, role_chain_text, role_name, route_
 use super::*;
 use crate::session::SettingsAnchor;
 use crate::views::settings::approval_rule::{RuleView, approval_rule};
-use crate::views::settings::parts::anchor_target;
+use crate::views::settings::parts::{anchor_target, hoverable};
 
 pub const MODELS_COLUMNS: [&str; 3] = ["Role", "Route chain", "Asks you first"];
 
@@ -297,16 +297,15 @@ fn render_unset(unset: &[ModelsRow], bump: f32, cx: &mut Context<DesktopSession>
         .collect::<Vec<_>>()
         .join(", ");
     let unsaved = !open && unset.iter().any(|role| role.unsaved);
-    row()
+    let line = row()
         .id("models-unset")
         .debug_selector(|| "models-unset".to_owned())
         .justify_between()
         .gap(px(COLUMN_GAP))
         .min_h(px(56.0))
         .px(px(ROW_PADDING))
-        .py(px(8.0))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED))
+        .py(px(8.0));
+    hoverable(line)
         .child(title_block(title, Some(names.into()), bump))
         .children(unsaved.then(|| unsaved_mark(bump)))
         .child(chevron(open))
@@ -407,12 +406,10 @@ fn render_role_head(
         .debug_selector(move || selector)
         .gap(px(COLUMN_GAP))
         .min_h(px(36.0))
-        .px(px(ROW_PADDING))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED))
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            toggle_role(s, &role_key, cx);
-        }));
+        .px(px(ROW_PADDING));
+    let line = hoverable(line).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        toggle_role(s, &role_key, cx);
+    }));
     let line = match columns {
         Some(columns) => line
             .child(title.flex_none().w(px(columns.role)))
