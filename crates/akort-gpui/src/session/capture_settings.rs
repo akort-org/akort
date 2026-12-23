@@ -69,7 +69,7 @@ impl DesktopSession {
                 });
             }
             "settings-add-account-pending" => {
-                routing::capture_open_sign_in(self.entity_id, HARNESS_CODEX, ACCOUNT_NAME);
+                routing::capture_open_sign_in(self, HARNESS_CODEX, ACCOUNT_NAME);
             }
             _ => routing::prefill_account_name(self.entity_id, ACCOUNT_NAME),
         }

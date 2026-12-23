@@ -2,8 +2,8 @@
 
 use akort_proto::account_name::{NamedAccount, account_home_path, named_account};
 
-use super::add_account_sign_in::SignIn;
 use super::*;
+use crate::session::{NamedSignIn, NamedSignInPhase};
 use crate::views::settings::needs_subscription;
 use crate::views::settings::widgets::{is_open, toggle_open};
 use account_setup::ProviderBinding;
@@ -98,7 +98,6 @@ pub(super) struct AddSourceForm {
     drafts: HashMap<&'static str, ProviderDraft>,
     /// The way the last submission was made from.
     pub(super) sent: Option<Way>,
-    pub(super) sign_in: Option<SignIn>,
 }
 
 impl AddSourceForm {
@@ -119,6 +118,15 @@ impl AddSourceForm {
 
     pub(super) fn named(&self) -> Option<NamedAccount> {
         named_account(self.binding?.provider, &self.name).ok()
+    }
+
+    /// The sign-in for the provider and name on screen.
+    pub(super) fn sign_in<'a>(&self, session: &'a DesktopSession) -> Option<&'a NamedSignIn> {
+        let (provider, named) = (self.binding?.provider, self.named()?);
+        session
+            .named_sign_ins()
+            .iter()
+            .find(|sign_in| sign_in.is_for(provider, &named.account_id))
     }
 
     fn folder_id(&self) -> String {
@@ -334,6 +342,25 @@ fn drop_settled_outcome(session_id: EntityId) {
     }
 }
 
+/// A sign-in the last visit saw through makes room for the next account.
+fn forget_connected(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let session_id = cx.entity_id();
+    let Some(sign_in) = with_form(session_id, |form| form.sign_in(session).cloned()) else {
+        return;
+    };
+    if session.named_sign_in_phase(&sign_in) != NamedSignInPhase::Added {
+        return;
+    }
+    with_form(session_id, |form| form.name.clear());
+    let this = cx.weak_entity();
+    cx.defer(move |cx| {
+        this.update(cx, |session, cx| {
+            session.dismiss_named_sign_in(sign_in.provider, &sign_in.account.account_id, cx);
+        })
+        .ok();
+    });
+}
+
 /// The binding of the form on screen. Opening the page binds it anew; the registry changing under it does not.
 pub(super) fn bind_for_visit(
     session: &DesktopSession,
@@ -346,15 +373,11 @@ pub(super) fn bind_for_visit(
     if bound.0 == Some(visit) && bound.1.map(|b| b.provider) == provider {
         return bound.1;
     }
+    forget_connected(session, cx);
     let binding = provider.and_then(|key| ProviderBinding::new(&session.snapshot, key));
     with_form(session_id, |form| {
         form.binding = binding;
         form.visit = Some(visit);
-        let done = |sign_in: &SignIn| sign_in.connected(&session.snapshot);
-        if form.sign_in.as_ref().is_some_and(done) {
-            form.sign_in = None;
-            form.name.clear();
-        }
     });
     drop_settled_outcome(session_id);
     if bound.1.map(|b| b.provider) != provider {
@@ -413,7 +436,7 @@ pub(super) fn clear_sent_draft(
 }
 
 /// True when an account or sign-in source already has `id`; the host compares them without case.
-pub(super) fn id_taken(snapshot: &StoreSnapshot, id: &str) -> bool {
+pub(crate) fn id_taken(snapshot: &StoreSnapshot, id: &str) -> bool {
     let mut ids = snapshot
         .accounts
         .keys()

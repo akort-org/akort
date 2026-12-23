@@ -54,7 +54,7 @@ pub use account_rows::{
 pub(crate) use account_setup::provider_title;
 pub(in crate::views) use accounts_model::now_unix_secs;
 pub(crate) use add_account_sign_in::capture_open_sign_in;
-pub(crate) use add_source::prefill_account_name;
+pub(crate) use add_source::{id_taken, prefill_account_name};
 pub use add_source::{open_add_source_form, reset_add_account_for_test};
 pub use add_source_draft::{AddSourceDraft, build_new_account_source};
 pub use add_source_submit::{

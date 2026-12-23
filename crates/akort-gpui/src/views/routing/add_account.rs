@@ -5,9 +5,10 @@ use akort_proto::account_name::{account_home_path, account_slug};
 
 use super::accounts_model::{ProviderRows, now_unix_secs, table_rows};
 use super::add_account_sign_in::render_sign_in;
-use super::add_source::{Field, Way, id_taken, text_input, with_form};
+use super::add_source::{Field, Way, text_input, with_form};
 use super::*;
 use crate::components::Tone;
+use crate::session::{NamedSignIn, NamedSignInPhase, RefusedAt};
 use crate::views::settings::page::content_width;
 use crate::views::settings::parts::page_title;
 use crate::views::settings::widgets::input_frame;
@@ -35,7 +36,7 @@ pub(in crate::views) fn render_add_account(
         )),
         (None, None) => None,
     };
-    let name = NameCheck::of(snapshot, binding, cx);
+    let name = NameCheck::of(session, binding, cx);
     let blocked = match binding {
         None => Some("Pick a provider first.".to_owned()),
         Some(_) => refusal.clone().or_else(|| name.problem.clone()),
@@ -214,7 +215,7 @@ struct NameCheck {
 
 impl NameCheck {
     fn of(
-        snapshot: &StoreSnapshot,
+        session: &DesktopSession,
         binding: Option<ProviderBinding>,
         cx: &Context<DesktopSession>,
     ) -> Self {
@@ -222,17 +223,29 @@ impl NameCheck {
         let account_id = form.named().map(|named| named.account_id);
         let taken = binding.zip(account_id.as_deref()).and_then(|(bound, id)| {
             let provider = bound.provider;
-            let own = |s: &add_account_sign_in::SignIn| s.owns(provider, id);
-            if form.sign_in.as_ref().is_some_and(own) {
-                return None;
-            }
-            if id_taken(snapshot, id) {
+            let sign_in = form.sign_in(session);
+            let refused = match sign_in.map(|sign_in| session.named_sign_in_phase(sign_in)) {
+                Some(
+                    NamedSignInPhase::Starting | NamedSignInPhase::Open | NamedSignInPhase::Added,
+                ) => return None,
+                Some(NamedSignInPhase::Refused { .. })
+                    if sign_in.is_some_and(NamedSignIn::has_earlier_window) =>
+                {
+                    return None;
+                }
+                Some(NamedSignInPhase::Refused {
+                    at: RefusedAt::Name,
+                    message,
+                }) => Some(message),
+                _ => None,
+            };
+            if id_taken(&session.snapshot, id) {
                 let title = account_setup::provider_title(provider).unwrap_or(provider);
                 return Some(format!(
                     "{title} already has an account with this name. Choose another one."
                 ));
             }
-            form.sign_in.as_ref()?.refused_name(provider, id)
+            refused
         });
         let problem = account_slug(&form.name).err().map(str::to_owned).or(taken);
         Self {
