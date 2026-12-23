@@ -28,6 +28,7 @@ pub enum Answer {
     Refuse(v1::IssueCode),
     Lose,
     /// Gives the answer once the test lets it.
+    #[allow(dead_code)]
     After(oneshot::Receiver<()>, Box<Answer>),
 }
 
