@@ -9,6 +9,7 @@ use gpui::{Context, Task};
 mod accounts;
 mod agent;
 mod agent_actions;
+mod capture_models;
 mod chat_ux;
 mod design;
 mod doc_library;

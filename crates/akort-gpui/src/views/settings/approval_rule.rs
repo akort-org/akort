@@ -1,11 +1,8 @@
-//! The model approval rule being edited: which rule its values came from, and the RPCs behind it.
+//! Approval rules per role and model: what the host has stored, what is unsaved, and the RPCs behind both.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
-
-const ROLE_INPUT_KEY: &str = "settings-model-role-key";
-const MODEL_INPUT_KEY: &str = "settings-model-model-key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPolicyDraft {
@@ -52,478 +49,503 @@ pub fn strict_default_model_policy(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RuleKeys {
-    role: String,
-    model: String,
+/// The two things a rule says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleValues {
+    pub ask_first: bool,
+    pub keep_free_pct: Option<u32>,
 }
 
-impl RuleKeys {
+impl RuleValues {
     fn of(policy: &v1::ModelApprovalPolicy) -> Self {
         Self {
-            role: policy.role_key.clone(),
-            model: policy.model_key.clone(),
+            ask_first: policy.require_owner_approval,
+            keep_free_pct: policy.min_remaining_quota_pct,
         }
     }
 
-    fn label(&self) -> String {
-        format!("{} on {}", self.role, self.model)
+    /// "Always ask": the strict default.
+    pub fn always_ask() -> Self {
+        Self::of(&strict_default_model_policy("", "", 1))
+    }
+
+    /// Whether the rule can make an agent wait for the owner.
+    pub fn can_ask(self) -> bool {
+        self.ask_first || self.keep_free_pct.is_some()
     }
 }
 
-/// One window's rule form; its values are only ever those of the rule in `loaded`, plus edits.
-#[derive(Debug, Clone)]
-pub(super) struct RuleEditor {
-    role: String,
-    model: String,
-    require_approval: bool,
-    min_quota_pct: Option<u32>,
-    loaded: Option<(RuleKeys, u64)>,
-    load_seq: u64,
-    loading: bool,
-    saving: bool,
-    pub(super) error: Option<String>,
-    pub(super) notice: Option<String>,
+/// What the page may say about a rule; values are only there once the host returned them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleView {
+    Loading,
+    Failed,
+    Known {
+        values: RuleValues,
+        /// Someone else changed the rule after these unsaved values were started.
+        outdated: bool,
+    },
 }
 
-impl Default for RuleEditor {
-    fn default() -> Self {
-        Self {
-            role: String::new(),
-            model: String::new(),
-            require_approval: true,
-            min_quota_pct: None,
-            loaded: None,
-            load_seq: 0,
-            loading: false,
-            saving: false,
-            error: None,
-            notice: None,
+impl RuleView {
+    pub fn values(self) -> Option<RuleValues> {
+        match self {
+            Self::Known { values, .. } => Some(values),
+            Self::Loading | Self::Failed => None,
         }
     }
 }
 
-impl RuleEditor {
-    fn keys(&self) -> RuleKeys {
-        RuleKeys {
-            role: self.role.trim().to_owned(),
-            model: self.model.trim().to_owned(),
-        }
-    }
+type RuleKey = (String, String);
 
-    pub(super) fn require_approval(&self) -> bool {
-        self.require_approval
-    }
+#[derive(Debug, Clone, Copy)]
+struct RuleDraft {
+    /// Revision of the rule the values started from.
+    base: u64,
+    values: RuleValues,
+}
 
-    pub(super) fn min_quota_pct(&self) -> Option<u32> {
-        self.min_quota_pct
-    }
-
-    /// Drops the loaded rule with its values and any load in flight.
-    fn unload(&mut self) {
-        self.loaded = None;
-        self.loading = false;
-        self.load_seq = self.load_seq.wrapping_add(1);
-        self.require_approval = true;
-        self.min_quota_pct = None;
-    }
-
-    fn type_keys(&mut self, edit: impl FnOnce(&mut Self)) {
-        let before = self.keys();
-        edit(self);
-        if self.keys() != before {
-            self.unload();
-            self.error = None;
-            if !self.saving {
-                self.notice = None;
-            }
-        }
-    }
-
-    fn adopt(&mut self, policy: &v1::ModelApprovalPolicy) {
-        self.unload();
-        self.require_approval = policy.require_owner_approval;
-        self.min_quota_pct = policy.min_remaining_quota_pct;
-        self.loaded = Some((RuleKeys::of(policy), policy.policy_revision.max(1)));
-    }
-
-    /// Revision the typed rule was loaded or last seen at; `None` until the host has reported it.
-    fn known_revision(&self, session: &DesktopSession) -> Option<u64> {
-        let keys = self.keys();
-        let loaded = self
-            .loaded
-            .as_ref()
-            .filter(|(loaded, _)| *loaded == keys)
-            .map(|(_, revision)| *revision);
-        let seen = session
-            .model_approval_policy(&keys.role, &keys.model)
-            .map(|p| p.policy_revision.max(1));
-        loaded.max(seen)
-    }
-
-    /// Why the values cannot be edited or saved right now.
-    pub(super) fn blocked(&self, session: &DesktopSession) -> Option<&'static str> {
-        let keys = self.keys();
-        if self.saving {
-            return Some("Waiting for the last change to be saved");
-        }
-        if self.loading {
-            return Some("Loading the current rule");
-        }
-        if keys.role.is_empty() || keys.model.is_empty() {
-            return Some("Enter a role and a model first");
-        }
-        match &self.loaded {
-            Some((loaded, revision)) if *loaded == keys => (self.known_revision(session)
-                > Some(*revision))
-            .then_some("This rule changed after you loaded it. Load it again."),
-            _ => Some("Load the current rule before changing it"),
-        }
-    }
-
-    pub(super) fn strict_blocked(&self, session: &DesktopSession) -> Option<&'static str> {
-        if self.saving || self.loading {
-            return self.blocked(session);
-        }
-        self.known_revision(session)
-            .is_none()
-            .then_some("Load the current rule first")
-    }
-
-    pub(super) fn load_blocked(&self) -> Option<&'static str> {
-        if self.saving {
-            Some("Waiting for the last change to be saved")
-        } else if self.loading {
-            Some("Loading the current rule")
-        } else {
-            None
-        }
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Load {
+    #[default]
+    Idle,
+    Running,
+    Failed,
 }
 
 #[derive(Default)]
-struct RuleEditors(HashMap<EntityId, RuleEditor>);
+struct RuleEntry {
+    loaded: Option<v1::ModelApprovalPolicy>,
+    load: Load,
+    load_seq: u64,
+    draft: Option<RuleDraft>,
+    sending: bool,
+    error: Option<String>,
+}
 
-impl Global for RuleEditors {}
+/// Every session's rules; a draft never shows up in another window.
+#[derive(Default)]
+struct ApprovalRules(HashMap<EntityId, BTreeMap<RuleKey, RuleEntry>>);
 
-pub(super) fn rule_editor(session_id: EntityId, cx: &mut App) -> &mut RuleEditor {
-    cx.default_global::<RuleEditors>()
+impl Global for ApprovalRules {}
+
+fn rules_mut(session_id: EntityId, cx: &mut App) -> &mut BTreeMap<RuleKey, RuleEntry> {
+    cx.default_global::<ApprovalRules>()
         .0
         .entry(session_id)
         .or_default()
 }
 
-pub fn set_model_policy_editor_draft_for_test(
-    session_id: EntityId,
-    role_key: &str,
-    model_key: &str,
-    cx: &mut App,
-) {
-    let editor = rule_editor(session_id, cx);
-    editor.type_keys(|e| {
-        e.role = role_key.to_owned();
-        e.model = model_key.to_owned();
-    });
-    editor.error = None;
-    editor.notice = None;
+fn rules(session_id: EntityId, cx: &App) -> Option<&BTreeMap<RuleKey, RuleEntry>> {
+    cx.try_global::<ApprovalRules>()
+        .and_then(|rules| rules.0.get(&session_id))
 }
 
-pub fn model_policy_editor_feedback(
-    session_id: EntityId,
-    cx: &App,
-) -> (Option<String>, Option<String>) {
-    cx.try_global::<RuleEditors>()
-        .and_then(|editors| editors.0.get(&session_id))
-        .map(|editor| (editor.notice.clone(), editor.error.clone()))
-        .unwrap_or_default()
+fn entry<'a>(session_id: EntityId, key: &RuleKey, cx: &'a App) -> Option<&'a RuleEntry> {
+    rules(session_id, cx).and_then(|rules| rules.get(key))
 }
 
-/// Changes a value of the loaded rule; does nothing while the form is blocked.
-pub(super) fn edit_rule_values(
+fn rule_key(role: &str, model: &str) -> RuleKey {
+    (role.to_owned(), model.to_owned())
+}
+
+fn revision_of(policy: &v1::ModelApprovalPolicy) -> u64 {
+    policy.policy_revision.max(1)
+}
+
+/// The newest confirmed rule: read for this page, or changed elsewhere in the app.
+fn confirmed<'a>(
+    session: &'a DesktopSession,
+    key: &RuleKey,
+    entry: Option<&'a RuleEntry>,
+) -> Option<&'a v1::ModelApprovalPolicy> {
+    entry
+        .and_then(|entry| entry.loaded.as_ref())
+        .into_iter()
+        .chain(session.model_approval_policy(&key.0, &key.1))
+        .max_by_key(|policy| revision_of(policy))
+}
+
+fn view(session: &DesktopSession, key: &RuleKey, entry: Option<&RuleEntry>) -> RuleView {
+    let known = confirmed(session, key, entry);
+    if let Some(draft) = entry.and_then(|entry| entry.draft) {
+        return RuleView::Known {
+            values: draft.values,
+            outdated: !entry.is_some_and(|entry| entry.sending)
+                && known.is_some_and(|policy| revision_of(policy) > draft.base),
+        };
+    }
+    if entry.is_some_and(|entry| entry.load == Load::Failed) {
+        return RuleView::Failed;
+    }
+    known.map_or(RuleView::Loading, |policy| RuleView::Known {
+        values: RuleValues::of(policy),
+        outdated: false,
+    })
+}
+
+pub fn approval_rule(session: &DesktopSession, role: &str, model: &str, cx: &App) -> RuleView {
+    let key = rule_key(role, model);
+    view(session, &key, entry(session.entity_id, &key, cx))
+}
+
+/// Reads the rules of `role` for `models` from the host; without `again` only those never asked for.
+pub(in crate::views) fn load_rules(
     session: &DesktopSession,
-    require_approval: Option<bool>,
-    min_quota_pct: Option<Option<u32>>,
+    role: &str,
+    models: impl IntoIterator<Item = String>,
+    again: bool,
     cx: &mut Context<DesktopSession>,
 ) {
-    let editor = rule_editor(cx.entity_id(), cx);
-    if editor.blocked(session).is_some() {
+    if role.is_empty() {
         return;
     }
-    if let Some(require) = require_approval {
-        editor.require_approval = require;
+    let session_id = session.entity_id;
+    let mut wanted = Vec::new();
+    for model in models {
+        let key = rule_key(role, &model);
+        let known = confirmed(session, &key, entry(session_id, &key, cx)).is_some();
+        let entry = rules_mut(session_id, cx).entry(key.clone()).or_default();
+        let ask = match entry.load {
+            Load::Running => false,
+            Load::Idle => again || !known,
+            Load::Failed => again,
+        };
+        if ask && !model.is_empty() {
+            entry.load = Load::Running;
+            entry.load_seq = entry.load_seq.wrapping_add(1);
+            wanted.push((key, entry.load_seq));
+        }
     }
-    if let Some(quota) = min_quota_pct {
-        editor.min_quota_pct = quota;
+    if wanted.is_empty() {
+        return;
     }
-    cx.notify();
+    let store = session.store.clone();
+    let keys: Vec<RuleKey> = wanted.iter().map(|(key, _)| key.clone()).collect();
+    let handle = session.rt.spawn(async move {
+        let mut read = Vec::with_capacity(keys.len());
+        for key in keys {
+            read.push(read_rule(&store, &key).await);
+        }
+        read
+    });
+    cx.spawn(async move |this, cx| {
+        let read = handle.await;
+        this.update(cx, |_, cx| {
+            let mut read = read
+                .inspect_err(|join| tracing::warn!(error = %join, "loading approval rules stopped"))
+                .unwrap_or_default()
+                .into_iter();
+            for (key, seq) in wanted {
+                let answer = read.next().flatten();
+                let entry = rules_mut(session_id, cx).entry(key).or_default();
+                if entry.load_seq == seq {
+                    entry.settle_load(answer);
+                }
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
 }
 
-/// Opens a listed rule in the form together with its own revision.
-pub(super) fn edit_listed_rule(policy: &v1::ModelApprovalPolicy, cx: &mut Context<DesktopSession>) {
-    let editor = rule_editor(cx.entity_id(), cx);
-    editor.role = policy.role_key.clone();
-    editor.model = policy.model_key.clone();
-    editor.adopt(policy);
-    editor.error = None;
-    if !editor.saving {
-        editor.notice = None;
+/// The stored rule, or nothing with the reason logged.
+async fn read_rule(
+    store: &akort_client::AkortStore,
+    key: &RuleKey,
+) -> Option<v1::ModelApprovalPolicy> {
+    let (role, model) = key;
+    match store.model_approval_policy(role, model).await {
+        Ok(policy) if policy.role_key == *role && policy.model_key == *model => Some(policy),
+        Ok(_) => {
+            tracing::warn!(role, model, "the host returned another approval rule");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(role, model, %error, "an approval rule did not load");
+            None
+        }
     }
-    let (role_input, model_input) = (model_role_input(cx), model_key_input(cx));
-    role_input.update(cx, |field, cx| field.sync_external(&policy.role_key, cx));
-    model_input.update(cx, |field, cx| field.sync_external(&policy.model_key, cx));
-    cx.notify();
 }
 
-/// Shows the rule of `role` and `model` in the form, asking the host for it when it is not known yet.
-pub(in crate::views) fn open_rule(
+impl RuleEntry {
+    fn settle_load(&mut self, read: Option<v1::ModelApprovalPolicy>) {
+        match read {
+            Some(policy) => {
+                self.load = Load::Idle;
+                self.loaded = Some(policy);
+            }
+            None => self.load = Load::Failed,
+        }
+    }
+}
+
+/// Changes an unsaved rule. Does nothing while its stored values are unknown or were replaced.
+pub fn edit_rule(
     session: &DesktopSession,
     role: &str,
     model: &str,
+    edit: impl FnOnce(&mut RuleValues),
     cx: &mut Context<DesktopSession>,
-) {
-    let (role, model) = (role.trim(), model.trim());
-    if role.is_empty() || model.is_empty() {
-        tracing::warn!(role, model, "a link to an approval rule names no rule");
-        return;
-    }
-    if let Some(policy) = session.model_approval_policy(role, model) {
-        edit_listed_rule(policy, cx);
-        return;
-    }
-    rule_editor(cx.entity_id(), cx).type_keys(|editor| {
-        editor.role = role.to_owned();
-        editor.model = model.to_owned();
+) -> bool {
+    let key = rule_key(role, model);
+    let current = entry(session.entity_id, &key, cx);
+    let RuleView::Known {
+        mut values,
+        outdated: false,
+    } = view(session, &key, current)
+    else {
+        return false;
+    };
+    let stored = confirmed(session, &key, current).map(|policy| {
+        let stored = RuleValues::of(policy);
+        (stored, revision_of(policy))
     });
-    let (role_input, model_input) = (model_role_input(cx), model_key_input(cx));
-    role_input.update(cx, |field, cx| field.sync_external(role, cx));
-    model_input.update(cx, |field, cx| field.sync_external(model, cx));
-    load_typed_rule(session, cx);
-}
-
-/// "Load current rule": the form shows the rule's values once the host returns them.
-pub(super) fn load_typed_rule(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let editor = rule_editor(cx.entity_id(), cx);
-    if editor.load_blocked().is_some() {
-        return;
-    }
-    let keys = editor.keys();
-    editor.notice = None;
-    editor.error = None;
-    if keys.role.is_empty() || keys.model.is_empty() {
-        editor.error = Some("Enter a role and a model first".to_owned());
-        cx.notify();
-        return;
-    }
-    fetch_rule(session, keys, cx);
-}
-
-fn fetch_rule(session: &DesktopSession, keys: RuleKeys, cx: &mut Context<DesktopSession>) {
-    let session_id = cx.entity_id();
-    let editor = rule_editor(session_id, cx);
-    editor.unload();
-    editor.loading = true;
-    let seq = editor.load_seq;
-    let rpc = session.store.model_approval_policy(&keys.role, &keys.model);
-    let handle = session.rt.spawn(rpc);
-    cx.spawn(async move |this, cx| {
-        let outcome = handle.await;
-        this.update(cx, |_, cx| {
-            let editor = rule_editor(session_id, cx);
-            if editor.load_seq != seq || editor.keys() != keys {
-                return;
-            }
-            let fetched = match outcome {
-                Ok(Ok(policy)) if RuleKeys::of(&policy) == keys => Ok(policy),
-                Ok(Ok(_)) => Err("the host returned a different rule".to_owned()),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(join.to_string()),
-            };
-            match fetched {
-                Ok(policy) => editor.adopt(&policy),
-                Err(reason) => {
-                    tracing::warn!(%reason, "model approval rule did not load");
-                    editor.unload();
-                    editor.error = Some(format!(
-                        "Could not load the rule for {}. You can save once it loads.",
-                        keys.label()
-                    ));
-                }
-            }
-            cx.notify();
-        })
-        .ok();
-    })
-    .detach();
+    edit(&mut values);
+    let entry = rules_mut(session.entity_id, cx).entry(key).or_default();
+    let base = match (entry.draft, stored) {
+        (Some(draft), _) => draft.base,
+        (None, Some((_, revision))) => revision,
+        (None, None) => return false,
+    };
+    let unchanged = stored.is_some_and(|(stored, _)| stored == values);
+    entry.draft = (entry.sending || !unchanged).then_some(RuleDraft { base, values });
+    entry.error = None;
     cx.notify();
+    true
 }
 
-/// Saves the loaded rule's edited values under the revision they were loaded with.
-pub(super) fn save_rule(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let editor = rule_editor(cx.entity_id(), cx);
-    let blocked = editor.blocked(session);
-    let built = match (blocked, editor.loaded.clone()) {
-        (None, Some((keys, policy_revision))) => build_model_approval_policy(&ModelPolicyDraft {
-            role_key: keys.role,
-            model_key: keys.model,
-            require_owner_approval: editor.require_approval,
-            min_remaining_quota_pct: editor.min_quota_pct,
-            policy_revision,
-        }),
-        (reason, _) => Err(reason
-            .unwrap_or("Load the current rule before changing it")
-            .to_owned()),
-    };
-    match built {
-        Ok(policy) => {
-            let name = RuleKeys::of(&policy).label();
-            let pending = format!("Saving the rule for {name}…");
-            let done = format!("Saved the rule for {name}");
-            dispatch_rule(session, policy, pending, done, cx);
+/// True while a rule of the session, or of one role, is not stored by the host.
+pub(in crate::views) fn has_unsaved(session_id: EntityId, role: Option<&str>, cx: &App) -> bool {
+    rules(session_id, cx).is_some_and(|rules| {
+        rules.iter().any(|((owner, _), entry)| {
+            entry.draft.is_some() && role.is_none_or(|role| role == owner)
+        })
+    })
+}
+
+/// What the footer of an open role has to know about its rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::views) struct RulesState {
+    pub(in crate::views) sending: bool,
+    /// Model of an unsaved rule that was changed elsewhere.
+    pub(in crate::views) outdated: Option<String>,
+    /// Model and reason of each rule that was not saved.
+    pub(in crate::views) errors: Vec<(String, String)>,
+}
+
+pub(in crate::views) fn rules_state(session: &DesktopSession, role: &str, cx: &App) -> RulesState {
+    let mut state = RulesState::default();
+    for (key, entry) in rules(session.entity_id, cx).into_iter().flatten() {
+        if key.0 != role {
+            continue;
         }
-        Err(error) => {
-            editor.notice = None;
-            editor.error = Some(error);
-            cx.notify();
+        state.sending |= entry.sending;
+        if let RuleView::Known { outdated: true, .. } = view(session, key, Some(entry)) {
+            state.outdated.get_or_insert_with(|| key.1.clone());
+        }
+        if let Some(error) = &entry.error {
+            state.errors.push((key.1.clone(), error.clone()));
         }
     }
+    state
 }
 
-pub fn reset_model_policy_editor_to_strict(
-    session: &mut DesktopSession,
-    cx: &mut Context<DesktopSession>,
-) -> Result<v1::ModelApprovalPolicy, String> {
-    let editor = rule_editor(cx.entity_id(), cx);
-    let keys = editor.keys();
-    let built = if keys.role.is_empty() || keys.model.is_empty() {
-        Err("Role key and model key are required".to_owned())
-    } else {
-        match (
-            editor.strict_blocked(session),
-            editor.known_revision(session),
-        ) {
-            (None, Some(revision)) => Ok(strict_default_model_policy(
-                &keys.role,
-                &keys.model,
-                revision,
-            )),
-            (reason, _) => Err(reason.unwrap_or("Load the current rule first").to_owned()),
-        }
-    };
-    match built {
-        Ok(policy) => {
-            let name = keys.label();
-            let pending = format!("Setting {name} to always ask…");
-            let done = format!("{name} always asks for approval now");
-            dispatch_rule(session, policy.clone(), pending, done, cx);
-            Ok(policy)
-        }
-        Err(error) => {
-            editor.notice = None;
-            editor.error = Some(error.clone());
-            cx.notify();
-            Err(error)
-        }
-    }
-}
-
-fn dispatch_rule(
+/// Models outside `chain` that have a rule for `role`, are being changed, or are `linked` to.
+pub(in crate::views) fn other_rules(
     session: &DesktopSession,
-    policy: v1::ModelApprovalPolicy,
-    pending_notice: String,
-    success_notice: String,
-    cx: &mut Context<DesktopSession>,
-) {
-    let session_id = cx.entity_id();
-    let keys = RuleKeys::of(&policy);
-    let editor = rule_editor(session_id, cx);
-    editor.saving = true;
-    editor.error = None;
-    editor.notice = Some(pending_notice);
-    let rpc = session.store.set_model_approval_policy(policy);
-    let handle = session.rt.spawn(rpc);
-    cx.spawn(async move |this, cx| {
-        let outcome = handle.await;
-        this.update(cx, |session, cx| {
-            let result = match outcome {
-                Ok(Ok(receipt)) => match classify_receipt("model approval policy", &receipt) {
-                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => Ok(()),
-                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        Err(message)
-                    }
-                },
-                Ok(Err(error)) => Err(format!("model approval policy: {error}")),
-                Err(join) => Err(format!("model approval policy: {join}")),
-            };
-            let editor = rule_editor(session_id, cx);
-            editor.saving = false;
-            let saved = result.is_ok();
-            match result {
-                Ok(()) => {
-                    editor.notice = Some(success_notice);
-                    editor.error = None;
-                }
-                Err(message) => {
-                    editor.notice = None;
-                    editor.error = Some(format!("{} was not saved. {message}", keys.label()));
-                }
-            }
-            let still_open = editor.keys() == keys;
-            if saved {
-                session.last_error = None;
-            }
-            if saved && still_open {
-                fetch_rule(session, keys, cx);
-            } else {
-                session.refresh_model_approval_policy(&keys.role, &keys.model, cx);
-            }
-            cx.notify();
+    role: &str,
+    chain: &[String],
+    linked: Option<&str>,
+    cx: &App,
+) -> Vec<String> {
+    let entries = rules(session.entity_id, cx);
+    let stored = session.snapshot.model_approval_policies.keys();
+    let read = entries.into_iter().flat_map(BTreeMap::keys);
+    let mut models: Vec<String> = stored
+        .chain(read)
+        .filter(|(owner, model)| owner == role && !chain.contains(model))
+        .filter(|key| {
+            let entry = entries.and_then(|entries| entries.get(*key));
+            // A rule the owner never touched reads as revision 1 without conditions.
+            confirmed(session, key, entry)
+                .is_some_and(|policy| revision_of(policy) > 1 || RuleValues::of(policy).can_ask())
+                || entry.is_some_and(|entry| entry.draft.is_some() || entry.error.is_some())
         })
-        .ok();
-    })
-    .detach();
-    cx.notify();
+        .map(|(_, model)| model.clone())
+        .chain(linked.map(str::to_owned))
+        .filter(|model| !chain.contains(model))
+        .collect();
+    models.sort();
+    models.dedup();
+    models
 }
 
-fn rule_key_input(
-    key: &'static str,
-    placeholder: &'static str,
-    field: fn(&mut RuleEditor) -> &mut String,
-    cx: &mut Context<DesktopSession>,
-) -> Entity<TextInput> {
-    let session_id = cx.entity_id();
-    let mut cfg = TextInputConfig::single_line(placeholder);
-    cfg.monospace = true;
-    cfg.font_size = theme::size::MONO_LOG;
-    cfg.line_height = theme::size::MONO_LOG_LINE;
-    let input = input_for(&format!("{key}-{session_id}"), cfg, cx);
-    if needs_subscription(&input, cx) {
-        let initial = field(rule_editor(session_id, cx)).clone();
-        input.update(cx, |input, cx| input.sync_external(&initial, cx));
-        cx.subscribe(&input, move |_, _entity, event, cx| {
-            if let TextInputEvent::Change(next) = event {
-                rule_editor(session_id, cx).type_keys(|editor| *field(editor) = next.clone());
-                cx.notify();
-            }
-        })
-        .detach();
+/// Roles that have a rule of their own, or unsaved changes to one.
+pub(in crate::views) fn roles_with_rules(session: &DesktopSession, cx: &App) -> Vec<String> {
+    let mut roles: Vec<String> = session
+        .snapshot
+        .model_approval_policies
+        .keys()
+        .chain(
+            rules(session.entity_id, cx)
+                .into_iter()
+                .flat_map(BTreeMap::keys),
+        )
+        .map(|(role, _)| role.clone())
+        .collect();
+    roles.sort();
+    roles.dedup();
+    roles.retain(|role| !other_rules(session, role, &[], None, cx).is_empty());
+    roles
+}
+
+/// Models of `role` whose rule could not be read.
+pub(in crate::views) fn unread_rules(session_id: EntityId, role: &str, cx: &App) -> Vec<String> {
+    rules(session_id, cx)
+        .into_iter()
+        .flatten()
+        .filter(|((owner, _), entry)| owner == role && entry.load == Load::Failed)
+        .map(|((_, model), _)| model.clone())
+        .collect()
+}
+
+/// Drops the unsaved rules of `role`; one that is being sent stays until the host answered.
+pub(in crate::views) fn discard_rules(session_id: EntityId, role: &str, cx: &mut App) {
+    for ((owner, _), entry) in rules_mut(session_id, cx).iter_mut() {
+        if owner == role && !entry.sending {
+            entry.draft = None;
+            entry.error = None;
+        }
     }
-    input
 }
 
-pub(super) fn model_role_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
-    rule_key_input(
-        ROLE_INPUT_KEY,
-        "Role key (e.g. builder)",
-        |editor| &mut editor.role,
-        cx,
-    )
+/// Marks the unsaved rules of `role` as being sent and returns them with the revision they started from.
+pub(in crate::views) fn begin_save(
+    session_id: EntityId,
+    role: &str,
+    cx: &mut App,
+) -> Vec<v1::ModelApprovalPolicy> {
+    let mut policies = Vec::new();
+    for ((owner, model), entry) in rules_mut(session_id, cx).iter_mut() {
+        let Some(draft) = entry.draft.filter(|_| owner == role && !entry.sending) else {
+            continue;
+        };
+        let built = build_model_approval_policy(&ModelPolicyDraft {
+            role_key: owner.clone(),
+            model_key: model.clone(),
+            require_owner_approval: draft.values.ask_first,
+            min_remaining_quota_pct: draft.values.keep_free_pct,
+            policy_revision: draft.base,
+        });
+        match built {
+            Ok(policy) => {
+                entry.sending = true;
+                entry.error = None;
+                policies.push(policy);
+            }
+            Err(reason) => entry.error = Some(reason),
+        }
+    }
+    policies
 }
 
-pub(super) fn model_key_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
-    rule_key_input(
-        MODEL_INPUT_KEY,
-        "Model key (e.g. gpt-6.3-astra)",
-        |editor| &mut editor.model,
-        cx,
-    )
+/// What became of one sent rule.
+pub(in crate::views) struct SentRule {
+    sent: v1::ModelApprovalPolicy,
+    outcome: Result<Option<u64>, String>,
+    /// The rule as the host has it now; `None` when it could not be read.
+    read: Option<v1::ModelApprovalPolicy>,
 }
+
+/// Sends the rules one by one and reads each back.
+pub(in crate::views) async fn send_rules(
+    store: akort_client::AkortStore,
+    policies: Vec<v1::ModelApprovalPolicy>,
+) -> Vec<SentRule> {
+    let mut results = Vec::with_capacity(policies.len());
+    for sent in policies {
+        let key = rule_key(&sent.role_key, &sent.model_key);
+        let outcome = match store.set_model_approval_policy(sent.clone()).await {
+            Ok(receipt) => match classify_receipt("approval rule", &receipt) {
+                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                    Ok(receipt.result.map(|result| result.revision))
+                }
+                ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
+            },
+            Err(error) => {
+                tracing::warn!(role = key.0, model = key.1, %error, "an approval rule was not confirmed");
+                Err("the host did not confirm it".to_owned())
+            }
+        };
+        let read = read_rule(&store, &key).await;
+        results.push(SentRule {
+            sent,
+            outcome,
+            read,
+        });
+    }
+    results
+}
+
+/// Settles what was sent; a refused rule stays unsaved with its reason.
+pub(in crate::views) fn finish_save(session_id: EntityId, results: Vec<SentRule>, cx: &mut App) {
+    for SentRule {
+        sent,
+        outcome,
+        read,
+    } in results
+    {
+        let key = rule_key(&sent.role_key, &sent.model_key);
+        let entry = rules_mut(session_id, cx).entry(key).or_default();
+        entry.sending = false;
+        entry.load_seq = entry.load_seq.wrapping_add(1);
+        match outcome {
+            Ok(revision) => {
+                let stored = read.or_else(|| {
+                    revision.map(|policy_revision| v1::ModelApprovalPolicy {
+                        policy_revision,
+                        ..sent.clone()
+                    })
+                });
+                // Newer edits continue on our own save only, never on a rule someone else stored since.
+                let ours = stored
+                    .as_ref()
+                    .filter(|stored| RuleValues::of(stored) == RuleValues::of(&sent))
+                    .map(revision_of);
+                let base = revision.or(ours);
+                let newer = entry
+                    .draft
+                    .filter(|draft| draft.values != RuleValues::of(&sent));
+                entry.draft = newer.map(|draft| RuleDraft {
+                    base: base.unwrap_or(draft.base),
+                    ..draft
+                });
+                entry.error = None;
+                entry.settle_load(stored);
+            }
+            Err(message) => {
+                entry.error = Some(message);
+                if read.is_some() {
+                    entry.settle_load(read);
+                } else if entry.load == Load::Running {
+                    entry.load = Load::Idle;
+                }
+            }
+        }
+    }
+}
+
+/// Ends a save whose task stopped before the host answered.
+pub(in crate::views) fn abandon_save(session_id: EntityId, role: &str, cx: &mut App) {
+    for ((owner, _), entry) in rules_mut(session_id, cx).iter_mut() {
+        if owner == role && entry.sending {
+            entry.sending = false;
+            entry.error = Some("saving stopped before the host answered".to_owned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

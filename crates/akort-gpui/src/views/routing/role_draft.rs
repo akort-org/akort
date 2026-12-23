@@ -9,16 +9,13 @@ pub(super) struct ChainDraft {
     pub(super) pool_key: String,
     pub(super) environment_id: String,
     pub(super) effort_key: Option<String>,
-    pub(super) display_label: String,
-    pub(super) pool_badge: String,
-    pub(super) health_meter: String,
     pub(super) execution_mode: v1::RouteExecutionMode,
     pub(super) trigger_override: Option<v1::FallbackTrigger>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct PolicyDraft {
-    /// The role's own rules the values came from; `None` while it has none and shows defaults.
+    /// The role's own rules the values came from; `None` while it has none.
     pub(super) base: Option<(String, u64)>,
     pub(super) entries_loaded_revision: Option<u64>,
     pub(super) dirty: bool,
@@ -26,7 +23,6 @@ pub(super) struct PolicyDraft {
     /// Counts edits, so a finished save can tell whether the draft moved on.
     pub(super) edits: u64,
     pub(super) save: role_save::RoleSave,
-    pub(super) primary_in_chain: bool,
     pub(super) chain: Vec<ChainDraft>,
     pub(super) on_macro_quota: bool,
     pub(super) outage_after_secs: Option<u64>,
@@ -44,7 +40,6 @@ impl Default for PolicyDraft {
             chain_dirty: false,
             edits: 0,
             save: role_save::RoleSave::Idle,
-            primary_in_chain: true,
             chain: Vec::new(),
             on_macro_quota: true,
             outage_after_secs: Some(60),
@@ -55,13 +50,82 @@ impl Default for PolicyDraft {
     }
 }
 
-/// True while a role's edits are not stored by the host.
-pub(in crate::views) fn has_unsaved_roles(session_id: EntityId) -> bool {
-    ui_state()
-        .lock()
-        .role_drafts
-        .iter()
-        .any(|((owner, _), draft)| *owner == session_id && draft.dirty)
+impl PolicyDraft {
+    /// Keys of the models in the order, each once.
+    pub(super) fn models(&self) -> Vec<String> {
+        let mut models: Vec<String> = Vec::new();
+        for route in &self.chain {
+            if !route.model_key.is_empty() && !models.contains(&route.model_key) {
+                models.push(route.model_key.clone());
+            }
+        }
+        models
+    }
+}
+
+/// True while edits to a role or to one of its approval rules are not stored by the host.
+pub(in crate::views) fn has_unsaved_roles(session_id: EntityId, cx: &App) -> bool {
+    models_state::peek(session_id, cx).is_some_and(|ui| ui.drafts.values().any(|draft| draft.dirty))
+        || approvals::has_unsaved(session_id, None, cx)
+}
+
+/// As [`has_unsaved_roles`] for one role.
+pub(super) fn is_unsaved(session_id: EntityId, role_key: &str, cx: &App) -> bool {
+    models_state::peek(session_id, cx)
+        .and_then(|ui| ui.drafts.get(role_key))
+        .is_some_and(|draft| draft.dirty)
+        || approvals::has_unsaved(session_id, Some(role_key), cx)
+}
+
+/// The role's draft, refreshed from the snapshot unless it has unsaved edits.
+pub(super) fn hydrated_draft(
+    session: &DesktopSession,
+    role_key: &str,
+    cx: &mut App,
+) -> PolicyDraft {
+    let snapshot = &session.snapshot;
+    let policy = find_policy_for_role(snapshot, role_key);
+    let base = role_policy_base(snapshot, role_key);
+    let ui = models_ui(session.entity_id, cx);
+    let cached = base
+        .as_ref()
+        .and_then(|(id, revision)| ui.entries.get(id).filter(|c| c.revision == *revision))
+        .cloned();
+    let needs_hydrate = match ui.drafts.get_mut(role_key) {
+        None => true,
+        Some(draft) => {
+            draft.settle(&base);
+            draft.needs_hydrate(&base)
+        }
+    };
+    if needs_hydrate {
+        let draft = hydrate_policy_draft_with_entries(snapshot, role_key, cached.as_ref());
+        ui.drafts.insert(role_key.to_owned(), draft);
+    } else if let (Some(policy), Some(cached)) = (policy, cached.as_ref())
+        && let Some(draft) = ui.drafts.get_mut(role_key)
+        && draft.base == base
+        && !draft.chain_dirty
+        && draft.entries_loaded_revision != Some(cached.revision)
+    {
+        apply_cached_fallback_entries(policy, cached, draft);
+    }
+    ui.drafts.get(role_key).cloned().unwrap_or_default()
+}
+
+/// Changes the draft the role shows and marks it unsaved.
+pub(super) fn edit_draft(
+    role_key: &str,
+    edit: impl FnOnce(&mut PolicyDraft),
+    cx: &mut Context<DesktopSession>,
+) {
+    let ui = models_ui(cx.entity_id(), cx);
+    let Some(draft) = ui.drafts.get_mut(role_key) else {
+        tracing::warn!(role_key, "an edit to a role that is not shown was ignored");
+        return;
+    };
+    edit(draft);
+    draft.mark_edited();
+    cx.notify();
 }
 
 pub fn hydrate_role_fallback_chain(
@@ -86,34 +150,8 @@ pub(super) fn find_policy_for_role<'a>(
 
 pub(super) fn route_to_chain_draft(
     route: &v1::RouteTarget,
-    snapshot: &StoreSnapshot,
     trigger_override: Option<v1::FallbackTrigger>,
 ) -> ChainDraft {
-    let harness_label = snapshot
-        .harnesses
-        .get(&route.harness_key)
-        .map_or(route.harness_key.as_str(), |h| h.label.as_str());
-    let model_id = format!("{}/{}", route.harness_key, route.model_key);
-    let model_label = snapshot
-        .models
-        .get(&model_id)
-        .map_or(route.model_key.as_str(), |m| m.label.as_str());
-    let pool_badge = snapshot
-        .pools
-        .get(&route.pool_key)
-        .map_or(route.pool_key.as_str(), |p| p.label.as_str())
-        .to_owned();
-    let health_meter = snapshot
-        .accounts
-        .values()
-        .find(|a| a.harness_key == route.harness_key)
-        .and_then(|a| {
-            let aid = a.r#ref.as_ref().map(|r| r.id.as_str()).unwrap_or("");
-            account_quota_display(snapshot, a, aid)
-                .0
-                .map(|pct| format!("{}%", (pct * 100.0).round() as u32))
-        })
-        .unwrap_or_else(|| "—".to_owned());
     let execution_mode = route
         .execution_mode
         .and_then(|m| v1::RouteExecutionMode::try_from(m).ok())
@@ -128,9 +166,6 @@ pub(super) fn route_to_chain_draft(
             route.environment_id.clone()
         },
         effort_key: route.effort_key.clone(),
-        display_label: format!("{harness_label} · {model_label}"),
-        pool_badge,
-        health_meter,
         execution_mode,
         trigger_override,
     }
@@ -147,7 +182,7 @@ pub(super) fn chain_draft_to_route(item: &ChainDraft) -> v1::RouteTarget {
     }
 }
 
-pub(super) fn same_route_target(item: &ChainDraft, route: &v1::RouteTarget) -> bool {
+fn same_route_target(item: &ChainDraft, route: &v1::RouteTarget) -> bool {
     let route_env = if route.environment_id.is_empty() {
         ENV_LOCAL
     } else {
@@ -160,10 +195,7 @@ pub(super) fn same_route_target(item: &ChainDraft, route: &v1::RouteTarget) -> b
         && item.effort_key == route.effort_key
 }
 
-pub(super) fn fallback_entries_to_chain_drafts(
-    entries: &[v1::FallbackEntry],
-    snapshot: &StoreSnapshot,
-) -> Vec<ChainDraft> {
+fn fallback_entries_to_chain_drafts(entries: &[v1::FallbackEntry]) -> Vec<ChainDraft> {
     let mut ordered: Vec<&v1::FallbackEntry> = entries.iter().collect();
     ordered.sort_by_key(|e| e.ordinal);
     ordered
@@ -171,9 +203,28 @@ pub(super) fn fallback_entries_to_chain_drafts(
         .filter_map(|e| {
             e.route
                 .as_ref()
-                .map(|r| route_to_chain_draft(r, snapshot, e.trigger_override))
+                .map(|r| route_to_chain_draft(r, e.trigger_override))
         })
         .collect()
+}
+
+/// The order the host tries: the role's own model, then the stored entries.
+pub(super) fn ordered_chain(
+    primary: Option<&v1::RouteTarget>,
+    entries: &[v1::FallbackEntry],
+) -> Vec<ChainDraft> {
+    let mut chain = fallback_entries_to_chain_drafts(entries);
+    if let Some(primary) = primary {
+        let first = chain
+            .iter()
+            .position(|item| same_route_target(item, primary))
+            .map_or_else(
+                || route_to_chain_draft(primary, None),
+                |at| chain.remove(at),
+            );
+        chain.insert(0, first);
+    }
+    chain
 }
 
 pub(super) fn hydrate_policy_draft_with_entries(
@@ -185,16 +236,7 @@ pub(super) fn hydrate_policy_draft_with_entries(
         base: role_policy_base(snapshot, role_key),
         ..PolicyDraft::default()
     };
-    let role_policy = find_policy_for_role(snapshot, role_key);
-    let policy = role_policy.or_else(|| {
-        snapshot.policies.values().find(|p| {
-            matches!(
-                p.scope.as_ref(),
-                Some(v1::fallback_policy::Scope::PoolKey(_))
-            )
-        })
-    });
-    if let Some(pol) = policy {
+    if let Some(pol) = find_policy_for_role(snapshot, role_key) {
         if let Some(trig) = pol.trigger.as_ref() {
             draft.on_macro_quota = trig.on_macro_quota;
             draft.outage_after_secs = trig
@@ -210,13 +252,10 @@ pub(super) fn hydrate_policy_draft_with_entries(
             draft.failback_policy = fb;
         }
         if let Some(cached) = cached_entries {
-            apply_cached_fallback_entries(snapshot, pol, cached, &mut draft);
+            apply_cached_fallback_entries(pol, cached, &mut draft);
             return draft;
         }
-        if let Some(primary) = pol.primary.as_ref() {
-            draft.chain = vec![route_to_chain_draft(primary, snapshot, None)];
-            draft.primary_in_chain = true;
-        }
+        draft.chain = ordered_chain(pol.primary.as_ref(), &[]);
     }
     draft
 }

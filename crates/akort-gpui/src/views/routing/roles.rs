@@ -1,370 +1,465 @@
-//! Per-role routing: fallback order, triggers, switch-back and pool rules, guidelines.
+//! The Models table: one row per role, one role open at a time, roles without rules folded into one row.
 
+use gpui::prelude::FluentBuilder as _;
+
+use super::models_text::{ROLES, join_fitting, role_chain_text, role_name, route_model_label};
 use super::*;
-use crate::views::settings::widgets::switch;
+use crate::session::SettingsAnchor;
+use crate::views::settings::approval_rule::{RuleView, approval_rule};
+use crate::views::settings::parts::anchor_target;
 
-pub(super) const ROLES: [&str; 12] = [
-    "Coordinator",
-    "Lead",
-    "Implementer",
-    "Reviewer",
-    "Tester",
-    "Watcher",
-    "Probe",
-    "Research",
-    "Architect",
-    "Release",
-    "Docs",
-    "Security",
-];
+pub const MODELS_COLUMNS: [&str; 3] = ["Role", "Route chain", "Asks you first"];
 
-pub(super) fn render_roles(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let role = ui_state().lock().selected_role.clone();
-    let role_key = role.to_ascii_lowercase();
-    if let Some(policy) = find_policy_for_role(&session.snapshot, &role_key) {
-        ensure_fallback_entries_fetched(session, policy, cx);
-    }
-    let (draft, fetching) = hydrated_draft(session, &role_key, cx.entity_id());
+const ROW_PADDING: f32 = 16.0;
+const COLUMN_GAP: f32 = 12.0;
+const CHEVRON_W: f32 = 14.0;
 
-    col()
-        .gap(px(16.0))
-        .child(render_role_picker(&role, cx))
-        .child(role_chain::render_role_header(
-            session, &role, &role_key, &draft, fetching, bump, cx,
-        ))
-        .children(role_save::render_outcome(&draft, &role_key, bump, cx))
-        .child(role_chain::render_chain_card(
-            session, &role_key, &draft, fetching, bump, cx,
-        ))
-        .child(render_triggers(&role_key, &draft, bump, cx))
-        .child(render_switch_back(
-            &role_key,
-            draft.failback_policy,
-            bump,
-            cx,
-        ))
-        .children(session.is_shadow().then(|| render_pool_rules(bump, cx)))
-        .child(render_guidelines(session.is_shadow(), bump, cx))
-        .children(
-            (session.dev_mode && session.is_shadow())
-                .then(|| role_chain::render_fault_simulator(bump, cx)),
-        )
+/// Column widths of the table; `None` puts a role's values under its name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Columns {
+    role: f32,
+    chain: f32,
+    asks: f32,
 }
 
-/// The role's draft, refreshed from the snapshot unless it has unsaved edits.
-fn hydrated_draft(
-    session: &DesktopSession,
-    role_key: &str,
-    session_id: EntityId,
-) -> (PolicyDraft, bool) {
-    let snapshot = &session.snapshot;
-    let mut st = ui_state().lock();
-    let policy = find_policy_for_role(snapshot, role_key);
-    let policy_ref = policy.and_then(|p| p.r#ref.as_ref());
-    let revision = policy_ref.map_or(0, |r| r.revision);
-    let policy_id = policy_ref.map(|r| r.id.clone());
-    let fetching = policy_id.as_ref().is_some_and(|id| {
-        st.fallback_entries_fetching
-            .contains(&(id.clone(), revision))
-    });
-    let cached = policy_id
-        .as_deref()
-        .and_then(|id| st.fallback_entries_cache.get(id))
-        .filter(|c| c.revision == revision)
-        .cloned();
-    let base = role_policy_base(snapshot, role_key);
-    let draft_key = (session_id, role_key.to_owned());
-    let needs_hydrate = match st.role_drafts.get_mut(&draft_key) {
-        None => true,
-        Some(d) => {
-            d.settle(&base);
-            d.needs_hydrate(&base)
-        }
+fn columns(width: f32) -> Option<Columns> {
+    let (role, asks) = match width {
+        w if w >= 720.0 => (200.0, 194.0),
+        w if w >= 480.0 => (140.0, 130.0),
+        _ => return None,
     };
-    if needs_hydrate {
-        st.role_drafts.insert(
-            draft_key.clone(),
-            hydrate_policy_draft_with_entries(snapshot, role_key, cached.as_ref()),
-        );
-    } else if let (Some(policy), Some(cached)) = (policy, cached.as_ref())
-        && let Some(d) = st.role_drafts.get_mut(&draft_key)
-        && d.base == base
-        && !d.chain_dirty
-        && d.entries_loaded_revision != Some(cached.revision)
-    {
-        apply_cached_fallback_entries(snapshot, policy, cached, d);
+    let chain = width - 2.0 * ROW_PADDING - role - asks - CHEVRON_W - 3.0 * COLUMN_GAP;
+    Some(Columns { role, chain, asks })
+}
+
+/// The text of one role's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsRow {
+    pub role_key: String,
+    pub name: String,
+    /// Has a stored model order or approval rule.
+    pub has_rules: bool,
+    pub chain: String,
+    /// Every model in order, also those `chain` counts as "+N".
+    pub full_chain: String,
+    pub asks: String,
+    /// Which model asks when, if one can.
+    pub asks_detail: Option<String>,
+    pub unsaved: bool,
+}
+
+/// What a page of `width` shows for every role, in its order.
+pub fn models_rows(session: &DesktopSession, width: f32, cx: &mut App) -> Vec<ModelsRow> {
+    role_keys(session, cx)
+        .into_iter()
+        .map(|role| models_row(session, &role, width, cx))
+        .collect()
+}
+
+/// The workspace roles, then every other role that has rules, unsaved changes or a link to it.
+fn role_keys(session: &DesktopSession, cx: &App) -> Vec<String> {
+    let mut keys: Vec<String> = ROLES.iter().map(|role| role.to_ascii_lowercase()).collect();
+    let stored =
+        session
+            .snapshot
+            .policies
+            .values()
+            .filter_map(|policy| match policy.scope.as_ref() {
+                Some(v1::fallback_policy::Scope::RoleKey(role)) => Some(role.clone()),
+                _ => None,
+            });
+    let edited = models_state::peek(session.entity_id, cx)
+        .into_iter()
+        .flat_map(|ui| &ui.drafts)
+        .filter(|(_, draft)| draft.dirty)
+        .map(|(role, _)| role.clone());
+    let linked = match &session.settings_anchor {
+        Some(SettingsAnchor::Role(role) | SettingsAnchor::RoleModel { role, .. }) => {
+            Some(models_text::role_key(role))
+        }
+        _ => None,
+    };
+    let mut more: Vec<String> = stored
+        .chain(edited)
+        .chain(approvals::roles_with_rules(session, cx))
+        .chain(linked)
+        .filter(|role| !role.is_empty() && !keys.contains(role))
+        .collect();
+    more.sort();
+    more.dedup();
+    keys.extend(more);
+    keys
+}
+
+fn models_row(session: &DesktopSession, role: &str, width: f32, cx: &mut App) -> ModelsRow {
+    let draft = role_draft::hydrated_draft(session, role, cx);
+    let columns = columns(width);
+    let under_name = width - 2.0 * ROW_PADDING - CHEVRON_W - COLUMN_GAP;
+    let chain_w = columns.map_or(under_name, |columns| columns.chain);
+    let asks_w = columns.map_or(under_name, |columns| columns.asks);
+    let names: Vec<String> = draft
+        .chain
+        .iter()
+        .map(|route| route_model_label(&session.snapshot, route))
+        .collect();
+    let full_chain = names.join(" → ");
+    let chain = match route_list(session, role, cx) {
+        RouteList::Loading => "Loading".to_owned(),
+        RouteList::Failed => "Did not load".to_owned(),
+        RouteList::Loaded if names.is_empty() => "No models set".to_owned(),
+        RouteList::Loaded => role_chain_text(&names, chain_w),
+    };
+    let others = approvals::other_rules(session, role, &draft.models(), None, cx);
+    let (asks, asks_detail) = asks_text(session, role, &draft.models(), &others, asks_w, cx);
+    ModelsRow {
+        role_key: role.to_owned(),
+        name: role_name(role),
+        has_rules: find_policy_for_role(&session.snapshot, role).is_some() || !others.is_empty(),
+        chain,
+        full_chain,
+        asks,
+        asks_detail,
+        unsaved: role_draft::is_unsaved(session.entity_id, role, cx),
     }
-    let draft = st.role_drafts.get(&draft_key).cloned().unwrap_or_default();
-    (draft, fetching)
 }
 
-fn render_role_picker(selected: &str, cx: &mut Context<DesktopSession>) -> Div {
-    row()
-        .flex_wrap()
-        .gap(px(6.0))
-        .children(ROLES.into_iter().map(|role| {
-            let id = format!("role-item-{role}");
-            components::pill_chip(role, selected == role)
-                .id(SharedString::from(id.clone()))
-                .debug_selector(move || id)
-                .cursor_pointer()
-                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                    ui_state().lock().selected_role = role.to_owned();
-                    cx.notify();
-                }))
-        }))
+/// "No" only when every rule is known and none can ask.
+fn asks_text(
+    session: &DesktopSession,
+    role: &str,
+    chain: &[String],
+    others: &[String],
+    width: f32,
+    cx: &App,
+) -> (String, Option<String>) {
+    if route_list(session, role, cx) != RouteList::Loaded {
+        return (String::new(), None);
+    }
+    let models = if chain.is_empty() { others } else { chain };
+    if models.is_empty() {
+        return (String::new(), None);
+    }
+    let mut always = Vec::new();
+    let mut detail = Vec::new();
+    for model in models {
+        let values = match approval_rule(session, role, model, cx) {
+            RuleView::Loading => return ("Loading".to_owned(), None),
+            RuleView::Failed => return ("Did not load".to_owned(), None),
+            RuleView::Known { values, .. } => values,
+        };
+        let label = models_text::rule_model_label(&session.snapshot, model);
+        if values.ask_first {
+            detail.push(format!("{label}: always"));
+            always.push(label);
+        } else if let Some(pct) = values.keep_free_pct {
+            detail.push(format!("{label}: below {pct}% quota left"));
+        }
+    }
+    let asks = if !always.is_empty() {
+        join_fitting(&always, ", ", width, theme::size::NODE_TITLE)
+    } else if detail.is_empty() {
+        "No".to_owned()
+    } else {
+        "When quota is low".to_owned()
+    };
+    (asks, (!detail.is_empty()).then(|| detail.join(". ")))
 }
 
-/// Edits the role's draft and marks it unsaved.
-fn on_click_edit(
-    control: gpui::Stateful<Div>,
-    role_key: &str,
-    edit: impl Fn(&mut PolicyDraft) + 'static,
+/// Asks the host for what the rows need, and again for a role's rules whenever the page is opened.
+pub(super) fn load_rows(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    use crate::views::settings::page::first_time;
+    let seq = session.settings_visit_seq();
+    let open = models_ui(session.entity_id, cx).open_role.clone();
+    for role in role_keys(session, cx) {
+        if let Some(policy) = find_policy_for_role(&session.snapshot, &role) {
+            ensure_fallback_entries_fetched(session, policy, cx);
+        }
+        if route_list(session, &role, cx) != RouteList::Loaded {
+            continue;
+        }
+        let chain = role_draft::hydrated_draft(session, &role, cx).models();
+        let visit = SharedString::from(format!("models-rules-{role}"));
+        let again = !chain.is_empty() && first_time(session.entity_id, seq, visit, cx);
+        approvals::load_rules(session, &role, chain.clone(), again, cx);
+        if open.as_ref() == Some(&role) {
+            load_open_role(session, &role, &chain, cx);
+        }
+    }
+}
+
+/// An open role also shows rules for models outside its order, and only the host knows which exist.
+fn load_open_role(
+    session: &DesktopSession,
+    role: &str,
+    chain: &[String],
     cx: &mut Context<DesktopSession>,
-) -> gpui::Stateful<Div> {
-    let role_key = role_key.to_owned();
-    control.on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-        let mut st = ui_state().lock();
-        let draft = st
-            .role_drafts
-            .entry((cx.entity_id(), role_key.clone()))
-            .or_default();
-        edit(draft);
-        draft.mark_edited();
+) {
+    let linked = match &session.settings_anchor {
+        Some(SettingsAnchor::RoleModel { role: to, model })
+            if models_text::role_key(to) == role =>
+        {
+            Some(model.trim().to_owned()).filter(|model| !model.is_empty())
+        }
+        _ => None,
+    };
+    let mut models: Vec<String> = session
+        .snapshot
+        .models
+        .values()
+        .map(|model| model.model_key.clone())
+        .chain(linked)
+        .filter(|model| !model.is_empty() && !chain.contains(model))
+        .collect();
+    models.sort();
+    models.dedup();
+    approvals::load_rules(session, role, models, false, cx);
+}
+
+/// Opens `role` and closes the one that was open, or closes `role`.
+fn toggle_role(session: &DesktopSession, role: &str, cx: &mut Context<DesktopSession>) {
+    let ui = models_ui(cx.entity_id(), cx);
+    if ui.open_role.as_deref() == Some(role) {
+        ui.open_role = None;
         cx.notify();
-    }))
+        return;
+    }
+    ui.open_role = Some(role.to_owned());
+    let chain = role_draft::hydrated_draft(session, role, cx).models();
+    approvals::load_rules(session, role, chain, true, cx);
+    cx.notify();
 }
 
-fn titled_card(title: &'static str, rows: Vec<AnyElement>, bump: f32) -> Div {
-    components::card()
-        .child(card_header(title, None, bump))
-        .child(divided(rows))
+fn chevron(open: bool) -> gpui::Svg {
+    let name = if open { "chevron-up" } else { "chevron-down" };
+    components::icon(name, CHEVRON_W, theme::TERTIARY)
 }
 
-fn render_triggers(
-    role_key: &str,
-    draft: &PolicyDraft,
+pub(super) fn render_table(
+    session: &DesktopSession,
+    width: f32,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let quota = on_click_edit(
-        switch("trig-macro", draft.on_macro_quota).debug_selector(|| "trig-macro".to_owned()),
-        role_key,
-        |d| d.on_macro_quota = !d.on_macro_quota,
-        cx,
-    );
-    let outage_label = draft
-        .outage_after_secs
-        .map_or_else(|| "Off".to_owned(), |secs| format!("After {secs} s"));
-    let outage = on_click_edit(
-        components::secondary_button("trig-outage", outage_label)
-            .tooltip(components::text_tooltip("Click to change the delay")),
-        role_key,
-        |d| d.outage_after_secs = next_outage_secs(d.outage_after_secs),
-        cx,
-    );
-    let model_error = on_click_edit(
-        switch("trig-model-err", draft.on_model_error)
-            .debug_selector(|| "trig-model-err".to_owned()),
-        role_key,
-        |d| d.on_model_error = !d.on_model_error,
-        cx,
-    );
-    let offline = on_click_edit(
-        switch("trig-offline", draft.on_offline_use_local),
-        role_key,
-        |d| d.on_offline_use_local = !d.on_offline_use_local,
-        cx,
-    );
-    titled_card(
-        "Move to the next route when",
-        [
-            setting_row("Quota runs out", None, quota, bump),
-            setting_row("The provider is down", None, outage, bump),
-            setting_row("The model returns errors", None, model_error, bump),
-            setting_row(
-                "You are offline",
-                Some("Uses your local model instead.".into()),
-                offline,
-                bump,
-            ),
-        ]
-        .map(IntoElement::into_any_element)
-        .into(),
-        bump,
-    )
-}
-
-fn render_switch_back(
-    role_key: &str,
-    policy: v1::FailbackPolicy,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let options = [
-        (
-            v1::FailbackPolicy::FailbackNewAgentsImmediately,
-            "New agents only",
-        ),
-        (v1::FailbackPolicy::FailbackNextTurn, "Next turn"),
-        (v1::FailbackPolicy::FailbackManual, "When I say so"),
-    ];
-    let detail = match policy {
-        v1::FailbackPolicy::FailbackNewAgentsImmediately => {
-            "New agents use the first route again. Running agents stay where they are."
-        }
-        v1::FailbackPolicy::FailbackNextTurn => {
-            "Running agents move back after their current turn."
-        }
-        v1::FailbackPolicy::FailbackManual => {
-            "Agents stay on the fallback until you switch them back."
-        }
-    };
-    let control = components::segmented(options.into_iter().map(|(target, label)| {
-        on_click_edit(
-            components::segment(
-                SharedString::from(format!("switch-back-{label}")),
-                label,
-                policy == target,
-            ),
-            role_key,
-            move |d| d.failback_policy = target,
-            cx,
-        )
-    }));
-    components::card().child(setting_row(
-        "When the first route recovers",
-        Some(detail.into()),
-        control,
-        bump,
-    ))
-}
-
-/// Prototype rules: no host setting stores them yet, so only the shadow build shows them.
-fn render_pool_rules(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let (sticky, brief, tier1) = {
-        let st = ui_state().lock();
-        (
-            st.pool_sticky_cache,
-            st.pool_keep_brief_rate_limit,
-            st.pool_exhaust_tier1,
-        )
-    };
-    let rule = |id: &'static str,
-                title: &'static str,
-                detail: Option<&'static str>,
-                on: bool,
-                pick: fn(&mut RoutingUiState) -> &mut bool| {
-        setting_row(
-            title,
-            detail.map(Into::into),
-            switch(id, on).on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                let mut st = ui_state().lock();
-                let value = pick(&mut st);
-                *value = !*value;
-                cx.notify();
-            })),
-            bump,
-        )
-        .into_any_element()
-    };
-    let rows = vec![
-        rule(
-            "pool-rule-sticky",
-            "Keep each agent on one account",
-            Some("Keeps its prompt cache warm."),
-            sticky,
-            |st| &mut st.pool_sticky_cache,
-        ),
-        rule(
-            "pool-rule-brief-limit",
-            "Wait out short rate limits",
-            None,
-            brief,
-            |st| &mut st.pool_keep_brief_rate_limit,
-        ),
-        rule(
-            "pool-rule-tier1",
-            "Try every account before the next route",
-            None,
-            tier1,
-            |st| &mut st.pool_exhaust_tier1,
-        ),
-    ];
-    titled_card("Accounts", rows, bump).debug_selector(|| "roles-pool-rules".to_owned())
-}
-
-const GUIDELINES_UNAVAILABLE: &str = "Viewing and editing them here is not available yet.";
-
-/// The scope switch only picks which guidelines would be shown, so live users get the note alone.
-fn render_guidelines(shadow: bool, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    if !shadow {
-        return components::card().child(setting_row(
-            "Guidelines",
-            Some(GUIDELINES_UNAVAILABLE.into()),
-            div(),
-            bump,
-        ));
+    let (listed, unset): (Vec<_>, Vec<_>) = models_rows(session, width, cx)
+        .into_iter()
+        .partition(|row| row.has_rules);
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if let Some(columns) = columns(width) {
+        rows.push(render_heads(columns, bump).into_any_element());
     }
-    let scope = ui_state().lock().guidelines_scope;
-    let detail = match scope {
-        GuidelinesScope::Global => "Apply to this role in every project.",
-        GuidelinesScope::Repository => "Apply to this role in one project.",
-        GuidelinesScope::RootTree => "Apply to this role in one thread only.",
-    };
-    let control = components::segmented(
-        [
-            (GuidelinesScope::Global, "Everywhere"),
-            (GuidelinesScope::Repository, "Project"),
-            (GuidelinesScope::RootTree, "Thread"),
-        ]
-        .map(|(target, label)| {
-            components::segment(
-                SharedString::from(format!("guide-scope-{label}")),
-                label,
-                scope == target,
-            )
-            .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                ui_state().lock().guidelines_scope = target;
-                cx.notify();
-            }))
-        }),
-    );
-    let control = control.debug_selector(|| "roles-guideline-scope".to_owned());
-    components::card().child(setting_row(
-        "Guidelines",
-        Some(format!("{detail} {GUIDELINES_UNAVAILABLE}").into()),
-        control,
-        bump,
-    ))
-}
-
-fn next_outage_secs(current: Option<u64>) -> Option<u64> {
-    match current {
-        None => Some(MIN_OUTAGE_FAILOVER_SECS),
-        Some(s) if s < 60 => Some(60),
-        Some(s) if s < 120 => Some(120),
-        Some(_) => None,
+    for role in listed {
+        rows.push(render_role(session, role, width, bump, cx));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn outage_cycle_never_drops_below_minimum_delay() {
-        let mut cur = None;
-        for _ in 0..8 {
-            cur = next_outage_secs(cur);
-            if let Some(secs) = cur {
-                assert!(secs >= MIN_OUTAGE_FAILOVER_SECS);
+    if !unset.is_empty() {
+        rows.push(render_unset(&unset, bump, cx));
+        if models_ui(session.entity_id, cx).unset_open {
+            for role in unset {
+                rows.push(render_role(session, role, width, bump, cx));
             }
         }
-        assert!(PolicyDraft::default().outage_after_secs.unwrap() >= MIN_OUTAGE_FAILOVER_SECS);
     }
+    rows_card(rows)
+        .flex_none()
+        .debug_selector(|| "models-table".to_owned())
+}
+
+fn render_heads(columns: Columns, bump: f32) -> Div {
+    let head = |label: &'static str| {
+        components::text(theme::size::SECTION + bump, theme::TERTIARY, label)
+            .flex_none()
+            .truncate()
+    };
+    let [role, chain, asks] = MODELS_COLUMNS.map(head);
+    row()
+        .gap(px(COLUMN_GAP))
+        .h(px(32.0))
+        .px(px(ROW_PADDING))
+        .child(role.w(px(columns.role)))
+        .child(chain.flex_1().min_w_0())
+        .child(asks.w(px(columns.asks + COLUMN_GAP + CHEVRON_W)))
+}
+
+/// The folded roles, by name, so nothing about them is hidden.
+fn render_unset(unset: &[ModelsRow], bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+    let open = models_ui(cx.entity_id(), cx).unset_open;
+    let title = match unset.len() {
+        1 => "1 role without rules".to_owned(),
+        n => format!("{n} roles without rules"),
+    };
+    let names = unset
+        .iter()
+        .map(|role| role.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unsaved = !open && unset.iter().any(|role| role.unsaved);
+    row()
+        .id("models-unset")
+        .debug_selector(|| "models-unset".to_owned())
+        .justify_between()
+        .gap(px(COLUMN_GAP))
+        .min_h(px(56.0))
+        .px(px(ROW_PADDING))
+        .py(px(8.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::RAISED))
+        .child(title_block(title, Some(names.into()), bump))
+        .children(unsaved.then(|| unsaved_mark(bump)))
+        .child(chevron(open))
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            let ui = models_ui(cx.entity_id(), cx);
+            ui.unset_open = !ui.unset_open;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+fn unsaved_mark(bump: f32) -> Div {
+    components::text(
+        theme::size::CHROME_SMALL + bump,
+        theme::NEEDS_YOU_DOT,
+        "Unsaved",
+    )
+    .flex_none()
+}
+
+fn render_role(
+    session: &DesktopSession,
+    role: ModelsRow,
+    width: f32,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let open = models_ui(session.entity_id, cx).open_role.as_deref() == Some(&role.role_key);
+    let role_key = role.role_key.clone();
+    let head = render_role_head(role, open, columns(width), bump, cx);
+    let head = match &session.settings_anchor {
+        Some(anchor @ SettingsAnchor::Role(linked))
+            if models_text::role_key(linked) == role_key =>
+        {
+            anchor_target(session, anchor, head, cx).into_any_element()
+        }
+        _ => head,
+    };
+    if !open {
+        return head;
+    }
+    let body = render_open_role(session, &role_key, width, bump, cx);
+    col()
+        .bg(theme::RAISED)
+        .debug_selector(move || format!("models-open-{role_key}"))
+        .child(head)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_role_head(
+    role: ModelsRow,
+    open: bool,
+    columns: Option<Columns>,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let ModelsRow {
+        role_key,
+        name,
+        chain,
+        full_chain,
+        asks,
+        asks_detail,
+        unsaved,
+        ..
+    } = role;
+    let value = |id: String, text: String, quiet: bool, tip: Option<String>| {
+        let color = if quiet { theme::MUTED } else { theme::BODY };
+        let selector = id.clone();
+        components::text(theme::size::NODE_TITLE + bump, color, text)
+            .truncate()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .when_some(tip, |this, tip| this.tooltip(components::text_tooltip(tip)))
+    };
+    let chain = value(
+        format!("models-chain-{role_key}"),
+        chain,
+        full_chain.is_empty(),
+        Some(full_chain).filter(|text| !text.is_empty()),
+    );
+    let quiet = asks_detail.is_none();
+    let asks_label = asks.clone();
+    let asks = value(format!("models-asks-{role_key}"), asks, quiet, asks_detail);
+    let title = row()
+        .gap(px(10.0))
+        .child(components::icon(
+            theme::role_icon_name(&role_key),
+            14.0,
+            theme::BODY,
+        ))
+        .child(components::title(theme::size::NODE_TITLE + bump, name).truncate())
+        .children((unsaved && !open).then(|| unsaved_mark(bump)));
+    let selector = format!("models-role-{role_key}");
+    let line = row()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .gap(px(COLUMN_GAP))
+        .min_h(px(36.0))
+        .px(px(ROW_PADDING))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::RAISED))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            toggle_role(s, &role_key, cx);
+        }));
+    let line = match columns {
+        Some(columns) => line
+            .child(title.flex_none().w(px(columns.role)))
+            .child(chain.flex_1().min_w_0())
+            .child(asks.flex_none().w(px(columns.asks))),
+        None => line.py(px(8.0)).child(
+            col()
+                .flex_1()
+                .gap(px(3.0))
+                .child(title)
+                .child(chain)
+                .children((!asks_label.is_empty()).then(|| {
+                    row()
+                        .gap(px(6.0))
+                        .child(components::metadata(
+                            theme::size::CHROME_SMALL + bump,
+                            "Asks you first:",
+                        ))
+                        .child(asks)
+                })),
+        ),
+    };
+    line.child(chevron(open)).into_any_element()
+}
+
+fn render_open_role(
+    session: &DesktopSession,
+    role_key: &str,
+    width: f32,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let draft = role_draft::hydrated_draft(session, role_key, cx);
+    let unset = draft.base.is_none() && draft.chain.is_empty();
+    let routes = role_chain::render_routes(session, role_key, &draft, width, bump, cx);
+    let rules =
+        (!unset).then(|| models_rules::render_rules(session, role_key, &draft, width, bump, cx));
+    let others = role_chain::render_other_rules(session, role_key, &draft, width, bump, cx);
+    let footer = role_save::render_footer(session, role_key, &draft, bump, cx);
+    col()
+        .gap(px(12.0))
+        .px(px(ROW_PADDING))
+        .pt(px(12.0))
+        .pb(px(16.0))
+        .children(unset.then(|| {
+            components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                "Agents in this role run on the model they are started with. Add a model to set its order.",
+            )
+        }))
+        .child(routes)
+        .children(rules)
+        .children(others)
+        .children(footer)
 }

@@ -2,20 +2,18 @@ mod approvals_support;
 
 use akort_client::StoreSnapshot;
 use akort_client::shadow::atlas::ENV_LOCAL;
+use akort_gpui::session::{SettingsAnchor, SettingsPage};
 use akort_gpui::v1;
 use akort_gpui::v1 as gpui_v1;
 use akort_gpui::views::routing::{
     build_mcp_server_rows, build_route_history_rows, hydrate_role_fallback_chain,
 };
 use akort_gpui::views::settings::{
-    ModelPolicyDraft, build_model_approval_policy, model_policy_editor_feedback,
-    reset_model_policy_editor_to_strict, set_model_policy_editor_draft_for_test,
-    strict_default_model_policy,
+    ModelPolicyDraft, build_model_approval_policy, strict_default_model_policy,
 };
-use gpui::TestAppContext;
+use gpui::{Modifiers, TestAppContext};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use approvals_support::{account_ref, open_harness};
 
@@ -149,7 +147,7 @@ fn routing_purges_fake_handoffs_mcp_servers_and_default_chains_on_empty_store() 
             ..Default::default()
         },
     );
-    let live_snap = StoreSnapshot {
+    let mut live_snap = StoreSnapshot {
         accounts: Arc::new(accounts),
         agents: Arc::new(agents),
         route_events: Arc::new(route_events),
@@ -168,6 +166,15 @@ fn routing_purges_fake_handoffs_mcp_servers_and_default_chains_on_empty_store() 
     assert!(!history[0].timestamp_label.contains("10:42"));
     assert!(build_route_history_rows(&live_snap, Some("claude")).is_empty());
 
+    assert!(
+        hydrate_role_fallback_chain(&live_snap, "implementer").is_empty(),
+        "a pool's rules are never shown as the role's own"
+    );
+    for policy in Arc::make_mut(&mut live_snap.policies).values_mut() {
+        policy.scope = Some(v1::fallback_policy::Scope::RoleKey(
+            "implementer".to_owned(),
+        ));
+    }
     let hydrated = hydrate_role_fallback_chain(&live_snap, "implementer");
     assert_eq!(hydrated, vec![custom_primary]);
 
@@ -197,27 +204,10 @@ fn routing_purges_fake_handoffs_mcp_servers_and_default_chains_on_empty_store() 
 }
 
 #[gpui::test]
-fn shadow_settings_reset_to_strict_dispatches_real_policy_and_rejects_empty_draft(
+fn always_ask_is_stored_as_the_strict_rule_and_nothing_is_sent_before_save(
     cx: &mut TestAppContext,
 ) {
     let mut h = open_harness(cx);
-    let session_id = h.session.entity_id();
-    h.vcx.update(|_, cx| {
-        set_model_policy_editor_draft_for_test(session_id, "", "", cx);
-    });
-    let empty_res = h.session.update(&mut h.vcx, |s, cx| {
-        reset_model_policy_editor_to_strict(s, cx)
-    });
-    assert!(empty_res.is_err());
-    let (notice, err) = h
-        .vcx
-        .read(|cx| model_policy_editor_feedback(session_id, cx));
-    assert_eq!(
-        notice, None,
-        "must never claim submission when nothing was sent"
-    );
-    assert!(err.is_some());
-
     h.session.update(&mut h.vcx, |s, cx| {
         s.set_model_approval_policy(
             gpui_v1::ModelApprovalPolicy {
@@ -234,39 +224,37 @@ fn shadow_settings_reset_to_strict_dispatches_real_policy_and_rejects_empty_draf
         s.model_approval_policy("builder", "gpt-6.3-astra")
             .is_some_and(|p| !p.require_owner_approval && p.min_remaining_quota_pct == Some(20))
     });
-
-    h.vcx.update(|_, cx| {
-        set_model_policy_editor_draft_for_test(session_id, "builder", "gpt-6.3-astra", cx);
+    let writes = h.controls.dispatch_count("set_model_approval_policy");
+    h.session.update(&mut h.vcx, |s, cx| {
+        let anchor = SettingsAnchor::RoleModel {
+            role: "builder".to_owned(),
+            model: "gpt-6.3-astra".to_owned(),
+        };
+        s.open_settings_at(SettingsPage::Models, anchor, cx);
     });
-    let dispatched = h
-        .session
-        .update(&mut h.vcx, |s, cx| {
-            reset_model_policy_editor_to_strict(s, cx)
-        })
-        .expect("reset to strict dispatches policy");
-    assert!(dispatched.require_owner_approval);
-    assert_eq!(dispatched.min_remaining_quota_pct, None);
-
+    h.drive_rt(cx);
+    h.drive_rt(cx);
+    let click = |h: &mut approvals_support::Harness, id: &'static str| {
+        let bounds = h.vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        h.vcx.simulate_click(bounds.center(), Modifiers::none());
+        h.vcx.run_until_parked();
+    };
+    click(&mut h, "models-menu-other-0");
+    click(&mut h, "models-menu-other-0-option-0");
+    assert_eq!(
+        h.controls.dispatch_count("set_model_approval_policy"),
+        writes,
+        "must never claim submission when nothing was sent"
+    );
+    click(&mut h, "models-save-save");
     h.settle_session(cx, "strict policy confirmed by daemon", |s| {
         s.model_approval_policy("builder", "gpt-6.3-astra")
             .is_some_and(|p| p.require_owner_approval && p.min_remaining_quota_pct.is_none())
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (notice, err) = h
-            .vcx
-            .read(|cx| model_policy_editor_feedback(session_id, cx));
-        if err.is_none()
-            && notice
-                .as_deref()
-                .is_some_and(|n| n.contains("always asks for approval now"))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out resolving strict reset notice"
-        );
-        h.drive_rt(cx);
-    }
+    h.drive_rt(cx);
+    assert!(h.vcx.debug_bounds("approval-save-error").is_none());
+    assert!(
+        h.vcx.debug_bounds("models-save-save").is_none(),
+        "nothing is left to save"
+    );
 }

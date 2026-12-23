@@ -6,6 +6,7 @@ use akort_client::shadow::atlas::{MODEL_CLAUDE_OPUS, POOL_CLAUDE};
 use super::role_chain::{
     try_add_fallback_entry, try_move_fallback_down, try_move_fallback_up, try_remove_fallback_entry,
 };
+use super::role_draft::{hydrate_policy_draft_with_entries, route_to_chain_draft};
 use super::role_save::build_fallback_policy_save;
 use super::*;
 
@@ -101,10 +102,12 @@ async fn fallback_chain_edits_require_final_page_and_entry_count_match() {
         hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&capped_cache));
     assert_eq!(capped_draft.entries_loaded_revision, None);
     assert!(!chain_edits_ready(&snap, "reviewer", &capped_draft));
+    let another = route_to_chain_draft(&primary, None);
     assert!(!try_add_fallback_entry(
         &snap,
         "reviewer",
-        &mut capped_draft
+        &mut capped_draft,
+        another.clone()
     ));
     assert!(!try_move_fallback_up(
         &snap,
@@ -126,7 +129,7 @@ async fn fallback_chain_edits_require_final_page_and_entry_count_match() {
     ));
     capped_draft.on_model_error = true;
     capped_draft.dirty = true;
-    let (trig_pol, trig_entries) = build_fallback_policy_save(&snap, "Reviewer", &capped_draft);
+    let (trig_pol, trig_entries) = build_fallback_policy_save(&snap, "reviewer", &capped_draft);
     assert!(trig_pol.trigger.as_ref().unwrap().on_model_error);
     assert!(trig_entries.is_empty());
 
@@ -182,8 +185,13 @@ async fn fallback_chain_edits_require_final_page_and_entry_count_match() {
     let mut short_draft = hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&short_cache));
     assert_eq!(short_draft.entries_loaded_revision, None);
     assert!(!chain_edits_ready(&snap, "reviewer", &short_draft));
-    assert!(!try_add_fallback_entry(&snap, "reviewer", &mut short_draft));
-    let (_, short_save_entries) = build_fallback_policy_save(&snap, "Reviewer", &short_draft);
+    assert!(!try_add_fallback_entry(
+        &snap,
+        "reviewer",
+        &mut short_draft,
+        another
+    ));
+    let (_, short_save_entries) = build_fallback_policy_save(&snap, "reviewer", &short_draft);
     assert!(short_save_entries.is_empty());
 
     // Reaching !has_more with entries.len() >= policy.entry_count unlocks chain edits.
@@ -227,6 +235,4 @@ async fn fallback_chain_edits_require_final_page_and_entry_count_match() {
     let full_draft = hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&full_cache));
     assert_eq!(full_draft.entries_loaded_revision, Some(7));
     assert!(chain_edits_ready(&snap, "reviewer", &full_draft));
-    assert_eq!(chain_disabled_tooltip(false), "Full chain not loaded");
-    assert_eq!(chain_disabled_tooltip(true), "Loading chain…");
 }

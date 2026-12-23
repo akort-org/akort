@@ -1,6 +1,12 @@
 //! Saving a role's rules: the draft stays unsaved until the host accepts exactly what was sent.
 
 use super::*;
+use crate::components::Tone;
+use crate::views::settings::parts::{SaveState, save_bar};
+
+pub(super) const ROLE_RULES_CHANGED: &str =
+    "These rules changed while you were editing. Discard your changes to see them.";
+const BAR: &str = "models-save";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) enum RoleSave {
@@ -85,66 +91,115 @@ impl PolicyDraft {
     }
 }
 
-/// Sends the role's draft; it is only marked saved when the host accepts it unchanged.
+/// Why Save cannot run now although there are changes.
+fn blocked(
+    session: &DesktopSession,
+    role_key: &str,
+    draft: &PolicyDraft,
+    cx: &App,
+) -> Option<String> {
+    if draft.dirty && draft.outdated(&role_policy_base(&session.snapshot, role_key)) {
+        return Some(ROLE_RULES_CHANGED.to_owned());
+    }
+    if let Some(model) = approvals::rules_state(session, role_key, cx).outdated {
+        let model = models_text::rule_model_label(&session.snapshot, &model);
+        return Some(format!(
+            "The approval rule for {model} changed while you were editing. Discard your changes to see it."
+        ));
+    }
+    if let Some(waiting) = draft.save_wait() {
+        return Some(waiting.to_owned());
+    }
+    (draft.dirty && draft.chain.is_empty()).then(|| "Add a model before saving".to_owned())
+}
+
+/// Sends the unsaved approval rules, then the unsaved order; a part that fails keeps its own changes.
 pub(super) fn save_role(
     session: &DesktopSession,
-    role: &str,
     role_key: &str,
     cx: &mut Context<DesktopSession>,
 ) {
-    let draft_key = (cx.entity_id(), role_key.to_owned());
-    let current = role_policy_base(&session.snapshot, role_key);
-    let sent = {
-        let mut st = ui_state().lock();
-        let Some(draft) = st.role_drafts.get_mut(&draft_key) else {
-            return;
-        };
-        if draft.save_wait().is_some() || draft.outdated(&current) {
-            cx.notify();
-            return;
+    let session_id = cx.entity_id();
+    let draft = role_draft::hydrated_draft(session, role_key, cx);
+    if blocked(session, role_key, &draft, cx).is_some() {
+        cx.notify();
+        return;
+    }
+    let policy = draft.dirty.then(|| {
+        let ui = models_ui(session_id, cx);
+        if let Some(draft) = ui.drafts.get_mut(role_key) {
+            draft.save = RoleSave::Sending { edits: draft.edits };
         }
-        draft.save = RoleSave::Sending { edits: draft.edits };
-        draft.clone()
-    };
-    let (policy, entries) = build_fallback_policy_save(&session.snapshot, role, &sent);
-    let store = session.store.clone();
-    let handle = session.rt.spawn(async move {
-        let outcome = store.set_fallback_policy(policy, entries).await;
-        (outcome, read_back(&store).await)
+        build_fallback_policy_save(&session.snapshot, role_key, &draft)
     });
+    let rules = approvals::begin_save(session_id, role_key, cx);
+    let (store, rt) = (session.store.clone(), session.rt.clone());
+    let role_key = role_key.to_owned();
     cx.spawn(async move |this, cx| {
-        let outcome = handle.await;
-        this.update(cx, |_, cx| {
-            let unread = !matches!(outcome, Ok((_, true)));
-            let result = match outcome.map(|(saved, _)| saved) {
-                Ok(Ok(receipt)) => match classify_receipt("role rules", &receipt) {
-                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                        Ok(receipt.result.map(|r| (r.id, r.revision)))
+        if !rules.is_empty() {
+            let sent = rt.spawn(approvals::send_rules(store.clone(), rules)).await;
+            this.update(cx, |_, cx| {
+                match sent {
+                    Ok(results) => approvals::finish_save(session_id, results, cx),
+                    Err(join) => {
+                        tracing::warn!(error = %join, "saving approval rules stopped");
+                        approvals::abandon_save(session_id, &role_key, cx);
                     }
-                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                        Err(format!("These rules were not saved: {message}."))
-                    }
-                },
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "role rules were not confirmed");
-                    Err("The host did not confirm these rules. Your changes are kept.".to_owned())
                 }
-                Err(join) => {
-                    tracing::warn!(error = %join, "saving role rules stopped");
-                    Err(
-                        "Saving stopped before the host answered. Your changes are kept."
-                            .to_owned(),
-                    )
+                cx.notify();
+            })
+            .ok();
+        }
+        if let Some((policy, entries)) = policy {
+            let outcome = rt
+                .spawn(async move {
+                    let outcome = store.set_fallback_policy(policy, entries).await;
+                    (outcome, read_back(&store).await)
+                })
+                .await;
+            this.update(cx, |_, cx| {
+                let unread = !matches!(outcome, Ok((_, true)));
+                let result = policy_result(outcome.map(|(saved, _)| saved));
+                if let Some(draft) = models_ui(session_id, cx).drafts.get_mut(&role_key) {
+                    draft.finish(result, unread);
                 }
-            };
-            if let Some(draft) = ui_state().lock().role_drafts.get_mut(&draft_key) {
-                draft.finish(result, unread);
-            }
-            cx.notify();
-        })
-        .ok();
+                cx.notify();
+            })
+            .ok();
+        }
     })
     .detach();
+    cx.notify();
+}
+
+fn policy_result(
+    outcome: Result<Result<v1::Receipt, akort_client::ClientError>, tokio::task::JoinError>,
+) -> Result<Option<(String, u64)>, String> {
+    match outcome {
+        Ok(Ok(receipt)) => match classify_receipt("role rules", &receipt) {
+            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                Ok(receipt.result.map(|r| (r.id, r.revision)))
+            }
+            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(format!(
+                "The model order and switching rules were not saved: {message}. Your changes are kept."
+            )),
+        },
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "role rules were not confirmed");
+            Err("The model order and switching rules were not saved: the host did not confirm them. Your changes are kept.".to_owned())
+        }
+        Err(join) => {
+            tracing::warn!(error = %join, "saving role rules stopped");
+            Err("The model order and switching rules were not saved: saving stopped before the host answered. Your changes are kept.".to_owned())
+        }
+    }
+}
+
+/// Drops everything unsaved about the role and shows what the host has.
+pub(super) fn discard_role(role_key: &str, cx: &mut Context<DesktopSession>) {
+    let session_id = cx.entity_id();
+    models_ui(session_id, cx).drafts.remove(role_key);
+    approvals::discard_rules(session_id, role_key, cx);
     cx.notify();
 }
 
@@ -165,21 +220,22 @@ async fn read_back(store: &akort_client::AkortStore) -> bool {
 
 /// Asks for saved rules again after they could not be read back.
 fn retry_read_back(session: &DesktopSession, role_key: &str, cx: &mut Context<DesktopSession>) {
-    let draft_key = (cx.entity_id(), role_key.to_owned());
-    let set_unread = move |value: bool| {
-        if let Some(draft) = ui_state().lock().role_drafts.get_mut(&draft_key)
+    let role_key = role_key.to_owned();
+    let set_unread = move |value: bool, cx: &mut Context<DesktopSession>| {
+        let ui = models_ui(cx.entity_id(), cx);
+        if let Some(draft) = ui.drafts.get_mut(&role_key)
             && let RoleSave::Accepted { unread, .. } = &mut draft.save
         {
             *unread = value;
         }
     };
-    set_unread(false);
+    set_unread(false, cx);
     let store = session.store.clone();
     let handle = session.rt.spawn(async move { read_back(&store).await });
     cx.spawn(async move |this, cx| {
         let read = handle.await.unwrap_or(false);
         this.update(cx, |_, cx| {
-            set_unread(!read);
+            set_unread(!read, cx);
             cx.notify();
         })
         .ok();
@@ -188,47 +244,113 @@ fn retry_read_back(session: &DesktopSession, role_key: &str, cx: &mut Context<De
     cx.notify();
 }
 
-/// What went wrong with the last save, if anything.
-pub(super) fn render_outcome(
+/// What was not saved, each part on its own line.
+fn render_outcome(
+    session: &DesktopSession,
     draft: &PolicyDraft,
     role_key: &str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> Option<Div> {
-    use crate::components::Tone;
+) -> Vec<Div> {
+    let mut notices = Vec::new();
     match &draft.save {
-        RoleSave::Failed(message) => Some(
+        RoleSave::Failed(message) => notices.push(
             notice(Tone::Danger, message.clone(), bump)
                 .debug_selector(|| "role-save-error".to_owned()),
         ),
         RoleSave::Accepted { unread: true, .. } => {
             let key = role_key.to_owned();
-            Some(
+            let retry = components::secondary_button("role-save-reread", "Try again")
+                .debug_selector(|| "role-save-reread".to_owned())
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    retry_read_back(s, &key, cx);
+                }));
+            notices.push(
                 notice(
                     Tone::Warn,
                     "These rules were saved, but could not be loaded back.",
                     bump,
                 )
-                .child(
-                    components::secondary_button("role-save-reread", "Try again")
-                        .debug_selector(|| "role-save-reread".to_owned())
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            retry_read_back(s, &key, cx);
-                        })),
-                ),
-            )
+                .child(retry),
+            );
         }
-        _ => None,
+        _ => {}
     }
+    for (model, reason) in approvals::rules_state(session, role_key, cx).errors {
+        let model = models_text::rule_model_label(&session.snapshot, &model);
+        let text =
+            format!("The approval rule for {model} was not saved: {reason}. Your change is kept.");
+        notices.push(
+            notice(Tone::Danger, text, bump).debug_selector(|| "approval-save-error".to_owned()),
+        );
+    }
+    notices
+}
+
+/// What went wrong and, while something is unsaved, Discard and Save.
+pub(super) fn render_footer(
+    session: &DesktopSession,
+    role_key: &str,
+    draft: &PolicyDraft,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<Div> {
+    let notices = render_outcome(session, draft, role_key, bump, cx);
+    let saving = matches!(draft.save, RoleSave::Sending { .. })
+        || approvals::rules_state(session, role_key, cx).sending;
+    let dirty = role_draft::is_unsaved(session.entity_id, role_key, cx);
+    let reason = blocked(session, role_key, draft, cx).filter(|_| dirty && !saving);
+    let (discarded, saved) = (role_key.to_owned(), role_key.to_owned());
+    let bar = match reason {
+        Some(reason) => Some(blocked_bar(reason, discarded, bump, cx)),
+        None => save_bar(
+            BAR,
+            SaveState {
+                dirty,
+                saving,
+                error: None,
+            },
+            move |_, cx| discard_role(&discarded, cx),
+            move |s, cx| save_role(s, &saved, cx),
+            bump,
+            cx,
+        ),
+    };
+    (bar.is_some() || !notices.is_empty())
+        .then(|| col().gap(px(12.0)).children(notices).children(bar))
+}
+
+/// As the save bar, with Save off and the reason in its place.
+fn blocked_bar(
+    reason: String,
+    role_key: String,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let discard = components::ghost_button("models-save-discard", "Discard")
+        .debug_selector(|| format!("{BAR}-discard"))
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| discard_role(&role_key, cx)));
+    let save = components::disabled_cta("models-save-save", "Save changes", reason.clone())
+        .debug_selector(|| format!("{BAR}-save"));
+    row()
+        .debug_selector(|| "models-save-blocked".to_owned())
+        .flex_wrap()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            components::metadata(theme::size::NODE_TITLE + bump, reason)
+                .flex_1()
+                .min_w(px(240.0)),
+        )
+        .child(row().flex_none().gap(px(8.0)).child(discard).child(save))
 }
 
 pub(super) fn build_fallback_policy_save(
     snapshot: &StoreSnapshot,
-    selected_role: &str,
+    role_key: &str,
     draft: &PolicyDraft,
 ) -> (v1::FallbackPolicy, Vec<v1::FallbackEntry>) {
-    let role_key = selected_role.to_ascii_lowercase();
-    let existing = find_policy_for_role(snapshot, &role_key);
+    let existing = find_policy_for_role(snapshot, role_key);
     let existing_rev = existing
         .and_then(|p| p.r#ref.as_ref())
         .map_or(0, |r| r.revision);
@@ -242,19 +364,13 @@ pub(super) fn build_fallback_policy_save(
         .or_else(|| (!snapshot.environment_id.is_empty()).then(|| snapshot.environment_id.clone()))
         .unwrap_or_else(|| ENV_LOCAL.to_owned());
 
-    let replace_chain = draft.chain_dirty && chain_edits_ready(snapshot, &role_key, draft);
-    let primary_route = if !replace_chain {
-        existing
-            .and_then(|p| p.primary.clone())
-            .or_else(|| draft.chain.first().map(chain_draft_to_route))
-    } else if draft.primary_in_chain || existing.and_then(|p| p.primary.as_ref()).is_none() {
-        draft
-            .chain
-            .first()
-            .map(chain_draft_to_route)
-            .or_else(|| existing.and_then(|p| p.primary.clone()))
+    let replace_chain = draft.chain_dirty && chain_edits_ready(snapshot, role_key, draft);
+    let stored_primary = existing.and_then(|p| p.primary.clone());
+    let first = draft.chain.first().map(chain_draft_to_route);
+    let primary_route = if replace_chain {
+        first.or(stored_primary)
     } else {
-        existing.and_then(|p| p.primary.clone())
+        stored_primary.or(first)
     };
 
     let outage_secs = draft
@@ -268,7 +384,7 @@ pub(super) fn build_fallback_policy_save(
             revision: existing_rev,
             environment_id: env_id,
         }),
-        scope: Some(v1::fallback_policy::Scope::RoleKey(role_key)),
+        scope: Some(v1::fallback_policy::Scope::RoleKey(role_key.to_owned())),
         primary: primary_route,
         chain: None,
         trigger: Some(v1::FallbackTrigger {
