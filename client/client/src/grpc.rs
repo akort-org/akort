@@ -18,14 +18,14 @@ use crate::client::{
     AkortClient, ArtifactStream, Inbound, PairingInput, RemoteRoute, Rpc,
     for_each_extended_unary_rpc, for_each_unary_rpc,
 };
+use crate::identity::{DEFAULT_DESKTOP_DEVICE_ID, DEFAULT_OWNER_ACTOR, DeviceSigner};
 use crate::mesh::{
     MeshLink, Mode2Pairing, connect_pairing, relay_tls, require_loopback, status_error,
 };
 use crate::pairing::{
-    FinishSender, Joiner, PairingPath, PendingPair, pair_mode2, pair_mode2_start, pairing_status,
-    qr_rendezvous, verify_host_pins,
+    FinishSender, Joiner, PairingPath, PendingPair, qr_rendezvous, verify_host_pins,
 };
-use crate::sync::DeviceSigner;
+use crate::relay_pairing::{pair_mode2, pair_mode2_start, pairing_status};
 use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::{ClientError, v1};
 
@@ -37,8 +37,6 @@ const ARTIFACT_CHUNK_PROTO_OVERHEAD_BYTES: usize = 1024;
 pub const ACTOR_HEADER: &str = "x-akort-actor";
 pub const DEVICE_HEADER: &str = "x-akort-device";
 pub const CREDENTIAL_HEADER: &str = "x-akort-credential";
-pub const DEFAULT_OWNER_ACTOR: &str = "owner";
-pub const DEFAULT_DESKTOP_DEVICE_ID: &str = "desktop-local";
 pub const SESSION_TOKEN_FILE: &str = "session.token";
 pub const UNIX_SOCKET_FILE: &str = "akortd.sock";
 

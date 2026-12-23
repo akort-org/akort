@@ -77,7 +77,7 @@ pub(super) fn request_row(request_id: Option<&str>, change: &Change) -> Option<(
     };
     let is_owner = match text.author_role {
         Some(role) => role == v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32,
-        None => text.author_id == crate::grpc::DEFAULT_OWNER_ACTOR,
+        None => text.author_id == crate::identity::DEFAULT_OWNER_ACTOR,
     };
     let item_id = rid(&item.r#ref);
     (is_owner && !request_id.is_empty() && !item_id.is_empty())

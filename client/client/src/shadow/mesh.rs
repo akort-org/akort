@@ -13,7 +13,7 @@ use akort_mesh::canon::{
     HostPinsFields, JoinerKind, PairAadFields, SpkiRotationFields,
 };
 use akort_mesh::noise::StaticKeypair;
-use akort_mesh::pake::{self, PakeError, PakeKeys, Role, Spake2};
+use akort_mesh::pake::{self, PakeKeys, Role, Spake2};
 use ed25519_dalek::SigningKey;
 use parking_lot::Mutex;
 use prost::Message;
@@ -22,11 +22,11 @@ use zeroize::Zeroizing;
 
 use super::{ShadowBackend, Shared, with_caller_device};
 use crate::client::{PairingInput, RemoteRoute};
-use crate::mesh::{
-    ChannelBinding, DEVICE_KEYS_LEN, DeviceKeys, MAX_SIGNED_TTL_MS, ObservedConnection,
+use crate::identity::{
+    ChannelBinding, DEVICE_KEYS_LEN, DeviceKeys, DeviceSigner, MAX_SIGNED_TTL_MS,
+    ObservedConnection,
 };
 use crate::pairing::{FinishSender, Joiner, PendingPair};
-use crate::sync::DeviceSigner;
 use crate::{ClientError, PairingFailure, v1};
 
 const DEFAULT_SCOPES: [&str; 3] = ["read", "write", "answer"];
@@ -59,29 +59,6 @@ fn invalid(what: &str) -> ClientError {
 
 fn offer_miss() -> ClientError {
     ClientError::Pairing(PairingFailure::NotFound)
-}
-
-impl From<PakeError> for ClientError {
-    fn from(error: PakeError) -> Self {
-        match error {
-            PakeError::ConfirmationMismatch => Self::Pairing(PairingFailure::WrongCode),
-            PakeError::Aead | PakeError::IdentityElement => Self::Unauthorized(error.to_string()),
-            PakeError::Rng => Self::Transport(error.to_string()),
-            _ => Self::InvalidArgument(error.to_string()),
-        }
-    }
-}
-
-impl From<canon::CanonError> for ClientError {
-    fn from(error: canon::CanonError) -> Self {
-        match error {
-            canon::CanonError::InvalidSignature
-            | canon::CanonError::InvalidPublicKey
-            | canon::CanonError::SignerMismatch
-            | canon::CanonError::Expired => Self::Unauthorized(error.to_string()),
-            _ => Self::InvalidArgument(error.to_string()),
-        }
-    }
 }
 
 fn seed(label: &str, extra: &str) -> [u8; 32] {
@@ -1094,7 +1071,7 @@ mod tests {
 
     use super::*;
     use crate::client::{AkortClient, RouteHop, RouteKind};
-    use crate::mesh::sign_forwarded_fields;
+    use crate::identity::sign_forwarded_fields;
     use crate::shadow::ShadowBackend;
 
     fn backend() -> ShadowBackend {
@@ -1260,13 +1237,13 @@ mod tests {
                 }),
             })
         };
-        let options = |dispatch_fence| crate::mesh::ForwardOptions {
+        let options = |dispatch_fence| crate::identity::ForwardOptions {
             operation_scope: "write",
             dispatch_fence,
             expires_at_ms: now + 60_000,
         };
         let sign = |command: &crate::Command, fence| {
-            crate::mesh::sign_forwarded_command(&signer, command, options(fence), now).unwrap()
+            crate::identity::sign_forwarded_command(&signer, command, options(fence), now).unwrap()
         };
         for (name, envelope) in [
             (
@@ -1324,10 +1301,10 @@ mod tests {
             }),
         });
         let sign = |scope| {
-            crate::mesh::sign_forwarded_command(
+            crate::identity::sign_forwarded_command(
                 &signer,
                 &pause,
-                crate::mesh::ForwardOptions {
+                crate::identity::ForwardOptions {
                     operation_scope: scope,
                     dispatch_fence: 0,
                     expires_at_ms: now + 60_000,
@@ -1397,10 +1374,10 @@ mod tests {
                 ..Default::default()
             }),
         });
-        let envelope = crate::mesh::sign_forwarded_command(
+        let envelope = crate::identity::sign_forwarded_command(
             &signer,
             &pause,
-            crate::mesh::ForwardOptions {
+            crate::identity::ForwardOptions {
                 operation_scope: "write",
                 dispatch_fence: 0,
                 expires_at_ms: now + 60_000,

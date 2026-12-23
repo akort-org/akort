@@ -1,22 +1,20 @@
 //! Client side of the S1 mesh transports, Mode 2 rendezvous and pairing sessions, and S5 signers.
 
 use std::error::Error as StdError;
-use std::fmt;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_mesh::canon::{self, CanonicalMessage, DestinationBinding, GatewayBinding};
-use akort_mesh::mode2::{self, Mode2Error, PairingFrame};
-use akort_mesh::noise::{self, NoiseStream, StaticKeypair};
+use akort_mesh::canon;
+use akort_mesh::mode2::{self, PairingFrame};
+use akort_mesh::noise::{self, NoiseStream};
 use akort_mesh::tls::{self, ClockMs, RotationPolicy, SpkiPolicy, TlsError};
 use akort_mesh::tunnel::{
     SignalKind, TunnelClient, TunnelConfig, TunnelError, TunnelEvent, node_id_from_pub,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::SigningKey;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -30,14 +28,14 @@ use tokio_rustls::client::TlsStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use zeroize::Zeroizing;
 
-use crate::{ClientError, PairingFailure, v1};
+use crate::{ClientError, v1};
 
+pub use crate::identity::{
+    ChannelBinding, DEVICE_KEYS_LEN, DeviceKeys, ForwardOptions, MAX_SIGNED_TTL_MS, MeshError,
+    ObservedConnection, sign_forwarded_command, sign_read_proof,
+};
 pub use crate::pairing::{PendingContext, PendingPair};
 
-/// Signed forwards and read proofs must expire within `(now, now + 5 min]`.
-pub const MAX_SIGNED_TTL_MS: u64 = 5 * 60 * 1000;
-pub const DEVICE_KEYS_LEN: usize = 1 + 32 + 32;
-const DEVICE_KEYS_VERSION: u8 = 1;
 const TUNNEL_PIPE_BYTES: usize = 256 * 1024;
 const TUNNEL_CHUNK_BYTES: usize = 64 * 1024;
 const PAIRING_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,179 +44,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const RENDEZVOUS_MAX_BODY_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, thiserror::Error)]
-pub enum MeshError {
-    #[error("presented TLS SPKI is not covered by a signed rotation record; re-pair required")]
-    SpkiPinMismatch,
-    #[error("refusing plaintext gRPC to non-loopback host `{0}`")]
-    InsecureListener(String),
-    #[error("host is not paired: {0}")]
-    NotPaired(&'static str),
-    #[error("server did not negotiate ALPN h2")]
-    Alpn,
-    #[error("expires_at must lie in (now, now + {MAX_SIGNED_TTL_MS} ms]")]
-    ExpiryWindow,
-    #[error("method `{0}` is not a full gRPC path like `/akort.v1.<Service>/<Rpc>`")]
-    MethodPath(String),
-    #[error("malformed device key material")]
-    MalformedKeys,
-    #[error("invalid endpoint `{0}`")]
-    Endpoint(String),
-    #[error("tls: {0}")]
-    Tls(#[from] TlsError),
-    #[error("noise: {0}")]
-    Noise(#[from] noise::NoiseError),
-    #[error("tunnel: {0}")]
-    Tunnel(#[from] TunnelError),
-    #[error("canon: {0}")]
-    Canon(#[from] canon::CanonError),
-    #[error("i/o: {0}")]
-    Io(#[from] io::Error),
-    #[error("mode 2: {0}")]
-    Mode2(#[from] Mode2Error),
-    #[error("no live rendezvous offer for this code")]
-    RendezvousNotFound,
-    #[error("coordination server rate-limited this pairing")]
-    RendezvousLockedOut,
-    #[error("cannot forward: {0}")]
-    Forward(&'static str),
-    #[error("handshake timed out")]
-    HandshakeTimeout,
-    #[error("transport: {0}")]
-    Transport(String),
-}
-
-impl From<MeshError> for ClientError {
-    fn from(error: MeshError) -> Self {
-        match error {
-            MeshError::SpkiPinMismatch => Self::SpkiPinMismatch,
-            MeshError::NotPaired(_) => Self::Unauthorized(error.to_string()),
-            MeshError::InsecureListener(_)
-            | MeshError::Endpoint(_)
-            | MeshError::ExpiryWindow
-            | MeshError::MethodPath(_)
-            | MeshError::MalformedKeys
-            | MeshError::Forward(_)
-            | MeshError::Mode2(Mode2Error::InsecureUrl | Mode2Error::Handle) => {
-                Self::InvalidArgument(error.to_string())
-            }
-            MeshError::RendezvousNotFound => Self::Pairing(PairingFailure::NotFound),
-            MeshError::RendezvousLockedOut => Self::Pairing(PairingFailure::LockedOut),
-            _ => Self::Transport(error.to_string()),
-        }
-    }
-}
-
-/// The device's ed25519 signing key and x25519 Noise static, both zeroized on drop.
-pub struct DeviceKeys {
-    signing: SigningKey,
-    noise: StaticKeypair,
-}
-
-impl DeviceKeys {
-    pub fn generate() -> Result<Self, MeshError> {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        rand::rng().fill_bytes(&mut seed[..]);
-        Ok(Self {
-            signing: SigningKey::from_bytes(&seed),
-            noise: StaticKeypair::generate()?,
-        })
-    }
-
-    /// Stable storage form: `version(1) ‖ ed25519 seed(32) ‖ x25519 private(32)`.
-    pub fn to_bytes(&self) -> Zeroizing<[u8; DEVICE_KEYS_LEN]> {
-        let mut out = Zeroizing::new([0u8; DEVICE_KEYS_LEN]);
-        out[0] = DEVICE_KEYS_VERSION;
-        out[1..33].copy_from_slice(self.signing.as_bytes());
-        out[33..].copy_from_slice(&self.noise.private[..]);
-        out
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MeshError> {
-        if bytes.len() != DEVICE_KEYS_LEN || bytes[0] != DEVICE_KEYS_VERSION {
-            return Err(MeshError::MalformedKeys);
-        }
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(&bytes[1..33]);
-        let mut private = Zeroizing::new([0u8; 32]);
-        private.copy_from_slice(&bytes[33..]);
-        Ok(Self {
-            signing: SigningKey::from_bytes(&seed),
-            noise: StaticKeypair::from_private(private),
-        })
-    }
-
-    pub fn ed25519_public(&self) -> [u8; 32] {
-        self.signing.verifying_key().to_bytes()
-    }
-
-    pub fn noise_public(&self) -> [u8; 32] {
-        self.noise.public
-    }
-
-    pub fn noise(&self) -> &StaticKeypair {
-        &self.noise
-    }
-
-    fn sign(&self, message: &CanonicalMessage) -> [u8; 64] {
-        canon::sign(&self.signing, message)
-    }
-}
-
 /// A one-connection tunnel node key, so the relay never sees the device's long-term identity.
 fn fresh_node_key() -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(&mut key[..]);
     key
-}
-
-impl fmt::Debug for DeviceKeys {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeviceKeys")
-            .field("ed25519_public", &self.ed25519_public())
-            .field("noise_public", &self.noise.public)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for DeviceKeys {
-    fn eq(&self, other: &Self) -> bool {
-        self.ed25519_public() == other.ed25519_public() && self.noise.public == other.noise.public
-    }
-}
-
-impl Eq for DeviceKeys {}
-
-/// The per-connection channel binding a read proof signs (S1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChannelBinding {
-    TlsExporter([u8; 32]),
-    Noise([u8; 32]),
-}
-
-impl ChannelBinding {
-    /// `h_cg` for a proof the directly connected gateway checks.
-    pub fn gateway_hash(&self) -> [u8; 32] {
-        match self {
-            Self::TlsExporter(v) => canon::h_cg(GatewayBinding::TlsExporter(v)),
-            Self::Noise(v) => canon::h_cg(GatewayBinding::NoiseHandshake(v)),
-        }
-    }
-
-    /// `h_cd` when this connection ends at the destination itself; TLS never does.
-    pub fn destination_hash(&self) -> Option<[u8; 32]> {
-        match self {
-            Self::TlsExporter(_) => None,
-            Self::Noise(v) => Some(canon::h_cd(DestinationBinding::NoiseHandshake(v))),
-        }
-    }
-}
-
-/// What one established connection looks like to this client: its binding and, for TLS, the leaf SPKI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObservedConnection {
-    pub binding: ChannelBinding,
-    pub spki_sha256: Option<[u8; 32]>,
 }
 
 /// The origin identity a paired channel is pinned to.
@@ -1392,136 +1222,6 @@ pub(crate) async fn coord_channel_with(
     Ok((channel, link))
 }
 
-fn check_expiry(now_ms: u64, expires_at_ms: u64) -> Result<(), MeshError> {
-    if expires_at_ms > now_ms && expires_at_ms - now_ms <= MAX_SIGNED_TTL_MS {
-        Ok(())
-    } else {
-        Err(MeshError::ExpiryWindow)
-    }
-}
-
-/// A signed `method` is the full gRPC path (`/akort.v1.<Service>/<Rpc>`), never a request type name.
-fn check_method(method: &str) -> Result<(), MeshError> {
-    let ident = |s: &str| {
-        s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && s.chars().all(|c| c.is_ascii_alphanumeric())
-    };
-    let shaped = method
-        .strip_prefix("/akort.v1.")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(service, rpc)| ident(service) && ident(rpc));
-    if shaped {
-        Ok(())
-    } else {
-        Err(MeshError::MethodPath(method.to_owned()))
-    }
-}
-
-/// What the caller chooses about a forward; everything else is read from the command itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ForwardOptions<'a> {
-    pub operation_scope: &'a str,
-    /// The fence of the target lane's active remote dispatch, or 0 when it has none.
-    pub dispatch_fence: u64,
-    pub expires_at_ms: u64,
-}
-
-/// Signs an `akort-fwd-cmd-v1` envelope for a bound `command`, deriving what the destination checks
-/// from it: `method` from `grpc_path`, the payload from `encode`, and `client_request_id`, `device_id`,
-/// `target_env_id` and `owner_epoch` from `meta`. Keyed recovery commands carry no meta and cannot be forwarded.
-pub fn sign_forwarded_command(
-    signer: &crate::DeviceSigner,
-    command: &crate::Command,
-    options: ForwardOptions<'_>,
-    now_ms: u64,
-) -> Result<v1::ForwardedCommandEnvelope, MeshError> {
-    let meta = command.meta().ok_or(MeshError::Forward(
-        "keyed recovery commands cannot be forwarded",
-    ))?;
-    let target = meta
-        .target
-        .as_ref()
-        .ok_or(MeshError::Forward("the command names no target"))?;
-    if meta.client_request_id.is_empty()
-        || target.environment_id.is_empty()
-        || meta.device_id != signer.device_id()
-    {
-        return Err(MeshError::Forward(
-            "bind the command to this device and its target before forwarding",
-        ));
-    }
-    let (method, payload) = (command.grpc_path(), command.encode());
-    sign_forwarded_fields(
-        signer.keys(),
-        &canon::ForwardedCommandFields {
-            device_id: &meta.device_id,
-            principal_id: signer.principal_id(),
-            target_env_id: &target.environment_id,
-            method: &method,
-            payload: &payload,
-            client_request_id: &meta.client_request_id,
-            owner_epoch: target.owner_epoch,
-            dispatch_fence: options.dispatch_fence,
-            operation_scope: options.operation_scope,
-            expires_at_ms: options.expires_at_ms,
-        },
-        Some(meta.clone()),
-        now_ms,
-    )
-}
-
-/// Signs an `akort-fwd-cmd-v1` envelope from raw fields; `canonical_command_sha256` is `SHA-256(payload)`.
-pub(crate) fn sign_forwarded_fields(
-    device: &DeviceKeys,
-    fields: &canon::ForwardedCommandFields<'_>,
-    meta: Option<v1::CommandMeta>,
-    now_ms: u64,
-) -> Result<v1::ForwardedCommandEnvelope, MeshError> {
-    check_method(fields.method)?;
-    check_expiry(now_ms, fields.expires_at_ms)?;
-    let signature = device.sign(&canon::forwarded_command(fields));
-    Ok(v1::ForwardedCommandEnvelope {
-        meta,
-        device_id: fields.device_id.to_owned(),
-        principal_id: fields.principal_id.to_owned(),
-        target_env_id: fields.target_env_id.to_owned(),
-        client_request_id: fields.client_request_id.to_owned(),
-        owner_epoch: fields.owner_epoch,
-        operation_scope: fields.operation_scope.to_owned(),
-        canonical_command_sha256: canon::sha256(fields.payload).to_vec(),
-        device_ed25519_sig: signature.to_vec(),
-        command_payload: fields.payload.to_vec(),
-        method: fields.method.to_owned(),
-        dispatch_fence: fields.dispatch_fence,
-        expires_at: Some(canon::timestamp_from_ms(fields.expires_at_ms)?),
-    })
-}
-
-/// Signs an `akort-read-proof-v1` proof; take `channel_binding_hash` from [`ChannelBinding`] or `h_cd(DestChallenge)`.
-pub fn sign_read_proof(
-    device: &DeviceKeys,
-    fields: &canon::DeviceReadProofFields<'_>,
-    now_ms: u64,
-) -> Result<v1::DeviceReadProof, MeshError> {
-    check_method(fields.method)?;
-    check_expiry(now_ms, fields.expires_at_ms)?;
-    let signature = device.sign(&canon::device_read_proof(fields));
-    Ok(v1::DeviceReadProof {
-        device_id: fields.device_id.to_owned(),
-        principal_id: fields.principal_id.to_owned(),
-        destination_env_id: fields.destination_env_id.to_owned(),
-        subscription_id: fields.subscription_id.map(str::to_owned),
-        interest_scope_digest: fields.interest_scope_digest.to_vec(),
-        channel_binding_hash: fields.channel_binding_hash.to_vec(),
-        read_nonce: fields.read_nonce.to_vec(),
-        issued_at: Some(canon::timestamp_from_ms(fields.issued_at_ms)?),
-        expires_at: Some(canon::timestamp_from_ms(fields.expires_at_ms)?),
-        device_ed25519_sig: signature.to_vec(),
-        method: fields.method.to_owned(),
-        request_sha256: fields.request_sha256.to_vec(),
-    })
-}
-
 /// In-memory coordination server for tests: rendezvous `GET` and `/v1/tunnel` on one TLS listener,
 /// speaking the exact `akort_mesh::tunnel` JSON frames, with the origin node played in-process.
 #[cfg(test)]
@@ -1531,7 +1231,7 @@ pub(crate) mod fake_coord {
     use std::task::{Context, Poll};
 
     use akort_mesh::mode2::FirstFrame;
-    use akort_mesh::noise::NoiseSession;
+    use akort_mesh::noise::{NoiseSession, StaticKeypair};
     use akort_mesh::tls::LeafIdentity;
     use ed25519_dalek::{Signature, VerifyingKey};
     use futures_util::{SinkExt, StreamExt};
@@ -1950,8 +1650,10 @@ pub(crate) mod fake_coord {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use akort_mesh::canon::{ForwardedCommandFields, SpkiRotationFields};
+    use akort_mesh::canon::{DestinationBinding, SpkiRotationFields};
+    use akort_mesh::noise::StaticKeypair;
     use akort_mesh::tls::LeafIdentity;
+    use ed25519_dalek::SigningKey;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
     use tokio_rustls::TlsAcceptor;
@@ -2121,182 +1823,6 @@ mod tests {
             assert!(matches!(
                 tls_connect(authority, policy.clone(), clock.clone()).await,
                 Err(MeshError::SpkiPinMismatch)
-            ));
-        }
-    }
-
-    #[test]
-    fn device_keys_round_trip_and_reject_malformed_bytes() {
-        let keys = DeviceKeys::generate().unwrap();
-        let restored = DeviceKeys::from_bytes(&keys.to_bytes()[..]).unwrap();
-        assert_eq!(restored, keys);
-        assert_eq!(restored.noise().private, keys.noise().private);
-        assert_ne!(keys, DeviceKeys::generate().unwrap());
-        let mut bad = *keys.to_bytes();
-        bad[0] = 9;
-        assert!(DeviceKeys::from_bytes(&bad).is_err());
-        assert!(DeviceKeys::from_bytes(&bad[..64]).is_err());
-        assert!(!format!("{keys:?}").contains(&format!("{:?}", keys.signing.as_bytes())));
-    }
-
-    fn fwd_fields(expires_at_ms: u64) -> ForwardedCommandFields<'static> {
-        ForwardedCommandFields {
-            device_id: "dev-1",
-            principal_id: "owner",
-            target_env_id: "env-dest",
-            method: "/akort.v1.CommandService/StartThread",
-            payload: b"payload",
-            client_request_id: "req-1",
-            owner_epoch: 3,
-            dispatch_fence: 4,
-            operation_scope: "write",
-            expires_at_ms,
-        }
-    }
-
-    #[test]
-    fn forwarded_command_signature_verifies_and_expiry_window_is_enforced() {
-        let keys = DeviceKeys::generate().unwrap();
-        let now = 1_000_000;
-        let env =
-            sign_forwarded_fields(&keys, &fwd_fields(now + MAX_SIGNED_TTL_MS), None, now).unwrap();
-        let expires_at_ms = canon::timestamp_ms(env.expires_at.as_ref().unwrap()).unwrap();
-        let message = canon::forwarded_command(&ForwardedCommandFields {
-            device_id: &env.device_id,
-            principal_id: &env.principal_id,
-            target_env_id: &env.target_env_id,
-            method: &env.method,
-            payload: &env.command_payload,
-            client_request_id: &env.client_request_id,
-            owner_epoch: env.owner_epoch,
-            dispatch_fence: env.dispatch_fence,
-            operation_scope: &env.operation_scope,
-            expires_at_ms,
-        });
-        canon::verify(&keys.ed25519_public(), &message, &env.device_ed25519_sig).unwrap();
-        assert_eq!(env.canonical_command_sha256, canon::sha256(b"payload"));
-        let other = DeviceKeys::generate().unwrap();
-        assert!(canon::verify(&other.ed25519_public(), &message, &env.device_ed25519_sig).is_err());
-
-        for bad in [now, now - 1, now + MAX_SIGNED_TTL_MS + 1] {
-            assert!(matches!(
-                sign_forwarded_fields(&keys, &fwd_fields(bad), None, now),
-                Err(MeshError::ExpiryWindow)
-            ));
-        }
-    }
-
-    #[test]
-    fn signers_reject_methods_that_are_not_full_grpc_paths() {
-        let keys = DeviceKeys::generate().unwrap();
-        let now = 1_000_000;
-        let scope = crate::subscribe_scope_digest(&v1::SubscribeRequest {
-            collection: "threads".into(),
-            ..Default::default()
-        });
-        let digest = [5u8; 32];
-        for bad in [
-            "StartThread",
-            "ForwardedCommandEnvelope",
-            "/akort.v1.CommandService",
-            "/akort.v1.CommandService/",
-            "/akort.v1./StartThread",
-            "/akort.v1.Command Service/StartThread",
-            "/akort.v1.CommandService/StartThread/x",
-            "/other.v1.CommandService/StartThread",
-            "",
-        ] {
-            let mut fields = fwd_fields(now + 1_000);
-            fields.method = bad;
-            assert!(
-                matches!(
-                    sign_forwarded_fields(&keys, &fields, None, now),
-                    Err(MeshError::MethodPath(_))
-                ),
-                "{bad}"
-            );
-            let proof = canon::DeviceReadProofFields {
-                device_id: "dev-1",
-                principal_id: "owner",
-                destination_env_id: "env-dest",
-                method: bad,
-                request_sha256: &digest,
-                subscription_id: None,
-                interest_scope_digest: &scope,
-                channel_binding_hash: &digest,
-                read_nonce: &[1u8; 16],
-                issued_at_ms: now,
-                expires_at_ms: now + 1_000,
-            };
-            assert!(
-                matches!(
-                    sign_read_proof(&keys, &proof, now),
-                    Err(MeshError::MethodPath(_))
-                ),
-                "{bad}"
-            );
-        }
-        let ok = canon::DeviceReadProofFields {
-            method: canon::SYNC_EVENTS_METHOD,
-            device_id: "dev-1",
-            principal_id: "owner",
-            destination_env_id: "env-dest",
-            request_sha256: &digest,
-            subscription_id: None,
-            interest_scope_digest: &scope,
-            channel_binding_hash: &digest,
-            read_nonce: &[1u8; 16],
-            issued_at_ms: now,
-            expires_at_ms: now + 1_000,
-        };
-        sign_read_proof(&keys, &ok, now).unwrap();
-        let mut fields = fwd_fields(now + 1_000);
-        fields.method = "/akort.v1.EnvironmentService/AnswerRequest";
-        sign_forwarded_fields(&keys, &fields, None, now).unwrap();
-    }
-
-    #[test]
-    fn read_proof_signature_verifies_and_expiry_window_is_enforced() {
-        let keys = DeviceKeys::generate().unwrap();
-        let now = 2_000_000;
-        let request = [5u8; 32];
-        let scope = crate::subscribe_scope_digest(&v1::SubscribeRequest {
-            collection: "threads".into(),
-            ..Default::default()
-        });
-        let binding = ChannelBinding::TlsExporter([9u8; 32]).gateway_hash();
-        let fields = |expires_at_ms| canon::DeviceReadProofFields {
-            device_id: "dev-1",
-            principal_id: "owner",
-            destination_env_id: "env-dest",
-            method: canon::SYNC_EVENTS_METHOD,
-            request_sha256: &request,
-            subscription_id: Some("sub-1"),
-            interest_scope_digest: &scope,
-            channel_binding_hash: &binding,
-            read_nonce: &[1u8; 16],
-            issued_at_ms: now,
-            expires_at_ms,
-        };
-        let proof = sign_read_proof(&keys, &fields(now + 60_000), now).unwrap();
-        let message = canon::device_read_proof(&canon::DeviceReadProofFields {
-            device_id: &proof.device_id,
-            principal_id: &proof.principal_id,
-            destination_env_id: &proof.destination_env_id,
-            method: &proof.method,
-            request_sha256: &proof.request_sha256.as_slice().try_into().unwrap(),
-            subscription_id: proof.subscription_id.as_deref(),
-            interest_scope_digest: &proof.interest_scope_digest.as_slice().try_into().unwrap(),
-            channel_binding_hash: &proof.channel_binding_hash.as_slice().try_into().unwrap(),
-            read_nonce: &proof.read_nonce,
-            issued_at_ms: canon::timestamp_ms(proof.issued_at.as_ref().unwrap()).unwrap(),
-            expires_at_ms: canon::timestamp_ms(proof.expires_at.as_ref().unwrap()).unwrap(),
-        });
-        canon::verify(&keys.ed25519_public(), &message, &proof.device_ed25519_sig).unwrap();
-        for bad in [now, now + MAX_SIGNED_TTL_MS + 1] {
-            assert!(matches!(
-                sign_read_proof(&keys, &fields(bad), now),
-                Err(MeshError::ExpiryWindow)
             ));
         }
     }
@@ -2562,77 +2088,6 @@ mod tests {
             connected.mesh_handshake_hash(),
             Some(session.handshake_hash.0)
         );
-    }
-
-    fn bound_pause(device_id: &str, owner_epoch: u64) -> crate::Command {
-        crate::Command::PauseTree(v1::PauseTreeRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: "req-1".into(),
-                device_id: device_id.into(),
-                target: Some(v1::Target {
-                    environment_id: "env-dest".into(),
-                    mission_id: Some("mission-1".into()),
-                    owner_epoch,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        })
-    }
-
-    /// Mirrors the destination's `forward::decode`: digest, decode under the signed method, meta bound to the envelope.
-    #[test]
-    fn typed_forward_satisfies_the_destination_decode_and_meta_checks() {
-        let keys = Arc::new(DeviceKeys::generate().unwrap());
-        let signer = crate::DeviceSigner::new(keys.clone(), "dev-1", "owner", "env-home");
-        let command = bound_pause("dev-1", 3);
-        let now = 1_000_000;
-        let options = ForwardOptions {
-            operation_scope: "write",
-            dispatch_fence: 2,
-            expires_at_ms: now + 60_000,
-        };
-        let env = sign_forwarded_command(&signer, &command, options, now).unwrap();
-
-        assert_eq!(
-            env.canonical_command_sha256,
-            canon::sha256(&env.command_payload)
-        );
-        assert_eq!(env.method, command.grpc_path());
-        let decoded = crate::Command::decode(command.method(), &env.command_payload).unwrap();
-        assert_eq!(decoded, command);
-        let meta = decoded.meta().unwrap();
-        let target = meta.target.as_ref().unwrap();
-        assert_eq!(meta.client_request_id, env.client_request_id);
-        assert_eq!(meta.device_id, env.device_id);
-        assert_eq!(target.environment_id, env.target_env_id);
-        assert_eq!(target.owner_epoch, env.owner_epoch);
-        assert_eq!(env.meta.as_ref().unwrap().target.as_ref(), Some(target));
-        assert_eq!((env.owner_epoch, env.dispatch_fence), (3, 2));
-        let message = canon::forwarded_command(&canon::ForwardedCommandFields {
-            device_id: &env.device_id,
-            principal_id: &env.principal_id,
-            target_env_id: &env.target_env_id,
-            method: &env.method,
-            payload: &env.command_payload,
-            client_request_id: &env.client_request_id,
-            owner_epoch: env.owner_epoch,
-            dispatch_fence: env.dispatch_fence,
-            operation_scope: &env.operation_scope,
-            expires_at_ms: canon::timestamp_ms(env.expires_at.as_ref().unwrap()).unwrap(),
-        });
-        canon::verify(&keys.ed25519_public(), &message, &env.device_ed25519_sig).unwrap();
-
-        for refused in [
-            bound_pause("another-device", 3),
-            crate::Command::PauseTree(v1::PauseTreeRequest::default()),
-            crate::Command::SetAccountStatus(v1::SetAccountStatusRequest::default()),
-        ] {
-            assert!(matches!(
-                sign_forwarded_command(&signer, &refused, options, now),
-                Err(MeshError::Forward(_))
-            ));
-        }
     }
 
     /// A host that completes TLS but never answers `GetHostPins` cannot stall a pinned dial: recovery is bounded.

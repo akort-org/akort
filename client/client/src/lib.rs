@@ -6,10 +6,12 @@ mod client;
 mod command;
 mod error;
 mod grpc;
+mod identity;
 pub mod mesh;
 mod outbox;
 mod pairing;
 mod project_sync;
+mod relay_pairing;
 mod search;
 pub mod shadow;
 pub mod staging;
@@ -31,6 +33,7 @@ pub use client::{
 pub use command::Command;
 pub use error::{ClientError, PairingFailure};
 pub use grpc::{GrpcAuth, GrpcTransport, http_uri};
+pub use identity::{DeviceSigner, subscribe_request_digest, subscribe_scope_digest};
 pub use mesh::{PendingContext, PendingPair};
 pub use outbox::{
     AppliedCursor, DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage,
@@ -59,11 +62,10 @@ pub use store::{
     estimate_thread_read_grant_row_bytes, estimate_update_status_row_bytes, named_login_outcome,
 };
 pub use sync::{
-    Collection, DeviceSigner, InterestPhase, InterestSpec, InterestStatus, InterestTable,
+    Collection, InterestPhase, InterestSpec, InterestStatus, InterestTable,
     MAX_ATTACHMENT_METADATA_BYTES, MAX_ATTACHMENT_ROW_BYTES, MAX_ATTACHMENTS_PER_ITEM,
     MAX_TRANSCRIPT_ATTACHMENTS_BYTES, SyncAction, decode_attachment_proto,
-    decode_transcript_attachments, estimate_attachment_bytes, subscribe_request_digest,
-    subscribe_scope_digest, validate_transcript_attachments,
+    decode_transcript_attachments, estimate_attachment_bytes, validate_transcript_attachments,
 };
 pub use transcripts::{
     LoadOlder, OlderState, ThreadSummaries, ThreadSummary, ThreadWindow, TranscriptChunk,

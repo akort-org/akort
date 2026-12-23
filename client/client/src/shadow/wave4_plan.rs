@@ -3376,7 +3376,7 @@ impl World {
                 bump(&mut req.r#ref);
                 req.resolution = Some(v1::RequestResolution {
                     actor_id: OWNER_PRINCIPAL.to_owned(),
-                    device_id: crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
+                    device_id: crate::identity::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
                     resolved_at: ts(now),
                     answer: Some(v1::RequestAnswer {
                         answer: Some(v1::request_answer::Answer::Approval(
@@ -4441,7 +4441,7 @@ mod tests {
             client_request_id: akort_proto::new_request_id(),
             target: Some(target),
             expected_revision,
-            device_id: crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
+            device_id: crate::identity::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
         })
     }
 

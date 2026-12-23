@@ -67,7 +67,7 @@ fn current_caller_device_id() -> String {
     CALLER_DEVICE_ID.with(|cell| {
         cell.borrow()
             .clone()
-            .unwrap_or_else(|| crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned())
+            .unwrap_or_else(|| crate::identity::DEFAULT_DESKTOP_DEVICE_ID.to_owned())
     })
 }
 
@@ -175,7 +175,7 @@ impl ShadowBackend {
         (
             Self {
                 shared: shared.clone(),
-                caller_device_id: crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
+                caller_device_id: crate::identity::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
             },
             ShadowControls { shared },
         )
@@ -573,7 +573,7 @@ impl Shared {
         let is_owner = !self.mesh.is_paired(&caller)
             && matches!(
                 caller.as_str(),
-                crate::grpc::DEFAULT_DESKTOP_DEVICE_ID | "device-desktop"
+                crate::identity::DEFAULT_DESKTOP_DEVICE_ID | "device-desktop"
             );
         if is_owner {
             Ok(())
@@ -763,7 +763,7 @@ mod tests {
         let (backend, _) = ShadowBackend::atlas();
         assert_eq!(
             backend.caller_device_id(),
-            crate::grpc::DEFAULT_DESKTOP_DEVICE_ID
+            crate::identity::DEFAULT_DESKTOP_DEVICE_ID
         );
         let backend_a = backend.clone().with_device_id("device-a");
         let backend_b = backend.clone().with_device_id("device-b");
@@ -852,7 +852,7 @@ mod tests {
         let lookup = backend
             .get_receipt(v1::ReceiptQuery {
                 environment_id: ENV_LOCAL.to_owned(),
-                device_id: crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
+                device_id: crate::identity::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
                 client_request_id: req_id.clone(),
             })
             .await

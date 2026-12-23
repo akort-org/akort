@@ -1,18 +1,12 @@
-//! Joiner side of S2 SPAKE2 pairing (direct and Mode 2 rendezvous) and the host-pin checks.
-
-use std::sync::Arc;
+//! Pure half of S2 SPAKE2 pairing: the joiner state machine, Mode 2 addressing and the host-pin checks.
 
 use akort_mesh::canon::{self, JoinerKind};
-use akort_mesh::mode2::{self, ErrorCode, PairingFrame};
 use akort_mesh::pake::{self, PakeError, PakeKeys, Role, Spake2};
 use prost::Message;
 use zeroize::Zeroizing;
 
 use crate::client::PairingInput;
-use crate::mesh::{
-    ChannelBinding, Mode2Pairing, ObservedConnection, PairingTunnel, fetch_rendezvous,
-};
-use crate::sync::DeviceSigner;
+use crate::identity::{ChannelBinding, DeviceSigner, ObservedConnection};
 use crate::{ClientError, PairingFailure, v1};
 
 fn bad(message: &str) -> ClientError {
@@ -31,19 +25,6 @@ fn pake_error(error: PakeError) -> ClientError {
         }
         other => ClientError::InvalidArgument(other.to_string()),
     }
-}
-
-/// The daemon's `PairStart`/`PairFinish` statuses: `not_found` for any missing, expired or spent offer,
-/// `permission_denied` for a failed `cA`, and `resource_exhausted` for the attempt budget.
-pub(crate) fn pairing_status(status: tonic::Status) -> ClientError {
-    let failure = match status.code() {
-        tonic::Code::NotFound => PairingFailure::NotFound,
-        tonic::Code::PermissionDenied => PairingFailure::WrongCode,
-        tonic::Code::ResourceExhausted => PairingFailure::LockedOut,
-        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => PairingFailure::Invalid,
-        _ => return crate::mesh::status_error(status),
-    };
-    ClientError::Pairing(failure)
 }
 
 impl PairingInput {
@@ -419,7 +400,7 @@ impl Awaiting {
 
 /// Where a Mode 2 joiner finds its offer: a Mode 2 QR, or a typed code whose address is the `https://`
 /// coordination URL. Either way the locator names and unwraps the one rendezvous blob.
-enum Mode2Target {
+pub(crate) enum Mode2Target {
     Qr(QrRendezvous),
     Typed {
         coordination_url: String,
@@ -429,7 +410,7 @@ enum Mode2Target {
 }
 
 impl Mode2Target {
-    fn resolve(input: &PairingInput) -> Result<Self, ClientError> {
+    pub(crate) fn resolve(input: &PairingInput) -> Result<Self, ClientError> {
         match input {
             PairingInput::Qr(qr) => qr_rendezvous(qr)?
                 .map(Self::Qr)
@@ -451,7 +432,7 @@ impl Mode2Target {
         }
     }
 
-    fn coordination_url(&self) -> &str {
+    pub(crate) fn coordination_url(&self) -> &str {
         match self {
             Self::Qr(qr) => &qr.coordination_url,
             Self::Typed {
@@ -460,7 +441,7 @@ impl Mode2Target {
         }
     }
 
-    fn handle(&self) -> &str {
+    pub(crate) fn handle(&self) -> &str {
         match self {
             Self::Qr(qr) => &qr.handle,
             Self::Typed { handle, .. } => handle,
@@ -468,44 +449,13 @@ impl Mode2Target {
     }
 
     /// A typed code cannot check the offer; a substituted origin then gets one guess and fails `cB`.
-    fn open_offer(&self, wrapped: &[u8]) -> Result<v1::RendezvousOffer, ClientError> {
+    pub(crate) fn open_offer(&self, wrapped: &[u8]) -> Result<v1::RendezvousOffer, ClientError> {
         match self {
             Self::Qr(qr) => qr.open_offer(wrapped),
             Self::Typed {
                 locator, handle, ..
             } => open_rendezvous_offer(locator, handle, wrapped),
         }
-    }
-}
-
-fn refused(code: ErrorCode) -> ClientError {
-    ClientError::Pairing(match code {
-        ErrorCode::NotFound => PairingFailure::NotFound,
-        ErrorCode::LockedOut => PairingFailure::LockedOut,
-        ErrorCode::Expired => PairingFailure::Expired,
-        ErrorCode::Invalid => PairingFailure::Invalid,
-    })
-}
-
-/// The typed failure for an origin's in-band close of a pairing session.
-fn closed(reason: mode2::CloseReason) -> ClientError {
-    ClientError::Pairing(match reason {
-        mode2::CloseReason::NotFound => PairingFailure::NotFound,
-        mode2::CloseReason::LockedOut => PairingFailure::LockedOut,
-        mode2::CloseReason::Expired => PairingFailure::Expired,
-        mode2::CloseReason::Invalid | mode2::CloseReason::Revoked => PairingFailure::Invalid,
-    })
-}
-
-/// Decodes the origin's next pairing frame, turning an error frame into its uniform refusal.
-fn origin_reply(frame: &[u8]) -> Result<PairingFrame<'_>, ClientError> {
-    if let Ok(reason) = mode2::decode_close(frame) {
-        return Err(closed(reason));
-    }
-    match mode2::decode_pairing_frame(frame) {
-        Ok(PairingFrame::Error(code)) => Err(refused(code)),
-        Ok(other) => Ok(other),
-        Err(_) => Err(bad("origin sent a malformed pairing frame")),
     }
 }
 
@@ -528,6 +478,10 @@ pub(crate) type FinishSender =
 /// Ends a Mode 2 pairing session: `true` once the result authenticated (ack and close), `false` to abandon it.
 pub(crate) type SessionEnd =
     Box<dyn FnOnce(bool) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// Keeps [`PendingPair::with_relay_session`] uncallable outside the SDK.
+#[doc(hidden)]
+pub(crate) struct RelaySessionEnd(pub(crate) SessionEnd);
 
 /// A pairing whose `cB` verified but whose `PairFinish` is unsent: the device is not enrolled yet.
 /// [`PendingPair::finish`] enrols it; dropping the value rejects the offer without sending anything.
@@ -578,6 +532,18 @@ impl PendingPair {
         }
     }
 
+    /// Mode 2: the relay `(tunnel_url, origin node key)` this pair ran over and how its session ends.
+    #[doc(hidden)]
+    pub(crate) fn with_relay_session(
+        mut self,
+        route: (String, [u8; 32]),
+        RelaySessionEnd(end): RelaySessionEnd,
+    ) -> Self {
+        self.coord_route = Some(route);
+        self.session_end = Some(end);
+        self
+    }
+
     pub fn context(&self) -> PendingContext {
         let origin = &self.awaiting.origin;
         PendingContext {
@@ -623,111 +589,6 @@ impl PendingPair {
         }
         Ok(result)
     }
-}
-
-/// S2 Mode 2 joiner, one shot: [`pair_mode2_start`] then [`PendingPair::finish`].
-pub(crate) async fn pair_mode2(
-    input: &PairingInput,
-    signer: &DeviceSigner,
-    tls: Option<Arc<rustls::ClientConfig>>,
-    now_ms: fn() -> u64,
-) -> Result<Mode2Pairing, ClientError> {
-    let relay_tls = tls.clone().map(crate::RelayTls);
-    let mut pending = pair_mode2_start(input, signer, tls, now_ms).await?;
-    let (tunnel_url, origin_node_pub) = pending.coord_route.clone().unwrap_or_default();
-    Ok(Mode2Pairing {
-        result: pending.finish().await?,
-        tunnel_url,
-        origin_node_pub,
-        relay_tls,
-    })
-}
-
-/// S2 Mode 2 joiner up to a verified `cB`: take the rendezvous offer, open a fresh relay session with an
-/// ephemeral node key, and run `PairStart`. The session stays open, unsent, inside the [`PendingPair`].
-pub(crate) async fn pair_mode2_start(
-    input: &PairingInput,
-    signer: &DeviceSigner,
-    tls: Option<Arc<rustls::ClientConfig>>,
-    now_ms: fn() -> u64,
-) -> Result<PendingPair, ClientError> {
-    let target = Mode2Target::resolve(input)?;
-    let url = mode2::rendezvous_url(target.coordination_url(), target.handle())
-        .map_err(crate::mesh::MeshError::from)?;
-    let wrapped = fetch_rendezvous(&url, tls.clone()).await?;
-    let offer = target.open_offer(&wrapped)?;
-    if offer.expires_at_ms <= now_ms() {
-        return Err(ClientError::Pairing(PairingFailure::Expired));
-    }
-    let origin_node_pub = array32(&offer.origin_node_pub, "origin_node_pub")?;
-    let tunnel_url =
-        mode2::tunnel_url(target.coordination_url()).map_err(crate::mesh::MeshError::from)?;
-    let mut session =
-        PairingTunnel::open(&tunnel_url, &offer.origin_env_id, &origin_node_pub, tls).await?;
-    let started = match start_over_session(&mut session, input, signer, now_ms()).await {
-        Ok(started) => started,
-        Err(error) => {
-            session.abandon(mode2::CloseReason::Invalid).await;
-            return Err(error);
-        }
-    };
-    session.ack_processed().await.map_err(ClientError::from)?;
-    let session = Arc::new(tokio::sync::Mutex::new(Some(session)));
-    let finish_session = session.clone();
-    let send: FinishSender = Box::new(move |request| {
-        let session = finish_session.clone();
-        Box::pin(async move {
-            let mut slot = session.lock().await;
-            let open = slot
-                .as_mut()
-                .ok_or_else(|| bad("this pairing session already finished"))?;
-            let raw = open
-                .exchange(&PairingFrame::FinishRequest(&request.encode_to_vec()))
-                .await?;
-            // Nothing is acked here: `PendingPair::finish` ends the session once the result authenticated
-            // or the origin refused, so a garbled reply stays unacked for a retry.
-            match origin_reply(&raw)? {
-                PairingFrame::FinishResponse(body) => v1::PairFinishResponse::decode(body)
-                    .map_err(|_| bad("malformed PairFinish response")),
-                _ => Err(bad("origin answered out of order")),
-            }
-        })
-    });
-    let mut pending = PendingPair::new(started, signer.clone(), send, now_ms);
-    pending.coord_route = Some((tunnel_url, origin_node_pub));
-    pending.session_end = Some(Box::new(move |authenticated| {
-        Box::pin(async move {
-            if let Some(open) = session.lock().await.take() {
-                if authenticated {
-                    open.close().await;
-                } else {
-                    open.abandon(mode2::CloseReason::Invalid).await;
-                }
-            }
-        })
-    }));
-    Ok(pending)
-}
-
-async fn start_over_session(
-    session: &mut PairingTunnel,
-    input: &PairingInput,
-    signer: &DeviceSigner,
-    now_ms: u64,
-) -> Result<(v1::PairFinishRequest, Awaiting), ClientError> {
-    let (joiner, start) = Joiner::start(input)?;
-    let raw = session
-        .exchange(&PairingFrame::StartRequest(&start.encode_to_vec()))
-        .await?;
-    let PairingFrame::StartResponse(body) = origin_reply(&raw)? else {
-        return Err(bad("origin answered out of order"));
-    };
-    let started =
-        v1::PairStartResponse::decode(body).map_err(|_| bad("malformed PairStart response"))?;
-    let path = PairingPath::Mode2 {
-        path_binding: session.path_binding(),
-    };
-    joiner.finish_start(&started, path, signer, now_ms)
 }
 
 /// A host-pins record whose signatures verified; `rotation_*` is what `MeshPins` and `RotationPolicy` consume.
@@ -792,7 +653,11 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::mesh::DeviceKeys;
+    use crate::identity::DeviceKeys;
+    use crate::relay_pairing::{
+        origin_reply, pair_mode2, pair_mode2_start, pairing_status, refused,
+    };
+    use akort_mesh::mode2::{self, ErrorCode, PairingFrame};
 
     const ENV: &str = "env-origin";
     const NOW: u64 = 1_700_000_000_000;

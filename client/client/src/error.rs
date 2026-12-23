@@ -1,3 +1,5 @@
+use akort_mesh::canon;
+use akort_mesh::pake::PakeError;
 use akort_proto::ConversionError;
 
 /// Transport, authorization, protocol, page-cut and storage failures; rejections and provider errors stay in generated messages.
@@ -77,5 +79,28 @@ impl From<tonic::Status> for ClientError {
 impl From<ConversionError> for ClientError {
     fn from(error: ConversionError) -> Self {
         Self::InvalidArgument(error.to_string())
+    }
+}
+
+impl From<PakeError> for ClientError {
+    fn from(error: PakeError) -> Self {
+        match error {
+            PakeError::ConfirmationMismatch => Self::Pairing(PairingFailure::WrongCode),
+            PakeError::Aead | PakeError::IdentityElement => Self::Unauthorized(error.to_string()),
+            PakeError::Rng => Self::Transport(error.to_string()),
+            _ => Self::InvalidArgument(error.to_string()),
+        }
+    }
+}
+
+impl From<canon::CanonError> for ClientError {
+    fn from(error: canon::CanonError) -> Self {
+        match error {
+            canon::CanonError::InvalidSignature
+            | canon::CanonError::InvalidPublicKey
+            | canon::CanonError::SignerMismatch
+            | canon::CanonError::Expired => Self::Unauthorized(error.to_string()),
+            _ => Self::InvalidArgument(error.to_string()),
+        }
     }
 }

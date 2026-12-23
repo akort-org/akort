@@ -1,235 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 
-use akort_mesh::canon::{self, DestinationBinding};
 use prost::Message;
-use rand::RngCore;
 
 use crate::ClientError;
-use crate::mesh::{ChannelBinding, DeviceKeys, sign_read_proof};
 use crate::v1;
 use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::v1::server_frame::Frame as ServerFrameKind;
 
 mod coverage;
-
-/// Lifetime of a subscribe proof; the destination challenge outlives it by design.
-pub const READ_PROOF_TTL_MS: u64 = 60_000;
-const READ_NONCE_LEN: std::ops::RangeInclusive<usize> = 16..=64;
-
-/// What a device signs with: its keys, identity, and the environment its connection terminates at.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceSigner {
-    keys: Arc<DeviceKeys>,
-    device_id: String,
-    principal_id: String,
-    home_env_id: String,
-    label: String,
-}
-
-/// `SHA-256` over every `SubscribeRequest` field except its proofs (the `request_sha256` both proofs sign).
-pub fn subscribe_request_digest(request: &v1::SubscribeRequest) -> [u8; 32] {
-    let target = request.target.as_ref().map(|t| canon::TargetFields {
-        environment_id: &t.environment_id,
-        project_id: t.project_id.as_deref(),
-        mission_id: t.mission_id.as_deref(),
-        node_id: t.node_id.as_deref(),
-        thread_id: t.thread_id.as_deref(),
-        turn_id: t.turn_id.as_deref(),
-        entity_id: t.entity_id.as_deref(),
-        owner_epoch: t.owner_epoch,
-    });
-    canon::subscribe_request_sha256(&canon::SubscribeRequestFields {
-        interest_id: &request.interest_id,
-        generation: request.generation,
-        target,
-        collection: &request.collection,
-        filter: &request.filter,
-        after_cursor: request.after_cursor,
-        stream_epoch: request.stream_epoch.as_deref(),
-    })
-}
-
-/// The proof's scope digest over the subscribe's collection, filter and target, exactly as the daemon recomputes it.
-pub fn subscribe_scope_digest(request: &v1::SubscribeRequest) -> [u8; 32] {
-    let target = request.target.as_ref();
-    let opt = |field: fn(&v1::Target) -> &Option<String>| target.and_then(|t| field(t).as_deref());
-    canon::subscribe_scope_digest(&canon::SubscribeScope {
-        collection: &request.collection,
-        filter: &request.filter,
-        environment_id: target.map_or("", |t| t.environment_id.as_str()),
-        project_id: opt(|t| &t.project_id),
-        mission_id: opt(|t| &t.mission_id),
-        node_id: opt(|t| &t.node_id),
-        thread_id: opt(|t| &t.thread_id),
-        turn_id: opt(|t| &t.turn_id),
-        entity_id: opt(|t| &t.entity_id),
-    })
-}
-
-impl DeviceSigner {
-    pub fn new(
-        keys: Arc<DeviceKeys>,
-        device_id: impl Into<String>,
-        principal_id: impl Into<String>,
-        home_env_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            keys,
-            device_id: device_id.into(),
-            principal_id: principal_id.into(),
-            home_env_id: home_env_id.into(),
-            label: String::new(),
-        }
-    }
-
-    /// The human label (hostname/platform) the origin lists this device under for revocation.
-    pub fn with_label(mut self, label: impl Into<String>) -> Self {
-        self.label = label.into();
-        self
-    }
-
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub fn keys(&self) -> &DeviceKeys {
-        &self.keys
-    }
-
-    pub fn device_id(&self) -> &str {
-        &self.device_id
-    }
-
-    pub fn principal_id(&self) -> &str {
-        &self.principal_id
-    }
-
-    /// The destination environment when the subscribe targets a peer reached through this connection.
-    pub fn remote_destination<'a>(&self, request: &'a v1::SubscribeRequest) -> Option<&'a str> {
-        let env = request.target.as_ref()?.environment_id.as_str();
-        (!env.is_empty() && env != self.home_env_id).then_some(env)
-    }
-
-    /// Signs both S5 proofs for one (re)subscribe: `read_proof` for the destination `challenge` (`h_cd`)
-    /// and `gateway_read_proof` for the connection's current `binding` (`h_cg`). Nothing is cached, so a
-    /// reconnect's new binding can never meet a proof signed before it; `request` is untouched on error.
-    pub fn prove_subscribe(
-        &self,
-        request: &mut v1::SubscribeRequest,
-        challenge: &v1::ReadChallenge,
-        binding: ChannelBinding,
-        now_ms: u64,
-    ) -> Result<(), ClientError> {
-        let destination = self
-            .remote_destination(request)
-            .ok_or_else(|| {
-                ClientError::InvalidArgument(
-                    "subscribe targets the connected environment; it takes no read proof".into(),
-                )
-            })?
-            .to_owned();
-        self.check_challenge(challenge, &destination, now_ms)?;
-        let destination_hash = canon::h_cd(DestinationBinding::DestChallenge(&challenge.nonce));
-        let mut gateway_nonce = [0u8; 32];
-        rand::rng().fill_bytes(&mut gateway_nonce);
-        let read_proof = self.sign_subscribe(
-            request,
-            &destination,
-            &challenge.nonce,
-            &destination_hash,
-            now_ms,
-        )?;
-        let gateway_read_proof = self.sign_subscribe(
-            request,
-            &destination,
-            &gateway_nonce,
-            &binding.gateway_hash(),
-            now_ms,
-        )?;
-        request.read_proof = Some(read_proof);
-        request.gateway_read_proof = Some(gateway_read_proof);
-        Ok(())
-    }
-
-    /// The one `read_proof` a paired device sends its own host on every (re)subscribe, bound to the
-    /// connection it subscribes on: `h_cg(TlsExporter)` on direct TLS (this host terminates it), or
-    /// `h_cd(Noise h)` over a Mode 2 session. Its fresh nonce is consumed once by the host.
-    pub fn prove_home_subscribe(
-        &self,
-        request: &mut v1::SubscribeRequest,
-        binding: ChannelBinding,
-        now_ms: u64,
-    ) -> Result<(), ClientError> {
-        if self.remote_destination(request).is_some() {
-            return Err(ClientError::InvalidArgument(
-                "a peer subscribe takes the dual gateway and destination proofs".into(),
-            ));
-        }
-        let channel_binding_hash = match binding {
-            ChannelBinding::TlsExporter(_) => binding.gateway_hash(),
-            ChannelBinding::Noise(hash) => canon::h_cd(DestinationBinding::NoiseHandshake(&hash)),
-        };
-        let mut nonce = [0u8; 32];
-        rand::rng().fill_bytes(&mut nonce);
-        let home = self.home_env_id.clone();
-        let read_proof =
-            self.sign_subscribe(request, &home, &nonce, &channel_binding_hash, now_ms)?;
-        request.read_proof = Some(read_proof);
-        request.gateway_read_proof = None;
-        Ok(())
-    }
-
-    fn sign_subscribe(
-        &self,
-        request: &v1::SubscribeRequest,
-        destination: &str,
-        nonce: &[u8],
-        channel_binding_hash: &[u8; 32],
-        now_ms: u64,
-    ) -> Result<v1::DeviceReadProof, ClientError> {
-        Ok(sign_read_proof(
-            &self.keys,
-            &canon::DeviceReadProofFields {
-                device_id: &self.device_id,
-                principal_id: &self.principal_id,
-                destination_env_id: destination,
-                method: canon::SYNC_EVENTS_METHOD,
-                request_sha256: &subscribe_request_digest(request),
-                subscription_id: Some(&request.interest_id),
-                interest_scope_digest: &subscribe_scope_digest(request),
-                channel_binding_hash,
-                read_nonce: nonce,
-                issued_at_ms: now_ms,
-                expires_at_ms: now_ms + READ_PROOF_TTL_MS,
-            },
-            now_ms,
-        )?)
-    }
-
-    fn check_challenge(
-        &self,
-        challenge: &v1::ReadChallenge,
-        destination: &str,
-        now_ms: u64,
-    ) -> Result<(), ClientError> {
-        let live = challenge
-            .expires_at
-            .as_ref()
-            .and_then(|ts| canon::timestamp_ms(ts).ok())
-            .is_some_and(|expires| expires > now_ms);
-        if challenge.device_id != self.device_id
-            || challenge.destination_env_id != destination
-            || !READ_NONCE_LEN.contains(&challenge.nonce.len())
-            || !live
-        {
-            return Err(ClientError::Unauthorized(
-                "read challenge is not for this device and destination, or has expired".into(),
-            ));
-        }
-        Ok(())
-    }
-}
 
 /// Default per-interest byte budget for deltas buffered while a snapshot loads.
 pub const DEFAULT_BUFFER_BUDGET: usize = 4 * 1024 * 1024;
@@ -941,7 +719,10 @@ impl InterestTable {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::*;
+    use akort_mesh::canon;
+
+    use crate::identity::DeviceKeys;
+    use crate::v1;
 
     /// Re-derives a proof's canonical message from its own fields and verifies the device signature.
     pub(crate) fn verify_proof(proof: &v1::DeviceReadProof, keys: &DeviceKeys) -> bool {
