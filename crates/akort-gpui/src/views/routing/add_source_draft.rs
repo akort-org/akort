@@ -75,21 +75,21 @@ fn account_secret_scheme_label(scheme: Option<&str>) -> Result<Option<&'static s
 fn validate_source_base_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
-        return Err("Base URL is required for CLIProxy and Custom sources.".to_owned());
+        return Err("Enter the address.".to_owned());
     }
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .filter(|rest| !rest.is_empty())
-        .ok_or_else(|| "Base URL must start with https:// or http://.".to_owned())?;
+        .ok_or_else(|| "The address must start with https:// or http://.".to_owned())?;
     if rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("Base URL must not contain whitespace or control characters.".to_owned());
+        return Err("The address must not contain whitespace or control characters.".to_owned());
     }
     if rest.contains(['@', '?', '#']) {
-        return Err("Base URL must not carry userinfo, a query, or a fragment.".to_owned());
+        return Err("The address must not carry userinfo, a query, or a fragment.".to_owned());
     }
     if trimmed.len() > 2_048 {
-        return Err("Base URL is longer than 2048 bytes.".to_owned());
+        return Err("The address is longer than 2048 bytes.".to_owned());
     }
     let authority = rest.split('/').next().unwrap_or_default();
     let valid_port = |port: &str| {
@@ -115,7 +115,7 @@ fn validate_source_base_url(url: &str) -> Result<(), String> {
         Some(bracketed) => {
             let (host, after) = bracketed
                 .split_once(']')
-                .ok_or_else(|| "Base URL authority must be a plain host[:port].".to_owned())?;
+                .ok_or_else(|| "The address must be a plain host[:port].".to_owned())?;
             let ipv6 = host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
                 && host.parse::<std::net::Ipv6Addr>().is_ok();
             let port_ok = match after {
@@ -135,7 +135,7 @@ fn validate_source_base_url(url: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err("Base URL authority must be a plain host[:port]; use https:// unless targeting loopback or a local gateway."
+        Err("The address must be a plain host[:port]; use https:// unless targeting loopback or a local gateway."
             .to_owned())
     }
 }
@@ -189,19 +189,20 @@ pub fn build_new_account_source(
 ) -> Result<v1::AccountSource, String> {
     let source_id = draft.source_id.trim();
     if !single_path_component(source_id) {
-        return Err("Source ID must be one path component (letters, digits, hyphens, underscores; no slashes or ..)."
-            .to_owned());
+        return Err(
+            "The short id can only have letters, digits, hyphens and underscores.".to_owned(),
+        );
     }
     let label = draft.label.trim();
     if label.is_empty() {
-        return Err("Label is required.".to_owned());
+        return Err("Enter a name for this account.".to_owned());
     }
     let upstream_identity = draft.upstream_identity.trim();
     if upstream_identity.is_empty() {
-        return Err("Upstream identity is required.".to_owned());
+        return Err("Enter who this account is signed in as.".to_owned());
     }
     if upstream_identity.len() > 256 {
-        return Err("Upstream identity is longer than 256 bytes.".to_owned());
+        return Err("The signed-in name is longer than 256 bytes.".to_owned());
     }
     let harness_key = normalize_account_harness(&draft.harness_key);
     if account_setup::supported_provider(&harness_key).is_none() {
@@ -215,13 +216,13 @@ pub fn build_new_account_source(
         v1::AccountSourceKind::Local => {
             if draft.home_path.trim().is_empty() {
                 return Err(format!(
-                    "Local account requires an explicit home path under your daemon $STATE_DIR/accounts/{harness_key}/{source_id}."
+                    "Enter the full path of the sign-in folder. It ends in accounts/{harness_key}/{source_id}."
                 ));
             }
             let home = canonical_account_home(&draft.home_path, &harness_key, source_id);
             if home.is_empty() {
                 return Err(format!(
-                    "Home path must be an absolute path ending in accounts/{harness_key}/{source_id} with no .. components."
+                    "The folder must be a full path ending in accounts/{harness_key}/{source_id}, without \"..\"."
                 ));
             }
             (
@@ -235,7 +236,8 @@ pub fn build_new_account_source(
             validate_source_base_url(&draft.base_url)?;
             let secret_ref =
                 resolve_secret_ref(draft, &harness_key, source_id)?.ok_or_else(|| {
-                    "CLIProxy sources require a keychain: or vault: secret reference.".to_owned()
+                    "Choose where the secret is kept, or enter a keychain: or vault: reference."
+                        .to_owned()
                 })?;
             (
                 v1::AccountRefreshOwner::Cliproxy,
