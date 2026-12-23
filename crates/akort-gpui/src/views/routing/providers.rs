@@ -6,8 +6,6 @@ use super::*;
 pub(super) struct ProviderEntry {
     pub(super) key: String,
     pub(super) label: String,
-    /// Accounts ready over total, or used slots for slot-based endpoints.
-    pub(super) stat: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,40 +20,25 @@ pub(super) fn same_provider(a: &str, b: &str) -> bool {
     normalize_account_harness(a) == normalize_account_harness(b)
 }
 
-fn account_stat(snapshot: &StoreSnapshot, harness_key: &str) -> Option<String> {
-    let accounts: Vec<&v1::Account> = snapshot
-        .accounts
-        .values()
-        .filter(|a| same_provider(&a.harness_key, harness_key))
-        .collect();
-    if accounts.is_empty() {
-        return None;
+/// Providers that have accounts or sign-in sources but no registry row.
+pub(super) fn unlisted_providers(snapshot: &StoreSnapshot) -> Vec<String> {
+    let accounts = snapshot.accounts.values().map(|a| &a.harness_key);
+    let sources = snapshot.account_sources.values().map(|s| &s.harness_key);
+    let mut unlisted: Vec<String> = Vec::new();
+    for key in accounts.chain(sources).filter(|key| !key.is_empty()) {
+        let known = snapshot.harnesses.keys().chain(&unlisted);
+        if !known.into_iter().any(|row| same_provider(row, key)) {
+            unlisted.push(key.clone());
+        }
     }
-    let slots: Option<Vec<(u64, u64)>> = accounts
-        .iter()
-        .map(|a| a.slots_used.zip(a.slots_total))
-        .collect();
-    if let Some(slots) = slots {
-        let (used, total) = slots
-            .iter()
-            .fold((0, 0), |acc, s| (acc.0 + s.0, acc.1 + s.1));
-        return Some(format!("{used}/{total} slots"));
-    }
-    let ready = accounts
-        .iter()
-        .filter(|a| {
-            a.status
-                .is_none_or(|s| s == v1::AccountLifecycleStatus::AccountStatusActive as i32)
-        })
-        .count();
-    Some(format!("{ready}/{}", accounts.len()))
+    unlisted.sort_unstable();
+    unlisted
 }
 
 pub(super) fn provider_groups(snapshot: &StoreSnapshot) -> ProviderGroups {
     let mut groups = ProviderGroups::default();
     for row in build_matrix_rows(snapshot, &HashMap::new()) {
         let entry = ProviderEntry {
-            stat: account_stat(snapshot, &row.harness_key),
             key: row.harness_key,
             label: row.label,
         };
@@ -65,22 +48,14 @@ pub(super) fn provider_groups(snapshot: &StoreSnapshot) -> ProviderGroups {
             _ => groups.available.push(entry),
         }
     }
-    let mut unlisted: Vec<&str> = snapshot
-        .accounts
-        .values()
-        .map(|a| a.harness_key.as_str())
-        .filter(|key| !key.is_empty())
-        .filter(|key| !snapshot.harnesses.keys().any(|row| same_provider(row, key)))
-        .collect();
-    unlisted.sort_unstable();
-    unlisted.dedup();
-    groups
-        .connected
-        .extend(unlisted.into_iter().map(|key| ProviderEntry {
-            key: key.to_owned(),
-            label: provider_label(snapshot, key),
-            stat: account_stat(snapshot, key),
-        }));
+    groups.connected.extend(
+        unlisted_providers(snapshot)
+            .into_iter()
+            .map(|key| ProviderEntry {
+                label: provider_label(snapshot, &key),
+                key,
+            }),
+    );
     groups
 }
 
@@ -156,9 +131,7 @@ mod tests {
         let groups = provider_groups(&snapshot());
         assert_eq!(groups.connected.len(), 1);
         assert_eq!(groups.connected[0].label, "CLAUDE");
-        assert_eq!(groups.connected[0].stat.as_deref(), Some("1/2"));
         assert_eq!(groups.available[0].key, "cursor");
-        assert_eq!(groups.available[0].stat, None);
         assert_eq!(groups.off[0].key, "pi");
     }
 
@@ -171,17 +144,23 @@ mod tests {
     }
 
     #[test]
-    fn slot_based_accounts_report_slots() {
+    fn providers_known_only_by_their_accounts_are_listed_once() {
         let mut snap = snapshot();
         Arc::make_mut(&mut snap.accounts).insert(
-            "slots".to_owned(),
+            "gpu".to_owned(),
             v1::Account {
-                harness_key: "cursor".to_owned(),
-                slots_used: Some(3),
-                slots_total: Some(4),
+                harness_key: "local-v1".to_owned(),
                 ..Default::default()
             },
         );
-        assert_eq!(account_stat(&snap, "cursor").as_deref(), Some("3/4 slots"));
+        Arc::make_mut(&mut snap.account_sources).insert(
+            "gpu".to_owned(),
+            v1::AccountSource {
+                harness_key: "local_v1".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unlisted_providers(&snap), ["local-v1"]);
+        assert_eq!(provider_groups(&snap).connected.len(), 2);
     }
 }

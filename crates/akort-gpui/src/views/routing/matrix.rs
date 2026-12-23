@@ -1,10 +1,14 @@
 //! Capability matrix: what each provider supports, with one legend and one search box.
 
 use super::*;
+use crate::views::settings::page::content_width;
 use crate::views::settings::parts::page_title;
 
 const COLLAPSED_ROWS: usize = 12;
 const NAME_W: f32 = 168.0;
+/// Below this the nine column names no longer fit, so each provider lists its own.
+const TABLE_MIN_W: f32 = 820.0;
+const LISTED_PER_LINE: usize = 3;
 
 pub(in crate::views) fn render_compare(
     session: &DesktopSession,
@@ -36,7 +40,11 @@ pub(in crate::views) fn render_compare(
         COLLAPSED_ROWS
     };
 
-    let mut table = components::card().child(render_header_row(bump));
+    let as_table = content_width(layout) >= TABLE_MIN_W;
+    let mut table = components::card().debug_selector(|| "matrix-table".to_owned());
+    if as_table {
+        table = table.child(render_header_row(bump));
+    }
     if filtered.is_empty() {
         let (title, body) = if all_rows.is_empty() {
             (
@@ -54,6 +62,7 @@ pub(in crate::views) fn render_compare(
             let clear = search.clone();
             empty = empty.child(
                 components::secondary_button("matrix-clear-empty-search", "Clear search")
+                    .debug_selector(|| "matrix-clear-empty-search".to_owned())
                     .mt(px(8.0))
                     .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                         clear.update(cx, |ti, cx| ti.clear(cx));
@@ -63,29 +72,37 @@ pub(in crate::views) fn render_compare(
         }
         table = table.child(empty);
     }
-    for row in filtered.iter().take(limit) {
-        table =
-            table
-                .child(components::hairline_h())
-                .child(render_row(row, &selected_cell, bump, cx));
+    for (ix, data) in filtered.iter().take(limit).enumerate() {
+        if ix > 0 || as_table {
+            table = table.child(components::hairline_h());
+        }
+        table = table
+            .child(render_row(data, &selected_cell, as_table, bump, cx))
+            .children(render_selected(data, &selected_cell, bump));
     }
 
     let mut content = col()
         .gap(px(16.0))
-        .child(page_title("Compare providers", None, None, bump))
+        .child(page_title(
+            "Compare providers",
+            Some("What each provider can do. Select a cell to see why.".into()),
+            None,
+            bump,
+        ))
         .child(render_toolbar(&all_rows, filter, &search, &query, cx))
         .child(col().gap(px(10.0)).child(render_legend(bump)).child(table));
     if filtered.len() > COLLAPSED_ROWS && needle.is_empty() {
         content = content.child(
             row().child(
                 components::secondary_button(
-                    "matrix-show-all-17",
+                    "matrix-show-all",
                     if show_all {
                         "Show fewer".to_owned()
                     } else {
                         format!("Show all {} providers", filtered.len())
                     },
                 )
+                .debug_selector(|| "matrix-show-all".to_owned())
                 .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                     let mut st = ui_state().lock();
                     st.matrix_show_all = !st.matrix_show_all;
@@ -94,7 +111,7 @@ pub(in crate::views) fn render_compare(
             ),
         );
     }
-    content.children(render_selected(&all_rows, &selected_cell, bump))
+    content
 }
 
 fn search_input(bump: f32, cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
@@ -161,6 +178,7 @@ fn render_toolbar(
                 .count();
             div()
                 .id(SharedString::from(format!("matrix-filter-{label}")))
+                .debug_selector(move || format!("matrix-filter-{label}"))
                 .cursor_pointer()
                 .child(components::pill_chip(
                     format!("{label} {count}"),
@@ -173,6 +191,7 @@ fn render_toolbar(
         }));
     let mut search_bar = components::input_shell()
         .id("matrix-harness-search")
+        .debug_selector(|| "matrix-harness-search".to_owned())
         .flex_none()
         .w(px(260.0))
         .child(components::icon("search", 13.0, theme::TERTIARY))
@@ -234,9 +253,72 @@ fn render_header_row(bump: f32) -> Div {
         )
 }
 
+fn render_cell(
+    data: &MatrixRowData,
+    col_idx: usize,
+    selected_cell: &(String, usize),
+    named: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> gpui::Stateful<Div> {
+    let cell = &data.caps[col_idx];
+    let selected = selected_cell.0 == data.harness_key && selected_cell.1 == col_idx;
+    let key = data.harness_key.clone();
+    let color = if cell.level == CapLevel::Unverified && !selected {
+        theme::EDGE
+    } else {
+        cell.level.cell_color(selected)
+    };
+    let id = format!("cell-{}-{col_idx}", data.harness_key);
+    let selector = id.clone();
+    let base = div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector)
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h(px(30.0))
+        .items_center()
+        .rounded(px(theme::radius::BTN))
+        .cursor_pointer()
+        .border_1()
+        .border_color(if selected {
+            theme::PRIMARY
+        } else {
+            theme::PANEL
+        })
+        .bg(if selected { theme::TINT } else { theme::PANEL })
+        .hover(|s| s.bg(theme::RAISED))
+        .tooltip(components::text_tooltip(format!(
+            "{}, {}: {}",
+            data.label,
+            MATRIX_COLS[col_idx].1,
+            cell.level.label().to_lowercase()
+        )))
+        .child(cap_level_glyph(cell.level, 14.0, color))
+        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+            ui_state().lock().selected_cell = (key.clone(), col_idx);
+            cx.notify();
+        }));
+    if named {
+        base.gap(px(6.0)).px(px(6.0)).child(
+            components::text(
+                theme::size::TRAY_LABEL + bump,
+                theme::MUTED,
+                MATRIX_COLS[col_idx].1,
+            )
+            .min_w_0()
+            .truncate(),
+        )
+    } else {
+        base.justify_center()
+    }
+}
+
 fn render_row(
     data: &MatrixRowData,
     selected_cell: &(String, usize),
+    as_table: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
@@ -244,91 +326,64 @@ fn render_row(
         .caps
         .iter()
         .all(|cell| cell.level == CapLevel::Unverified);
-    let mut line = row().h(px(40.0)).px(px(16.0)).child(
-        components::text(
-            theme::size::NODE_TITLE + bump,
-            if unchecked {
-                theme::TERTIARY
-            } else {
-                theme::BODY
-            },
-            data.label.clone(),
-        )
-        .w(px(NAME_W))
-        .flex_none()
-        .pr(px(8.0))
-        .truncate(),
-    );
-    for (col_idx, cell) in data.caps.iter().enumerate() {
-        let selected = selected_cell.0 == data.harness_key && selected_cell.1 == col_idx;
-        let key = data.harness_key.clone();
-        let color = if cell.level == CapLevel::Unverified && !selected {
-            theme::EDGE
-        } else {
-            cell.level.cell_color(selected)
-        };
-        line = line.child(
-            div()
-                .id(SharedString::from(format!(
-                    "cell-{}-{col_idx}",
-                    data.harness_key
-                )))
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h(px(30.0))
-                .items_center()
-                .justify_center()
-                .rounded(px(theme::radius::BTN))
-                .cursor_pointer()
-                .border_1()
-                .border_color(if selected {
-                    theme::PRIMARY
-                } else {
-                    theme::PANEL
-                })
-                .bg(if selected { theme::TINT } else { theme::PANEL })
-                .hover(|s| s.bg(theme::RAISED))
-                .tooltip(components::text_tooltip(format!(
-                    "{}, {}: {}",
-                    data.label,
-                    MATRIX_COLS[col_idx].1,
-                    cell.level.label().to_lowercase()
-                )))
-                .child(cap_level_glyph(cell.level, 14.0, color))
-                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                    ui_state().lock().selected_cell = (key.clone(), col_idx);
-                    cx.notify();
-                })),
-        );
+    let color = if unchecked {
+        theme::TERTIARY
+    } else {
+        theme::BODY
+    };
+    let selector = format!("matrix-row-{}", data.harness_key);
+    let name = components::text(theme::size::NODE_TITLE + bump, color, data.label.clone())
+        .debug_selector(move || selector)
+        .truncate();
+    if as_table {
+        let mut line = row()
+            .h(px(40.0))
+            .px(px(16.0))
+            .child(name.w(px(NAME_W)).flex_none().pr(px(8.0)));
+        for col_idx in 0..MATRIX_COLS.len() {
+            line = line.child(render_cell(data, col_idx, selected_cell, false, bump, cx));
+        }
+        return line;
     }
-    line
+    let mut block = col()
+        .gap(px(2.0))
+        .px(px(10.0))
+        .py(px(10.0))
+        .child(name.px(px(6.0)).pb(px(4.0)));
+    for start in (0..MATRIX_COLS.len()).step_by(LISTED_PER_LINE) {
+        let mut line = row().gap(px(4.0));
+        for col_idx in start..(start + LISTED_PER_LINE).min(MATRIX_COLS.len()) {
+            line = line.child(render_cell(data, col_idx, selected_cell, true, bump, cx));
+        }
+        block = block.child(line);
+    }
+    block
 }
 
+/// Why the selected cell says what it says, under its own row.
 fn render_selected(
-    all_rows: &[MatrixRowData],
+    data: &MatrixRowData,
     selected_cell: &(String, usize),
     bump: f32,
 ) -> Option<Div> {
-    let data = all_rows
-        .iter()
-        .find(|r| r.harness_key == selected_cell.0)
-        .or_else(|| all_rows.first())?;
+    if selected_cell.0 != data.harness_key {
+        return None;
+    }
     let idx = selected_cell.1.min(MATRIX_COLS.len() - 1);
     let cell = &data.caps[idx];
     Some(
-        components::card()
-            .flex_row()
-            .items_center()
+        row()
+            .debug_selector(|| "matrix-explanation".to_owned())
             .gap(px(12.0))
             .px(px(16.0))
             .py(px(12.0))
+            .bg(theme::NAV)
             .child(cap_level_glyph(cell.level, 16.0, cell.level.color()))
             .child(title_block(
                 format!(
                     "{}, {}: {}",
                     data.label,
-                    MATRIX_COLS[idx].1.to_lowercase(),
+                    MATRIX_COLS[idx].1,
                     cell.level.label().to_lowercase()
                 ),
                 Some(cell.reason.clone().into()),

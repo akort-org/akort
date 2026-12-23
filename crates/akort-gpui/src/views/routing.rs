@@ -3,6 +3,8 @@
 mod account_rows;
 mod account_setup;
 pub(in crate::views) mod accounts;
+mod accounts_model;
+mod accounts_table;
 pub(in crate::views) mod add_account;
 mod add_source;
 mod add_source_draft;

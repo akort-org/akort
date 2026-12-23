@@ -116,7 +116,7 @@ pub(super) struct MatrixRowData {
 
 fn fallback_low_memory_reason(adapter_key: &str, connected: bool) -> &'static str {
     if !connected {
-        return "Harness not connected.";
+        return "Connect this provider to check what it supports.";
     }
     match adapter_key {
         "claude" => {
@@ -168,13 +168,13 @@ fn fallback_cell_reason(
             "resume" => "Resume replays compacted transcript over local prefix cache.".to_owned(),
             "effort" => "Reasoning effort is not exposed by this endpoint.".to_owned(),
             "cost" => "Local GPU compute reports slot hours instead of cloud tokens.".to_owned(),
-            _ => "Discovered via host /v1/models and capability handshake.".to_owned(),
+            _ => "Reported by the local server.".to_owned(),
         };
     }
     match level {
-        CapLevel::Full => "Verified by capability handshake.".to_owned(),
+        CapLevel::Full => "This provider supports it.".to_owned(),
         CapLevel::Partial => "Supported with provider-specific limits.".to_owned(),
-        CapLevel::None => "Unavailable on this harness.".to_owned(),
+        CapLevel::None => "Not available with this provider.".to_owned(),
         CapLevel::Unverified => "Connect this provider to check what it supports.".to_owned(),
     }
 }
@@ -280,14 +280,17 @@ pub(super) fn ensure_capabilities_fetched(
     let handle = session.rt.spawn(async move {
         let mut fetched = HashMap::with_capacity(harness_keys.len());
         for key in harness_keys {
-            if let Ok(resp) = client
-                .list_capabilities(v1::ListCapabilitiesRequest {
-                    harness_key: key.clone(),
-                    ..Default::default()
-                })
-                .await
-            {
-                fetched.insert(key, resp.rows);
+            let request = v1::ListCapabilitiesRequest {
+                harness_key: key.clone(),
+                ..Default::default()
+            };
+            match client.list_capabilities(request).await {
+                Ok(resp) => {
+                    fetched.insert(key, resp.rows);
+                }
+                Err(error) => {
+                    tracing::warn!(provider = %key, %error, "capabilities were not read; the table shows built-in values");
+                }
             }
         }
         fetched

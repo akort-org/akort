@@ -259,7 +259,7 @@ fn the_first_account_can_be_added_with_an_empty_registry(cx: &mut TestAppContext
         );
     });
     assert!(
-        h.shows("accounts-provider-opencode"),
+        h.shows("accounts-row-very-first"),
         "an account without a registry row is still shown"
     );
 }
