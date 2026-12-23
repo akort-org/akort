@@ -239,7 +239,7 @@ impl NamedHome {
         }
     }
 
-    /// Gives `account` the identity its new home proves, and finds the unproven account that already holds that login.
+    /// Gives `account` the identity its new home proves, and finds the account that already holds that login.
     async fn identify(
         &self,
         daemon: &AkortDaemon,
@@ -258,10 +258,10 @@ impl NamedHome {
             return Ok(None);
         };
         let provider = self.provider.clone();
-        let homes =
-            writer_read(daemon, move |sql| identity::unproven_homes(sql, &provider)).await?;
+        let accounts =
+            writer_read(daemon, move |sql| identity::active_accounts(sql, &provider)).await?;
         let provider = self.provider.clone();
-        let find = move || identity::find_same_login(&provider, &login, homes, owner_uid);
+        let find = move || identity::find_same_login(&provider, &login, accounts, owner_uid);
         tokio::task::spawn_blocking(find).await.map_err(failed)
     }
 

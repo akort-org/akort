@@ -59,12 +59,22 @@ impl Login {
 
     /// An older Claude login: the account is only in `.claude.json`.
     pub fn claude(token: &str, account: Option<&str>) -> Self {
+        let fields = account.map(|uuid| format!(r#""accountUuid":"{uuid}""#));
+        Self::claude_with(token, fields)
+    }
+
+    /// An older Claude login whose account file has an email, with or without the account id.
+    pub fn claude_email(token: &str, email: &str, account: Option<&str>) -> Self {
+        let id = account.map_or(String::new(), |uuid| format!(r#","accountUuid":"{uuid}""#));
+        Self::claude_with(token, Some(format!(r#""emailAddress":"{email}"{id}"#)))
+    }
+
+    fn claude_with(token: &str, account: Option<String>) -> Self {
         let credentials = format!(
             r#"{{"claudeAiOauth":{{"accessToken":"a-{token}","refreshToken":"{token}"}}}}"#
         );
-        let account_file = account.map(|uuid| {
-            format!(r#"{{"projects":{{}},"oauthAccount":{{"accountUuid":"{uuid}"}}}}"#)
-        });
+        let account_file =
+            account.map(|fields| format!(r#"{{"projects":{{}},"oauthAccount":{{{fields}}}}}"#));
         Self {
             account_file,
             ..Self::new("claude", credentials)

@@ -219,9 +219,12 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
     mk_private_dir(&existing);
     let orig = br#"{"claudeAiOauth":{"accessToken":"original-untouched"}}"#;
     fs::write(existing.join(".credentials.json"), orig).unwrap();
+    let other_src = src.path().join(".claude-other");
+    let other = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-other"}}"#;
+    seed_file(&other_src, ".credentials.json", other);
     let req = add_req(
         local_src("preexisting", "claude", "pre-up", Some(canon(&existing))),
-        Some(canon(&c_src)),
+        Some(canon(&other_src)),
     );
     let receipt = daemon.submit(&owner(), req).await.expect("rejected");
     assert_rejected(&receipt, v1::IssueCode::InvalidArgument);

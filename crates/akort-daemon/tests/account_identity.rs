@@ -6,6 +6,7 @@ mod common;
 #[path = "account_identity/host.rs"]
 mod host;
 
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use akort_daemon::routing::accounts::{self, LocalLoginOutcome};
@@ -185,12 +186,76 @@ async fn a_refused_import_keeps_a_folder_it_did_not_create() {
 }
 
 #[tokio::test]
+async fn one_login_is_found_by_any_key_it_shares() {
+    let cases = [
+        (
+            Login::claude("same", Some(UUID_A)),
+            "claude-acct:",
+            Login::claude("same", None),
+        ),
+        (
+            Login::claude_email("t1", "me@x.test", None),
+            "claude-email:",
+            Login::claude_email("t2", "Me@x.test", Some(UUID_A)),
+        ),
+    ];
+    for via in Via::BOTH {
+        for (first, stored_as, again) in &cases {
+            let mut host = Host::new("identity-any-key").await;
+            assert_accepted(&host.connect(via, "Work", first).await);
+            let key = host.identity_of("claude", "Work").await;
+            assert!(key.starts_with(stored_as), "{via:?} {stored_as}");
+            let (rows, disk) = (host.rows().await, host.account_files());
+            let refused = host.connect(via, "Private", again).await;
+            assert_blocked_by(&refused, &source_id("claude", "Work"));
+            assert_eq!(host.rows().await, rows);
+            assert_eq!(host.account_files(), disk);
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_people_in_one_codex_workspace_are_two_accounts() {
+    for via in Via::BOTH {
+        let mut host = Host::new("identity-workspace").await;
+        for (name, email) in [("Work", "me@x.test"), ("Private", "you@x.test")] {
+            let added = host
+                .connect(via, name, &Login::codex(name, email, "ws-1"))
+                .await;
+            assert_eq!(phase(&added), ReceiptPhase::Completed, "{via:?} {added:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_home_is_compared_by_its_stored_identity_and_blocks_no_one() {
+    for via in Via::BOTH {
+        let mut host = Host::new("identity-unreadable").await;
+        let work = Login::claude("t1", Some(UUID_A));
+        assert_accepted(&host.connect(via, "Work", &work).await);
+        let home = host.home("claude", "Work");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let again = Login::claude("t2", Some(UUID_A));
+        let refused = host.connect(via, "Private", &again).await;
+        let added = host
+            .connect(via, "Private", &Login::other_person("claude"))
+            .await;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_blocked_by(&refused, &source_id("claude", "Work"));
+        assert_eq!(phase(&added), ReceiptPhase::Completed, "{via:?} {added:?}");
+    }
+}
+
+#[tokio::test]
 async fn two_imports_of_one_login_at_once_add_one_account() {
     let host = Host::new("identity-race").await;
-    let login = Login::claude("same", None);
+    let (by_token, by_account) = (
+        Login::claude("same", None),
+        Login::claude("same", Some(UUID_A)),
+    );
     let (one, two) = tokio::join!(
-        host.import("One", &login, "local:claude:one"),
-        host.import("Two", &login, "local:claude:two")
+        host.import("One", &by_token, "local:claude:one"),
+        host.import("Two", &by_account, "local:claude:two")
     );
     let phases = [phase(&one), phase(&two)];
     assert!(phases.contains(&ReceiptPhase::Completed), "{phases:?}");
