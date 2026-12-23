@@ -44,6 +44,7 @@ pub use update_policy::{
     UpdatePolicyEdit, UpdatePolicyPatch, build_updated_policy, trigger_update_policy_edit,
     update_policy_edit,
 };
+pub(in crate::views) use update_summary::WAITING_FOR_AGENTS;
 pub use update_summary::{UpdateBannerSummary, update_banner_summary};
 
 use std::collections::HashSet;

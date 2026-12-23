@@ -1,7 +1,7 @@
 //! One provider: its accounts, the agents on them, the sign-in order and what it supports.
 
 use super::*;
-use crate::session::SettingsAnchor;
+use crate::session::{CaptureSettings, SettingsAnchor};
 use crate::views::settings::page::{content_width, first_time};
 use crate::views::settings::parts::{anchor_target, disclosure_row, open_at_anchor, page_title};
 use crate::views::settings::widgets::section;
@@ -121,7 +121,10 @@ fn follow_anchor(
             .iter()
             .find(|a| a.answers_to(id))
             .map(|a| a.row.id.clone()),
-        _ => None,
+        _ => match &session.capture_settings_state {
+            Some(CaptureSettings::AccountActions(id)) => Some(id.clone()),
+            _ => None,
+        },
     };
     if session.settings_anchor == Some(AGENTS) {
         st.pools_sub_tab = PoolsSubTab::PinnedSubagents;

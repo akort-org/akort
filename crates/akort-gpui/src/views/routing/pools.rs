@@ -30,7 +30,7 @@ impl PoolAccount<'_> {
             .iter()
             .filter(|source| !account_rows::is_stand_in(source))
             .find_map(|source| source.home_path.as_deref().filter(|path| !path.is_empty()))
-            .map(crate::views::import_wizard::shorten_home_path)
+            .map(add_account::shorten_host_home)
     }
 }
 

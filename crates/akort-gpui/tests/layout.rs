@@ -563,7 +563,7 @@ fn footer_update_pill_reflects_live_phases_and_navigates_to_updates_settings(
         footer_update_pill(Some(&make_status(v1::UpdatePhase::Draining)))
             .expect("draining pill")
             .label,
-        "Draining for update"
+        "Waiting for agents"
     );
     assert_eq!(
         footer_update_pill(Some(&make_status(v1::UpdatePhase::Applying)))

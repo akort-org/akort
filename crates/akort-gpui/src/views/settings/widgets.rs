@@ -1,8 +1,9 @@
 //! Cards, rows, switches and disclosures shared by every Settings section.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, Focusable as _,
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::SettingsUiState;
@@ -175,10 +176,25 @@ pub(in crate::views) fn switch_locked(
         )))
 }
 
-pub(in crate::views) fn input_frame(input: Entity<TextInput>) -> Div {
-    components::input_shell()
-        .w_full()
-        .child(div().flex_1().min_w_0().child(input))
+/// A framed input as wide as its place; a click anywhere in the frame focuses it.
+#[derive(IntoElement)]
+pub(in crate::views) struct InputFrame(Entity<TextInput>);
+
+pub(in crate::views) fn input_frame(input: Entity<TextInput>) -> InputFrame {
+    InputFrame(input)
+}
+
+impl RenderOnce for InputFrame {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = self.0.focus_handle(cx);
+        components::input_shell()
+            .id(("input-frame", self.0.entity_id()))
+            .track_focus(&focus)
+            .w_full()
+            .cursor_text()
+            .child(div().flex_1().min_w_0().child(self.0))
+            .on_click(move |_, window, cx| window.focus(&focus, cx))
+    }
 }
 
 pub(in crate::views) fn field(
