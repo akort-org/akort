@@ -7,8 +7,8 @@ use akort_client::shadow::atlas::ENV_LOCAL;
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, EntityId, FontWeight, Global,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, div, px,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use parking_lot::Mutex;
 
@@ -19,7 +19,7 @@ use crate::session::{
     RemoteConnectMode, RoutingTab, SettingsTab, classify_receipt, resolve_agent_route_view,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme::{self, Token};
+use crate::theme::{self, ThemeId, Token};
 use crate::v1;
 use crate::views::shortcuts;
 
@@ -1234,6 +1234,19 @@ fn render_general_tab(
                 ),
         );
 
+    let appearance_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(components::section_label("APPEARANCE"))
+        .child(
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap(px(10.0))
+                .children(ThemeId::ALL.map(|id| theme_card(id, bump, cx))),
+        );
+
     let accessibility_section = div()
         .flex()
         .flex_col()
@@ -1250,7 +1263,7 @@ fn render_general_tab(
                 .overflow_hidden()
                 .child(info_row(
                     "Reduced motion",
-                    "Calm OLED surfaces · no decorative loops",
+                    "Calm surfaces · no decorative loops",
                     bump,
                 ))
                 .child(components::hairline_h())
@@ -1381,6 +1394,7 @@ fn render_general_tab(
         .flex()
         .flex_col()
         .gap(px(20.0))
+        .child(appearance_section)
         .child(workspace_prefs)
         .child(accessibility_section)
         .child(connection_section)
@@ -3225,6 +3239,81 @@ fn render_keyboard_tab(bump: f32) -> Div {
                 .child(components::section_label("WORKSPACE & NAVIGATION"))
                 .child(build_card(navigation_shortcut_rows())),
         )
+}
+
+/// A selectable theme with a miniature of its own surfaces, whichever theme is active.
+fn theme_card(id: ThemeId, bump: f32, cx: &mut Context<DesktopSession>) -> Stateful<Div> {
+    let selected = theme::active() == id;
+    let colors = id.palette();
+    let bar = |width: f32, color: u32| {
+        div()
+            .w(px(width))
+            .h(px(4.0))
+            .rounded_full()
+            .bg(Token(color))
+    };
+    let preview = div()
+        .flex()
+        .flex_row()
+        .h(px(56.0))
+        .rounded(px(6.0))
+        .overflow_hidden()
+        .bg(Token(colors.bg))
+        .border_1()
+        .border_color(Token(colors.card_edge))
+        .child(div().w(px(30.0)).h_full().bg(Token(colors.nav)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .justify_center()
+                .gap(px(5.0))
+                .m(px(6.0))
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .bg(Token(colors.panel))
+                .child(bar(56.0, theme::BODY.hex()))
+                .child(bar(78.0, colors.surface_active))
+                .child(bar(30.0, colors.primary)),
+        );
+
+    div()
+        .id(SharedString::from(format!("settings-theme-{}", id.key())))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .min_w_0()
+        .p(px(8.0))
+        .rounded(px(10.0))
+        .bg(theme::PANEL)
+        .border_2()
+        .border_color(if selected {
+            theme::ACCENT
+        } else {
+            theme::CARD_EDGE
+        })
+        .when(!selected, |card| {
+            card.hover(|s| s.border_color(theme::HOVER_EDGE))
+        })
+        .cursor_pointer()
+        .child(preview)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::title(theme::size::CHROME + bump, id.label()))
+                .when(selected, |row| {
+                    row.child(components::icon("check", 12.0, theme::ACCENT))
+                }),
+        )
+        .child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            id.description(),
+        ))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.set_theme(id, cx)))
 }
 
 fn info_row(label: &'static str, value: impl Into<SharedString>, bump: f32) -> Div {

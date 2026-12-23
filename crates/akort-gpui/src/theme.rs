@@ -1,22 +1,57 @@
-//! Semantic OLED tokens, typography and the seven agent-state signals from `04-frontend-gpui.md`.
+//! Semantic tokens, selectable dark themes, typography and the seven agent-state signals from `04-frontend-gpui.md`.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{App, Background, Fill, Hsla, Pixels, Rgba, px, rgb};
 
 use crate::v1;
+
+mod palette;
+
+use palette::Slot;
+pub use palette::{Palette, ThemeId};
+
+static ACTIVE: AtomicU8 = AtomicU8::new(ThemeId::Oled as u8);
+
+/// Marks a token that resolves through the active palette; literal sRGB never uses the high byte.
+const THEMED: u32 = 1 << 31;
+
+/// The theme every window currently paints with.
+pub fn active() -> ThemeId {
+    ThemeId::ALL[usize::from(ACTIVE.load(Ordering::Relaxed))]
+}
+
+/// Swaps the process-wide palette. Callers must refresh open windows.
+pub fn set_active(theme: ThemeId) {
+    ACTIVE.store(theme as u8, Ordering::Relaxed);
+}
 
 /// An opaque sRGB token; converts into every GPUI paint type so views write `.bg(theme::PANEL)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Token(pub u32);
 
 impl Token {
-    pub const fn hex(self) -> u32 {
-        self.0
+    const fn themed(slot: Slot) -> Self {
+        Self(THEMED | slot as u32)
+    }
+
+    /// The sRGB value under the active theme.
+    pub fn hex(self) -> u32 {
+        self.hex_in(active())
+    }
+
+    /// The sRGB value under `theme`, independent of the active one.
+    pub fn hex_in(self, theme: ThemeId) -> u32 {
+        if self.0 & THEMED == 0 {
+            self.0
+        } else {
+            theme.palette().get(Slot::ALL[(self.0 & !THEMED) as usize])
+        }
     }
 
     pub fn rgba(self) -> Rgba {
-        rgb(self.0)
+        rgb(self.hex())
     }
 
     pub fn hsla(self) -> Hsla {
@@ -55,30 +90,30 @@ impl From<Token> for Background {
 }
 
 // Seven exhaustive elevations, L0..L6.
-pub const BG: Token = Token(0x000000);
-pub const NAV: Token = Token(0x0A0A0B);
-pub const PANEL: Token = Token(0x121214);
+pub const BG: Token = Token::themed(Slot::Bg);
+pub const NAV: Token = Token::themed(Slot::Nav);
+pub const PANEL: Token = Token::themed(Slot::Panel);
 pub const COMPOSER: Token = PANEL;
-pub const RAISED: Token = Token(0x18181B);
-pub const TRAY: Token = Token(0x1C1D21);
-pub const MENU: Token = Token(0x1F2024);
-pub const PALETTE: Token = Token(0x232428);
-pub const SURFACE_ACTIVE: Token = Token(0x28292F);
+pub const RAISED: Token = Token::themed(Slot::Raised);
+pub const TRAY: Token = Token::themed(Slot::Tray);
+pub const MENU: Token = Token::themed(Slot::Menu);
+pub const PALETTE: Token = Token::themed(Slot::Palette);
+pub const SURFACE_ACTIVE: Token = Token::themed(Slot::SurfaceActive);
 pub const ELEVATIONS: [Token; 7] = [BG, NAV, PANEL, RAISED, TRAY, MENU, PALETTE];
-pub const TILE: Token = Token(0x161619);
-pub const DOTS: Token = Token(0x0D0D0F);
+pub const TILE: Token = Token::themed(Slot::Tile);
+pub const DOTS: Token = Token::themed(Slot::Dots);
 
-pub const HAIRLINE: Token = Token(0x19191A);
-pub const LINE: Token = Token(0x262629);
-pub const CARD_EDGE: Token = Token(0x2A2A2C);
-pub const HOVER_EDGE: Token = Token(0x3D3D3F);
-pub const TRACK: Token = Token(0x2A2A2C);
-pub const EDGE: Token = Token(0x45454F);
-pub const INPUT_EDGE: Token = Token(0x666770);
-pub const EDGE_IDLE: Token = Token(0x747682);
-pub const PATH: Token = Token(0x7A7B8A);
-pub const LIP: Token = Token(0x36373B);
-pub const HIGHLIGHT: Token = Token(0x303136);
+pub const HAIRLINE: Token = Token::themed(Slot::Hairline);
+pub const LINE: Token = Token::themed(Slot::Line);
+pub const CARD_EDGE: Token = Token::themed(Slot::CardEdge);
+pub const HOVER_EDGE: Token = Token::themed(Slot::HoverEdge);
+pub const TRACK: Token = Token::themed(Slot::Track);
+pub const EDGE: Token = Token::themed(Slot::Edge);
+pub const INPUT_EDGE: Token = Token::themed(Slot::InputEdge);
+pub const EDGE_IDLE: Token = Token::themed(Slot::EdgeIdle);
+pub const PATH: Token = Token::themed(Slot::Path);
+pub const LIP: Token = Token::themed(Slot::Lip);
+pub const HIGHLIGHT: Token = Token::themed(Slot::Highlight);
 
 pub const INK: Token = Token(0xF4F4F5);
 pub const BODY: Token = Token(0xD4D4DC);
@@ -86,11 +121,11 @@ pub const MUTED: Token = Token(0xA1A1AA);
 pub const TERTIARY: Token = Token(0x8E8E98);
 pub const DISABLED: Token = Token(0x71717A);
 
-pub const PRIMARY: Token = Token(0x3064E8);
+pub const PRIMARY: Token = Token::themed(Slot::Primary);
 pub const ON_PRIMARY: Token = Token(0xFFFFFF);
-pub const ACCENT: Token = Token(0xAD8DFD);
-pub const FOCUS: Token = Token(0xA689F1);
-pub const TINT: Token = Token(0x222F4A);
+pub const ACCENT: Token = Token::themed(Slot::Accent);
+pub const FOCUS: Token = Token::themed(Slot::Focus);
+pub const TINT: Token = Token::themed(Slot::Tint);
 pub const DANGER: Token = Token(0xF89CA8);
 pub const BRAND: Token = Token(0xE5A93B);
 pub const RECONNECT: Token = Token(0xF0A85B);
@@ -337,11 +372,64 @@ mod tests {
 
     #[test]
     fn elevations_are_strictly_brighter() {
-        let luma = |t: Token| {
-            let [_, r, g, b] = t.hex().to_be_bytes();
-            u32::from(r) + u32::from(g) + u32::from(b)
+        for theme in ThemeId::ALL {
+            let luma = |t: Token| {
+                let [_, r, g, b] = t.hex_in(theme).to_be_bytes();
+                u32::from(r) + u32::from(g) + u32::from(b)
+            };
+            assert!(
+                ELEVATIONS.windows(2).all(|w| luma(w[0]) < luma(w[1])),
+                "{theme:?}"
+            );
+        }
+    }
+
+    fn contrast(a: Token, b: Token, theme: ThemeId) -> f32 {
+        let luminance = |t: Token| {
+            let [_, r, g, b] = t.hex_in(theme).to_be_bytes();
+            let linear = |c: u8| {
+                let c = f32::from(c) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
         };
-        assert!(ELEVATIONS.windows(2).all(|w| luma(w[0]) < luma(w[1])));
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_theme_keeps_text_and_controls_legible() {
+        for theme in ThemeId::ALL {
+            for surface in ELEVATIONS {
+                for text in [INK, BODY, MUTED] {
+                    assert!(contrast(text, surface, theme) >= 4.5, "{theme:?} text");
+                }
+                assert!(contrast(FOCUS, surface, theme) >= 3.0, "{theme:?} focus");
+            }
+            for surface in [BG, NAV, PANEL, RAISED] {
+                assert!(
+                    contrast(TERTIARY, surface, theme) >= 4.5,
+                    "{theme:?} tertiary"
+                );
+                assert!(contrast(EDGE_IDLE, surface, theme) >= 3.0, "{theme:?} edge");
+            }
+            assert!(
+                contrast(ON_PRIMARY, PRIMARY, theme) >= 4.5,
+                "{theme:?} primary"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_keys_round_trip() {
+        for theme in ThemeId::ALL {
+            assert_eq!(ThemeId::from_key(theme.key()), Some(theme));
+        }
+        assert_eq!(ThemeId::from_key("unknown"), None);
     }
 
     #[test]

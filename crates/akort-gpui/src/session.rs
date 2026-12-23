@@ -887,6 +887,15 @@ impl DesktopSession {
         self.set_settings_open(!self.settings_open, cx);
     }
 
+    /// Applies `theme` to every open window; the desktop binary persists it by observing the session.
+    pub fn set_theme(&mut self, theme: crate::theme::ThemeId, cx: &mut Context<Self>) {
+        if crate::theme::active() != theme {
+            crate::theme::set_active(theme);
+            cx.refresh_windows();
+            cx.notify();
+        }
+    }
+
     pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.settings_tab != tab {
             self.settings_tab = tab;
