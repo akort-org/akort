@@ -298,6 +298,7 @@ fn open_sign_ins_come_last_and_finished_ones_join_their_provider() {
             },
             RowState::SignInFailed {
                 reason: "No.".to_owned(),
+                at_name: false,
             },
         ),
         (

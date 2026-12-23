@@ -11,11 +11,11 @@ use crate::theme;
 
 use super::super::chrome::{BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED};
 use super::actions::sign_in;
-use super::list::{ButtonLook, provider_mark, small_button};
+use super::parts::{ButtonLook, provider_mark, small_button};
 use super::provider::Provider;
 use super::state::check_again;
 
-const FEATURED: [Provider; 2] = [Provider::Claude, Provider::Codex];
+pub(super) const FEATURED: [Provider; 2] = [Provider::Claude, Provider::Codex];
 
 fn card() -> Div {
     div()
@@ -61,7 +61,7 @@ pub(super) fn render_choices(bump: f32, cx: &mut Context<DesktopSession>) -> Div
                     .flex_row()
                     .items_center()
                     .gap(px(12.0))
-                    .child(provider_mark(provider, bump))
+                    .child(provider_mark(provider, 32.0, bump))
                     .child(two_lines(title, provider.subscription(), bump)),
             )
             .child(

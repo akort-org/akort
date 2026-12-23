@@ -50,6 +50,8 @@ pub(in crate::views::onboarding) struct StepView {
     pub(super) note: Option<String>,
     pub(super) footer: String,
     pub(super) button: MainButton,
+    /// The provider chosen while another account is being added.
+    pub(super) adding: Option<Provider>,
 }
 
 /// What the step knows about its rows' progress besides the rows themselves.
@@ -181,7 +183,12 @@ fn stage_of(rows: &[AccountRow], progress: Progress) -> Stage {
     }
 }
 
-fn headline(stage: Stage, rows: &[AccountRow], progress: Progress) -> (String, String) {
+fn headline(
+    stage: Stage,
+    rows: &[AccountRow],
+    progress: Progress,
+    compact: bool,
+) -> (String, String) {
     let ready = rows
         .iter()
         .filter(|row| matches!(row.state, RowState::Ready { .. }))
@@ -218,9 +225,14 @@ fn headline(stage: Stage, rows: &[AccountRow], progress: Progress) -> (String, S
         Stage::Found => {
             let more = if usable > 0 { " more" } else { "" };
             let title = format!(
-                "Akort found {ready}{more} account{} on this computer",
+                "Akort found {ready}{more} account{}",
                 if ready == 1 { "" } else { "s" }
             );
+            if compact {
+                let subtitle = "Untick any you do not want. Click a name to change it.";
+                return (title, subtitle.to_owned());
+            }
+            let title = format!("{title} on this computer");
             let subtitle = match ready {
                 1 => {
                     "Use it as it is, or rename it first. Akort copies the login and leaves the original alone."
@@ -330,19 +342,21 @@ impl StepView {
         not_copyable: &[Provider],
     ) -> Self {
         let stage = stage_of(&rows, progress);
-        let (title, subtitle) = headline(stage, &rows, progress);
+        let compact = rows.len() >= COMPACT_ROWS;
+        let (title, subtitle) = headline(stage, &rows, progress, compact);
         let note = match stage {
             Stage::Checking | Stage::Copying => None,
             _ => waiting_note(&rows).or_else(|| not_copyable_note(not_copyable, !rows.is_empty())),
         };
         Self {
             stage,
-            compact: rows.len() >= COMPACT_ROWS,
+            compact,
             title,
             subtitle,
             note,
             footer: footer_text(stage, &rows, progress),
             button: main_button(stage, &rows, progress.total),
+            adding: None,
             rows,
         }
     }
@@ -353,6 +367,26 @@ impl StepView {
 
     pub(in crate::views::onboarding) fn usable(&self) -> usize {
         self.rows.iter().filter(|row| row.is_usable()).count()
+    }
+
+    /// Ticked and tickable rows.
+    pub(super) fn selected(&self) -> (usize, usize) {
+        let ready = |row: &&AccountRow| matches!(row.state, RowState::Ready { .. });
+        (self.ticked(), self.rows.iter().filter(ready).count())
+    }
+
+    /// The provider being added and whether there is a login of it that stays as it is.
+    pub(in crate::views::onboarding) fn adding_beside(&self) -> Option<&'static str> {
+        let provider = self.adding?;
+        let has_one = self.rows.iter().any(|row| {
+            row.provider == provider
+                && (row.source != RowSource::SignIn || row.state == RowState::Added)
+        });
+        has_one.then(|| provider.label())
+    }
+
+    pub(in crate::views::onboarding) fn is_adding(&self) -> bool {
+        self.adding.is_some()
     }
 
     /// Nothing here is copied from this computer, only signed in to.

@@ -10,6 +10,7 @@ mod accounts;
 mod agent;
 mod agent_actions;
 mod capture_models;
+mod capture_onboarding;
 mod capture_settings;
 mod chat_ux;
 mod design;
@@ -64,6 +65,7 @@ pub use agent::{
     sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
+pub(crate) use capture_onboarding::OnboardingCapture;
 pub(crate) use capture_settings::CaptureSettings;
 #[cfg(test)]
 pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
@@ -114,6 +116,7 @@ pub struct DesktopSession {
     pub active_details: DetailsSubView,
     pub active_management: Option<ManagementView>,
     pub onboarding_accounts_batch: AccountsBatch,
+    onboarding_capture: Option<OnboardingCapture>,
     pub onboarding_workspaces_batch: OnboardingBatchState,
     onboarding_accounts_batch_seq: u64,
     named_sign_ins: Vec<NamedSignIn>,

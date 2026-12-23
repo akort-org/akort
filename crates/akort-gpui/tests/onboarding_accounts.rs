@@ -1,7 +1,5 @@
 //! Step 01 on screen: what it finds, copies and signs in, and where its button is at every window size.
 
-use std::path::{Path, PathBuf};
-
 use akort_client::v1::IssueCode;
 use akort_gpui::session::OnboardingStep as Step;
 use gpui::{TestAppContext, px};
@@ -10,54 +8,10 @@ use tokio::sync::oneshot;
 #[path = "onboarding_accounts/host.rs"]
 mod host;
 
-use host::{Answer, Setup};
+use host::{Answer, Setup, UUID, home::Home};
 
-const UUID: &str = "0f7d6a52-93d1-4c7b-8e55-1b2c3d4e5f60";
 const CLAUDE: &str = "found-claude";
 const CODEX: &str = "found-codex";
-
-/// A home folder with only what a test puts in it.
-struct Home(PathBuf);
-
-impl Home {
-    fn empty() -> Self {
-        let name = format!("akort-setup-{}", uuid::Uuid::now_v7());
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn with_two_logins() -> Self {
-        let home = Self::empty();
-        home.sign_in_claude();
-        home.put(
-            ".codex/auth.json",
-            r#"{"tokens":{"id_token":"i","access_token":"a","refresh_token":"r"}}"#,
-        );
-        home
-    }
-
-    fn sign_in_claude(&self) {
-        let login = format!(r#"{{"claudeAiOauth":{{"refreshToken":"r","accountUuid":"{UUID}"}}}}"#);
-        self.put(".claude/.credentials.json", &login);
-    }
-
-    fn put(&self, file: &str, body: &str) {
-        let path = self.path().join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn title(text: &str) -> String {
     format!("onboarding-title:{text}")
@@ -339,6 +293,7 @@ fn add_another_opens_inside_the_step_and_keeps_the_choices(cx: &mut TestAppConte
     setup.click("accounts-add");
     assert!(setup.has(title("Add another account")));
     assert!(!setup.has("accounts-continue"));
+    assert!(setup.has("accounts-footer:Your found account is still selected."));
     setup.click("accounts-add-back");
     assert!(setup.has(button("Use 1 account")));
     setup.click("accounts-continue");
@@ -376,14 +331,13 @@ fn the_buttons_stay_in_the_window_and_only_the_list_scrolls(cx: &mut TestAppCont
         let card = window("onboarding-card", &mut setup);
         let button = window("accounts-continue", &mut setup);
         let list = window("accounts-scroll", &mut setup);
-        let heading = window(
-            &title("Akort found 2 more accounts on this computer"),
-            &mut setup,
-        );
+        let heading = window(&title("Akort found 2 more accounts"), &mut setup);
         assert!(heading.bottom() <= list.top() && list.bottom() <= button.top());
         assert!(list.size.height >= px(200.0), "{w}x{h}");
-        let rows = setup.bounds("accounts-list-compact");
-        assert!(rows.size.height > list.size.height, "it needs scrolling");
+        let card_of_list = window("accounts-list-compact", &mut setup);
+        assert!(card_of_list.top() < list.top() && list.bottom() <= card_of_list.bottom());
+        let last = setup.bounds(format!("accounts-row-{CODEX}"));
+        assert!(last.bottom() > list.bottom(), "it needs scrolling");
 
         let narrow = w <= 760.0;
         assert_eq!(setup.has("onboarding-rail"), !narrow);

@@ -23,7 +23,7 @@ pub(crate) fn capture_open_sign_in(
         }
     };
     add_source::prefill_account_name(session.entity_id, name);
-    session.capture_open_named_sign_in(provider, account);
+    session.capture_named_sign_in(provider, account, NamedSignInPhase::Open);
 }
 
 /// Starts the sign-in for the provider and name on screen, unless it is already starting.
@@ -83,6 +83,14 @@ fn refusal_notice(message: String, bump: f32) -> Div {
     notice(Tone::Danger, message, bump).debug_selector(move || selector)
 }
 
+/// The refusal with what this page offers instead.
+fn refusal_text(at: RefusedAt, message: &str) -> String {
+    match at {
+        RefusedAt::Machine => format!("{message} Use one of the other ways below."),
+        RefusedAt::Name | RefusedAt::SignIn => message.to_owned(),
+    }
+}
+
 /// `blocked` says what is still missing before a sign-in can start.
 pub(super) fn render_sign_in(
     session: &DesktopSession,
@@ -117,8 +125,9 @@ pub(super) fn render_sign_in(
             NamedSignInPhase::Starting if sign_in.has_earlier_window() => {
                 return render_started(sign_in, title, true, None, bump, cx);
             }
-            NamedSignInPhase::Refused { message, .. } if sign_in.has_earlier_window() => {
-                return render_started(sign_in, title, false, Some(message.clone()), bump, cx);
+            NamedSignInPhase::Refused { at, message } if sign_in.has_earlier_window() => {
+                let refusal = refusal_text(*at, message);
+                return render_started(sign_in, title, false, Some(refusal), bump, cx);
             }
             NamedSignInPhase::Starting | NamedSignInPhase::Refused { .. } => {}
         }
@@ -152,9 +161,9 @@ pub(super) fn render_sign_in(
     };
     let refused = match phase {
         Some(NamedSignInPhase::Refused {
-            at: RefusedAt::SignIn,
+            at: at @ (RefusedAt::SignIn | RefusedAt::Machine),
             message,
-        }) => Some(message),
+        }) => Some(refusal_text(at, &message)),
         _ => None,
     };
     col()

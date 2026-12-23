@@ -3,7 +3,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, canvas, div, px,
 };
 
 use crate::components;
@@ -13,11 +13,12 @@ use crate::theme;
 use super::super::chrome::{TEXT_MUTED, TEXT_TERTIARY, footer_bar, primary_cta_btn, quiet_cta_btn};
 use super::super::shell::{StepContent, step_head};
 use super::actions::{copy_ticked, open_next_step};
-use super::add_page::render_add_page;
+use super::add_form::render_add_form;
+use super::compact::render_compact;
 use super::copy::{ButtonAction, ButtonKind, Stage, StepView};
 use super::empty::{render_choices, render_terminal_card};
 use super::list::{render_accounts, render_placeholders};
-use super::state::{StepPage, step};
+use super::state::step;
 
 fn note_line(note: &str, bump: f32) -> Div {
     let selector = format!("accounts-note:{note}");
@@ -25,6 +26,7 @@ fn note_line(note: &str, bump: f32) -> Div {
         .debug_selector(move || selector)
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(8.0))
         .px(px(4.0))
@@ -79,14 +81,35 @@ fn render_foot(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> 
     footer_bar(left, main_button(view, bump, cx))
 }
 
+/// Gives the keyboard to what asked for it, which needs the window.
+fn focus_requests() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_, _, window, cx| {
+            if let Some(focus) = step(cx).focus_next.take() {
+                window.defer(cx, move |window, cx| window.focus(&focus, cx));
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 pub(in crate::views::onboarding) fn render_step_accounts(
+    session: &DesktopSession,
     view: &StepView,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> StepContent {
-    if step(cx).page == StepPage::AddAccount {
-        return render_add_page(bump, cx);
+    if view.is_adding() {
+        let mut content = render_add_form(session, view, bump, cx);
+        content.head = content.head.child(focus_requests());
+        return content;
     }
+    let accounts = |cx: &mut Context<DesktopSession>| match view.compact {
+        true => render_compact(view, bump, cx),
+        false => render_accounts(view, bump, cx),
+    };
     let body = div().flex().flex_col().gap(px(20.0));
     let body = match view.stage {
         Stage::Checking => body.child(render_placeholders()),
@@ -94,16 +117,20 @@ pub(in crate::views::onboarding) fn render_step_accounts(
             .child(render_choices(bump, cx))
             .child(render_terminal_card(bump, cx)),
         Stage::SigningIn => body
-            .child(render_accounts(view, bump, cx))
-            .child(render_terminal_card(bump, cx)),
+            .child(accounts(cx))
+            .child(render_terminal_card(bump, cx).flex_none()),
         Stage::Copying | Stage::Failed | Stage::Found | Stage::Returning => {
-            body.child(render_accounts(view, bump, cx))
+            body.child(accounts(cx))
         }
     };
+    let own_scroll = view.compact && view.stage != Stage::Checking;
     StepContent {
-        head: step_head(&view.title, &view.subtitle, bump),
-        body: body.children(view.note.as_deref().map(|note| note_line(note, bump))),
+        head: step_head(&view.title, &view.subtitle, bump).child(focus_requests()),
+        body: body
+            .children(view.note.as_deref().map(|note| note_line(note, bump)))
+            // The long list ends as far above the footer as the design draws it.
+            .when(own_scroll, |el| el.pb(px(20.0))),
         foot: render_foot(view, bump, cx),
-        scroll_id: "accounts-scroll",
+        scroll_id: (!own_scroll).then_some("accounts-scroll"),
     }
 }

@@ -1,6 +1,6 @@
-use super::super::list::row_text;
 use super::super::model::tests::{accounts as saved, added, batch, found_two, sign_in};
 use super::super::model::{AccountName, FoundLogin, SignIn, account_rows};
+use super::super::parts::row_text;
 use super::*;
 use crate::session::{AccountCopyState, AccountsBatch, NamedSignInPhase};
 

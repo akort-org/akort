@@ -93,7 +93,13 @@ pub(in crate::views) fn render_add_account(
         .children(render_footer(snapshot, bump, cx))
 }
 
-fn step(number: &'static str, title: &'static str, body: Div, bump: f32) -> Div {
+/// One numbered step of adding an account.
+pub(in crate::views) fn step(
+    number: &'static str,
+    title: &'static str,
+    body: Div,
+    bump: f32,
+) -> Div {
     let badge = div()
         .flex()
         .flex_none()
@@ -120,6 +126,52 @@ fn step(number: &'static str, title: &'static str, body: Div, bump: f32) -> Div 
             )
             .child(body),
     )
+}
+
+/// The card that picks `provider`; its width and what a click does are the caller's.
+pub(in crate::views) fn provider_card(
+    id: String,
+    provider: &'static str,
+    accounts: usize,
+    active: bool,
+    bump: f32,
+) -> gpui::Stateful<Div> {
+    let selector = id.clone();
+    let title = account_setup::provider_title(provider).unwrap_or(provider);
+    let card = col()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector)
+        .justify_center()
+        .min_h(px(64.0))
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(theme::radius::INPUT))
+        .border_1()
+        .child(
+            row()
+                .gap(px(6.0))
+                .child(
+                    components::title(theme::size::NODE_TITLE + bump, title)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .children(
+                    active.then(|| components::icon("circle-check", 14.0, theme::WAITING_DOT)),
+                ),
+        )
+        .child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            count_text(accounts),
+        ));
+    if active {
+        return card.bg(theme::TINT).border_color(theme::BORDER_PRIMARY);
+    }
+    card.bg(theme::PANEL)
+        .border_color(theme::CARD_EDGE)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
 }
 
 fn count_text(accounts: usize) -> String {
@@ -157,52 +209,31 @@ fn render_cards(
             .map(|row| row.accounts.len())
             .sum();
         let active = binding.is_some_and(|bound| bound.provider == choice.provider);
-        let selector = format!("add-account-provider-{}", choice.provider);
-        let card = col()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector)
+        let id = format!("add-account-provider-{}", choice.provider);
+        let card = provider_card(id, choice.provider, accounts, active, bump)
             .flex_none()
-            .justify_center()
-            .w(px(card_w))
-            .min_h(px(64.0))
-            .gap(px(4.0))
-            .px(px(12.0))
-            .py(px(9.0))
-            .rounded(px(theme::radius::INPUT))
-            .border_1()
-            .child(
-                row()
-                    .gap(px(6.0))
-                    .child(
-                        components::title(
-                            theme::size::NODE_TITLE + bump,
-                            account_setup::provider_title(choice.provider)
-                                .unwrap_or(choice.provider),
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                    )
-                    .children(
-                        active.then(|| components::icon("circle-check", 14.0, theme::WAITING_DOT)),
-                    ),
-            )
-            .child(components::metadata(
-                theme::size::CHROME_SMALL + bump,
-                count_text(accounts),
-            ));
+            .w(px(card_w));
         if active {
-            return card.bg(theme::TINT).border_color(theme::BORDER_PRIMARY);
+            return card;
         }
-        card.bg(theme::PANEL)
-            .border_color(theme::CARD_EDGE)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                accounts::open_add_account(s, Some(choice.provider), cx);
-            }))
+        card.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            accounts::open_add_account(s, Some(choice.provider), cx);
+        }))
     });
     row().flex_wrap().gap(px(CARD_GAP)).children(cards)
+}
+
+pub(in crate::views) fn name_taken_text(provider: &str) -> String {
+    let title = account_setup::provider_title(provider).unwrap_or("This provider");
+    format!("{title} already has an account with this name. Choose another one.")
+}
+
+/// Why no account can be added for `provider` right now.
+pub(in crate::views) fn provider_refusal(
+    snapshot: &StoreSnapshot,
+    provider: &str,
+) -> Option<String> {
+    ProviderBinding::new(snapshot, provider)?.refusal(snapshot)
 }
 
 /// What stands against the typed name, and the id it gives when nothing does.
@@ -240,10 +271,7 @@ impl NameCheck {
                 _ => None,
             };
             if id_taken(&session.snapshot, id) {
-                let title = account_setup::provider_title(provider).unwrap_or(provider);
-                return Some(format!(
-                    "{title} already has an account with this name. Choose another one."
-                ));
+                return Some(name_taken_text(provider));
             }
             refused
         });
@@ -257,7 +285,7 @@ impl NameCheck {
 }
 
 /// The host's path with its user's home as `~`; the host may be another machine than this one.
-pub(super) fn shorten_host_home(path: &str) -> String {
+pub(in crate::views) fn shorten_host_home(path: &str) -> String {
     let short = crate::views::import_wizard::shorten_home_path(path);
     if short != path {
         return short;

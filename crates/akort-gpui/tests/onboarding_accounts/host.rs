@@ -21,6 +21,12 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
+#[path = "home.rs"]
+pub mod home;
+
+/// The account behind the made-up Claude login.
+pub const UUID: &str = "0f7d6a52-93d1-4c7b-8e55-1b2c3d4e5f60";
+
 /// The host's answer to the next copy or sign-in; without one, the in-memory host answers itself.
 pub enum Answer {
     Accept,

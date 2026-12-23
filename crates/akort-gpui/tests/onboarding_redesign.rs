@@ -411,3 +411,49 @@ fn copy_has_no_banned_terms() {
         }
     }
 }
+
+#[gpui::test]
+fn every_capture_of_step_01_shows_its_own_state_and_leaves_nothing_behind(cx: &mut TestAppContext) {
+    let (_, _, _, sess, mut vcx) = build_shadow_root(cx);
+    vcx.simulate_resize(size(px(1512.0), px(960.0)));
+    let found = "onboarding-title:Akort found 2 accounts on this computer";
+    let mut card = None;
+    for (state, shown) in [
+        (
+            "-checking",
+            "onboarding-title:Looking for accounts on this computer",
+        ),
+        ("-copying", "accounts-footer:1 of 2 done"),
+        (
+            "-failed",
+            "onboarding-title:Claude was added. Codex was not",
+        ),
+        ("-none", "onboarding-title:Connect your first account"),
+        ("-add", "onboarding-title:Add another account"),
+        (
+            "-signing-in",
+            "accounts-detail-sign-in-codex-client-work:Finish signing in in your browser.",
+        ),
+        ("-returning", "onboarding-title:Your accounts are ready"),
+        ("-many", "accounts-selected:9 of 10 selected"),
+        (
+            "-duplicate",
+            "accounts-detail-sign-in-codex-client-work:Already connected as Personal. Sign in with a different account.",
+        ),
+        ("", found),
+    ] {
+        sess.update(&mut vcx, |s, cx| {
+            s.apply_initial_view(&format!("w2-onboarding-connect{state}"))
+                .unwrap();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds(shown).is_some(), "{state}: {shown}");
+        let now = vcx.debug_bounds("onboarding-card");
+        assert_eq!(now, *card.get_or_insert(now), "{state}");
+    }
+    sess.read_with(&vcx, |s, _| {
+        assert!(s.named_sign_ins().is_empty());
+        assert!(s.onboarding_accounts_batch.copies.is_empty());
+    });
+}

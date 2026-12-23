@@ -101,6 +101,7 @@ impl DesktopSession {
             active_details: DetailsSubView::Resources,
             active_management: None,
             onboarding_accounts_batch: AccountsBatch::default(),
+            onboarding_capture: None,
             onboarding_workspaces_batch: OnboardingBatchState::default(),
             onboarding_accounts_batch_seq: 0,
             named_sign_ins: Vec::new(),

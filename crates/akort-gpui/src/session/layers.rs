@@ -70,7 +70,11 @@ impl DesktopSession {
             DismissTarget::SidebarDrawer => self.set_drawer_open(false, cx),
             DismissTarget::SettingsMenu => self.settings_menu = None,
             DismissTarget::Settings => self.close_settings(cx),
-            DismissTarget::ManagementView => self.open_management(None, cx),
+            DismissTarget::ManagementView => {
+                if !crate::views::onboarding::dismiss_inside_step(self, cx) {
+                    self.open_management(None, cx);
+                }
+            }
             DismissTarget::InlineAgent => self.back_to_tree(cx),
             DismissTarget::FocusedSubtree => self.tree_focused_subtree = None,
             DismissTarget::SelectedAgent => self.select_agent(None, cx),

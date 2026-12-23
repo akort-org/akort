@@ -3,12 +3,15 @@
 use akort_client::v1;
 use akort_proto::account_name::NamedAccount;
 use akort_proto::upstream_identity::IdentityStrength;
-use gpui::Context;
+use gpui::{Context, Focusable as _};
 
 use crate::session::{AccountCopyRequest, DesktopSession, ManagementView, OnboardingStep};
 
-use super::model::{FoundLogin, default_name};
+use super::add_form::{self, AddForm};
+use super::copy::StepView;
+use super::model::{FoundLogin, RowState, SIGN_IN_ROW, default_name};
 use super::provider::Provider;
+use super::rename;
 use super::state::{StepPage, found_mut, sign_ins, step, step_view};
 
 const NEXT: OnboardingStep = OnboardingStep::Project;
@@ -17,8 +20,80 @@ pub(super) fn open_next_step(session: &mut DesktopSession, cx: &mut Context<Desk
     session.open_management(Some(ManagementView::Onboarding(NEXT)), cx);
 }
 
-pub(super) fn show_page(page: StepPage, cx: &mut Context<DesktopSession>) {
-    step(cx).page = page;
+pub(super) fn show_list(cx: &mut Context<DesktopSession>) {
+    step(cx).page = StepPage::List;
+    cx.notify();
+}
+
+/// Takes Esc for what is open inside the step.
+pub(crate) fn dismiss_inside_step(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> bool {
+    let here = Some(ManagementView::Onboarding(OnboardingStep::Connect));
+    if session.active_management != here {
+        return false;
+    }
+    if step(cx).page == StepPage::AddAccount {
+        show_list(cx);
+        return true;
+    }
+    rename::dismiss(cx)
+}
+
+pub(super) fn open_add_form(cx: &mut Context<DesktopSession>) {
+    show_form(AddForm::default(), cx);
+}
+
+fn show_form(form: AddForm, cx: &mut Context<DesktopSession>) {
+    let step = step(cx);
+    step.form = form;
+    step.page = StepPage::AddAccount;
+    focus_form_name(cx);
+    cx.notify();
+}
+
+pub(super) fn focus_form_name(cx: &mut Context<DesktopSession>) {
+    let focus = add_form::name_input(0.0, cx).focus_handle(cx);
+    step(cx).focus_next = Some(focus);
+}
+
+/// Opens the form again for a sign-in whose name the host did not take.
+pub(super) fn change_refused_name(
+    session: &mut DesktopSession,
+    row_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    let account_id = row_id.strip_prefix(SIGN_IN_ROW).unwrap_or(row_id);
+    let sign_ins = sign_ins(session);
+    let Some(refused) = sign_ins.iter().find(|s| s.account_id == account_id) else {
+        return;
+    };
+    let form = AddForm {
+        provider: refused.provider,
+        name: refused.name.clone(),
+        replaces: Some((refused.provider, refused.account_id.clone())),
+    };
+    show_form(form, cx);
+}
+
+/// Ticks every account that can be ticked, or none when all of them are.
+pub(super) fn toggle_all(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    let view = step_view(session, cx);
+    let (ticked, all) = view.selected();
+    set_ticks(&view, ticked < all, cx);
+}
+
+fn set_ticks(view: &StepView, ticked: bool, cx: &mut Context<DesktopSession>) {
+    let ready = |row_id: &str| {
+        let row = view.rows.iter().find(|row| row.id == row_id);
+        row.is_some_and(|row| matches!(row.state, RowState::Ready { .. }))
+    };
+    for row in &mut step(cx).found {
+        if ready(&row.row_id) {
+            row.ticked = ticked;
+        }
+    }
     cx.notify();
 }
 
@@ -30,7 +105,11 @@ pub(super) fn toggle(row_id: &str, cx: &mut Context<DesktopSession>) {
 }
 
 pub(super) fn copy_ticked(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
+    let saved = rename::save(session, cx);
     let view = step_view(session, cx);
+    if !saved && view.rows.iter().any(|row| row.renaming && row.is_ticked()) {
+        return;
+    }
     let ticked = view.rows.iter().filter(|row| row.is_ticked());
     let row_ids: Vec<String> = ticked.map(|row| row.id.clone()).collect();
     copy_rows(session, &row_ids, cx);

@@ -6,7 +6,10 @@ use akort_client::{StoreSnapshot, v1};
 use akort_proto::account_name::{NamedAccount, named_account};
 use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
 
-use crate::session::{AccountCopyFailure, AccountCopyState, AccountsBatch, NamedSignInPhase};
+use crate::session::{
+    AccountCopyFailure, AccountCopyState, AccountsBatch, NamedSignInPhase, RefusedAt,
+};
+use crate::views::routing::add_account::{name_taken_text, shorten_host_home};
 use crate::views::routing::id_taken;
 
 use super::detect::DetectedLogin;
@@ -49,6 +52,8 @@ pub(super) struct FoundLogin {
     pub(super) name: AccountName,
     /// Typed or already sent, so a default no longer replaces it.
     pub(super) keeps_name: bool,
+    /// The name being typed in the compact list, which counts once it is saved.
+    pub(super) draft: Option<AccountName>,
     /// Its copy failed and the user signs in for it instead.
     pub(super) signing_in: bool,
 }
@@ -61,6 +66,7 @@ impl FoundLogin {
             login,
             ticked: true,
             keeps_name: false,
+            draft: None,
             signing_in: false,
         }
     }
@@ -188,6 +194,8 @@ pub(super) enum RowState {
     },
     SignInFailed {
         reason: String,
+        /// The host did not take its name, so it needs another one.
+        at_name: bool,
     },
 }
 
@@ -196,6 +204,9 @@ pub(super) struct AccountRow {
     pub(super) id: String,
     pub(super) provider: Provider,
     pub(super) name: String,
+    /// The folder its login is copied from, as a person writes it.
+    pub(super) folder: Option<String>,
+    pub(super) renaming: bool,
     pub(super) source: RowSource,
     pub(super) state: RowState,
 }
@@ -240,29 +251,26 @@ fn label_of(snapshot: &StoreSnapshot, account_id: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_owned())
 }
 
-fn name_problem(
+/// `others` are the logins that keep their names when two are the same.
+fn name_problem<'a>(
     row: &FoundLogin,
-    earlier: &[FoundLogin],
+    name: &AccountName,
+    others: impl IntoIterator<Item = &'a FoundLogin>,
     sign_ins: &[SignIn],
     snapshot: &StoreSnapshot,
     refused_by_host: bool,
 ) -> Option<String> {
-    let id = match &row.name.named {
+    let id = match &name.named {
         Ok(named) => named.account_id.as_str(),
         Err(reason) => return Some((*reason).to_owned()),
     };
     let taken = refused_by_host
         || id_taken(snapshot, id)
         || sign_ins.iter().any(|s| same_id(Some(&s.account_id), id))
-        || earlier
-            .iter()
+        || others
+            .into_iter()
             .any(|f| f.ticked && same_id(f.name.account_id(), id));
-    taken.then(|| {
-        format!(
-            "{} already has an account with this name. Choose another one.",
-            row.login.provider.label()
-        )
-    })
+    taken.then(|| name_taken_text(row.login.provider.key()))
 }
 
 /// One row per account, in an order that ticking, renaming and copying never change.
@@ -319,10 +327,18 @@ pub(super) fn account_rows(
             }
             (copied, None) => {
                 let refused = matches!(copied, Some(AccountCopyState::Failed(_)));
-                let problem = name_problem(row, &found[..at], sign_ins, snapshot, refused);
+                let problem = match &row.draft {
+                    Some(draft) => {
+                        let others = found.iter().filter(|f| f.row_id != row.row_id);
+                        let refused = refused && draft.text == row.name.text;
+                        name_problem(row, draft, others, sign_ins, snapshot, refused)
+                    }
+                    None => name_problem(row, &row.name, &found[..at], sign_ins, snapshot, refused)
+                        .filter(|_| row.ticked),
+                };
                 RowState::Ready {
                     ticked: row.ticked,
-                    problem: problem.filter(|_| row.ticked),
+                    problem,
                 }
             }
         };
@@ -330,6 +346,8 @@ pub(super) fn account_rows(
             id: row.row_id.clone(),
             provider: row.login.provider,
             name: row.name.text.trim().to_owned(),
+            folder: Some(shorten_host_home(&row.login.folder)),
+            renaming: row.draft.is_some() && matches!(state, RowState::Ready { .. }),
             source: RowSource::ThisComputer,
             state,
         });
@@ -345,16 +363,31 @@ pub(super) fn account_rows(
             NamedSignInPhase::AlreadyConnected { label } => RowState::AlreadyConnected {
                 label: Some(label.clone()),
             },
-            NamedSignInPhase::Refused { message, .. } | NamedSignInPhase::Failed { message } => {
-                RowState::SignInFailed {
-                    reason: message.clone(),
-                }
-            }
+            NamedSignInPhase::Refused {
+                at: RefusedAt::Machine,
+                ..
+            } => RowState::SignInFailed {
+                reason: format!(
+                    "This computer cannot open {}'s sign-in. You can connect it another way in Settings, Accounts.",
+                    sign_in.provider.label()
+                ),
+                at_name: false,
+            },
+            NamedSignInPhase::Refused { at, message } => RowState::SignInFailed {
+                reason: message.clone(),
+                at_name: *at == RefusedAt::Name,
+            },
+            NamedSignInPhase::Failed { message } => RowState::SignInFailed {
+                reason: message.clone(),
+                at_name: false,
+            },
         };
         rows.push(AccountRow {
             id: format!("{SIGN_IN_ROW}{id}"),
             provider: sign_in.provider,
             name: sign_in.name.clone(),
+            folder: None,
+            renaming: false,
             source: RowSource::SignIn,
             state,
         });
@@ -367,6 +400,8 @@ pub(super) fn account_rows(
         id: id.clone(),
         provider: Provider::of(&source.harness_key),
         name: label_of(snapshot, id).unwrap_or_else(|| id.clone()),
+        folder: None,
+        renaming: false,
         source: RowSource::Akort,
         state: RowState::Added,
     }));

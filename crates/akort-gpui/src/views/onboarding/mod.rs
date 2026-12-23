@@ -19,6 +19,7 @@ use crate::session::{DesktopSession, ManagementView, OnboardingStep};
 
 #[cfg(any(test, debug_assertions))]
 pub use accounts::search_accounts_in_for_tests;
+pub(crate) use accounts::{dismiss_inside_step, seed_capture};
 pub use projects_cache::{
     RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
     cached_projects_for_env, cached_projects_snapshot, last_created_project_id,
@@ -84,7 +85,7 @@ pub fn render_onboarding(
     let geometry = onboarding_stage_geometry(layout);
     let accounts = accounts::step_view(session, cx);
     let content = match step {
-        OnboardingStep::Connect => accounts::render_step_accounts(&accounts, bump, cx),
+        OnboardingStep::Connect => accounts::render_step_accounts(session, &accounts, bump, cx),
         OnboardingStep::Project => {
             step_workspaces::render_step_workspaces(session, layout, geometry, bump, cx)
         }

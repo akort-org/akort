@@ -65,12 +65,13 @@ impl OnboardingStageGeometry {
     }
 }
 
-/// One step's content: only `body` scrolls, so the title and the buttons never leave the window.
+/// One step's content: at most `body` scrolls, so the title and the buttons never leave the window.
 pub(super) struct StepContent {
     pub(super) head: Div,
     pub(super) body: Div,
     pub(super) foot: Div,
-    pub(super) scroll_id: &'static str,
+    /// `None` when the body fits itself into the room it gets and scrolls inside.
+    pub(super) scroll_id: Option<&'static str>,
 }
 
 /// Title and subtitle, at the same place on every step.
@@ -96,9 +97,15 @@ pub(super) fn step_head(title: &str, subtitle: &str, bump: f32) -> Div {
         )
 }
 
-fn trust_copy(step: OnboardingStep, accounts: &StepView) -> (&'static str, &'static str) {
-    match step {
-        OnboardingStep::Connect if accounts.is_sign_in_only() => (
+fn trust_copy(step: OnboardingStep, accounts: &StepView) -> (&'static str, String) {
+    if step == OnboardingStep::Connect
+        && let Some(provider) = accounts.adding_beside()
+    {
+        let kept = format!("This sign-in does not replace the {provider} login you already have.");
+        return ("Kept apart", kept);
+    }
+    let (title, body) = match step {
+        OnboardingStep::Connect if accounts.is_sign_in_only() || accounts.is_adding() => (
             "Your own sign-in",
             "Akort opens the provider's page. It never sees your password.",
         ),
@@ -114,7 +121,8 @@ fn trust_copy(step: OnboardingStep, accounts: &StepView) -> (&'static str, &'sta
             "Local-first execution",
             "Code and keys stay on your machine.",
         ),
-    }
+    };
+    (title, body.to_owned())
 }
 
 fn step_badge(number: &'static str, active: bool, done: bool, bump: f32) -> Div {
@@ -401,19 +409,19 @@ fn render_content(content: StepContent) -> [AnyElement; 3] {
         foot,
         scroll_id,
     } = content;
-    [
-        head.flex_none().into_any_element(),
-        div()
-            .id(scroll_id)
-            .debug_selector(move || scroll_id.to_owned())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+    let room = div().flex().flex_col().flex_1().min_h_0().w_full();
+    let room = match scroll_id {
+        Some(id) => room
+            .id(id)
+            .debug_selector(move || id.to_owned())
             .overflow_y_scroll()
             .child(body.flex_none())
             .into_any_element(),
+        None => room.child(body.flex_1().min_h_0()).into_any_element(),
+    };
+    [
+        head.flex_none().into_any_element(),
+        room,
         foot.flex_none().into_any_element(),
     ]
 }

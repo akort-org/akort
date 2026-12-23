@@ -99,6 +99,14 @@ pub(super) fn checkbox_box(checked: bool) -> Div {
         })
 }
 
+/// Some of the boxes it stands for are ticked, not all.
+pub(super) fn mixed_box() -> Div {
+    checkbox_box(false)
+        .bg(BRAND_INDIGO)
+        .border_color(BRAND_INDIGO)
+        .child(div().w(px(8.0)).h(px(2.0)).bg(theme::ON_PRIMARY))
+}
+
 pub(super) fn primary_cta_btn(
     id: &'static str,
     label: impl Into<SharedString>,

@@ -361,6 +361,6 @@ pub(super) fn render_step_start(
         head: header,
         body,
         foot: footer_bar(footer_left, footer_right),
-        scroll_id: "onboarding-scroll",
+        scroll_id: Some("onboarding-scroll"),
     }
 }

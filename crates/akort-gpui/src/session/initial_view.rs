@@ -49,6 +49,7 @@ impl DesktopSession {
         self.tree_pan = (0.0, 0.0);
         self.tree_zoom = 1.0;
         self.tree_camera_custom = false;
+        self.capture_onboarding(view_stem);
         match view_stem {
             "101-focused" | "201-portrait" => {}
             "102-veteran" | "122-command-center-4k" => {
@@ -156,7 +157,7 @@ impl DesktopSession {
                 tab = PanelTab::Tree;
                 self.portrait_fraction = 0.45;
             }
-            "w2-onboarding-connect" => {
+            stem if stem.starts_with("w2-onboarding-connect") => {
                 self.dev_mode = false;
                 self.active_mission_id.clear();
                 management = Some(Onboarding(OnboardingStep::Connect));

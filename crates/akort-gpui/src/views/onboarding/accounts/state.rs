@@ -1,22 +1,25 @@
 //! What Step 01 remembers while the app runs, and the search for logins behind it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use gpui::{App, BackgroundExecutor, Context, Entity, EntityId, Global};
+use gpui::{App, BackgroundExecutor, Context, Entity, EntityId, FocusHandle, Global, ScrollHandle};
 
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, OnboardingCapture};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for, prune_text_inputs};
 use crate::theme;
 use crate::views::scan_slot::ScanSlot;
 
 use super::super::projects_cache::user_home_dir;
+use super::add_form::AddForm;
+use super::capture;
 use super::copy::{Progress, StepView};
 use super::detect::{Detection, detect_logins};
 use super::model::{
     AccountName, FoundLogin, SignIn, account_rows, merge_detection, settle_default_names,
 };
 use super::provider::Provider;
+use super::rename::{self, Renaming};
 
 const NAME_INPUT_PREFIX: &str = "accounts-name-";
 
@@ -31,11 +34,18 @@ pub(super) enum StepPage {
 #[derive(Default)]
 pub(super) struct AccountsStep {
     session: Option<EntityId>,
+    capture: Option<OnboardingCapture>,
     search: ScanSlot,
     pub(super) found: Vec<FoundLogin>,
-    not_copyable: Vec<Provider>,
+    pub(super) not_copyable: Vec<Provider>,
     pub(super) page: StepPage,
-    subscribed: HashSet<EntityId>,
+    pub(super) form: AddForm,
+    pub(super) renaming: Option<Renaming>,
+    pub(super) scroll: ScrollHandle,
+    row_focus: HashMap<String, FocusHandle>,
+    /// Takes the keyboard on the next frame.
+    pub(super) focus_next: Option<FocusHandle>,
+    pub(super) subscribed: HashSet<EntityId>,
     /// Searched instead of the user's own home.
     home: Option<PathBuf>,
 }
@@ -54,13 +64,14 @@ pub fn search_accounts_in_for_tests(home: impl Into<PathBuf>, cx: &mut App) {
     step.search.invalidate();
 }
 
-fn bind_session(session: EntityId, cx: &mut App) {
-    if step(cx).session == Some(session) {
+fn bind_session(session: EntityId, capture: Option<OnboardingCapture>, cx: &mut App) {
+    if step(cx).session == Some(session) && step(cx).capture == capture {
         return;
     }
     let home = step(cx).home.take();
     *step(cx) = AccountsStep {
         session: Some(session),
+        capture,
         home,
         ..AccountsStep::default()
     };
@@ -70,13 +81,22 @@ fn bind_session(session: EntityId, cx: &mut App) {
 /// Starts the search off the UI thread unless its result is current or it already runs.
 fn ensure_search(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let demo = session.is_shadow();
+    let capture = session.onboarding_capture();
     let step = step(cx);
+    if capture == Some(OnboardingCapture::Checking) {
+        return;
+    }
     let Some(ticket) = step.search.begin() else {
         return;
     };
     if demo {
         if step.search.settle(ticket) {
-            take_detection(Detection::demo(), step);
+            match capture {
+                Some(capture) => capture::fill(capture, cx),
+                None => {
+                    take_detection(Detection::demo(), step);
+                }
+            }
         }
         return;
     }
@@ -137,8 +157,16 @@ pub(in crate::views::onboarding) fn step_view(
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> StepView {
-    bind_session(cx.entity_id(), cx);
+    bind_session(cx.entity_id(), session.onboarding_capture(), cx);
     ensure_search(session, cx);
+    let view = view_now(session, cx);
+    if rename::settle(&view, cx) {
+        return view_now(session, cx);
+    }
+    view
+}
+
+fn view_now(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> StepView {
     let sign_ins = sign_ins(session);
     let batch = &session.onboarding_accounts_batch;
     let step = step(cx);
@@ -150,7 +178,10 @@ pub(in crate::views::onboarding) fn step_view(
         total: batch.copies.len(),
     };
     let rows = account_rows(&step.found, batch, &sign_ins, &session.snapshot);
-    StepView::new(rows, progress, &step.not_copyable)
+    StepView {
+        adding: (step.page == StepPage::AddAccount).then_some(step.form.provider),
+        ..StepView::new(rows, progress, &step.not_copyable)
+    }
 }
 
 pub(super) fn check_again(cx: &mut Context<DesktopSession>) {
@@ -160,6 +191,17 @@ pub(super) fn check_again(cx: &mut Context<DesktopSession>) {
 
 pub(super) fn found_mut<'a>(row_id: &str, cx: &'a mut App) -> Option<&'a mut FoundLogin> {
     step(cx).found.iter_mut().find(|row| row.row_id == row_id)
+}
+
+/// What the keyboard is on when a row of the compact list has it.
+pub(super) fn row_focus(row_id: &str, cx: &mut App) -> FocusHandle {
+    if let Some(focus) = step(cx).row_focus.get(row_id) {
+        return focus.clone();
+    }
+    let focus = cx.focus_handle();
+    let rows = &mut step(cx).row_focus;
+    rows.insert(row_id.to_owned(), focus.clone());
+    focus
 }
 
 /// The name field of a found row, holding the name the row has.
@@ -189,7 +231,7 @@ pub(super) fn name_input(
     input
 }
 
-fn rename(
+pub(super) fn rename(
     session: &mut DesktopSession,
     row_id: &str,
     text: String,

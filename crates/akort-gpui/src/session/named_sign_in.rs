@@ -33,6 +33,8 @@ pub enum NamedSignInPhase {
 pub enum RefusedAt {
     Name,
     SignIn,
+    /// The host cannot open this provider's sign-in at all, so only another way can help.
+    Machine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +46,12 @@ struct Refusal {
 #[derive(Debug, Clone)]
 enum Attempt {
     Starting,
-    Open { request_id: String },
+    Open {
+        request_id: String,
+    },
     Refused(Refusal),
+    /// What a capture shows; no host was asked.
+    Shown(NamedSignInPhase),
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +89,7 @@ impl NamedSignIn {
         let request_id = match &self.attempt {
             Attempt::Open { request_id } => Some(request_id),
             Attempt::Starting | Attempt::Refused(_) => self.earlier.as_ref(),
+            Attempt::Shown(_) => None,
         }?;
         (self.outcome(snapshot, request_id) == NamedLoginOutcome::Open).then(|| request_id.clone())
     }
@@ -104,6 +111,7 @@ impl NamedSignIn {
                 },
                 Some(ended) => self.phase_of(snapshot, ended),
             },
+            Attempt::Shown(phase) => phase.clone(),
         }
     }
 
@@ -169,10 +177,8 @@ fn refusal_of(provider: &str, name: &str, receipt: &v1::Receipt) -> Option<Refus
             ),
         ),
         Some(v1::IssueCode::Unsupported) => (
-            RefusedAt::SignIn,
-            format!(
-                "This machine cannot open {provider}'s sign-in. Use one of the other ways below."
-            ),
+            RefusedAt::Machine,
+            format!("This machine cannot open {provider}'s sign-in."),
         ),
         _ => (RefusedAt::SignIn, format!("{detail}.")),
     };
@@ -259,14 +265,19 @@ impl DesktopSession {
         }
     }
 
-    /// Shows a capture a sign-in that is open and not finished; the host is not asked for one.
-    pub(crate) fn capture_open_named_sign_in(
+    /// Shows a capture a sign-in that stands at `phase`; the host is not asked for one.
+    pub(crate) fn capture_named_sign_in(
         &mut self,
         provider: &'static str,
         account: NamedAccount,
+        phase: NamedSignInPhase,
     ) {
-        let request_id = "capture".to_owned();
-        self.put_named_sign_in(provider, account, Attempt::Open { request_id });
+        self.put_named_sign_in(provider, account, Attempt::Shown(phase));
+    }
+
+    pub(super) fn drop_captured_sign_ins(&mut self) {
+        self.named_sign_ins
+            .retain(|sign_in| !matches!(sign_in.attempt, Attempt::Shown(_)));
     }
 
     fn put_named_sign_in(
