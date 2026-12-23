@@ -85,6 +85,7 @@ fn usage_link(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
     .id("accounts-usage")
     .debug_selector(|| "accounts-usage".to_owned())
     .cursor_pointer()
+    .rounded_b(px(theme::radius::CARD - 1.0))
     .hover(|s| s.bg(theme::RAISED))
     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
         s.open_management(Some(ManagementView::Usage), cx);

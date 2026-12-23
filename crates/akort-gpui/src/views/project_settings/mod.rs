@@ -7,9 +7,9 @@ use gpui::{
 
 use crate::components::{self, Tone};
 use crate::layout::LayoutRects;
-use crate::session::{DesktopSession, SettingsAnchor, SettingsPage};
+use crate::session::{CaptureSettings, DesktopSession, SettingsAnchor, SettingsPage};
 use crate::theme;
-use crate::views::settings::page::content_width;
+use crate::views::settings::page::{content_width, first_time};
 use crate::views::settings::parts::{SaveState, anchor_target, page_title, save_bar};
 use crate::views::settings::widgets::{
     col, notice, row, rows_card, section, setting_row, title_block,
@@ -82,6 +82,21 @@ fn editable(
 fn sync(session: &DesktopSession, project_id: &str, cx: &mut Context<DesktopSession>) {
     inputs::bind(session.entity_id, cx);
     if draft::show(session, project_id, cx) {
+        inputs::fill(session.entity_id, cx);
+    }
+    if let Some(CaptureSettings::ProjectLetters { letters, color }) = session.capture_settings_state
+        && first_time(
+            session.entity_id,
+            session.settings_visit_seq(),
+            "project-capture",
+            cx,
+        )
+    {
+        mutate_draft(session.entity_id, cx, |d| {
+            d.mode = ProjectIconMode::Monogram;
+            d.monogram = letters.to_owned();
+            d.color = color;
+        });
         inputs::fill(session.entity_id, cx);
     }
 }
@@ -158,6 +173,7 @@ pub(in crate::views) fn render_project(
             dirty: draft.is_unsaved(),
             saving: draft.saving,
             error: draft.error.clone().map(Into::into),
+            blocked: shown_name_problem(&draft).map(Into::into),
         },
         discard_project_draft,
         save_project_settings,
@@ -177,16 +193,21 @@ pub(in crate::views) fn render_project(
         .children(save)
 }
 
+/// Why the edited name cannot be saved.
+fn shown_name_problem(draft: &ProjectSettingsDraft) -> Option<&'static str> {
+    draft
+        .name_dirty
+        .then(|| name_problem(&draft.name))
+        .flatten()
+}
+
 fn render_name(
     draft: &ProjectSettingsDraft,
     narrow: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let problem = draft
-        .name_dirty
-        .then(|| name_problem(&draft.name))
-        .flatten();
+    let problem = shown_name_problem(draft);
     let input = field(InputSlot::Name, problem.is_some(), draft.saving, cx);
     let control = col()
         .gap(px(6.0))

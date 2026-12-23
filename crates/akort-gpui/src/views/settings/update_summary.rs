@@ -4,6 +4,8 @@ use super::format_utc_timestamp;
 use crate::v1;
 
 pub(super) const NOT_CHECKED: &str = "Not checked yet";
+/// The host holds an update back until running agents stop.
+pub(in crate::views) const WAITING_FOR_AGENTS: &str = "Waiting for agents";
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UpdateBannerSummary {
@@ -108,7 +110,7 @@ pub fn update_banner_summary(status: Option<&v1::UpdateStatus>) -> UpdateBannerS
             )
         },
         v1::UpdatePhase::Draining => say(
-            "Waiting for agents",
+            WAITING_FOR_AGENTS,
             "The host updates as soon as running agents have finished or paused. New agents wait."
                 .to_owned(),
         ),

@@ -1,9 +1,10 @@
 //! Building blocks shared by the Settings pages: titles, rows, menus, the save bar and deep-link anchors.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, anchored as anchored_layer, canvas, deferred, div, px,
+    AnyElement, App, Bounds, ClickEvent, Context, Corners, Div, ElementId, FontWeight,
+    HitboxBehavior, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, anchored as anchored_layer, canvas,
+    deferred, div, fill, px,
 };
 
 use super::page;
@@ -41,6 +42,44 @@ pub(in crate::views) fn page_title(
         .children(action.map(|action| row().flex_none().child(action)))
 }
 
+/// Rounds the corners a row shares with the card that clips it.
+fn card_corners(row: Bounds<Pixels>, clip: Bounds<Pixels>) -> Corners<Pixels> {
+    let touches = |a: Pixels, b: Pixels| (a - b).abs() < px(0.5);
+    let radius = |meets: bool| px(if meets { radius::CARD - 1.0 } else { 0.0 });
+    let (left, right) = (
+        touches(row.left(), clip.left()),
+        touches(row.right(), clip.right()),
+    );
+    let (top, bottom) = (
+        touches(row.top(), clip.top()),
+        touches(row.bottom(), clip.bottom()),
+    );
+    Corners {
+        top_left: radius(top && left),
+        top_right: radius(top && right),
+        bottom_right: radius(bottom && right),
+        bottom_left: radius(bottom && left),
+    }
+}
+
+/// A clickable row's hover background; GPUI clips to rectangles only, so it follows the card's corners itself.
+fn hoverable(row: Stateful<Div>) -> Stateful<Div> {
+    let background = canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        |bounds, hitbox, window, _| {
+            if hitbox.is_hovered(window) {
+                let corners = card_corners(bounds, window.content_mask().bounds);
+                window.paint_quad(fill(bounds, theme::RAISED).corner_radii(corners));
+            }
+        },
+    );
+    // The empty hover style is what repaints the row when the pointer enters or leaves.
+    row.relative()
+        .cursor_pointer()
+        .hover(|s| s)
+        .child(background.absolute().inset_0().size_full())
+}
+
 /// A row that opens another page; attach the click handler.
 pub(in crate::views) fn link_row(
     id: impl Into<SharedString>,
@@ -50,16 +89,13 @@ pub(in crate::views) fn link_row(
     bump: f32,
 ) -> Stateful<Div> {
     let id = id.into();
-    row()
-        .id(ElementId::from(id.clone()))
+    hoverable(row().id(ElementId::from(id.clone())))
         .debug_selector(move || id.to_string())
         .justify_between()
         .gap(px(12.0))
         .min_h(px(48.0))
         .px(px(16.0))
         .py(px(10.0))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED))
         .child(title_block(title, detail, bump))
         .children(trailing.map(|trailing| row().flex_none().child(trailing)))
         .child(components::icon("chevron-right", 14.0, theme::MUTED))
@@ -80,16 +116,13 @@ pub(in crate::views) fn disclosure_row(
     let open = is_open(&key, cx);
     let toggled = key.clone();
     let selector = key.clone();
-    let head = row()
-        .id(ElementId::from(key))
+    let head = hoverable(row().id(ElementId::from(key)))
         .debug_selector(move || selector.to_string())
         .justify_between()
         .gap(px(12.0))
         .min_h(px(48.0))
         .px(px(16.0))
         .py(px(10.0))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED))
         .child(title_block(title, detail, bump))
         .child(
             components::metadata(theme::size::CHROME + bump, value)
@@ -212,6 +245,8 @@ pub(in crate::views) struct SaveState {
     pub(in crate::views) dirty: bool,
     pub(in crate::views) saving: bool,
     pub(in crate::views) error: Option<SharedString>,
+    /// Why these changes cannot be saved yet; Save is off and says so.
+    pub(in crate::views) blocked: Option<SharedString>,
 }
 
 /// "Unsaved changes" with Discard and Save, or nothing while there is nothing to say.
@@ -227,6 +262,7 @@ pub(in crate::views) fn save_bar(
         dirty,
         saving,
         error,
+        blocked,
     } = state;
     if !dirty && !saving && error.is_none() {
         return None;
@@ -239,11 +275,15 @@ pub(in crate::views) fn save_bar(
             components::disabled_cta(SharedString::from(save_id.clone()), "Saving…", REASON),
         )
     } else {
+        let (save_id, label) = (SharedString::from(save_id.clone()), "Save changes");
         (
             components::ghost_button(SharedString::from(discard_id.clone()), "Discard")
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| on_discard(s, cx))),
-            components::primary_button(SharedString::from(save_id.clone()), "Save changes")
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| on_save(s, cx))),
+            match blocked {
+                Some(reason) => components::disabled_cta(save_id, label, reason),
+                None => components::primary_button(save_id, label)
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| on_save(s, cx))),
+            },
         )
     };
     let bar = row()

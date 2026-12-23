@@ -1,8 +1,8 @@
 //! Tooltips.
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, px,
+    AnyView, App, AppContext as _, Context, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, px,
 };
 
 use super::{keycap, sans};
@@ -15,7 +15,9 @@ struct TooltipView {
 
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let selector = self.label.clone();
         let mut row = sans(theme::size::CHROME_SMALL)
+            .debug_selector(move || format!("tooltip:{selector}"))
             .flex()
             .flex_row()
             .items_center()

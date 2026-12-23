@@ -336,7 +336,7 @@ pub(super) fn render_footer(
             SaveState {
                 dirty,
                 saving,
-                error: None,
+                ..Default::default()
             },
             move |_, cx| discard_role(&discarded, cx),
             move |s, cx| save_role(s, &saved, cx),

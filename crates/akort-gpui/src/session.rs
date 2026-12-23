@@ -10,6 +10,7 @@ mod accounts;
 mod agent;
 mod agent_actions;
 mod capture_models;
+mod capture_settings;
 mod chat_ux;
 mod design;
 mod doc_library;
@@ -62,6 +63,7 @@ pub use agent::{
     sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
+pub(crate) use capture_settings::CaptureSettings;
 #[cfg(test)]
 pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
 pub(crate) use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStatus};
@@ -161,6 +163,7 @@ pub struct DesktopSession {
     toast_timer_gen: HashMap<u64, u64>,
     pub capture_hover_agent: Option<String>,
     pub capture_menu_agent: Option<String>,
+    pub(crate) capture_settings_state: Option<CaptureSettings>,
     pub capture_home_zero: bool,
     pub capture_design_inspector: bool,
     pub pinned_grid_ids: Vec<String>,

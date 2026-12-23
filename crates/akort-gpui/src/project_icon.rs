@@ -92,6 +92,7 @@ pub fn render_project_icon(
         .size(px(size_px))
         .rounded(px(radius))
         .border_1()
+        .text_color(theme::INK)
         .overflow_hidden();
 
     if let Some(kind) = settings
@@ -161,7 +162,6 @@ pub fn render_project_icon(
         .font_family(theme::FONT_SANS)
         .text_size(px(text_px))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::INK)
         .child(project_monogram(name))
 }
 
@@ -188,6 +188,21 @@ mod tests {
             );
             assert!(icon_exists(name), "icon_exists returned false for {name}");
         }
+    }
+
+    #[test]
+    fn an_emoji_tile_sets_its_own_text_color() {
+        let settings = v1::ProjectSettings {
+            icon: Some(v1::ProjectIcon {
+                kind: Some(v1::project_icon::Kind::Emoji(v1::ProjectIconEmoji {
+                    emoji: "⚡".to_owned(),
+                    color: "blue".to_owned(),
+                })),
+            }),
+            ..Default::default()
+        };
+        let mut tile = render_project_icon("Atlas", Some(&settings), None, 40.0);
+        assert_eq!(tile.style().text.color, Some(theme::INK.hsla()));
     }
 
     #[test]

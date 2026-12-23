@@ -157,6 +157,7 @@ impl DesktopSession {
         self.settings_anchor = anchor;
         self.settings_query.clear();
         self.settings_menu = None;
+        self.capture_settings_state = None;
         cx.notify();
     }
 
@@ -181,6 +182,7 @@ impl DesktopSession {
         self.settings_anchor = None;
         self.settings_query.clear();
         self.settings_menu = None;
+        self.capture_settings_state = None;
     }
 
     /// Settings as a capture opens it, without closing layers the stem set up itself.

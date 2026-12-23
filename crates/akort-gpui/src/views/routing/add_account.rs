@@ -2,7 +2,6 @@
 
 use akort_proto::ACCOUNT_PROVIDERS;
 use akort_proto::account_name::{account_home_path, account_slug};
-use gpui::Focusable as _;
 
 use super::accounts_model::{ProviderRows, now_unix_secs, table_rows};
 use super::add_account_sign_in::render_sign_in;
@@ -11,6 +10,7 @@ use super::*;
 use crate::components::Tone;
 use crate::views::settings::page::content_width;
 use crate::views::settings::parts::page_title;
+use crate::views::settings::widgets::input_frame;
 use account_setup::ProviderBinding;
 
 const STEP_INSET: f32 = 40.0;
@@ -244,7 +244,7 @@ impl NameCheck {
 }
 
 /// The host's path with its user's home as `~`; the host may be another machine than this one.
-fn shorten_host_home(path: &str) -> String {
+pub(super) fn shorten_host_home(path: &str) -> String {
     let short = crate::views::import_wizard::shorten_home_path(path);
     if short != path {
         return short;
@@ -267,16 +267,9 @@ fn render_name(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let input = text_input(Field::Name, None, cx);
-    let focus = input.focus_handle(cx);
-    let key = Field::Name.key();
-    let frame = components::input_shell()
-        .id(key)
-        .debug_selector(move || key.to_owned())
-        .track_focus(&focus)
-        .w_full()
-        .cursor_text()
-        .child(div().flex_1().min_w_0().child(input))
-        .on_click(move |_, window, cx| window.focus(&focus, cx));
+    let frame = div()
+        .debug_selector(|| Field::Name.key().to_owned())
+        .child(input_frame(input));
     let note = if let Some(problem) = check.problem.clone().filter(|_| check.typed) {
         let selector = format!("add-account-name-problem:{problem}");
         Some(

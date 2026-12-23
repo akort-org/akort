@@ -231,7 +231,8 @@ fn a_name_the_host_refuses_is_said_inline_and_not_sent(cx: &mut TestAppContext) 
         assert!(page.has(NAME_ERROR), "{wrong:?}");
         page.click(SAVE);
         let draft = page.draft();
-        assert!(!draft.saving && draft.error.is_some(), "{wrong:?}");
+        assert!(!draft.saving && draft.error.is_none(), "{wrong:?}");
+        assert!(page.has(SAVE), "the edit is kept");
         assert_eq!(page.revision(), revision);
     }
     page.fill(NAME, "Atlas");

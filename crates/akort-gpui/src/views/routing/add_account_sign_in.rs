@@ -1,6 +1,6 @@
 //! Add account, step 3: starting a provider's own sign-in for a named account and what is known of it since.
 
-use akort_proto::account_name::NamedAccount;
+use akort_proto::account_name::{NamedAccount, named_account};
 
 use super::add_source::with_form;
 use super::*;
@@ -51,6 +51,27 @@ impl SignIn {
         (!self.started && refusal.at == RefusedAt::Name && self.is_for(provider, account_id))
             .then(|| refusal.message.clone())
     }
+}
+
+/// Shows a capture a sign-in that is open and not finished; the host is not asked for one.
+pub(crate) fn capture_open_sign_in(session_id: EntityId, provider: &'static str, name: &str) {
+    let account = match named_account(provider, name) {
+        Ok(account) => account,
+        Err(error) => {
+            tracing::warn!(provider, %error, "the capture has no sign-in to show");
+            return;
+        }
+    };
+    with_form(session_id, |form| {
+        form.name = name.to_owned();
+        form.sign_in = Some(SignIn {
+            provider,
+            account,
+            starting: false,
+            started: true,
+            refusal: None,
+        });
+    });
 }
 
 /// Why the host did not start the sign-in, in words, and the step where it can be fixed.

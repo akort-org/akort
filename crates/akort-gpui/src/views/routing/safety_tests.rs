@@ -9,6 +9,7 @@ use super::*;
 use crate::views::settings::test_support::Harness;
 
 mod accounts;
+mod captures;
 mod roles;
 
 static UI: Mutex<()> = Mutex::new(());

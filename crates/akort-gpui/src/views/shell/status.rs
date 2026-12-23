@@ -10,6 +10,7 @@ use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsPage};
 use crate::theme::{self, AgentState, radius};
 use crate::v1;
+use crate::views::settings::WAITING_FOR_AGENTS;
 
 use super::models::status::StatusModel;
 use super::open_update_settings;
@@ -75,19 +76,19 @@ pub fn footer_update_pill(status: Option<&v1::UpdateStatus>) -> Option<UpdatePil
             color: theme::ACCENT,
         }),
         v1::UpdatePhase::Draining => Some(UpdatePillModel {
-            label: "Draining for update".to_owned(),
+            label: WAITING_FOR_AGENTS.to_owned(),
             icon: "arrow-up",
             fill: theme::STATUS_WARN,
             color: theme::RECONNECT,
         }),
         v1::UpdatePhase::Applying => Some(UpdatePillModel {
-            label: "Restarting to update".to_owned(),
+            label: "Installing update".to_owned(),
             icon: "rotate-cw",
             fill: theme::STATUS_WARN,
             color: theme::RECONNECT,
         }),
         v1::UpdatePhase::RolledBack => Some(UpdatePillModel {
-            label: "Update rolled back".to_owned(),
+            label: "Update undone".to_owned(),
             icon: "circle-x",
             fill: theme::STATUS_RED,
             color: theme::DANGER,

@@ -196,10 +196,8 @@ impl DesktopSession {
             _ => match settings_stem(view_stem) {
                 Some(page) => {
                     self.dev_mode &= view_stem.starts_with('1');
-                    if view_stem == "settings-add-account" {
-                        crate::views::routing::prefill_account_name(self.entity_id, "Client work");
-                    }
                     self.capture_settings(page, "");
+                    self.seed_settings_capture(view_stem);
                 }
                 None => (tab, management) = self.apply_page_stem(view_stem),
             },
@@ -216,11 +214,14 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
     Some(match stem {
         "settings-accounts" => SettingsPage::Accounts,
         "settings-provider" | "105-pools" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
-        "settings-add-account" => SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned())),
+        "settings-add-account" | "settings-add-account-pending" => {
+            SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned()))
+        }
         "106-matrix" => SettingsPage::CompareProviders,
         "124-registry" => SettingsPage::OtherProviders,
         "126-role-routing" => SettingsPage::Models,
         "settings-app" | "w2-settings" => SettingsPage::App,
+        "settings-keyboard" => SettingsPage::Keyboard,
         "settings-tools" | "116-mcp" => SettingsPage::Tools,
         "settings-machines" | "117-machines" | "127-connect" | "w2-environments-3mode" => {
             SettingsPage::Machines

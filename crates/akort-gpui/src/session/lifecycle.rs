@@ -150,6 +150,7 @@ impl DesktopSession {
             toast_timer_gen: HashMap::new(),
             capture_hover_agent: None,
             capture_menu_agent: None,
+            capture_settings_state: None,
             capture_home_zero: false,
             capture_design_inspector: false,
             pinned_grid_ids,

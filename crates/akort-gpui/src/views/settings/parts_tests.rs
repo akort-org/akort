@@ -5,6 +5,8 @@ use gpui::{Entity, Render, TestAppContext};
 use super::super::test_support::Harness;
 use super::*;
 use crate::session::SettingsPage;
+use crate::text_input::{TextInputConfig, input_for};
+use crate::views::settings::widgets::field;
 
 /// One page body made of the parts under test, inside the real session.
 struct Page(Entity<DesktopSession>);
@@ -31,7 +33,24 @@ impl Render for Page {
                     .debug_selector(|| "parts-advanced-body".to_owned())
                     .h(px(20.0))
             });
-            col().child(menu).child(more)
+            let blocked = session.backend_label == "Two";
+            let bar = save_bar(
+                "parts-bar",
+                SaveState {
+                    dirty: true,
+                    blocked: blocked.then(|| "Enter a name first.".into()),
+                    ..Default::default()
+                },
+                |s, _| s.backend_label = "Discarded".to_owned(),
+                |s, _| s.backend_label = "Saved".to_owned(),
+                0.0,
+                cx,
+            );
+            let input = input_for("parts-field", TextInputConfig::single_line("Name"), cx);
+            let field = field("Name", input, 0.0)
+                .flex_none()
+                .debug_selector(|| "parts-field".to_owned());
+            col().child(menu).child(more).child(field).children(bar)
         })
     }
 }
@@ -89,4 +108,72 @@ fn a_deep_link_opens_a_section_once_and_lets_the_owner_close_it(cx: &mut TestApp
     assert!(!h.shows("parts-advanced-body"), "it stays closed");
     visit(&mut h);
     assert!(h.shows("parts-advanced-body"), "the next link opens it");
+}
+
+#[gpui::test]
+fn a_blocked_save_does_nothing_and_discard_still_works(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    let label = |h: &Harness| h.session.read_with(&h.vcx, |s, _| s.backend_label.clone());
+    let block = |h: &mut Harness| {
+        h.session.update(&mut h.vcx, |s, cx| {
+            s.backend_label = "Two".to_owned();
+            cx.notify();
+        });
+        h.vcx.run_until_parked();
+    };
+    block(&mut h);
+    h.click("parts-bar-save");
+    assert_eq!(label(&h), "Two", "nothing was saved");
+    assert!(!h.shows("tooltip:Enter a name first."));
+    let save = h.vcx.debug_bounds("parts-bar-save").expect("Save");
+    h.vcx
+        .simulate_mouse_move(save.center(), None, gpui::Modifiers::default());
+    h.vcx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    h.vcx.run_until_parked();
+    assert!(h.shows("tooltip:Enter a name first."));
+    h.click("parts-bar-discard");
+    assert_eq!(label(&h), "Discarded");
+    h.click("parts-bar-save");
+    assert_eq!(label(&h), "Saved", "it saves once nothing blocks it");
+}
+
+#[gpui::test]
+fn a_press_on_the_padding_of_a_field_focuses_it(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    let field = h.vcx.debug_bounds("parts-field").expect("the field");
+    let padding = field.bottom_left() + gpui::point(px(4.0), px(-4.0));
+    h.vcx.simulate_click(padding, gpui::Modifiers::default());
+    h.vcx.simulate_input("Work");
+    h.vcx.run_until_parked();
+    let text = h.vcx.update(|_, cx| {
+        let input = input_for("parts-field", TextInputConfig::single_line("Name"), cx);
+        input.read(cx).text().to_owned()
+    });
+    assert_eq!(text, "Work");
+}
+
+#[test]
+fn a_hovered_row_is_rounded_only_where_it_meets_the_card() {
+    let at =
+        |y: f32, h: f32| Bounds::new(gpui::point(px(10.0), px(y)), gpui::size(px(300.0), px(h)));
+    let card = at(100.0, 144.0);
+    let round = px(radius::CARD - 1.0);
+    let corners = |top: Pixels, bottom: Pixels| Corners {
+        top_left: top,
+        top_right: top,
+        bottom_right: bottom,
+        bottom_left: bottom,
+    };
+    let none = px(0.0);
+    assert_eq!(card_corners(at(100.0, 48.0), card), corners(round, none));
+    assert_eq!(card_corners(at(148.0, 48.0), card), corners(none, none));
+    assert_eq!(card_corners(at(196.0, 48.0), card), corners(none, round));
+    assert_eq!(card_corners(card, card), corners(round, round));
+    let inset = Bounds::new(
+        gpui::point(px(20.0), px(100.0)),
+        gpui::size(px(280.0), px(48.0)),
+    );
+    assert_eq!(card_corners(inset, card), corners(none, none));
 }

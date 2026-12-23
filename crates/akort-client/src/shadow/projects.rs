@@ -12,6 +12,9 @@ use super::{Committed, Rejection, Shared, check_revision, issue};
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
 
+mod seed;
+pub(super) use seed::seed_tracked_folders;
+
 type R<T> = Result<T, ClientError>;
 
 const PROJECTS_KIND: &str = "projects";
