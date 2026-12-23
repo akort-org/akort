@@ -1,0 +1,198 @@
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use akort_proto::v1;
+use tonic::Status;
+
+use super::{
+    AGENT_NOT_ADMITTING, Actor, Admission, AkortDaemon, AuthorizeCheck, Command,
+    DRAINING_FOR_UPDATE, PeerTransport, admitted_while_draining,
+};
+use crate::authz::{self, ActorKind};
+use crate::error::DaemonError;
+use crate::mesh;
+use crate::storage::{self, CommandEnvelope, Tx};
+
+impl AkortDaemon {
+    pub async fn submit<C: Command>(
+        &self,
+        actor: &Actor,
+        request: C,
+    ) -> Result<v1::Receipt, Status> {
+        let local = mesh::ConnCtx::from_peer_transport(PeerTransport::InProcess);
+        self.submit_from(actor, &local, request).await
+    }
+
+    /// `ctx` carries the verified connection identity (S1) that peer admission re-checks in the writer.
+    pub async fn submit_from<C: Command>(
+        &self,
+        actor: &Actor,
+        ctx: &mesh::ConnCtx,
+        request: C,
+    ) -> Result<v1::Receipt, Status> {
+        self.submit_then(actor, ctx, request, || Ok(())).await
+    }
+
+    /// Runs `after_commit` on the writer right after the command settles, even if this future is dropped once queued.
+    pub(super) async fn submit_then<C: Command>(
+        &self,
+        actor: &Actor,
+        ctx: &mesh::ConnCtx,
+        request: C,
+        after_commit: impl FnOnce() -> Result<(), DaemonError> + Send + 'static,
+    ) -> Result<v1::Receipt, Status> {
+        if actor.device.is_empty() {
+            return Err(Status::unauthenticated(
+                "authenticated device_id is required",
+            ));
+        }
+        if self.is_draining_for_update() && !admitted_while_draining(C::METHOD, actor) {
+            return Err(Status::unavailable(DRAINING_FOR_UPDATE));
+        }
+        self.verify_actor_active(actor).await?;
+        let identity = request.identity(&self.store.env)?;
+        if identity
+            .device
+            .as_deref()
+            .is_some_and(|device| device != actor.device)
+        {
+            return Err(Status::permission_denied(
+                "meta.device_id does not match the authenticated device",
+            ));
+        }
+        let action = request.auth_action(&identity);
+        let replay_request_id = identity.request_id.clone();
+        let replay_request_bytes = request.idempotency_bytes();
+        let peer_command = mesh::policy::PeerCommand::extract(actor, ctx, &request);
+        let fresh_peer_command = peer_command.clone();
+        let drain_admitted = admitted_while_draining(C::METHOD, actor);
+        let draining = self.draining_for_update.clone();
+        let actor_for_guard = actor.clone();
+        let target_for_guard = identity.target.clone();
+        let clock = self.clock.clone();
+        let envelope = CommandEnvelope {
+            method: C::METHOD,
+            actor: actor.principal.clone(),
+            device: actor.device.clone(),
+            request_id: identity.request_id,
+            target: Some(identity.target),
+            request: replay_request_bytes.clone(),
+            redacted_request: request.ledger_bytes(),
+        };
+        let authorize: Arc<AuthorizeCheck> = Arc::new(move |sql, state| {
+            if mesh::policy::pre_replay(sql, &actor_for_guard, peer_command.as_ref())?
+                == mesh::policy::PreReplay::Settled
+            {
+                return Ok(());
+            }
+            authz::verify_actor_active_in_tx_at(
+                sql,
+                state,
+                &actor_for_guard,
+                clock.now().timestamp_millis(),
+            )?;
+            authz::authorize_command_with_replay(
+                Some(sql),
+                state,
+                &actor_for_guard,
+                &action,
+                &target_for_guard,
+                Some(authz::ReplayContext {
+                    method: C::METHOD,
+                    client_request_id: &replay_request_id,
+                    request_bytes: &replay_request_bytes,
+                }),
+            )?;
+            // Runs inside the writer's IMMEDIATE tx before replay: retryable, never recorded.
+            if let ActorKind::Agent { agent_id, .. } = &actor_for_guard.kind
+                && crate::harness::session_store::admission_for(sql, agent_id)
+                    != crate::harness::session_store::Admission::Admit
+            {
+                return Err(Status::unavailable(AGENT_NOT_ADMITTING));
+            }
+            Ok(())
+        });
+        let admission = self
+            .admit_authorized(&request, actor, authorize.clone())
+            .await?;
+        let guard: storage::PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
+        let settled = request.settled_hook(self);
+        #[cfg(test)]
+        if let Some(probe) = self.enqueue_probe.lock().take() {
+            let _ = probe.send(());
+        }
+        let (result, after) = self
+            .store
+            .run(move |writer| {
+                let commit_fence = admission
+                    .as_ref()
+                    .and_then(|a| a.downcast_ref::<crate::design::gate::AdmittedAdopt>())
+                    .and_then(crate::design::gate::AdmittedAdopt::commit_fence);
+                let result = writer.command_checked(
+                    &envelope,
+                    Some(guard),
+                    |sql, state| {
+                        // Re-checked under the writer: a command admitted before the drain began must not commit after it.
+                        if !drain_admitted && draining.load(Ordering::Acquire) {
+                            return Err(Status::unavailable(DRAINING_FOR_UPDATE));
+                        }
+                        request.validate()?;
+                        mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
+                    },
+                    |tx| C::decide_admitted(tx, &request, admission),
+                );
+                drop(commit_fence);
+                if let (Some(settled), Ok(Ok(receipt))) = (settled, &result) {
+                    settled(receipt);
+                }
+                (result, after_commit())
+            })
+            .await?;
+        after?;
+        result?
+    }
+
+    /// Runs `request`'s admission IO only once `authorize` passes on the ledger reader; the writer re-runs it.
+    pub(crate) async fn admit_authorized<C: Command>(
+        &self,
+        request: &C,
+        actor: &Actor,
+        authorize: Arc<AuthorizeCheck>,
+    ) -> Result<Option<Admission>, Status> {
+        let Some(admit) = request.admit(self, actor) else {
+            return Ok(None);
+        };
+        let state = self.store.state.clone();
+        self.store
+            .read_sql(move |sql| Ok(authorize(sql, &state.read())))
+            .await??;
+        Ok(Some(admit.await))
+    }
+
+    pub async fn host<R: Send + 'static>(
+        &self,
+        decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
+    ) -> Result<Result<R, crate::error::Rejection>, Status> {
+        Ok(self
+            .store
+            .run(move |writer| writer.internal(decide))
+            .await??)
+    }
+
+    /// Runs a host transaction while retaining `commit_fence` inside the writer job strictly past SQLite COMMIT,
+    /// even if the caller's outer async future is cancelled after enqueueing.
+    pub async fn host_with_fence<R: Send + 'static>(
+        &self,
+        commit_fence: Arc<dyn Send + Sync>,
+        decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
+    ) -> Result<Result<R, crate::error::Rejection>, Status> {
+        Ok(self
+            .store
+            .run(move |writer| {
+                let result = writer.internal(decide);
+                drop(commit_fence);
+                result
+            })
+            .await??)
+    }
+}

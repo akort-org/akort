@@ -29,3 +29,11 @@ apps/mobile-ios/**/build/
 .idea/
 .vscode/
 *.swp
+
+# Design parity artifacts
+design/.parity-out/
+design/.akort/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

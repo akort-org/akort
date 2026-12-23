@@ -114,30 +114,42 @@ pub const EDGE_IDLE: Token = Token::themed(Slot::EdgeIdle);
 pub const PATH: Token = Token::themed(Slot::Path);
 pub const LIP: Token = Token::themed(Slot::Lip);
 pub const HIGHLIGHT: Token = Token::themed(Slot::Highlight);
+pub const BORDER_PRIMARY: Token = Token(0x4B7BF5);
+pub const BORDER_AMBER: Token = Token(0x4D3A1B);
+pub const BORDER_POSITIVE: Token = Token(0x1D5245);
 
-pub const INK: Token = Token(0xF4F4F5);
-pub const BODY: Token = Token(0xD4D4DC);
-pub const MUTED: Token = Token(0xA1A1AA);
-pub const TERTIARY: Token = Token(0x8E8E98);
-pub const DISABLED: Token = Token(0x71717A);
+pub const INK: Token = Token(0xF4F5F8);
+pub const BODY: Token = Token(0xD5D9E4);
+pub const MUTED: Token = Token(0x9FA7B8);
+pub const TERTIARY: Token = Token(0x8D96AA);
+pub const DISABLED: Token = Token(0x727B90);
 
 pub const PRIMARY: Token = Token::themed(Slot::Primary);
 pub const ON_PRIMARY: Token = Token(0xFFFFFF);
 pub const ACCENT: Token = Token::themed(Slot::Accent);
 pub const FOCUS: Token = Token::themed(Slot::Focus);
 pub const TINT: Token = Token::themed(Slot::Tint);
-pub const DANGER: Token = Token(0xF89CA8);
+pub const DANGER: Token = Token(0xFDA4AF);
 pub const BRAND: Token = Token(0xE5A93B);
 pub const RECONNECT: Token = Token(0xF0A85B);
 pub const WARN: Token = STATUS_WARN;
 
-pub const STATUS_POSITIVE: Token = Token(0x153932);
-pub const STATUS_BLUE: Token = Token(0x1C2E4A);
-pub const STATUS_WARN: Token = Token(0x271F13);
-pub const STATUS_PURPLE: Token = Token(0x2D2542);
-pub const STATUS_RED: Token = Token(0x3E2228);
+pub const STATUS_POSITIVE: Token = Token(0x11342C);
+pub const STATUS_BLUE: Token = Token(0x162B4D);
+pub const STATUS_WARN: Token = Token(0x2E2311);
+pub const STATUS_PURPLE: Token = Token(0x271F3F);
+pub const STATUS_RED: Token = Token(0x3A1B24);
 
-/// Palette scrim: 64% pure black over the work area.
+/// The only corner radii views may use.
+pub mod radius {
+    pub const CARD: f32 = 14.0;
+    pub const INPUT: f32 = 10.0;
+    pub const BTN: f32 = 8.0;
+    pub const CHIP: f32 = 6.0;
+    pub const PILL: f32 = 999.0;
+}
+
+/// Palette scrim: 64% canvas colour over the work area.
 pub const SCRIM_ALPHA: f32 = 0.64;
 pub const POPOVER_SCRIM_ALPHA: f32 = 0.45;
 pub const HAIRLINE_ALPHA: f32 = 0.06;
@@ -156,11 +168,25 @@ pub const FONT_MONO: &str = "JetBrains Mono";
 
 static INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 static JETBRAINS_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+// GPUI's Linux text system only registers a variable face at its default weight, so the
+// weights the UI uses ship as static instances of the same files.
+static INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+static JETBRAINS_MONO_MEDIUM: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf");
+static JETBRAINS_MONO_SEMIBOLD: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-SemiBold.ttf");
 
 /// Registers the bundled variable faces before first measure; capture fails if this errors.
 pub fn load_bundled_fonts(cx: &App) -> gpui::Result<()> {
-    cx.text_system()
-        .add_fonts(vec![Cow::Borrowed(INTER), Cow::Borrowed(JETBRAINS_MONO)])
+    cx.text_system().add_fonts(vec![
+        Cow::Borrowed(INTER),
+        Cow::Borrowed(INTER_MEDIUM),
+        Cow::Borrowed(INTER_SEMIBOLD),
+        Cow::Borrowed(JETBRAINS_MONO),
+        Cow::Borrowed(JETBRAINS_MONO_MEDIUM),
+        Cow::Borrowed(JETBRAINS_MONO_SEMIBOLD),
+    ])
 }
 
 /// Type sizes in logical pixels at 1×, before the wide-display bump.
@@ -229,13 +255,25 @@ impl AgentState {
 
     pub const fn color(self) -> Token {
         match self {
-            Self::Running => Token(0x72E0B0),
-            Self::Waiting => Token(0x93BBFF),
-            Self::NeedsYou => Token(0xFFCA6A),
+            Self::Running => Token(0x6EE7B7),
+            Self::Waiting => Token(0x93C5FD),
+            Self::NeedsYou => Token(0xFCD34D),
             Self::Queued => Token(0xC3ACFF),
-            Self::Done => Token(0xA9BBCF),
-            Self::Failed => Token(0xFF9292),
+            Self::Done => Token(0x94A3B8),
+            Self::Failed => Token(0xFDA4AF),
             Self::Stopped => Token(0xBCC3CC),
+        }
+    }
+
+    /// Tinted pill fill paired with [`Self::color`].
+    pub const fn fill(self) -> Token {
+        match self {
+            Self::Running => STATUS_POSITIVE,
+            Self::Waiting => STATUS_BLUE,
+            Self::NeedsYou => STATUS_WARN,
+            Self::Queued => STATUS_PURPLE,
+            Self::Done | Self::Stopped => RAISED,
+            Self::Failed => STATUS_RED,
         }
     }
 
@@ -430,6 +468,49 @@ mod tests {
             assert_eq!(ThemeId::from_key(theme.key()), Some(theme));
         }
         assert_eq!(ThemeId::from_key("unknown"), None);
+    }
+
+    #[test]
+    fn text_tokens_meet_wcag_aa_on_every_resting_surface() {
+        for theme in ThemeId::ALL {
+            let text = [
+                ("ink", INK),
+                ("body", BODY),
+                ("muted", MUTED),
+                ("tertiary", TERTIARY),
+                ("accent", ACCENT),
+                ("danger", DANGER),
+                ("reconnect", RECONNECT),
+                ("brand", BRAND),
+            ];
+            let states = AgentState::ALL.map(|s| (s.label(), s.color()));
+            for (surface_name, surface) in [
+                ("bg", BG),
+                ("nav", NAV),
+                ("panel", PANEL),
+                ("raised", RAISED),
+            ] {
+                for (name, token) in text.into_iter().chain(states) {
+                    let ratio = contrast(token, surface, theme);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme:?}: {name} on {surface_name}: {ratio:.2}"
+                    );
+                }
+                let ratio = contrast(DISABLED, surface, theme);
+                assert!(ratio >= 3.0, "disabled on {surface_name}: {ratio:.2}");
+            }
+            assert!(contrast(ON_PRIMARY, PRIMARY, theme) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn status_text_meets_wcag_aa_on_its_tinted_fill() {
+        for state in AgentState::ALL {
+            let ratio = contrast(state.color(), state.fill(), ThemeId::Oled);
+            assert!(ratio >= 4.5, "{}: {ratio:.2}", state.label());
+        }
+        assert!(contrast(RECONNECTING.text, RECONNECTING.fill, ThemeId::Oled) >= 4.5);
     }
 
     #[test]

@@ -27,7 +27,9 @@ use crate::containment::{
 };
 use crate::daemon::{Actor, AkortDaemon};
 use crate::harness::session_store::{self, Admission};
-use crate::harness::workspace::{WorkspaceError, WorkspaceResolver};
+use crate::harness::workspace::{
+    WorkspaceError, WorkspaceOrigin, WorkspaceResolver, resolve_mission_or_project_workspace,
+};
 use crate::mcp::McpError;
 use crate::mcp::tools::{
     MCP_TOOL_PREFIX, PreparedSpill, ToolCallResult, ToolDefinition, estimate_schema_tokens,
@@ -310,6 +312,32 @@ fn validate_allowed_roles(roles: Option<&BTreeSet<String>>) -> Result<(), Config
     Ok(())
 }
 
+fn validate_allowed_tools(tools: Option<&BTreeSet<String>>) -> Result<(), McpError> {
+    for tool in tools.into_iter().flatten() {
+        validate_external_segment("allowed_tools entry", tool)?;
+    }
+    Ok(())
+}
+
+fn validate_workspace_root_flag(flag: Option<&str>) -> Result<(), McpError> {
+    let Some(flag) = flag else {
+        return Ok(());
+    };
+    let rest = flag.strip_prefix("--").ok_or_else(|| {
+        McpError::InvalidArgument(format!("workspace_root_flag {flag:?} must start with '--'"))
+    })?;
+    if rest.is_empty()
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(McpError::InvalidArgument(format!(
+            "workspace_root_flag {flag:?} must contain only [A-Za-z0-9_-] after '--'"
+        )));
+    }
+    Ok(())
+}
+
 /// The one MCP transport policy, applied to fresh `SetMcpServer` mutations, committed rows and registration.
 /// Committed `meta` keeps owner-declared plain values the pool needs; `receipts.request` stores only value digests.
 pub fn validate_transport(transport: &ExternalMcpTransport) -> Result<(), ConfigFieldError> {
@@ -357,7 +385,7 @@ pub fn validate_transport(transport: &ExternalMcpTransport) -> Result<(), Config
             let uri: Uri = url
                 .parse()
                 .map_err(|_| ConfigFieldError::invalid(URL, "is not a valid URL"))?;
-            let Some(authority) = uri.authority() else {
+            let Some(authority) = uri.authority().filter(|a| !a.host().is_empty()) else {
                 return Err(ConfigFieldError::invalid(URL, "must include a host"));
             };
             if authority.as_str().contains('@') {
@@ -373,14 +401,7 @@ pub fn validate_transport(transport: &ExternalMcpTransport) -> Result<(), Config
                 ));
             }
             match uri.scheme_str() {
-                Some("http") => {}
-                Some("https") => {
-                    return Err(ConfigFieldError {
-                        field: URL.into(),
-                        reason: "https needs a TLS-capable HTTP client, which akortd lacks",
-                        unsupported: true,
-                    });
-                }
+                Some("http" | "https") => {}
                 _ => {
                     return Err(ConfigFieldError::invalid(
                         URL,
@@ -681,6 +702,16 @@ pub struct ExternalMcpServerConfig {
     pub allowed_roles: Option<BTreeSet<String>>,
     #[serde(default)]
     pub require_tool_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tools: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tool_budget_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_budget_tokens: Option<usize>,
 }
 
 fn proto_value(field: &str, value: &v1::ConfigValue) -> Result<ConfigValue, ConfigFieldError> {
@@ -731,6 +762,11 @@ impl ExternalMcpServerConfig {
             allowed_roles: (!config.allowed_roles.is_empty())
                 .then(|| config.allowed_roles.iter().cloned().collect()),
             require_tool_approval: config.require_tool_approval,
+            allowed_tools: None,
+            workspace_root_flag: None,
+            max_tools: None,
+            raw_tool_budget_tokens: None,
+            tool_budget_tokens: None,
         };
         validate_transport(&parsed.transport)?;
         validate_allowed_roles(parsed.allowed_roles.as_ref())?;
@@ -778,6 +814,15 @@ impl ExternalMcpServerConfig {
         )
         .with_require_tool_approval(self.require_tool_approval);
         spec.allowed_roles = self.allowed_roles.clone();
+        spec.allowed_tools = self.allowed_tools.clone();
+        spec.workspace_root_flag = self.workspace_root_flag.clone();
+        if let Some(max_tools) = self.max_tools {
+            spec.max_tools = Some(max_tools);
+        }
+        spec.raw_tool_budget_tokens = self.raw_tool_budget_tokens;
+        if let Some(tool_budget_tokens) = self.tool_budget_tokens {
+            spec.tool_budget_tokens = tool_budget_tokens;
+        }
         spec
     }
 }
@@ -788,10 +833,13 @@ pub struct ExternalMcpServerSpec {
     pub transport: ExternalMcpTransport,
     pub credential_scope_digest: String,
     pub workspace_scope: String,
+    pub raw_tool_budget_tokens: Option<usize>,
     pub tool_budget_tokens: usize,
     pub max_tools: Option<usize>,
     pub allowed_roles: Option<BTreeSet<String>>,
     pub require_tool_approval: bool,
+    pub allowed_tools: Option<BTreeSet<String>>,
+    pub workspace_root_flag: Option<String>,
     pub generation: u64,
 }
 
@@ -807,16 +855,24 @@ impl ExternalMcpServerSpec {
             transport,
             credential_scope_digest: credential_scope_digest.into(),
             workspace_scope: workspace_scope.into(),
+            raw_tool_budget_tokens: None,
             tool_budget_tokens: MAX_EXTERNAL_SCHEMA_TOKENS,
             max_tools: Some(DEFAULT_EXTERNAL_TOOL_CAP),
             allowed_roles: None,
             require_tool_approval: false,
+            allowed_tools: None,
+            workspace_root_flag: None,
             generation: 0,
         }
     }
 
     pub fn with_generation(mut self, generation: u64) -> Self {
         self.generation = generation;
+        self
+    }
+
+    pub fn with_raw_tool_budget_tokens(mut self, tokens: Option<usize>) -> Self {
+        self.raw_tool_budget_tokens = tokens;
         self
     }
 
@@ -843,6 +899,19 @@ impl ExternalMcpServerSpec {
         self
     }
 
+    pub fn with_allowed_tools(
+        mut self,
+        tools: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_tools = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_workspace_root_flag(mut self, flag: impl Into<String>) -> Self {
+        self.workspace_root_flag = Some(flag.into());
+        self
+    }
+
     pub fn pool_key(&self) -> PoolKey {
         PoolKey {
             server_key: self.server_key.clone(),
@@ -863,6 +932,13 @@ impl ExternalMcpServerSpec {
                 "workspace_scope is required for pool isolation".into(),
             ));
         }
+        if let Some(raw_budget) = self.raw_tool_budget_tokens
+            && (raw_budget == 0 || raw_budget > MAX_EXTERNAL_SCHEMA_TOKENS)
+        {
+            return Err(McpError::InvalidArgument(format!(
+                "raw_tool_budget_tokens ({raw_budget}) must be in 1..={MAX_EXTERNAL_SCHEMA_TOKENS}"
+            )));
+        }
         if self.tool_budget_tokens == 0 || self.tool_budget_tokens > MAX_EXTERNAL_SCHEMA_TOKENS {
             return Err(McpError::InvalidArgument(format!(
                 "tool_budget_tokens ({}) must be in 1..={MAX_EXTERNAL_SCHEMA_TOKENS}",
@@ -871,6 +947,15 @@ impl ExternalMcpServerSpec {
         }
         validate_transport(&self.transport)?;
         validate_allowed_roles(self.allowed_roles.as_ref())?;
+        validate_allowed_tools(self.allowed_tools.as_ref())?;
+        validate_workspace_root_flag(self.workspace_root_flag.as_deref())?;
+        if self.workspace_root_flag.is_some()
+            && !matches!(self.transport, ExternalMcpTransport::Stdio { .. })
+        {
+            return Err(McpError::InvalidArgument(
+                "workspace_root_flag is only supported for stdio transports".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1109,21 +1194,160 @@ impl Drop for StdioWorker {
     }
 }
 
+fn resolve_workspace_root(
+    scope: &str,
+    workspaces: &WorkspaceResolver,
+    bound_roots: &HashMap<String, PathBuf>,
+) -> Result<PathBuf, WorkspaceError> {
+    match workspaces.resolve(scope) {
+        Ok(path) => Ok(path),
+        Err(WorkspaceError::Unknown(_)) => {
+            let Some(recorded) = bound_roots.get(scope) else {
+                return Err(WorkspaceError::Unknown(scope.to_owned()));
+            };
+            match std::fs::canonicalize(recorded) {
+                Ok(now) if now == *recorded && now.is_dir() => Ok(now),
+                Ok(now) if now != *recorded => Err(WorkspaceError::Invalid {
+                    id: scope.to_owned(),
+                    path: recorded.clone(),
+                    reason: format!("now resolves to {}", now.display()),
+                }),
+                Ok(_) => Err(WorkspaceError::Invalid {
+                    id: scope.to_owned(),
+                    path: recorded.clone(),
+                    reason: "not a directory".into(),
+                }),
+                Err(error) => Err(WorkspaceError::Invalid {
+                    id: scope.to_owned(),
+                    path: recorded.clone(),
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn scoped_workspace_key(project_id: &str, root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    format!("project:{project_id}:{}", hex::encode(&digest[..12]))
+}
+
+fn resolve_agent_store_workspace(
+    sql: &rusqlite::Connection,
+    state: &crate::state::DaemonState,
+    agent_id: &str,
+    workspaces: &WorkspaceResolver,
+    state_dir: &Path,
+) -> Option<(String, Option<PathBuf>)> {
+    let mission_id = state
+        .internal
+        .agents
+        .get(agent_id)
+        .map(|a| a.mission_id.as_str())
+        .filter(|id| !id.is_empty())?;
+    let project_id = state
+        .get::<v1::Mission>(mission_id)
+        .map(|m| m.project_id.as_str())
+        .filter(|id| !id.is_empty())?;
+    let effective_state_dir = (!state_dir.as_os_str().is_empty()).then_some(state_dir);
+    match resolve_mission_or_project_workspace(
+        state,
+        Some(sql),
+        Some(workspaces),
+        effective_state_dir,
+        project_id,
+        Some(mission_id),
+    ) {
+        Ok(resolved) => match resolved.origin {
+            WorkspaceOrigin::Configured(workspace_id) => Some((workspace_id, None)),
+            WorkspaceOrigin::MissionTarget
+            | WorkspaceOrigin::LegacyBinding
+            | WorkspaceOrigin::TrackedDefault => {
+                let scope = scoped_workspace_key(project_id, &resolved.cwd);
+                Some((scope, Some(resolved.cwd)))
+            }
+        },
+        Err(WorkspaceError::Unknown(workspace_id)) => Some((workspace_id, None)),
+        Err(WorkspaceError::NoWorkspace(_)) => None,
+        Err(WorkspaceError::Invalid { reason, .. }) => {
+            tracing::warn!(
+                agent_id,
+                mission_id,
+                project_id,
+                %reason,
+                "agent workspace failed validation; withholding external MCP scope"
+            );
+            None
+        }
+    }
+}
+
 impl StdioWorker {
     async fn spawn(
         key: &PoolKey,
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
+        workspace_root_flag: Option<&str>,
         config: &ExternalPoolConfig,
+        bound_roots: &HashMap<String, PathBuf>,
     ) -> Result<Self, McpError> {
-        let workspace_path = match config.workspaces.resolve(&key.workspace_scope) {
-            Ok(path) => Some(path),
-            Err(WorkspaceError::Unknown(_)) => None,
-            Err(error) => return Err(McpError::Unsupported(error.to_string())),
+        let mut spawn_args = args.to_vec();
+        let workspace_path = if let Some(flag) = workspace_root_flag {
+            if key.workspace_scope.trim().is_empty() {
+                return Err(McpError::InvalidArgument(format!(
+                    "external MCP server {:?} requires a non-empty workspace_scope for {flag}",
+                    key.server_key
+                )));
+            }
+            let resolved =
+                resolve_workspace_root(&key.workspace_scope, &config.workspaces, bound_roots)
+                    .map_err(|error| {
+                        McpError::Unsupported(format!(
+                            "external MCP server {:?} requires a resolvable workspace root for {:?} ({flag}): {error}",
+                            key.server_key, key.workspace_scope
+                        ))
+                    })?;
+            let canonical = std::fs::canonicalize(&resolved).map_err(|error| {
+                McpError::Unsupported(format!(
+                    "external MCP server {:?} workspace root {} is not accessible: {error}",
+                    key.server_key,
+                    resolved.display()
+                ))
+            })?;
+            if !canonical.is_dir() {
+                return Err(McpError::Unsupported(format!(
+                    "external MCP server {:?} workspace root {} is not a directory",
+                    key.server_key,
+                    canonical.display()
+                )));
+            }
+            let root_arg = canonical.to_str().ok_or_else(|| {
+                McpError::InvalidArgument(format!(
+                    "external MCP server {:?} workspace root is not valid UTF-8",
+                    key.server_key
+                ))
+            })?;
+            spawn_args.push(flag.to_owned());
+            spawn_args.push(root_arg.to_owned());
+            Some(canonical)
+        } else {
+            match resolve_workspace_root(&key.workspace_scope, &config.workspaces, bound_roots) {
+                Ok(path) => Some(path),
+                Err(WorkspaceError::Unknown(_)) => None,
+                Err(error) => return Err(McpError::Unsupported(error.to_string())),
+            }
         };
-        let mut child =
-            spawn_stdio_child(key, command, args, env, workspace_path.as_deref(), config)?;
+        let mut child = spawn_stdio_child(
+            key,
+            command,
+            &spawn_args,
+            env,
+            workspace_path.as_deref(),
+            config,
+        )?;
         let pid = child.id();
         let start_identity = pid.and_then(ProcfsHost::start_identity);
         let stdin = child
@@ -1381,6 +1605,60 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ContainedStdioLaunch {
+    pub spec: WorkerSandboxSpec,
+    pub program: PathBuf,
+}
+
+pub fn prepare_contained_stdio_launch(
+    key: &PoolKey,
+    command: &str,
+    env: &BTreeMap<String, String>,
+    workspace_path: &Path,
+    state_dir: &Path,
+    policy: &ContainmentPolicy,
+) -> Result<ContainedStdioLaunch, McpError> {
+    let worker_id = format!(
+        "ext-{}-{}",
+        key.server_key,
+        &key.credential_scope_digest[..key.credential_scope_digest.len().min(12)]
+    );
+    let sock_dir = ensure_agent_socket_dir(state_dir, &worker_id)
+        .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
+    let workspace_canon = std::fs::canonicalize(workspace_path)
+        .map_err(|err| McpError::PermissionDenied(format!("workspace_path invalid: {err}")))?;
+    let canonical_exe = crate::containment::resolve_contained_executable(
+        command,
+        &workspace_canon,
+        env.get("PATH").map(String::as_str),
+    )
+    .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
+    let state_dir_canon = std::fs::canonicalize(state_dir)
+        .map_err(|err| McpError::PermissionDenied(format!("state_dir invalid: {err}")))?;
+    if canonical_exe.starts_with(&state_dir_canon) || state_dir_canon.starts_with(&canonical_exe) {
+        return Err(McpError::PermissionDenied(format!(
+            "contained stdio MCP executable {} overlaps daemon state dir {}",
+            canonical_exe.display(),
+            state_dir_canon.display()
+        )));
+    }
+    let mut spec = WorkerSandboxSpec::new(worker_id, workspace_path, sock_dir)
+        .with_allow_uncontained_local_workers(policy.allow_uncontained_local_workers);
+    if !crate::containment::is_os_ro_mounted(&canonical_exe)
+        && !canonical_exe.starts_with(&workspace_canon)
+    {
+        spec = spec.with_allowed_ro_path(&canonical_exe);
+    }
+    for (k, v) in env {
+        spec = spec.with_extra_env(k.clone(), v.clone());
+    }
+    Ok(ContainedStdioLaunch {
+        spec,
+        program: canonical_exe,
+    })
+}
+
 fn spawn_stdio_child(
     key: &PoolKey,
     command: &str,
@@ -1397,24 +1675,20 @@ fn spawn_stdio_child(
             ));
         };
         if let Some(state_dir) = &config.state_dir {
-            let worker_id = format!(
-                "ext-{}-{}",
-                key.server_key,
-                &key.credential_scope_digest[..key.credential_scope_digest.len().min(12)]
-            );
-            let sock_dir = ensure_agent_socket_dir(state_dir, &worker_id)
-                .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
-            let mut spec = WorkerSandboxSpec::new(worker_id, workspace_path, sock_dir)
-                .with_allow_uncontained_local_workers(policy.allow_uncontained_local_workers);
-            for (k, v) in env {
-                spec = spec.with_extra_env(k.clone(), v.clone());
-            }
+            let launch = prepare_contained_stdio_launch(
+                key,
+                command,
+                env,
+                workspace_path,
+                state_dir,
+                policy,
+            )?;
             let io = SpawnIo {
                 stdin: Stdio::piped(),
                 stdout: Stdio::piped(),
                 stderr: Stdio::piped(),
             };
-            let contained = launch_contained(policy, &spec, command, args, io)
+            let contained = launch_contained(policy, &launch.spec, &launch.program, args, io)
                 .map_err(|err| McpError::PermissionDenied(err.to_string()))?;
             return Ok(contained.child);
         } else if !policy.allow_uncontained_local_workers {
@@ -1731,19 +2005,21 @@ impl PooledWorkerEntry {
     async fn ensure_and_rpc(
         &self,
         config: &ExternalPoolConfig,
+        bound_roots: &HashMap<String, PathBuf>,
         method: &str,
         params: Value,
     ) -> Result<Value, McpError> {
         tokio::select! {
             biased;
             () = shutdown_signalled(&self.shutdown) => Err(shutting_down_error()),
-            res = self.locked_rpc(config, method, params) => res,
+            res = self.locked_rpc(config, bound_roots, method, params) => res,
         }
     }
 
     async fn locked_rpc(
         &self,
         config: &ExternalPoolConfig,
+        bound_roots: &HashMap<String, PathBuf>,
         method: &str,
         params: Value,
     ) -> Result<Value, McpError> {
@@ -1757,7 +2033,16 @@ impl PooledWorkerEntry {
         if guard.is_none() {
             let live = match resolve_transport_secrets(&self.spec.transport)? {
                 ResolvedTransport::Stdio { command, args, env } => LiveBackend::Stdio(Box::new(
-                    StdioWorker::spawn(&self.key, &command, &args, &env, config).await?,
+                    StdioWorker::spawn(
+                        &self.key,
+                        &command,
+                        &args,
+                        &env,
+                        self.spec.workspace_root_flag.as_deref(),
+                        config,
+                        bound_roots,
+                    )
+                    .await?,
                 )),
                 ResolvedTransport::StreamableHttp { url, headers } => LiveBackend::StreamableHttp(
                     StreamableHttpWorker::connect(&url, &headers, config).await?,
@@ -1847,6 +2132,7 @@ pub struct ExternalMcpPool {
     specs: RwLock<HashMap<PoolKey, ExternalMcpServerSpec>>,
     workers: RwLock<HashMap<PoolKey, Arc<PooledWorkerEntry>>>,
     agent_scopes: RwLock<HashMap<String, AgentExternalScope>>,
+    bound_workspace_roots: RwLock<HashMap<String, PathBuf>>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     live_entries: RwLock<Vec<std::sync::Weak<PooledWorkerEntry>>>,
     reconciled: tokio::sync::watch::Sender<u64>,
@@ -1871,6 +2157,7 @@ impl ExternalMcpPool {
             specs: RwLock::new(HashMap::new()),
             workers: RwLock::new(HashMap::new()),
             agent_scopes: RwLock::new(HashMap::new()),
+            bound_workspace_roots: RwLock::new(HashMap::new()),
             shutdown_tx: tokio::sync::watch::Sender::new(false),
             live_entries: RwLock::new(Vec::new()),
             reconciled: tokio::sync::watch::Sender::new(0),
@@ -1888,9 +2175,11 @@ impl ExternalMcpPool {
         if self.is_shutting_down() {
             return Err(shutting_down_error());
         }
+        let resolver = self.config.workspaces.clone();
+        let state_dir = daemon.state_dir().to_path_buf();
         // A read-only writer tx pairs each committed revision with the config row of the same commit.
-        let (servers, agents, grants) = daemon
-            .host(|tx| {
+        let (servers, agents, bound_roots, grants) = daemon
+            .host(move |tx| {
                 let grants = committed_role_grants(tx.sql)
                     .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
                 let state = tx.state();
@@ -1907,19 +2196,25 @@ impl ExternalMcpPool {
                         Ok((server.server_key.clone(), generation, row))
                     })
                     .collect::<Result<Vec<_>, crate::error::Rejection>>()?;
-                let agents: HashMap<String, String> = state
-                    .rows::<v1::Agent>()
-                    .keys()
-                    .filter_map(|agent_id| {
-                        crate::harness::workspace::agent_workspace_id(state, agent_id)
-                            .map(|workspace_id| (agent_id.clone(), workspace_id))
-                    })
-                    .collect();
-                Ok((servers, agents, grants))
+                let mut agents = HashMap::new();
+                let mut bound_roots = HashMap::new();
+                for agent_id in state.rows::<v1::Agent>().keys() {
+                    if let Some((scope, resolved_bound)) = resolve_agent_store_workspace(
+                        tx.sql, state, agent_id, &resolver, &state_dir,
+                    ) {
+                        if let Some(path) = resolved_bound {
+                            bound_roots.insert(scope.clone(), path);
+                        }
+                        agents.insert(agent_id.clone(), scope);
+                    }
+                }
+                Ok((servers, agents, bound_roots, grants))
             })
             .await
             .map_err(McpError::from)?
             .map_err(|rej| McpError::from_issue(rej.issue()))?;
+
+        *self.bound_workspace_roots.write() = bound_roots;
 
         let workspaces: BTreeSet<&String> = agents.values().collect();
         let mut desired: HashMap<PoolKey, ExternalMcpServerSpec> = HashMap::new();
@@ -2011,7 +2306,14 @@ impl ExternalMcpPool {
         let (kind, id) = crate::storage::change_identity(change);
         match kind.as_str() {
             k if k == v1::Agent::KIND => self.agent_scope(&id).is_some(),
-            k => [v1::McpServer::KIND, v1::Role::KIND, v1::Pin::KIND].contains(&k),
+            k => [
+                v1::McpServer::KIND,
+                v1::Role::KIND,
+                v1::Pin::KIND,
+                v1::Project::KIND,
+                v1::Mission::KIND,
+            ]
+            .contains(&k),
         }
     }
 
@@ -2242,8 +2544,9 @@ impl ExternalMcpPool {
             return Ok(cached);
         }
         let _guard = InFlightGuard::acquire(entry.clone())?;
+        let bound_roots = self.bound_workspace_roots.read().clone();
         let result = entry
-            .ensure_and_rpc(&self.config, "tools/list", json!({}))
+            .ensure_and_rpc(&self.config, &bound_roots, "tools/list", json!({}))
             .await?;
         let raw_tools = result
             .get("tools")
@@ -2252,6 +2555,7 @@ impl ExternalMcpPool {
                 McpError::Internal("external MCP tools/list response missing tools array".into())
             })?;
 
+        let mut raw_defs = Vec::with_capacity(raw_tools.len());
         let mut defs = Vec::with_capacity(raw_tools.len());
         let mut seen = BTreeSet::new();
         for item in raw_tools {
@@ -2261,6 +2565,11 @@ impl ExternalMcpPool {
             let raw_name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
                 McpError::Internal("external MCP tool definition missing name".into())
             })?;
+            if let Some(allowed) = &entry.spec.allowed_tools
+                && !allowed.contains(raw_name)
+            {
+                continue;
+            }
             let namespaced = format_external_tool_name(&entry.spec.server_key, raw_name)?;
             if !seen.insert(namespaced.clone()) {
                 return Err(McpError::InvalidArgument(format!(
@@ -2277,12 +2586,18 @@ impl ExternalMcpPool {
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object" }));
+            raw_defs.push(ToolDefinition {
+                name: raw_name.to_owned(),
+                description: description.clone(),
+                input_schema: input_schema.clone(),
+            });
             defs.push(ToolDefinition {
                 name: namespaced,
                 description,
                 input_schema,
             });
         }
+        raw_defs.sort_by(|a, b| a.name.cmp(&b.name));
         defs.sort_by(|a, b| a.name.cmp(&b.name));
 
         if let Some(cap) = entry.spec.max_tools
@@ -2293,6 +2608,15 @@ impl ExternalMcpPool {
                 entry.spec.server_key,
                 defs.len()
             )));
+        }
+        if let Some(raw_budget) = entry.spec.raw_tool_budget_tokens {
+            let raw_tokens = estimate_schema_tokens(&raw_defs);
+            if raw_tokens > raw_budget {
+                return Err(McpError::InvalidArgument(format!(
+                    "external server {:?} raw schema ({raw_tokens} tokens) exceeds raw budget {raw_budget}",
+                    entry.spec.server_key
+                )));
+            }
         }
         let tokens = estimate_schema_tokens(&defs);
         if tokens > entry.spec.tool_budget_tokens || tokens > MAX_EXTERNAL_SCHEMA_TOKENS {
@@ -2536,6 +2860,14 @@ impl ExternalMcpPool {
                 spec.server_key
             )));
         }
+        if let Some(allowed) = &spec.allowed_tools
+            && !allowed.contains(raw_tool_name)
+        {
+            return Err(McpError::PermissionDenied(format!(
+                "external tool {full_tool_name:?} is not in server {:?} allowlist",
+                spec.server_key
+            )));
+        }
         if let ActorKind::Agent { agent_id, .. } = &actor.kind
             && daemon.read(|state| tool_approval_required(state, agent_id, spec))
         {
@@ -2575,9 +2907,11 @@ impl ExternalMcpPool {
             mcp_session_id,
         )
         .await?;
+        let bound_roots = self.bound_workspace_roots.read().clone();
         let rpc_res = entry
             .ensure_and_rpc(
                 &self.config,
+                &bound_roots,
                 "tools/call",
                 json!({
                     "name": raw_tool_name,
@@ -2753,7 +3087,7 @@ enum SettleVerdict {
 enum ClaimOutcome {
     Completed {
         is_error: bool,
-        spill: PreparedSpill,
+        spill: Box<PreparedSpill>,
     },
     Failed(String),
     Release(&'static str),
@@ -2881,7 +3215,10 @@ async fn settle_call_outcome(
     };
     match (lease, spill) {
         (Some(lease), spill) => lease
-            .settle(ClaimOutcome::Completed { is_error, spill })
+            .settle(ClaimOutcome::Completed {
+                is_error,
+                spill: Box::new(spill),
+            })
             .await?
             .ok_or_else(|| McpError::Internal("external tool claim was already settled".into())),
         (None, PreparedSpill::Inline(payload)) => Ok((payload, None)),
@@ -3407,13 +3744,45 @@ mod tests {
         assert_eq!(denied.allowed_external_mcp_servers, Some(Vec::new()));
     }
 
-    #[test]
-    fn https_transport_is_unsupported_at_config_validation() {
+    #[tokio::test]
+    async fn https_transport_is_allowed_in_config_storage_and_rejected_at_plain_connect() {
         let https = br#"{"transport":{"kind":"streamable_http","url":"https://mcp.example.com/mcp"},"allowed_roles":["lead"]}"#;
-        let err = ExternalMcpServerConfig::parse("remote", https).expect_err("no TLS client");
-        assert_eq!(err.code(), "UNSUPPORTED");
+        let parsed = ExternalMcpServerConfig::parse("remote", https)
+            .expect("https config storage is allowed");
+        assert_eq!(parsed.transport_key(), "streamable_http");
         let http = br#"{"transport":{"kind":"streamable_http","url":"http://127.0.0.1:1/mcp"}}"#;
         ExternalMcpServerConfig::parse("local", http).expect("plain http is servable");
+
+        for bad in [
+            http_transport("https://user:hunter2@mcp.example.com/mcp", &[]),
+            http_transport("https://mcp.example.com/mcp?token=hunter2", &[]),
+            http_transport("https://mcp.example.com/mcp#hunter2", &[]),
+            http_transport("https:///mcp", &[]),
+            http_transport("ftp://mcp.example.com/mcp", &[]),
+        ] {
+            let err = validate_transport(&bad).expect_err("unsafe https url rejected");
+            assert_eq!(err.field, "config.http.url");
+            assert!(!err.to_string().contains("hunter2"));
+        }
+        rejects(
+            http_transport(
+                "https://mcp.example.com/mcp",
+                &[("authorization", "Bearer secret123".into())],
+            ),
+            "config.http.headers[authorization]",
+            "secret123",
+        );
+
+        let err = HyperStreamableHttpClient
+            .send(ExternalHttpRequest {
+                method: Method::POST,
+                url: "https://mcp.example.com/mcp".into(),
+                headers: BTreeMap::new(),
+                body: None,
+            })
+            .await
+            .expect_err("plain hyper client lacks TLS");
+        assert_eq!(err.code(), "UNSUPPORTED");
     }
 
     fn secret(id: &str) -> ConfigValue {

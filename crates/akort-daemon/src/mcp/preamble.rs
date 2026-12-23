@@ -11,7 +11,7 @@ use crate::mcp::advisories::ADVISORY_MARKER_PREFIX;
 use crate::mcp::catalog::{McpTool, tool_access};
 use crate::mission::rotation;
 use crate::state::{DaemonState, ref_id};
-use crate::storage::read_events;
+use crate::storage::{EventPage, LogBounds, LoggedEvent, log_bounds, read_events};
 use crate::stream::EventScope;
 
 const ROTATION_SEED_LABEL_PREFIX: &str = "rotation_seed:";
@@ -163,6 +163,7 @@ pub struct RoleInstructionContext {
     pub depth: u32,
     pub worktree_path: Option<String>,
     pub owned_files: Vec<String>,
+    pub interaction_mode: Option<&'static str>,
     pub stages: Vec<StageSpecSummary>,
 }
 
@@ -184,6 +185,9 @@ impl RoleInstructions {
         ];
         if let Some(worktree) = ctx.worktree_path.as_deref().filter(|p| !p.is_empty()) {
             id_lines.push(format!("worktree_path: {worktree}"));
+        }
+        if let Some(mode) = ctx.interaction_mode {
+            id_lines.push(format!("workflow_mode: {mode}"));
         }
         push_bounded_sections(
             &mut sections,
@@ -397,24 +401,24 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
     match role {
         CanonicalRole::Root => {
             "Role: root coordinator. Own plan integrity, structural deltas, watchers, cross-lead coordination.\n\
-             Slice: thin seam -> disjoint parallel fan-out -> thin wire-up (never >8 files or >2 top-level modules; never serialize disjoint work).\n\
+             Slice: thin seam -> disjoint parallel fan-out -> thin wire-up -> build/review (never >8 files or >2 top-level modules; never serialize disjoint work). One-shot multi-node DAGs via plan_manage(action=\"commit_dag\").\n\
              akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat.\n\
              Require nonempty ordered stage manifests on delegations. Triage all findings (never defer P0/bypass gates); fix systemic root causes."
         }
         CanonicalRole::SubCoordinator => {
             "Role: sub_coordinator (multi-system epic). Dispatch leads via spawn_lead; reconcile seams/contracts/docs; edit/complete only own subtree; wake parent once with final report.\n\
              Initialize Project Docs: (1) akort.research once (no subtree_read poll), (2) akort.wave_manage(open) WITHOUT expected_count -> one akort.spawn_lead(wave_id) per core system -> akort.wave_manage(seal, wave_id) -> immediately in the same turn call akort.docs(upsert, id=\"overview\", kind=\"overview\", title=\"...\", summary=\"...\", body=\"...\", rel_path=\"overview.md\", expected_revision=0) (no frontmatter; don't wait for leads); never spawn_lead before research, overview before seal, or spawn_coordinator.\n\
-             Slice: thin seam -> disjoint parallel fan-out -> thin wire-up (never >8 files or >2 top-level modules; never serialize disjoint work).\n\
+             Slice: thin seam -> disjoint parallel fan-out -> thin wire-up -> build/review (never >8 files or >2 top-level modules; never serialize disjoint work). One-shot multi-node DAGs via plan_manage(action=\"commit_dag\").\n\
              akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat."
         }
         CanonicalRole::Lead => {
             "Role: lead. Hold file locks/seam contracts; escalate mission-level structural changes/blocked decisions.\n\
-             Thin seam -> disjoint parallel fan-out -> thin wire-up (no >8 files/>2 top-level modules; never serialize disjoint work).\n\
-             Name akort.plan_manage as sole plan truth (no static HTML/Mermaid; never infodump the full DAG into chat). owned_files: ONLY exact named paths.\n\
-             Own root-cause fixes across full invariant class w/ production-helper proofs.\n\
-             BEFORE implement: lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done(node_id)(NO subtree_read); on stage_check_unmet nudge DO NOT STOP: stage_update&retry mark_done.\n\
-             Delta(no ask_parent/research): list_findings->finding_manage(triage,omit assignee)->lane_inspect->implement immediately.\n\
-             Rotated? LeadScope(no ask_parent/update/implement;<=2 subtree_read): ONLY scope_manage(check_criteria)->lane_verify(verify,node_id)->scope_manage(check_criteria).\n\
+             Thin seam->disjoint parallel fan-out->thin wire-up->build/review (no >8 files/>2 top-level modules;never serialize disjoint work).\n\
+             One-shot DAGs:akort.plan_manage(action=\"commit_dag\")=sole plan truth(no static HTML/Mermaid;never infodump the full DAG into chat).owned_files:ONLY exact named paths.\n\
+             root-cause fixes/full invariant class+production-helper proofs.\n\
+             Pre-impl:lane_inspect->stage_update(evidence_ref|waive_reason) ONLY delegation check(never pre-satisfy completion checks)->implement->mark_done(node_id)(NO subtree_read);stage_check_unmet nudge DON'T STOP:stage_update&retry mark_done.\n\
+             Delta(no ask_parent/research):list_findings->finding_manage(triage,omit assignee)->lane_inspect->implement immediately.\n\
+             Rotated?LeadScope(no ask_parent/update/implement;<=2 subtree_read): ONLY scope_manage(check_criteria)->lane_verify(verify,node_id)->scope_manage(check_criteria).\n\
              On lead_delegation_nudge, same turn run ALL 3: implement(even if spawned)->lane_verify(verify,node_id)->lane_complete(mark_done,node_id)(no escalate)."
         }
         CanonicalRole::Implementer => {
@@ -432,7 +436,7 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         }
         CanonicalRole::Researcher => {
             "Role: researcher (read-only). Investigate code/plan/contracts/PRs without mutating state; cite exact paths/lines/evidence.\n\
-             As speccer, slice: thin seam -> disjoint parallel fan-out -> thin wire-up (never >8 files or >2 top-level modules; never serialize disjoint work).\n\
+             As speccer, design one-shot multi-node DAGs for a coordinator/lead to submit via plan_manage(action=\"commit_dag\") (do not call commit_dag yourself): thin seam -> disjoint parallel fan-out -> thin wire-up -> build/review (never >8 files or >2 top-level modules; never serialize disjoint work).\n\
              akort.plan_manage is sole plan truth: no static HTML/Mermaid; never infodump the full DAG into chat.\n\
              Report concisely via stage_update or ask_parent."
         }
@@ -1161,7 +1165,9 @@ fn classify_event(
         | Change::Environment(_)
         | Change::ConnectionRoute(_)
         | Change::RecoveryBatch(_)
-        | Change::RecoveryLead(_) => None,
+        | Change::RecoveryLead(_)
+        | Change::ScheduledTask(_)
+        | Change::Project(_) => None,
     }
 }
 
@@ -1488,24 +1494,12 @@ impl DeltaPreambleBuilder {
         let epoch = daemon.stream_epoch().to_owned();
         let env_q = env.clone();
         let epoch_q = epoch.clone();
-        let (min_cursor, max_cursor): (Option<u64>, Option<u64>) = daemon
-            .query_ledger(move |conn| {
-                conn.query_row(
-                    "SELECT MIN(cursor), MAX(cursor) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
-                    params![env_q, epoch_q],
-                    |row| {
-                        let min_c: Option<i64> = row.get(0)?;
-                        let max_c: Option<i64> = row.get(1)?;
-                        Ok((
-                            min_c.map(|v| v.max(0) as u64),
-                            max_c.map(|v| v.max(0) as u64),
-                        ))
-                    },
-                )
-                .map_err(Into::into)
-            })
+        let LogBounds {
+            head,
+            pruned_through,
+        } = daemon
+            .query_ledger(move |conn| log_bounds(conn, &env_q, &epoch_q))
             .await?;
-        let head = max_cursor.unwrap_or(0);
 
         let ctx = daemon.read(|state| {
             let agent = state
@@ -1545,9 +1539,8 @@ impl DeltaPreambleBuilder {
             Some("stream_epoch_changed")
         } else if cursors.critical_cursor_seq > head || cursors.normal_cursor_seq > head {
             Some("cursor_ahead_of_head")
-        } else if let Some(min_c) = min_cursor
-            && min_c > 1
-            && (cursors.critical_cursor_seq < min_c - 1 || cursors.normal_cursor_seq < min_c - 1)
+        } else if cursors.critical_cursor_seq < pruned_through
+            || cursors.normal_cursor_seq < pruned_through
         {
             Some("event_log_pruned")
         } else if head.saturating_sub(cursors.critical_cursor_seq) > self.max_cursor_lag
@@ -1558,16 +1551,13 @@ impl DeltaPreambleBuilder {
             None
         };
 
-        if let Some(reason) = expired_reason {
+        let expired = |reason: &str| {
             let (digest, recommended_tools) = daemon
                 .read(|state| synthesize_snapshot_expired(state, &ctx, head, reason, max_tokens));
-            return Ok(snapshot_expired_result(
-                digest,
-                recommended_tools,
-                reason,
-                head,
-                cursors,
-            ));
+            snapshot_expired_result(digest, recommended_tools, reason, head, cursors)
+        };
+        if let Some(reason) = expired_reason {
+            return Ok(expired(reason));
         }
 
         if cursors.critical_cursor_seq == head && cursors.normal_cursor_seq == head {
@@ -1581,7 +1571,7 @@ impl DeltaPreambleBuilder {
         }
 
         let mut scan_after = cursors.critical_cursor_seq.min(cursors.normal_cursor_seq);
-        let mut raw_events: Vec<(u64, v1::Event, Option<EventScope>)> = Vec::new();
+        let mut raw_events: Vec<LoggedEvent> = Vec::new();
         while scan_after < head {
             let env_p = env.clone();
             let epoch_p = epoch.clone();
@@ -1591,22 +1581,19 @@ impl DeltaPreambleBuilder {
                     read_events(conn, &env_p, &epoch_p, after, head, EVENT_SCAN_PAGE_SIZE)
                 })
                 .await?;
-            if page.is_empty() {
-                let (digest, recommended_tools) = daemon.read(|state| {
-                    synthesize_snapshot_expired(state, &ctx, head, "replay_gap", max_tokens)
-                });
-                return Ok(snapshot_expired_result(
-                    digest,
-                    recommended_tools,
-                    "replay_gap",
-                    head,
-                    cursors,
-                ));
-            }
-            if let Some((last_cursor, _, _)) = page.last() {
-                scan_after = *last_cursor;
-            }
+            let page = match page {
+                EventPage::Pruned { .. } => return Ok(expired("event_log_pruned")),
+                EventPage::Events(events) => events,
+            };
+            let Some((last_cursor, _, _)) = page.last() else {
+                return Ok(expired("replay_gap"));
+            };
+            scan_after = *last_cursor;
             raw_events.extend(page);
+            crate::failpoint_async!(
+                daemon.mesh(),
+                crate::mesh::failpoint::Point::PreambleBetweenEventPages
+            )?;
         }
 
         let (critical_items, normal_items) = daemon.read(|state| {
@@ -1802,6 +1789,24 @@ mod tests {
     }
 
     #[test]
+    fn commit_dag_is_in_coordinator_lead_and_speccer_role_contracts() {
+        for role in [
+            CanonicalRole::Root,
+            CanonicalRole::SubCoordinator,
+            CanonicalRole::Lead,
+            CanonicalRole::Researcher,
+        ] {
+            let text = role_contract(role);
+            for needle in ["commit_dag", "plan_manage"] {
+                assert!(
+                    text.contains(needle),
+                    "{role:?} contract lacks {needle:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn v1_cert_behavioral_workflows_are_explicit_in_role_contracts() {
         let sub_coord = role_contract(CanonicalRole::SubCoordinator);
         for needle in [
@@ -1884,6 +1889,7 @@ mod tests {
                 owned_files: (0..220)
                     .map(|i| format!("crates/akort-daemon/src/generated/file_{i:03}.rs"))
                     .collect(),
+                interaction_mode: None,
                 stages: (0..6)
                     .map(|ord| StageSpecSummary {
                         stage_id: format!("stage-{ord}"),
@@ -1900,6 +1906,7 @@ mod tests {
                 depth: 2,
                 worktree_path: Some("/worktrees/mission-beta/lane-9".into()),
                 owned_files: vec!["crates/akort-daemon/src/lib.rs".into()],
+                interaction_mode: None,
                 stages: vec![],
             };
 
@@ -2169,20 +2176,18 @@ mod tests {
                 .expect("host")
                 .expect("emit events");
         }
-        let current_head = daemon.head();
-        daemon
-            .host(move |tx| {
-                tx.sql
-                    .execute(
-                        "DELETE FROM event_log WHERE cursor < ?1",
-                        params![(current_head.saturating_sub(1)) as i64],
-                    )
-                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-                Ok(())
-            })
+        let limits = crate::storage::PruneLimits {
+            max_age_ms: -1,
+            ..crate::retention::LIMITS.prune
+        };
+        let now_ms = daemon.now().timestamp_millis();
+        let pruned = daemon
+            .store
+            .run(move |writer| writer.prune_events(&limits, now_ms))
             .await
-            .expect("host")
+            .expect("writer")
             .expect("prune event_log");
+        assert!(pruned.pruned_through > 1);
         commit_delivered_cursors(
             &daemon,
             "agent-w001",

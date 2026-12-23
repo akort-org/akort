@@ -1,0 +1,64 @@
+use "components/chrome.akdesign" as chrome
+use "components/conversation.akdesign" as conv
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+use "components/workspace.akdesign" as work
+artboard "Needs You" id="needs.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="needs.rail" {
+    slot "needs-row" {
+      instance "chrome::NavNeedsActive" id="needs.rail.needs"
+    }
+    slot "live-row" {
+      instance "chrome::ThreadSelected" id="needs.rail.live" {
+        override "chrome.thread-row.selected.count" text="26"
+        override "chrome.thread-row.selected.dot" fill=$tok.state.needs-you
+      }
+    }
+  }
+  frame "Main" id="needs.main" w=1280 h=960 layout=column {
+    instance "chrome::ThreadHeader" id="needs.header" {
+      override "chrome.thread-header.popout" visible=false
+      slot "tabs" {
+        instance "chrome::TabsNeeds" id="needs.tabs"
+      }
+    }
+    frame "Work" id="needs.work" w=1280 h=886 layout=row {
+      instance "conv::CoordinatorPane" id="needs.coordinator"
+      frame "Pane" id="needs.pane" w=783 h=886 layout=column {
+        frame "Pane Bar" id="needs.pane.bar" w=783 h=36 layout=row justify=between items=center pr=$tok.space.xl pb=$tok.space.line pl=$tok.space.gutter strokes-in-layout=true fill=$tok.bg.sidebar stroke-weights=[0, 0, 1, 0] {
+          stroke $tok.border.hairline
+          frame "Pane Summary" id="needs.pane.summary" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+            text "2 requests · 1 blocking" id="needs.pane.summary.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
+            icon "keyboard" id="needs.pane.summary.keys" size=14 color=$tok.text.muted
+          }
+          frame "Pane Filters" id="needs.pane.filters" w=hug h=hug layout=row items=center gap=$tok.space.snug {
+            instance "prim::IconBtn" id="needs.pane.refresh" {
+              override "prim.icon-btn.icon" icon="rotate-cw"
+            }
+            frame "Pane Scope" id="needs.pane.scope" w=hug h=30 layout=row items=center gap=$tok.space.hair p=$tok.space.hair strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
+              stroke $tok.border.card
+              instance "prim::SegmentActive" id="needs.pane.scope.all" {
+                override "prim.segment.active.label" text="All"
+              }
+              instance "prim::SegmentIdle" id="needs.pane.scope.blocking" {
+                override "prim.segment.idle.label" text="Blocking"
+              }
+              instance "prim::SegmentIdle" id="needs.pane.scope.approvals" {
+                override "prim.segment.idle.label" text="Approvals"
+              }
+              instance "prim::SegmentIdle" id="needs.pane.scope.ci" {
+                override "prim.segment.idle.label" text="CI"
+              }
+            }
+          }
+        }
+        frame "Pane List" id="needs.pane.list" w=783 h=634 layout=column gap=$tok.space.md pt=$tok.space.xl pr=$tok.space.xl pl=$tok.space.gutter {
+          instance "work::RequestDecision" id="needs.pane.decision"
+          instance "work::RequestApproval" id="needs.pane.approval"
+          instance "work::RequestFallback" id="needs.pane.fallback"
+        }
+      }
+    }
+    instance "chrome::StatusBar" id="needs.status"
+  }
+}

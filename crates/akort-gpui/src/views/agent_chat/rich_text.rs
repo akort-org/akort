@@ -2,24 +2,55 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FontWeight, Global,
-    HighlightStyle, ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
-    TextAlign, UnderlineStyle, WindowId, div, img, px,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, Global, HighlightStyle,
+    ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit, ParentElement,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
+    TextAlign, UnderlineStyle, WindowId, div, img, prelude::FluentBuilder as _, px,
 };
 
 use crate::components;
 use crate::session::DesktopSession;
 use crate::theme::{self, AgentState};
+use crate::views::chat_view::{ChatView, CodeBlock};
+use crate::views::design_inspector::akdesign::AkDesignSource;
 
+use super::design_card;
+use super::link_open;
 use super::links;
 use super::media;
 use super::overlays;
+use super::row_height::RowRef;
 use super::sanitize::{self, InertHtmlResult, SanitizeViolation};
+use super::selectable_text;
+
+/// The message a body belongs to, and the conversation that keeps what the reader did in it.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyRow<'a> {
+    pub(crate) view: &'a Entity<ChatView>,
+    pub(crate) thread_id: &'a str,
+    pub(crate) item_key: &'a str,
+    pub(crate) is_selectable: bool,
+}
+
+/// What a rendered body may act on: open links, fetch designs, show overlays. Inert bodies have none.
+struct LiveScope<'a> {
+    session: &'a DesktopSession,
+    entity: Entity<DesktopSession>,
+    target: Option<&'a crate::session::AgentTarget>,
+    root: Option<PathBuf>,
+    window_id: Option<WindowId>,
+    row: Option<BodyRow<'a>>,
+}
+
+impl LiveScope<'_> {
+    fn row_ref(&self) -> Option<RowRef> {
+        self.row.map(|row| RowRef::new(row.thread_id, row.item_key))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RichBlock {
@@ -45,6 +76,10 @@ pub enum RichBlock {
     InertSvgBlock {
         raw: String,
     },
+    AkDesignBlock {
+        language: String,
+        source: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +90,7 @@ enum PreparedRichBlock {
     Html(InertHtmlResult),
     SvgSanitized(Arc<sanitize::SanitizedSvg>),
     SvgBlocked(String),
+    AkDesign(AkDesignSource),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +193,9 @@ fn prepare_rich_block(block: RichBlock) -> PreparedRichBlock {
             Ok(sanitized) => PreparedRichBlock::SvgSanitized(Arc::new(sanitized)),
             Err(violation) => PreparedRichBlock::SvgBlocked(violation.to_string()),
         },
+        RichBlock::AkDesignBlock { language, source } => {
+            PreparedRichBlock::AkDesign(design_card::fence_design_source(&language, source))
+        }
         other => PreparedRichBlock::Plain(other),
     }
 }
@@ -296,6 +335,10 @@ pub fn parse_rich_blocks(text: &str) -> Vec<RichBlock> {
                 "mermaid" => blocks.push(RichBlock::MermaidBlock { source: joined }),
                 "html" => blocks.push(RichBlock::InertHtmlBlock { raw: joined }),
                 "svg" => blocks.push(RichBlock::InertSvgBlock { raw: joined }),
+                "akdesign" | "akd" => blocks.push(RichBlock::AkDesignBlock {
+                    language: lowered,
+                    source: joined,
+                }),
                 _ => blocks.push(RichBlock::CodeBlock {
                     language,
                     code: joined,
@@ -944,18 +987,74 @@ fn inline_code_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+fn activate_paragraph_link(
+    raw: &str,
+    resolve_root: Option<&Path>,
+    click_target: Option<&crate::session::AgentTarget>,
+    entity: &Entity<DesktopSession>,
+    cx: &mut App,
+) {
+    if let Some(rel_path) = links::normalize_design_rel_path_for_root(resolve_root, raw) {
+        let target_for_click = click_target.cloned();
+        entity.update(cx, |session, cx| {
+            let (scoped_target, project_id) =
+                session.build_preview_target_for_agent(target_for_click.as_ref());
+            crate::views::details::open_design_inspector_akdesign_with_target(
+                session,
+                AkDesignSource::WorkspaceFile {
+                    project_id,
+                    rel_path,
+                },
+                Some(scoped_target),
+                cx,
+            );
+        });
+        return;
+    }
+    let Some(root) = resolve_root else {
+        return;
+    };
+    let root = root.to_path_buf();
+    let raw = raw.to_owned();
+    entity.update(cx, |_, cx| link_open::open_verified_link(root, raw, cx));
+}
+
+fn build_selectable_text(
+    sel: BodyRow<'_>,
+    block_id: String,
+    styled: StyledText,
+    full_text: &str,
+) -> selectable_text::SelectableText {
+    let eid = ElementId::Name(SharedString::from(format!(
+        "selectable-text-{}-{block_id}",
+        sel.thread_id
+    )));
+    selectable_text::SelectableText::new(
+        sel.view,
+        eid,
+        sel.thread_id,
+        sel.item_key,
+        block_id,
+        styled,
+        full_text,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_paragraph(
-    session_entity: &Entity<DesktopSession>,
+    live: Option<&LiveScope<'_>>,
     message_key: &str,
     block_idx: usize,
     text: &str,
-    root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
+    selection: Option<BodyRow<'_>>,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let code_ranges = inline_code_ranges(text);
     let mut clickable: Vec<(Range<usize>, String)> = Vec::new();
+    let mut design_paths: Vec<String> = Vec::new();
+    let root = live.and_then(|live| live.root.as_deref());
     if let Some(root) = root {
         for (range, token) in links::extract_file_line_tokens(text) {
             if code_ranges
@@ -969,6 +1068,26 @@ fn render_paragraph(
             }
         }
     }
+    let design_tokens = live
+        .map(|_| links::extract_design_file_tokens_for_root(text, root))
+        .unwrap_or_default();
+    for (range, token) in design_tokens {
+        let Some(rel) = links::normalize_design_rel_path_for_root(root, &token) else {
+            continue;
+        };
+        if !design_paths.contains(&rel) {
+            design_paths.push(rel);
+        }
+        let overlaps_code = code_ranges
+            .iter()
+            .any(|code| code.start < range.end && range.start < code.end);
+        let overlaps_click = clickable
+            .iter()
+            .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
+        if !overlaps_code && !overlaps_click {
+            clickable.push((range, token));
+        }
+    }
 
     let wrapper = div()
         .w_full()
@@ -978,7 +1097,18 @@ fn render_paragraph(
         .line_height(px(21.7 + bump))
         .text_color(body_color);
 
-    if code_ranges.is_empty() && clickable.is_empty() {
+    if code_ranges.is_empty() && clickable.is_empty() && design_paths.is_empty() {
+        if let Some(sel) = selection {
+            let styled = StyledText::new(SharedString::from(text.to_owned()));
+            return selectable_paragraph_element(
+                sel,
+                format!("{}:p:{block_idx}", sel.item_key),
+                styled,
+                text,
+                body_color,
+                bump,
+            );
+        }
         return wrapper.child(text.to_owned()).into_any_element();
     }
 
@@ -1021,49 +1151,97 @@ fn render_paragraph(
         )
     };
 
-    if clickable.is_empty() {
+    let Some(live) = live else {
         return wrapper.child(styled).into_any_element();
+    };
+    let paragraph_el = if clickable.is_empty() {
+        if let Some(sel) = selection {
+            selectable_paragraph_element(
+                sel,
+                format!("{}:p:{block_idx}", sel.item_key),
+                styled,
+                text,
+                body_color,
+                bump,
+            )
+        } else {
+            wrapper.child(styled).into_any_element()
+        }
+    } else {
+        let entity = live.entity.clone();
+        let click_target = live.target.cloned();
+        let resolve_root = root.map(Path::to_path_buf);
+        if let Some(sel) = selection {
+            let block_id = format!("{}:p:{block_idx}", sel.item_key);
+            let selectable = build_selectable_text(sel, block_id, styled, text).with_links(
+                clickable,
+                move |raw, _window, cx| {
+                    activate_paragraph_link(
+                        raw,
+                        resolve_root.as_deref(),
+                        click_target.as_ref(),
+                        &entity,
+                        cx,
+                    );
+                },
+            );
+            wrapper.child(selectable).into_any_element()
+        } else {
+            let click_ranges: Vec<Range<usize>> =
+                clickable.iter().map(|(range, _)| range.clone()).collect();
+            let linked: Vec<String> = clickable.into_iter().map(|(_, raw)| raw).collect();
+            let element_id = ElementId::Name(SharedString::from(format!(
+                "rich-link-{message_key}-{block_idx}"
+            )));
+            let interactive = InteractiveText::new(element_id, styled).on_click(
+                click_ranges,
+                move |index, _window, cx| {
+                    let Some(raw) = linked.get(index).cloned() else {
+                        return;
+                    };
+                    activate_paragraph_link(
+                        &raw,
+                        resolve_root.as_deref(),
+                        click_target.as_ref(),
+                        &entity,
+                        cx,
+                    );
+                },
+            );
+            wrapper.child(interactive).into_any_element()
+        }
+    };
+
+    if design_paths.is_empty() {
+        return paragraph_el;
     }
 
-    let click_ranges: Vec<Range<usize>> =
-        clickable.iter().map(|(range, _)| range.clone()).collect();
-    let linked: Vec<String> = clickable.into_iter().map(|(_, raw)| raw).collect();
-    let entity = session_entity.clone();
-    let resolve_root = root.map(Path::to_path_buf);
-    let element_id = ElementId::Name(SharedString::from(format!(
-        "rich-link-{message_key}-{block_idx}"
-    )));
-    let interactive = InteractiveText::new(element_id, styled).on_click(
-        click_ranges,
-        move |index, _window, cx| {
-            let Some(raw) = linked.get(index).cloned() else {
-                return;
-            };
-            let Some(root) = resolve_root.as_deref() else {
-                return;
-            };
-            match links::resolve_workspace_file_link(root, &raw) {
-                Ok(verified) => {
-                    let display = verified.display.clone();
-                    links::activate_workspace_link(verified, cx);
-                    cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
-                    entity.update(cx, |session, cx| {
-                        session.push_info_toast(format!("Copied {display}"), None, cx);
-                    });
-                }
-                Err(error) => {
-                    entity.update(cx, |session, cx| {
-                        session.push_error_toast(
-                            "Link blocked",
-                            Some(error.to_string().into()),
-                            cx,
-                        );
-                    });
-                }
-            }
-        },
-    );
-    wrapper.child(interactive).into_any_element()
+    let (_, project_id) = live.session.build_preview_target_for_agent(live.target);
+    let mut stack = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(paragraph_el);
+    for (link_idx, rel_path) in design_paths.into_iter().take(4).enumerate() {
+        let card_key = format!("link-{message_key}-{block_idx}-{link_idx}");
+        let source = AkDesignSource::WorkspaceFile {
+            project_id: project_id.clone(),
+            rel_path,
+        };
+        stack = stack.child(design_card::render_inline_design_card(
+            live.session,
+            &live.entity,
+            live.target,
+            card_key,
+            live.row_ref(),
+            &source,
+            bump,
+            cx,
+        ));
+    }
+    stack.into_any_element()
 }
 
 fn security_banner(
@@ -1106,12 +1284,37 @@ fn security_banner(
         .into_any_element()
 }
 
+/// Shows lines wider than the block by scrolling; a vertical wheel stays with the conversation.
+fn sideways(id: String, lines: gpui::Div, scroll: Option<ScrollHandle>) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
+        .child(lines)
+}
+
+/// The sideways scroll of a block, kept by the conversation while the row is off screen.
+fn code_scroll(live: Option<&LiveScope<'_>>, block: usize, cx: &mut App) -> Option<ScrollHandle> {
+    let row = live?.row?;
+    let item = SharedString::from(row.item_key.to_owned());
+    Some(
+        row.view
+            .update(cx, |view, _| view.code_scroll(CodeBlock { item, block })),
+    )
+}
+
 fn render_code_block(
     message_key: &str,
     block_idx: usize,
     language: Option<&str>,
     code: &str,
     bump: f32,
+    selection: Option<BodyRow<'_>>,
+    scroll: Option<ScrollHandle>,
 ) -> AnyElement {
     let label = language
         .filter(|s| !s.is_empty())
@@ -1135,18 +1338,14 @@ fn render_code_block(
         ));
 
     let mut lines = div()
-        .id(SharedString::from(format!(
-            "rich-code-{message_key}-{block_idx}"
-        )))
+        .flex_none()
+        .min_w_full()
         .flex()
         .flex_col()
-        .w_full()
-        .min_w_0()
-        .overflow_x_scroll()
         .px(px(10.0))
         .py(px(8.0));
 
-    for line in code.split('\n') {
+    for (line_idx, line) in code.split('\n').enumerate() {
         let highlights: Vec<(Range<usize>, HighlightStyle)> = highlight_code_line(language, line)
             .into_iter()
             .map(|(range, kind)| (range, highlight_style_for(kind)))
@@ -1156,16 +1355,20 @@ fn render_code_block(
         } else {
             StyledText::new(SharedString::from(line.to_owned())).with_highlights(highlights)
         };
-        lines = lines.child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .font_family(theme::FONT_MONO)
-                .text_size(px(theme::size::MONO_LOG + bump))
-                .line_height(px(theme::size::MONO_LOG_LINE + bump))
-                .text_color(theme::BODY)
-                .child(styled),
-        );
+        let row = div()
+            .flex_none()
+            .whitespace_nowrap()
+            .font_family(theme::FONT_MONO)
+            .text_size(px(theme::size::MONO_LOG + bump))
+            .line_height(px(theme::size::MONO_LOG_LINE + bump))
+            .text_color(theme::BODY);
+        let row = if let Some(sel) = selection {
+            let block_id = format!("{}:code:{block_idx}:{line_idx}", sel.item_key);
+            row.child(build_selectable_text(sel, block_id, styled, line))
+        } else {
+            row.child(styled)
+        };
+        lines = lines.child(row);
     }
 
     div()
@@ -1177,7 +1380,11 @@ fn render_code_block(
         .border_color(theme::LINE)
         .overflow_hidden()
         .child(header)
-        .child(lines)
+        .child(sideways(
+            format!("rich-code-{message_key}-{block_idx}"),
+            lines,
+            scroll,
+        ))
         .into_any_element()
 }
 
@@ -1186,6 +1393,8 @@ fn render_diff_block(
     block_idx: usize,
     lines: &[DiffLine],
     bump: f32,
+    selection: Option<BodyRow<'_>>,
+    scroll: Option<ScrollHandle>,
 ) -> AnyElement {
     let header = div()
         .flex()
@@ -1205,18 +1414,9 @@ fn render_diff_block(
             "Diff",
         ));
 
-    let mut rows = div()
-        .id(SharedString::from(format!(
-            "rich-diff-{message_key}-{block_idx}"
-        )))
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .overflow_x_scroll()
-        .py(px(6.0));
+    let mut rows = div().flex_none().min_w_full().flex().flex_col().py(px(6.0));
 
-    for line in lines {
+    for (line_idx, line) in lines.iter().enumerate() {
         let (bg, fg) = match line.kind {
             DiffLineKind::Hunk => (None, theme::ACCENT),
             DiffLineKind::Addition => (Some(theme::STATUS_POSITIVE), AgentState::Running.color()),
@@ -1232,8 +1432,14 @@ fn render_diff_block(
             .font_family(theme::FONT_MONO)
             .text_size(px(theme::size::MONO_LOG + bump - 0.5))
             .line_height(px(theme::size::MONO_LOG_LINE + bump - 0.5))
-            .text_color(fg)
-            .child(SharedString::from(line.text.clone()));
+            .text_color(fg);
+        row = if let Some(sel) = selection {
+            let block_id = format!("{}:diff:{block_idx}:{line_idx}", sel.item_key);
+            let styled = StyledText::new(SharedString::from(line.text.clone()));
+            row.child(build_selectable_text(sel, block_id, styled, &line.text))
+        } else {
+            row.child(SharedString::from(line.text.clone()))
+        };
         if let Some(bg) = bg {
             row = row.bg(bg);
         }
@@ -1249,7 +1455,11 @@ fn render_diff_block(
         .border_color(theme::LINE)
         .overflow_hidden()
         .child(header)
-        .child(rows)
+        .child(sideways(
+            format!("rich-diff-{message_key}-{block_idx}"),
+            rows,
+            scroll,
+        ))
         .into_any_element()
 }
 
@@ -1262,10 +1472,12 @@ fn table_align(align: TableAlign) -> TextAlign {
 }
 
 fn render_table_block(
+    block_idx: usize,
     headers: &[String],
     alignments: &[TableAlign],
     rows: &[Vec<String>],
     bump: f32,
+    selection: Option<BodyRow<'_>>,
 ) -> AnyElement {
     let mut header_row = div()
         .flex()
@@ -1281,20 +1493,25 @@ fn render_table_block(
             .copied()
             .map(table_align)
             .unwrap_or(TextAlign::Left);
-        header_row = header_row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(10.0))
-                .py(px(6.0))
-                .overflow_hidden()
-                .text_align(align)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(theme::size::CHROME_SMALL + bump))
-                .line_height(px(16.0 + bump))
-                .text_color(theme::INK)
-                .child(SharedString::from(header.clone())),
-        );
+        let cell = div()
+            .flex_1()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(6.0))
+            .overflow_hidden()
+            .text_align(align)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(theme::size::CHROME_SMALL + bump))
+            .line_height(px(16.0 + bump))
+            .text_color(theme::INK);
+        let cell = if let Some(sel) = selection {
+            let block_id = format!("{}:tbl:{block_idx}:h:{col}", sel.item_key);
+            let styled = StyledText::new(SharedString::from(header.clone()));
+            cell.child(build_selectable_text(sel, block_id, styled, header))
+        } else {
+            cell.child(SharedString::from(header.clone()))
+        };
+        header_row = header_row.child(cell);
     }
 
     let mut body = div().flex().flex_col().w_full().min_w_0();
@@ -1310,25 +1527,30 @@ fn render_table_block(
                 theme::RAISED
             });
         for col in 0..headers.len() {
-            let cell = row.get(col).cloned().unwrap_or_default();
+            let cell_text = row.get(col).cloned().unwrap_or_default();
             let align = alignments
                 .get(col)
                 .copied()
                 .map(table_align)
                 .unwrap_or(TextAlign::Left);
-            row_el = row_el.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .overflow_hidden()
-                    .text_align(align)
-                    .text_size(px(theme::size::CHROME_SMALL + bump))
-                    .line_height(px(16.0 + bump))
-                    .text_color(theme::BODY)
-                    .child(SharedString::from(cell)),
-            );
+            let cell = div()
+                .flex_1()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(5.0))
+                .overflow_hidden()
+                .text_align(align)
+                .text_size(px(theme::size::CHROME_SMALL + bump))
+                .line_height(px(16.0 + bump))
+                .text_color(theme::BODY);
+            let cell = if let Some(sel) = selection {
+                let block_id = format!("{}:tbl:{block_idx}:{row_idx}:{col}", sel.item_key);
+                let styled = StyledText::new(SharedString::from(cell_text.clone()));
+                cell.child(build_selectable_text(sel, block_id, styled, &cell_text))
+            } else {
+                cell.child(SharedString::from(cell_text))
+            };
+            row_el = row_el.child(cell);
         }
         body = body.child(row_el);
     }
@@ -1700,7 +1922,7 @@ fn render_inline_svg_block(
     block_idx: usize,
     sanitized: &sanitize::SanitizedSvg,
     bump: f32,
-    window_id: Option<WindowId>,
+    live: Option<&LiveScope<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let cache_key = media::inline_svg_cache_key(&sanitized.bytes);
@@ -1730,6 +1952,7 @@ fn render_inline_svg_block(
             let (dw, dh) = fit_dimensions(item.width, item.height, 420.0, 240.0);
             let preview = item.clone();
             if let Some(image) = item.image.clone() {
+                let window_id = live.map(|live| live.window_id);
                 div()
                     .id(SharedString::from(format!(
                         "rich-svg-{message_key}-{block_idx}"
@@ -1738,10 +1961,14 @@ fn render_inline_svg_block(
                     .items_center()
                     .justify_center()
                     .p(px(10.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        overlays::open_lightbox_for_window(window_id, preview.clone(), cx);
-                    }))
+                    .when_some(window_id, |el, window_id| {
+                        el.cursor_pointer().on_click(cx.listener(
+                            move |_, _: &ClickEvent, _, cx| {
+                                overlays::open_lightbox_for_window(window_id, preview.clone(), cx);
+                                cx.notify();
+                            },
+                        ))
+                    })
                     .child(
                         img(ImageSource::from(image))
                             .w(px(dw))
@@ -1803,54 +2030,86 @@ fn render_inline_svg_block(
 
 #[allow(clippy::too_many_arguments)]
 fn render_prepared_block(
-    session_entity: &Entity<DesktopSession>,
+    live: Option<&LiveScope<'_>>,
     message_key: &str,
     block_idx: usize,
     block: &PreparedRichBlock,
-    root: Option<&Path>,
     body_color: theme::Token,
     bump: f32,
-    window_id: Option<WindowId>,
+    selection: Option<BodyRow<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     match block {
         PreparedRichBlock::Plain(RichBlock::Paragraph(text)) => render_paragraph(
-            session_entity,
+            live,
             message_key,
             block_idx,
             text,
-            root,
             body_color,
             bump,
+            selection,
+            cx,
         ),
-        PreparedRichBlock::Plain(RichBlock::CodeBlock { language, code }) => {
-            render_code_block(message_key, block_idx, language.as_deref(), code, bump)
-        }
+        PreparedRichBlock::Plain(RichBlock::CodeBlock { language, code }) => render_code_block(
+            message_key,
+            block_idx,
+            language.as_deref(),
+            code,
+            bump,
+            selection,
+            code_scroll(live, block_idx, cx),
+        ),
         PreparedRichBlock::Plain(RichBlock::DiffBlock { lines }) => {
-            render_diff_block(message_key, block_idx, lines, bump)
+            let scroll = code_scroll(live, block_idx, cx);
+            render_diff_block(message_key, block_idx, lines, bump, selection, scroll)
         }
         PreparedRichBlock::Plain(RichBlock::TableBlock {
             headers,
             alignments,
             rows,
-        }) => render_table_block(headers, alignments, rows, bump),
+        }) => render_table_block(block_idx, headers, alignments, rows, bump, selection),
         PreparedRichBlock::MermaidOk(diagram) => render_mermaid_inert(diagram, bump),
         PreparedRichBlock::MermaidBlocked(reason) => {
             security_banner("circle-x", "Mermaid blocked", reason.clone(), bump)
         }
         PreparedRichBlock::Html(inspected) => render_inert_html_block(inspected, bump),
         PreparedRichBlock::SvgSanitized(sanitized) => {
-            render_inline_svg_block(message_key, block_idx, sanitized, bump, window_id, cx)
+            render_inline_svg_block(message_key, block_idx, sanitized, bump, live, cx)
         }
         PreparedRichBlock::SvgBlocked(reason) => {
             security_banner("circle-x", "SVG blocked", reason.clone(), bump)
         }
+        PreparedRichBlock::AkDesign(src) => match live {
+            Some(live) => design_card::render_inline_design_card(
+                live.session,
+                &live.entity,
+                live.target,
+                format!("fence-{message_key}-{block_idx}"),
+                live.row_ref(),
+                src,
+                bump,
+                cx,
+            ),
+            None => design_card::render_inert_design_card(
+                format!("fence-{message_key}-{block_idx}"),
+                src,
+                bump,
+            ),
+        },
         PreparedRichBlock::Plain(
             RichBlock::MermaidBlock { .. }
             | RichBlock::InertHtmlBlock { .. }
-            | RichBlock::InertSvgBlock { .. },
+            | RichBlock::InertSvgBlock { .. }
+            | RichBlock::AkDesignBlock { .. },
         ) => unreachable!("rich media blocks are prepared before render"),
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn has_markdown_or_rich_syntax(text: &str) -> bool {
@@ -1869,10 +2128,46 @@ fn has_markdown_or_rich_syntax(text: &str) -> bool {
     {
         return true;
     }
-    !links::extract_file_line_tokens(text).is_empty()
+    contains_ascii_case_insensitive(text, b".akd")
+        || !links::extract_file_line_tokens(text).is_empty()
+        || !links::extract_design_file_tokens(text).is_empty()
 }
 
-fn plain_body_element(text: &str, body_color: theme::Token, bump: f32) -> AnyElement {
+fn selectable_paragraph_element(
+    sel: BodyRow<'_>,
+    block_id: String,
+    styled: StyledText,
+    full_text: &str,
+    body_color: theme::Token,
+    bump: f32,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(14.0 + bump))
+        .line_height(px(21.7 + bump))
+        .text_color(body_color)
+        .child(build_selectable_text(sel, block_id, styled, full_text))
+        .into_any_element()
+}
+
+fn plain_body_element(
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    selection: Option<BodyRow<'_>>,
+) -> AnyElement {
+    if let Some(sel) = selection {
+        return selectable_paragraph_element(
+            sel,
+            format!("{}:p:0", sel.item_key),
+            StyledText::new(SharedString::from(text.to_owned())),
+            text,
+            body_color,
+            bump,
+        );
+    }
     div()
         .w_full()
         .min_w_0()
@@ -1892,7 +2187,16 @@ pub fn render_rich_message_body(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    render_rich_message_body_for_window(session, message_key, text, body_color, bump, None, cx)
+    render_rich_message_body_for_target(
+        session,
+        None,
+        message_key,
+        text,
+        body_color,
+        bump,
+        None,
+        cx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1905,17 +2209,128 @@ pub fn render_rich_message_body_for_window(
     window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    render_rich_message_body_inner(
+        session,
+        None,
+        message_key,
+        text,
+        body_color,
+        bump,
+        window_id,
+        None,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_body_in_row(
+    session: &DesktopSession,
+    target: Option<&crate::session::AgentTarget>,
+    message_key: &str,
+    row: BodyRow<'_>,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_rich_message_body_inner(
+        session,
+        target,
+        message_key,
+        text,
+        body_color,
+        bump,
+        window_id,
+        Some(row),
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_rich_message_body_for_target(
+    session: &DesktopSession,
+    target: Option<&crate::session::AgentTarget>,
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_rich_message_body_inner(
+        session,
+        target,
+        message_key,
+        text,
+        body_color,
+        bump,
+        window_id,
+        None,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rich_message_body_inner(
+    session: &DesktopSession,
+    target: Option<&crate::session::AgentTarget>,
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    window_id: Option<WindowId>,
+    row: Option<BodyRow<'_>>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let live = LiveScope {
+        session,
+        entity: cx.entity(),
+        target,
+        root: links::workspace_root_for_target(session, target, cx),
+        window_id,
+        row,
+    };
+    render_body(
+        Some(&live),
+        message_key,
+        text,
+        body_color,
+        bump,
+        row.filter(|row| row.is_selectable),
+        cx,
+    )
+}
+
+/// Text from outside a conversation: nothing in it may reach the daemon, a thread, or the agent's workspace.
+pub fn render_inert_rich_body(
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_body(None, message_key, text, body_color, bump, None, cx)
+}
+
+fn render_body(
+    live: Option<&LiveScope<'_>>,
+    message_key: &str,
+    text: &str,
+    body_color: theme::Token,
+    bump: f32,
+    selection: Option<BodyRow<'_>>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
     if !has_markdown_or_rich_syntax(text) {
-        return plain_body_element(text, body_color, bump);
+        return plain_body_element(text, body_color, bump, selection);
     }
 
     let prepared = cached_rich_message(text, cx);
     if prepared.blocks.is_empty() {
-        return plain_body_element(text, body_color, bump);
+        return plain_body_element(text, body_color, bump, selection);
     }
 
-    let root = links::workspace_root_for_session(session, cx);
-    let entity = cx.entity();
     let mut column = div()
         .w_full()
         .min_w_0()
@@ -1927,14 +2342,13 @@ pub fn render_rich_message_body_for_window(
         .text_color(body_color);
     for (idx, block) in prepared.blocks.iter().enumerate() {
         column = column.child(render_prepared_block(
-            &entity,
+            live,
             message_key,
             idx,
             block,
-            root.as_deref(),
             body_color,
             bump,
-            window_id,
+            selection,
             cx,
         ));
     }

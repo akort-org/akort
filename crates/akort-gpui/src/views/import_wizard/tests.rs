@@ -1,0 +1,348 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use akort_proto::onboarding::{RecencyBucket, WorkspaceSourceKind};
+
+use super::detect::{
+    DetectedLocalRepo, detect_local_git_repos_in_roots, detect_local_sources_under,
+    shorten_home_path,
+};
+use super::model::removable_copy;
+use super::state::{ensure_selection_initialized, ui_state};
+use super::workspace_data::discover_workspaces_from_parts;
+use super::workspace_ops::unpreviewed_local_sources_from_parts;
+use super::*;
+use crate::v1;
+
+fn make_item(
+    id: &str,
+    kind: Option<&str>,
+    disposition: v1::ImportItemDisposition,
+) -> v1::ImportItem {
+    v1::ImportItem {
+        r#ref: Some(v1::Ref {
+            kind: "import_items".to_owned(),
+            id: id.to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        manifest_id: "import-1".to_owned(),
+        source_path: format!("/src/{id}"),
+        disposition: Some(disposition as i32),
+        item_kind: kind.map(str::to_owned),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn classify_groups_and_selected_item_ids_behave_consistently() {
+    let proj = make_item("i-1", Some("project"), v1::ImportItemDisposition::New);
+    let thread = make_item("i-2", Some("thread"), v1::ImportItemDisposition::New);
+    let mcp = make_item("i-3", Some("mcp_server"), v1::ImportItemDisposition::New);
+    let skipped = make_item("i-4", Some("thread"), v1::ImportItemDisposition::Skipped);
+
+    assert_eq!(classify_import_item_group(&proj), ImportItemGroup::Projects);
+    assert_eq!(
+        classify_import_item_group(&thread),
+        ImportItemGroup::Threads
+    );
+    assert_eq!(
+        classify_import_item_group(&mcp),
+        ImportItemGroup::McpServers
+    );
+    assert!(is_mcp_definition_item(&mcp));
+
+    let all = [&proj, &thread, &mcp, &skipped];
+    assert_eq!(
+        compute_selected_item_ids(&all, None).unwrap(),
+        Vec::<String>::new()
+    );
+
+    let mut deselected = HashSet::new();
+    deselected.insert("i-2".to_owned());
+    assert_eq!(
+        compute_selected_item_ids(&all, Some(&deselected)).unwrap(),
+        vec!["i-1".to_owned(), "i-3".to_owned()]
+    );
+
+    deselected.insert("i-1".to_owned());
+    deselected.insert("i-3".to_owned());
+    assert!(compute_selected_item_ids(&all, Some(&deselected)).is_err());
+}
+
+#[test]
+fn removable_copy_accepts_all_migrated_entity_kinds() {
+    for kind in ["projects", "missions", "threads", "mcp_servers", "imports"] {
+        let r = v1::Ref {
+            kind: kind.to_owned(),
+            id: "x-1".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        };
+        assert!(removable_copy(&r), "expected {kind} to be removable");
+    }
+    let empty = v1::Ref {
+        kind: "missions".to_owned(),
+        id: String::new(),
+        revision: 1,
+        environment_id: "env-local".to_owned(),
+    };
+    assert!(!removable_copy(&empty));
+}
+
+#[test]
+fn detect_local_sources_under_finds_present_installations() {
+    let dir = std::env::temp_dir().join(format!("akort-detect-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".t3/userdata")).unwrap();
+    std::fs::write(dir.join(".t3/userdata/statev2.sqlite"), b"").unwrap();
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+
+    let detected = detect_local_sources_under(&dir);
+    assert_eq!(detected.len(), 2);
+    assert_eq!(detected[0].kind, ImportSourceKind::T3Code);
+    assert_eq!(detected[0].display_path, "~/.t3/userdata");
+    assert_eq!(detected[1].kind, ImportSourceKind::ClaudeCode);
+    assert_eq!(detected[1].display_path, "~/.claude");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn detect_local_git_repos_in_roots_finds_repos_and_skips_hidden() {
+    let root = std::env::temp_dir().join(format!("akort-git-scan-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("alpha/.git")).unwrap();
+    std::fs::create_dir_all(root.join(".hidden/.git")).unwrap();
+    std::fs::create_dir_all(root.join("not-a-repo")).unwrap();
+
+    let found = detect_local_git_repos_in_roots(&[PathBuf::from(&root)]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].display_name, "alpha");
+    assert!(found[0].modified_at_ms.is_some());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn workspace_dedup_and_active_default_selection_work(cx: &mut gpui::TestAppContext) {
+    let now_ms: i64 = 1_800_000_000_000;
+    let day_ms: i64 = 86_400_000;
+    let mk_ts = |ms: i64| {
+        akort_proto::utc_to_timestamp(chrono::DateTime::from_timestamp_millis(ms).unwrap())
+    };
+    let m_t3 = v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: "imp-t3".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: "t3_code".to_owned(),
+            id: "/src/t3".to_owned(),
+            revision: 0,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        item_count: 2,
+        ..Default::default()
+    };
+    let m_cl = v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: "imp-cl".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: "claude_code".to_owned(),
+            id: "/src/cl".to_owned(),
+            revision: 0,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        item_count: 1,
+        ..Default::default()
+    };
+    let mut t3_proj = make_item("p1", Some("project"), v1::ImportItemDisposition::New);
+    t3_proj.manifest_id = "imp-t3".to_owned();
+    t3_proj.title = Some("akort".to_owned());
+    t3_proj.workspace_root = Some("/projects/akort".to_owned());
+    t3_proj.updated_at = Some(mk_ts(now_ms - 120_000));
+
+    let mut t3_thread = make_item("t1", Some("thread"), v1::ImportItemDisposition::New);
+    t3_thread.manifest_id = "imp-t3".to_owned();
+    t3_thread.workspace_root = Some("/projects/akort".to_owned());
+    t3_thread.updated_at = Some(mk_ts(now_ms - 120_000));
+
+    let mut cl_thread = make_item("c1", Some("thread"), v1::ImportItemDisposition::New);
+    cl_thread.manifest_id = "imp-cl".to_owned();
+    cl_thread.workspace_root = Some("/projects/akort/".to_owned());
+    cl_thread.updated_at = Some(mk_ts(now_ms - 300_000));
+
+    let older_local = DetectedLocalRepo {
+        canonical_path: "/projects/legacy".to_owned(),
+        display_name: "legacy".to_owned(),
+        modified_at_ms: Some(now_ms - 30 * day_ms),
+    };
+
+    let workspaces = discover_workspaces_from_parts(
+        &[&m_t3, &m_cl],
+        |id| match id {
+            "imp-t3" => vec![&t3_proj, &t3_thread],
+            "imp-cl" => vec![&cl_thread],
+            _ => vec![],
+        },
+        &[older_local],
+        &[],
+        now_ms,
+    );
+
+    assert_eq!(workspaces.len(), 2);
+    assert_eq!(workspaces[0].display_name, "akort");
+    assert_eq!(workspaces[0].thread_count, 2);
+    assert_eq!(workspaces[0].bucket, RecencyBucket::Active14d);
+    assert_eq!(
+        workspaces[0].sources,
+        vec![WorkspaceSourceKind::T3Code, WorkspaceSourceKind::ClaudeCode]
+    );
+    assert_eq!(workspaces[1].bucket, RecencyBucket::Older15To90d);
+
+    let selected = cx.update(|cx| {
+        ensure_selection_initialized(&workspaces, cx);
+        ui_state(cx).selected_paths.clone()
+    });
+    assert!(selected.contains("/projects/akort"));
+    assert!(!selected.contains("/projects/legacy"));
+    assert_eq!(shorten_home_path("/non-home/akort"), "/non-home/akort");
+}
+
+#[test]
+fn legacy_thread_items_without_workspace_root_join_via_project_key() {
+    let now_ms: i64 = 1_800_000_000_000;
+    let mk_ts = |ms: i64| {
+        akort_proto::utc_to_timestamp(chrono::DateTime::from_timestamp_millis(ms).unwrap())
+    };
+    let manifest = v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: "imp-legacy".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: "claude_code".to_owned(),
+            id: "/home/dev/.claude".to_owned(),
+            revision: 0,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        item_count: 2,
+        ..Default::default()
+    };
+    let mut project = make_item("proj-1", Some("project"), v1::ImportItemDisposition::New);
+    project.manifest_id = "imp-legacy".to_owned();
+    project.project_key = Some("key-legacy".to_owned());
+    project.title = Some("legacy-app".to_owned());
+    project.workspace_root = Some("/projects/legacy-app".to_owned());
+    project.updated_at = Some(mk_ts(now_ms - 60_000));
+
+    let mut thread = make_item("thr-1", Some("thread"), v1::ImportItemDisposition::New);
+    thread.manifest_id = "imp-legacy".to_owned();
+    thread.project_key = Some("key-legacy".to_owned());
+    thread.workspace_root = None;
+    thread.updated_at = Some(mk_ts(now_ms - 30_000));
+
+    let workspaces =
+        discover_workspaces_from_parts(&[&manifest], |_| vec![&project, &thread], &[], &[], now_ms);
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].canonical_path, "/projects/legacy-app");
+    assert_eq!(workspaces[0].thread_count, 1);
+    assert_eq!(
+        workspaces[0].manifest_bindings[0].item_ids,
+        vec!["proj-1".to_owned(), "thr-1".to_owned()]
+    );
+}
+
+#[test]
+fn unpreviewed_local_sources_checks_active_status_kind_and_canonical_path() {
+    let mk_manifest =
+        |id: &str, kind: &str, path: &str, status: v1::ImportStatus| v1::ImportManifest {
+            r#ref: Some(v1::Ref {
+                kind: "imports".to_owned(),
+                id: id.to_owned(),
+                revision: 1,
+                environment_id: "env-local".to_owned(),
+            }),
+            source_ref: Some(v1::Ref {
+                kind: kind.to_owned(),
+                id: path.to_owned(),
+                revision: 0,
+                environment_id: "env-local".to_owned(),
+            }),
+            status: Some(status as i32),
+            ..Default::default()
+        };
+    let cancelled = mk_manifest(
+        "m-cancel",
+        "claude_code",
+        "/home/dev/.claude",
+        v1::ImportStatus::Cancelled,
+    );
+    let other_path = mk_manifest(
+        "m-other",
+        "claude_code",
+        "/tmp/other/.claude",
+        v1::ImportStatus::Previewed,
+    );
+    let active_codex = mk_manifest(
+        "m-codex",
+        "codex",
+        "/home/dev/.codex/",
+        v1::ImportStatus::Committed,
+    );
+    let partial_t3 = mk_manifest(
+        "m-t3-partial",
+        "t3_code",
+        "/home/dev/.t3/userdata",
+        v1::ImportStatus::Committed,
+    );
+    let imported_codex = make_item("cx-1", Some("thread"), v1::ImportItemDisposition::Imported);
+    let mut cap_codex = make_item("cx-cap", None, v1::ImportItemDisposition::Skipped);
+    cap_codex.source_path = "/home/dev/.codex#skipped:over_limit:2".to_owned();
+    let imported_t3 = make_item("t3-1", Some("thread"), v1::ImportItemDisposition::Imported);
+    let skipped_t3 = make_item("t3-2", Some("thread"), v1::ImportItemDisposition::Skipped);
+
+    let detected = vec![
+        DetectedImportSource {
+            kind: ImportSourceKind::ClaudeCode,
+            full_path: "/home/dev/.claude".to_owned(),
+            display_path: "~/.claude".to_owned(),
+        },
+        DetectedImportSource {
+            kind: ImportSourceKind::Codex,
+            full_path: "/home/dev/.codex".to_owned(),
+            display_path: "~/.codex".to_owned(),
+        },
+        DetectedImportSource {
+            kind: ImportSourceKind::T3Code,
+            full_path: "/home/dev/.t3/userdata".to_owned(),
+            display_path: "~/.t3/userdata".to_owned(),
+        },
+    ];
+    let unpreviewed = unpreviewed_local_sources_from_parts(
+        &[&cancelled, &other_path, &active_codex, &partial_t3],
+        |id| match id {
+            "m-codex" => vec![&imported_codex, &cap_codex],
+            "m-t3-partial" => vec![&imported_t3, &skipped_t3],
+            _ => vec![],
+        },
+        detected,
+    );
+    let kinds: Vec<_> = unpreviewed.into_iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![ImportSourceKind::ClaudeCode, ImportSourceKind::T3Code]
+    );
+}

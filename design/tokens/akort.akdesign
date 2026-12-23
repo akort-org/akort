@@ -1,0 +1,108 @@
+tokens "Akort" modes=[dark] {
+  color bg.canvas = #09090b
+  color bg.card = #13151b
+  color bg.dots = #12141b
+  color bg.elevated = #181b23
+  color bg.selected-tint = #17233d
+  color bg.sidebar = #0d0e12
+  color bg.surface-active = #252b3b
+  color bg.tonal = #1e222d
+  color bg.tray = #1b1f29
+  color border.accent = #5a4c86
+  color border.amber = #4d3a1b
+  color border.card = #282e3d
+  color border.edge = #3d465b
+  color border.focus = #a689f1
+  color border.hairline = #1b1e28
+  color border.hover = #32394b
+  color border.idle = #6e7890
+  color border.line = #232836
+  color border.path = #76809a
+  color border.positive = #1d5245
+  color border.primary = #4b7bf5
+  color border.purple = #3d2f60
+  color border.rose = #50242e
+  color border.subtle = #32394b
+  color brand.accent = #a78bfa
+  color brand.indigo = #6366f1
+  color brand.mark = #e5a93b
+  color brand.primary = #3064e8
+  color brand.primary-keycap = #3a6ae8
+  color brand.tint = #1b294a
+  radius radius.btn = 8
+  radius radius.card = 14
+  radius radius.chip = 6
+  radius radius.input = 10
+  radius radius.pill = 999
+  radius radius.squircle = 7
+  radius radius.xs = 4
+  space space.card-x = 13
+  space space.card-y = 11
+  space space.compact = 10
+  space space.gutter = 19
+  space space.hair = 2
+  space space.inset = 14
+  space space.lg = 16
+  space space.line = 1
+  space space.link = 7
+  space space.md = 12
+  space space.page = 18
+  space space.pane = 17
+  space space.pill = 5
+  space space.quiet = 9
+  space space.sm = 8
+  space space.snug = 6
+  space space.tick = 3
+  space space.turn = 22
+  space space.xl = 20
+  space space.xs = 4
+  space space.xxl = 24
+  space space.xxxl = 32
+  color state.done = #94a3b8
+  color state.needs-you = #fcd34d
+  color state.queued = #c3acff
+  color state.rose = #fda4af
+  color state.running = #6ee7b7
+  color state.waiting = #93c5fd
+  color status.blue = #162b4d
+  color status.positive = #11342c
+  color status.purple = #271f3f
+  color status.rose = #3a1b24
+  color status.warn = #2e2311
+  color text.body = #d5d9e4
+  color text.disabled = #727b90
+  color text.ink = #f4f5f8
+  color text.muted = #9fa7b8
+  color text.on-amber = #09090b
+  color text.on-primary = #ffffff
+  color text.tertiary = #8d96aa
+}
+
+styles {
+  text "app-body" font="Inter" weight=400 size=14 line-height=22
+  text "app-chrome" font="Inter" weight=400 size=12.5 line-height=20
+  text "app-counter" font="JetBrains Mono" weight=400 size=11 line-height=18
+  text "app-counter-tight" font="JetBrains Mono" weight=400 size=11 line-height=16
+  text "app-heading" font="Inter" weight=400 size=15 line-height=24
+  text "app-log" font="JetBrains Mono" weight=400 size=12 line-height=18
+  text "app-meta" font="Inter" weight=400 size=12 line-height=19
+  text "app-meta-row" font="Inter" weight=400 size=12 line-height=18
+  text "app-monogram" font="Inter" weight=400 size=10.4 line-height=16
+  text "app-note" font="Inter" weight=400 size=13 line-height=20
+  text "app-question" font="Inter" weight=400 size=13.5 line-height=20
+  text "app-return" font="Inter" weight=400 size=11 line-height=18
+  text "app-section" font="Inter" weight=400 size=11 line-height=18
+  text "app-title" font="Inter" weight=400 size=13 line-height=21
+  text "app-tray" font="Inter" weight=400 size=11.5 line-height=18
+  text "body-md" font="Inter" weight=400 size=13 line-height=20
+  text "body-sm" font="Inter" weight=400 size=12 line-height=17
+  text "display-sm" font="Inter" weight=600 size=22 line-height=28
+  text "label-md" font="Inter" weight=500 size=13 line-height=18
+  text "label-sm" font="Inter" weight=500 size=12 line-height=16
+  text "mono-md" font="JetBrains Mono" weight=500 size=12 line-height=16
+  text "mono-sm" font="JetBrains Mono" weight=400 size=12 line-height=16
+  text "section-cap" font="Inter" weight=600 size=12 line-height=16 letter-spacing=0.6
+  text "title-lg" font="Inter" weight=600 size=16 line-height=22
+  text "title-md" font="Inter" weight=600 size=14 line-height=20
+  text "title-sm" font="Inter" weight=600 size=13 line-height=18
+}

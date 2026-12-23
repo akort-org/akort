@@ -7,14 +7,18 @@ use crate::daemon::DaemonConfig;
 use crate::fixture::{at, ids};
 use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("akort-mcp-tools-{label}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
+    }
+
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.0
     }
 }
 
@@ -24,7 +28,7 @@ impl Drop for TempDir {
     }
 }
 
-fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
+pub(super) fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
     AkortDaemon::open(
         DaemonConfig::new(&dir.0)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
@@ -84,13 +88,13 @@ fn enum_of(tool: &ToolDefinition, key: &str) -> Vec<String> {
 #[test]
 fn eleven_role_tool_counts_budgets_and_determinism_match_doc_07() {
     let expected = [
-        (CanonicalRole::Root, 20usize, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (CanonicalRole::Root, 23usize, MAX_COORDINATOR_SCHEMA_TOKENS),
         (
             CanonicalRole::SubCoordinator,
-            19,
+            22,
             MAX_COORDINATOR_SCHEMA_TOKENS,
         ),
-        (CanonicalRole::Lead, 24, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (CanonicalRole::Lead, 27, MAX_COORDINATOR_SCHEMA_TOKENS),
         (CanonicalRole::Implementer, 11, MAX_WORKER_SCHEMA_TOKENS),
         (
             CanonicalRole::HighReasoningImplementer,
@@ -123,8 +127,11 @@ fn eleven_role_tool_counts_budgets_and_determinism_match_doc_07() {
             role.as_str()
         );
         let tokens = estimate_schema_tokens(&tools_first);
-        if role == CanonicalRole::Lead {
-            println!("F183 Lead schema tokens = {tokens}");
+        if matches!(
+            role,
+            CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+        ) {
+            println!("F183 {} schema tokens = {tokens}", role.as_str());
         }
         assert!(
             tokens <= max_tokens,
@@ -971,7 +978,7 @@ async fn insert_binding(daemon: &AkortDaemon, binding_id: &str, actor: &str, tab
         .expect("binding");
 }
 
-async fn agent_actor(
+pub(super) async fn agent_actor(
     daemon: &AkortDaemon,
     authority: &McpTokenAuthority,
     agent_id: &str,

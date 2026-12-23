@@ -63,10 +63,11 @@ pub const MAX_LINK_HISTORY: usize = 32;
 
 fn valid_workspace_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    let path = Path::new(trimmed);
+    let normalized = akort_proto::normalize_folder_path(trimmed);
+    let path = Path::new(&normalized);
     (path.is_absolute() && path.parent().is_some()).then(|| path.to_path_buf())
 }
 
@@ -79,29 +80,21 @@ fn session_environment_id(session: &DesktopSession) -> &str {
 }
 
 fn active_mission_id_for_session(session: &DesktopSession) -> Option<String> {
-    if let Some(target) = session.inline_agent.as_ref()
-        && !target.mission_id.is_empty()
-    {
-        return Some(target.mission_id.clone());
+    let inline = session.inline_agent.as_ref().map(|t| t.mission_id.as_str());
+    if let Some(id) = inline.filter(|id| !id.is_empty()) {
+        return Some(id.to_owned());
     }
     if !session.active_mission_id.is_empty() {
         return Some(session.active_mission_id.clone());
     }
-    session
-        .selected_agent_id
-        .as_deref()
-        .map(|agent_id| session.mission_id_for_agent(agent_id))
-        .filter(|id| !id.is_empty())
+    let id = session.mission_id_for_agent(session.selected_agent_id.as_deref()?);
+    (!id.is_empty()).then_some(id)
 }
 
 fn active_project_id_for_session(session: &DesktopSession) -> Option<String> {
-    let mission_id = active_mission_id_for_session(session)?;
-    session
-        .snapshot
-        .missions
-        .get(&mission_id)
-        .map(|mission| mission.project_id.clone())
-        .filter(|id| !id.is_empty())
+    let mid = active_mission_id_for_session(session)?;
+    let pid = &session.snapshot.missions.get(&mid)?.project_id;
+    (!pid.is_empty()).then(|| pid.clone())
 }
 
 pub fn cache_project_roots(env_id: &str, projects: &[v1::Project], cx: &mut App) {
@@ -172,46 +165,91 @@ pub fn workspace_root(cx: &App) -> PathBuf {
 }
 
 pub fn workspace_root_for_session(session: &DesktopSession, cx: &App) -> Option<PathBuf> {
+    workspace_root_for_target(session, None, cx)
+}
+
+pub fn workspace_root_for_target(
+    session: &DesktopSession,
+    target: Option<&crate::session::AgentTarget>,
+    cx: &App,
+) -> Option<PathBuf> {
     if let Some(root) = cx
         .try_global::<FileLinkState>()
-        .and_then(|state| state.workspace_root_override.clone())
+        .and_then(|s| s.workspace_root_override.clone())
     {
         return Some(root);
     }
-    let active_mission_id = active_mission_id_for_session(session);
-    if let Some(project_id) = active_project_id_for_session(session) {
+    let (active_mission_id, target_project_id) = match target {
+        Some(_) => {
+            let (pt, pid) = session.build_preview_target_for_agent(target);
+            let pid = (!pid.is_empty()).then_some(pid);
+            let mid = pt.mission_id;
+            (
+                mid.or_else(|| active_mission_id_for_session(session)),
+                pid.or_else(|| active_project_id_for_session(session)),
+            )
+        }
+        None => (
+            active_mission_id_for_session(session),
+            active_project_id_for_session(session),
+        ),
+    };
+    if let Some(mid) = active_mission_id.as_deref() {
+        let store_snap;
+        let mission = match session.snapshot.missions.get(mid) {
+            Some(m) => Some(m),
+            None => {
+                store_snap = session.store.snapshot();
+                store_snap.missions.get(mid)
+            }
+        };
+        if let Some(m) = mission
+            && let Some(first) = m.target_folders.first()
+            && target_project_id
+                .as_deref()
+                .is_none_or(|p| m.project_id.trim().is_empty() || m.project_id.trim() == p)
+        {
+            return valid_workspace_path(first);
+        }
+    }
+    if let Some(pid) = target_project_id.as_deref() {
         let env_id = session_environment_id(session);
         if let Some(root) = cx
             .try_global::<FileLinkState>()
-            .and_then(|state| state.project_roots.get(&(env_id.to_owned(), project_id)))
+            .and_then(|s| s.project_roots.get(&(env_id.to_owned(), pid.to_owned())))
         {
             return Some(root.clone());
         }
-    }
-    let active_agent_id = session
-        .inline_agent
-        .as_ref()
-        .map(|target| target.agent_id.as_str())
-        .filter(|id| !id.is_empty())
-        .or(session.selected_agent_id.as_deref());
-    if let Some(agent_id) = active_agent_id {
-        for node in session.snapshot.plan_nodes.values() {
-            if node.owner != agent_id {
-                continue;
-            }
-            if let Some(mission_id) = active_mission_id.as_deref() {
-                let owner_mission = session.mission_id_for_agent(&node.owner);
-                if !owner_mission.is_empty() && owner_mission != mission_id {
-                    continue;
-                }
-            }
-            if let Some(path) = node
-                .worktree_ref
+        let proj = session.snapshot.projects.get(pid).cloned().or_else(|| {
+            (!session.projects_hydrated)
+                .then(|| session.all_projects())?
+                .into_iter()
+                .find(|p| p.r#ref.as_ref().is_some_and(|r| r.id == pid))
+        });
+        if let Some(p) = proj
+            && p.workspace_ref
                 .as_ref()
-                .and_then(|worktree| valid_workspace_path(&worktree.id))
-            {
-                return Some(path);
-            }
+                .is_none_or(|w| w.id.trim().is_empty())
+            && let Some(first) = p.settings.as_ref().and_then(|s| s.tracked_folders.first())
+        {
+            return valid_workspace_path(&first.path);
+        }
+    }
+    let inline_id = session.inline_agent.as_ref().map(|t| t.agent_id.as_str());
+    let agent_id = target
+        .map(|t| t.agent_id.as_str())
+        .filter(|id| !id.is_empty())
+        .or_else(|| inline_id.filter(|id| !id.is_empty()))
+        .or(session.selected_agent_id.as_deref());
+    if let Some(agent_id) = agent_id {
+        let mis = active_mission_id.as_deref();
+        if let Some(path) = session.snapshot.plan_nodes.values().find_map(|n| {
+            let om = (n.owner == agent_id).then(|| session.mission_id_for_agent(&n.owner))?;
+            mis.is_none_or(|m| om.is_empty() || om == m)
+                .then_some(n.worktree_ref.as_ref()?)
+                .and_then(|w| valid_workspace_path(&w.id))
+        }) {
+            return Some(path);
         }
     }
     let cwd = std::env::current_dir().ok()?;
@@ -352,7 +390,7 @@ fn check_disallowed_scheme(raw: &str) -> Result<(), LinkError> {
     if lower.starts_with("//") {
         return Err(LinkError::DisallowedScheme("//".to_owned()));
     }
-    const SCHEMES: [&str; 14] = [
+    const SCHEMES: [&str; 13] = [
         "http://",
         "https://",
         "file://",
@@ -360,7 +398,6 @@ fn check_disallowed_scheme(raw: &str) -> Result<(), LinkError> {
         "vbscript:",
         "data:",
         "akort://",
-        "t3://",
         "app://",
         "vscode://",
         "ipc://",
@@ -538,9 +575,32 @@ pub fn resolve_workspace_file_link(
     Ok(link)
 }
 
-const KNOWN_EXTENSIONS: [&str; 22] = [
-    ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".md", ".toml", ".json", ".yaml", ".yml",
-    ".proto", ".swift", ".kt", ".css", ".html", ".svg", ".sh", ".sql", ".txt", ".c",
+const KNOWN_EXTENSIONS: [&str; 25] = [
+    ".rs",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".py",
+    ".go",
+    ".md",
+    ".toml",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".proto",
+    ".swift",
+    ".kt",
+    ".css",
+    ".html",
+    ".svg",
+    ".sh",
+    ".sql",
+    ".txt",
+    ".c",
+    ".akd",
+    ".akdesign",
+    ".fig",
 ];
 
 fn token_has_known_extension(path_part: &str) -> bool {
@@ -549,26 +609,20 @@ fn token_has_known_extension(path_part: &str) -> bool {
 }
 
 fn try_extract_candidate(token: &str) -> Option<()> {
-    if token.contains("://") {
-        return None;
-    }
-    if token.starts_with("http:") || token.starts_with("https:") {
+    if token.contains("://") || token.starts_with("http:") || token.starts_with("https:") {
         return None;
     }
     let (path_part, suffix) = split_suffix(token);
     suffix.line?;
     let base = path_part.trim_matches(|c| matches!(c, '(' | '[' | '{' | '"' | '\''));
-    if base.is_empty() || base.contains(char::is_whitespace) {
-        return None;
-    }
-    if base.contains('\\') || base.starts_with("//") {
-        return None;
-    }
-    let has_slash = base.contains('/');
-    if !has_slash && !token_has_known_extension(base) {
-        return None;
-    }
-    if base.chars().any(|c| c.is_control() || c == '\0') {
+    if base.is_empty()
+        || base.contains(char::is_whitespace)
+        || base.contains('\\')
+        || base.starts_with("//")
+        || base.chars().any(|c| c.is_control() || c == '\0')
+        || is_bare_design_ext(base)
+        || (!base.contains('/') && !token_has_known_extension(base))
+    {
         return None;
     }
     Some(())
@@ -618,6 +672,103 @@ pub fn extract_file_line_tokens(text: &str) -> Vec<(Range<usize>, String)> {
         }
     }
     results
+}
+
+/// Extracts workspace-relative `.akdesign` artifact path tokens even without a `:line` suffix.
+pub fn extract_design_file_tokens(text: &str) -> Vec<(Range<usize>, String)> {
+    extract_design_file_tokens_for_root(text, None)
+}
+
+/// Extracts `.akdesign` artifact path tokens valid within `root` (including in-workspace absolute paths).
+pub fn extract_design_file_tokens_for_root(
+    text: &str,
+    root: Option<&Path>,
+) -> Vec<(Range<usize>, String)> {
+    let mut results = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut end = i;
+        let raw = &text[start..end];
+        let trim_start_offset = raw
+            .find(|c: char| !matches!(c, '(' | '[' | '{' | '"' | '\'' | '`' | '<'))
+            .unwrap_or(raw.len());
+        while end > start {
+            let last = text[start..end].chars().next_back().unwrap();
+            if matches!(
+                last,
+                ',' | '.' | ';' | ')' | ']' | '}' | '"' | '\'' | '`' | '>' | ':'
+            ) {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let tok_start = start + trim_start_offset;
+        if tok_start >= end {
+            continue;
+        }
+        let token = &text[tok_start..end];
+        if normalize_design_rel_path_for_root(root, token).is_some() {
+            results.push((tok_start..end, token.to_owned()));
+        }
+    }
+    results
+}
+
+fn is_bare_design_ext(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.eq_ignore_ascii_case(".akd") || name.eq_ignore_ascii_case(".akdesign")
+}
+
+fn is_valid_normalized_design_rel(relative_path: &str) -> bool {
+    if is_bare_design_ext(relative_path) {
+        return false;
+    }
+    let lower = relative_path.to_ascii_lowercase();
+    lower.ends_with(".akd") || lower.ends_with(".akdesign")
+}
+
+pub fn normalize_design_rel_path(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    let link = validate_workspace_file_link_lexical(Path::new("/akort-workspace"), trimmed).ok()?;
+    if link.relative_path.is_empty() || !is_valid_normalized_design_rel(&link.relative_path) {
+        return None;
+    }
+    Some(link.relative_path)
+}
+
+pub fn normalize_design_rel_path_for_root(root: Option<&Path>, token: &str) -> Option<String> {
+    if let Some(root) = root {
+        let trimmed = token.trim();
+        if !trimmed.contains('\\')
+            && !trimmed.contains("..")
+            && let Ok(link) = validate_workspace_file_link_lexical(root, trimmed)
+            && !link.relative_path.is_empty()
+            && is_valid_normalized_design_rel(&link.relative_path)
+        {
+            return Some(link.relative_path);
+        }
+    }
+    normalize_design_rel_path(token)
 }
 
 #[cfg(test)]
@@ -810,5 +961,35 @@ mod tests {
             set_workspace_root_for_test(None, cx);
             assert_ne!(workspace_root(cx), PathBuf::from("/tmp/ws"));
         });
+    }
+
+    #[test]
+    fn extracts_absolute_in_workspace_design_tokens_and_rejects_outside_paths() {
+        let ws = root();
+        let text = "Inspect /workspace/project/design/hero.akdesign and /workspace/project/design/modal.akdesign:12 (not /etc/outside.akdesign or /workspace/project2/sneaky.akdesign or /workspace/project/../other/x.akdesign).";
+        let tokens: Vec<String> = extract_design_file_tokens_for_root(text, Some(&ws))
+            .into_iter()
+            .map(|(_, tok)| tok)
+            .collect();
+        assert_eq!(
+            tokens,
+            vec![
+                "/workspace/project/design/hero.akdesign",
+                "/workspace/project/design/modal.akdesign:12",
+            ]
+        );
+        let normalized: Vec<String> = tokens
+            .iter()
+            .filter_map(|tok| normalize_design_rel_path_for_root(Some(&ws), tok))
+            .collect();
+        assert_eq!(
+            normalized,
+            vec!["design/hero.akdesign", "design/modal.akdesign"]
+        );
+        assert!(extract_design_file_tokens(text).is_empty());
+        assert_eq!(
+            normalize_design_rel_path_for_root(Some(&ws), "/etc/outside.akdesign"),
+            None
+        );
     }
 }

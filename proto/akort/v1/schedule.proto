@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+
+service ScheduleService {
+  rpc UpsertScheduledTask(UpsertScheduledTaskRequest) returns (Receipt);
+  rpc ListScheduledTasks(ListScheduledTasksRequest) returns (ListScheduledTasksResponse);
+  rpc DeleteScheduledTask(DeleteScheduledTaskRequest) returns (Receipt);
+  rpc RunScheduledTaskNow(RunScheduledTaskNowRequest) returns (Receipt);
+}
+
+enum ScheduledTaskRunStatus {
+  SCHEDULED_TASK_RUN_STATUS_NEVER = 0;
+  SCHEDULED_TASK_RUN_STATUS_SUCCEEDED = 1;
+  SCHEDULED_TASK_RUN_STATUS_FAILED = 2;
+  SCHEDULED_TASK_RUN_STATUS_RUNNING = 3;
+}
+
+message IntervalTrigger {
+  uint64 every_ms = 1;
+}
+
+message FixedTimeTrigger {
+  string time_of_day = 1;
+  repeated uint32 weekdays = 2;
+  string timezone = 3;
+}
+
+message CronTrigger {
+  string expression = 1;
+  string timezone = 2;
+}
+
+message OnceTrigger {
+  int64 run_at_ms = 1;
+}
+
+message ScheduledTaskTrigger {
+  oneof kind {
+    IntervalTrigger interval = 1;
+    FixedTimeTrigger fixed_time = 2;
+    CronTrigger cron = 3;
+    OnceTrigger once = 4;
+  }
+}
+
+message ScheduledTask {
+  string id = 1;
+  string project_id = 2;
+  optional string bound_mission_id = 3;
+  string title = 4;
+  string prompt = 5;
+  ScheduledTaskTrigger trigger = 6;
+  bool enabled = 7;
+  bool fresh_session = 8;
+  optional uint32 max_iterations = 9;
+  uint32 run_count = 10;
+  optional int64 next_run_at_ms = 11;
+  optional int64 last_run_at_ms = 12;
+  optional ScheduledTaskRunStatus last_run_status = 13;
+  optional string last_run_mission_id = 14;
+  optional string last_error = 15;
+  int64 created_at_ms = 16;
+  int64 updated_at_ms = 17;
+  string client_request_id = 18;
+  uint64 revision = 19;
+}
+
+message UpsertScheduledTaskRequest {
+  CommandMeta meta = 1;
+  optional string scheduled_task_id = 2;
+  optional string project_id = 3;
+  optional string bound_mission_id = 4;
+  optional string title = 5;
+  optional string prompt = 6;
+  optional ScheduledTaskTrigger trigger = 7;
+  optional bool enabled = 8;
+  optional bool fresh_session = 9;
+  optional uint32 max_iterations = 10;
+  bool clear_max_iterations = 11;
+  bool clear_bound_mission = 12;
+}
+
+message ListScheduledTasksRequest {
+  Window window = 1;
+  optional string project_id = 2;
+  optional string scheduled_task_id = 3;
+  optional bool enabled_only = 4;
+}
+
+message ListScheduledTasksResponse {
+  repeated ScheduledTask rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message DeleteScheduledTaskRequest {
+  CommandMeta meta = 1;
+  string scheduled_task_id = 2;
+}
+
+message RunScheduledTaskNowRequest {
+  CommandMeta meta = 1;
+  string scheduled_task_id = 2;
+}

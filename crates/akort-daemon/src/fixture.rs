@@ -334,6 +334,7 @@ fn seed_projects_and_agents(tx: &mut Tx) {
             name: name.to_owned(),
             workspace_ref: r(tx, "workspaces", workspace),
             created_at: Some(ts(at(7, 30))),
+            settings: None,
         });
     }
 
@@ -640,6 +641,8 @@ fn seed_missions(tx: &mut Tx) {
                 owner_environment_id: owner_env.to_owned(),
                 checkpoint: None,
                 runtime_mode: None,
+                target_folders: Vec::new(),
+                ..Default::default()
             },
         );
     }
@@ -760,6 +763,7 @@ fn seed_coordinator(tx: &mut Tx) {
             occurred_at: Some(ts(occurred_at)),
             body: Some(body),
             attachments: Vec::new(),
+            citations: Vec::new(),
         });
     }
     if let Some(meta) = tx.internal().agents.get_mut(AGENT_COORDINATOR) {
@@ -874,6 +878,7 @@ fn seed_coordinator(tx: &mut Tx) {
             occurred_at: Some(ts(occurred_at)),
             body: Some(body),
             attachments: Vec::new(),
+            citations: Vec::new(),
         });
     }
 

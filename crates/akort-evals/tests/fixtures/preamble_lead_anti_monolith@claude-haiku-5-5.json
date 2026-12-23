@@ -7,8 +7,8 @@
     "executed_model": "claude-haiku-5-5",
     "provider_model_id": "claude-haiku-5-5",
     "latency_ms": 1,
-    "input_tokens": 1419,
+    "input_tokens": 1427,
     "output_tokens": 39,
-    "transcript_digest": "a57ba52959edcb46f29968c6cc1361f0817d0314bc03e52ef7d912a707072c00"
+    "transcript_digest": "f7caf0ec223200946f29758bed19b0114655b5e5eabd07e477b18b510047a475"
   }
 }

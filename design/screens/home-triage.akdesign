@@ -1,0 +1,79 @@
+use "components/chrome.akdesign" as chrome
+use "components/home.akdesign" as home
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Home Triage" id="home.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="triage.rail" {
+    slot "home-row" {
+      instance "chrome::NavHomeActive" id="triage.rail.home"
+    }
+  }
+  frame "Main" id="triage.main" w=1280 h=960 layout=column {
+    instance "chrome::PageHeader" id="triage.header"
+    frame "Page" id="triage.page" w=1280 h=886 layout=column items=center gap=$tok.space.xxl py=$tok.space.xxl {
+      instance "home::HomeTopRow" id="triage.top"
+      instance "home::LaunchComposer" id="triage.launch"
+      frame "Needs" id="triage.needs" w=1080 h=hug layout=column gap=$tok.space.lg {
+        instance "home::SectionNeedsYou" id="triage.needs.label"
+        frame "Needs Cards" id="triage.needs.cards" w=hug h=hug layout=row items=center gap=$tok.space.lg {
+          instance "home::TriageBlocking" id="triage.needs.refresh"
+          instance "home::TriageApproval" id="triage.needs.snapshots"
+        }
+      }
+      frame "Active" id="triage.active" w=1080 h=hug layout=column gap=$tok.space.lg {
+        instance "home::SectionActive" id="triage.active.label" {
+          override "home.section.active.count/prim.count-pill.neutral.label" text="4"
+        }
+        frame "Atlas" id="triage.atlas" clip=true w=1080 h=hug layout=column p=$tok.space.line fill=$tok.bg.card radius=$tok.radius.card {
+          stroke $tok.border.card
+          instance "home::ProjectHead" id="triage.atlas.head" {
+            override "home.project-head.name" text="Atlas"
+            override "home.project-head.count" text="3 threads"
+            override "home.project-head.tile/prim.tile.project.label" text="A"
+          }
+          instance "home::HomeThreadRow" id="triage.live" {
+            override "home.thread-row.title" text="Live courier tracking"
+            override "home.thread-row.summary" text="18 agents working, 6 waiting, 1 queued, 1 waiting for you"
+            override "home.thread-row.dot" fill=$tok.state.needs-you
+            slot "state" {
+              instance "prim::StateNeedsYou" id="triage.live.state"
+            }
+          }
+          instance "home::HomeThreadRow" id="triage.search" {
+            override "home.thread-row.title" text="Search ranking"
+            override "home.thread-row.summary" text="4 agents working, 1 waiting"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="triage.search.state"
+            }
+          }
+          instance "home::HomeThreadRow" id="triage.address" {
+            override "home.thread-row.title" text="Address import"
+            override "home.thread-row.summary" text="3 agents waiting"
+            override "home.thread-row.dot" fill=$tok.state.waiting
+            slot "state" {
+              instance "prim::StateWaiting" id="triage.address.state"
+            }
+          }
+        }
+        frame "Beacon" id="triage.beacon" clip=true w=1080 h=hug layout=column p=$tok.space.line fill=$tok.bg.card radius=$tok.radius.card {
+          stroke $tok.border.card
+          instance "home::ProjectHead" id="triage.beacon.head" {
+            override "home.project-head.name" text="Beacon"
+            override "home.project-head.count" text="1 thread"
+            override "home.project-head.tile/prim.tile.project.label" text="B"
+          }
+          instance "home::HomeThreadRow" id="triage.usage" {
+            override "home.thread-row.title" text="Usage export"
+            override "home.thread-row.summary" text="2 agents working"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="triage.usage.state"
+            }
+          }
+        }
+      }
+    }
+    instance "chrome::StatusBar" id="triage.status"
+  }
+}

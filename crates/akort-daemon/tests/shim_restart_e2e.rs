@@ -638,6 +638,7 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
                     effort_key: None,
                     execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
                 }),
+                target_folders: Vec::new(),
             })
             .await
             .expect("create_mission");
@@ -691,6 +692,7 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
             .send(v1::SendRequest {
                 meta: command_meta(agent_target.clone()),
                 message_ref: staged.result,
+                ..Default::default()
             })
             .await
             .expect("send");

@@ -14,8 +14,9 @@ use akort_proto::{
     MAX_WITNESS_DIGEST_BYTES, validate_approve_model, validate_model_approval_binding,
 };
 use akort_proto::{
-    validate_approve_design, validate_bind_tab, validate_browser_origin,
-    validate_create_thread_read_grant, validate_revise_design, validate_tab_binding,
+    MAX_STAGE_IMPORT_SELECTED_ITEMS, validate_approve_design, validate_bind_tab,
+    validate_browser_origin, validate_create_thread_read_grant, validate_revise_design,
+    validate_stage_import, validate_tab_binding,
 };
 use prost::Message;
 
@@ -1368,6 +1369,38 @@ fn grants_tab_bindings_and_design_decisions_mirror_0012() {
             field: "artifact_revision",
             value: 0,
             min: 1
+        })
+    );
+}
+
+#[test]
+fn stage_import_selected_item_ids_respect_bounds() {
+    let req = |ids: Vec<String>| v1::StageImportRequest {
+        meta: None,
+        manifest_ref: None,
+        duplicate_policy: None,
+        selected_item_ids: ids,
+    };
+    assert_eq!(validate_stage_import(&req(Vec::new())), Ok(()));
+    assert_eq!(
+        validate_stage_import(&req(vec!["item-1".into(), "item-2".into()])),
+        Ok(())
+    );
+    assert_eq!(
+        validate_stage_import(&req(vec!["".into()])),
+        Err(ConversionError::Missing {
+            field: "selected_item_ids"
+        })
+    );
+    let over = (0..=MAX_STAGE_IMPORT_SELECTED_ITEMS)
+        .map(|i| format!("item-{i}"))
+        .collect();
+    assert_eq!(
+        validate_stage_import(&req(over)),
+        Err(ConversionError::AboveMaximum {
+            field: "selected_item_ids",
+            value: (MAX_STAGE_IMPORT_SELECTED_ITEMS + 1) as u64,
+            max: MAX_STAGE_IMPORT_SELECTED_ITEMS as u64,
         })
     );
 }

@@ -3,13 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::ConversionError;
+use akort_proto::account_name::account_home_path;
 
 use super::world::{World, bump, ts};
 use super::{Committed, Rejection, Shared, issue, revision_conflict};
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
 
+mod account_homes;
+mod named_login;
+pub(super) use account_homes::seed_account_homes;
+pub(super) use named_login::add_named_account;
+
 type R<T> = Result<T, ClientError>;
+
+/// The demo host's folder of account homes.
+const ACCOUNTS_ROOT: &str = if cfg!(windows) {
+    r"C:\Users\me\.akort\accounts"
+} else {
+    "/Users/me/.akort/accounts"
+};
 
 const DEFAULT_POLICY_REVISION: u64 = 1;
 const SCARCE_TIER_MODELS: &[&str] = &["gpt-6.3-astra"];
@@ -652,7 +665,7 @@ fn is_account_home(home: &str, provider: &str, account_id: &str) -> bool {
     ]
 }
 
-/// The stored wire row, as the daemon's `to_wire` renders it from the checked binding (no label).
+/// The stored wire row, as the daemon's `to_wire` renders it from the checked binding.
 fn stored_source(
     source: &v1::AccountSource,
     binding: &Binding,
@@ -668,6 +681,7 @@ fn stored_source(
         }),
         kind: Some(binding.kind() as i32),
         harness_key: source.harness_key.clone(),
+        label: source.label.clone(),
         priority: source.priority,
         enabled: source.enabled,
         base_url: binding.base_url().map(str::to_owned),
@@ -676,7 +690,6 @@ fn stored_source(
         refresh_owner: Some(binding.refresh_owner() as i32),
         home_path: binding.home_path().map(str::to_owned),
         generation,
-        ..Default::default()
     }
 }
 
@@ -1233,6 +1246,7 @@ impl Shared {
             }),
             rows: out,
             at: None,
+            accounts_root: Some(ACCOUNTS_ROOT.to_owned()),
         })
     }
 
@@ -1240,7 +1254,32 @@ impl Shared {
         &self,
         request: v1::AddAccountSourceRequest,
     ) -> R<v1::Receipt> {
-        present(&request.source, "source").and_then(akort_proto::validate_account_source)?;
+        let source = present(&request.source, "source")?;
+        let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
+        let needs_shadow_home = is_local && source.home_path.as_deref().is_none_or(str::is_empty);
+        if needs_shadow_home {
+            crate::command::validate_single_path_component("harness_key", &source.harness_key)?;
+            let id = source_id(source);
+            if !id.is_empty() {
+                crate::command::validate_single_path_component("account_id", id)?;
+            }
+            let mut probe = source.clone();
+            let probe_id = match id {
+                "" => "pending",
+                id => id,
+            };
+            probe.home_path = Some(account_home_path(
+                ACCOUNTS_ROOT,
+                &source.harness_key,
+                probe_id,
+            ));
+            akort_proto::validate_account_source(&probe)?;
+        } else {
+            akort_proto::validate_account_source(source)?;
+        }
+        if let Some(raw) = request.import_source_path.as_deref() {
+            crate::command::validate_import_source_path(is_local, &source.harness_key, raw)?;
+        }
         self.command(
             "add_account_source",
             &request,
@@ -1262,8 +1301,16 @@ impl Shared {
                 {
                     return Err(alias_conflict(active));
                 }
-                let binding = Binding::checked(source, &id)?;
-                let row = stored_source(source, &binding, &id, 1);
+                let effective = if needs_shadow_home {
+                    let mut derived = source.clone();
+                    derived.home_path =
+                        Some(account_home_path(ACCOUNTS_ROOT, &source.harness_key, &id));
+                    derived
+                } else {
+                    source.clone()
+                };
+                let binding = Binding::checked(&effective, &id)?;
+                let row = stored_source(&effective, &binding, &id, 1);
                 let result = source_ref(&row);
                 w.governance.sources.insert(id, row);
                 Ok(Committed::completed(result))
@@ -1321,7 +1368,8 @@ impl Shared {
                 {
                     return Err(alias_conflict(active));
                 }
-                let generation = current.generation + u64::from(binding != was);
+                let changed = binding != was || wanted.label != current.label;
+                let generation = current.generation + u64::from(changed);
                 let row = stored_source(wanted, &binding, &id, generation);
                 let result = source_ref(&row);
                 w.governance.sources.insert(id, row);
@@ -2177,11 +2225,13 @@ mod tests {
         let add = |s| v1::AddAccountSourceRequest {
             meta: meta(&client),
             source: Some(s),
+            import_source_path: None,
         };
         let invalid = client
             .add_account_source(v1::AddAccountSourceRequest {
                 meta: meta(&client),
                 source: None,
+                import_source_path: None,
             })
             .await;
         assert!(matches!(invalid, Err(ClientError::InvalidArgument(_))));
@@ -2461,6 +2511,7 @@ mod tests {
             client.add_account_source(v1::AddAccountSourceRequest {
                 meta: meta(&client),
                 source: Some(source),
+                import_source_path: None,
             })
         };
         let update = |source| {
@@ -2525,6 +2576,24 @@ mod tests {
             code(&update(to_proxy).await.unwrap()),
             invalid,
             "a kind change is a move"
+        );
+
+        let mut local_without_home = bound_source("claude-work", v1::AccountSourceKind::Local);
+        local_without_home.harness_key = "claude".into();
+        local_without_home.home_path = None;
+        let derived_receipt = add(local_without_home).await.unwrap();
+        assert!(completed(&derived_receipt));
+        assert_eq!(
+            stored("claude-work").home_path.as_deref(),
+            Some("/Users/me/.akort/accounts/claude/claude-work")
+        );
+        let mut local_empty_home = bound_source("codex-home", v1::AccountSourceKind::Local);
+        local_empty_home.home_path = Some(String::new());
+        let empty_receipt = add(local_empty_home).await.unwrap();
+        assert!(completed(&empty_receipt));
+        assert_eq!(
+            stored("codex-home").home_path.as_deref(),
+            Some("/Users/me/.akort/accounts/codex/codex-home")
         );
 
         let mut foreign_secret = bound_source("acct-proxy", v1::AccountSourceKind::Cliproxy);
@@ -3064,6 +3133,106 @@ mod tests {
                     target.environment_id
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn add_account_source_validates_import_source_path_and_derived_home_like_daemon() {
+        let (client, _) = ShadowBackend::atlas();
+        let local = |id: &str, provider: &str, identity: &str| v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                kind: "account_sources".into(),
+                id: id.into(),
+                ..Default::default()
+            }),
+            kind: Some(v1::AccountSourceKind::Local as i32),
+            harness_key: provider.into(),
+            priority: 1,
+            enabled: true,
+            upstream_identity: identity.into(),
+            refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+            home_path: None,
+            generation: 1,
+            ..Default::default()
+        };
+        let add = |s, import_path: Option<&str>| v1::AddAccountSourceRequest {
+            meta: meta(&client),
+            source: Some(s),
+            import_source_path: import_path.map(str::to_owned),
+        };
+
+        let claude_ok = client
+            .add_account_source(add(
+                local("claude-personal", "claude", "local:claude:personal"),
+                Some("/home/user/.claude"),
+            ))
+            .await
+            .unwrap();
+        assert!(completed(&claude_ok));
+        let codex_ok = client
+            .add_account_source(add(
+                local("codex-personal", "codex", "local:codex:personal"),
+                Some("/home/user/.codex"),
+            ))
+            .await
+            .unwrap();
+        assert!(completed(&codex_ok));
+
+        assert!(matches!(
+            client
+                .add_account_source(add(
+                    source("custom-a", "u-custom", 1, true),
+                    Some("/home/user/.claude"),
+                ))
+                .await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+
+        for bad_path in [
+            "",
+            "   ",
+            "relative/.claude",
+            "/home/user/./.claude",
+            "/home/user/../.claude",
+            "/bad\0path",
+        ] {
+            let res = client
+                .add_account_source(add(
+                    local("claude-bad-path", "claude", "local:claude:bad-path"),
+                    Some(bad_path),
+                ))
+                .await;
+            assert!(
+                matches!(res, Err(ClientError::InvalidArgument(_))),
+                "expected InvalidArgument for import_source_path {bad_path:?}, got {res:?}"
+            );
+        }
+
+        for unsupported in ["opencode", "antigravity", "local_v1"] {
+            let res = client
+                .add_account_source(add(
+                    local(
+                        &format!("{unsupported}-acct"),
+                        unsupported,
+                        &format!("local:{unsupported}:acct"),
+                    ),
+                    Some("/home/user/.cli"),
+                ))
+                .await;
+            assert!(
+                matches!(res, Err(ClientError::InvalidArgument(_))),
+                "expected InvalidArgument for unsupported provider {unsupported}, got {res:?}"
+            );
+        }
+
+        for bad_id in ["../escape", "a/b", "a\\b", "."] {
+            let res = client
+                .add_account_source(add(local(bad_id, "claude", "local:claude:escape"), None))
+                .await;
+            assert!(
+                matches!(res, Err(ClientError::InvalidArgument(_))),
+                "expected InvalidArgument for account_id {bad_id:?}, got {res:?}"
+            );
         }
     }
 }

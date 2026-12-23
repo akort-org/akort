@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use akort_client::shadow::atlas::{
@@ -31,8 +32,8 @@ use akort_gpui::views::design_inspector::tokens::{
 use akort_gpui::views::design_inspector::{
     ArtifactCacheKey, ArtifactFetchState, Bounds, DesignDocument, DesignInspectorUiState, FigRef,
     GateFeedbackMode, LayerKind, PendingPin, Tokens, cached_canvas_layers, cached_tree_layers,
-    ensure_artifact_loaded, reset_ui_state, retry_artifact_fetch, toggle_layer_collapse,
-    trigger_approve, trigger_revise, trigger_revoke_waiver, trigger_waive,
+    ensure_artifact_loaded, reset_ui_state, retry_artifact_fetch, sync_displayed_design,
+    toggle_layer_collapse, trigger_approve, trigger_revise, trigger_revoke_waiver, trigger_waive,
 };
 use akort_gpui::views::details::{open_design_inspector, render_details};
 use gpui::{
@@ -40,7 +41,11 @@ use gpui::{
     VisualTestContext, Window, div,
 };
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
+
+#[path = "design_inspector/review.rs"]
+mod review;
 
 fn device_scope() -> DeviceScope {
     DeviceScope {
@@ -158,6 +163,24 @@ fn loaded_design_doc() -> Arc<DesignDocument> {
     Arc::new(parse_design_document(&sample_design_json(true)).expect("design parses"))
 }
 
+/// Puts the node's live design on screen with a loaded preview.
+fn show_loaded(session: &DesktopSession, cx: &mut gpui::App) -> ArtifactCacheKey {
+    let shown = sync_displayed_design(session, NODE_MAP_VIEW, cx).expect("design on screen");
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    ui.fetch_state = ArtifactFetchState::Loaded {
+        key: shown.key.clone(),
+        doc: loaded_design_doc(),
+    };
+    shown.key
+}
+
+fn last_status(session: &Entity<DesktopSession>, cx: &TestAppContext) -> Option<String> {
+    session.read_with(cx, |_, app| {
+        app.try_global::<DesignInspectorUiState>()
+            .and_then(|ui| ui.last_status.clone())
+    })
+}
+
 fn shadow_context() -> (
     Arc<tokio::runtime::Runtime>,
     AkortStore,
@@ -246,6 +269,16 @@ fn wait_gate(
 struct InterceptState {
     requests: Mutex<Vec<v1::FetchArtifactRequest>>,
     reply: Mutex<Option<ArtifactReply>>,
+    approvals: Mutex<Vec<v1::ApproveDesignRequest>>,
+    revisions: Mutex<Vec<v1::ReviseDesignRequest>>,
+    messages: AtomicUsize,
+    refuse_messages: AtomicBool,
+    /// Answers change requests itself; the shadow backend has no such design.
+    accept_revisions: AtomicBool,
+    /// Keeps the next message, approval or change request from arriving until released.
+    hold_next: Mutex<Option<oneshot::Receiver<()>>>,
+    /// Client request ID of every message, approval and change request, in order.
+    sent: Mutex<Vec<String>>,
 }
 
 enum ArtifactReply {
@@ -265,12 +298,41 @@ impl InterceptClient {
             state: Arc::new(InterceptState {
                 requests: Mutex::new(Vec::new()),
                 reply: Mutex::new(None),
+                approvals: Mutex::new(Vec::new()),
+                revisions: Mutex::new(Vec::new()),
+                messages: AtomicUsize::new(0),
+                refuse_messages: AtomicBool::new(false),
+                accept_revisions: AtomicBool::new(false),
+                hold_next: Mutex::new(None),
+                sent: Mutex::new(Vec::new()),
             }),
         }
     }
 
     fn respond(&self, reply: ArtifactReply) {
         *self.state.reply.lock() = Some(reply);
+    }
+
+    /// Counts one message to an agent; `Some` when the turn it was meant for is gone.
+    fn refused_message(&self) -> Option<Rpc<v1::Receipt>> {
+        self.state.messages.fetch_add(1, Ordering::SeqCst);
+        let refuse = self.state.refuse_messages.load(Ordering::SeqCst);
+        refuse.then(|| {
+            let error = ClientError::InvalidArgument("the turn already ended".to_owned());
+            Box::pin(async { Err(error) }) as Rpc<v1::Receipt>
+        })
+    }
+
+    fn arrive(&self, meta: Option<&v1::CommandMeta>, call: Rpc<v1::Receipt>) -> Rpc<v1::Receipt> {
+        let id = meta.map(|meta| meta.client_request_id.clone());
+        self.state.sent.lock().push(id.unwrap_or_default());
+        match self.state.hold_next.lock().take() {
+            None => call,
+            Some(release) => Box::pin(async move {
+                release.await.ok();
+                call.await
+            }),
+        }
     }
 
     fn requests(&self) -> Vec<v1::FetchArtifactRequest> {
@@ -286,6 +348,44 @@ macro_rules! delegate_client {
                     self.inner.$method(request)
                 }
             )*
+
+            fn steer(&self, request: v1::SteerRequest) -> Rpc<v1::Receipt> {
+                let meta = request.meta.clone();
+                let call = self.refused_message().unwrap_or_else(|| self.inner.steer(request));
+                self.arrive(meta.as_ref(), call)
+            }
+
+            fn queue(&self, request: v1::QueueRequest) -> Rpc<v1::Receipt> {
+                self.refused_message().unwrap_or_else(|| self.inner.queue(request))
+            }
+
+            fn send(&self, request: v1::SendRequest) -> Rpc<v1::Receipt> {
+                let meta = request.meta.clone();
+                let call = self.refused_message().unwrap_or_else(|| self.inner.send(request));
+                self.arrive(meta.as_ref(), call)
+            }
+
+            fn approve_design(&self, request: v1::ApproveDesignRequest) -> Rpc<v1::Receipt> {
+                self.state.approvals.lock().push(request.clone());
+                let meta = request.meta.clone();
+                self.arrive(meta.as_ref(), self.inner.approve_design(request))
+            }
+
+            fn revise_design(&self, request: v1::ReviseDesignRequest) -> Rpc<v1::Receipt> {
+                self.state.revisions.lock().push(request.clone());
+                let meta = request.meta.clone();
+                let accepted = v1::Receipt {
+                    client_request_id: meta.clone().unwrap_or_default().client_request_id,
+                    phase: Some(v1::ReceiptPhase::Completed as i32),
+                    ..Default::default()
+                };
+                let call = if self.state.accept_revisions.load(Ordering::SeqCst) {
+                    Box::pin(async { Ok(accepted) }) as Rpc<v1::Receipt>
+                } else {
+                    self.inner.revise_design(request)
+                };
+                self.arrive(meta.as_ref(), call)
+            }
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
                 self.inner.sync_events(outbound)
@@ -341,10 +441,7 @@ delegate_client! {
     remove_import(RemoveImportRequest) -> Receipt;
     create_mission(CreateMissionRequest) -> Receipt;
     archive_mission(ArchiveMissionRequest) -> Receipt;
-    send(SendRequest) -> Receipt;
-    queue(QueueRequest) -> Receipt;
     edit_queue(EditQueueRequest) -> Receipt;
-    steer(SteerRequest) -> Receipt;
     answer_request(AnswerRequestRequest) -> Receipt;
     update_stage(UpdateStageRequest) -> Receipt;
     update_todo(UpdateTodoRequest) -> Receipt;
@@ -409,8 +506,6 @@ delegate_client! {
     adopt_agent(AdoptAgentRequest) -> Receipt;
     attach_design(AttachDesignRequest) -> Receipt;
     get_design_gate(Target) -> DesignGate;
-    approve_design(ApproveDesignRequest) -> Receipt;
-    revise_design(ReviseDesignRequest) -> Receipt;
     waive_design_gate(WaiveDesignGateRequest) -> Receipt;
     list_prs(ListPrsRequest) -> ListPrsResponse;
     list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse;
@@ -630,8 +725,19 @@ fn design_gate_approve_revise_waive_revoke_dispatch_against_shadow(cx: &mut Test
     // Approve satisfies the DesignGate.
     let before = store.snapshot().receipts.len();
     session.update(cx, |s, cx| {
-        assert_eq!(trigger_approve(s, NODE_MAP_VIEW, cx), Ok(()));
+        let shown = show_loaded(s, cx);
+        assert_eq!(trigger_approve(s, &shown, cx), Ok(()));
+        assert_eq!(
+            trigger_approve(s, &shown, cx),
+            Err("Sending your approval"),
+            "one decision at a time"
+        );
     });
+    assert_eq!(
+        last_status(&session, cx).as_deref(),
+        Some("Sending your approval"),
+        "nothing is approved before the backend answers"
+    );
     wait_receipts(&rt, cx, &store, before + 1, "approve receipt");
     wait_gate(
         &rt,
@@ -641,13 +747,17 @@ fn design_gate_approve_revise_waive_revoke_dispatch_against_shadow(cx: &mut Test
         DesignGateState::Approved,
         "approved gate",
     );
+    assert_eq!(
+        last_status(&session, cx).as_deref(),
+        Some("Design approved")
+    );
     session.read_with(cx, |s, _| assert_eq!(s.last_error, None));
 
     // Empty revise feedback is rejected client-side without an RPC.
     let before = store.snapshot().receipts.len();
     session.update(cx, |s, cx| {
         assert_eq!(
-            trigger_revise(s, NODE_MAP_VIEW, "   ", cx),
+            trigger_revise(s, "   ", cx),
             Err("revise feedback is required")
         );
     });
@@ -655,10 +765,10 @@ fn design_gate_approve_revise_waive_revoke_dispatch_against_shadow(cx: &mut Test
 
     let before = store.snapshot().receipts.len();
     session.update(cx, |s, cx| {
-        assert_eq!(
-            trigger_revise(s, NODE_MAP_VIEW, "Tighten the card padding", cx),
-            Ok(())
-        );
+        let shown = show_loaded(s, cx);
+        cx.default_global::<DesignInspectorUiState>()
+            .feedback_artifact = Some(shown);
+        assert_eq!(trigger_revise(s, "Tighten the card padding", cx), Ok(()));
     });
     wait_receipts(&rt, cx, &store, before + 1, "revise receipt");
     wait_gate(
@@ -1366,7 +1476,7 @@ fn dispatch_pin_steer_steers_active_turn_and_queues_when_idle(cx: &mut TestAppCo
         });
     });
     let before = store.snapshot().receipts.len();
-    let mode = session.update(cx, |s, cx| dispatch_pin_steer(s, &pin, cx));
+    let mode = session.update(cx, |s, cx| dispatch_pin_steer(s, &pin, cx, |_, _, _| {}));
     assert_eq!(mode, Ok(PinDispatchMode::QueueMessage));
     wait_receipts(&rt, cx, &store, before + 1, "queued pin receipt");
     settle(&rt, cx, &store, "queued pin item", |s| {
@@ -1393,7 +1503,9 @@ fn dispatch_pin_steer_steers_active_turn_and_queues_when_idle(cx: &mut TestAppCo
         ..pin
     };
     let before = store.snapshot().receipts.len();
-    let mode = session.update(cx, |s, cx| dispatch_pin_steer(s, &coordinator_pin, cx));
+    let mode = session.update(cx, |s, cx| {
+        dispatch_pin_steer(s, &coordinator_pin, cx, |_, _, _| {})
+    });
     assert_eq!(mode, Ok(PinDispatchMode::SteerActiveTurn));
     wait_receipts(&rt, cx, &store, before + 1, "steer pin receipt");
     cx.run_until_parked();
@@ -1468,12 +1580,16 @@ fn headless_render_loaded_document_with_selection_hover_pin_and_fig(cx: &mut Tes
         let doc = loaded_design_doc();
         let ui = cx.default_global::<DesignInspectorUiState>();
         ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
-        ui.fetch_state = ArtifactFetchState::Loaded { key, doc };
+        ui.fetch_state = ArtifactFetchState::Loaded {
+            key: key.clone(),
+            doc,
+        };
         ui.selected_artboard_id = Some("home".to_owned());
         ui.selected_layer_id = Some("title".to_owned());
         ui.hovered_layer_id = Some("card".to_owned());
         ui.pin_mode = true;
         ui.pending_pin = Some(PendingPin {
+            artifact: key,
             artboard_id: "home".to_owned(),
             layer_id: Some("title".to_owned()),
             layer_kind: Some(LayerKind::Text),

@@ -75,10 +75,13 @@ pub enum McpTool {
     LaneComplete,
     PrManage,
     Browser,
+    ScheduleTask,
+    ListScheduledTasks,
+    DeleteScheduledTask,
 }
 
 impl McpTool {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 33] = [
         Self::StageUpdate,
         Self::TodoUpdate,
         Self::AskParent,
@@ -109,6 +112,9 @@ impl McpTool {
         Self::LaneComplete,
         Self::PrManage,
         Self::Browser,
+        Self::ScheduleTask,
+        Self::ListScheduledTasks,
+        Self::DeleteScheduledTask,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -143,6 +149,9 @@ impl McpTool {
             Self::LaneComplete => "akort.lane_complete",
             Self::PrManage => "akort.pr_manage",
             Self::Browser => "akort.browser",
+            Self::ScheduleTask => "akort.schedule_task",
+            Self::ListScheduledTasks => "akort.list_scheduled_tasks",
+            Self::DeleteScheduledTask => "akort.delete_scheduled_task",
         }
     }
 
@@ -215,6 +224,9 @@ const ROOT: &[(McpTool, Access)] = &[
     (M::LaneComplete, F),
     (M::PrManage, F),
     (M::Browser, F),
+    (M::ScheduleTask, F),
+    (M::ListScheduledTasks, F),
+    (M::DeleteScheduledTask, F),
 ];
 
 const SUB_COORDINATOR: &[(McpTool, Access)] = &[
@@ -237,6 +249,9 @@ const SUB_COORDINATOR: &[(McpTool, Access)] = &[
     (M::LaneComplete, T5),
     (M::PrManage, F),
     (M::Browser, F),
+    (M::ScheduleTask, F),
+    (M::ListScheduledTasks, F),
+    (M::DeleteScheduledTask, F),
 ];
 
 const LEAD: &[(McpTool, Access)] = &[
@@ -264,6 +279,9 @@ const LEAD: &[(McpTool, Access)] = &[
     (M::LaneComplete, T5),
     (M::PrManage, F),
     (M::Browser, F),
+    (M::ScheduleTask, F),
+    (M::ListScheduledTasks, F),
+    (M::DeleteScheduledTask, F),
 ];
 
 const IMPLEMENTER: &[(McpTool, Access)] = &[
@@ -410,7 +428,9 @@ pub(crate) fn action_capability(tool: McpTool, action: Option<&str>) -> Option<B
         return only_capability(tool);
     };
     let by_action = match (tool, action) {
-        (M::PlanManage, "edit_node" | "run_ready" | "review_delta" | "adopt") => C::PlanEdit,
+        (M::PlanManage, "edit_node" | "run_ready" | "review_delta" | "adopt" | "commit_dag") => {
+            C::PlanEdit
+        }
         (M::PlanManage, "compact_plan") => C::PlanCompact,
         (
             M::PlanManage,
@@ -480,6 +500,7 @@ pub const fn capabilities(tool: McpTool, access: Access) -> &'static [BuiltInToo
         // DocsService has no internal capability yet; its lane owns that gate.
         (M::Docs, _) => &[],
         (M::Browser, _) => &[],
+        (M::ScheduleTask | M::ListScheduledTasks | M::DeleteScheduledTask, _) => &[],
         (M::FileGrant, _) => &[C::FileGrant],
         (M::ContractManage, R3) => &[C::ContractRead],
         (M::ContractManage, _) => &[C::ContractRead, C::ContractPublish],
@@ -579,9 +600,9 @@ mod tests {
     #[test]
     fn per_role_tool_counts_match_doc_07() {
         let expected: [(CanonicalRole, usize); 11] = [
-            (CanonicalRole::Root, 20),
-            (CanonicalRole::SubCoordinator, 19),
-            (CanonicalRole::Lead, 24),
+            (CanonicalRole::Root, 23),
+            (CanonicalRole::SubCoordinator, 22),
+            (CanonicalRole::Lead, 27),
             (CanonicalRole::Implementer, 11),
             (CanonicalRole::HighReasoningImplementer, 11),
             (CanonicalRole::Fanout, 11),
@@ -609,7 +630,7 @@ mod tests {
                 role.as_str()
             );
         }
-        assert_eq!(McpTool::ALL.len(), 30);
+        assert_eq!(McpTool::ALL.len(), 33);
         for tool in McpTool::ALL {
             assert!(tool.name().starts_with("akort."));
             assert_eq!(McpTool::from_name(tool.name()), Some(tool));
@@ -799,7 +820,7 @@ mod tests {
             action_capability(M::SubtreeRead, Some("read_transcript")),
             Some(BuiltInTool::SubtreeRead)
         );
-        assert_eq!(McpTool::ALL.len(), 30, "zero new built-in tools");
+        assert_eq!(McpTool::ALL.len(), 33);
     }
 
     #[test]

@@ -342,13 +342,34 @@ macro_rules! for_each_extended_unary_rpc {
             }
             artifact_service_client::ArtifactServiceClient {
                 upload_artifact => upload_artifact(UploadArtifactRequest) -> UploadArtifactResponse;
+                render_design_preview => render_design_preview(RenderDesignPreviewRequest) -> RenderDesignPreviewResponse;
             }
             mission_service_client::MissionServiceClient {
                 send_with_attachments => send_with_attachments(SendWithAttachmentsRequest) -> Receipt;
+                rename_mission => rename_mission(RenameMissionRequest) -> Receipt;
+                regenerate_mission_title => regenerate_mission_title(RegenerateMissionTitleRequest) -> Receipt;
+                clear_context => clear_context(ClearContextRequest) -> Receipt;
             }
             environment_service_client::EnvironmentServiceClient {
                 register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
                 launch_local_account_login => launch_local_account_login(LaunchLocalAccountLoginRequest) -> Receipt;
+            }
+            plan_service_client::PlanServiceClient {
+                list_node_pipelining => list_node_pipelining(ListNodePipeliningRequest) -> ListNodePipeliningResponse;
+                reconcile_upstream => reconcile_upstream(ReconcileUpstreamRequest) -> Receipt;
+            }
+            schedule_service_client::ScheduleServiceClient {
+                upsert_scheduled_task => upsert_scheduled_task(UpsertScheduledTaskRequest) -> Receipt;
+                list_scheduled_tasks => list_scheduled_tasks(ListScheduledTasksRequest) -> ListScheduledTasksResponse;
+                delete_scheduled_task => delete_scheduled_task(DeleteScheduledTaskRequest) -> Receipt;
+                run_scheduled_task_now => run_scheduled_task_now(RunScheduledTaskNowRequest) -> Receipt;
+            }
+            project_service_client::ProjectServiceClient {
+                get_project => get_project(GetProjectRequest) -> GetProjectResponse;
+                list_project_records => list_projects(ListProjectRecordsRequest) -> ListProjectRecordsResponse;
+                upsert_project => upsert_project(UpsertProjectRequest) -> Receipt;
+                update_project => update_project(UpdateProjectRequest) -> Receipt;
+                get_project_favicon => get_project_favicon(GetProjectFaviconRequest) -> GetProjectFaviconResponse;
             }
         }
     };
@@ -693,6 +714,55 @@ pub fn list_tab_bindings_request(window: v1::Window) -> v1::ListTabBindingsReque
     }
 }
 
+pub fn list_scheduled_tasks_request(
+    window: v1::Window,
+    project_id: Option<String>,
+    scheduled_task_id: Option<String>,
+    enabled_only: Option<bool>,
+) -> v1::ListScheduledTasksRequest {
+    v1::ListScheduledTasksRequest {
+        window: Some(window),
+        project_id,
+        scheduled_task_id,
+        enabled_only,
+    }
+}
+
+pub fn get_project_request(target: v1::Target) -> Result<v1::GetProjectRequest, ClientError> {
+    let project_id = target
+        .project_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| invalid_argument("target.project_id is required"))?;
+    bounded_text("target.project_id", project_id, MAX_UPLOAD_SCOPE_ID_BYTES)?;
+    Ok(v1::GetProjectRequest {
+        target: Some(target),
+    })
+}
+
+pub fn list_project_records_request(
+    window: v1::Window,
+    archive_filter: Option<v1::ProjectArchiveFilter>,
+) -> v1::ListProjectRecordsRequest {
+    v1::ListProjectRecordsRequest {
+        window: Some(window),
+        archive_filter: archive_filter.map(|value| value as i32),
+    }
+}
+
+pub fn get_project_favicon_request(
+    target: v1::Target,
+) -> Result<v1::GetProjectFaviconRequest, ClientError> {
+    let project_id = target
+        .project_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| invalid_argument("target.project_id is required"))?;
+    bounded_text("target.project_id", project_id, MAX_UPLOAD_SCOPE_ID_BYTES)?;
+    Ok(v1::GetProjectFaviconRequest {
+        target: Some(target),
+    })
+}
 fn pascal_case(snake: &str) -> String {
     snake
         .split('_')
@@ -932,6 +1002,7 @@ mod tests {
             v1::search_service_server::SERVICE_NAME,
             v1::browser_service_server::SERVICE_NAME,
             v1::update_service_server::SERVICE_NAME,
+            v1::project_service_server::SERVICE_NAME,
         ] {
             let rpcs_in_service = {
                 let mut n = 0;
@@ -940,7 +1011,13 @@ mod tests {
                         $($( if grpc_path(stringify!($method)).unwrap().starts_with(&format!("/{service}/")) { n += 1; } )*)*
                     };
                 }
+                macro_rules! count_extended {
+                    ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+                        $($( if grpc_path(stringify!($method)).unwrap().starts_with(&format!("/{service}/")) { n += 1; } )*)*
+                    };
+                }
                 for_each_unary_rpc!(count);
+                for_each_extended_unary_rpc!(count_extended);
                 n
             };
             assert!(rpcs_in_service > 0, "no RPC maps onto {service}");
@@ -998,9 +1075,19 @@ mod tests {
                 "/akort.v1.ArtifactService/UploadArtifact",
             ),
             (
+                "render_design_preview",
+                "/akort.v1.ArtifactService/RenderDesignPreview",
+            ),
+            (
                 "send_with_attachments",
                 "/akort.v1.MissionService/SendWithAttachments",
             ),
+            ("rename_mission", "/akort.v1.MissionService/RenameMission"),
+            (
+                "regenerate_mission_title",
+                "/akort.v1.MissionService/RegenerateMissionTitle",
+            ),
+            ("clear_context", "/akort.v1.MissionService/ClearContext"),
             (
                 "register_push_token",
                 "/akort.v1.EnvironmentService/RegisterPushToken",
@@ -1008,6 +1095,25 @@ mod tests {
             (
                 "launch_local_account_login",
                 "/akort.v1.EnvironmentService/LaunchLocalAccountLogin",
+            ),
+            (
+                "list_node_pipelining",
+                "/akort.v1.PlanService/ListNodePipelining",
+            ),
+            (
+                "reconcile_upstream",
+                "/akort.v1.PlanService/ReconcileUpstream",
+            ),
+            ("get_project", "/akort.v1.ProjectService/GetProject"),
+            (
+                "list_project_records",
+                "/akort.v1.ProjectService/ListProjects",
+            ),
+            ("upsert_project", "/akort.v1.ProjectService/UpsertProject"),
+            ("update_project", "/akort.v1.ProjectService/UpdateProject"),
+            (
+                "get_project_favicon",
+                "/akort.v1.ProjectService/GetProjectFavicon",
             ),
         ] {
             assert_eq!(grpc_path(rpc).as_deref(), Some(path), "{rpc}");
@@ -1070,6 +1176,23 @@ mod tests {
 
         assert!(mint_bridge_token_request(None, "a:b", None).is_err());
         assert!(mint_bridge_token_request(None, "a\0b", None).is_err());
+
+        let project_target = v1::Target {
+            project_id: Some("proj-1".into()),
+            ..target()
+        };
+        assert!(get_project_request(project_target.clone()).is_ok());
+        assert!(get_project_request(target()).is_err());
+        assert!(get_project_favicon_request(project_target).is_ok());
+        assert!(get_project_favicon_request(target()).is_err());
+        assert_eq!(
+            list_project_records_request(
+                v1::Window::default(),
+                Some(v1::ProjectArchiveFilter::ActiveOnly),
+            )
+            .archive_filter,
+            Some(v1::ProjectArchiveFilter::ActiveOnly as i32)
+        );
     }
 
     #[test]

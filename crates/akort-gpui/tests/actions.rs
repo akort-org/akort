@@ -268,7 +268,6 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
         "Shift+Enter",
         "Snooze",
         "Settled",
-        "Schedules",
         "Unsettle",
         "Barrier armed",
         "Hand-up",
@@ -312,17 +311,20 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
 
 #[test]
 fn view_stems_and_overlay_geometry_contracts() {
-    assert_eq!(VIEW_STEMS.len(), 35);
+    assert_eq!(VIEW_STEMS.len(), 59);
     let unique: BTreeSet<&str> = VIEW_STEMS.iter().copied().collect();
-    assert_eq!(unique.len(), 35, "all 35 board stems must be unique");
+    assert_eq!(unique.len(), 59, "all 59 view stems must be unique");
     for stem in VIEW_STEMS {
         assert!(!stem.ends_with("-dark"), "stem `{stem}` must omit -dark");
+        if matches!(stem, "imports" | "usage") {
+            continue;
+        }
         let (prefix, suffix) = stem.split_once('-').expect("each stem has prefix and slug");
         let is_board_num = prefix.len() == 3 && prefix.chars().all(|c| c.is_ascii_digit());
-        let is_wave2 = prefix == "w2";
+        let is_family = matches!(prefix, "w2" | "settings");
         assert!(
-            is_board_num || is_wave2,
-            "stem `{stem}` prefix must be 3 digits or `w2`"
+            is_board_num || is_family,
+            "stem `{stem}` prefix must be 3 digits, `w2` or `settings`"
         );
         assert!(!suffix.is_empty());
     }
@@ -338,6 +340,10 @@ fn view_stems_and_overlay_geometry_contracts() {
         "w2-environments-3mode",
         "w2-portrait",
         "w2-4k",
+        "w2-onboarding-connect",
+        "w2-onboarding-project",
+        "w2-onboarding-stages",
+        "w2-onboarding-launch",
     ] {
         assert!(
             unique.contains(required),
@@ -394,7 +400,7 @@ fn agent_menu_has_ten_actions_with_switch_model_and_destructive_ones_isolated_la
 fn akort_assets_load_all_icons_and_reject_unknown_paths() {
     let assets = AkortAssets;
     let listed = assets.list("icons/").expect("list icons");
-    assert_eq!(listed.len(), 105);
+    assert_eq!(listed.len(), 110);
     for path in &listed {
         let bytes = assets
             .load(path)

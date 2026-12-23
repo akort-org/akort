@@ -26,8 +26,11 @@ use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
+pub mod citations;
 pub mod control;
+pub mod delivery;
 pub mod rotation;
+pub mod title;
 pub mod watchers;
 pub mod waves;
 
@@ -403,6 +406,9 @@ struct ClaimedAgentIntent {
     result_ref: Option<v1::Ref>,
     revision: u64,
     draft: Option<v1::Ref>,
+    draft_meta: Option<crate::state::QueuedSendMeta>,
+    draft_preview: Option<String>,
+    promoted_send_item_id: Option<String>,
 }
 
 pub(crate) fn meta(
@@ -527,19 +533,141 @@ pub(crate) fn create_project(tx: &mut Tx, request: &v1::CreateProjectRequest) ->
     if workspace.id.is_empty() || workspace.kind == crate::docs::REPO_BINDING_KIND {
         return Err(invalid());
     }
-    let id = tx.next_id("project");
+    let id = crate::projects::next_project_id(tx);
     let project = v1::Project {
         r#ref: Some(tx.make_ref("projects", &id, 1)),
         name: workspace.id.clone(),
         workspace_ref: Some(workspace),
         created_at: Some(ts(tx.now)),
+        settings: None,
     };
     let result = project.r#ref.clone();
     tx.put(project);
     Ok(Accepted::completed(1, result))
 }
 
+pub(crate) async fn admit_create_mission(
+    daemon: &crate::daemon::AkortDaemon,
+    _actor: &crate::daemon::Actor,
+    _request: &v1::CreateMissionRequest,
+) -> Option<std::sync::Arc<crate::harness::workspace::WorkspaceResolver>> {
+    daemon.workspaces().cloned()
+}
+
+pub(crate) fn create_mission_admitted(
+    tx: &mut Tx,
+    request: &v1::CreateMissionRequest,
+    workspaces: Option<std::sync::Arc<crate::harness::workspace::WorkspaceResolver>>,
+) -> Decision {
+    create_mission_with_workspaces(tx, request, workspaces.as_deref())
+}
+
 pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) -> Decision {
+    create_mission_with_workspaces(tx, request, None)
+}
+
+const WORKFLOW_STAGES_PREFIX: &str = "workflow:";
+const MAX_WORKFLOW_STAGES: usize = 12;
+
+fn workflow_stage_title(slug: &str) -> String {
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = String::with_capacity(part.len());
+                    word.push(first.to_ascii_uppercase());
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_workflow_slugs(raw: &str) -> Result<Vec<String>, crate::error::Rejection> {
+    let mut slugs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split(',') {
+        let slug = part.trim();
+        if slug.is_empty()
+            || slug.len() > 64
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(invalid());
+        }
+        let norm = slug.to_ascii_lowercase();
+        if seen.insert(norm.clone()) {
+            slugs.push(norm);
+            if slugs.len() > MAX_WORKFLOW_STAGES {
+                return Err(invalid());
+            }
+        }
+    }
+    if slugs.is_empty() {
+        return Err(invalid());
+    }
+    Ok(slugs)
+}
+
+fn materialize_workflow_stages(
+    tx: &mut Tx,
+    root_id: &str,
+    interaction_mode: v1::InteractionMode,
+    requested_ref: Option<v1::Ref>,
+) -> Result<v1::Ref, crate::error::Rejection> {
+    let Some(slug_list) = requested_ref
+        .as_ref()
+        .and_then(|r| r.id.strip_prefix(WORKFLOW_STAGES_PREFIX))
+    else {
+        return Ok(requested_ref
+            .filter(|r| !r.id.is_empty())
+            .unwrap_or_else(|| tx.make_ref("stages", "guided", 1)));
+    };
+    let slugs = parse_workflow_slugs(slug_list)?;
+    let owner_ref = tx.make_ref("agents", root_id, 1);
+    let root_stage_id = tx.next_id("stage");
+    let root_stage_ref = tx.make_ref("stages", &root_stage_id, 1);
+    let root_name = match interaction_mode {
+        v1::InteractionMode::Plan => "Orchestration-first",
+        v1::InteractionMode::Default => "Direct",
+    };
+    tx.put(v1::Stage {
+        r#ref: Some(root_stage_ref.clone()),
+        parent_stage: None,
+        owner: Some(owner_ref.clone()),
+        ordinal: 0,
+        name: root_name.to_owned(),
+        checks: None,
+        satisfied: 0,
+        required: 0,
+    });
+    for (idx, slug) in slugs.iter().enumerate() {
+        let child_id = tx.next_id("stage");
+        tx.put(v1::Stage {
+            r#ref: Some(tx.make_ref("stages", &child_id, 1)),
+            parent_stage: Some(root_stage_ref.clone()),
+            owner: Some(owner_ref.clone()),
+            ordinal: (idx + 1) as u64,
+            name: workflow_stage_title(slug),
+            checks: None,
+            satisfied: 0,
+            required: 0,
+        });
+    }
+    Ok(root_stage_ref)
+}
+
+fn create_mission_with_workspaces(
+    tx: &mut Tx,
+    request: &v1::CreateMissionRequest,
+    workspaces: Option<&crate::harness::workspace::WorkspaceResolver>,
+) -> Decision {
     let target = target(&request.meta)?;
     let project_id = required(target.project_id.as_ref())?;
     let goal = request.goal.trim();
@@ -553,19 +681,40 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
         return Err(invalid());
     }
     let runtime_mode: v1::RuntimeMode = enum_field("runtime_mode", request.runtime_mode)?;
-    let _: v1::InteractionMode = enum_field("interaction_mode", request.interaction_mode)?;
+    let interaction_mode: v1::InteractionMode =
+        enum_field("interaction_mode", request.interaction_mode)?;
     let _: v1::WorktreePolicy = enum_field("worktree_policy", request.worktree_policy)?;
-    if tx.get::<v1::Project>(&project_id).is_none() {
-        return Err(not_found());
+    let project = tx
+        .get::<v1::Project>(&project_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    akort_proto::validate_target_folders(&request.target_folders).map_err(|_| invalid())?;
+    let target_folders: Vec<String> = request
+        .target_folders
+        .iter()
+        .map(|folder| akort_proto::normalize_folder_path(folder))
+        .collect();
+    if !target_folders.is_empty() {
+        let allowed: std::collections::HashSet<String> =
+            crate::projects::eligible_project_folders(tx.sql(), workspaces, &project)
+                .into_iter()
+                .collect();
+        if target_folders
+            .iter()
+            .any(|folder| !allowed.contains(folder))
+        {
+            return Err(invalid());
+        }
     }
-    let stages = request
-        .stages_ref
-        .clone()
-        .filter(|r| !r.id.is_empty())
-        .unwrap_or_else(|| tx.make_ref("stages", "guided", 1));
-    let title = title.unwrap_or_else(|| goal.chars().take(80).collect());
+    let initial_title = title::resolve_initial_title(
+        request.title.as_deref(),
+        goal,
+        tx.now.timestamp_millis().max(0) as u64,
+    )?;
     let mission_id = tx.next_id("mission");
     let root_id = tx.next_id("agent");
+    let stages =
+        materialize_workflow_stages(tx, &root_id, interaction_mode, request.stages_ref.clone())?;
     let root_thread_id = format!("thread-{root_id}");
     let root_turn_id = format!("turn-{root_id}-1");
     let initial_state = if goal.is_empty() {
@@ -573,6 +722,42 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
     } else {
         AgentState::Running
     };
+    let env = tx.env.to_owned();
+    let mut counts = v1::AgentCounts::default();
+    match initial_state {
+        AgentState::Running => counts.running = 1,
+        AgentState::Waiting => counts.waiting = 1,
+        _ => {}
+    }
+    tx.internal().missions.insert(
+        mission_id.clone(),
+        MissionMeta {
+            owner_epoch: 1,
+            owner_environment_id: env,
+            checkpoint: None,
+            runtime_mode: Some(runtime_mode as i32),
+            interaction_mode: Some(interaction_mode as i32),
+            target_folders: target_folders.clone(),
+            ..Default::default()
+        },
+    );
+    let mission = v1::Mission {
+        r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
+        project_id,
+        root_id: root_id.clone(),
+        title: initial_title.title,
+        stage_ref: Some(stages.clone()),
+        pause_phase: Some(v1::PausePhase::Live as i32),
+        counts: Some(counts),
+        request_count: 0,
+        title_locked_by_user: initial_title.title_locked_by_user,
+        last_title_regeneration_at_ms: initial_title.last_title_regeneration_at_ms,
+        target_folders,
+        ..Default::default()
+    };
+    let result = mission.r#ref.clone();
+    // Insert the mission before its child agent and transcript so event_scope resolves project_id on them.
+    tx.put(mission);
     let root = v1::Agent {
         r#ref: Some(tx.make_ref("agents", &root_id, 1)),
         parent_id: None,
@@ -580,15 +765,14 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
         title: "Coordinator".to_owned(),
         role_key: "coordinator".to_owned(),
         state: Some(initial_state as i32),
-        stage_ref: Some(stages.clone()),
+        stage_ref: Some(stages),
         execution_environment_id: tx.env.to_owned(),
         ..Default::default()
     };
-    let env = tx.env.to_owned();
     tx.internal().agents.insert(
         root_id.clone(),
         AgentMeta {
-            mission_id: mission_id.clone(),
+            mission_id,
             turn_id: root_turn_id.clone(),
             turn_settled: true,
             ..Default::default()
@@ -612,34 +796,12 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
                 author_label: Some("Owner".to_owned()),
             })),
             attachments: Vec::new(),
+            citations: Vec::new(),
         });
     }
     if let Some(route) = &request.initial_route {
         scheduler::pin_initial_route(tx, &root_id, route)?;
     }
-    tx.internal().missions.insert(
-        mission_id.clone(),
-        MissionMeta {
-            owner_epoch: 1,
-            owner_environment_id: env,
-            checkpoint: None,
-            runtime_mode: Some(runtime_mode as i32),
-        },
-    );
-    let counts = tx.state().agent_counts(&mission_id);
-    let mission = v1::Mission {
-        r#ref: Some(tx.make_ref("missions", &mission_id, 1)),
-        project_id,
-        root_id,
-        title,
-        stage_ref: Some(stages),
-        pause_phase: Some(v1::PausePhase::Live as i32),
-        counts: Some(counts),
-        request_count: 0,
-        ..Default::default()
-    };
-    let result = mission.r#ref.clone();
-    tx.put(mission);
     Ok(Accepted::completed(1, result))
 }
 
@@ -662,7 +824,7 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
 }
 
 /// The one agent a thread-addressed command targets and its canonical stored target; contradictions are rejected.
-fn thread_agent(
+pub(super) fn thread_agent(
     tx: &Tx,
     target: &v1::Target,
 ) -> Result<(v1::Agent, v1::Target), crate::error::Rejection> {
@@ -704,7 +866,7 @@ fn thread_agent(
 }
 
 /// A staged message reference must be a sealed `MessageBody` batch this principal staged for `consumer`.
-fn verify_and_preview_message(
+pub(super) fn verify_and_preview_message(
     tx: &Tx,
     message: &v1::Ref,
     consumer: &v1::Target,
@@ -718,10 +880,10 @@ fn verify_and_preview_message(
     Ok(truncate_utf8(&message.id, MAX_QUEUE_PREVIEW).to_owned())
 }
 
-const MAX_INLINE_EXCERPT: usize = 64 * 1024;
-const MAX_QUEUE_PREVIEW: usize = 4096;
+pub(super) const MAX_INLINE_EXCERPT: usize = 64 * 1024;
+pub(super) const MAX_QUEUE_PREVIEW: usize = 4096;
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
@@ -796,6 +958,209 @@ pub fn format_send_payload_with_attachments(
     }
 }
 
+fn canonical_migrated_harness(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "claude" | "claudeagent" | "claude-agent" | "claude_agent" | "claude-code"
+        | "claude_code" | "claudecliproxy" | "claude-cliproxy" | "claude_cliproxy"
+        | "anthropic" => "claude",
+        "codex" | "codex_2" | "codex-2" | "codex2" | "openai" => "codex",
+        "antigravity" | "antigravity-acp" | "antigravity_acp" => "antigravity",
+        "cursor" => "cursor",
+        "grok" => "grok",
+        "kiro" => "kiro",
+        "pi" => "pi",
+        "muse-code" | "muse_code" | "musecode" => "muse-code",
+        "local-v1" | "local_v1" | "localv1" | "ollama" | "vllm" => "local-v1",
+        _ if lower.starts_with("opencode") => "opencode",
+        _ if lower.starts_with("claude") => "claude",
+        _ if lower.starts_with("codex") => "codex",
+        _ => return Some(trimmed.to_owned()),
+    };
+    Some(mapped.to_owned())
+}
+
+fn is_connected_harness(state: &DaemonState, harness_key: &str) -> bool {
+    state
+        .get::<v1::Harness>(harness_key)
+        .is_some_and(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
+}
+
+fn candidate_routes_for_harness(
+    state: &DaemonState,
+    exec_env: &str,
+    harness_key: &str,
+    preferred_model: Option<&str>,
+) -> Vec<v1::RouteTarget> {
+    if !is_connected_harness(state, harness_key) {
+        return Vec::new();
+    }
+    let mut pools = std::collections::BTreeSet::new();
+    for pool in state.rows::<v1::Pool>().values() {
+        if pool.harness_key == harness_key && !pool.pool_key.is_empty() {
+            pools.insert(pool.pool_key.clone());
+        }
+    }
+    for (account_id, meta) in &state.internal.accounts {
+        if !meta.pool_key.is_empty()
+            && state
+                .get::<v1::Account>(account_id)
+                .is_some_and(|acct| acct.harness_key == harness_key)
+        {
+            pools.insert(meta.pool_key.clone());
+        }
+    }
+    if pools.is_empty() {
+        return Vec::new();
+    }
+    let pref = preferred_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let pref_tail = pref.and_then(|model| model.rsplit_once('/').map(|(_, tail)| tail));
+
+    let mut models: Vec<(u8, u8, String, String, v1::RouteExecutionMode)> = state
+        .rows::<v1::Model>()
+        .values()
+        .filter(|model| model.harness_key == harness_key && !model.model_key.trim().is_empty())
+        .map(|model| {
+            let local =
+                model.host_environment_id.is_empty() || model.host_environment_id == exec_env;
+            let (env_id, mode) = if local {
+                (exec_env.to_owned(), v1::RouteExecutionMode::LocalExecution)
+            } else {
+                (
+                    model.host_environment_id.clone(),
+                    v1::RouteExecutionMode::RemoteInferenceLocalExecution,
+                )
+            };
+            let match_rank = match pref {
+                Some(wanted) if model.model_key == wanted => 0,
+                Some(wanted)
+                    if model.model_key.eq_ignore_ascii_case(wanted)
+                        || pref_tail
+                            .is_some_and(|tail| model.model_key.eq_ignore_ascii_case(tail)) =>
+                {
+                    1
+                }
+                _ => 2,
+            };
+            let locality_rank = if local { 0 } else { 1 };
+            (
+                match_rank,
+                locality_rank,
+                model.model_key.clone(),
+                env_id,
+                mode,
+            )
+        })
+        .collect();
+    models.sort_by(|a, b| (a.0, a.1, &a.2, &a.3).cmp(&(b.0, b.1, &b.2, &b.3)));
+    if models.is_empty()
+        && let Some(wanted) = pref
+    {
+        models.push((
+            0,
+            0,
+            wanted.to_owned(),
+            exec_env.to_owned(),
+            v1::RouteExecutionMode::LocalExecution,
+        ));
+    }
+
+    let mut routes = Vec::new();
+    for (_, _, model_key, environment_id, mode) in models {
+        for pool_key in &pools {
+            routes.push(v1::RouteTarget {
+                environment_id: environment_id.clone(),
+                harness_key: harness_key.to_owned(),
+                model_key: model_key.clone(),
+                pool_key: pool_key.clone(),
+                effort_key: None,
+                execution_mode: Some(mode as i32),
+            });
+        }
+    }
+    routes
+}
+
+pub(crate) fn try_pin_migrated_route(
+    tx: &mut Tx<'_>,
+    agent_id: &str,
+    preferred_provider: Option<&str>,
+    preferred_model: Option<&str>,
+) -> bool {
+    if tx.get::<v1::Pin>(agent_id).is_some() {
+        return false;
+    }
+    let exec_env = tx
+        .get::<v1::Agent>(agent_id)
+        .map(|agent| agent.execution_environment_id.clone())
+        .filter(|env| !env.is_empty())
+        .unwrap_or_else(|| tx.env.to_owned());
+
+    if let Some(harness_key) = preferred_provider.and_then(canonical_migrated_harness) {
+        let candidates =
+            candidate_routes_for_harness(tx.state(), &exec_env, &harness_key, preferred_model);
+        for route in candidates {
+            if scheduler::pin_initial_route(tx, agent_id, &route).is_ok() {
+                return true;
+            }
+        }
+    }
+
+    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+    let role_key = tx
+        .get::<v1::Agent>(agent_id)
+        .map(|agent| agent.role_key.clone())
+        .filter(|role| !role.is_empty())
+        .unwrap_or_else(|| "coordinator".to_owned());
+    let policy = scheduler::resolve_policy(tx.state(), &mission_id, &role_key, "").or_else(|| {
+        (role_key != "coordinator")
+            .then(|| scheduler::resolve_policy(tx.state(), &mission_id, "coordinator", ""))
+            .flatten()
+    });
+    if let Some(mut primary) = policy.and_then(|p| p.primary)
+        && is_connected_harness(tx.state(), &primary.harness_key)
+    {
+        if primary.effort_key.as_deref() == Some("") {
+            primary.effort_key = None;
+        }
+        if scheduler::pin_initial_route(tx, agent_id, &primary).is_ok() {
+            return true;
+        }
+    }
+
+    let connected_harnesses: Vec<String> = tx
+        .rows::<v1::Harness>()
+        .values()
+        .filter(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
+        .map(|h| h.harness_key.clone())
+        .collect();
+    let mut local_routes = Vec::new();
+    let mut remote_routes = Vec::new();
+    for harness_key in connected_harnesses {
+        for route in
+            candidate_routes_for_harness(tx.state(), &exec_env, &harness_key, preferred_model)
+        {
+            if route.execution_mode == Some(v1::RouteExecutionMode::LocalExecution as i32) {
+                local_routes.push(route);
+            } else {
+                remote_routes.push(route);
+            }
+        }
+    }
+    for route in local_routes.into_iter().chain(remote_routes) {
+        if scheduler::pin_initial_route(tx, agent_id, &route).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     send_with_attachments(tx, request, Vec::new())
 }
@@ -805,133 +1170,11 @@ pub(crate) fn send_with_attachments(
     request: &v1::SendRequest,
     attachments: Vec<v1::Attachment>,
 ) -> Decision {
-    let message = request.message_ref.clone().ok_or_else(invalid)?;
-    let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
-    let agent_id = ref_id(&agent.r#ref);
-    let armed_barrier = tx
-        .rows::<v1::Wave>()
-        .values()
-        .any(|wave| wave.parent_id == agent_id && wave.wake_receipt.is_none());
-    let busy = match agent_state(&agent) {
-        Some(AgentState::Running | AgentState::NeedsYou | AgentState::Queued) => true,
-        Some(AgentState::Waiting) => armed_barrier,
-        _ => false,
-    };
-    let backlog = tx
-        .rows::<v1::QueueItem>()
-        .values()
-        .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none());
-    if busy || backlog || unsettled_send(tx, &agent_id)? {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    let body_bytes =
-        crate::staging::read_sealed(tx, &message, v1::StagePurpose::MessageBody, &stored_target)?;
-    let full_text = String::from_utf8(body_bytes).map_err(|_| invalid())?;
-    let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
-        (
-            truncate_utf8(&full_text, MAX_INLINE_EXCERPT).to_owned(),
-            Some(message),
-        )
-    } else {
-        (full_text.clone(), None)
-    };
-    let id = tx.next_id("transcript");
-    let ordinal = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == agent.thread_id)
-        .map(|item| item.ordinal)
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let turn_id = format!("turn-{agent_id}-{ordinal}");
-    let created_at_ms = tx.now.timestamp_millis().max(0);
-    for (position, attachment) in attachments.iter().enumerate() {
-        tx.sql
-            .execute(
-                "INSERT INTO transcript_attachments
-                 (item_id, ordinal, artifact_id, media_type, filename, size_bytes, sha256, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    id,
-                    position as i64,
-                    attachment.id,
-                    attachment.media_type,
-                    attachment.name,
-                    i64::try_from(attachment.byte_size).unwrap_or(i64::MAX),
-                    attachment.sha256,
-                    created_at_ms,
-                ],
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-    }
-    let agent_payload_text = format_send_payload_with_attachments(&full_text, &attachments);
-    let item = v1::TranscriptItem {
-        r#ref: Some(tx.make_ref("transcript", &id, 1)),
-        thread_id: agent.thread_id.clone(),
-        turn_id: turn_id.clone(),
-        ordinal,
-        occurred_at: Some(ts(tx.now)),
-        body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
-            author_id: tx.actor.to_owned(),
-            text,
-            continuation_ref,
-            author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
-            author_label: Some("Owner".to_owned()),
-        })),
-        attachments,
-        ..Default::default()
-    };
-    let result = item.r#ref.clone();
-    tx.put(item);
-    let turn_generation = tx
-        .internal_ref()
-        .agents
-        .get(&agent_id)
-        .map(|meta| meta.turn_generation + 1)
-        .unwrap_or(1);
-    let command_id = tx
-        .request_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| tx.next_id("send"));
-    let actor = tx.actor.to_owned();
-    let device_id = (!tx.device.is_empty())
-        .then(|| tx.device.to_owned())
-        .or_else(|| request.meta.as_ref().map(|m| m.device_id.clone()))
-        .unwrap_or_default();
-    let payload = AgentOutboxPayload::Send {
-        agent_id: agent_id.clone(),
-        thread_id: agent.thread_id,
-        turn_id,
-        turn_generation,
-        payload_text: agent_payload_text,
-        command_id: command_id.clone(),
-        actor: actor.clone(),
-        device_id: device_id.clone(),
-        target_bytes: request
-            .meta
-            .as_ref()
-            .and_then(|m| m.target.as_ref())
-            .map(Message::encode_to_vec)
-            .unwrap_or_default(),
-        result_ref_bytes: result
-            .as_ref()
-            .map(Message::encode_to_vec)
-            .unwrap_or_default(),
-        revision: turn_generation,
-    };
-    let payload_bytes = encode_intent(tx, &agent_id, &payload)?;
-    tx.enqueue(
-        send_intent_key(&agent_id, &actor, &device_id, &command_id),
-        OUTBOX_KIND_SEND,
-        ("agents", &agent_id),
-        payload_bytes,
-    );
-    Ok(Accepted::intent(turn_generation, result))
+    delivery::send_with_attachments(tx, request, attachments)
 }
 
 /// A Send whose turn the runtime has not yet acknowledged; a second Send would start a competing turn.
-fn unsettled_send(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+pub(super) fn unsettled_send(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
     tx.sql
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done')",
@@ -939,6 +1182,39 @@ fn unsettled_send(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejecti
             |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+pub(crate) fn unsettled_send_or_restart(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<bool, crate::error::Rejection> {
+    if unsettled_send(tx, agent_id)? {
+        return Ok(true);
+    }
+    let payloads: Vec<Option<Vec<u8>>> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT payload FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done'",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(params![OUTBOX_KIND_STEER, agent_id], |row| {
+                blob_payload(row, 0)
+            })
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    Ok(payloads.into_iter().flatten().any(|bytes| {
+        matches!(
+            serde_json::from_slice::<AgentOutboxPayload>(&bytes),
+            Ok(AgentOutboxPayload::Steer { method, .. })
+                if method == v1::SteerMethod::SafeRestart as i32
+        )
+    }))
 }
 
 pub(crate) fn queue(tx: &mut Tx, request: &v1::QueueRequest) -> Decision {
@@ -995,11 +1271,46 @@ pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decisio
     }
     match request.edit.as_ref().ok_or_else(invalid)? {
         Edit::ReplaceMessageRef(message) => {
-            item.text_preview = verify_and_preview_message(tx, message, &stored_target)?;
+            if tx
+                .internal_ref()
+                .queued_send_meta
+                .contains_key(&request.item_id)
+            {
+                let mut thread_target = stored_target.clone();
+                if let Some((aid, _)) = tx
+                    .rows::<v1::Agent>()
+                    .iter()
+                    .find(|(_, a)| a.thread_id == item.thread_id)
+                {
+                    thread_target.entity_id = Some(aid.clone());
+                }
+                let bytes = match crate::staging::read_sealed(
+                    tx,
+                    message,
+                    v1::StagePurpose::MessageBody,
+                    &stored_target,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(rej) if rej.code() == Some(IssueCode::PermissionDenied) => {
+                        crate::staging::read_sealed(
+                            tx,
+                            message,
+                            v1::StagePurpose::MessageBody,
+                            &thread_target,
+                        )?
+                    }
+                    Err(rej) => return Err(rej),
+                };
+                let text = String::from_utf8(bytes).map_err(|_| invalid())?;
+                item.text_preview = truncate_utf8(&text, MAX_QUEUE_PREVIEW).to_owned();
+            } else {
+                item.text_preview = verify_and_preview_message(tx, message, &stored_target)?;
+            }
             item.message_ref = Some(message.clone());
         }
         Edit::SetHeld(held) => item.held = *held,
         Edit::Remove(_) => {
+            tx.internal().queued_send_meta.remove(&request.item_id);
             tx.remove::<v1::QueueItem>(&request.item_id);
             return Ok(Accepted::completed(revision(&item.r#ref) + 1, None));
         }
@@ -1037,31 +1348,49 @@ pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decisio
             return Ok(Accepted::completed(moved_rev, moved_ref));
         }
     }
-    let rev = bump(&mut item.r#ref);
-    let result = item.r#ref.clone();
+    let mut rev = bump(&mut item.r#ref);
+    let mut result = item.r#ref.clone();
+    let thread_id = item.thread_id.clone();
+    let unheld = matches!(request.edit, Some(Edit::SetHeld(false)));
     tx.put(item);
+    if unheld
+        && let Some(agent_id) = tx
+            .rows::<v1::Agent>()
+            .iter()
+            .find(|(_, a)| a.thread_id == thread_id)
+            .map(|(id, _)| id.clone())
+        && delivery::promote_next_queued_send(tx, &agent_id, true)?
+        && let Some(updated) = tx.get::<v1::QueueItem>(&request.item_id)
+    {
+        rev = revision(&updated.r#ref);
+        result = updated.r#ref.clone();
+    }
     Ok(Accepted::completed(rev, result))
+}
+
+/// The agent's current turn, refused as stale unless it is `expected` and the agent has not finished.
+pub(super) fn require_current_turn(
+    tx: &Tx,
+    agent: &v1::Agent,
+    expected: &str,
+) -> Result<String, crate::error::Rejection> {
+    let is_unfinished = matches!(
+        agent_state(agent),
+        Some(AgentState::Running | AgentState::Waiting | AgentState::NeedsYou)
+    );
+    tx.internal_ref()
+        .agents
+        .get(&ref_id(&agent.r#ref))
+        .map(|meta| meta.turn_id.clone())
+        .filter(|turn| is_unfinished && !turn.is_empty() && turn == expected)
+        .ok_or_else(|| issue(IssueCode::StaleTurn))
 }
 
 pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
-    if !matches!(
-        agent_state(&agent),
-        Some(AgentState::Running | AgentState::Waiting | AgentState::NeedsYou)
-    ) {
-        return Err(issue(IssueCode::StaleTurn));
-    }
+    let current_turn = require_current_turn(tx, &agent, &request.turn_id)?;
     let method: v1::SteerMethod = enum_field("method", request.method)?;
-    let current_turn = tx
-        .internal_ref()
-        .agents
-        .get(&agent_id)
-        .map(|meta| meta.turn_id.clone())
-        .unwrap_or_default();
-    if request.turn_id.is_empty() || request.turn_id != current_turn {
-        return Err(issue(IssueCode::StaleTurn));
-    }
     let promote_id = non_empty(&request.promote_item_id).map(str::to_owned);
     let (full_text, source_ref, promoted_item_id) = match (request.message_ref.clone(), promote_id)
     {
@@ -1075,35 +1404,12 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
             if item.claim_id.is_some() {
                 return Err(issue(IssueCode::StaleTurn));
             }
-            let text = match item.message_ref.as_ref() {
-                Some(msg_ref) if msg_ref.kind == crate::staging::STAGED_BATCH_KIND => {
-                    let item_target = v1::Target {
-                        entity_id: Some(item_id.clone()),
-                        ..stored_target.clone()
-                    };
-                    let bytes = match crate::staging::read_sealed(
-                        tx,
-                        msg_ref,
-                        v1::StagePurpose::MessageBody,
-                        &item_target,
-                    ) {
-                        Ok(bytes) => bytes,
-                        Err(rej) if rej.code() == Some(IssueCode::PermissionDenied) => {
-                            crate::staging::read_sealed(
-                                tx,
-                                msg_ref,
-                                v1::StagePurpose::MessageBody,
-                                &stored_target,
-                            )?
-                        }
-                        Err(rej) => return Err(rej),
-                    };
-                    String::from_utf8(bytes).map_err(|_| invalid())?
-                }
-                _ if !item.text_preview.is_empty() => item.text_preview.clone(),
-                Some(msg_ref) if !msg_ref.id.is_empty() => msg_ref.id.clone(),
-                _ => return Err(invalid()),
-            };
+            let strict = tx
+                .internal_ref()
+                .queued_send_meta
+                .get(&item_id)
+                .is_some_and(|meta| !meta.legacy_parked);
+            let text = citations::read_queued_item_body(tx, &agent, &item, strict)?;
             (text, item.message_ref, Some(item_id))
         }
         (Some(msg_ref), None) => {
@@ -1117,6 +1423,31 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
             (text, Some(msg_ref), None)
         }
     };
+    let queued_meta = promoted_item_id
+        .as_deref()
+        .and_then(|item_id| tx.internal_ref().queued_send_meta.get(item_id).cloned());
+    if queued_meta.as_ref().is_some_and(|meta| meta.fresh_context)
+        && method == v1::SteerMethod::SendNow
+    {
+        return Err(invalid());
+    }
+    let citations = queued_meta
+        .as_ref()
+        .map(|meta| citations::from_queued_citations(&meta.citations))
+        .unwrap_or_default();
+    let attachments = queued_meta
+        .as_ref()
+        .map(|meta| citations::decode_queued_attachments(&meta.attachments))
+        .unwrap_or_default();
+    let fresh_context = queued_meta.as_ref().is_some_and(|meta| meta.fresh_context);
+    let command_id = tx
+        .request_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| tx.next_id("steer"));
+    // SafeRestart defers context clear until `begin_safe_restart_in_tx` owns the next turn.
+    if fresh_context && method != v1::SteerMethod::SafeRestart {
+        delivery::apply_fresh_context_in_tx(tx, &agent, &command_id)?;
+    }
     // SafeRestart bumps the generation only once the runner proved the old attempt settled.
     let turn_generation = tx
         .internal()
@@ -1136,15 +1467,18 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     } else {
         (full_text.clone(), None)
     };
-    let ordinal = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == agent.thread_id)
-        .map(|item| item.ordinal)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
+    let draft_meta = draft.is_some().then(|| crate::state::QueuedSendMeta {
+        citations: citations::to_queued_citations(&citations),
+        fresh_context,
+        attachments: citations::encode_queued_attachments(&attachments),
+        legacy_parked: false,
+    });
+    let draft_preview = draft
+        .is_some()
+        .then(|| truncate_utf8(&full_text, MAX_QUEUE_PREVIEW).to_owned());
     let id = tx.next_id("transcript");
+    let formatted_payload = citations::format_turn_payload(&full_text, &attachments, &citations);
     let item = v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),
         thread_id: agent.thread_id.clone(),
@@ -1159,13 +1493,10 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
             author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
             author_label: Some("Owner".to_owned()),
         })),
-        attachments: Vec::new(),
+        attachments,
+        citations,
     };
     let result = item.r#ref.clone();
-    let command_id = tx
-        .request_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| tx.next_id("steer"));
     let target_bytes = request
         .meta
         .as_ref()
@@ -1188,7 +1519,7 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         turn_id: current_turn,
         turn_generation,
         method: method as i32,
-        payload_text: full_text,
+        payload_text: formatted_payload,
         promoted_item_id: promoted_item_id.clone(),
         command_id: command_id.clone(),
         actor,
@@ -1200,6 +1531,15 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     let mut payload_bytes = encode_intent(tx, &agent_id, &payload)?;
     if let Some(draft) = &draft {
         payload_bytes = with_envelope(&payload_bytes, ENVELOPE_DRAFT, &draft.encode_to_vec())?;
+    }
+    if let Some(meta) = &draft_meta {
+        payload_bytes = with_envelope(&payload_bytes, ENVELOPE_DRAFT_META, meta)?;
+    }
+    if let Some(preview) = &draft_preview {
+        payload_bytes = with_envelope(&payload_bytes, ENVELOPE_DRAFT_PREVIEW, preview)?;
+    }
+    if fresh_context {
+        payload_bytes = with_envelope(&payload_bytes, ENVELOPE_FRESH_CONTEXT, &true)?;
     }
     // Persist the promoted payload in the durable outbox and claim the queue item until runtime ack.
     tx.enqueue(
@@ -1656,14 +1996,7 @@ pub(crate) fn report_cold_recovery(
     let hold_key = format!("owner-recovered:{}", key.account_key);
     waves::enqueue_system_wake(tx, &key.agent_id, &hold_key, text, None)?;
     if let Some(agent) = tx.get::<v1::Agent>(&key.agent_id).cloned() {
-        let ordinal = tx
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == agent.thread_id)
-            .map(|item| item.ordinal)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
         let turn_id = tx
             .internal_ref()
             .agents
@@ -1683,6 +2016,7 @@ pub(crate) fn report_cold_recovery(
                 label: format!("{OWNER_RECOVERED_COLD}:{account}"),
             })),
             attachments: Vec::new(),
+            citations: Vec::new(),
         });
     }
     Ok(())
@@ -1726,14 +2060,7 @@ fn release_hold(
         } => {
             crate::harness::settle::record_usage_in_tx(tx, agent_id, &usage)?;
             if let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() {
-                let ordinal = tx
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .filter(|item| item.thread_id == agent.thread_id)
-                    .map(|item| item.ordinal)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+                let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
                 let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
                 tx.put(v1::TranscriptItem {
                     r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
@@ -1749,6 +2076,7 @@ fn release_hold(
                         ),
                     })),
                     attachments: Vec::new(),
+                    citations: Vec::new(),
                 });
             }
             crate::harness::settle::clear_attempt_in_tx(tx, agent_id, |active| {
@@ -1810,14 +2138,7 @@ pub(crate) fn restart_seeded_in_tx(
     }
     close_unsettled_sends(tx, &agent_id, "restart")?;
     repin_after_stop(tx, &agent_id)?;
-    let ordinal = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == agent.thread_id)
-        .map(|item| item.ordinal)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
     let turn_id = tx.next_id(&format!("turn-{agent_id}"));
     let marker_id = tx.next_id("marker");
     let item_id = tx.next_id("transcript");
@@ -1848,6 +2169,7 @@ pub(crate) fn restart_seeded_in_tx(
             label: format!("restarted:{policy_label}"),
         })),
         attachments: Vec::new(),
+        citations: Vec::new(),
     });
     let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     if !mission_id.is_empty() {
@@ -1908,7 +2230,7 @@ pub(crate) fn restart_seeded_in_tx(
 }
 
 /// Stop released the pin: a restart re-pins on the policy primary, else the last route the agent was moved to.
-fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+pub(super) fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
     if tx.get::<v1::Pin>(agent_id).is_some() {
         return Ok(());
     }
@@ -2214,6 +2536,36 @@ pub(crate) fn begin_safe_restart_in_tx(
             params![intent_key, stamped],
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
+    if envelope::<bool>(&payload, ENVELOPE_FRESH_CONTEXT) == Some(true)
+        && let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned()
+    {
+        let (cmd_id, owner_item_id) = match serde_json::from_slice::<AgentOutboxPayload>(&payload) {
+            Ok(AgentOutboxPayload::Steer {
+                command_id,
+                result_ref_bytes,
+                ..
+            }) => {
+                let item_id = (!result_ref_bytes.is_empty())
+                    .then(|| v1::Ref::decode(result_ref_bytes.as_slice()).ok())
+                    .flatten()
+                    .filter(|r| r.kind == "transcript" && !r.id.is_empty())
+                    .map(|r| r.id);
+                (command_id, item_id)
+            }
+            _ => (tx.next_id("clear"), None),
+        };
+        delivery::apply_fresh_context_in_tx(tx, &agent, &cmd_id)?;
+        if let Some(item_id) = owner_item_id
+            && let Some(mut owner_item) = tx
+                .transcripts()
+                .get(&item_id)
+                .map_err(crate::transcript::unreadable)?
+        {
+            owner_item.ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
+            bump(&mut owner_item.r#ref);
+            tx.put(owner_item);
+        }
+    }
     set_agent_state(tx, agent_id, AgentState::Running)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
@@ -2387,6 +2739,19 @@ fn decode_claimed_intent(
     intent.dispatch.origin = envelope::<TurnFence>(payload_bytes, ENVELOPE_ORIGIN);
     intent.draft = envelope::<Vec<u8>>(payload_bytes, ENVELOPE_DRAFT)
         .and_then(|bytes| v1::Ref::decode(bytes.as_slice()).ok());
+    intent.draft_meta =
+        envelope::<crate::state::QueuedSendMeta>(payload_bytes, ENVELOPE_DRAFT_META).or_else(
+            || {
+                (envelope::<bool>(payload_bytes, ENVELOPE_FRESH_CONTEXT) == Some(true)).then(|| {
+                    crate::state::QueuedSendMeta {
+                        fresh_context: true,
+                        ..Default::default()
+                    }
+                })
+            },
+        );
+    intent.draft_preview = envelope::<String>(payload_bytes, ENVELOPE_DRAFT_PREVIEW);
+    intent.promoted_send_item_id = envelope::<String>(payload_bytes, ENVELOPE_PROMOTED_ITEM);
     Ok(intent)
 }
 
@@ -2395,9 +2760,13 @@ const ENVELOPE_CLAIM: &str = "claim";
 const ENVELOPE_ROTATION: &str = "rotation";
 const ENVELOPE_RETRY: &str = "retry";
 /// A SendNow's own message ref (encoded `v1::Ref`), restored to the queue when it never executes.
-const ENVELOPE_DRAFT: &str = "draft";
+pub(super) const ENVELOPE_DRAFT: &str = "draft";
+pub(super) const ENVELOPE_DRAFT_META: &str = "draft_meta";
+pub(super) const ENVELOPE_DRAFT_PREVIEW: &str = "draft_preview";
+pub(super) const ENVELOPE_PROMOTED_ITEM: &str = "promoted_item_id";
+pub const ENVELOPE_FRESH_CONTEXT: &str = "fresh_context";
 /// The turn generation a SafeRestart Steer began; it owns that generation from then on.
-const ENVELOPE_SAFE_RESTART: &str = "safe_restart_gen";
+pub(crate) const ENVELOPE_SAFE_RESTART: &str = "safe_restart_gen";
 /// The claim generation whose delivery was reserved; nothing reaches a runtime before it is stamped.
 const ENVELOPE_RESERVED: &str = "reserved_claim";
 /// The claim generation minted with explicit pre-reservation evidence; claims without it (legacy) are never replayed.
@@ -2573,7 +2942,7 @@ pub(crate) fn with_envelope<T: serde::Serialize>(
 }
 
 /// Serializes a new intent stamped with the agent's live turn and pin generations as its origin.
-fn encode_intent(
+pub(super) fn encode_intent(
     tx: &Tx,
     agent_id: &str,
     payload: &AgentOutboxPayload,
@@ -2647,6 +3016,9 @@ fn decode_outbox_payload(
                 result_ref: None,
                 revision: 0,
                 draft: None,
+                draft_meta: None,
+                draft_preview: None,
+                promoted_send_item_id: None,
             });
         }
     };
@@ -2700,6 +3072,9 @@ fn decode_outbox_payload(
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
                 draft: None,
+                draft_meta: None,
+                draft_preview: None,
+                promoted_send_item_id: None,
             })
         }
         AgentOutboxPayload::Send {
@@ -2733,6 +3108,9 @@ fn decode_outbox_payload(
             result_ref: decode_ref(&result_ref_bytes),
             revision,
             draft: None,
+            draft_meta: None,
+            draft_preview: None,
+            promoted_send_item_id: None,
         }),
         AgentOutboxPayload::RestartAgent {
             agent_id,
@@ -2768,6 +3146,9 @@ fn decode_outbox_payload(
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
                 draft: None,
+                draft_meta: None,
+                draft_preview: None,
+                promoted_send_item_id: None,
             })
         }
     }
@@ -3077,6 +3458,7 @@ struct ClaimSettlement {
     cancel: bool,
     /// A Steer's own message `(thread_id, ref, preview)`, restored to the queue if it never executes (OD1).
     draft: Option<(String, v1::Ref, String)>,
+    draft_meta: Option<crate::state::QueuedSendMeta>,
     /// A SendNow's promoted item comes back held: it was meant for a turn that is gone.
     hold_promoted: bool,
     /// A SafeRestart owns the generation it began: an uncertain delivery keeps its claim for reconcile.
@@ -3100,7 +3482,7 @@ impl ClaimedAgentIntent {
                 (None, None)
             }
             AgentDispatchAction::Send { .. } => (
-                None,
+                self.promoted_send_item_id.clone(),
                 Some((dispatch.agent_id.clone(), dispatch.turn_id.clone())),
             ),
         };
@@ -3122,14 +3504,18 @@ impl ClaimedAgentIntent {
             restart_turn,
             cancel: matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. }),
             draft: self.draft.clone().map(|draft| {
-                let preview = match &dispatch.action {
-                    AgentDispatchAction::Steer { payload_text, .. } => {
-                        truncate_utf8(payload_text, MAX_QUEUE_PREVIEW).to_owned()
-                    }
-                    _ => String::new(),
-                };
+                let preview =
+                    self.draft_preview
+                        .clone()
+                        .unwrap_or_else(|| match &dispatch.action {
+                            AgentDispatchAction::Steer { payload_text, .. } => {
+                                truncate_utf8(payload_text, MAX_QUEUE_PREVIEW).to_owned()
+                            }
+                            _ => String::new(),
+                        });
                 (dispatch.thread_id.clone(), draft, preview)
             }),
+            draft_meta: self.draft_meta.clone(),
             hold_promoted: matches!(
                 dispatch.action,
                 AgentDispatchAction::Steer {
@@ -3400,10 +3786,12 @@ fn settle_dispatched(
         return Ok(Dispatched::Moved);
     }
     if let Some(qid) = s.promoted_item_id
-        && tx
-            .get::<v1::QueueItem>(&qid)
-            .is_some_and(|q| q.claim_id.as_deref() == Some(s.command_id.as_str()))
+        && tx.get::<v1::QueueItem>(&qid).is_some_and(|q| {
+            q.claim_id.as_deref() == Some(s.command_id.as_str())
+                || q.claim_id.as_deref() == Some(s.intent_key.as_str())
+        })
     {
+        tx.internal().queued_send_meta.remove(&qid);
         tx.remove::<v1::QueueItem>(&qid);
     }
     if let Some((agent_id, turn_id)) = s.started_turn {
@@ -3453,19 +3841,23 @@ fn fail_claim(
     }
     if let Some(qid) = s.promoted_item_id
         && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
-        && q.claim_id.as_deref() == Some(s.command_id.as_str())
+        && (q.claim_id.as_deref() == Some(s.command_id.as_str())
+            || q.claim_id.as_deref() == Some(s.intent_key.as_str()))
     {
         let next_rev = revision(&q.r#ref) + 1;
         q.r#ref = Some(tx.make_ref("queue", &qid, next_rev));
         q.claim_id = None;
-        q.held |= s.hold_promoted;
+        let hold_send_failure =
+            s.started_turn.is_some() && failure.code != Some(IssueCode::StaleTurn as i32);
+        q.held |= s.hold_promoted || hold_send_failure;
         tx.put(q);
     }
     if let Some((thread_id, message, preview)) = s.draft {
-        restore_draft(tx, thread_id, message, preview);
+        restore_draft(tx, thread_id, message, preview, s.draft_meta);
     }
     if s.safe_restart {
         end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
+        waves::on_turn_settled(tx, &s.agent_id)?;
     }
     settle_outbox_receipt(
         tx,
@@ -3485,7 +3877,13 @@ fn fail_claim(
 }
 
 /// OD1: a Steer that never ran comes back as the thread's first queued item, held so it is not sent unasked.
-fn restore_draft(tx: &mut Tx, thread_id: String, message: v1::Ref, text_preview: String) {
+fn restore_draft(
+    tx: &mut Tx,
+    thread_id: String,
+    message: v1::Ref,
+    text_preview: String,
+    meta: Option<crate::state::QueuedSendMeta>,
+) {
     let id = tx.next_id("queue");
     let order_key = format!("a{:012}", tx.internal_ref().sequence);
     tx.put(v1::QueueItem {
@@ -3498,6 +3896,9 @@ fn restore_draft(tx: &mut Tx, thread_id: String, message: v1::Ref, text_preview:
         claim_id: None,
         text_preview,
     });
+    if let Some(meta) = meta {
+        tx.internal().queued_send_meta.insert(id, meta);
+    }
 }
 
 /// Holds a still-claimed intent whose runtime outcome is unknowable for the Owner; never retried or closed unasked.
@@ -3517,7 +3918,7 @@ fn fence_uncertain(
 }
 
 /// Closes every unsettled Send of `agent_id` in the caller's tx: unclaimed ones are voided, claimed ones end `unknown`.
-fn close_unsettled_sends(
+pub(super) fn close_unsettled_sends(
     tx: &mut Tx,
     agent_id: &str,
     cause: &str,
@@ -3668,6 +4069,17 @@ fn close_send(
         return Ok(true);
     };
     let s = intent.settlement();
+    if let Some(qid) = &s.promoted_item_id
+        && let Some(mut q) = tx.get::<v1::QueueItem>(qid).cloned()
+        && (q.claim_id.as_deref() == Some(s.command_id.as_str())
+            || q.claim_id.as_deref() == Some(s.intent_key.as_str()))
+    {
+        let next_rev = revision(&q.r#ref) + 1;
+        q.r#ref = Some(tx.make_ref("queue", qid, next_rev));
+        q.claim_id = None;
+        q.held |= claimed;
+        tx.put(q);
+    }
     let (code, label) = match claimed {
         true => (
             IssueCode::OwnershipUncertain,
@@ -3678,14 +4090,7 @@ fn close_send(
     if let Some((agent_id, _)) = &s.started_turn
         && let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned()
     {
-        let ordinal = tx
-            .rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == agent.thread_id)
-            .map(|item| item.ordinal)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
         let turn_id = tx
             .internal_ref()
             .agents
@@ -3705,6 +4110,7 @@ fn close_send(
                 label,
             })),
             attachments: Vec::new(),
+            citations: Vec::new(),
         });
     }
     settle_outbox_receipt(
@@ -4701,7 +5107,7 @@ fn unarchived_key(archive_id: &str, key: &str) -> Option<String> {
     key.strip_prefix(&prefix).map(str::to_owned)
 }
 
-fn rekey_rows<T: crate::state::Entity>(
+fn rekey_rows<T: crate::state::TableEntity>(
     tx: &mut Tx,
     from: &str,
     to: &str,
@@ -4836,6 +5242,7 @@ pub(crate) fn unlink_pr(tx: &mut Tx, request: &v1::UnlinkPrRequest) -> Decision 
     delete_pending_pr_outbox(tx, &pr_id, None)?;
     archive_history(tx, &pr_id, &pr.lane_id);
     tx.remove::<v1::PullRequest>(&pr_id);
+    crate::plan_engine::pr_order::on_unlinked(tx, &pr.lane_id, &pr_id);
     let rev = bump(&mut pr.r#ref);
     Ok(Accepted::completed(rev, pr.r#ref))
 }
@@ -5260,13 +5667,19 @@ pub fn build_guide(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        AgentOutboxPayload, ENVELOPE_ROTATION, RestartEnvelopes, RestartPhase, RestartProgress,
-        RestartRotation, SeedAck, SeedDelivery, format_send_payload_with_attachments,
-        restart_intent_key, steer_intent_key, with_envelope,
+        AgentOutboxPayload, ENVELOPE_ORIGIN, ENVELOPE_ROTATION, OUTBOX_KIND_SEND, RestartEnvelopes,
+        RestartPhase, RestartProgress, RestartRotation, SeedAck, SeedDelivery,
+        canonical_migrated_harness, envelope, format_send_payload_with_attachments,
+        restart_intent_key, steer_intent_key, try_pin_migrated_route, with_envelope,
     };
-    use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
-    use akort_proto::v1;
+    use crate::harness::session_store::TurnFence;
+    use crate::state::{ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase};
+    use crate::storage::Tx;
+    use akort_proto::v1::{self, AgentState};
+    use rusqlite::params;
 
     const LEGACY_RESTART: &str = r#"{"kind":"restart_agent","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"context_policy":0,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#;
 
@@ -5415,5 +5828,293 @@ mod tests {
         assert!(attachment_only.starts_with("[Attachments"));
         assert!(attachment_only.contains("name=(unnamed)"));
         assert_eq!(attachment_only.lines().count(), 2, "{attachment_only:?}");
+    }
+
+    #[test]
+    fn canonical_migrated_harness_maps_known_provider_aliases() {
+        for (raw, expected) in [
+            ("claudeAgent", "claude"),
+            ("claudeCliproxy", "claude"),
+            ("claude", "claude"),
+            ("codex", "codex"),
+            ("codex_2", "codex"),
+            ("antigravity", "antigravity"),
+            ("opencode", "opencode"),
+            ("opencode-serve", "opencode"),
+            ("custom-acp", "custom-acp"),
+        ] {
+            assert_eq!(
+                canonical_migrated_harness(raw).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+        assert_eq!(canonical_migrated_harness("   "), None);
+    }
+
+    #[tokio::test]
+    async fn try_pin_migrated_route_prefers_matching_harness_then_policy_then_first_ready() {
+        use crate::clock::ManualClock;
+        use crate::daemon::{AkortDaemon, DaemonConfig};
+        use crate::fixture::at;
+
+        let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-route");
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.0.join("state"))
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .unwrap();
+
+        let seed_unpinned_agent = |tx: &mut Tx<'_>, id: &str| {
+            let mission_id = tx
+                .rows::<v1::Mission>()
+                .keys()
+                .next()
+                .cloned()
+                .expect("atlas seed mission");
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", id, 1)),
+                thread_id: format!("thread-{id}"),
+                title: "Migrated".into(),
+                role_key: "coordinator".into(),
+                state: Some(AgentState::Waiting as i32),
+                execution_environment_id: tx.env.to_owned(),
+                ..Default::default()
+            });
+            tx.internal().agents.insert(
+                id.to_owned(),
+                AgentMeta {
+                    mission_id,
+                    turn_id: format!("turn-{id}-0"),
+                    turn_settled: true,
+                    ..Default::default()
+                },
+            );
+        };
+
+        // Tier 1: preferred provider alias + preferred model matches connected Claude harness.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            seed_unpinned_agent(tx, "mig-1");
+            assert!(try_pin_migrated_route(
+                tx,
+                "mig-1",
+                Some("claudeAgent"),
+                Some("claude-sonnet"),
+            ));
+            let pin = tx.get::<v1::Pin>("mig-1").expect("pinned tier 1");
+            let route = pin.route.as_ref().unwrap();
+            assert_eq!(route.harness_key, "claude");
+            assert_eq!(route.model_key, "claude-sonnet");
+            assert_eq!(route.effort_key, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Tier 2: preferred provider unavailable -> falls back to coordinator FallbackPolicy primary.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            seed_unpinned_agent(tx, "mig-2");
+            tx.put(v1::FallbackPolicy {
+                r#ref: Some(tx.make_ref("policies", "policy-coord", 1)),
+                scope: Some(v1::fallback_policy::Scope::RoleKey("coordinator".into())),
+                primary: Some(v1::RouteTarget {
+                    environment_id: tx.env.to_owned(),
+                    harness_key: "codex".into(),
+                    model_key: crate::fixture::ids::MODEL_GPT5.into(),
+                    pool_key: crate::fixture::ids::POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                ..Default::default()
+            });
+            assert!(try_pin_migrated_route(
+                tx,
+                "mig-2",
+                Some("cursor"),
+                Some("cursor-fast"),
+            ));
+            let pin = tx.get::<v1::Pin>("mig-2").expect("pinned tier 2");
+            let route = pin.route.as_ref().unwrap();
+            assert_eq!(route.harness_key, "codex");
+            assert_eq!(route.model_key, crate::fixture::ids::MODEL_GPT5);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Tier 3: no matching provider and no policy -> falls back to first ready connected harness.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            tx.remove::<v1::FallbackPolicy>("policy-coord");
+            seed_unpinned_agent(tx, "mig-3");
+            assert!(try_pin_migrated_route(tx, "mig-3", Some("cursor"), None));
+            let pin = tx.get::<v1::Pin>("mig-3").expect("pinned tier 3");
+            assert!(!pin.account_key.is_empty());
+            assert!(!pin.route.as_ref().unwrap().model_key.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // No connected harnesses -> returns false cleanly without error or pin.
+        crate::harness::session_store::write(&daemon, move |tx| {
+            let keys: Vec<String> = tx.rows::<v1::Harness>().keys().cloned().collect();
+            for key in keys {
+                let mut h = tx.get::<v1::Harness>(&key).cloned().unwrap();
+                h.connection = Some(v1::HarnessConnection::Available as i32);
+                tx.put(h);
+            }
+            seed_unpinned_agent(tx, "mig-4");
+            assert!(!try_pin_migrated_route(tx, "mig-4", Some("claude"), None));
+            assert!(tx.get::<v1::Pin>("mig-4").is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn send_auto_pins_unpinned_migrated_agent_and_stamps_origin_pin_gen() {
+        use crate::clock::ManualClock;
+        use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
+        use crate::fixture::at;
+
+        let dir = crate::harness::session_store::test_support::TempDir::new("mission-mig-send");
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(dir.0.join("state"))
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .unwrap();
+
+        let env_id = daemon.environment_id().to_owned();
+        let mission_id = daemon.read(|state| {
+            state
+                .rows::<v1::Mission>()
+                .keys()
+                .next()
+                .cloned()
+                .expect("atlas seed mission")
+        });
+        let agent_id = "mig-send-agent";
+        let thread_id = format!("thread-{agent_id}");
+
+        crate::harness::session_store::write(&daemon, {
+            let mission_id = mission_id.clone();
+            let thread_id = thread_id.clone();
+            move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", agent_id, 1)),
+                    thread_id,
+                    title: "Migrated Chat".into(),
+                    role_key: "coordinator".into(),
+                    state: Some(AgentState::Waiting as i32),
+                    execution_environment_id: tx.env.to_owned(),
+                    ..Default::default()
+                });
+                tx.internal().agents.insert(
+                    agent_id.to_owned(),
+                    AgentMeta {
+                        mission_id,
+                        turn_id: format!("turn-{agent_id}-0"),
+                        turn_settled: true,
+                        ..Default::default()
+                    },
+                );
+                crate::harness::session_store::write_migrated_thread_meta(
+                    tx.sql(),
+                    agent_id,
+                    &crate::harness::session_store::MigratedThreadMeta {
+                        source_flavor: "t3code".into(),
+                        source_thread_id: "src-send-1".into(),
+                        source_provider: Some("codex_2".into()),
+                        source_model: Some(crate::fixture::ids::MODEL_GPT5.into()),
+                        native_session_id: None,
+                        imported_through_ordinal: 1,
+                    },
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let target = v1::Target {
+            environment_id: env_id,
+            mission_id: Some(mission_id),
+            thread_id: Some(thread_id),
+            entity_id: Some(agent_id.into()),
+            ..Default::default()
+        };
+        let owner = Actor::owner();
+        let body = b"Continue migrated thread";
+        let stage = daemon
+            .submit(
+                &owner,
+                v1::StageBatchRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: akort_proto::new_request_id(),
+                        device_id: owner.device.clone(),
+                        target: Some(target.clone()),
+                        ..Default::default()
+                    }),
+                    batch_id: "batch-mig-send".into(),
+                    purpose: Some(v1::StagePurpose::MessageBody as i32),
+                    ordinal: 0,
+                    digest: crate::staging::digest(body),
+                    chunk: body.to_vec(),
+                    final_chunk: true,
+                },
+            )
+            .await
+            .expect("stage message");
+
+        let receipt = daemon
+            .submit(
+                &owner,
+                v1::SendRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: akort_proto::new_request_id(),
+                        device_id: owner.device.clone(),
+                        target: Some(target),
+                        ..Default::default()
+                    }),
+                    message_ref: stage.result,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("send accepted");
+        assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Accepted as i32));
+
+        let (pin, agent_pin_ref) = daemon.read(|state| {
+            (
+                state.get::<v1::Pin>(agent_id).cloned(),
+                state
+                    .get::<v1::Agent>(agent_id)
+                    .and_then(|a| a.pin_ref.clone()),
+            )
+        });
+        let pin = pin.expect("auto-pinned on Send");
+        assert_eq!(pin.generation, 1);
+        assert_eq!(pin.route.as_ref().unwrap().harness_key, "codex");
+        assert_eq!(agent_pin_ref, pin.r#ref);
+
+        let origin_pin_gen = daemon
+            .query_ledger(move |sql| {
+                let payload: Vec<u8> = sql.query_row(
+                    "SELECT payload FROM outbox WHERE kind = ?1 AND target_id = ?2",
+                    params![OUTBOX_KIND_SEND, agent_id],
+                    |row| row.get(0),
+                )?;
+                Ok(envelope::<TurnFence>(&payload, ENVELOPE_ORIGIN).map(|f| f.pin_gen))
+            })
+            .await
+            .unwrap();
+        assert_eq!(origin_pin_gen, Some(1));
+
+        daemon.shutdown();
     }
 }

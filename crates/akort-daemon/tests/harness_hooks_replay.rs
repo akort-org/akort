@@ -334,14 +334,7 @@ async fn a_delivered_notice_replays_its_attachment_as_a_reference() {
     rig.daemon
         .host(move |tx| {
             let thread_id = tx.get::<v1::Agent>(&lead).expect("lead").thread_id.clone();
-            let ordinal = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == thread_id)
-                .map(|item| item.ordinal)
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let ordinal = tx.transcripts().max_ordinal(&thread_id).expect("newest") + 1;
             let results = tx.make_ref("artifacts", "watch-results-old", 1);
             // A watcher report an earlier turn already carried, as `on_send_started` leaves it.
             tx.put(v1::TranscriptItem {
@@ -436,8 +429,9 @@ async fn assert_delivered_staged_notice_replays_as_text(
             let meta = tx.internal().agents.get_mut(&lead).expect("lead meta");
             let notice = meta.system_inbox.remove(0).transcript_id;
             let mut item = tx
-                .get::<v1::TranscriptItem>(&notice)
-                .cloned()
+                .transcripts()
+                .get(&notice)
+                .expect("rows")
                 .expect("notice");
             item.turn_id = "turn-earlier".into();
             tx.put(item);

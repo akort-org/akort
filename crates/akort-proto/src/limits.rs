@@ -31,6 +31,22 @@ pub const SECRET_REF_SCHEMES: [&str; 2] = ["keychain:", "vault:"];
 pub const MAX_QUOTA_PCT: u32 = 100;
 pub const MAX_DESIGN_WAIVER_REASON_BYTES: usize = 1_024;
 pub const DESIGN_FILE_SUFFIX: &str = ".akort.design.json";
+pub const MAX_STAGE_IMPORT_SELECTED_ITEMS: usize = 500;
+pub const MIN_SCHEDULE_INTERVAL_MS: u64 = 60_000;
+pub const MAX_SCHEDULE_TITLE_BYTES: usize = 200;
+pub const MAX_SCHEDULE_PROMPT_BYTES: usize = 32 * 1024;
+pub const MAX_SCHEDULE_CRON_BYTES: usize = 128;
+pub const MAX_SCHEDULE_TIMEZONE_BYTES: usize = 64;
+pub const MAX_SCHEDULE_ERROR_BYTES: usize = 2048;
+pub const MAX_SCHEDULE_WEEKDAYS: usize = 7;
+/// Wire/store budget covering a maximum-size `ScheduledTask` record (title, prompt,
+/// trigger fields, error text, IDs, and fixed scalar fields).
+pub const MAX_SCHEDULE_TASK_RECORD_BYTES: usize = MAX_SCHEDULE_TITLE_BYTES
+    + MAX_SCHEDULE_PROMPT_BYTES
+    + MAX_SCHEDULE_CRON_BYTES
+    + MAX_SCHEDULE_TIMEZONE_BYTES
+    + MAX_SCHEDULE_ERROR_BYTES
+    + 2_048;
 
 fn invalid(field: &'static str, reason: &'static str) -> ConversionError {
     ConversionError::Invalid { field, reason }
@@ -522,4 +538,44 @@ pub fn validate_approve_design(request: &v1::ApproveDesignRequest) -> Result<(),
 
 pub fn validate_revise_design(request: &v1::ReviseDesignRequest) -> Result<(), ConversionError> {
     at_least_one("artifact_revision", request.artifact_revision)
+}
+
+pub fn validate_stage_import(request: &v1::StageImportRequest) -> Result<(), ConversionError> {
+    above(
+        "selected_item_ids",
+        request.selected_item_ids.len(),
+        MAX_STAGE_IMPORT_SELECTED_ITEMS,
+    )?;
+    for id in &request.selected_item_ids {
+        required("selected_item_ids", id)?;
+    }
+    Ok(())
+}
+
+pub fn validate_transcript_item(item: &v1::TranscriptItem) -> Result<(), ConversionError> {
+    validate_attachments(&item.attachments)?;
+    crate::chat_ux::validate_citations(&item.citations)
+}
+
+pub fn validate_send_with_attachments_request(
+    req: &v1::SendWithAttachmentsRequest,
+) -> Result<(), ConversionError> {
+    let send = req
+        .send
+        .as_ref()
+        .ok_or(ConversionError::Missing { field: "send" })?;
+    crate::chat_ux::validate_send_request(send)?;
+    above(
+        "attachment_refs",
+        req.attachment_refs.len(),
+        MAX_ATTACHMENTS_PER_ITEM,
+    )?;
+    let mut seen_ids = HashSet::with_capacity(req.attachment_refs.len());
+    for reference in &req.attachment_refs {
+        required("attachment_refs.id", &reference.id)?;
+        if !seen_ids.insert(reference.id.as_str()) {
+            return Err(invalid("attachment_refs.id", "duplicate attachment ref id"));
+        }
+    }
+    Ok(())
 }

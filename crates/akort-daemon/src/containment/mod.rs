@@ -196,6 +196,8 @@ pub struct WorkerSandboxSpec {
     pub agent_id: String,
     pub worktree_path: PathBuf,
     pub allowed_ro_paths: Vec<PathBuf>,
+    /// Canonical regular files inside `$STATE_DIR/launch_context/` bound read-only into the sandbox.
+    pub ro_state_files: Vec<PathBuf>,
     pub rw_paths: Vec<PathBuf>,
     /// Bound writable at the same path, before the read-only binds, so a read-only path nested inside stays read-only.
     pub allowed_rw_paths: Vec<PathBuf>,
@@ -283,6 +285,7 @@ impl WorkerSandboxSpec {
             agent_id: agent_id.into(),
             worktree_path: worktree_path.into(),
             allowed_ro_paths: Vec::new(),
+            ro_state_files: Vec::new(),
             rw_paths: Vec::new(),
             allowed_rw_paths: Vec::new(),
             agent_socket_dir: agent_socket_dir.into(),
@@ -307,6 +310,11 @@ impl WorkerSandboxSpec {
 
     pub fn with_allowed_ro_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.allowed_ro_paths.push(path.into());
+        self
+    }
+
+    pub fn with_ro_state_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ro_state_files.push(path.into());
         self
     }
 
@@ -1075,6 +1083,106 @@ fn is_account_home(components: &[&OsStr]) -> bool {
         && plain(account_id)
 }
 
+fn validate_ro_state_file(raw: &Path, state_dir: &Path) -> Result<PathBuf, ContainmentError> {
+    if raw
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} must not contain parent traversal",
+            raw.display()
+        )));
+    }
+    let launch_context_dir = state_dir.join(crate::harness::workspace::LAUNCH_CONTEXT_DIR);
+    let dir_meta = std::fs::symlink_metadata(&launch_context_dir).map_err(|error| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files launch context dir {} is inaccessible: {error}",
+            launch_context_dir.display()
+        ))
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "ro_state_files launch context dir {} must be a real directory",
+            launch_context_dir.display()
+        )));
+    }
+    let launch_context_canon = std::fs::canonicalize(&launch_context_dir).map_err(|error| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files launch context dir {} is invalid: {error}",
+            launch_context_dir.display()
+        ))
+    })?;
+    if launch_context_canon != launch_context_dir {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "ro_state_files launch context dir {} is not canonical",
+            launch_context_dir.display()
+        )));
+    }
+    let parent = raw.parent().ok_or_else(|| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} has no parent directory",
+            raw.display()
+        ))
+    })?;
+    let parent_canon = std::fs::canonicalize(parent).map_err(|error| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files parent {} is not accessible: {error}",
+            parent.display()
+        ))
+    })?;
+    if parent_canon != launch_context_canon {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} must reside directly inside {}",
+            raw.display(),
+            launch_context_canon.display()
+        )));
+    }
+    let file_name = raw.file_name().ok_or_else(|| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} missing file name",
+            raw.display()
+        ))
+    })?;
+    let candidate = launch_context_canon.join(file_name);
+    let raw_meta = std::fs::symlink_metadata(raw).map_err(|error| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} is not accessible: {error}",
+            raw.display()
+        ))
+    })?;
+    let meta = std::fs::symlink_metadata(&candidate).map_err(|error| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} is not accessible: {error}",
+            candidate.display()
+        ))
+    })?;
+    if raw_meta.file_type().is_symlink()
+        || !raw_meta.file_type().is_file()
+        || meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+    {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} must be an existing regular file, not a symlink or directory",
+            candidate.display()
+        )));
+    }
+    let canon = std::fs::canonicalize(&candidate).map_err(|error| {
+        ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} is invalid: {error}",
+            candidate.display()
+        ))
+    })?;
+    if canon != candidate || canon.parent() != Some(launch_context_canon.as_path()) {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "ro_state_files entry {} is not canonical inside {}",
+            raw.display(),
+            launch_context_canon.display()
+        )));
+    }
+    rejects_host_secret_exposure(&canon, "ro_state_files")?;
+    Ok(canon)
+}
+
 fn verify_agent_socket(
     child: &Path,
     dir_canon: &Path,
@@ -1124,6 +1232,8 @@ struct ValidatedPaths {
     worktree: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ro_paths: Vec<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ro_state_files: Vec<PathBuf>,
     /// Shared writable dirs, bound before the read-only paths.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     allowed_rw_paths: Vec<PathBuf>,
@@ -1234,6 +1344,14 @@ fn validate_spec(
     )?;
     let allowed_rw_paths = canonical_mount_paths(spec.allowed_rw_paths.iter(), "allowed_rw_paths")?;
 
+    let mut ro_state_files = Vec::new();
+    for raw in &spec.ro_state_files {
+        let path = validate_ro_state_file(raw, &state_dir)?;
+        if !ro_state_files.contains(&path) {
+            ro_state_files.push(path);
+        }
+    }
+
     let mut rw_paths = Vec::new();
     for raw in &spec.rw_paths {
         let path = validate_rw_path(raw, &state_dir, &spec.agent_id)?;
@@ -1245,6 +1363,7 @@ fn validate_spec(
     Ok(ValidatedPaths {
         worktree,
         ro_paths,
+        ro_state_files,
         allowed_rw_paths,
         rw_paths,
         agent_socket_dir,
@@ -1552,6 +1671,110 @@ fn host_path_or_symlink(path: &str) -> Option<Mount> {
 }
 
 #[cfg(target_os = "linux")]
+const OS_RO_EXEC_ROOTS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/nix/store",
+    "/run/current-system/sw",
+];
+
+pub fn is_os_ro_mounted(canonical_path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        OS_RO_EXEC_ROOTS.iter().any(|root| {
+            canonical_path.starts_with(root)
+                || std::fs::canonicalize(root)
+                    .ok()
+                    .is_some_and(|canon_root| canonical_path.starts_with(canon_root))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = canonical_path;
+        false
+    }
+}
+
+pub fn resolve_contained_executable(
+    command: &str,
+    workspace_path: &Path,
+    env_path: Option<&str>,
+) -> Result<PathBuf, ContainmentError> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ContainmentError::InvalidSpec(
+            "contained executable command must be non-empty".into(),
+        ));
+    }
+    let raw = Path::new(trimmed);
+    let is_bare = !raw.is_absolute()
+        && !trimmed.contains(std::path::MAIN_SEPARATOR)
+        && !trimmed.contains('/')
+        && matches!(
+            (raw.components().next(), raw.components().nth(1)),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+    if !raw.is_absolute() && !is_bare {
+        let workspace_canon = std::fs::canonicalize(workspace_path).map_err(|err| {
+            ContainmentError::InvalidSpec(format!(
+                "contained workspace path {} invalid: {err}",
+                workspace_path.display()
+            ))
+        })?;
+        let candidate = workspace_canon.join(raw);
+        let canon =
+            crate::design::binary::canonical_executable_file(&candidate).map_err(|reason| {
+                ContainmentError::InvalidSpec(format!("contained executable invalid: {reason}"))
+            })?;
+        if !canon.starts_with(&workspace_canon) {
+            return Err(ContainmentError::InvalidSpec(format!(
+                "workspace-relative contained executable {trimmed:?} escapes workspace {}",
+                workspace_canon.display()
+            )));
+        }
+        return Ok(canon);
+    }
+    if raw.is_absolute() {
+        return crate::design::binary::canonical_executable_file(raw).map_err(|reason| {
+            ContainmentError::InvalidSpec(format!("contained executable invalid: {reason}"))
+        });
+    }
+    let workspace_canon = std::fs::canonicalize(workspace_path).ok();
+    let env_dirs: Vec<PathBuf> = env_path
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let fallback_dirs = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        .into_iter()
+        .map(PathBuf::from);
+    for dir in env_dirs.into_iter().chain(fallback_dirs) {
+        if dir.is_absolute() {
+            if let Ok(canon) = crate::design::binary::canonical_executable_file(&dir.join(raw)) {
+                return Ok(canon);
+            }
+        } else if let Some(ws_canon) = &workspace_canon {
+            let candidate = ws_canon.join(&dir).join(raw);
+            if let Ok(canon) = crate::design::binary::canonical_executable_file(&candidate)
+                && canon.starts_with(ws_canon)
+            {
+                return Ok(canon);
+            }
+        }
+    }
+    Err(ContainmentError::InvalidSpec(format!(
+        "contained executable {trimmed:?} not found on PATH or standard OS directories"
+    )))
+}
+
+#[cfg(target_os = "linux")]
 fn os_ro_mounts() -> Vec<Mount> {
     let mut mounts = vec![Mount::RoBind("/usr".into())];
     mounts.extend(
@@ -1591,6 +1814,7 @@ fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError>
     let mut mounts = os_ro_mounts();
     mounts.extend(paths.allowed_rw_paths.iter().cloned().map(Mount::Bind));
     mounts.extend(paths.ro_paths.iter().cloned().map(Mount::RoBind));
+    mounts.extend(paths.ro_state_files.iter().cloned().map(Mount::RoBind));
     mounts.extend(paths.forwarder_bridge.iter().cloned().map(Mount::RoBind));
     mounts.push(Mount::Bind(paths.worktree.clone()));
     mounts.extend(paths.rw_paths.iter().cloned().map(Mount::Bind));
@@ -1612,6 +1836,7 @@ fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError>
     let state_dir_grants: Vec<&PathBuf> = socket_grants
         .into_iter()
         .chain(paths.rw_paths.iter())
+        .chain(paths.ro_state_files.iter())
         .collect();
     validate_mounts(&mounts, &paths.state_dir, &state_dir_grants)?;
     Ok(mounts)
@@ -1653,6 +1878,18 @@ fn append_mounts(args: &mut Vec<OsString>, mounts: &[Mount]) {
         args.push(source.as_os_str().to_owned());
         args.push(dest.as_os_str().to_owned());
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn planned_bwrap_mount_args(
+    policy: &ContainmentPolicy,
+    spec: &WorkerSandboxSpec,
+) -> Result<Vec<OsString>, ContainmentError> {
+    let paths = validate_spec(policy, spec)?;
+    let mounts = worker_mounts(&paths)?;
+    let mut args = Vec::new();
+    append_mounts(&mut args, &mounts);
+    Ok(args)
 }
 
 #[cfg(target_os = "linux")]
@@ -2389,6 +2626,55 @@ mod tests {
         std::os::unix::fs::symlink(fx.state_dir.join(SESSION_TOKEN_FILE), &token_link)
             .expect("token symlink");
         assert_invalid(&fx.spec(&fx.worktree).with_mcp_sock_path(&token_link));
+    }
+
+    #[test]
+    fn ro_state_files_allows_only_canonical_regular_files_in_launch_context() {
+        let fx = Fixture::new();
+        let state = std::fs::canonicalize(&fx.state_dir).expect("canon state");
+        let launch_dir = state.join(crate::harness::workspace::LAUNCH_CONTEXT_DIR);
+        std::fs::create_dir_all(&launch_dir).expect("launch_context dir");
+        let manifest = launch_dir.join("folders-agent-w1.json");
+        std::fs::write(&manifest, br#"{"target_folders":[],"tracked_folders":[]}"#)
+            .expect("manifest");
+        let ledger = state.join("ledger.db");
+        std::fs::write(&ledger, b"secret").expect("ledger");
+        let nested_dir = launch_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("nested dir");
+        let nested_file = nested_dir.join("folders.json");
+        std::fs::write(&nested_file, b"{}").expect("nested file");
+        let symlink_in_launch = launch_dir.join("escape.json");
+        std::os::unix::fs::symlink(&ledger, &symlink_in_launch).expect("symlink");
+        let outside_file = fx.root.join("outside.json");
+        std::fs::write(&outside_file, b"{}").expect("outside");
+
+        let spec = fx.spec(&fx.worktree).with_ro_state_file(&manifest);
+        let args =
+            planned_bwrap_mount_args(&ContainmentPolicy::new(), &spec).expect("valid manifest");
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind"
+            && w[1].as_os_str() == manifest.as_os_str()
+            && w[2].as_os_str() == manifest.as_os_str()));
+        for arg in &args {
+            let p = Path::new(arg);
+            assert_ne!(p, state.as_path());
+            assert_ne!(p, launch_dir.as_path());
+            assert_ne!(p, ledger.as_path());
+        }
+
+        assert_invalid(&fx.spec(&fx.worktree).with_ro_state_file(&ledger));
+        assert_invalid(&fx.spec(&fx.worktree).with_ro_state_file(&launch_dir));
+        assert_invalid(&fx.spec(&fx.worktree).with_ro_state_file(&nested_dir));
+        assert_invalid(&fx.spec(&fx.worktree).with_ro_state_file(&nested_file));
+        assert_invalid(&fx.spec(&fx.worktree).with_ro_state_file(&symlink_in_launch));
+        assert_invalid(&fx.spec(&fx.worktree).with_ro_state_file(&outside_file));
+        assert_invalid(
+            &fx.spec(&fx.worktree)
+                .with_ro_state_file(launch_dir.join("missing.json")),
+        );
+        assert_invalid(
+            &fx.spec(&fx.worktree)
+                .with_ro_state_file(launch_dir.join("..").join("ledger.db")),
+        );
     }
 
     #[test]

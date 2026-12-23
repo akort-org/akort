@@ -87,6 +87,7 @@ const PLAN_SUBTREE: &[&str] = &[
     "validate",
     "edit_node",
     "run_ready",
+    "commit_dag",
 ];
 const PLAN_FULL: &[&str] = &[
     "list_nodes",
@@ -99,6 +100,7 @@ const PLAN_FULL: &[&str] = &[
     "validate",
     "edit_node",
     "run_ready",
+    "commit_dag",
     "review_delta",
     "compact_plan",
     "adopt",
@@ -152,7 +154,13 @@ const VERIFY_READ: &[&str] = &["get_attestation"];
 const VERIFY_FULL: &[&str] = &["verify", "get_attestation"];
 const FINDING_UPDATE: &[&str] = &["update"];
 const FINDING_FULL: &[&str] = &["triage", "update"];
-const LANE_COMPLETE: &[&str] = &["mark_done", "land_lane", "retry_landing"];
+const LANE_COMPLETE: &[&str] = &[
+    "mark_done",
+    "land_lane",
+    "retry_landing",
+    "mark_code_ready",
+    "reconcile_upstream",
+];
 const PR_READ: &[&str] = &["list_prs", "list_checks", "list_threads"];
 const PR_FULL: &[&str] = &[
     "list_prs",
@@ -234,7 +242,47 @@ fn plan_manage(access: Access) -> Value {
             json!({
                 "expected_revision": integer(),
                 "patch_ref": {},
-                "selection_ref": {}
+                "selection_ref": {},
+                "nodes": {
+                    "type": "array",
+                    "items": object(
+                        &["id", "title", "kind"],
+                        json!({
+                            "id": string(),
+                            "title": string(),
+                            "kind": choice(&["seam", "lane", "build", "review"]),
+                            "owned_files": strings(),
+                            "summary": string()
+                        })
+                    )
+                },
+                "edges": {
+                    "type": "array",
+                    "items": object(
+                        &["prerequisite_id", "dependent_id"],
+                        json!({
+                            "prerequisite_id": string(),
+                            "dependent_id": string(),
+                            "required_output": {
+                                "type": "string",
+                                "description": "contract:<slug>@>=1 for lane/seam edges"
+                            },
+                            "unlock_on": choice(&["verified", "code_ready"])
+                        })
+                    )
+                },
+                "contracts": {
+                    "type": "array",
+                    "items": object(
+                        &["name", "publisher_node_id"],
+                        json!({
+                            "name": { "type": "string", "description": "slug, no whitespace" },
+                            "publisher_node_id": string(),
+                            "version": integer()
+                        })
+                    )
+                },
+                "dry_run": { "type": "boolean" }
             }),
         );
     }
@@ -584,6 +632,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "head_sha": {},
                 "attestation_ref": {},
                 "stage_receipt": {},
+                "branch": {},
                 "red_before_green": red_before_green()
             }),
         ),
@@ -606,6 +655,48 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 }),
                 "binding": {},
                 "arguments": {}
+            }),
+        ),
+        M::ScheduleTask => object(
+            &[],
+            json!({
+                "scheduled_task_id": {},
+                "project_id": {},
+                "title": {},
+                "prompt": {},
+                "schedule": object(
+                    &["type"],
+                    json!({
+                        "type": choice(&["interval", "fixed_time", "cron", "once"]),
+                        "every_ms": integer(),
+                        "time_of_day": {},
+                        "weekdays": { "type": "array", "items": integer() },
+                        "timezone": {},
+                        "expression": {},
+                        "run_at_ms": integer()
+                    })
+                ),
+                "enabled": { "type": "boolean" },
+                "bind_to_current_thread": { "type": "boolean" },
+                "fresh_session": { "type": "boolean" },
+                "max_iterations": {},
+                "clear_max_iterations": { "type": "boolean" },
+                "client_request_id": {}
+            }),
+        ),
+        M::ListScheduledTasks => object(
+            &[],
+            json!({
+                "project_id": {},
+                "scheduled_task_id": {},
+                "enabled_only": { "type": "boolean" }
+            }),
+        ),
+        M::DeleteScheduledTask => object(
+            &["scheduled_task_id"],
+            json!({
+                "scheduled_task_id": {},
+                "client_request_id": {}
             }),
         ),
     };
@@ -662,6 +753,9 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::Browser => {
             "list_bindings row=binding;page_token,limit;read_network_requests redacts auth/cookies"
         }
+        M::ScheduleTask => "Create/update scheduled task (interval|fixed_time|cron|once)",
+        M::ListScheduledTasks => "List scheduled tasks",
+        M::DeleteScheduledTask => "Delete scheduled task",
     }
 }
 

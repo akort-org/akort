@@ -517,23 +517,12 @@ async fn write_advisory(
                 return Ok(None);
             };
             let marker_id = trigger.marker_id();
-            let mut last_ordinal = 0;
-            let mut already_emitted = false;
-            for item in tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == parent.thread_id)
-            {
-                last_ordinal = last_ordinal.max(item.ordinal);
-                already_emitted |= matches!(
-                    &item.body,
-                    Some(v1::transcript_item::Body::Marker(m)) if m.marker_id == marker_id
-                );
-            }
-            if already_emitted {
+            let already_emitted = tx.transcripts().has_marker(&parent.thread_id, &marker_id);
+            if already_emitted.map_err(crate::transcript::unreadable)? {
                 return Ok(Some(crate::state::ref_id(&parent.r#ref)));
             }
-            let ordinal = last_ordinal + 1;
+            let newest = tx.transcripts().max_ordinal(&parent.thread_id);
+            let ordinal = newest.map_err(crate::transcript::unreadable)? + 1;
             let turn_id = tx
                 .internal_ref()
                 .agents
@@ -553,6 +542,7 @@ async fn write_advisory(
                     label: trigger.text(),
                 })),
                 attachments: Vec::new(),
+                citations: Vec::new(),
             });
             Ok(Some(crate::state::ref_id(&parent.r#ref)))
         })
@@ -996,14 +986,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let markers = || {
-            daemon.read(|state| {
-                state
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .filter(|item| item.thread_id == "thread-agent-rs-lead")
-                    .filter(|item| matches!(&item.body, Some(v1::transcript_item::Body::Marker(_))))
-                    .count()
-            })
+            let rows = daemon.transcript_rows("thread-agent-rs-lead");
+            rows.expect("rows")
+                .iter()
+                .filter(|item| matches!(&item.body, Some(v1::transcript_item::Body::Marker(_))))
+                .count()
         };
 
         let before = AdvisoryTracker::new();

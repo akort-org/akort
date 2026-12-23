@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod design;
 pub mod docs;
 pub mod error;
+pub mod file_lock;
 pub mod fixture;
 pub mod handoff;
 pub mod harness;
@@ -21,8 +22,11 @@ pub mod paging;
 pub mod plan_engine;
 pub mod pr_sync;
 pub mod process;
+pub mod projects;
 pub mod remote;
+mod retention;
 pub mod routing;
+pub mod scheduled_tasks;
 pub mod scheduler;
 pub mod server;
 pub mod staging;
@@ -30,6 +34,10 @@ pub mod state;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
+pub mod transcript;
+#[cfg(test)]
+mod transcript_scale_tests;
+mod transcript_work;
 pub mod updater;
 
 use std::future::Future;
@@ -65,7 +73,9 @@ pub fn router_with(
     use v1::mission_service_server::MissionServiceServer;
     use v1::plan_service_server::PlanServiceServer;
     use v1::pr_service_server::PrServiceServer;
+    use v1::project_service_server::ProjectServiceServer;
     use v1::routing_service_server::RoutingServiceServer;
+    use v1::schedule_service_server::ScheduleServiceServer;
     use v1::search_service_server::SearchServiceServer;
     use v1::tree_service_server::TreeServiceServer;
     use v1::update_service_server::UpdateServiceServer;
@@ -74,6 +84,7 @@ pub fn router_with(
     let mesh = mesh_router(service.clone());
     builder
         .add_service(MissionServiceServer::from_arc(service.clone()))
+        .add_service(ProjectServiceServer::from_arc(service.clone()))
         .add_service(TreeServiceServer::from_arc(service.clone()))
         .add_service(PlanServiceServer::from_arc(service.clone()))
         .add_service(PrServiceServer::from_arc(service.clone()))
@@ -90,6 +101,7 @@ pub fn router_with(
         )
         .add_service(BrowserServiceServer::from_arc(service.clone()))
         .add_service(UpdateServiceServer::from_arc(service.clone()))
+        .add_service(ScheduleServiceServer::from_arc(service.clone()))
         .add_service(mesh)
         .add_service(EventStreamServiceServer::from_arc(service))
 }

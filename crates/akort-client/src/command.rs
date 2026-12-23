@@ -1,3 +1,4 @@
+use akort_proto::account_name::named_account;
 use prost::Message;
 
 use crate::ClientError;
@@ -185,12 +186,38 @@ define_commands! {
         DocsRebuildIndex(DocsRebuildIndexRequest) => docs_rebuild_index,
         SetProjectRepo(SetProjectRepoRequest) => set_project_repo,
         SendWithAttachments(SendWithAttachmentsRequest) => send_with_attachments,
+        RenameMission(RenameMissionRequest) => rename_mission,
+        RegenerateMissionTitle(RegenerateMissionTitleRequest) => regenerate_mission_title,
+        ClearContext(ClearContextRequest) => clear_context,
         RegisterPushToken(RegisterPushTokenRequest) => register_push_token,
         LaunchLocalAccountLogin(LaunchLocalAccountLoginRequest) => launch_local_account_login,
+        UpsertScheduledTask(UpsertScheduledTaskRequest) => upsert_scheduled_task,
+        DeleteScheduledTask(DeleteScheduledTaskRequest) => delete_scheduled_task,
+        RunScheduledTaskNow(RunScheduledTaskNowRequest) => run_scheduled_task_now,
+        UpsertProject(UpsertProjectRequest) => upsert_project,
+        UpdateProject(UpdateProjectRequest) => update_project,
+        ReconcileUpstream(ReconcileUpstreamRequest) => reconcile_upstream,
     }
     keyed {
         SetAccountStatus(SetAccountStatusRequest) => set_account_status,
     }
+}
+
+pub(crate) const MIN_SCHEDULED_TASK_INTERVAL_MS: u64 = 60_000;
+
+pub(crate) fn validate_scheduled_task_trigger(
+    trigger: Option<&v1::ScheduledTaskTrigger>,
+) -> Result<(), ClientError> {
+    if let Some(v1::ScheduledTaskTrigger {
+        kind: Some(v1::scheduled_task_trigger::Kind::Interval(interval)),
+    }) = trigger
+        && interval.every_ms < MIN_SCHEDULED_TASK_INTERVAL_MS
+    {
+        return Err(ClientError::InvalidArgument(format!(
+            "interval trigger every_ms must be at least {MIN_SCHEDULED_TASK_INTERVAL_MS}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn require_nonempty(
@@ -229,6 +256,72 @@ pub(crate) fn require_ref_kind(
         )));
     }
     Ok(reference)
+}
+
+pub(crate) const IMPORT_SOURCE_PROVIDERS: [&str; 2] = ["claude", "codex"];
+
+pub(crate) fn validate_single_path_component(
+    field: &'static str,
+    value: &str,
+) -> Result<(), ClientError> {
+    if value.is_empty() || value.contains(['/', '\\', '\0']) {
+        return Err(ClientError::InvalidArgument(format!(
+            "{field} must be a single path component"
+        )));
+    }
+    let mut components = std::path::Path::new(value).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(part)), None) if part == value => Ok(()),
+        _ => Err(ClientError::InvalidArgument(format!(
+            "{field} must be a single path component"
+        ))),
+    }
+}
+
+pub(crate) fn validate_import_source_path(
+    is_local: bool,
+    harness_key: &str,
+    raw: &str,
+) -> Result<String, ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must not be empty or whitespace".into(),
+        ));
+    }
+    if !is_local {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path is only valid for Local account sources".into(),
+        ));
+    }
+    if !IMPORT_SOURCE_PROVIDERS.contains(&harness_key) {
+        return Err(ClientError::InvalidArgument(format!(
+            "import_source_path is not supported for provider {harness_key:?}"
+        )));
+    }
+    if trimmed.contains('\0') || trimmed.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must not contain NUL bytes or exceed 4096 bytes".into(),
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must be an absolute path".into(),
+        ));
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) || trimmed.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
+    {
+        return Err(ClientError::InvalidArgument(
+            "import_source_path must not contain `.` or `..` components".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 const MAX_DOCS_UPSERT_BODY_BYTES: usize = 64 * 1024;
@@ -386,9 +479,43 @@ impl Command {
         source: v1::AccountSource,
     ) -> Result<Self, ClientError> {
         akort_proto::validate_account_source(&source)?;
+        Self::add_account_source_with_import(meta, source, None)
+    }
+
+    pub fn add_account_source_with_import(
+        meta: Option<v1::CommandMeta>,
+        mut source: v1::AccountSource,
+        import_source_path: Option<String>,
+    ) -> Result<Self, ClientError> {
+        let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
+        if is_local && source.home_path.as_deref().is_none_or(str::is_empty) {
+            validate_single_path_component("harness_key", &source.harness_key)?;
+            if let Some(id) = source
+                .r#ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty())
+            {
+                validate_single_path_component("account_id", id)?;
+            }
+            source.home_path = None;
+            let mut probe = source.clone();
+            probe.home_path = Some(if cfg!(windows) {
+                r"C:\akort-server-derived".to_owned()
+            } else {
+                "/akort-server-derived".to_owned()
+            });
+            akort_proto::validate_account_source(&probe)?;
+        } else {
+            akort_proto::validate_account_source(&source)?;
+        }
+        let import_source_path = import_source_path
+            .map(|raw| validate_import_source_path(is_local, &source.harness_key, &raw))
+            .transpose()?;
         Ok(Self::AddAccountSource(v1::AddAccountSourceRequest {
             meta,
             source: Some(source),
+            import_source_path,
         }))
     }
 
@@ -733,6 +860,15 @@ impl Command {
         manifest_ref: v1::Ref,
         duplicate_policy: v1::DuplicatePolicy,
     ) -> Result<Self, ClientError> {
+        Self::stage_import_selected(meta, manifest_ref, duplicate_policy, Vec::new())
+    }
+
+    pub fn stage_import_selected(
+        meta: Option<v1::CommandMeta>,
+        manifest_ref: v1::Ref,
+        duplicate_policy: v1::DuplicatePolicy,
+        selected_item_ids: Vec<String>,
+    ) -> Result<Self, ClientError> {
         Ok(Self::StageImport(v1::StageImportRequest {
             meta,
             manifest_ref: Some(require_ref_kind(
@@ -741,6 +877,7 @@ impl Command {
                 &["imports"],
             )?),
             duplicate_policy: Some(duplicate_policy as i32),
+            selected_item_ids,
         }))
     }
 
@@ -781,7 +918,7 @@ impl Command {
             copy_ref: Some(require_ref_kind(
                 "copy_ref",
                 copy_ref,
-                &["projects", "threads"],
+                &["projects", "threads", "missions", "mcp_servers", "imports"],
             )?),
         }))
     }
@@ -880,12 +1017,192 @@ impl Command {
         }))
     }
 
+    pub fn send(meta: Option<v1::CommandMeta>, message_ref: v1::Ref) -> Result<Self, ClientError> {
+        Self::send_with_options(meta, message_ref, Vec::new(), None, false)
+    }
+
+    pub fn send_with_options(
+        meta: Option<v1::CommandMeta>,
+        message_ref: v1::Ref,
+        citations: Vec<v1::MessageCitation>,
+        delivery_mode: Option<v1::SendDeliveryMode>,
+        fresh_context: bool,
+    ) -> Result<Self, ClientError> {
+        let message_ref = require_ref_id("message_ref", message_ref)?;
+        let request = v1::SendRequest {
+            meta,
+            message_ref: Some(message_ref),
+            citations,
+            delivery_mode: delivery_mode.map(|mode| mode as i32),
+            fresh_context,
+            expected_turn_id: None,
+        };
+        akort_proto::validate_send_request(&request)?;
+        Ok(Self::Send(request))
+    }
+
+    /// Makes a Steer or Restart apply only while `turn_id` is still the agent's current turn.
+    pub fn expecting_turn(mut self, turn_id: String) -> Result<Self, ClientError> {
+        let send = match &mut self {
+            Self::Send(send) => Some(send),
+            Self::SendWithAttachments(request) => request.send.as_mut(),
+            _ => None,
+        };
+        let send = send
+            .ok_or_else(|| ClientError::InvalidArgument("only a send can expect a turn".into()))?;
+        send.expected_turn_id = Some(turn_id);
+        akort_proto::validate_send_request(send)?;
+        Ok(self)
+    }
+
+    pub fn upsert_project(
+        meta: Option<v1::CommandMeta>,
+        name: impl Into<String>,
+        workspace_ref: Option<v1::Ref>,
+        settings: v1::ProjectSettings,
+    ) -> Result<Self, ClientError> {
+        let name = require_nonempty("name", name)?;
+        if name.chars().any(char::is_control) {
+            return Err(ClientError::InvalidArgument(
+                "name must not contain control characters".into(),
+            ));
+        }
+        let workspace_ref = workspace_ref
+            .map(|r| require_ref_id("workspace_ref", r))
+            .transpose()?;
+        akort_proto::validate_project_settings(&settings)?;
+        Ok(Self::UpsertProject(v1::UpsertProjectRequest {
+            meta,
+            name,
+            workspace_ref,
+            settings: Some(settings),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project(
+        meta: Option<v1::CommandMeta>,
+        name: Option<String>,
+        archived: Option<bool>,
+        set_icon: bool,
+        icon: Option<v1::ProjectIcon>,
+        favicon_path: Option<String>,
+        set_tracked_folders: bool,
+        tracked_folders: Vec<v1::TrackedFolder>,
+    ) -> Result<Self, ClientError> {
+        if let Some(ref name) = name {
+            require_nonempty("name", name)?;
+            if name.chars().any(char::is_control) {
+                return Err(ClientError::InvalidArgument(
+                    "name must not contain control characters".into(),
+                ));
+            }
+        }
+        if !set_icon && icon.is_some() {
+            return Err(ClientError::InvalidArgument(
+                "icon requires set_icon = true".into(),
+            ));
+        }
+        if let Some(ref icon) = icon {
+            akort_proto::validate_project_icon(icon)?;
+        }
+        if let Some(ref favicon_path) = favicon_path {
+            akort_proto::validate_favicon_path(favicon_path)?;
+        }
+        if !set_tracked_folders && !tracked_folders.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "tracked_folders requires set_tracked_folders = true".into(),
+            ));
+        }
+        if set_tracked_folders {
+            akort_proto::validate_tracked_folders(&tracked_folders)?;
+        }
+        Ok(Self::UpdateProject(v1::UpdateProjectRequest {
+            meta,
+            name,
+            archived,
+            set_icon,
+            icon,
+            favicon_path,
+            set_tracked_folders,
+            tracked_folders,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission(
+        meta: Option<v1::CommandMeta>,
+        goal: impl Into<String>,
+        stages_ref: Option<v1::Ref>,
+        runtime_mode: v1::RuntimeMode,
+        interaction_mode: v1::InteractionMode,
+        worktree_policy: v1::WorktreePolicy,
+        title: Option<String>,
+        initial_route: Option<v1::RouteTarget>,
+    ) -> Result<Self, ClientError> {
+        Self::create_mission_with_folders(
+            meta,
+            goal,
+            stages_ref,
+            runtime_mode,
+            interaction_mode,
+            worktree_policy,
+            title,
+            initial_route,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission_with_folders(
+        meta: Option<v1::CommandMeta>,
+        goal: impl Into<String>,
+        stages_ref: Option<v1::Ref>,
+        runtime_mode: v1::RuntimeMode,
+        interaction_mode: v1::InteractionMode,
+        worktree_policy: v1::WorktreePolicy,
+        title: Option<String>,
+        initial_route: Option<v1::RouteTarget>,
+        target_folders: Vec<String>,
+    ) -> Result<Self, ClientError> {
+        akort_proto::validate_target_folders(&target_folders)?;
+        Ok(Self::CreateMission(v1::CreateMissionRequest {
+            meta,
+            goal: goal.into(),
+            stages_ref,
+            runtime_mode: Some(runtime_mode as i32),
+            interaction_mode: Some(interaction_mode as i32),
+            worktree_policy: Some(worktree_policy as i32),
+            title,
+            initial_route,
+            target_folders,
+        }))
+    }
+
     /// The inner `SendRequest` carries no meta: the daemon sends with the outer meta, and an inner target
     /// that `bind` has not also filled in would make the daemon refuse the request.
     pub fn send_with_attachments(
         meta: Option<v1::CommandMeta>,
         message_ref: v1::Ref,
         attachment_refs: Vec<v1::Ref>,
+    ) -> Result<Self, ClientError> {
+        Self::send_with_attachments_and_options(
+            meta,
+            message_ref,
+            attachment_refs,
+            Vec::new(),
+            None,
+            false,
+        )
+    }
+
+    pub fn send_with_attachments_and_options(
+        meta: Option<v1::CommandMeta>,
+        message_ref: v1::Ref,
+        attachment_refs: Vec<v1::Ref>,
+        citations: Vec<v1::MessageCitation>,
+        delivery_mode: Option<v1::SendDeliveryMode>,
+        fresh_context: bool,
     ) -> Result<Self, ClientError> {
         let message_ref = require_ref_id("message_ref", message_ref)?;
         if attachment_refs.len() > akort_proto::MAX_ATTACHMENTS_PER_ITEM {
@@ -905,14 +1222,44 @@ impl Command {
                 )));
             }
         }
+        let send = v1::SendRequest {
+            meta: None,
+            message_ref: Some(message_ref),
+            citations,
+            delivery_mode: delivery_mode.map(|mode| mode as i32),
+            fresh_context,
+            expected_turn_id: None,
+        };
+        akort_proto::validate_send_request(&send)?;
         Ok(Self::SendWithAttachments(v1::SendWithAttachmentsRequest {
             meta,
-            send: Some(v1::SendRequest {
-                meta: None,
-                message_ref: Some(message_ref),
-            }),
+            send: Some(send),
             attachment_refs,
         }))
+    }
+
+    pub fn rename_mission(
+        meta: Option<v1::CommandMeta>,
+        title: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let request = v1::RenameMissionRequest {
+            meta,
+            title: title.into(),
+        };
+        akort_proto::validate_rename_mission_request(&request)?;
+        Ok(Self::RenameMission(request))
+    }
+
+    pub fn regenerate_mission_title(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
+        let request = v1::RegenerateMissionTitleRequest { meta };
+        akort_proto::validate_regenerate_mission_title_request(&request)?;
+        Ok(Self::RegenerateMissionTitle(request))
+    }
+
+    pub fn clear_context(meta: Option<v1::CommandMeta>) -> Result<Self, ClientError> {
+        let request = v1::ClearContextRequest { meta };
+        akort_proto::validate_clear_context_request(&request)?;
+        Ok(Self::ClearContext(request))
     }
 
     pub fn register_push_token(
@@ -975,8 +1322,77 @@ impl Command {
                 provider_key,
                 login_profile,
                 callback_uri,
+                account_name: None,
             },
         ))
+    }
+
+    /// Signs in a new account called `account_name`; the host adds it once the provider's login succeeds.
+    pub fn launch_named_account_login(
+        meta: Option<v1::CommandMeta>,
+        provider_key: impl Into<String>,
+        account_name: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let account_name = account_name.into();
+        let mut command = Self::launch_local_account_login(meta, "", provider_key, None, None)?;
+        if let Self::LaunchLocalAccountLogin(request) = &mut command {
+            named_account(&request.provider_key, &account_name)
+                .map_err(|reason| ClientError::InvalidArgument(reason.into()))?;
+            request.account_name = Some(account_name);
+        }
+        Ok(command)
+    }
+
+    pub fn upsert_scheduled_task(
+        mut request: v1::UpsertScheduledTaskRequest,
+        meta: Option<v1::CommandMeta>,
+    ) -> Result<Self, ClientError> {
+        if request.meta.is_none() {
+            request.meta = meta;
+        }
+        if let Some(id) = request.scheduled_task_id.as_deref()
+            && id.trim().is_empty()
+        {
+            return Err(ClientError::InvalidArgument(
+                "scheduled_task_id must not be empty".into(),
+            ));
+        }
+        if let Some(title) = request.title.as_deref()
+            && title.trim().is_empty()
+        {
+            return Err(ClientError::InvalidArgument(
+                "title must not be empty".into(),
+            ));
+        }
+        if let Some(prompt) = request.prompt.as_deref()
+            && prompt.trim().is_empty()
+        {
+            return Err(ClientError::InvalidArgument(
+                "prompt must not be empty".into(),
+            ));
+        }
+        validate_scheduled_task_trigger(request.trigger.as_ref())?;
+        Ok(Self::UpsertScheduledTask(request))
+    }
+
+    pub fn delete_scheduled_task(
+        meta: Option<v1::CommandMeta>,
+        scheduled_task_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::DeleteScheduledTask(v1::DeleteScheduledTaskRequest {
+            meta,
+            scheduled_task_id: require_nonempty("scheduled_task_id", scheduled_task_id)?,
+        }))
+    }
+
+    pub fn run_scheduled_task_now(
+        meta: Option<v1::CommandMeta>,
+        scheduled_task_id: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::RunScheduledTaskNow(v1::RunScheduledTaskNowRequest {
+            meta,
+            scheduled_task_id: require_nonempty("scheduled_task_id", scheduled_task_id)?,
+        }))
     }
 
     /// The request identity: `meta.client_request_id`, or `idempotency_key` for keyed envelopes.
@@ -1285,6 +1701,9 @@ mod tests {
         assert_round_trip(Command::cancel_import(meta(), import_ref()).unwrap());
         assert_round_trip(Command::remove_import(meta(), copy_ref("projects")).unwrap());
         assert_round_trip(Command::remove_import(meta(), copy_ref("threads")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("missions")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("mcp_servers")).unwrap());
+        assert_round_trip(Command::remove_import(meta(), copy_ref("imports")).unwrap());
         assert_round_trip(Command::unlink_pr(entity_meta("pr-1")).unwrap());
         assert_round_trip(Command::withdraw_merge(entity_meta("pr-1"), git_sha()).unwrap());
         assert_round_trip(Command::create_project(meta(), workspace_ref()).unwrap());
@@ -1302,6 +1721,103 @@ mod tests {
         };
         assert!(Command::add_account_source(meta(), bad_source.clone()).is_err());
         assert!(Command::update_account_source(meta(), bad_source).is_err());
+        let local_source = v1::AccountSource {
+            r#ref: Some(v1::Ref {
+                kind: "account_sources".into(),
+                id: "claude-personal".into(),
+                ..Default::default()
+            }),
+            harness_key: "claude".into(),
+            kind: Some(v1::AccountSourceKind::Local as i32),
+            refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+            home_path: None,
+            upstream_identity: "local:claude:personal".into(),
+            generation: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let with_import = Command::add_account_source_with_import(
+            meta(),
+            local_source.clone(),
+            Some("  /home/user/.claude  ".into()),
+        )
+        .unwrap();
+        assert_round_trip(with_import.clone());
+        match with_import {
+            Command::AddAccountSource(req) => {
+                assert_eq!(
+                    req.import_source_path.as_deref(),
+                    Some("/home/user/.claude")
+                );
+                assert_eq!(
+                    req.source.as_ref().and_then(|s| s.home_path.as_deref()),
+                    None
+                );
+            }
+            other => panic!("expected AddAccountSource, got {other:?}"),
+        }
+        assert!(
+            Command::add_account_source_with_import(
+                meta(),
+                valid_account_source(),
+                Some("/home/user/.claude".into()),
+            )
+            .is_err()
+        );
+        for bad_path in [
+            "",
+            "   ",
+            "relative/.claude",
+            "/home/user/./.claude",
+            "/home/user/../.claude",
+            "/bad\0path",
+            &format!("/{}", "a".repeat(akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES)),
+        ] {
+            assert!(
+                Command::add_account_source_with_import(
+                    meta(),
+                    local_source.clone(),
+                    Some(bad_path.to_owned()),
+                )
+                .is_err(),
+                "expected reject for import_source_path {bad_path:?}"
+            );
+        }
+        for unsupported in ["opencode", "antigravity", "local_v1"] {
+            let mut other = local_source.clone();
+            other.harness_key = unsupported.into();
+            assert!(
+                Command::add_account_source_with_import(
+                    meta(),
+                    other,
+                    Some("/home/user/.cli".into()),
+                )
+                .is_err(),
+                "expected reject for unsupported provider {unsupported}"
+            );
+        }
+        let mut codex_local = local_source.clone();
+        codex_local.harness_key = "codex".into();
+        assert!(
+            Command::add_account_source_with_import(
+                meta(),
+                codex_local,
+                Some("/home/user/.codex".into()),
+            )
+            .is_ok()
+        );
+        for bad_id in ["../escape", "a/b", "a\\b", "."] {
+            let mut bad_account = local_source.clone();
+            bad_account.r#ref = Some(v1::Ref {
+                kind: "account_sources".into(),
+                id: bad_id.into(),
+                ..Default::default()
+            });
+            assert!(
+                Command::add_account_source_with_import(meta(), bad_account, None).is_err(),
+                "expected reject for account_id {bad_id:?}"
+            );
+        }
         assert!(Command::remove_account_source(meta(), "  ").is_err());
         assert!(Command::reorder_account_sources(meta(), "", vec!["a".into()]).is_err());
         assert!(Command::reorder_account_sources(meta(), "claude", vec![]).is_err());
@@ -1391,7 +1907,7 @@ mod tests {
         assert!(Command::commit_import(meta(), wrong_kind_import.clone()).is_err());
         assert!(Command::cancel_import(meta(), wrong_kind_import).is_err());
         let wrong_kind_copy = v1::Ref {
-            kind: "imports".into(),
+            kind: "prs".into(),
             id: "copy-1".into(),
             ..Default::default()
         };
@@ -1491,6 +2007,24 @@ mod tests {
             .unwrap(),
             Command::launch_local_account_login(meta(), "", "claude", Some("profile".into()), None)
                 .unwrap(),
+            Command::upsert_project(
+                meta(),
+                "Atlas",
+                Some(workspace_ref()),
+                v1::ProjectSettings::default(),
+            )
+            .unwrap(),
+            Command::update_project(
+                meta(),
+                Some("Atlas Renamed".into()),
+                Some(true),
+                false,
+                None,
+                Some("favicon.svg".into()),
+                false,
+                Vec::new(),
+            )
+            .unwrap(),
         ]
     }
 
@@ -1516,13 +2050,13 @@ mod tests {
             };
         }
         crate::client::for_each_extended_unary_rpc!(check);
-        assert_eq!(receipts, 7);
+        assert_eq!(receipts, 16);
     }
 
     #[test]
     fn remediation_commands_round_trip_bind_and_are_not_resend_eligible() {
         let commands = remediation_commands();
-        assert_eq!(commands.len(), 7);
+        assert_eq!(commands.len(), 9);
         for command in commands {
             assert!(!command.resend_eligible(), "{}", command.method());
             assert_round_trip(command);
@@ -1641,6 +2175,83 @@ mod tests {
         assert!(login("", "").is_err());
         assert!(login("", "unknown").is_err());
         assert!(login("source-1", "unknown").is_err());
+
+        assert!(
+            Command::upsert_project(meta(), " ", None, v1::ProjectSettings::default()).is_err()
+        );
+        assert!(
+            Command::upsert_project(
+                meta(),
+                "Atlas",
+                None,
+                v1::ProjectSettings {
+                    favicon_path: "../bad.png".into(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            Command::update_project(
+                meta(),
+                None,
+                None,
+                false,
+                Some(v1::ProjectIcon {
+                    kind: Some(v1::project_icon::Kind::Lucide(v1::ProjectIconLucide {
+                        name: "folder".into(),
+                        color: "blue".into(),
+                    })),
+                }),
+                None,
+                false,
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            Command::update_project(
+                meta(),
+                None,
+                None,
+                false,
+                None,
+                Some("../bad.svg".into()),
+                false,
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            Command::update_project(
+                meta(),
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                vec![v1::TrackedFolder {
+                    path: "/repo/app".into(),
+                    name: "app".into(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            Command::create_mission_with_folders(
+                meta(),
+                "ship it",
+                None,
+                v1::RuntimeMode::FullAccess,
+                v1::InteractionMode::Default,
+                v1::WorktreePolicy::IsolatedPerLane,
+                None,
+                None,
+                vec!["relative/bad".into()],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1662,8 +2273,73 @@ mod tests {
             Command::deny_model(meta(), "req-1").unwrap(),
             Command::revoke_thread_read_grant(meta(), "grant-1").unwrap(),
             Command::remove_account_source(meta(), "source-1").unwrap(),
+            Command::rename_mission(meta(), "Ship Chat UX Trio").unwrap(),
+            Command::regenerate_mission_title(meta()).unwrap(),
+            Command::clear_context(meta()).unwrap(),
         ] {
             assert!(!command.resend_eligible(), "{}", command.method());
         }
+    }
+
+    #[test]
+    fn chat_ux_trio_command_builders_round_trip_and_validate() {
+        let cite = v1::MessageCitation {
+            id: "c1".into(),
+            source_item_id: "ti-1".into(),
+            quoted_text: "hello".into(),
+            ..Default::default()
+        };
+        assert_round_trip(Command::send(meta(), import_ref()).unwrap());
+        assert_round_trip(
+            Command::send_with_options(
+                meta(),
+                import_ref(),
+                vec![cite.clone()],
+                Some(v1::SendDeliveryMode::Auto),
+                true,
+            )
+            .unwrap(),
+        );
+        assert_round_trip(
+            Command::send_with_attachments_and_options(
+                meta(),
+                import_ref(),
+                vec![artifact_ref("a-1")],
+                vec![cite.clone()],
+                Some(v1::SendDeliveryMode::Restart),
+                true,
+            )
+            .unwrap(),
+        );
+        let restart = |mode| {
+            Command::send_with_options(meta(), import_ref(), vec![cite.clone()], Some(mode), true)
+                .and_then(|command| command.expecting_turn("turn-7".into()))
+        };
+        assert_round_trip(restart(v1::SendDeliveryMode::Restart).unwrap());
+        assert!(restart(v1::SendDeliveryMode::Queue).is_err());
+        assert!(
+            Command::clear_context(meta())
+                .unwrap()
+                .expecting_turn("turn-7".into())
+                .is_err()
+        );
+        assert_round_trip(Command::rename_mission(meta(), "Renamed Mission").unwrap());
+        assert_round_trip(Command::regenerate_mission_title(meta()).unwrap());
+        assert_round_trip(Command::clear_context(meta()).unwrap());
+
+        assert!(
+            Command::send_with_options(
+                meta(),
+                import_ref(),
+                vec![cite],
+                Some(v1::SendDeliveryMode::Steer),
+                true,
+            )
+            .is_err()
+        );
+        assert!(Command::rename_mission(meta(), "   ").is_err());
+        assert!(Command::rename_mission(meta(), "A\nB").is_err());
+        assert!(Command::regenerate_mission_title(None).is_err());
+        assert!(Command::clear_context(None).is_err());
     }
 }

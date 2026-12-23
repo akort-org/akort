@@ -1,5 +1,7 @@
 //! Keyset paging over sorted projection rows with opaque, scope-bound continuation tokens.
 
+use std::borrow::Cow;
+
 use akort_proto::v1;
 use prost::Message;
 use tonic::Status;
@@ -87,12 +89,10 @@ pub fn page<T: Message + Clone>(
     cut: &ReadCut,
     window: Option<&v1::Window>,
     scope: &str,
-    mut rows: Vec<(String, &T)>,
+    rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
-    cut.check_window(window)?;
-    let backward = backward(window)?;
-    let page = window.and_then(|w| w.page.as_ref());
-    page_rows(cut, page, scope, backward, window, &mut rows)
+    let request = resolve_window(cut, window, scope)?;
+    page_rows(cut, &request, window, rows)
 }
 
 /// Pages rows addressed by an explicit `PageRequest` (recovery envelopes have no Window).
@@ -100,23 +100,63 @@ pub fn page_plain<T: Message + Clone>(
     cut: &ReadCut,
     page: Option<&v1::PageRequest>,
     scope: &str,
-    mut rows: Vec<(String, &T)>,
+    rows: Vec<(String, &T)>,
 ) -> Result<(Vec<T>, v1::PageInfo), Status> {
-    page_rows(cut, page, scope, false, None, &mut rows)
+    let request = resolve(cut, page, scope, false, None)?;
+    page_rows(cut, &request, None, rows)
 }
 
-fn page_rows<T: Message + Clone>(
+/// A validated page request: its token scope, size, direction and the key it resumes after.
+pub(crate) struct ResolvedPage {
+    scope_hash: u64,
+    size: usize,
+    backward: bool,
+    after: Option<String>,
+}
+
+impl ResolvedPage {
+    pub(crate) fn backward(&self) -> bool {
+        self.backward
+    }
+
+    pub(crate) fn after(&self) -> Option<&str> {
+        self.after.as_deref()
+    }
+
+    /// The most rows [`fill`] looks at: a full page and the row that proves another follows.
+    pub(crate) fn reach(&self) -> usize {
+        self.size + 1
+    }
+}
+
+/// Validates `window` and its token against `cut` and `scope`, before any row is read.
+pub(crate) fn resolve_window(
+    cut: &ReadCut,
+    window: Option<&v1::Window>,
+    scope: &str,
+) -> Result<ResolvedPage, Status> {
+    cut.check_window(window)?;
+    let backward = backward(window)?;
+    let page = window.and_then(|w| w.page.as_ref());
+    resolve(cut, page, scope, backward, window)
+}
+
+pub(crate) fn filter_and_anchor(window: Option<&v1::Window>) -> (&str, &str) {
+    let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
+    let anchor = window
+        .and_then(|w| w.anchor_id.as_deref())
+        .unwrap_or_default();
+    (filter, anchor)
+}
+
+fn resolve(
     cut: &ReadCut,
     page: Option<&v1::PageRequest>,
     scope: &str,
     backward: bool,
     window: Option<&v1::Window>,
-    rows: &mut Vec<(String, &T)>,
-) -> Result<(Vec<T>, v1::PageInfo), Status> {
-    let filter = window.map(|w| w.filter.as_str()).unwrap_or_default();
-    let anchor = window
-        .and_then(|w| w.anchor_id.as_deref())
-        .unwrap_or_default();
+) -> Result<ResolvedPage, Status> {
+    let (filter, anchor) = filter_and_anchor(window);
     let scope_hash = fnv64(&[
         cut.env.as_bytes(),
         scope.as_bytes(),
@@ -154,6 +194,22 @@ fn page_rows<T: Message + Clone>(
             .ok_or_else(|| Status::invalid_argument("malformed page_token"))?;
         Some(last)
     };
+    Ok(ResolvedPage {
+        scope_hash,
+        size,
+        backward,
+        after,
+    })
+}
+
+fn page_rows<T: Message + Clone>(
+    cut: &ReadCut,
+    request: &ResolvedPage,
+    window: Option<&v1::Window>,
+    mut rows: Vec<(String, &T)>,
+) -> Result<(Vec<T>, v1::PageInfo), Status> {
+    let (filter, anchor) = filter_and_anchor(window);
+    let backward = request.backward;
     if !filter.is_empty() {
         rows.retain(|(key, _)| key.contains(filter));
     }
@@ -161,7 +217,7 @@ fn page_rows<T: Message + Clone>(
         rows.reverse();
     }
     let total = rows.len() as u64;
-    let start = match &after {
+    let start = match &request.after {
         None if !anchor.is_empty() => rows
             .iter()
             .position(|(key, _)| key.as_str() >= anchor)
@@ -178,13 +234,30 @@ fn page_rows<T: Message + Clone>(
             })
             .unwrap_or(rows.len()),
     };
+    let rows = rows.into_iter().skip(start);
+    fill(cut, request, Some(total), rows, |row| {
+        Ok(Cow::Borrowed(row))
+    })
+}
+
+/// Takes one page from `rows`, already in page order and starting after the token's key; loads at most one row past it.
+pub(crate) fn fill<'a, T: Message + Clone + 'a, R>(
+    cut: &ReadCut,
+    request: &ResolvedPage,
+    total: Option<u64>,
+    rows: impl Iterator<Item = (String, R)>,
+    mut load: impl FnMut(R) -> Result<Cow<'a, T>, Status>,
+) -> Result<(Vec<T>, v1::PageInfo), Status> {
     let mut out = Vec::new();
     let mut bytes = 0usize;
-    let mut last_key = None;
-    for (key, row) in rows.iter().skip(start) {
-        if out.len() == size {
+    let mut last = None;
+    let mut has_more = false;
+    for (key, row) in rows {
+        if out.len() == request.size {
+            has_more = true;
             break;
         }
+        let row = load(row)?;
         let len = row.encoded_len();
         if len > MAX_PAGE_BYTES {
             if out.is_empty() {
@@ -192,19 +265,24 @@ fn page_rows<T: Message + Clone>(
                     "row exceeds page byte budget ({len} > {MAX_PAGE_BYTES} bytes)"
                 )));
             }
+            has_more = true;
             break;
         }
         if bytes + len > MAX_PAGE_BYTES {
+            has_more = true;
             break;
         }
         bytes += len;
-        out.push((*row).clone());
-        last_key = Some(key.clone());
+        out.push(row.into_owned());
+        last = Some(key);
     }
-    let consumed = start + out.len();
-    let has_more = consumed < rows.len();
-    let next_page_token = match (has_more, last_key) {
-        (true, Some(last)) => format!("{scope_hash:016x}.{}.{}", cut.head, hex(last.as_bytes())),
+    let next_page_token = match (has_more, last) {
+        (true, Some(last)) => format!(
+            "{:016x}.{}.{}",
+            request.scope_hash,
+            cut.head,
+            hex(last.as_bytes())
+        ),
         _ => String::new(),
     };
     Ok((
@@ -212,7 +290,7 @@ fn page_rows<T: Message + Clone>(
         v1::PageInfo {
             next_page_token,
             has_more,
-            total_count_hint: Some(total),
+            total_count_hint: total,
         },
     ))
 }

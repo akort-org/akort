@@ -19,7 +19,9 @@ use akort_client::v1::event_stream_service_client::EventStreamServiceClient;
 use akort_client::v1::mission_service_client::MissionServiceClient;
 use akort_client::v1::plan_service_client::PlanServiceClient;
 use akort_client::v1::pr_service_client::PrServiceClient;
+use akort_client::v1::project_service_client::ProjectServiceClient;
 use akort_client::v1::routing_service_client::RoutingServiceClient;
+use akort_client::v1::schedule_service_client::ScheduleServiceClient;
 use akort_client::v1::search_service_client::SearchServiceClient;
 use akort_client::v1::tree_service_client::TreeServiceClient;
 use akort_client::v1::update_service_client::UpdateServiceClient;
@@ -218,6 +220,13 @@ impl Live {
         MissionServiceClient::with_interceptor(self.channel.clone(), caller.clone())
     }
 
+    fn projects(
+        &self,
+        caller: &Caller,
+    ) -> ProjectServiceClient<InterceptedService<Channel, Caller>> {
+        ProjectServiceClient::with_interceptor(self.channel.clone(), caller.clone())
+    }
+
     fn plan(&self, caller: &Caller) -> PlanServiceClient<InterceptedService<Channel, Caller>> {
         PlanServiceClient::with_interceptor(self.channel.clone(), caller.clone())
     }
@@ -387,6 +396,22 @@ fn is_pending_answer(outcome: &Outcome) -> bool {
     }
 }
 
+async fn drive_projects(live: &Live, m: &mut Matrix) {
+    let owner = live.owner();
+    let mut projects = live.projects(&owner);
+    let target = v1::Target {
+        project_id: Some(ids::PROJECT_ATLAS.into()),
+        ..local()
+    };
+    drive!(m, "ProjectService", projects {
+        get_project(v1::GetProjectRequest { target: Some(target.clone()) }),
+        list_projects(v1::ListProjectRecordsRequest { window: win(), archive_filter: None }),
+        upsert_project(cmd!(UpsertProjectRequest)),
+        update_project(cmd!(UpdateProjectRequest)),
+        get_project_favicon(v1::GetProjectFaviconRequest { target: Some(target) }),
+    });
+}
+
 async fn drive_missions(live: &Live, m: &mut Matrix) {
     let owner = live.owner();
     let mut missions = live.missions(&owner);
@@ -417,6 +442,9 @@ async fn drive_missions(live: &Live, m: &mut Matrix) {
         remove_import(cmd!(RemoveImportRequest)),
         create_mission(cmd!(CreateMissionRequest)),
         archive_mission(cmd!(ArchiveMissionRequest)),
+        rename_mission(cmd!(RenameMissionRequest)),
+        regenerate_mission_title(cmd!(RegenerateMissionTitleRequest)),
+        clear_context(cmd!(ClearContextRequest)),
         send(cmd!(SendRequest)),
         send_with_attachments(cmd!(SendWithAttachmentsRequest)),
         queue(cmd!(QueueRequest)),
@@ -479,6 +507,7 @@ async fn drive_plan(live: &Live, m: &mut Matrix) {
         list_file_locks(v1::ListFileLocksRequest::default()),
         list_contracts(v1::ListContractsRequest::default()),
         list_landing_stages(v1::ListLandingStagesRequest::default()),
+        list_node_pipelining(v1::ListNodePipeliningRequest::default()),
         get_lane_gate(node(ids::NODE_MAP_VIEW)),
         lane_inspect(node(ids::NODE_MAP_VIEW)),
         get_scope(entity(ids::AGENT_CLIENT)),
@@ -504,6 +533,7 @@ async fn drive_plan(live: &Live, m: &mut Matrix) {
         approve_design(cmd!(ApproveDesignRequest)),
         revise_design(cmd!(ReviseDesignRequest)),
         waive_design_gate(cmd!(WaiveDesignGateRequest)),
+        reconcile_upstream(cmd!(ReconcileUpstreamRequest)),
     });
 }
 
@@ -617,6 +647,18 @@ async fn drive_search(live: &Live, m: &mut Matrix) {
     });
 }
 
+async fn drive_schedule(live: &Live, m: &mut Matrix) {
+    let owner = live.owner();
+    let ch = live.channel.clone();
+    let mut schedule = ScheduleServiceClient::with_interceptor(ch, owner);
+    drive!(m, "ScheduleService", schedule {
+        list_scheduled_tasks(v1::ListScheduledTasksRequest { window: win(), ..Default::default() }),
+        upsert_scheduled_task(cmd!(UpsertScheduledTaskRequest)),
+        delete_scheduled_task(cmd!(DeleteScheduledTaskRequest)),
+        run_scheduled_task_now(cmd!(RunScheduledTaskNowRequest)),
+    });
+}
+
 async fn drive_docs(live: &Live, m: &mut Matrix) {
     let owner = live.owner();
     let ch = live.channel.clone();
@@ -691,6 +733,15 @@ async fn drive_streams(live: &Live, m: &mut Matrix) {
     )
     .await;
     m.record("ArtifactService", "upload_artifact", uploaded);
+    let rendered = observe(
+        "ArtifactService/RenderDesignPreview",
+        artifacts.render_design_preview(v1::RenderDesignPreviewRequest {
+            target: Some(local()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    m.record("ArtifactService", "render_design_preview", rendered);
 
     let (frames, outbound) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
     let mut events = EventStreamServiceClient::with_interceptor(ch.clone(), owner.clone());
@@ -741,12 +792,14 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
     let mut m = Matrix::default();
 
     Box::pin(drive_missions(&live, &mut m)).await;
+    Box::pin(drive_projects(&live, &mut m)).await;
     Box::pin(drive_tree(&live, &mut m)).await;
     Box::pin(drive_plan(&live, &mut m)).await;
     Box::pin(drive_pr(&live, &mut m)).await;
     Box::pin(drive_routing(&live, &mut m)).await;
     Box::pin(drive_environment(&live, &mut m)).await;
     Box::pin(drive_search(&live, &mut m)).await;
+    Box::pin(drive_schedule(&live, &mut m)).await;
     Box::pin(drive_docs(&live, &mut m)).await;
     Box::pin(drive_browser(&live, &mut m)).await;
     Box::pin(drive_update(&live, &mut m)).await;
@@ -757,8 +810,8 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         .iter()
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
-    assert_eq!(services.len(), 12, "public services: {services:?}");
-    assert_eq!(declared.len(), 197, "public RPC count drifted");
+    assert_eq!(services.len(), 14, "public services: {services:?}");
+    assert_eq!(declared.len(), 212, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised
@@ -1558,8 +1611,12 @@ fn assert_refused(
             assert_eq!(issue(&receipt), Some(code), "{what}: {receipt:?}");
         }
         Err(status) => {
-            assert_eq!(code, v1::IssueCode::PermissionDenied, "{what}: {status:?}");
-            assert_eq!(status.code(), Code::PermissionDenied, "{what}: {status:?}");
+            let expected = match code {
+                v1::IssueCode::PermissionDenied => Code::PermissionDenied,
+                v1::IssueCode::InvalidArgument => Code::InvalidArgument,
+                other => panic!("{what}: unexpected status {status:?} for {other:?}"),
+            };
+            assert_eq!(status.code(), expected, "{what}: {status:?}");
         }
     }
 }
@@ -1681,12 +1738,8 @@ async fn stage_body(live: &Live, text: &str) -> v1::Ref {
 }
 
 fn thread_items(daemon: &AkortDaemon) -> usize {
-    daemon.read(|s| {
-        s.rows::<v1::TranscriptItem>()
-            .values()
-            .filter(|item| item.thread_id == ids::THREAD_COORDINATOR)
-            .count()
-    })
+    let rows = daemon.transcript_rows(ids::THREAD_COORDINATOR);
+    rows.expect("rows").len()
 }
 
 #[tokio::test]
@@ -1705,6 +1758,7 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
         send: Some(v1::SendRequest {
             meta: None,
             message_ref: Some(message_ref),
+            ..Default::default()
         }),
         attachment_refs: refs,
     };
@@ -1761,10 +1815,7 @@ async fn send_with_attachments_links_uploaded_artifacts_to_the_transcript_item()
     assert_accepted(&receipt);
     let item_id = receipt.result.expect("transcript ref").id;
     assert_eq!(thread_items(&live.daemon), before + 1);
-    let item = live
-        .daemon
-        .read(|s| s.get::<v1::TranscriptItem>(&item_id).cloned())
-        .expect("item");
+    let item = transcript_item(&live.daemon, &item_id).expect("item");
     assert_eq!(item.attachments.len(), 1);
     let attachment = &item.attachments[0];
     assert_eq!(attachment.id, artifact_ref.id);
@@ -1819,6 +1870,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         send: Some(v1::SendRequest {
             meta: None,
             message_ref: Some(message_ref),
+            ..Default::default()
         }),
         attachment_refs: refs,
     };
@@ -1837,9 +1889,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         }
     };
     let item_text = |daemon: &AkortDaemon, item_id: &str| -> String {
-        let item = daemon
-            .read(|s| s.get::<v1::TranscriptItem>(item_id).cloned())
-            .expect("transcript item");
+        let item = transcript_item(daemon, item_id).expect("transcript item");
         match item.body {
             Some(v1::transcript_item::Body::Text(seg)) => seg.text,
             other => panic!("expected text segment, got {other:?}"),
@@ -1856,10 +1906,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         .into_inner();
     assert_accepted(&receipt);
     let item_id = receipt.result.expect("transcript ref").id;
-    let item = live
-        .daemon
-        .read(|s| s.get::<v1::TranscriptItem>(&item_id).cloned())
-        .expect("transcript item");
+    let item = transcript_item(&live.daemon, &item_id).expect("transcript item");
     assert_eq!(item_text(&live.daemon, &item_id), prompt);
     assert_eq!(item.attachments.len(), 2);
     assert_eq!(item.attachments[0].id, img_ref.id);
@@ -1925,6 +1972,7 @@ async fn send_with_attachments_populates_agent_outbox_payload_and_keeps_transcri
         .send(v1::SendRequest {
             meta: meta(coordinator_target(), 0),
             message_ref: Some(plain_body),
+            ..Default::default()
         })
         .await
         .expect("plain send")
@@ -2093,6 +2141,7 @@ async fn launch_local_account_login_is_owner_only_and_requires_a_local_source() 
             provider_key: provider.into(),
             login_profile: None,
             callback_uri: callback.map(str::to_owned),
+            account_name: None,
         };
     let mut env = EnvironmentServiceClient::with_interceptor(live.channel.clone(), live.owner());
     for request in [
@@ -2525,6 +2574,7 @@ async fn send_with_attachments_refuses_unreadable_duplicate_and_offhost_refs() {
             send: Some(v1::SendRequest {
                 meta: None,
                 message_ref: Some(message_ref),
+                ..Default::default()
             }),
             attachment_refs: refs,
         }
@@ -2821,5 +2871,259 @@ async fn changes_and_hunks_page_one_row_at_a_time_without_dropping_prefix_siblin
         .filter(|id| id.starts_with("hunk-f1"))
         .collect();
     assert_eq!(ours, ["hunk-f1-0", "hunk-f1-1", "hunk-f1a-0"]);
+    live.shutdown().await;
+}
+
+#[tokio::test]
+async fn project_service_rpcs_enforce_owner_phone_and_agent_authz() {
+    let dir = TestDir::new("rpc-matrix-project-service-authz");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    let project_target = v1::Target {
+        project_id: Some(ids::PROJECT_ATLAS.into()),
+        ..local()
+    };
+    let phone_meta = |target: v1::Target, expected_revision: u64| {
+        meta(target, expected_revision).map(|mut m| {
+            m.device_id = ids::DEVICE_PHONE.into();
+            m
+        })
+    };
+
+    // Owner succeeds on all 5 ProjectService RPCs.
+    let mut owner_proj = live.projects(&live.owner());
+    let got = owner_proj
+        .get_project(v1::GetProjectRequest {
+            target: Some(project_target.clone()),
+        })
+        .await
+        .expect("owner GetProject")
+        .into_inner();
+    let rev = got
+        .project
+        .as_ref()
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.revision)
+        .expect("project rev");
+    let listed = owner_proj
+        .list_projects(v1::ListProjectRecordsRequest {
+            window: win(),
+            archive_filter: Some(v1::ProjectArchiveFilter::All as i32),
+        })
+        .await
+        .expect("owner ListProjects")
+        .into_inner();
+    assert!(!listed.rows.is_empty());
+    let _fav = owner_proj
+        .get_project_favicon(v1::GetProjectFaviconRequest {
+            target: Some(project_target.clone()),
+        })
+        .await
+        .expect("owner GetProjectFavicon");
+    let upserted = owner_proj
+        .upsert_project(v1::UpsertProjectRequest {
+            meta: meta(local(), 0),
+            name: "Matrix Project".into(),
+            workspace_ref: None,
+            settings: None,
+        })
+        .await
+        .expect("owner UpsertProject")
+        .into_inner();
+    assert_accepted(&upserted);
+    let updated = owner_proj
+        .update_project(v1::UpdateProjectRequest {
+            meta: meta(project_target.clone(), rev),
+            archived: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("owner UpdateProject")
+        .into_inner();
+    assert_accepted(&updated);
+    let rev = updated.revision;
+
+    // Phone reads and edits non-fs metadata, but is denied host-fs mutations.
+    let mut phone_proj = live.projects(&Caller::phone());
+    phone_proj
+        .get_project(v1::GetProjectRequest {
+            target: Some(project_target.clone()),
+        })
+        .await
+        .expect("phone GetProject");
+    phone_proj
+        .list_projects(v1::ListProjectRecordsRequest {
+            window: win(),
+            archive_filter: None,
+        })
+        .await
+        .expect("phone ListProjects");
+    phone_proj
+        .get_project_favicon(v1::GetProjectFaviconRequest {
+            target: Some(project_target.clone()),
+        })
+        .await
+        .expect("phone GetProjectFavicon");
+    let phone_ok = phone_proj
+        .update_project(v1::UpdateProjectRequest {
+            meta: phone_meta(project_target.clone(), rev),
+            archived: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("phone non-fs UpdateProject")
+        .into_inner();
+    assert_accepted(&phone_ok);
+    assert_code(
+        phone_proj
+            .update_project(v1::UpdateProjectRequest {
+                meta: phone_meta(project_target.clone(), phone_ok.revision),
+                set_tracked_folders: true,
+                tracked_folders: vec![],
+                ..Default::default()
+            })
+            .await,
+        Code::PermissionDenied,
+        "phone UpdateProject with set_tracked_folders",
+    );
+    assert_code(
+        phone_proj
+            .upsert_project(v1::UpsertProjectRequest {
+                meta: phone_meta(local(), 0),
+                name: "Phone WS".into(),
+                workspace_ref: Some(v1::Ref {
+                    kind: "workspaces".into(),
+                    id: "ws-1".into(),
+                    ..Default::default()
+                }),
+                settings: None,
+            })
+            .await,
+        Code::PermissionDenied,
+        "phone UpsertProject with workspace_ref",
+    );
+    assert_code(
+        phone_proj
+            .upsert_project(v1::UpsertProjectRequest {
+                meta: phone_meta(local(), 0),
+                name: "Phone Folders".into(),
+                workspace_ref: None,
+                settings: Some(v1::ProjectSettings {
+                    tracked_folders: vec![v1::TrackedFolder {
+                        path: "/tmp".into(),
+                        name: "tmp".into(),
+                    }],
+                    ..Default::default()
+                }),
+            })
+            .await,
+        Code::PermissionDenied,
+        "phone UpsertProject with tracked_folders",
+    );
+    assert_code(
+        phone_proj
+            .upsert_project(v1::UpsertProjectRequest {
+                meta: phone_meta(project_target.clone(), phone_ok.revision),
+                name: "Phone Clear Settings".into(),
+                workspace_ref: None,
+                settings: Some(v1::ProjectSettings {
+                    tracked_folders: vec![],
+                    ..Default::default()
+                }),
+            })
+            .await,
+        Code::PermissionDenied,
+        "phone UpsertProject with empty settings must be denied",
+    );
+
+    // Phone legacy CreateProject with unadmitted dir_binding must not serve favicon bytes.
+    let unadmitted_dir = TestDir::new("rpc-matrix-unadmitted-fav");
+    let unadmitted_path = akort_daemon::import::strip_windows_verbatim(
+        &std::fs::canonicalize(unadmitted_dir.path()).unwrap(),
+    );
+    std::fs::write(unadmitted_path.join("favicon.svg"), b"<svg>secret</svg>").unwrap();
+    let mut phone_missions = live.missions(&Caller::phone());
+    let created_legacy = phone_missions
+        .create_project(v1::CreateProjectRequest {
+            meta: phone_meta(local(), 0),
+            workspace_ref: Some(v1::Ref {
+                kind: "dir_binding".into(),
+                id: unadmitted_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("phone legacy CreateProject")
+        .into_inner();
+    assert_accepted(&created_legacy);
+    let legacy_pid = created_legacy.result.expect("legacy project ref").id;
+    let legacy_fav = phone_proj
+        .get_project_favicon(v1::GetProjectFaviconRequest {
+            target: Some(v1::Target {
+                project_id: Some(legacy_pid),
+                ..local()
+            }),
+        })
+        .await
+        .expect("phone GetProjectFavicon on unadmitted dir_binding")
+        .into_inner();
+    assert!(
+        !legacy_fav.found && legacy_fav.data.is_empty(),
+        "unadmitted dir_binding must never serve favicon bytes"
+    );
+
+    // Agent is denied on all 5 ProjectService RPCs.
+    let agent = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let mut agent_proj = live.projects(&agent.caller);
+    assert_code(
+        agent_proj
+            .get_project(v1::GetProjectRequest {
+                target: Some(project_target.clone()),
+            })
+            .await,
+        Code::PermissionDenied,
+        "agent GetProject",
+    );
+    assert_code(
+        agent_proj
+            .list_projects(v1::ListProjectRecordsRequest {
+                window: win(),
+                archive_filter: None,
+            })
+            .await,
+        Code::PermissionDenied,
+        "agent ListProjects",
+    );
+    assert_code(
+        agent_proj
+            .get_project_favicon(v1::GetProjectFaviconRequest {
+                target: Some(project_target.clone()),
+            })
+            .await,
+        Code::PermissionDenied,
+        "agent GetProjectFavicon",
+    );
+    assert_code(
+        agent_proj
+            .upsert_project(v1::UpsertProjectRequest {
+                meta: agent.meta(local()),
+                name: "Agent Proj".into(),
+                workspace_ref: None,
+                settings: None,
+            })
+            .await,
+        Code::PermissionDenied,
+        "agent UpsertProject",
+    );
+    assert_code(
+        agent_proj
+            .update_project(v1::UpdateProjectRequest {
+                meta: agent.meta(project_target),
+                archived: Some(false),
+                ..Default::default()
+            })
+            .await,
+        Code::PermissionDenied,
+        "agent UpdateProject",
+    );
     live.shutdown().await;
 }

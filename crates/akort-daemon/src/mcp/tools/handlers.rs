@@ -55,6 +55,7 @@ const PLAN_ACTIONS: &[ActionSpec] = &[
     read_action("validate"),
     write_action("edit_node"),
     write_action("run_ready"),
+    write_action("commit_dag"),
     full_action("review_delta"),
     full_action("compact_plan"),
     full_action("adopt"),
@@ -115,6 +116,8 @@ const LANE_COMPLETE_ACTIONS: &[ActionSpec] = &[
     write_action("mark_done"),
     write_action("land_lane"),
     write_action("retry_landing"),
+    write_action("mark_code_ready"),
+    write_action("reconcile_upstream"),
 ];
 const PR_ACTIONS: &[ActionSpec] = &[
     read_action("list_prs"),
@@ -175,6 +178,9 @@ fn classify_call(tool: McpTool, args: &Map<String, Value>) -> Result<ActionSpec,
             "unknown akort.browser tool {name:?}"
         )));
     }
+    if tool == McpTool::ListScheduledTasks {
+        return Ok(read_action(tool.name()));
+    }
     let Some(table) = tool_actions(tool) else {
         return Ok(write_action(tool.name()));
     };
@@ -224,6 +230,7 @@ fn without(args: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
 /// Whether a caller with `access` may run `action` of `tool` through `dispatch_mcp_tool`.
 pub(super) fn action_permitted(tool: McpTool, access: Access, action: Option<&str>) -> bool {
     let spec = match tool_actions(tool) {
+        None if tool == McpTool::ListScheduledTasks => read_action(tool.name()),
         None => write_action(tool.name()),
         Some(table) => {
             let Some(name) = action.or(default_action(tool)) else {
@@ -326,6 +333,15 @@ pub(super) async fn dispatch_mcp_tool(
         McpTool::LaneComplete => dispatch_lane_complete(daemon, actor, &args, &request_id).await?,
         McpTool::PrManage => dispatch_pr_manage(daemon, actor, &args, &request_id).await?,
         McpTool::Browser => handle_browser(daemon, actor, access, spec.name, &args).await?,
+        McpTool::ScheduleTask => {
+            super::schedule::handle_schedule_task(daemon, actor, &args, &request_id).await?
+        }
+        McpTool::ListScheduledTasks => {
+            super::schedule::handle_list_scheduled_tasks(daemon, actor, &args).await?
+        }
+        McpTool::DeleteScheduledTask => {
+            super::schedule::handle_delete_scheduled_task(daemon, actor, &args, &request_id).await?
+        }
     };
     Ok(payload)
 }
@@ -358,6 +374,9 @@ async fn dispatch_plan_manage(
             dispatch_plan_compact(daemon, actor, &without(args, &["action"]), request_id).await
         }
         "adopt" => super::adopt::dispatch_adopt(daemon, actor, args, request_id).await,
+        "commit_dag" => {
+            super::commit_dag::dispatch_commit_dag(daemon, actor, args, request_id).await
+        }
         _ => dispatch_plan_edit(daemon, actor, args, request_id).await,
     }
 }
@@ -448,6 +467,10 @@ pub(super) async fn dispatch_agent_control(
                     v1::SendRequest {
                         meta,
                         message_ref: Some(message_ref),
+                        citations: Vec::new(),
+                        delivery_mode: None,
+                        fresh_context: false,
+                        expected_turn_id: None,
                     },
                 )
                 .await?
@@ -669,36 +692,39 @@ pub(super) async fn dispatch_plan_read(
                 None,
                 None,
             );
-            let state_lock = daemon.store.state.clone();
             let gate_json = daemon
-                .read_sql_authorized(actor, scope, move |sql| {
-                    let state = &*state_lock.read();
-                    let Some(gate) = plan_engine::lane_gate(state, sql, &env_id, &target)? else {
-                        return Ok(None);
-                    };
-                    let blockers: Vec<Value> = match gate.blockers_ref.as_ref() {
-                        Some(bref) => plan_engine::blockers_for(state, sql, &env_id, bref)?,
-                        None => Vec::new(),
-                    }
-                    .into_iter()
-                    .map(|b| {
-                        json!({
-                            "blocker_id": ref_id(&b.r#ref),
-                            "reason_code": b.reason_code,
-                            "blocking": b.blocking.as_ref().map(JsonRef::from),
-                        })
-                    })
-                    .collect();
-                    Ok(Some(json!({
-                        "view": "lane_gate",
-                        "node_id": nid,
-                        "eligible": gate.eligible,
-                        "target_revision": gate.target_revision,
-                        "head_sha": gate.head_sha,
-                        "blocker_count": gate.blocker_count,
-                        "blockers": blockers,
-                    })))
-                })
+                .read_pinned(
+                    actor,
+                    scope,
+                    authz::UnknownBridge::Unauthenticated,
+                    move |state, _, sql| {
+                        let Some((gate, blockers)) =
+                            plan_engine::lane_gate_with_blockers(state, sql, &env_id, &target)?
+                        else {
+                            return Ok(None);
+                        };
+                        let blockers: Vec<Value> = blockers
+                            .into_iter()
+                            .map(|b| {
+                                json!({
+                                    "blocker_id": ref_id(&b.r#ref),
+                                    "reason_code": b.reason_code,
+                                    "blocking": b.blocking.as_ref().map(JsonRef::from),
+                                })
+                            })
+                            .collect();
+                        Ok(Some(json!({
+                            "view": "lane_gate",
+                            "node_id": nid,
+                            "eligible": gate.eligible,
+                            "target_revision": gate.target_revision,
+                            "head_sha": gate.head_sha,
+                            "blocker_count": gate.blocker_count,
+                            "blockers": blockers,
+                        })))
+                    },
+                    |gate, _| Ok(gate),
+                )
                 .await?;
             gate_json.ok_or_else(|| McpError::NotFound("lane not found".into()))?
         }
@@ -811,6 +837,7 @@ pub(super) async fn dispatch_plan_edit(
     let mission_override = opt_str(args, "mission_id")?;
     let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
     let target = default_target(daemon, actor, mission_override, node_id, None, None, None);
+    let mission_id = target.mission_id.clone();
     let meta = build_meta(request_id, actor, target, expected_revision);
     let receipt = match action {
         "edit_node" => {
@@ -828,15 +855,26 @@ pub(super) async fn dispatch_plan_edit(
         }
         "run_ready" => {
             let selection_ref = opt_ref(args, "selection_ref")?;
-            daemon
+            let receipt = daemon
                 .submit(
                     actor,
                     v1::RunReadyRequest {
                         meta,
-                        selection_ref,
+                        selection_ref: selection_ref.clone(),
                     },
                 )
-                .await?
+                .await?;
+            let (mut payload, is_error) = receipt_to_json(&receipt);
+            if !is_error {
+                super::pipelining::attach_speculative_lanes(
+                    daemon,
+                    actor,
+                    mission_id.as_deref(),
+                    selection_ref.as_ref(),
+                    &mut payload,
+                );
+            }
+            return Ok((payload, is_error));
         }
         "review_delta" => {
             let structural_revision = req_u64(args, "structural_revision")?;
@@ -1268,7 +1306,7 @@ pub(super) async fn dispatch_lane_verify(
         "verify" => {
             let explicit_baseline = opt_ref(args, "baseline_ref")?;
             let explicit_head = opt_str(args, "head_sha")?.map(str::to_owned);
-            let (default_baseline_sha, default_head_sha) =
+            let (default_baseline_sha, default_head_sha, unselectable) =
                 if explicit_baseline.is_none() || explicit_head.is_none() {
                     daemon.read(|state| {
                         let valid_sha = |s: &str| akort_proto::validate_git_sha("sha", s).is_ok();
@@ -1286,24 +1324,33 @@ pub(super) async fn dispatch_lane_verify(
                             .get::<v1::PlanNode>(node_id)
                             .and_then(|node| node.reviewed_sha.as_deref())
                             .filter(|s| valid_sha(s));
-                        let pr_head = plan_engine::lane_pr(state, node_id)
+                        // `plan_verify_lane` refuses an unknown PR itself.
+                        let bound = plan_engine::review_gates::bound_pr(state, node_id);
+                        let pr_head = bound
+                            .unwrap_or_default()
                             .map(|pr| pr.head_sha.as_str())
                             .filter(|s| valid_sha(s));
-                        let base = adopted
-                            .or(att_head)
-                            .or(reviewed)
-                            .or(pr_head)
-                            .map(str::to_owned);
+                        // `plan_verify_lane` picks the baseline of a lane with speculative obligations.
+                        let obliged =
+                            plan_engine::pipelining::gate::has_obligations(state, node_id);
+                        let (base, unselectable) = if obliged {
+                            let picked = super::pipelining::verify_baseline(state, node_id);
+                            (None, picked.is_none())
+                        } else {
+                            let base = adopted.or(att_head).or(reviewed).or(pr_head);
+                            (base.map(str::to_owned), base.is_none())
+                        };
                         let head = pr_head
                             .or(att_head)
                             .or(reviewed)
                             .or(adopted)
                             .map(str::to_owned);
-                        (base, head)
+                        (base, head, unselectable)
                     })
                 } else {
-                    (None, None)
+                    (None, None, false)
                 };
+            let baseline_missing = explicit_baseline.is_none() && unselectable;
             let baseline_ref = explicit_baseline.or_else(|| {
                 default_baseline_sha.map(|id| v1::Ref {
                     kind: "refs".into(),
@@ -1312,6 +1359,7 @@ pub(super) async fn dispatch_lane_verify(
                     ..Default::default()
                 })
             });
+            let head_missing = explicit_head.is_none() && default_head_sha.is_none();
             let head_sha = explicit_head.or(default_head_sha).unwrap_or_default();
             let target = default_target(daemon, actor, None, Some(node_id), None, None, None);
             let receipt = daemon
@@ -1324,12 +1372,37 @@ pub(super) async fn dispatch_lane_verify(
                     },
                 )
                 .await?;
+            // Checked after the submit, which authorizes the caller before anything about the lane is told.
+            let invalid = receipt
+                .issue
+                .as_ref()
+                .is_some_and(|issue| issue.code == Some(v1::IssueCode::InvalidArgument as i32));
+            if invalid && (baseline_missing || head_missing) {
+                return Err(unselected_commits(node_id, baseline_missing, head_missing));
+            }
             Ok(receipt_to_json(&receipt))
         }
         other => Err(McpError::InvalidArgument(format!(
             "unknown lane_verify action {other:?}"
         ))),
     }
+}
+
+/// Names what `lane_verify` could not pick a default for.
+fn unselected_commits(node_id: &str, baseline: bool, head: bool) -> McpError {
+    let mut pass = Vec::new();
+    if baseline {
+        pass.push(
+            "baseline_ref={\"kind\":\"refs\",\"id\":\"<full sha of the commit the lane's own changes start from>\"}",
+        );
+    }
+    if head {
+        pass.push("head_sha=<full sha of the lane's branch tip>");
+    }
+    McpError::InvalidArgument(format!(
+        "no commit can be selected for the omitted arguments of lane {node_id}: pass {}",
+        pass.join(" and ")
+    ))
 }
 
 pub(super) async fn dispatch_finding_triage(
@@ -1425,6 +1498,15 @@ pub(super) async fn dispatch_lane_complete(
     args: &Map<String, Value>,
     request_id: &str,
 ) -> Result<(Value, bool), McpError> {
+    match opt_str(args, "action")? {
+        Some("mark_code_ready") => {
+            return super::pipelining::mark_code_ready(daemon, actor, args, request_id).await;
+        }
+        Some("reconcile_upstream") => {
+            return super::pipelining::reconcile_upstream(daemon, actor, args, request_id).await;
+        }
+        _ => {}
+    }
     reject_unknown_keys(
         args,
         &[

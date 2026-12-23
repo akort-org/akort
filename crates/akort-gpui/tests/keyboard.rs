@@ -10,7 +10,7 @@ use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use akort_gpui::perf::{cull, layout_tree};
 use akort_gpui::session::{
     DesktopSession, HandoffContextMode, HandoffTiming, ManagementView, MenuAnchor, PanelTab,
-    RoutingTab, StagedHandoff, bootstrap_store, default_context_mode,
+    StagedHandoff, bootstrap_store, default_context_mode,
 };
 use akort_gpui::text_input::input_for;
 use akort_gpui::v1;
@@ -342,9 +342,8 @@ fn escape_unwinds_one_layer_per_press(cx: &mut TestAppContext) {
     );
 
     h.session.update(&mut h.vcx, |s, cx| {
-        s.active_management = Some(ManagementView::Routing(RoutingTab::Pools));
-        s.settings_open = true;
-        cx.notify();
+        s.open_management(Some(ManagementView::Usage), cx);
+        s.reopen_settings(cx);
     });
     h.vcx.run_until_parked();
     h.vcx.simulate_keystrokes("escape");
@@ -1191,13 +1190,13 @@ fn compact_sidebar_account_avatar_opens_anchored_popover_and_esc_dismisses(
     let mut h = open_root(cx);
     assert!(!h.session.read_with(&h.vcx, |s, _| s.account_popover_open));
 
-    // Expanded rail bottom-left avatar button (#rail-account-avatar): x=10..36, y=864..890 at 1440x900.
+    // Expanded rail footer Usage/Account button (#rail-usage, 4th of 5 flex_1 tiles) inside 232px Laptop rail at 1440x900: x=137..177, y=862..894.
     h.vcx
-        .simulate_click(point(px(23.0), px(877.0)), Modifiers::none());
+        .simulate_click(point(px(157.0), px(877.0)), Modifiers::none());
     h.vcx.run_until_parked();
     assert!(
         h.session.read_with(&h.vcx, |s, _| s.account_popover_open),
-        "clicking sidebar account avatar opens anchored Account Popover"
+        "clicking sidebar Usage & Accounts footer icon opens anchored Account Popover"
     );
 
     h.vcx.simulate_keystrokes("escape");

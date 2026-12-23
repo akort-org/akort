@@ -1,0 +1,156 @@
+{
+  "case_id": "speccer_oneshot_dag",
+  "model": "claude-haiku-5-5",
+  "source": "golden",
+  "case_digest": "9cfb7e5f93841f211a737b1aaaa64c829514957415420261167408d1ab3146ea",
+  "system_digest": "076af2cc4509a4179354d5e31cdda98abfc1d9039ab2025688130300b3c3e97e",
+  "transcript": {
+    "turns": [
+      [
+        {
+          "tool": "akort.plan_manage",
+          "action": "commit_dag",
+          "args": {
+            "action": "commit_dag",
+            "contracts": [
+              {
+                "name": "alpha_seam",
+                "publisher_node_id": "seam",
+                "version": 1
+              },
+              {
+                "name": "lane_alpha",
+                "publisher_node_id": "lane-alpha",
+                "version": 1
+              },
+              {
+                "name": "lane_beta",
+                "publisher_node_id": "lane-beta",
+                "version": 1
+              }
+            ],
+            "edges": [
+              {
+                "dependent_id": "lane-alpha",
+                "prerequisite_id": "seam",
+                "required_output": "contract:alpha_seam@>=1"
+              },
+              {
+                "dependent_id": "lane-beta",
+                "prerequisite_id": "seam",
+                "required_output": "contract:alpha_seam@>=1"
+              },
+              {
+                "dependent_id": "wire-up",
+                "prerequisite_id": "lane-alpha",
+                "required_output": "contract:lane_alpha@>=1"
+              },
+              {
+                "dependent_id": "wire-up",
+                "prerequisite_id": "lane-beta",
+                "required_output": "contract:lane_beta@>=1"
+              },
+              {
+                "dependent_id": "build",
+                "prerequisite_id": "wire-up",
+                "required_output": ""
+              },
+              {
+                "dependent_id": "review",
+                "prerequisite_id": "build",
+                "required_output": ""
+              }
+            ],
+            "expected_revision": 0,
+            "mission_id": "mission-evals-oneshot",
+            "nodes": [
+              {
+                "id": "seam",
+                "kind": "seam",
+                "owned_files": [
+                  "crates/alpha/src/lib.rs"
+                ],
+                "title": "Define alpha seam contract"
+              },
+              {
+                "id": "lane-alpha",
+                "kind": "lane",
+                "owned_files": [
+                  "crates/alpha/src/engine.rs",
+                  "crates/alpha/src/engine_tests.rs"
+                ],
+                "title": "Implement alpha module lane"
+              },
+              {
+                "id": "lane-beta",
+                "kind": "lane",
+                "owned_files": [
+                  "crates/beta/src/adapter.rs",
+                  "crates/beta/src/adapter_tests.rs"
+                ],
+                "title": "Implement beta module lane"
+              },
+              {
+                "id": "wire-up",
+                "kind": "lane",
+                "owned_files": [
+                  "crates/alpha/src/wire.rs"
+                ],
+                "title": "Wire alpha and beta lanes"
+              },
+              {
+                "id": "build",
+                "kind": "build",
+                "owned_files": [],
+                "title": "Build and verify workspace"
+              },
+              {
+                "id": "review",
+                "kind": "review",
+                "owned_files": [],
+                "title": "Review integrated feature"
+              }
+            ]
+          },
+          "outcome": "accepted",
+          "code": null
+        }
+      ]
+    ]
+  },
+  "plan_validation": {
+    "advisory": true,
+    "diagnostics": [],
+    "diagnostics_total": 0,
+    "diagnostics_truncated": false,
+    "metrics": {
+      "antichain_definition": "exact_dilworth_max_ready_antichain",
+      "critical_path": 5,
+      "edge_count": 6,
+      "max_ready_antichain": 2,
+      "node_count": 6,
+      "ownership_bytes": 163,
+      "ownership_entries": 6,
+      "widest_level": 2
+    },
+    "mission_id": "mission-evals-oneshot",
+    "structure": {
+      "build_count": 1,
+      "contract_count": 3,
+      "disconnected_nodes": 0,
+      "lane_count": 3,
+      "review_count": 1,
+      "seam_count": 1,
+      "seam_parallel_fanout": 2,
+      "wireup_fanin_from_parallel_lanes": 2
+    }
+  },
+  "evidence": {
+    "executed_model": "claude-haiku-5-5",
+    "provider_model_id": "claude-haiku-5-5",
+    "latency_ms": 1,
+    "input_tokens": 291,
+    "output_tokens": 1084,
+    "transcript_digest": "5023a0bfb500672988effd0d347f90e4a4744b2dd71bae59065e3d3839241f9e"
+  }
+}

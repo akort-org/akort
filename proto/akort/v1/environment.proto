@@ -520,4 +520,6 @@ message LaunchLocalAccountLoginRequest {
   string provider_key = 3;
   optional string login_profile = 4;
   optional string callback_uri = 5;
+  // Display name of a new account; once its login succeeds it is added under this label. Never set with source_id.
+  optional string account_name = 6;
 }

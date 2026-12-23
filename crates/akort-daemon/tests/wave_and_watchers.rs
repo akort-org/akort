@@ -492,14 +492,7 @@ async fn a_drained_wake_notice_records_the_turn_that_delivered_it() {
             .transcript_id
             .clone()
     });
-    let turn_of = |d: &AkortDaemon| {
-        d.read(|s| {
-            s.get::<v1::TranscriptItem>(&notice)
-                .expect("notice")
-                .turn_id
-                .clone()
-        })
-    };
+    let turn_of = |d: &AkortDaemon| transcript_item(d, &notice).expect("notice").turn_id;
     assert_eq!(turn_of(&daemon), "");
     daemon
         .drain_agent_outbox(&Recorder::default())

@@ -29,6 +29,10 @@ impl BootClock for SystemBootClock {
         }
     }
 
+    fn boottime(&self) -> Duration {
+        sys::boottime()
+    }
+
     /// Armed before returning, so the deadline counts from the call even if first polled later.
     fn boottime_deadline(&self, after: Duration) -> Io<'_, Result<(), DaemonError>> {
         if after.is_zero() {
@@ -55,13 +59,18 @@ mod sys {
 
     use rustix::io::Errno;
     use rustix::time::{
-        Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
-        timerfd_settime,
+        ClockId, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec,
+        clock_gettime, timerfd_create, timerfd_settime,
     };
     use tokio::io::Interest;
     use tokio::io::unix::AsyncFd;
 
     use crate::error::DaemonError;
+
+    pub(super) fn boottime() -> Duration {
+        let now = clock_gettime(ClockId::Boottime);
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
 
     enum Fired {
         Expired,
@@ -149,6 +158,13 @@ mod sys {
 
     use crate::error::DaemonError;
 
+    /// Without `CLOCK_BOOTTIME`: time since the first call, which may stop during suspend.
+    pub(super) fn boottime() -> Duration {
+        static FIRST: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        FIRST.elapsed()
+    }
+
     pub(super) enum Armed {}
 
     pub(super) fn arm_boottime(_after: Duration) -> Result<Armed, DaemonError> {
@@ -226,6 +242,10 @@ impl BootClock for FakeBootClock {
 
     fn boot_id(&self) -> String {
         self.boot_id.lock().clone()
+    }
+
+    fn boottime(&self) -> Duration {
+        self.now.borrow().boottime
     }
 
     fn boottime_deadline(&self, after: Duration) -> Io<'_, Result<(), DaemonError>> {

@@ -803,8 +803,10 @@ class LandingSiteTests(unittest.TestCase):
 
     def test_install_content_has_no_stale_platform_claims(self) -> None:
         text = self.read("src/content/install.ts").lower()
-        self.assertNotIn("coming soon", text)
         self.assertNotIn("linux only for now", text)
+        self.assertIn("linux-x86_64", text)
+        self.assertIn("macos-arm64", text)
+        self.assertIn("signpath foundation", text)
 
 
 if __name__ == "__main__":

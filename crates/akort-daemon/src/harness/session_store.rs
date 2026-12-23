@@ -12,15 +12,75 @@ use super::pool::{
     TurnAttempt, new_bind_token,
 };
 use crate::daemon::AkortDaemon;
+use crate::error::DaemonError;
 use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
 use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
 use crate::state::{ActiveAttempt, AttemptPhase, ref_id};
 use crate::storage::Tx;
+use crate::transcript::saturated_range;
 
 /// `OwnedProcess` ids for harness session processes; other agent processes are background commands.
 pub const SESSION_PROCESS_PREFIX: &str = "harness-session:";
+pub const MIGRATED_THREAD_META_PREFIX: &str = "migrated_thread:";
 const RETRY_ATTEMPT_PREFIX: &str = "retry:";
 const FRESH_ATTEMPT_PREFIX: &str = "launch:";
+const MIGRATION_REPLAY_MAX_TOKENS: usize = 2_000;
+const MIGRATION_REPLAY_MAX_BYTES: usize = 8_000;
+const MIGRATION_TAIL_MSG_MAX_BYTES: usize = 1_200;
+const MIGRATION_SUMMARY_EXCERPT_BYTES: usize = 200;
+const MIGRATION_MIN_MSG_BYTES: usize = 64;
+const MIGRATION_MIN_MSG_TOKENS: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MigratedThreadMeta {
+    pub source_flavor: String,
+    pub source_thread_id: String,
+    #[serde(default)]
+    pub source_provider: Option<String>,
+    #[serde(default)]
+    pub source_model: Option<String>,
+    #[serde(default)]
+    pub native_session_id: Option<String>,
+    pub imported_through_ordinal: u64,
+}
+
+pub fn migrated_thread_meta_key(agent_id: &str) -> String {
+    format!("{MIGRATED_THREAD_META_PREFIX}{agent_id}")
+}
+
+pub fn read_migrated_thread_meta(
+    sql: &rusqlite::Connection,
+    agent_id: &str,
+) -> Option<MigratedThreadMeta> {
+    let key = migrated_thread_meta_key(agent_id);
+    let raw = crate::storage::read_meta(sql, &key).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_migrated_thread_meta(
+    sql: &rusqlite::Connection,
+    agent_id: &str,
+    meta: &MigratedThreadMeta,
+) -> Result<(), rusqlite::Error> {
+    let key = migrated_thread_meta_key(agent_id);
+    let encoded = serde_json::to_string(meta)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    sql.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, encoded],
+    )?;
+    Ok(())
+}
+
+pub fn delete_migrated_thread_meta(
+    sql: &rusqlite::Connection,
+    agent_id: &str,
+) -> Result<(), rusqlite::Error> {
+    let key = migrated_thread_meta_key(agent_id);
+    sql.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HandleState {
@@ -235,6 +295,15 @@ fn check_turn_fence(tx: &Tx, agent_id: &str, expected: TurnFence) -> Result<(), 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sql(error.to_string())
+    }
+}
+
+impl From<DaemonError> for StoreError {
+    fn from(error: DaemonError) -> Self {
+        match error {
+            DaemonError::Sqlite(error) => error.into(),
+            other => Self::Sql(other.to_string()),
+        }
     }
 }
 
@@ -809,6 +878,7 @@ pub struct RestartRow {
     pub envelopes: RestartEnvelopes,
     /// The exact handle `commit_retired` left behind; only it may be relaunched.
     pub retired_source: Option<RetiredSource>,
+    pub safe_restart_gen: Option<u64>,
 }
 
 const ENVELOPE_RETIRED_SOURCE: &str = "retired_source";
@@ -850,6 +920,14 @@ impl RestartRow {
     fn progress(&self) -> RestartProgress {
         self.envelopes.progress.clone().unwrap_or_default()
     }
+
+    fn matches_origin(&self, expected: TurnFence) -> bool {
+        self.envelopes.origin.is_some_and(|recorded| {
+            recorded == expected
+                || (recorded.pin_gen == expected.pin_gen
+                    && self.safe_restart_gen == Some(expected.turn_gen))
+        })
+    }
 }
 
 pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, StoreError> {
@@ -877,6 +955,7 @@ pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, Stor
         claim_generation: claim_generation.max(0) as u64,
         envelopes,
         retired_source: crate::mission::envelope(&payload, ENVELOPE_RETIRED_SOURCE),
+        safe_restart_gen: crate::mission::envelope(&payload, crate::mission::ENVELOPE_SAFE_RESTART),
     }))
 }
 
@@ -945,11 +1024,13 @@ pub fn reserved_retired_source(
     };
     let keys: Vec<String> = {
         let mut stmt = tx.sql.prepare(
-            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2",
+            "SELECT intent_key FROM outbox WHERE kind IN (?1, ?2, ?3) AND target_kind = 'agents' AND target_id = ?4",
         )?;
         stmt.query_map(
             params![
                 crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                crate::mission::OUTBOX_KIND_SEND,
+                crate::mission::OUTBOX_KIND_STEER,
                 reserved.key.agent_id
             ],
             |row| row.get(0),
@@ -1613,7 +1694,7 @@ pub fn restart_still_current(
     let Some(row) = restart_row(tx, intent_key)? else {
         return Ok(false);
     };
-    if !row.is_open() || row.envelopes.origin != Some(turn_fence(tx, agent_id)) {
+    if !row.is_open() || !row.matches_origin(turn_fence(tx, agent_id)) {
         return Ok(false);
     }
     if matches!(
@@ -2275,13 +2356,7 @@ fn write_handoff_packet(
 ) -> Result<String, StoreError> {
     let key = &handle.key;
     let thread_id = agent_thread(tx, &key.agent_id)?;
-    let covered_to = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .map(|item| ordinal(item.ordinal))
-        .max()
-        .unwrap_or_default();
+    let covered_to = ordinal(tx.transcripts().max_ordinal(&thread_id)?);
     let packet_id = format!("{}{from_gen}", handoff::packet_prefix(key));
     tx.sql.execute(
         "INSERT OR IGNORE INTO handoff_packets (packet_id, thread_id, from_generation, to_generation, covered_from, covered_to, artifact_ref)
@@ -2342,6 +2417,7 @@ pub struct PreparedDelivery {
     pub replay: Option<HandoffReplay>,
     /// Pass to `commit_turn_accepted` once the runtime accepts; never recomputed from the transcript later.
     pub delivered_through: i64,
+    pub is_migration_continuation: bool,
 }
 
 /// Transcript `key`'s session must replay before `attempt`'s input, without the delivery cursor.
@@ -2361,34 +2437,268 @@ pub fn prepare_delivery(
 ) -> Result<PreparedDelivery, StoreError> {
     let handle = require(tx.sql, key)?;
     let thread_id = agent_thread(tx, &key.agent_id)?;
-    let items: Vec<&v1::TranscriptItem> = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .collect();
-    let input: Vec<i64> = items
-        .iter()
-        .filter(|item| item.turn_id == attempt.turn_id)
-        .map(|item| ordinal(item.ordinal))
-        .collect();
-    let newest = items
-        .iter()
-        .map(|item| ordinal(item.ordinal))
-        .max()
-        .unwrap_or(0);
-    let delivered_through = input.iter().copied().max().unwrap_or(newest);
-    let replay = replay_before(
-        tx,
-        &handle,
-        &thread_id,
-        &items,
-        input.iter().copied().min(),
-        newest,
-    )?;
+    let newest = ordinal(tx.transcripts().max_ordinal(&thread_id)?);
+    let input = tx
+        .transcripts()
+        .turn_ordinals(&thread_id, &attempt.turn_id)?;
+    let delivered_through = input.map_or(newest, |(_, last)| ordinal(last));
+    let current_input = input.map(|(first, _)| ordinal(first));
+    let replay = replay_before(tx, &handle, &thread_id, current_input, newest)?;
+    let (replay, is_migration_continuation) = match replay {
+        Some(existing) => (Some(existing), false),
+        None if handle.last_delivered_ordinal == 0 => {
+            match migrated_continuation_replay(tx, &handle, &thread_id, current_input, newest)? {
+                Some(migrated) => (Some(migrated), true),
+                None => (None, false),
+            }
+        }
+        None => (None, false),
+    };
     Ok(PreparedDelivery {
         replay,
         delivered_through,
+        is_migration_continuation,
     })
+}
+
+#[derive(Clone, Copy)]
+struct ReplayBudget {
+    bytes: usize,
+    tokens: usize,
+}
+
+impl ReplayBudget {
+    fn can_spend(self, bytes: usize, tokens: usize) -> bool {
+        bytes <= self.bytes && tokens <= self.tokens
+    }
+
+    fn spend(&mut self, bytes: usize, tokens: usize) -> bool {
+        if !self.can_spend(bytes, tokens) {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.tokens -= tokens;
+        true
+    }
+}
+
+fn clip_inline(text: &str, max_bytes: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.len() <= max_bytes {
+        return clean;
+    }
+    let ellipsis = '…'.len_utf8();
+    let mut end = max_bytes.saturating_sub(ellipsis).min(clean.len());
+    while end > 0 && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = clean[..end].to_owned();
+    out.push('…');
+    out
+}
+
+fn fit_text_to_budget(text: &str, max_bytes: usize, max_tokens: usize) -> String {
+    use crate::mcp::preamble::estimate_tokens;
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes && estimate_tokens(trimmed) <= max_tokens {
+        return trimmed.to_owned();
+    }
+    let ellipsis = "…";
+    let ellipsis_bytes = ellipsis.len();
+    let ellipsis_tokens = estimate_tokens(ellipsis);
+    if max_bytes <= ellipsis_bytes || max_tokens <= ellipsis_tokens {
+        return String::new();
+    }
+    let mut end = trimmed.len().min(max_bytes - ellipsis_bytes);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    while end > 0 && estimate_tokens(&trimmed[..end]) + ellipsis_tokens > max_tokens {
+        let excess = (estimate_tokens(&trimmed[..end]) + ellipsis_tokens) - max_tokens;
+        end = end.saturating_sub(excess.max(1));
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    if end == 0 {
+        return String::new();
+    }
+    let mut out = trimmed[..end].to_owned();
+    out.push('…');
+    out
+}
+
+fn rendered_message_cost(ordinal: i64, role: ReplayRole, text: &str) -> (usize, usize) {
+    use crate::mcp::preamble::estimate_tokens;
+    let rendered = format!("<message ordinal=\"{ordinal}\" role=\"{role}\">\n{text}\n</message>\n");
+    (rendered.len(), estimate_tokens(&rendered))
+}
+
+fn rendered_message_overhead(ordinal: i64, role: ReplayRole) -> (usize, usize) {
+    rendered_message_cost(ordinal, role, "")
+}
+
+fn migrated_continuation_replay(
+    tx: &Tx,
+    handle: &SessionHandle,
+    thread_id: &str,
+    current_input: Option<i64>,
+    newest: i64,
+) -> Result<Option<HandoffReplay>, StoreError> {
+    use crate::mcp::preamble::estimate_tokens;
+    let Some(mig) = read_migrated_thread_meta(tx.sql, &handle.key.agent_id) else {
+        return Ok(None);
+    };
+    if mig.imported_through_ordinal == 0 {
+        return Ok(None);
+    }
+    let covered_from = effective_fresh_watermark(tx, handle).map_or(1, |watermark| watermark + 1);
+    let input_ceiling = current_input.map_or(newest, |input| input.saturating_sub(1));
+    let covered_to = ordinal(mig.imported_through_ordinal).min(input_ceiling);
+    if covered_to < covered_from || covered_to <= 0 {
+        return Ok(None);
+    }
+    let all_messages = replay_messages(
+        tx,
+        &handle.key.agent_id,
+        thread_id,
+        covered_from,
+        covered_to,
+    )?;
+    if all_messages.is_empty() {
+        return Ok(None);
+    }
+
+    let packet_id = format!("migration:{}", handle.key.agent_id);
+    let mut header = format!(
+        "Migrated from {} (thread {})",
+        clip_inline(&mig.source_flavor, 64),
+        clip_inline(&mig.source_thread_id, 96),
+    );
+    if let Some(native) = mig
+        .native_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        header.push_str(&format!(", native session {}", clip_inline(native, 96)));
+    }
+    header.push_str(&format!(
+        ". Prior transcript #{covered_from}..=#{covered_to} ({} messages).",
+        all_messages.len()
+    ));
+
+    let envelope = format!(
+        "<akort-handoff packet=\"{packet_id}\" covered=\"{covered_from}..={covered_to}\">\n\
+         This is a replacement session. The previous session's transcript was not resumed natively; it is replayed below.\n\
+         <summary>\n{header}\n</summary>\n\
+         </akort-handoff>"
+    );
+    let mut remaining = ReplayBudget {
+        bytes: MIGRATION_REPLAY_MAX_BYTES.saturating_sub(envelope.len()),
+        tokens: MIGRATION_REPLAY_MAX_TOKENS.saturating_sub(estimate_tokens(&envelope)),
+    };
+
+    let mut total_msg_bytes = 0usize;
+    let mut total_msg_tokens = 0usize;
+    for msg in &all_messages {
+        let (b, t) = rendered_message_cost(msg.ordinal, msg.role, &msg.text);
+        total_msg_bytes = total_msg_bytes.saturating_add(b);
+        total_msg_tokens = total_msg_tokens.saturating_add(t);
+    }
+    if remaining.can_spend(total_msg_bytes, total_msg_tokens) {
+        return Ok(Some(HandoffReplay {
+            packet_id,
+            covered_from,
+            covered_to,
+            summary: Some(header),
+            messages: all_messages,
+        }));
+    }
+
+    let mut tail_budget = ReplayBudget {
+        bytes: (remaining.bytes * 65) / 100,
+        tokens: (remaining.tokens * 65) / 100,
+    };
+    let mut tail_reversed = Vec::new();
+    let mut tail_start = all_messages.len();
+    for (idx, msg) in all_messages.iter().enumerate().rev() {
+        let (ov_bytes, ov_tokens) = rendered_message_overhead(msg.ordinal, msg.role);
+        let avail_bytes = tail_budget.bytes.saturating_sub(ov_bytes);
+        let avail_tokens = tail_budget.tokens.saturating_sub(ov_tokens);
+        if avail_bytes < MIGRATION_MIN_MSG_BYTES || avail_tokens < MIGRATION_MIN_MSG_TOKENS {
+            if !tail_reversed.is_empty() {
+                break;
+            }
+            if avail_bytes == 0 || avail_tokens == 0 {
+                break;
+            }
+        }
+        let max_bytes = avail_bytes.min(MIGRATION_TAIL_MSG_MAX_BYTES);
+        let fitted = fit_text_to_budget(&msg.text, max_bytes, avail_tokens);
+        if fitted.is_empty() {
+            break;
+        }
+        let (cost_bytes, cost_tokens) = rendered_message_cost(msg.ordinal, msg.role, &fitted);
+        if !tail_budget.spend(cost_bytes, cost_tokens) || !remaining.spend(cost_bytes, cost_tokens)
+        {
+            break;
+        }
+        tail_reversed.push(ReplayMessage {
+            ordinal: msg.ordinal,
+            role: msg.role,
+            text: fitted,
+        });
+        tail_start = idx;
+    }
+    tail_reversed.reverse();
+
+    let mut summary = header;
+    if tail_start > 0 {
+        let mut earlier: Vec<(u8, &ReplayMessage)> = all_messages[..tail_start]
+            .iter()
+            .map(|msg| {
+                let weight = match msg.role {
+                    ReplayRole::Owner | ReplayRole::Coordinator | ReplayRole::System => 0,
+                    ReplayRole::Agent if !msg.text.starts_with("[tool ") => 1,
+                    ReplayRole::Agent => 2,
+                };
+                (weight, msg)
+            })
+            .collect();
+        earlier.sort_by(|a, b| (a.0, b.1.ordinal).cmp(&(b.0, a.1.ordinal)));
+        let mut chosen: Vec<(i64, String)> = Vec::new();
+        for (_, msg) in earlier {
+            if remaining.bytes < MIGRATION_MIN_MSG_BYTES
+                || remaining.tokens < MIGRATION_MIN_MSG_TOKENS
+            {
+                break;
+            }
+            let line = format!(
+                "\n[#{} {}] {}",
+                msg.ordinal,
+                msg.role,
+                clip_inline(&msg.text, MIGRATION_SUMMARY_EXCERPT_BYTES)
+            );
+            let cost_bytes = line.len();
+            let cost_tokens = estimate_tokens(&line);
+            if remaining.spend(cost_bytes, cost_tokens) {
+                chosen.push((msg.ordinal, line));
+            }
+        }
+        chosen.sort_by_key(|(ord, _)| *ord);
+        for (_, line) in chosen {
+            summary.push_str(&line);
+        }
+    }
+
+    Ok(Some(HandoffReplay {
+        packet_id,
+        covered_from,
+        covered_to,
+        summary: Some(summary),
+        messages: tail_reversed,
+    }))
 }
 
 /// How a `handoff_packets` row relates to one session key, from its id past the key's prefix.
@@ -2468,18 +2778,89 @@ fn clip_compact_text(text: &str, covered_from: i64, covered_to: i64) -> String {
     clipped
 }
 
+pub fn effective_replay_floor(
+    sql: &Connection,
+    agent_id: &str,
+    internal_watermark: Option<u64>,
+) -> u64 {
+    let checkpoint_floor = list_for_agent(sql, agent_id)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|handle| handle.checkpoint().fresh)
+        .filter(|&watermark| watermark > 0)
+        .map(|watermark| watermark as u64)
+        .max()
+        .unwrap_or(0);
+    checkpoint_floor.max(internal_watermark.unwrap_or(0))
+}
+
+fn effective_fresh_watermark(tx: &Tx, handle: &SessionHandle) -> Option<i64> {
+    let internal_wm = tx
+        .internal_ref()
+        .agents
+        .get(&handle.key.agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    let floor = effective_replay_floor(tx.sql, &handle.key.agent_id, internal_wm);
+    let floor = (floor > 0).then(|| ordinal(floor));
+    match (handle.checkpoint().fresh, floor) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// True when `handle` still holds native or warm state from before the agent's effective fresh-context floor.
+pub fn handle_has_stale_pre_clear_context(tx: &Tx, handle: &SessionHandle) -> bool {
+    if handle.state == HandleState::Closed {
+        return false;
+    }
+    let has_native_or_warm =
+        handle.external_session_id.is_some() || handle.state == HandleState::Warm;
+    if !has_native_or_warm {
+        return false;
+    }
+    if handle.checkpoint().fresh.is_some() {
+        return true;
+    }
+    let Some(floor) = effective_fresh_watermark(tx, handle) else {
+        return false;
+    };
+    floor > 0 && handle.last_delivered_ordinal < floor
+}
+
+pub fn clear_pending_fresh_for_attempt(
+    tx: &mut Tx,
+    agent_id: &str,
+    intent_key: &str,
+    turn_generation: u64,
+    delivered_through: i64,
+) {
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return;
+    };
+    if !meta.pending_fresh_context {
+        return;
+    }
+    let owns_attempt = meta.active_attempt.as_ref().is_some_and(|active| {
+        active.intent_key == intent_key && active.turn_generation == turn_generation
+    });
+    let floor = meta.fresh_context_watermark.map(ordinal).unwrap_or(0);
+    if owns_attempt && delivered_through >= floor {
+        meta.pending_fresh_context = false;
+    }
+}
+
 fn replay_before(
     tx: &Tx,
     handle: &SessionHandle,
     thread_id: &str,
-    items: &[&v1::TranscriptItem],
     current_input: Option<i64>,
     newest: i64,
 ) -> Result<Option<HandoffReplay>, StoreError> {
     let key = &handle.key;
     let floor = handle
         .last_delivered_ordinal
-        .max(handle.checkpoint().fresh.unwrap_or(0));
+        .max(effective_fresh_watermark(tx, handle).unwrap_or(0));
     let prefix = handoff::packet_prefix(key);
     let pin_generation = tx
         .get::<v1::Pin>(&key.agent_id)
@@ -2531,14 +2912,7 @@ fn replay_before(
         ),
         PacketPayload::Transcript => (
             None,
-            replay_messages(
-                tx,
-                &key.agent_id,
-                thread_id,
-                items,
-                covered_from,
-                covered_to,
-            )?,
+            replay_messages(tx, &key.agent_id, thread_id, covered_from, covered_to)?,
         ),
     };
     Ok(Some(HandoffReplay {
@@ -2550,24 +2924,20 @@ fn replay_before(
     }))
 }
 
-/// The replayable messages of `items` in `[covered_from, covered_to]`, in ordinal order, without undelivered wakes.
+/// The thread's replayable messages in `[covered_from, covered_to]`, in ordinal order, without undelivered wakes.
 fn replay_messages(
     tx: &Tx,
     agent_id: &str,
     thread_id: &str,
-    items: &[&v1::TranscriptItem],
     covered_from: i64,
     covered_to: i64,
 ) -> Result<Vec<ReplayMessage>, StoreError> {
-    let mut covered: Vec<&v1::TranscriptItem> = items
-        .iter()
-        .copied()
-        .filter(|item| (covered_from..=covered_to).contains(&ordinal(item.ordinal)))
-        .filter(|item| !crate::mission::waves::is_undelivered_wake(item))
-        .collect();
-    covered.sort_by_key(|item| item.ordinal);
+    let mut covered = tx
+        .transcripts()
+        .thread_range(thread_id, saturated_range(covered_from, covered_to))?;
+    covered.retain(|item| !crate::mission::waves::is_undelivered_wake(item));
     let mut messages = Vec::with_capacity(covered.len());
-    for item in covered {
+    for item in &covered {
         if let Some(message) = replay_message(tx, agent_id, thread_id, item)? {
             messages.push(message);
         }
@@ -2583,19 +2953,7 @@ pub fn transcript_replay(
     covered_to: i64,
 ) -> Result<Vec<ReplayMessage>, StoreError> {
     let thread_id = agent_thread(tx, &key.agent_id)?;
-    let items: Vec<&v1::TranscriptItem> = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .collect();
-    replay_messages(
-        tx,
-        &key.agent_id,
-        &thread_id,
-        &items,
-        covered_from,
-        covered_to,
-    )
+    replay_messages(tx, &key.agent_id, &thread_id, covered_from, covered_to)
 }
 
 fn ordinal(raw: u64) -> i64 {
@@ -2635,6 +2993,16 @@ fn replay_message(
                     full_text(tx, agent_id, thread_id, full, item.ordinal)?
                 }
                 _ => segment.text.clone(),
+            };
+            let text = if role == ReplayRole::Owner && !item.citations.is_empty() {
+                let block = akort_proto::format_citations_block(&item.citations);
+                if text.trim().is_empty() {
+                    block
+                } else {
+                    format!("{block}\n\n{text}")
+                }
+            } else {
+                text
             };
             (role, text)
         }
@@ -2792,10 +3160,7 @@ pub fn reserve_relaunch(
     let Some(row) = restart_row(tx, &claim.intent_key)?.filter(|row| {
         row.state == "claimed"
             && row.claim_generation == claim.claim_generation
-            && row
-                .envelopes
-                .origin
-                .is_none_or(|recorded| recorded == origin)
+            && (row.envelopes.origin.is_none() || row.matches_origin(origin))
             && row.progress().phase == RestartPhase::Retired
     }) else {
         return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
@@ -2878,17 +3243,25 @@ pub fn mark_spawning(
             block,
         ));
     }
-    cas(
-        tx,
-        key,
-        expected,
-        Some(LaunchMarker::PreSpawn),
-        &[
-            ("launch_marker_state", marker(LaunchMarker::Spawning)),
-            ("control_channel_uri", text(control_channel_uri)),
-        ],
-    )
-    .map(Spawn::Authorized)
+    let current = require_fence(tx, key, expected)?;
+    let mut set = vec![
+        ("launch_marker_state", marker(LaunchMarker::Spawning)),
+        ("control_channel_uri", text(control_channel_uri)),
+    ];
+    if handle_has_stale_pre_clear_context(tx, &current) {
+        if let Some(native) = &current.external_session_id
+            && let Some(account) = tx.internal().accounts.get_mut(&key.account_key)
+        {
+            account.codex_thread_totals.remove(native);
+        }
+        let fresh_floor = CheckpointRef {
+            fresh: effective_fresh_watermark(tx, &current),
+            ..Default::default()
+        };
+        set.push(("external_session_id", Value::Null));
+        set.push(("checkpoint_ref", fresh_floor.value()));
+    }
+    cas(tx, key, expected, Some(LaunchMarker::PreSpawn), &set).map(Spawn::Authorized)
 }
 
 /// `resuming`/`pre_spawn → hibernated`/`idle` (`closed` for a first launch); a relaunch of a retired source restores that exact row.
@@ -2987,7 +3360,7 @@ pub fn record_held_launch(
         key,
         held.fence(),
         None,
-        &launch_columns_for(&held, launch),
+        &launch_columns_for(tx, &held, launch),
     )?;
     record_process(tx, key, launch, session_gen);
     Ok(true)
@@ -3007,7 +3380,7 @@ pub fn record_launch(
         key,
         expected,
         Some(LaunchMarker::Spawning),
-        &launch_columns_for(&current, launch),
+        &launch_columns_for(tx, &current, launch),
     )?;
     record_process(tx, key, launch, expected.session_gen);
     Ok(handle)
@@ -3015,6 +3388,7 @@ pub fn record_launch(
 
 /// `launch_columns`, plus the replay baseline when `current` had no native session: the `fresh:` watermark it discarded history through, else 0.
 fn launch_columns_for(
+    tx: &Tx,
     current: &SessionHandle,
     launch: &SessionLaunch,
 ) -> Vec<(&'static str, Value)> {
@@ -3022,7 +3396,7 @@ fn launch_columns_for(
     if current.external_session_id.is_none() {
         set.push((
             "last_delivered_ordinal",
-            Value::Integer(current.checkpoint().fresh.unwrap_or(0)),
+            Value::Integer(effective_fresh_watermark(tx, current).unwrap_or(0)),
         ));
     }
     set
@@ -3061,7 +3435,8 @@ pub fn commit_resumed(
     if crate::process::admission_fenced(tx.state(), &key.agent_id) {
         return Err(StoreError::Blocked(ResumeFence::Revoking.into()));
     }
-    let mut set = launch_columns_for(&require(tx.sql, key)?, launch);
+    let current = require(tx.sql, key)?;
+    let mut set = launch_columns_for(tx, &current, launch);
     set.extend([
         ("state", state(HandleState::Warm)),
         ("launch_marker_state", marker(LaunchMarker::Running)),
@@ -4347,5 +4722,269 @@ mod tests {
         .unwrap();
         assert_eq!(resumed.checkpoint().fresh, Some(7));
         assert!(resumed.checkpoint().handoff.is_some());
+    }
+
+    #[tokio::test]
+    async fn migrated_thread_meta_round_trips_and_deletes() {
+        let dir = TempDir::new("store-migrated-meta");
+        let daemon = open(&dir, clock());
+        assert_eq!(
+            migrated_thread_meta_key("agent-9"),
+            "migrated_thread:agent-9"
+        );
+        let meta = MigratedThreadMeta {
+            source_flavor: "t3code".into(),
+            source_thread_id: "thread-abc".into(),
+            source_provider: Some("claudeAgent".into()),
+            source_model: Some("claude-sonnet".into()),
+            native_session_id: Some("sess-42".into()),
+            imported_through_ordinal: 12,
+        };
+        let meta_write = meta.clone();
+        apply(&daemon, move |tx| {
+            assert_eq!(read_migrated_thread_meta(tx.sql(), "agent-9"), None);
+            write_migrated_thread_meta(tx.sql(), "agent-9", &meta_write)?;
+            assert_eq!(
+                read_migrated_thread_meta(tx.sql(), "agent-9"),
+                Some(meta_write.clone())
+            );
+            delete_migrated_thread_meta(tx.sql(), "agent-9")?;
+            assert_eq!(read_migrated_thread_meta(tx.sql(), "agent-9"), None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrated_continuation_replays_once_on_first_delivery_and_stays_bounded() {
+        let dir = TempDir::new("store-migrated-replay");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+
+        let put_text = |tx: &mut Tx,
+                        ordinal: u64,
+                        turn_id: &str,
+                        role: v1::TranscriptSpeakerRole,
+                        text: &str| {
+            let id = format!("tx-{ordinal}");
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                thread_id: "th".into(),
+                turn_id: turn_id.into(),
+                ordinal,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "u".into(),
+                    text: text.into(),
+                    author_role: Some(role as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        };
+
+        apply(&daemon, move |tx| {
+            put_text(
+                tx,
+                1,
+                "mig-1",
+                v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                "Please refactor the parser",
+            );
+            put_text(
+                tx,
+                2,
+                "mig-1",
+                v1::TranscriptSpeakerRole::TranscriptSpeakerAgent,
+                "Refactored tokenizer and AST nodes.",
+            );
+            put_text(
+                tx,
+                3,
+                "turn-new-1",
+                v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                "Now add unit tests",
+            );
+            write_migrated_thread_meta(
+                tx.sql(),
+                "a1",
+                &MigratedThreadMeta {
+                    source_flavor: "t3code".into(),
+                    source_thread_id: "src-thread-1".into(),
+                    source_provider: Some("codex".into()),
+                    source_model: Some("gpt-5".into()),
+                    native_session_id: Some("native-99".into()),
+                    imported_through_ordinal: 2,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let attempt1 = TurnAttempt {
+            intent_key: "send-1".into(),
+            turn_id: "turn-new-1".into(),
+            turn_generation: 1,
+        };
+        let first = apply(&daemon, {
+            let k = k.clone();
+            let attempt1 = attempt1.clone();
+            move |tx| prepare_delivery(tx, &k, &attempt1)
+        })
+        .await
+        .unwrap();
+        assert!(first.is_migration_continuation);
+        assert_eq!(first.delivered_through, 3);
+        let replay = first.replay.expect("migrated continuation replay");
+        assert_eq!(replay.covered_from, 1);
+        assert_eq!(replay.covered_to, 2);
+        let summary = replay.summary.as_deref().expect("provenance header");
+        assert!(summary.contains("Migrated from t3code (thread src-thread-1)"));
+        assert!(summary.contains("native-99"));
+        assert_eq!(replay.messages.len(), 2);
+        assert_eq!(replay.messages[0].text, "Please refactor the parser");
+        assert_eq!(
+            replay.messages[1].text,
+            "Refactored tokenizer and AST nodes."
+        );
+
+        apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                let handle = require(tx.sql, &k)?;
+                commit_turn_accepted(tx, &k, handle.session_gen, first.delivered_through)?;
+                put_text(
+                    tx,
+                    4,
+                    "turn-new-2",
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                    "Follow-up turn",
+                );
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let attempt2 = TurnAttempt {
+            intent_key: "send-2".into(),
+            turn_id: "turn-new-2".into(),
+            turn_generation: 2,
+        };
+        let second = apply(&daemon, {
+            let k = k.clone();
+            move |tx| prepare_delivery(tx, &k, &attempt2)
+        })
+        .await
+        .unwrap();
+        assert!(!second.is_migration_continuation);
+        assert_eq!(second.replay, None);
+    }
+
+    #[tokio::test]
+    async fn migrated_continuation_caps_large_transcripts_to_token_and_byte_budgets() {
+        let dir = TempDir::new("store-migrated-budget");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+
+        apply(&daemon, |tx| {
+            for idx in 1..=80u64 {
+                let role = if idx % 2 == 1 {
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerOwner
+                } else {
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerAgent
+                };
+                let body = format!(
+                    "Message {idx}: {} with symbols !@#$%^&*() and utf8 café 日本語",
+                    "word ".repeat(80)
+                );
+                let id = format!("big-{idx}");
+                tx.put(v1::TranscriptItem {
+                    r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                    thread_id: "th".into(),
+                    turn_id: format!("mig-{idx}"),
+                    ordinal: idx,
+                    body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                        author_id: "u".into(),
+                        text: body,
+                        author_role: Some(role as i32),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+            }
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "big-81", 1)),
+                thread_id: "th".into(),
+                turn_id: "turn-resume".into(),
+                ordinal: 81,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "u".into(),
+                    text: "Resume here".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            write_migrated_thread_meta(
+                tx.sql(),
+                "a1",
+                &MigratedThreadMeta {
+                    source_flavor: "claude-code".into(),
+                    source_thread_id: "big-thread".into(),
+                    source_provider: Some("claude".into()),
+                    source_model: Some("claude-opus".into()),
+                    native_session_id: None,
+                    imported_through_ordinal: 80,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let prepared = apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                prepare_delivery(
+                    tx,
+                    &k,
+                    &TurnAttempt {
+                        intent_key: "send-resume".into(),
+                        turn_id: "turn-resume".into(),
+                        turn_generation: 1,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert!(prepared.is_migration_continuation);
+        let replay = prepared.replay.expect("bounded continuation replay");
+        assert_eq!(replay.covered_from, 1);
+        assert_eq!(replay.covered_to, 80);
+        assert!(!replay.messages.is_empty());
+        assert_eq!(replay.messages.last().unwrap().ordinal, 80);
+        assert!(
+            replay
+                .messages
+                .windows(2)
+                .all(|w| w[0].ordinal < w[1].ordinal)
+        );
+
+        let rendered = crate::harness::adapters::replay::render_replay(&replay);
+        assert!(
+            rendered.len() <= MIGRATION_REPLAY_MAX_BYTES,
+            "rendered bytes {} > {MIGRATION_REPLAY_MAX_BYTES}",
+            rendered.len()
+        );
+        let tokens = crate::mcp::preamble::estimate_tokens(&rendered);
+        assert!(
+            tokens <= MIGRATION_REPLAY_MAX_TOKENS,
+            "rendered tokens {tokens} > {MIGRATION_REPLAY_MAX_TOKENS}"
+        );
     }
 }

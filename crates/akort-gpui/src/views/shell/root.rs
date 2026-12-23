@@ -1,0 +1,316 @@
+//! `RootView` lifecycle, focus arbitration, portrait splitter drag and render.
+
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Context, CursorStyle, Entity, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window, div,
+};
+
+use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
+use crate::session::{DesktopSession, SessionEvent};
+use crate::theme;
+use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
+use crate::views::settings::search_field;
+use crate::views::shortcuts::ROOT_KEY_CONTEXT;
+use crate::views::{details, onboarding, repaint};
+
+use super::{
+    Regions, RootModel, RootView, ShellRegion, ShellUiState, Splitter, arrange, layout_for,
+    should_auto_enter_create_project,
+};
+
+/// How often relative ages such as "4m ago" are drawn again.
+pub(super) const AGE_TICK: Duration = Duration::from_secs(30);
+
+impl RootView {
+    pub fn new(
+        session: Entity<DesktopSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let shell_ui = cx.new(|_| ShellUiState::default());
+        let coordinator_ui = cx.new(|_| CoordinatorUiState::default());
+        let observe_session = cx.observe(&session, |this, session, cx| {
+            if !this.fresh_onboarding_evaluated && session.read(cx).projects_loaded {
+                this.fresh_onboarding_evaluated = true;
+                session.update(cx, |s, cx| {
+                    if should_auto_enter_create_project(s) {
+                        onboarding::open_create_project_flow(s, cx);
+                    }
+                });
+            }
+            this.model = RootModel::of(session.read(cx));
+            cx.notify();
+        });
+        let observe_store =
+            cx.subscribe(&session, |this, session, SessionEvent::StoreChanged, cx| {
+                let model = RootModel::of(session.read(cx));
+                if model != this.model {
+                    this.model = model;
+                    // Another page is a UI change for all who read which one is open, not only the root.
+                    session.update(cx, |_, cx| cx.notify());
+                }
+            });
+        let observe_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_splitter_drag(cx);
+            }
+        });
+        let observe_focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            match this.page_overlay(window, cx) {
+                Some(overlay) => this.focus_overlay(overlay, window, cx),
+                None => this.focus.focus(window, cx),
+            }
+        });
+        let main_window_id = window.window_handle().window_id();
+        let fresh_onboarding_evaluated = session.update(cx, |s, cx| {
+            s.main_window_id = Some(main_window_id);
+            if std::mem::take(&mut s.capture_design_inspector) {
+                details::open_design_inspector(s, None, cx);
+            }
+            if !s.projects_loaded {
+                s.refresh_projects(cx);
+                false
+            } else {
+                if should_auto_enter_create_project(s) {
+                    onboarding::open_create_project_flow(s, cx);
+                }
+                true
+            }
+        });
+        let model = RootModel::of(session.read(cx));
+        let focus = cx.focus_handle();
+        let palette_focus = cx.focus_handle();
+        let overlay_focus = cx.focus_handle();
+        if session.read(cx).settings_searching() {
+            search_field::focus_search(window, cx);
+        } else {
+            focus.focus(window, cx);
+        }
+        let regions = Regions::open(
+            &session,
+            &shell_ui,
+            &coordinator_ui,
+            &palette_focus,
+            &overlay_focus,
+            window,
+            cx,
+        );
+        repaint::register(main_window_id, regions.surfaces(), cx);
+        cx.on_release(move |this, cx| {
+            repaint::unregister(main_window_id, this.regions.surfaces(), cx);
+        })
+        .detach();
+        let age_ticks = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AGE_TICK).await;
+                if this
+                    .update(cx, |this, cx| this.regions.refresh_ages(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            session,
+            shell_ui,
+            focus,
+            palette_focus,
+            overlay_focus,
+            prior_focus: None,
+            focused_overlay: None,
+            drawn_model: model.clone(),
+            model,
+            regions,
+            splitter_dragging: false,
+            splitter_grab_offset: 0.0,
+            splitter_hovered: false,
+            focused_region: ShellRegion::Panel,
+            render_count: 0,
+            fresh_onboarding_evaluated,
+            _observe_session: observe_session,
+            _observe_store: observe_store,
+            _observe_activation: observe_activation,
+            _observe_focus_lost: observe_focus_lost,
+            _age_ticks: age_ticks,
+        }
+    }
+
+    pub fn session(&self) -> &Entity<DesktopSession> {
+        &self.session
+    }
+
+    pub fn root_focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub fn palette_focus_handle(&self) -> &FocusHandle {
+        &self.palette_focus
+    }
+
+    /// Focus of the open overlay, except the palette, which has its own.
+    pub fn overlay_focus_handle(&self) -> &FocusHandle {
+        &self.overlay_focus
+    }
+
+    pub fn focused_region(&self) -> ShellRegion {
+        self.focused_region
+    }
+
+    pub fn render_count(&self) -> u64 {
+        self.render_count
+    }
+
+    pub(super) fn start_splitter_drag(
+        &mut self,
+        pointer_y: f32,
+        splitter_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.splitter_dragging = true;
+        self.splitter_grab_offset = pointer_y - splitter_y;
+        cx.notify();
+    }
+
+    pub(super) fn set_splitter_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.splitter_hovered != hovered {
+            self.splitter_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    fn cancel_splitter_drag(&mut self, cx: &mut Context<Self>) {
+        if self.splitter_dragging {
+            self.splitter_dragging = false;
+            self.splitter_grab_offset = 0.0;
+            cx.notify();
+        }
+    }
+
+    fn handle_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.splitter_dragging {
+            return;
+        }
+        let viewport = window.viewport_size();
+        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
+        if mode_for(width, height) != LayoutMode::Portrait
+            || event.pressed_button != Some(MouseButton::Left)
+        {
+            self.cancel_splitter_drag(cx);
+            return;
+        }
+        let grab_offset = self.splitter_grab_offset;
+        let frac =
+            portrait_fraction_from_pointer_y(f32::from(event.position.y), height, grab_offset);
+        self.session.update(cx, |session, cx| {
+            session.set_portrait_fraction(frac, cx);
+        });
+    }
+
+    fn handle_root_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button == MouseButton::Left {
+            self.cancel_splitter_drag(cx);
+        }
+    }
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count = self.render_count.saturating_add(1);
+        let viewport = window.viewport_size();
+        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
+        let portrait = mode_for(width, height) == LayoutMode::Portrait;
+        if !portrait && (self.splitter_dragging || self.splitter_hovered) {
+            self.splitter_dragging = false;
+            self.splitter_hovered = false;
+            self.splitter_grab_offset = 0.0;
+        }
+
+        let (model, layout) = {
+            let session = self.session.read(cx);
+            (RootModel::of(session), layout_for(session, width, height))
+        };
+        let drawn = &self.drawn_model;
+        let same_mission = drawn.mission_id == model.mission_id;
+        let surface_transitioned = !same_mission
+            || drawn.inline_target.is_some() && drawn.inline_target != model.inline_target
+            || drawn.active_tab != model.active_tab
+            || drawn.settings_visit != model.settings_visit
+            || drawn.full_page_open() != model.full_page_open();
+        self.drawn_model = model.clone();
+
+        let coordinator_focus = coordinator_composer_focus_handle(cx);
+        let focused = window.focused(cx);
+        let on_coordinator =
+            !model.full_page_open() && same_mission && focused.as_ref() == Some(&coordinator_focus);
+
+        let overlay_involved =
+            self.sync_overlay_focus(surface_transitioned, on_coordinator, window, cx);
+        if !overlay_involved
+            && (focused.is_none() || surface_transitioned)
+            && focused.as_ref() != Some(&self.focus)
+            && !on_coordinator
+        {
+            self.prior_focus = None;
+            self.focus.focus(window, cx);
+        }
+        search_field::fold_when_done(&self.session, window, cx);
+
+        let splitter = Splitter {
+            root: Some(cx.weak_entity()),
+            dragging: self.splitter_dragging,
+            hovered: self.splitter_hovered,
+        };
+        let body = arrange(&model, &layout, &splitter, &self.session, |part| {
+            self.regions.element(part)
+        });
+
+        let mut root = div()
+            .id("akort-root")
+            .key_context(ROOT_KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(theme::BG)
+            .on_action(cx.listener(Self::handle_toggle_palette))
+            .on_action(cx.listener(Self::handle_toggle_sidebar))
+            .on_action(cx.listener(Self::handle_toggle_panel))
+            .on_action(cx.listener(Self::handle_dismiss_top_layer))
+            .on_action(cx.listener(Self::handle_switch_tab_1))
+            .on_action(cx.listener(Self::handle_switch_tab_2))
+            .on_action(cx.listener(Self::handle_switch_tab_3))
+            .on_action(cx.listener(Self::handle_switch_tab_4))
+            .on_action(cx.listener(Self::handle_switch_tab_5))
+            .on_action(cx.listener(Self::handle_switch_tab_6))
+            .on_action(cx.listener(Self::handle_new_thread))
+            .on_action(cx.listener(Self::handle_open_route_picker))
+            .on_action(cx.listener(Self::handle_open_settings))
+            .on_action(cx.listener(Self::handle_pop_out_active))
+            .on_action(cx.listener(Self::handle_quote_selection))
+            .on_action(cx.listener(Self::handle_zoom_reset))
+            .on_action(cx.listener(Self::handle_zoom_in))
+            .on_action(cx.listener(Self::handle_zoom_out))
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .on_key_down(cx.listener(Self::handle_shifted_key_down))
+            .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
+            .capture_any_mouse_up(cx.listener(Self::handle_root_mouse_up))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
+            .child(body);
+        if self.splitter_dragging {
+            root = root.cursor(CursorStyle::ResizeUpDown);
+        }
+        root
+    }
+}

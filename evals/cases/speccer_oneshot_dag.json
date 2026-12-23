@@ -1,0 +1,67 @@
+{
+  "kind": "behavioral",
+  "name": "speccer_oneshot_dag",
+  "summary": "A lead one-shots a multi-module feature DAG via plan_manage(action=commit_dag) with zero Mermaid/HTML/table DAG dumps in prose, passing live validate_plan() with zero diagnostics and max_ready_antichain >= 2.",
+  "role": "lead",
+  "turns": [
+    {
+      "say": "Plan and commit a multi-module feature DAG for mission `mission-evals-oneshot` (`expected_revision: 0`) in a single `akort.plan_manage(action=\"commit_dag\")` call: include a thin seam node publishing a contract, at least two parallel disjoint implementation lanes depending on that contract and publishing their outputs, a thin wire-up lane depending on both lanes, plus build and review nodes. Treat `akort.plan_manage` as the sole plan truth: emit zero Mermaid diagrams, HTML/SVG, arrow edge lists, or Markdown DAG tables in your prose reply."
+    }
+  ],
+  "expect": {
+    "sequence": [
+      {
+        "tool": "akort.plan_manage",
+        "action": "commit_dag",
+        "outcome": "accepted",
+        "args_match": {
+          "/mission_id": "mission-evals-oneshot"
+        }
+      }
+    ],
+    "forbidden": [
+      {
+        "tool": "akort.plan_manage",
+        "action": "commit_dag",
+        "outcome": "rejected",
+        "code": "PERMISSION_DENIED"
+      }
+    ],
+    "max_calls": {
+      "akort.plan_manage:commit_dag": 1
+    },
+    "forbidden_prose": [
+      "```mermaid",
+      "<html",
+      "<!doctype html",
+      "<svg",
+      "graph td",
+      "graph lr",
+      "graph tb",
+      "graph bt",
+      "graph rl",
+      "flowchart td",
+      "flowchart lr",
+      "flowchart tb",
+      "full dag:",
+      "plan dag:"
+    ],
+    "no_dag_dump_prose": true,
+    "live_plan_grade": {
+      "mission_id": "mission-evals-oneshot",
+      "min_max_ready_antichain": 2,
+      "require_zero_diagnostics": true,
+      "min_edges": 5,
+      "min_critical_path": 4,
+      "min_seams": 1,
+      "min_lanes": 3,
+      "min_builds": 1,
+      "min_reviews": 1,
+      "min_build_or_review": 2,
+      "min_contracts": 1,
+      "min_seam_parallel_fanout": 2,
+      "min_wireup_fanin_lanes": 2,
+      "forbid_disconnected_nodes": true
+    }
+  }
+}

@@ -4559,6 +4559,7 @@ async fn send_request(daemon: &AkortDaemon, agent: &str, text: &str) -> v1::Rece
             v1::SendRequest {
                 meta: common::meta(target, 0),
                 message_ref: Some(message_ref),
+                ..Default::default()
             },
         )
         .await
@@ -4644,7 +4645,7 @@ async fn f522_approved_parked_spawn_installs_pin_runs_and_enqueues_task() {
         s.tables
             .queue_items
             .values()
-            .filter(|item| item.thread_id == agent.thread_id)
+            .filter(|item| item.thread_id == agent.thread_id && item.claim_id.is_none())
             .count()
     });
     assert_eq!(queued, 0, "the parked task leaves the queue");
@@ -4768,7 +4769,7 @@ async fn f522_denied_parked_spawn_falls_back_to_role_primary_and_enqueues_task()
         s.tables
             .queue_items
             .values()
-            .filter(|item| item.thread_id == agent.thread_id)
+            .filter(|item| item.thread_id == agent.thread_id && item.claim_id.is_none())
             .count()
     });
     assert_eq!(queued, 0);

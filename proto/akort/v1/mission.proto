@@ -5,6 +5,7 @@ package akort.v1;
 import "akort/v1/artifact.proto";
 import "akort/v1/browser.proto";
 import "akort/v1/common.proto";
+import "akort/v1/project.proto";
 import "akort/v1/routing.proto";
 import "akort/v1/tree.proto";
 import "google/protobuf/timestamp.proto";
@@ -38,6 +39,9 @@ service MissionService {
   rpc RemoveImport(RemoveImportRequest) returns (Receipt);
   rpc CreateMission(CreateMissionRequest) returns (Receipt);
   rpc ArchiveMission(ArchiveMissionRequest) returns (Receipt);
+  rpc RenameMission(RenameMissionRequest) returns (Receipt);
+  rpc RegenerateMissionTitle(RegenerateMissionTitleRequest) returns (Receipt);
+  rpc ClearContext(ClearContextRequest) returns (Receipt);
   rpc Send(SendRequest) returns (Receipt);
   rpc SendWithAttachments(SendWithAttachmentsRequest) returns (Receipt);
   rpc Queue(QueueRequest) returns (Receipt);
@@ -154,17 +158,17 @@ enum SteerMethod {
   STEER_METHOD_SAFE_RESTART = 1;
 }
 
+enum SendDeliveryMode {
+  SEND_DELIVERY_MODE_AUTO = 0;
+  SEND_DELIVERY_MODE_QUEUE = 1;
+  SEND_DELIVERY_MODE_STEER = 2;
+  SEND_DELIVERY_MODE_RESTART = 3;
+}
+
 enum PermissionScope {
   PERMISSION_SCOPE_AGENT = 0;
   PERMISSION_SCOPE_SUBTREE = 1;
   PERMISSION_SCOPE_MISSION = 2;
-}
-
-message Project {
-  Ref ref = 1;
-  string name = 2;
-  Ref workspace_ref = 3;
-  google.protobuf.Timestamp created_at = 4;
 }
 
 message ImportManifest {
@@ -182,6 +186,15 @@ message ImportItem {
   string source_path = 3;
   optional ImportItemDisposition disposition = 4;
   Ref copy_ref = 5;
+  optional string item_kind = 6;
+  optional string title = 7;
+  optional string detail = 8;
+  optional string project_key = 9;
+  optional uint32 message_count = 10;
+  optional bool selected = 11;
+  optional string workspace_root = 12;
+  optional google.protobuf.Timestamp updated_at = 13;
+  optional bool verified_existing_copy = 14;
 }
 
 message AgentCounts {
@@ -205,6 +218,9 @@ message Mission {
   uint64 request_count = 8;
   google.protobuf.Timestamp stale_since = 9;
   bool archived = 10;
+  bool title_locked_by_user = 11;
+  uint64 last_title_regeneration_at_ms = 12;
+  repeated string target_folders = 13;
 }
 
 message Wave {
@@ -291,6 +307,17 @@ message MarkerNotice {
   string label = 2;
 }
 
+message MessageCitation {
+  string id = 1;
+  string source_item_id = 2;
+  string quoted_text = 3;
+  string comment = 4;
+  uint32 start_offset = 5;
+  uint32 end_offset = 6;
+  string prefix = 7;
+  string suffix = 8;
+}
+
 message TranscriptItem {
   Ref ref = 1;
   string thread_id = 2;
@@ -308,6 +335,7 @@ message TranscriptItem {
     HandoffNotice handoff = 13;
   }
   repeated Attachment attachments = 14;
+  repeated MessageCitation citations = 15;
 }
 
 message Marker {
@@ -667,6 +695,7 @@ message StageImportRequest {
   CommandMeta meta = 1;
   Ref manifest_ref = 2;
   optional DuplicatePolicy duplicate_policy = 3;
+  repeated string selected_item_ids = 4;
 }
 
 message CommitImportRequest {
@@ -693,6 +722,7 @@ message CreateMissionRequest {
   optional WorktreePolicy worktree_policy = 6;
   optional string title = 7;
   RouteTarget initial_route = 8;
+  repeated string target_folders = 9;
 }
 
 message ArchiveMissionRequest {
@@ -700,9 +730,27 @@ message ArchiveMissionRequest {
   bool archived = 2;
 }
 
+message RenameMissionRequest {
+  CommandMeta meta = 1;
+  string title = 2;
+}
+
+message RegenerateMissionTitleRequest {
+  CommandMeta meta = 1;
+}
+
+message ClearContextRequest {
+  CommandMeta meta = 1;
+}
+
 message SendRequest {
   CommandMeta meta = 1;
   Ref message_ref = 2;
+  repeated MessageCitation citations = 3;
+  optional SendDeliveryMode delivery_mode = 4;
+  bool fresh_context = 5;
+  // Steer and Restart only: refused as STALE_TURN unless this is the agent's current turn; unset applies to the current turn.
+  optional string expected_turn_id = 6;
 }
 
 // Wraps SendRequest + attachment refs without altering existing SendRequest struct literals.

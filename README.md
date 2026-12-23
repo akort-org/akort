@@ -38,6 +38,14 @@ Website: [akort.dev](https://akort.dev)
 
 ---
 
+## Installation
+
+Download prebuilt `0.1.0` binaries from [akort.dev/#install](https://akort.dev/#install) or [GitHub Releases](https://github.com/akort-org/akort/releases) for Linux (`x86_64`/`aarch64`) and macOS (`arm64`/`x86_64`), plus browser extension packages (Chrome MV3 `.zip` and Firefox `.xpi`). Native Windows (`x86_64`) installers/binaries are coming soon (code-signed via SignPath Foundation); until then, build from source inside WSL2.
+
+Free Windows code signing provided by [SignPath.io](https://signpath.io/?utm_source=foundation&utm_medium=github&utm_campaign=akort), certificate by [SignPath Foundation](https://signpath.org/?utm_source=foundation&utm_medium=github&utm_campaign=akort).
+
+---
+
 ## Building & Testing
 
 Akort targets Rust **1.100+** (edition 2024) and Node **22+**.
@@ -89,6 +97,19 @@ Start with [docs/architecture/00-workspace-and-seams.md](docs/architecture/00-wo
 
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and verification gates.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and security boundaries.
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/?utm_source=foundation&utm_medium=github&utm_campaign=akort), certificate by [SignPath Foundation](https://signpath.org/?utm_source=foundation&utm_medium=github&utm_campaign=akort).
+
+### Team Roles
+
+- **Committers and reviewers**: Akort core maintainers in [`akort-org`](https://github.com/akort-org)
+- **Approvers**: Akort core maintainers in [`akort-org`](https://github.com/akort-org)
+
+### Privacy Policy
+
+Akort is local-first and collects no off-device telemetry, analytics, or personal user data (local usage/ROI records stay strictly in your on-device SQLite state directory). Network requests go only to external AI providers you configure, an opt-in self-hosted coordination server, or signed release update checks (on demand or on a background schedule when enabled). See [PRIVACY.md](PRIVACY.md) for the full privacy policy.
 
 ## License
 

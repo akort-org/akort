@@ -125,8 +125,15 @@ async fn store_projects_the_atlas_snapshot_and_live_deltas() {
     assert!(s.revision > before);
     assert_eq!(s.waves[WAVE_03].finished_count, 5);
 
+    within(store.flush_cursors()).await.unwrap();
+    within(async {
+        while controls.acks().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let acks = controls.acks();
-    assert!(!acks.is_empty());
+    let s = store.snapshot();
     assert_ack_order(&acks);
     let applied = |id: &str| s.interest(id).unwrap().applied_cursor.unwrap();
     for ack in &acks {
@@ -677,6 +684,7 @@ mod wave4 {
     #[derive(Default)]
     struct MockResponses {
         list_account_sources: Option<Result<v1::ListAccountSourcesResponse, ClientError>>,
+        list_policies: Option<Result<v1::ListPoliciesResponse, ClientError>>,
         list_imports: Option<Result<v1::ListImportsResponse, ClientError>>,
         list_import_items: Option<Result<v1::ListImportItemsResponse, ClientError>>,
         list_review_guide: Option<Result<v1::ListReviewGuideResponse, ClientError>>,
@@ -693,6 +701,7 @@ mod wave4 {
         list_changes: Option<Result<v1::ListChangesResponse, ClientError>>,
         list_hunks: Option<Result<v1::ListHunksResponse, ClientError>>,
         list_markers: Option<Result<v1::ListMarkersResponse, ClientError>>,
+        list_scheduled_tasks: Option<Result<v1::ListScheduledTasksResponse, ClientError>>,
         docs_index: Option<Result<v1::DocsIndexResponse, ClientError>>,
         docs_for_files: Option<Result<v1::DocsForFilesResponse, ClientError>>,
         docs_search: Option<Result<v1::DocsSearchResponse, ClientError>>,
@@ -768,20 +777,25 @@ mod wave4 {
 
         /// Pushes one live delta on the `environment` interest's current generation.
         async fn emit(&self, change: v1::event::Change) {
+            self.emit_for("environment", change).await;
+        }
+
+        /// Pushes one live delta on `interest_id`'s current generation.
+        async fn emit_for(&self, interest_id: &str, change: v1::event::Change) {
             let generation = self
                 .subscribes
                 .lock()
                 .iter()
                 .rev()
-                .find(|s| s.interest_id == "environment")
-                .expect("environment subscribed")
+                .find(|s| s.interest_id == interest_id)
+                .unwrap_or_else(|| panic!("{interest_id} subscribed"))
                 .generation;
             let cursor = self.cursor.fetch_add(1, Ordering::SeqCst) + 1;
             let tx = self.events.lock().clone().expect("sync stream open");
             tx.send(Ok(v1::ServerFrame {
                 frame: Some(v1::server_frame::Frame::Delta(v1::DeltaFrame {
                     cursor,
-                    interest_id: "environment".into(),
+                    interest_id: interest_id.into(),
                     generation,
                     event: Some(v1::Event {
                         event_id: format!("evt-{cursor}"),
@@ -1199,7 +1213,7 @@ mod wave4 {
             watch_pr(WatchPrRequest) -> Receipt; reply(ReplyRequest) -> Receipt; resolve_thread(ResolveThreadRequest) -> Receipt; approve_pr(ApprovePrRequest) -> Receipt;
             withdraw_merge(WithdrawMergeRequest) -> Receipt; list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse; list_models(ListModelsRequest) -> ListModelsResponse; list_pools(ListPoolsRequest) -> ListPoolsResponse;
             list_accounts(ListAccountsRequest) -> ListAccountsResponse; list_pins(ListPinsRequest) -> ListPinsResponse; list_quotas(ListQuotasRequest) -> ListQuotasResponse; list_usage(ListUsageRequest) -> ListUsageResponse;
-            get_mission_roi_summary(Target) -> MissionRoiSummary; list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse; list_policies(ListPoliciesRequest) -> ListPoliciesResponse; list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;
+            get_mission_roi_summary(Target) -> MissionRoiSummary; list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse; list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;
             list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse; list_roles(ListRolesRequest) -> ListRolesResponse; list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse; register_harness(RegisterHarnessRequest) -> Receipt;
             discover_models(DiscoverModelsRequest) -> Receipt; connect_account(ConnectAccountRequest) -> Receipt; set_fallback_policy(SetFallbackPolicyRequest) -> Receipt; failback(FailbackRequest) -> Receipt;
             update_role(UpdateRoleRequest) -> Receipt; set_mcp_server(SetMcpServerRequest) -> Receipt; set_account_status(SetAccountStatusRequest) -> Receipt; set_agent_route(SetAgentRouteRequest) -> Receipt;
@@ -1259,6 +1273,7 @@ mod wave4 {
 
         mock_paged_methods! {
             list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse;
+            list_policies(ListPoliciesRequest) -> ListPoliciesResponse;
             list_imports(ListImportsRequest) -> ListImportsResponse;
             list_import_items(ListImportItemsRequest) -> ListImportItemsResponse;
             list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse;
@@ -1269,6 +1284,7 @@ mod wave4 {
             list_changes(ListChangesRequest) -> ListChangesResponse;
             list_hunks(ListHunksRequest) -> ListHunksResponse;
             list_markers(ListMarkersRequest) -> ListMarkersResponse;
+            list_scheduled_tasks(ListScheduledTasksRequest) -> ListScheduledTasksResponse;
         }
 
         mock_response_methods! {
@@ -1577,15 +1593,18 @@ mod wave4 {
         let (client, state) = mock_with_state();
         state.responses.lock().list_account_sources = Some(Ok(v1::ListAccountSourcesResponse {
             rows: vec![account_source("src-1", 1, 1), account_source("src-2", 1, 0)],
+            accounts_root: Some("/srv/akort/accounts".into()),
             ..Default::default()
         }));
         let store = AkortStore::new(client, scope());
+        assert_eq!(store.snapshot().accounts_root, None);
 
         let listed = store.refresh_account_sources().await.unwrap();
         assert_eq!(listed.rows.len(), 2);
         assert!(listed.complete);
         assert_eq!(listed.next_page_token, None);
         let s = store.snapshot();
+        assert_eq!(s.accounts_root.as_deref(), Some("/srv/akort/accounts"));
         assert_eq!(s.account_sources.len(), 2);
         let order: Vec<&str> = s
             .account_sources_for_harness("claude")
@@ -1613,6 +1632,8 @@ mod wave4 {
                 .collect::<Vec<_>>(),
             vec!["src-2"]
         );
+        let root = &store.snapshot().accounts_root;
+        assert_eq!(*root, None, "a host that reports no folder shows none");
 
         let added = account_source("src-3", 1, 2);
         done(store.add_account_source(added.clone())).await;
@@ -2873,7 +2894,7 @@ mod wave4 {
                 )
                 .await,
             store
-                .remove_import(ref_of("imports", "copy-1", 1).unwrap(), 2)
+                .remove_import(ref_of("prs", "copy-1", 1).unwrap(), 2)
                 .await,
         ] {
             assert!(
@@ -3142,6 +3163,56 @@ mod wave4 {
         for method in ["list_account_sources", "list_imports", "list_tab_bindings"] {
             assert_eq!(state.call_count(method), 6, "{method} refresh pages");
         }
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn a_policy_refresh_reads_every_page_and_never_goes_back_a_revision() {
+        let policy = |id: usize, revision: u64| v1::FallbackPolicy {
+            r#ref: Some(v1::Ref {
+                kind: "policy".into(),
+                id: format!("policy-{id}"),
+                revision,
+                ..Default::default()
+            }),
+            scope: Some(v1::fallback_policy::Scope::RoleKey(format!("role-{id}"))),
+            ..Default::default()
+        };
+        let listed = |revision: u64| {
+            Some(Ok(v1::ListPoliciesResponse {
+                rows: (0..5).map(|id| policy(id, revision)).collect(),
+                ..Default::default()
+            }))
+        };
+        let (client, state) = mock_with_state();
+        state.page_size.store(2, Ordering::SeqCst);
+        let store = AkortStore::new(client, scope());
+
+        state.responses.lock().list_policies = listed(1);
+        let release = state.hold_read("list_policies");
+        let older = tokio::spawn({
+            let store = store.clone();
+            async move { store.refresh_policies().await }
+        });
+        state.wait_for_calls("list_policies", 1).await;
+
+        state.responses.lock().list_policies = listed(2);
+        let newer = store.refresh_policies().await.unwrap();
+        assert_eq!((newer.rows.len(), newer.complete), (5, true));
+        assert_eq!(store.snapshot().policies["policy-4"], policy(4, 2));
+
+        state.responses.lock().list_policies = listed(1);
+        release.send(()).unwrap();
+        older.await.unwrap().unwrap();
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.policies.len(), 5);
+        assert!(
+            snapshot
+                .policies
+                .values()
+                .all(|p| p.r#ref.as_ref().is_some_and(|r| r.revision == 2)),
+            "a late older reply is ignored"
+        );
         store.close();
     }
 
@@ -4236,7 +4307,20 @@ mod wave4 {
                 .await
                 .is_err()
         );
+        assert_eq!(request.account_name, None);
         assert_eq!(state.call_count("launch_local_account_login"), 2);
+
+        done(store.launch_named_account_login("codex", "Client work")).await;
+        let request: v1::LaunchLocalAccountLoginRequest =
+            last_decoded(&state, "launch_local_account_login");
+        assert_eq!(request.account_name.as_deref(), Some("Client work"));
+        assert_eq!(request.provider_key, "codex");
+        assert!(request.source_id.is_empty());
+        for (provider, name) in [("codex", "a/b"), ("codex", " "), ("", "Work")] {
+            let refused = store.launch_named_account_login(provider, name).await;
+            assert!(matches!(refused, Err(ClientError::InvalidArgument(_))));
+        }
+        assert_eq!(state.call_count("launch_local_account_login"), 3);
         store.close();
     }
 
@@ -4790,6 +4874,577 @@ mod wave4 {
         assert!(store.pr_hunks("").await.is_err());
         assert!(store.markers_from("", "2").await.is_err());
         store.close();
+    }
+
+    fn valid_scheduled_task(id: &str, project_id: &str, rev: u64) -> v1::ScheduledTask {
+        v1::ScheduledTask {
+            id: id.into(),
+            project_id: project_id.into(),
+            title: format!("Task {id}"),
+            prompt: "Run checks".into(),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                    v1::IntervalTrigger { every_ms: 60_000 },
+                )),
+            }),
+            enabled: true,
+            last_run_status: Some(v1::ScheduledTaskRunStatus::Never as i32),
+            revision: rev,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_stale_refresh_preserves_live_creates_and_deletions() {
+        let (client, state) = mock_with_state();
+        let task_a = valid_scheduled_task("task-a", "proj-1", 1);
+        let task_b = valid_scheduled_task("task-b", "proj-1", 1);
+        let task_c = valid_scheduled_task("task-c", "proj-1", 1);
+        let cursor = |c: u64| {
+            Some(v1::Cursor {
+                environment_id: ENV_LOCAL.into(),
+                stream_epoch: "epoch-1".into(),
+                cursor: c,
+            })
+        };
+
+        state.cursor.store(1, Ordering::SeqCst);
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_a.clone()],
+            page: None,
+            at: cursor(1),
+        }));
+
+        let store = started(client).await;
+        until(&store, |s| s.scheduled_tasks.contains_key("task-a")).await;
+
+        // Start a refresh that captures `[task_a]` at cursor 1, then pause it in flight.
+        let release_stale = state.hold_read("list_scheduled_tasks");
+        let calls_before = state.call_count("list_scheduled_tasks");
+        let stale_refresh = tokio::spawn({
+            let store = store.clone();
+            async move { store.refresh_scheduled_tasks(Some("proj-1")).await }
+        });
+        state
+            .wait_for_calls("list_scheduled_tasks", calls_before + 1)
+            .await;
+
+        // While the refresh is in flight, live stream creates `task-b` (cursor 2) and deletes `task-a` (cursor 3).
+        state
+            .emit(v1::event::Change::ScheduledTask(task_b.clone()))
+            .await;
+        until(&store, |s| s.scheduled_tasks.contains_key("task-b")).await;
+
+        state
+            .emit(v1::event::Change::Deleted(v1::Ref {
+                kind: "scheduled_task".into(),
+                id: "task-a".into(),
+                revision: 2,
+                environment_id: ENV_LOCAL.into(),
+            }))
+            .await;
+        until(&store, |s| !s.scheduled_tasks.contains_key("task-a")).await;
+
+        // Release the stale cursor-1 response: it must neither erase `task-b` nor resurrect `task-a`.
+        release_stale.send(()).unwrap();
+        let stale_listed = stale_refresh.await.unwrap().unwrap();
+        assert_eq!(stale_listed.rows.len(), 1);
+        let snap = store.snapshot();
+        assert!(
+            snap.scheduled_tasks.contains_key("task-b"),
+            "stale refresh must not erase newly created task-b"
+        );
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-a"),
+            "stale refresh must not resurrect deleted task-a"
+        );
+
+        // A subsequent refresh at cursor 4 (>= committed cursor 3) installs cleanly.
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_b.clone(), task_c.clone()],
+            page: None,
+            at: cursor(4),
+        }));
+        let fresh = store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        assert_eq!(fresh.rows.len(), 2);
+        let snap = store.snapshot();
+        assert!(snap.scheduled_tasks.contains_key("task-b"));
+        assert!(snap.scheduled_tasks.contains_key("task-c"));
+        assert!(!snap.scheduled_tasks.contains_key("task-a"));
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_stale_project_refresh_preserves_filtered_live_updates() {
+        let (client, state) = mock_with_state();
+        let task_old = valid_scheduled_task("task-old", "proj-1", 1);
+        let task_new = valid_scheduled_task("task-new", "proj-1", 1);
+        let task_fresh = valid_scheduled_task("task-fresh", "proj-1", 1);
+        let cursor = |c: u64| {
+            Some(v1::Cursor {
+                environment_id: ENV_LOCAL.into(),
+                stream_epoch: "epoch-1".into(),
+                cursor: c,
+            })
+        };
+
+        state.cursor.store(1, Ordering::SeqCst);
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_old.clone()],
+            page: None,
+            at: cursor(1),
+        }));
+
+        // Prefix-filtered project interest does not advance the full-coverage project watermark.
+        let store = AkortStore::new(client, scope());
+        store.open_interest(InterestSpec {
+            interest_id: "sched-filtered".into(),
+            collection: Collection::ScheduledTasks,
+            target: v1::Target {
+                project_id: Some("proj-1".into()),
+                ..Default::default()
+            },
+            filter: "task-".into(),
+            page_size: 0,
+        });
+        store.start();
+        until(&store, |s| {
+            live(s, "sched-filtered") && s.scheduled_tasks.contains_key("task-old")
+        })
+        .await;
+
+        // Capture a project-scoped refresh at C0=1 containing `[task-old]` and pause it in flight.
+        let release_stale = state.hold_read("list_scheduled_tasks");
+        let calls_before = state.call_count("list_scheduled_tasks");
+        let stale_refresh = tokio::spawn({
+            let store = store.clone();
+            async move { store.refresh_scheduled_tasks(Some("proj-1")).await }
+        });
+        state
+            .wait_for_calls("list_scheduled_tasks", calls_before + 1)
+            .await;
+
+        // Live create at C1=2 and live delete at C2=3 arrive over the filtered interest.
+        state
+            .emit_for(
+                "sched-filtered",
+                v1::event::Change::ScheduledTask(task_new.clone()),
+            )
+            .await;
+        until(&store, |s| s.scheduled_tasks.contains_key("task-new")).await;
+
+        state
+            .emit_for(
+                "sched-filtered",
+                v1::event::Change::Deleted(v1::Ref {
+                    kind: "scheduled_task".into(),
+                    id: "task-old".into(),
+                    revision: 2,
+                    environment_id: ENV_LOCAL.into(),
+                }),
+            )
+            .await;
+        until(&store, |s| !s.scheduled_tasks.contains_key("task-old")).await;
+
+        // Delivering the stale C0=1 project refresh must not erase task-new or resurrect task-old.
+        release_stale.send(()).unwrap();
+        let stale_listed = stale_refresh.await.unwrap().unwrap();
+        assert_eq!(stale_listed.rows.len(), 1);
+        let snap = store.snapshot();
+        assert!(
+            snap.scheduled_tasks.contains_key("task-new"),
+            "stale project refresh must not erase filtered live create"
+        );
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-old"),
+            "stale project refresh must not resurrect filtered live delete"
+        );
+
+        // Stale empty project refresh at C0=1 also preserves task-new.
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![],
+            page: None,
+            at: cursor(1),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        assert!(
+            store.snapshot().scheduled_tasks.contains_key("task-new"),
+            "stale empty project refresh must not erase task-new"
+        );
+
+        // Stale global refresh at C0=1 also preserves task-new and does not resurrect task-old.
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_old.clone()],
+            page: None,
+            at: cursor(1),
+        }));
+        store.refresh_scheduled_tasks(None).await.unwrap();
+        let snap = store.snapshot();
+        assert!(snap.scheduled_tasks.contains_key("task-new"));
+        assert!(!snap.scheduled_tasks.contains_key("task-old"));
+
+        // Fresh project refresh at C3=4 installs cleanly.
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_new.clone(), task_fresh.clone()],
+            page: None,
+            at: cursor(4),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        let snap = store.snapshot();
+        assert!(snap.scheduled_tasks.contains_key("task-new"));
+        assert!(snap.scheduled_tasks.contains_key("task-fresh"));
+        assert!(!snap.scheduled_tasks.contains_key("task-old"));
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_filtered_replay_gap_prunes_deleted_and_preserves_outside_and_newer() {
+        let (client, state) = mock_with_state();
+        let task_gap_del = valid_scheduled_task("task-gap-del", "proj-1", 1);
+        let other_keep = valid_scheduled_task("other-keep", "proj-1", 1);
+        let task_newer = valid_scheduled_task("task-newer", "proj-1", 1);
+        let other_at_4 = valid_scheduled_task("other-at-4", "proj-1", 1);
+        let cursor = |c: u64| {
+            Some(v1::Cursor {
+                environment_id: ENV_LOCAL.into(),
+                stream_epoch: "epoch-1".into(),
+                cursor: c,
+            })
+        };
+
+        state.cursor.store(1, Ordering::SeqCst);
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_gap_del.clone()],
+            page: None,
+            at: cursor(1),
+        }));
+
+        let store = AkortStore::new(client, scope());
+        store.open_interest(InterestSpec {
+            interest_id: "sched-filtered".into(),
+            collection: Collection::ScheduledTasks,
+            target: v1::Target {
+                project_id: Some("proj-1".into()),
+                ..Default::default()
+            },
+            filter: "task-".into(),
+            page_size: 0,
+        });
+        store.start();
+        until(&store, |s| {
+            live(s, "sched-filtered") && s.scheduled_tasks.contains_key("task-gap-del")
+        })
+        .await;
+
+        // Seed a sibling task outside the `"task-"` prefix via a separate non-covering interest.
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![other_keep.clone()],
+            page: None,
+            at: cursor(1),
+        }));
+        store.open_interest(InterestSpec {
+            interest_id: "sched-other".into(),
+            collection: Collection::ScheduledTasks,
+            target: v1::Target {
+                project_id: Some("proj-1".into()),
+                ..Default::default()
+            },
+            filter: "other-".into(),
+            page_size: 0,
+        });
+        until(&store, |s| {
+            live(s, "sched-other") && s.scheduled_tasks.contains_key("other-keep")
+        })
+        .await;
+
+        // Simulate replay gap on `sched-filtered` where `task-gap-del` was deleted before C_gap=5.
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![],
+            page: None,
+            at: cursor(5),
+        }));
+        let release_gap_snap = state.hold_read("list_scheduled_tasks");
+        let calls_before = state.call_count("list_scheduled_tasks");
+        let subs_before = state.subscribes.lock().len();
+        let gen_before = store
+            .snapshot()
+            .interest("sched-filtered")
+            .expect("sched-filtered status")
+            .generation;
+
+        let tx = state.events.lock().clone().expect("sync stream open");
+        tx.send(Ok(v1::ServerFrame {
+            frame: Some(v1::server_frame::Frame::Gap(v1::GapFrame {
+                interest_id: "sched-filtered".into(),
+                generation: gen_before,
+                from_cursor: 1,
+                to_cursor: 5,
+                reason: "replay_gap".into(),
+            })),
+        }))
+        .await
+        .expect("deliver gap");
+
+        state.wait_for_subscribes(subs_before + 1).await;
+        state
+            .wait_for_calls("list_scheduled_tasks", calls_before + 1)
+            .await;
+
+        // While the replacement snapshot at C_gap=5 is in flight, a newer live delta arrives at
+        // C_newer=6 on the matching `sched-filtered` interest (buffered until snapshot install).
+        state.cursor.store(5, Ordering::SeqCst);
+        state
+            .emit_for(
+                "sched-filtered",
+                v1::event::Change::ScheduledTask(task_newer.clone()),
+            )
+            .await;
+
+        // Release the replacement snapshot at C_gap=5 and wait for `sched-filtered` to return to Live.
+        release_gap_snap.send(()).unwrap();
+        until(&store, move |s| {
+            s.interest("sched-filtered").is_some_and(|i| {
+                i.generation > gen_before
+                    && i.phase == InterestPhase::Live
+                    && i.applied_cursor.is_some()
+            }) && s.scheduled_tasks.contains_key("task-newer")
+        })
+        .await;
+
+        let snap = store.snapshot();
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-gap-del"),
+            "task-gap-del inside (proj-1, \"task-\") must be pruned across replay gap"
+        );
+        assert!(
+            snap.scheduled_tasks.contains_key("other-keep"),
+            "other-keep outside \"task-\" prefix filter must not be pruned"
+        );
+        assert!(
+            snap.scheduled_tasks.contains_key("task-newer"),
+            "task-newer with live upsert at C_newer=6 > C_gap=5 must be preserved"
+        );
+
+        // A delayed project refresh at cursor 4 must NOT resurrect `task-gap-del` or any unseen
+        // `task-` row covered by the complete prefix snapshot at cursor 5, while unrelated rows
+        // (`other-at-4`) outside `"task-"` still merge cleanly.
+        let task_unseen_at_4 = valid_scheduled_task("task-unseen-at-4", "proj-1", 1);
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![
+                other_keep.clone(),
+                other_at_4.clone(),
+                task_gap_del.clone(),
+                task_unseen_at_4.clone(),
+            ],
+            page: None,
+            at: cursor(4),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        let snap = store.snapshot();
+        assert!(
+            snap.scheduled_tasks.contains_key("other-at-4"),
+            "covering refresh at cursor 4 must not be rejected by prefix-only snapshot at cursor 5"
+        );
+        assert!(snap.scheduled_tasks.contains_key("other-keep"));
+        assert!(snap.scheduled_tasks.contains_key("task-newer"));
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-gap-del"),
+            "delayed project refresh at cursor 4 must not resurrect task pruned at cursor 5"
+        );
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-unseen-at-4"),
+            "delayed project refresh at cursor 4 must not resurrect unseen task inside newer prefix filter"
+        );
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn project_scoped_all_snapshot_populates_scheduled_tasks_and_advances_watermark() {
+        let (client, state) = mock_with_state();
+        let task_p1 = valid_scheduled_task("task-p1", "proj-1", 1);
+        let task_p2 = valid_scheduled_task("task-p2", "proj-2", 1);
+        let task_p2_extra = valid_scheduled_task("task-p2-extra", "proj-2", 1);
+        let task_stale = valid_scheduled_task("task-stale", "proj-1", 1);
+        let task_fresh = valid_scheduled_task("task-fresh", "proj-1", 1);
+        let cursor = |c: u64| {
+            Some(v1::Cursor {
+                environment_id: ENV_LOCAL.into(),
+                stream_epoch: "epoch-1".into(),
+                cursor: c,
+            })
+        };
+
+        let store = AkortStore::new(client, scope());
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_p2.clone()],
+            page: None,
+            at: cursor(1),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-2")).await.unwrap();
+
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_p1.clone(), task_p2_extra.clone()],
+            page: None,
+            at: cursor(5),
+        }));
+        let calls_before = state.call_count("list_scheduled_tasks");
+        store.open_interest(InterestSpec {
+            interest_id: "all-proj-1".into(),
+            collection: Collection::All,
+            target: v1::Target {
+                project_id: Some("proj-1".into()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 0,
+        });
+        store.start();
+        until(&store, |s| {
+            live(s, "all-proj-1") && s.scheduled_tasks.contains_key("task-p1")
+        })
+        .await;
+
+        assert_eq!(state.call_count("list_scheduled_tasks"), calls_before + 1);
+        let req: v1::ListScheduledTasksRequest = last_decoded(&state, "list_scheduled_tasks");
+        assert_eq!(req.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(req.scheduled_task_id, None);
+        assert_eq!(req.enabled_only, None);
+        assert_eq!(
+            req.window.unwrap().target.unwrap().project_id.as_deref(),
+            Some("proj-1")
+        );
+
+        let snap = store.snapshot();
+        assert!(
+            snap.scheduled_tasks.contains_key("task-p1"),
+            "project-scoped All initial snapshot must populate existing proj-1 tasks"
+        );
+        assert!(
+            snap.scheduled_tasks.contains_key("task-p2"),
+            "project-scoped All initial snapshot must not prune proj-2 tasks"
+        );
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-p2-extra"),
+            "project-scoped All initial snapshot must exclude other projects' tasks"
+        );
+
+        store.close_interest("all-proj-1");
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_stale.clone()],
+            page: None,
+            at: cursor(4),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        let snap = store.snapshot();
+        assert!(snap.scheduled_tasks.contains_key("task-p1"));
+        assert!(
+            !snap.scheduled_tasks.contains_key("task-stale"),
+            "stale proj-1 refresh at cursor 4 must be rejected by watermark advanced at cursor 5"
+        );
+
+        state.responses.lock().list_scheduled_tasks = Some(Ok(v1::ListScheduledTasksResponse {
+            rows: vec![task_p1.clone(), task_fresh.clone()],
+            page: None,
+            at: cursor(6),
+        }));
+        store.refresh_scheduled_tasks(Some("proj-1")).await.unwrap();
+        let snap = store.snapshot();
+        assert!(snap.scheduled_tasks.contains_key("task-p1"));
+        assert!(snap.scheduled_tasks.contains_key("task-fresh"));
+        assert!(snap.scheduled_tasks.contains_key("task-p2"));
+        assert!(!snap.scheduled_tasks.contains_key("task-stale"));
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_row_budget_wire_validation_and_live_upsert_cap() {
+        // P1 #7: a valid maximum-size task passes admission; an oversized task is rejected.
+        let mut snap = StoreSnapshot::default();
+        let max_valid = v1::ScheduledTask {
+            id: "sched-max-valid-0001".into(),
+            project_id: "proj-max-valid-0001".into(),
+            bound_mission_id: Some("mission-max-valid-0001".into()),
+            title: "t".repeat(akort_proto::MAX_SCHEDULE_TITLE_BYTES),
+            prompt: "p".repeat(akort_proto::MAX_SCHEDULE_PROMPT_BYTES),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Cron(v1::CronTrigger {
+                    expression: "0 9 * * 1-5".into(),
+                    timezone: "z".repeat(akort_proto::MAX_SCHEDULE_TIMEZONE_BYTES),
+                })),
+            }),
+            enabled: true,
+            last_run_status: Some(v1::ScheduledTaskRunStatus::Failed as i32),
+            last_run_mission_id: Some("mission-last-run-0001".into()),
+            last_error: Some("e".repeat(akort_proto::MAX_SCHEDULE_ERROR_BYTES)),
+            client_request_id: "0195f2c0-0000-7000-8000-000000000001".into(),
+            revision: 1,
+            ..Default::default()
+        };
+        snap.apply_change(v1::event::Change::ScheduledTask(max_valid.clone()));
+        assert_eq!(snap.rejected_malformed_events, 0);
+        assert!(snap.scheduled_tasks.contains_key(&max_valid.id));
+
+        let mut oversized = max_valid.clone();
+        oversized.id = "sched-oversized".into();
+        oversized.prompt = "p".repeat(akort_proto::MAX_SCHEDULE_TASK_RECORD_BYTES + 1);
+        snap.apply_change(v1::event::Change::ScheduledTask(oversized));
+        assert_eq!(snap.rejected_malformed_events, 1);
+        assert!(!snap.scheduled_tasks.contains_key("sched-oversized"));
+
+        // P2 F1009: reject missing trigger, missing trigger kind, unknown run status, and >7 weekdays.
+        let mut no_trigger = valid_scheduled_task("sched-no-trigger", "proj-1", 1);
+        no_trigger.trigger = None;
+        snap.apply_change(v1::event::Change::ScheduledTask(no_trigger));
+        assert_eq!(snap.rejected_malformed_events, 2);
+        assert!(!snap.scheduled_tasks.contains_key("sched-no-trigger"));
+
+        let mut empty_trigger = valid_scheduled_task("sched-empty-trigger", "proj-1", 1);
+        empty_trigger.trigger = Some(v1::ScheduledTaskTrigger { kind: None });
+        snap.apply_change(v1::event::Change::ScheduledTask(empty_trigger));
+        assert_eq!(snap.rejected_malformed_events, 3);
+        assert!(!snap.scheduled_tasks.contains_key("sched-empty-trigger"));
+
+        let mut bad_status = valid_scheduled_task("sched-bad-status", "proj-1", 1);
+        bad_status.last_run_status = Some(99);
+        snap.apply_change(v1::event::Change::ScheduledTask(bad_status));
+        assert_eq!(snap.rejected_malformed_events, 4);
+        assert!(!snap.scheduled_tasks.contains_key("sched-bad-status"));
+
+        let mut missing_status = valid_scheduled_task("sched-missing-status", "proj-1", 1);
+        missing_status.last_run_status = None;
+        snap.apply_change(v1::event::Change::ScheduledTask(missing_status));
+        assert_eq!(snap.rejected_malformed_events, 5);
+        assert!(!snap.scheduled_tasks.contains_key("sched-missing-status"));
+
+        let mut too_many_weekdays = valid_scheduled_task("sched-bad-weekdays", "proj-1", 1);
+        too_many_weekdays.trigger = Some(v1::ScheduledTaskTrigger {
+            kind: Some(v1::scheduled_task_trigger::Kind::FixedTime(
+                v1::FixedTimeTrigger {
+                    time_of_day: "09:00".into(),
+                    weekdays: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                    timezone: "UTC".into(),
+                },
+            )),
+        });
+        snap.apply_change(v1::event::Change::ScheduledTask(too_many_weekdays));
+        assert_eq!(snap.rejected_malformed_events, 6);
+        assert!(!snap.scheduled_tasks.contains_key("sched-bad-weekdays"));
+
+        // P2 F1014: live upserts enforce the 1,024-row cap.
+        const MAX_ROWS: usize = 1024;
+        let mut capped = StoreSnapshot::default();
+        for i in 0..=MAX_ROWS {
+            let task = valid_scheduled_task(&format!("sched-{i:04}"), "proj-1", 1);
+            capped.apply_change(v1::event::Change::ScheduledTask(task));
+        }
+        assert_eq!(capped.rejected_malformed_events, 0);
+        assert_eq!(capped.scheduled_tasks.len(), MAX_ROWS);
+        assert!(!capped.scheduled_tasks.contains_key("sched-0000"));
+        assert!(
+            capped
+                .scheduled_tasks
+                .contains_key(&format!("sched-{MAX_ROWS:04}"))
+        );
     }
 }
 
@@ -5348,4 +6003,850 @@ mod real_daemon {
         assert!(store.snapshot().pending.is_empty());
         store.close();
     }
+}
+
+#[tokio::test]
+async fn scheduled_tasks_round_trip_and_stream_against_shadow() {
+    let (client, _controls, store) = started().await;
+    assert!(store.snapshot().scheduled_tasks.is_empty());
+
+    let err = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            title: Some("Too fast".into()),
+            prompt: Some("ping".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                    v1::IntervalTrigger { every_ms: 59_999 },
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, akort_client::ClientError::InvalidArgument(_)));
+
+    let err = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            title: Some("   ".into()),
+            prompt: Some("ping".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                    v1::IntervalTrigger { every_ms: 60_000 },
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, akort_client::ClientError::InvalidArgument(_)));
+
+    let created = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Nightly audit".into()),
+            prompt: Some("Run the nightly audit.".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                    v1::IntervalTrigger { every_ms: 120_000 },
+                )),
+            }),
+            enabled: Some(true),
+            fresh_session: Some(true),
+            max_iterations: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&created), v1::ReceiptPhase::Completed);
+    let task_id = created.result.unwrap().id;
+    let tid = task_id.clone();
+    let s = until(&store, move |s| s.scheduled_tasks.contains_key(&tid)).await;
+    let task = &s.scheduled_tasks[&task_id];
+    assert_eq!(task.title, "Nightly audit");
+    assert_eq!(task.project_id, "proj-1");
+    assert!(task.enabled);
+    assert!(task.fresh_session);
+    assert!(task.next_run_at_ms.is_some());
+    assert_eq!(task.max_iterations, Some(2));
+    assert_eq!(task.run_count, 0);
+    assert_eq!(task.revision, 1);
+
+    let listed = store
+        .list_scheduled_tasks(v1::ListScheduledTasksRequest {
+            project_id: Some("proj-1".into()),
+            enabled_only: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.rows.len(), 1);
+    assert_eq!(listed.rows[0].id, task_id);
+
+    let other_project = store
+        .list_scheduled_tasks(v1::ListScheduledTasksRequest {
+            project_id: Some("proj-other".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(other_project.rows.is_empty());
+
+    let paused = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(task_id.clone()),
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&paused), v1::ReceiptPhase::Completed);
+    let tid = task_id.clone();
+    let s = until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&tid)
+            .is_some_and(|t| !t.enabled && t.revision == 2)
+    })
+    .await;
+    assert!(s.scheduled_tasks[&task_id].next_run_at_ms.is_none());
+
+    let disabled_list = store
+        .list_scheduled_tasks(v1::ListScheduledTasksRequest {
+            enabled_only: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(disabled_list.rows.is_empty());
+
+    let resumed = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(task_id.clone()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&resumed), v1::ReceiptPhase::Completed);
+    let tid = task_id.clone();
+    until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&tid)
+            .is_some_and(|t| t.enabled && t.next_run_at_ms.is_some() && t.revision == 3)
+    })
+    .await;
+
+    let run1 = store.run_scheduled_task_now(&task_id).await.unwrap();
+    assert_eq!(phase(&run1), v1::ReceiptPhase::Completed);
+    let tid = task_id.clone();
+    let s = until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&tid)
+            .is_some_and(|t| t.run_count == 1)
+    })
+    .await;
+    let task = &s.scheduled_tasks[&task_id];
+    assert_eq!(
+        task.last_run_status,
+        Some(v1::ScheduledTaskRunStatus::Succeeded as i32)
+    );
+    assert!(task.enabled);
+    assert!(task.last_run_at_ms.is_some());
+
+    let run2 = store.run_scheduled_task_now(&task_id).await.unwrap();
+    assert_eq!(phase(&run2), v1::ReceiptPhase::Completed);
+    let tid = task_id.clone();
+    let s = until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&tid)
+            .is_some_and(|t| t.run_count == 2 && !t.enabled)
+    })
+    .await;
+    assert!(s.scheduled_tasks[&task_id].next_run_at_ms.is_none());
+
+    let once_receipt = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("One-shot".into()),
+            prompt: Some("Once only.".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Once(v1::OnceTrigger {
+                    run_at_ms: 9_999_999_999_000,
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let once_id = once_receipt.result.unwrap().id;
+    let oid = once_id.clone();
+    until(&store, move |s| s.scheduled_tasks.contains_key(&oid)).await;
+    let once_run = store.run_scheduled_task_now(&once_id).await.unwrap();
+    assert_eq!(phase(&once_run), v1::ReceiptPhase::Completed);
+    let oid = once_id.clone();
+    let s = until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&oid)
+            .is_some_and(|t| !t.enabled && t.run_count == 1 && t.next_run_at_ms.is_none())
+    })
+    .await;
+    assert_eq!(s.scheduled_tasks.len(), 2);
+
+    let observer = AkortStore::new(client.clone(), scope());
+    observer.open_environment_interest();
+    observer.start();
+    let tid = task_id.clone();
+    let oid = once_id.clone();
+    until(&observer, move |s| {
+        live(s, "environment")
+            && s.scheduled_tasks.contains_key(&tid)
+            && s.scheduled_tasks.contains_key(&oid)
+    })
+    .await;
+    let refreshed = observer
+        .refresh_scheduled_tasks(Some("proj-1"))
+        .await
+        .unwrap();
+    assert_eq!(refreshed.rows.len(), 2);
+    assert!(refreshed.complete);
+    observer.close();
+
+    let deleted = store.delete_scheduled_task(&task_id).await.unwrap();
+    assert_eq!(phase(&deleted), v1::ReceiptPhase::Completed);
+    let tid = task_id.clone();
+    until(&store, move |s| !s.scheduled_tasks.contains_key(&tid)).await;
+    store.close();
+}
+
+#[tokio::test]
+async fn scheduled_tasks_project_filtered_subscription_isolates_live_and_replay() {
+    let (client, controls, writer) = started().await;
+
+    let sub_a = AkortStore::new(client.clone(), scope());
+    sub_a.open_interest(InterestSpec {
+        interest_id: "sched-proj-a".into(),
+        collection: Collection::ScheduledTasks,
+        target: v1::Target {
+            project_id: Some("proj-a".into()),
+            ..Default::default()
+        },
+        filter: String::new(),
+        page_size: 0,
+    });
+    sub_a.start();
+    until(&sub_a, |s| live(s, "sched-proj-a")).await;
+
+    let make_req = |project_id: &str, title: &str| v1::UpsertScheduledTaskRequest {
+        project_id: Some(project_id.into()),
+        title: Some(title.into()),
+        prompt: Some(format!("Run {title}")),
+        trigger: Some(v1::ScheduledTaskTrigger {
+            kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                v1::IntervalTrigger { every_ms: 60_000 },
+            )),
+        }),
+        ..Default::default()
+    };
+
+    // Create task in proj-b, then task in proj-a: live stream must deliver only proj-a to sub_a.
+    let b1_id = writer
+        .upsert_scheduled_task(make_req("proj-b", "B1"))
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let a1_id = writer
+        .upsert_scheduled_task(make_req("proj-a", "A1"))
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+
+    let a1_check = a1_id.clone();
+    let s = until(&sub_a, move |s| s.scheduled_tasks.contains_key(&a1_check)).await;
+    assert!(s.scheduled_tasks.contains_key(&a1_id));
+    assert!(
+        !s.scheduled_tasks.contains_key(&b1_id),
+        "proj-a subscriber must not receive live proj-b upsert"
+    );
+
+    // Delete proj-b task and update proj-a task: sub_a stays isolated on live stream.
+    let del_b = writer.delete_scheduled_task(&b1_id).await.unwrap();
+    assert_eq!(phase(&del_b), v1::ReceiptPhase::Completed);
+    let upd_a = writer
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(a1_id.clone()),
+            title: Some("A1 updated".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&upd_a), v1::ReceiptPhase::Completed);
+    let a1_check = a1_id.clone();
+    let s = until(&sub_a, move |s| {
+        s.scheduled_tasks
+            .get(&a1_check)
+            .is_some_and(|t| t.title == "A1 updated")
+    })
+    .await;
+    assert!(!s.scheduled_tasks.contains_key(&b1_id));
+
+    // Also verify replay path on ShadowBackend (after_cursor = Some(0)) isolates proj-b creates & deletes.
+    let b2_id = writer
+        .upsert_scheduled_task(make_req("proj-b", "B2"))
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let cursor_before_replay = controls.head().cursor;
+    let b3_id = writer
+        .upsert_scheduled_task(make_req("proj-b", "B3"))
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let _ = writer.delete_scheduled_task(&b3_id).await.unwrap();
+    let a2_id = writer
+        .upsert_scheduled_task(make_req("proj-a", "A2"))
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let _ = writer.delete_scheduled_task(&a1_id).await.unwrap();
+
+    use tokio_stream::StreamExt;
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let mut inbound = client
+        .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap();
+    tx.send(v1::ClientFrame {
+        frame: Some(v1::client_frame::Frame::Subscribe(v1::SubscribeRequest {
+            interest_id: "replay-proj-a".into(),
+            generation: 1,
+            target: Some(v1::Target {
+                environment_id: ENV_LOCAL.into(),
+                project_id: Some("proj-a".into()),
+                ..Default::default()
+            }),
+            collection: Collection::ScheduledTasks.wire().into(),
+            after_cursor: Some(cursor_before_replay),
+            stream_epoch: Some(controls.head().stream_epoch),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+
+    let mut replayed_upserts = Vec::new();
+    let mut replayed_deletes = Vec::new();
+    while let Some(frame) = within(inbound.next()).await {
+        let frame = frame.unwrap();
+        match frame.frame {
+            Some(v1::server_frame::Frame::Delta(delta)) => match delta.event.and_then(|e| e.change)
+            {
+                Some(v1::event::Change::ScheduledTask(t)) => replayed_upserts.push(t.id),
+                Some(v1::event::Change::Deleted(r)) => replayed_deletes.push(r.id),
+                _ => {}
+            },
+            Some(v1::server_frame::Frame::CaughtUp(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(replayed_upserts, vec![a2_id]);
+    assert_eq!(replayed_deletes, vec![a1_id]);
+    assert!(!replayed_upserts.contains(&b2_id));
+    assert!(!replayed_upserts.contains(&b3_id));
+    assert!(!replayed_deletes.contains(&b3_id));
+
+    sub_a.close();
+    writer.close();
+}
+
+#[tokio::test]
+async fn scheduled_tasks_shadow_parity_not_found_exhausted_once_and_next_run_preservation() {
+    let (_client, controls, store) = started().await;
+    let now_ms = controls.now().timestamp_millis();
+
+    // 1. Upsert with unknown non-empty ID must return NotFound (never silently create).
+    let missing = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some("sched-does-not-exist".into()),
+            project_id: Some("proj-1".into()),
+            title: Some("Ghost".into()),
+            prompt: Some("Should not exist".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                    v1::IntervalTrigger { every_ms: 60_000 },
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&missing), v1::ReceiptPhase::Rejected);
+    assert_eq!(
+        missing.issue.as_ref().and_then(|i| i.code),
+        Some(v1::IssueCode::NotFound as i32)
+    );
+    assert!(
+        !store
+            .snapshot()
+            .scheduled_tasks
+            .contains_key("sched-does-not-exist")
+    );
+
+    // 2. Past Once timestamp rejected on create even when enabled=false.
+    let past_once = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Past once".into()),
+            prompt: Some("Too late".into()),
+            enabled: Some(false),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Once(v1::OnceTrigger {
+                    run_at_ms: now_ms - 1_000,
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&past_once), v1::ReceiptPhase::Rejected);
+    assert_eq!(
+        past_once.issue.as_ref().and_then(|i| i.code),
+        Some(v1::IssueCode::InvalidArgument as i32)
+    );
+
+    // 3. Enabled recurring task: run_scheduled_task_now preserves future next_run_at_ms, and rejects once exhausted.
+    let recurring_id = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Recurring".into()),
+            prompt: Some("Ping".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                    v1::IntervalTrigger { every_ms: 600_000 },
+                )),
+            }),
+            enabled: Some(true),
+            max_iterations: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let rid = recurring_id.clone();
+    let s = until(&store, move |s| s.scheduled_tasks.contains_key(&rid)).await;
+    let original_next = s.scheduled_tasks[&recurring_id].next_run_at_ms.unwrap();
+    assert!(original_next > now_ms);
+
+    // Advance clock slightly (still before original_next), then run_now: original_next must be preserved!
+    inject(&controls, ScenarioInput::AdvanceClock { seconds: 30 }).await;
+    let run1 = store.run_scheduled_task_now(&recurring_id).await.unwrap();
+    assert_eq!(phase(&run1), v1::ReceiptPhase::Completed);
+    let rid = recurring_id.clone();
+    let s = until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&rid)
+            .is_some_and(|t| t.run_count == 1)
+    })
+    .await;
+    assert_eq!(
+        s.scheduled_tasks[&recurring_id].next_run_at_ms,
+        Some(original_next),
+        "manual run_now must preserve existing future next_run_at_ms"
+    );
+
+    // Second run exhausts max_iterations=2.
+    let run2 = store.run_scheduled_task_now(&recurring_id).await.unwrap();
+    assert_eq!(phase(&run2), v1::ReceiptPhase::Completed);
+    let rid = recurring_id.clone();
+    until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&rid)
+            .is_some_and(|t| t.run_count == 2 && !t.enabled)
+    })
+    .await;
+
+    // Third run_now on exhausted max_iterations task must be rejected.
+    let run3 = store.run_scheduled_task_now(&recurring_id).await.unwrap();
+    assert_eq!(phase(&run3), v1::ReceiptPhase::Rejected);
+    assert_eq!(
+        run3.issue.as_ref().and_then(|i| i.code),
+        Some(v1::IssueCode::InvalidArgument as i32)
+    );
+
+    // Re-enabling without raising max_iterations must be rejected.
+    let bad_reenable = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(recurring_id.clone()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&bad_reenable), v1::ReceiptPhase::Rejected);
+
+    // Raising max_iterations allows re-enabling.
+    let good_reenable = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(recurring_id.clone()),
+            enabled: Some(true),
+            max_iterations: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&good_reenable), v1::ReceiptPhase::Completed);
+
+    // 4. Exhausted Once task rejects second run_now and re-enable without a replacement trigger.
+    let future_ms = controls.now().timestamp_millis() + 3_600_000;
+    let once_id = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("One-shot".into()),
+            prompt: Some("Once".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Once(v1::OnceTrigger {
+                    run_at_ms: future_ms,
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let oid = once_id.clone();
+    until(&store, move |s| s.scheduled_tasks.contains_key(&oid)).await;
+
+    let once_run1 = store.run_scheduled_task_now(&once_id).await.unwrap();
+    assert_eq!(phase(&once_run1), v1::ReceiptPhase::Completed);
+    let oid = once_id.clone();
+    until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&oid)
+            .is_some_and(|t| t.run_count == 1 && !t.enabled)
+    })
+    .await;
+
+    let once_run2 = store.run_scheduled_task_now(&once_id).await.unwrap();
+    assert_eq!(phase(&once_run2), v1::ReceiptPhase::Rejected);
+    assert_eq!(
+        once_run2.issue.as_ref().and_then(|i| i.code),
+        Some(v1::IssueCode::InvalidArgument as i32)
+    );
+
+    let once_bad_reenable = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(once_id.clone()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&once_bad_reenable), v1::ReceiptPhase::Rejected);
+
+    let once_past_rearm = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(once_id.clone()),
+            enabled: Some(true),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Once(v1::OnceTrigger {
+                    run_at_ms: controls.now().timestamp_millis() - 1_000,
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&once_past_rearm), v1::ReceiptPhase::Rejected);
+
+    let rearmed_run_at = future_ms + 3_600_000;
+    let once_good_reenable = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            scheduled_task_id: Some(once_id.clone()),
+            enabled: Some(true),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Once(v1::OnceTrigger {
+                    run_at_ms: rearmed_run_at,
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&once_good_reenable), v1::ReceiptPhase::Completed);
+    let oid = once_id.clone();
+    let s = until(&store, move |s| {
+        s.scheduled_tasks.get(&oid).is_some_and(|t| {
+            t.enabled && t.run_count == 0 && t.next_run_at_ms == Some(rearmed_run_at)
+        })
+    })
+    .await;
+    assert_eq!(s.scheduled_tasks[&once_id].run_count, 0);
+    assert_eq!(
+        s.scheduled_tasks[&once_id].next_run_at_ms,
+        Some(rearmed_run_at)
+    );
+
+    // Rearmed Once task can be executed again and then returns to exhausted state.
+    let once_rearmed_run = store.run_scheduled_task_now(&once_id).await.unwrap();
+    assert_eq!(phase(&once_rearmed_run), v1::ReceiptPhase::Completed);
+    let oid = once_id.clone();
+    until(&store, move |s| {
+        s.scheduled_tasks
+            .get(&oid)
+            .is_some_and(|t| t.run_count == 1 && !t.enabled && t.next_run_at_ms.is_none())
+    })
+    .await;
+
+    // 5. FixedTime and Cron triggers compute real strictly-future UTC deadlines (not flat +1h).
+    use chrono::{DateTime, Datelike, Timelike, Utc};
+    let check_now_ms = controls.now().timestamp_millis();
+    let fixed_id = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Fixed UTC".into()),
+            prompt: Some("Daily standup".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::FixedTime(
+                    v1::FixedTimeTrigger {
+                        time_of_day: "09:30".into(),
+                        weekdays: vec![5, 1, 3, 1],
+                        timezone: "UTC".into(),
+                    },
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let fid = fixed_id.clone();
+    let s = until(&store, move |s| s.scheduled_tasks.contains_key(&fid)).await;
+    let fixed_task = &s.scheduled_tasks[&fixed_id];
+    let fixed_next_ms = fixed_task
+        .next_run_at_ms
+        .expect("fixed_time next_run_at_ms");
+    assert!(fixed_next_ms > check_now_ms);
+    let fixed_dt = DateTime::<Utc>::from_timestamp_millis(fixed_next_ms).unwrap();
+    assert_eq!(
+        (fixed_dt.hour(), fixed_dt.minute(), fixed_dt.second()),
+        (9, 30, 0)
+    );
+    assert!(matches!(
+        fixed_dt.weekday().num_days_from_sunday(),
+        1 | 3 | 5
+    ));
+    assert_eq!(
+        fixed_task
+            .trigger
+            .as_ref()
+            .and_then(|t| match t.kind.as_ref() {
+                Some(v1::scheduled_task_trigger::Kind::FixedTime(ft)) =>
+                    Some(ft.weekdays.as_slice()),
+                _ => None,
+            }),
+        Some(&[1, 3, 5][..])
+    );
+
+    let bad_fixed = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Bad Fixed".into()),
+            prompt: Some("Invalid time".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::FixedTime(
+                    v1::FixedTimeTrigger {
+                        time_of_day: "25:99".into(),
+                        weekdays: vec![1],
+                        timezone: "UTC".into(),
+                    },
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&bad_fixed), v1::ReceiptPhase::Rejected);
+
+    let cron_id = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Cron UTC".into()),
+            prompt: Some("Weekday afternoon".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Cron(v1::CronTrigger {
+                    expression: "15 14 * * 1-5".into(),
+                    timezone: "UTC".into(),
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let cid = cron_id.clone();
+    let s = until(&store, move |s| s.scheduled_tasks.contains_key(&cid)).await;
+    let cron_next_ms = s.scheduled_tasks[&cron_id]
+        .next_run_at_ms
+        .expect("cron next_run_at_ms");
+    assert!(cron_next_ms > check_now_ms);
+    let cron_dt = DateTime::<Utc>::from_timestamp_millis(cron_next_ms).unwrap();
+    assert_eq!(
+        (cron_dt.hour(), cron_dt.minute(), cron_dt.second()),
+        (14, 15, 0)
+    );
+    assert!((1..=5).contains(&cron_dt.weekday().num_days_from_sunday()));
+
+    let unreachable_cron = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Feb 31".into()),
+            prompt: Some("Never".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Cron(v1::CronTrigger {
+                    expression: "0 0 31 2 *".into(),
+                    timezone: "UTC".into(),
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&unreachable_cron), v1::ReceiptPhase::Rejected);
+
+    store.close();
+}
+
+#[tokio::test]
+async fn scheduled_tasks_shadow_iana_timezone_parity() {
+    use akort_client::ScenarioInput;
+    use chrono::{TimeZone, Utc};
+
+    let (_client, controls, store) = started().await;
+    // Advance virtual clock to June (EDT = UTC-4) before 09:30 America/New_York (13:30Z).
+    let june_base = Utc
+        .with_ymd_and_hms(2027, 6, 15, 10, 0, 0)
+        .single()
+        .unwrap();
+    let delta_secs = june_base
+        .signed_duration_since(controls.now())
+        .num_seconds();
+    controls
+        .inject(ScenarioInput::AdvanceClock {
+            seconds: delta_secs,
+        })
+        .await
+        .unwrap();
+    let expected_ms = Utc
+        .with_ymd_and_hms(2027, 6, 15, 13, 30, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+
+    let fixed_id = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Fixed NY June".into()),
+            prompt: Some("Morning check".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::FixedTime(
+                    v1::FixedTimeTrigger {
+                        time_of_day: "09:30".into(),
+                        weekdays: vec![],
+                        timezone: "America/New_York".into(),
+                    },
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let fid = fixed_id.clone();
+    let s = until(&store, move |s| s.scheduled_tasks.contains_key(&fid)).await;
+    assert_eq!(
+        s.scheduled_tasks[&fixed_id].next_run_at_ms,
+        Some(expected_ms)
+    );
+
+    let cron_id = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Cron NY June".into()),
+            prompt: Some("Morning cron".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Cron(v1::CronTrigger {
+                    expression: "30 9 * * *".into(),
+                    timezone: "America/New_York".into(),
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .id;
+    let cid = cron_id.clone();
+    let s = until(&store, move |s| s.scheduled_tasks.contains_key(&cid)).await;
+    assert_eq!(
+        s.scheduled_tasks[&cron_id].next_run_at_ms,
+        Some(expected_ms)
+    );
+
+    let bad_fixed_tz = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Bad Fixed TZ".into()),
+            prompt: Some("Invalid timezone".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::FixedTime(
+                    v1::FixedTimeTrigger {
+                        time_of_day: "09:30".into(),
+                        weekdays: vec![],
+                        timezone: "Mars/Olympus".into(),
+                    },
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&bad_fixed_tz), v1::ReceiptPhase::Rejected);
+
+    let bad_cron_tz = store
+        .upsert_scheduled_task(v1::UpsertScheduledTaskRequest {
+            project_id: Some("proj-1".into()),
+            title: Some("Bad Cron TZ".into()),
+            prompt: Some("Invalid timezone".into()),
+            trigger: Some(v1::ScheduledTaskTrigger {
+                kind: Some(v1::scheduled_task_trigger::Kind::Cron(v1::CronTrigger {
+                    expression: "30 9 * * *".into(),
+                    timezone: "Mars/Olympus".into(),
+                })),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&bad_cron_tz), v1::ReceiptPhase::Rejected);
+
+    store.close();
 }

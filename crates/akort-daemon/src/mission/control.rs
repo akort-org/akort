@@ -20,7 +20,8 @@ use crate::clock::ts;
 use crate::error::{
     Rejection, conflict_with, gate_blocked, invalid, issue, not_found, revision_conflict,
 };
-use crate::plan_engine::review_gates::lane_pr;
+use crate::plan_engine::pr_order::PrUnknown;
+use crate::plan_engine::review_gates::{bound_pr, current_pr_unknown};
 use crate::state::{DaemonState, ScopedMode, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -99,7 +100,7 @@ fn kind_matches(expected: &str, actual: &str) -> bool {
 }
 
 /// Binds evidence to `(check_id, lane_id, head_sha, expected_kind)`.
-fn bind_evidence(
+pub(crate) fn bind_evidence(
     tx: &Tx,
     check: &v1::StageCheck,
     stage: &v1::Stage,
@@ -138,7 +139,8 @@ fn bind_evidence(
     {
         return Err(issue(IssueCode::StaleTurn));
     }
-    let head = lane_pr(tx.state(), lane_id)
+    let head = bound_pr(tx.state(), lane_id)
+        .map_err(|PrUnknown| current_pr_unknown(tx, lane_id))?
         .map_or(attestation.head_sha.as_str(), |pr| pr.head_sha.as_str());
     if head != attestation.head_sha {
         return Err(issue(IssueCode::StaleTurn));
@@ -490,6 +492,17 @@ pub fn effective_runtime_mode(state: &DaemonState, agent_id: &str) -> Option<Run
         .map(|raw| RuntimeMode::try_from(raw).unwrap_or(RuntimeMode::ApprovalRequired))
 }
 
+/// Mission-scope `InteractionMode` persisted at `CreateMission` for `agent_id`'s mission.
+pub fn mission_interaction_mode(
+    state: &DaemonState,
+    agent_id: &str,
+) -> Option<v1::InteractionMode> {
+    canonical_agent_mission(state, agent_id)
+        .and_then(|mission_id| state.internal.missions.get(mission_id))
+        .and_then(|mission| mission.interaction_mode)
+        .and_then(|raw| v1::InteractionMode::try_from(raw).ok())
+}
+
 fn owns_stage(state: &DaemonState, agent_id: &str, stage: &v1::Stage) -> bool {
     let Some(owner) = stage.owner.as_ref() else {
         return false;
@@ -504,7 +517,7 @@ fn owns_stage(state: &DaemonState, agent_id: &str, stage: &v1::Stage) -> bool {
 }
 
 /// The one stage-selection rule: the `Agent.stage_ref` stage tree when it resolves, else stages the agent owns.
-fn applicable_stages(state: &DaemonState, agent_id: &str) -> BTreeSet<String> {
+pub fn applicable_stages(state: &DaemonState, agent_id: &str) -> BTreeSet<String> {
     let stages = state.rows::<v1::Stage>();
     let root = state
         .get::<v1::Agent>(agent_id)

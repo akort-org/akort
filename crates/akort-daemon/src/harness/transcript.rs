@@ -1,6 +1,5 @@
 //! Streamed agent output as canonical transcript rows: text segments rewritten in place up to [`SEGMENT_BYTES`], one `ToolSummary` per call.
 
-use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use akort_proto::v1;
@@ -12,6 +11,7 @@ use crate::clock::ts;
 use crate::error::Rejection;
 use crate::mcp::advisories::{CommandSample, UsageSample};
 use crate::storage::Tx;
+use crate::transcript::unreadable;
 
 /// A text segment row is rewritten in place until it holds this many bytes.
 pub const SEGMENT_BYTES: usize = 8 * 1024;
@@ -61,66 +61,9 @@ pub struct RowWrites {
     pub tools: usize,
 }
 
-/// Highest ordinal of every thread a tick writes to, from one O(R) pass per tick.
-#[derive(Default)]
-pub struct Ordinals(HashMap<String, u64>);
-
-impl Ordinals {
-    /// Scans the transcript once for the threads of `agents`.
-    pub fn scan<'a>(tx: &Tx, agents: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut max: HashMap<String, u64> = agents
-            .into_iter()
-            .filter_map(|agent| tx.get::<v1::Agent>(agent))
-            .map(|agent| (agent.thread_id.clone(), 0))
-            .collect();
-        if !max.is_empty() {
-            for item in tx.rows::<v1::TranscriptItem>().values() {
-                if let Some(ordinal) = max.get_mut(&item.thread_id) {
-                    *ordinal = (*ordinal).max(item.ordinal);
-                }
-            }
-        }
-        Self(max)
-    }
-
-    fn max(&mut self, tx: &Tx, thread_id: &str) -> &mut u64 {
-        self.0.entry(thread_id.to_owned()).or_insert_with(|| {
-            tx.rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == thread_id)
-                .map(|item| item.ordinal)
-                .max()
-                .unwrap_or(0)
-        })
-    }
-
-    fn next(&mut self, tx: &Tx, thread_id: &str) -> u64 {
-        let max = self.max(tx, thread_id);
-        *max += 1;
-        *max
-    }
-}
-
-/// Highest numeric suffix among persisted `transcript-{intent_key}-<n>` rows, or `0` when none exist.
-pub fn max_persisted_row(items: &BTreeMap<String, v1::TranscriptItem>, intent_key: &str) -> u64 {
-    let prefix = format!("transcript-{intent_key}-");
-    items
-        .range(prefix.clone()..)
-        .take_while(|(id, _)| id.starts_with(&prefix))
-        .filter_map(|(id, _)| {
-            let suffix = id.strip_prefix(&prefix)?;
-            (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| suffix.parse::<u64>().ok())
-                .flatten()
-        })
-        .max()
-        .unwrap_or(0)
-}
-
 /// Writes `rows` for `agent_id`'s attempt, one put per touched segment and per tool call; returns the segment left open.
 pub fn write_in_tx(
     tx: &mut Tx,
-    ordinals: &mut Ordinals,
     agent_id: &str,
     attempt: &TurnAttempt,
     cursor: Cursor,
@@ -138,35 +81,43 @@ pub fn write_in_tx(
         ));
     };
     let mut made = if cursor.rows == 0 && cursor.open.is_none() {
-        max_persisted_row(tx.rows::<v1::TranscriptItem>(), &attempt.intent_key)
+        tx.transcripts()
+            .max_persisted_row(&attempt.intent_key)
+            .map_err(unreadable)?
     } else {
         cursor.rows
     };
     let latest = match (&cursor.open, rows.is_empty()) {
-        (Some(_), false) => *ordinals.max(tx, &agent.thread_id),
+        (Some(_), false) => tx
+            .transcripts()
+            .max_ordinal(&agent.thread_id)
+            .map_err(unreadable)?,
         _ => 0,
     };
     // An owner, system or other agent row after the open segment closes it, so later text keeps transcript order.
-    let mut current = cursor
-        .open
-        .filter(|open| open.ordinal == latest)
-        .and_then(|open| {
-            let item = tx.get::<v1::TranscriptItem>(&open.item_id)?.clone();
-            matches!(item.body, Some(v1::transcript_item::Body::Text(_))).then_some((item, false))
-        });
-    let new_row = |tx: &mut Tx, ordinals: &mut Ordinals, made: &mut u64, body| {
+    let open = match cursor.open.filter(|open| open.ordinal == latest) {
+        Some(open) => tx.transcripts().get(&open.item_id).map_err(unreadable)?,
+        None => None,
+    };
+    let mut current = open
+        .filter(|item| matches!(item.body, Some(v1::transcript_item::Body::Text(_))))
+        .map(|item| (item, false));
+    let new_row = |tx: &mut Tx, made: &mut u64, body| -> Result<_, Rejection> {
+        let newest = tx.transcripts().max_ordinal(&agent.thread_id);
+        let ordinal = newest.map_err(unreadable)? + 1;
         *made += 1;
         let id = format!("transcript-{}-{made}", attempt.intent_key);
-        v1::TranscriptItem {
+        Ok(v1::TranscriptItem {
             r#ref: Some(tx.make_ref("transcript", &id, 1)),
             thread_id: agent.thread_id.clone(),
             turn_id: attempt.turn_id.clone(),
             wave_id: agent.wave_id.clone().unwrap_or_default(),
-            ordinal: ordinals.next(tx, &agent.thread_id),
+            ordinal,
             occurred_at: Some(ts(tx.now)),
             body: Some(body),
             attachments: Vec::new(),
-        }
+            citations: Vec::new(),
+        })
     };
     for row in rows {
         match row {
@@ -178,7 +129,7 @@ pub fn write_in_tx(
                         .map_or(0, |(item, _)| SEGMENT_BYTES - text_len(item));
                     let take = rest.floor_char_boundary(room);
                     if take == 0 {
-                        flush(tx, &mut current, &mut writes);
+                        flush(tx, &mut current, &mut writes)?;
                         let body = v1::transcript_item::Body::Text(v1::TextSegment {
                             author_id: agent_id.to_owned(),
                             text: String::new(),
@@ -188,7 +139,7 @@ pub fn write_in_tx(
                             ),
                             author_label: Some(agent.title.clone()),
                         });
-                        current = Some((new_row(tx, ordinals, &mut made, body), true));
+                        current = Some((new_row(tx, &mut made, body)?, true));
                         continue;
                     }
                     if let Some((item, dirty)) = current.as_mut()
@@ -201,7 +152,7 @@ pub fn write_in_tx(
                 }
             }
             Output::Tool { key, summary } => {
-                flush(tx, &mut current, &mut writes);
+                flush(tx, &mut current, &mut writes)?;
                 current = None;
                 let body = v1::transcript_item::Body::Tool(v1::ToolSummary {
                     tool_key: key.clone(),
@@ -209,13 +160,13 @@ pub fn write_in_tx(
                     outcome: Some(v1::ToolOutcome::Pending as i32),
                     detail_ref: None,
                 });
-                let item = new_row(tx, ordinals, &mut made, body);
+                let item = new_row(tx, &mut made, body)?;
                 tx.put(item);
                 writes.tools += 1;
             }
         }
     }
-    flush(tx, &mut current, &mut writes);
+    flush(tx, &mut current, &mut writes)?;
     let open = current
         .map(|(item, _)| OpenSegment {
             item_id: crate::state::ref_id(&item.r#ref),
@@ -234,17 +185,20 @@ fn text_len(item: &v1::TranscriptItem) -> usize {
 }
 
 /// Puts a dirty segment once; an existing row is rewritten at the next revision.
-fn flush(tx: &mut Tx, current: &mut Option<(v1::TranscriptItem, bool)>, writes: &mut RowWrites) {
+fn flush(
+    tx: &mut Tx,
+    current: &mut Option<(v1::TranscriptItem, bool)>,
+    writes: &mut RowWrites,
+) -> Result<(), Rejection> {
     let Some((item, dirty)) = current.as_mut() else {
-        return;
+        return Ok(());
     };
     if !*dirty {
-        return;
+        return Ok(());
     }
     let mut row = item.clone();
-    if tx
-        .get::<v1::TranscriptItem>(&crate::state::ref_id(&row.r#ref))
-        .is_some()
+    let written = tx.transcripts().contains(&crate::state::ref_id(&row.r#ref));
+    if written.map_err(unreadable)?
         && let Some(r) = row.r#ref.as_mut()
     {
         r.revision += 1;
@@ -253,6 +207,7 @@ fn flush(tx: &mut Tx, current: &mut Option<(v1::TranscriptItem, bool)>, writes: 
     *dirty = false;
     tx.put(row);
     writes.segments += 1;
+    Ok(())
 }
 
 /// Feeds an accepted attempt's streamed text and tool calls into the [`TurnLedger`]'s bounded writer.
@@ -330,23 +285,5 @@ mod tests {
             (key.len(), summary.len()),
             (TOOL_KEY_BYTES, TOOL_SUMMARY_BYTES)
         );
-    }
-
-    #[test]
-    fn max_persisted_row_picks_highest_numeric_suffix_for_exact_intent() {
-        let mut items = BTreeMap::new();
-        for id in [
-            "transcript-k1-1",
-            "transcript-k1-2",
-            "transcript-k1-10",
-            "transcript-k1-extra-99",
-            "transcript-k1-notnum",
-            "transcript-k2-50",
-        ] {
-            items.insert(id.to_owned(), v1::TranscriptItem::default());
-        }
-        assert_eq!(max_persisted_row(&items, "k1"), 10);
-        assert_eq!(max_persisted_row(&items, "k2"), 50);
-        assert_eq!(max_persisted_row(&items, "missing"), 0);
     }
 }

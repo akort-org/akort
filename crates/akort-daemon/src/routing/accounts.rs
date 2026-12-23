@@ -32,6 +32,10 @@ use crate::storage::validate_account_home;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 
+mod named_login;
+use named_login::{NamedHome, NamedLogin, login_pending};
+pub(crate) use named_login::{accounts_root, admit_named_login};
+
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";
 pub const MOVE_REASON: &str = "account_source_move";
@@ -399,7 +403,7 @@ fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
 }
 
 /// Windows paths name the same file whatever their letter case, so path checks there ignore it.
-const CASE_INSENSITIVE_PATHS: bool = cfg!(windows);
+pub(super) const CASE_INSENSITIVE_PATHS: bool = cfg!(windows);
 
 /// Whether two path components name the same entry; with `case_insensitive`, `C:`/`\\?\c:` and `UNC`/`\\?\UNC` prefixes
 /// match by drive or share, and names match ignoring case.
@@ -444,7 +448,7 @@ fn names_match(a: &OsStr, b: &OsStr) -> bool {
 }
 
 /// Whether one path equals or contains the other, compared component by component.
-fn paths_nest(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+pub(super) fn paths_nest(a: &Path, b: &Path, case_insensitive: bool) -> bool {
     strip_base_with_case(a, b, case_insensitive).is_some()
         || strip_base_with_case(b, a, case_insensitive).is_some()
 }
@@ -1019,8 +1023,20 @@ impl AccountPool {
     }
 
     fn remove_created_home(&self, home: &Path) {
-        if std::fs::remove_dir(home).is_ok() {
-            self.pins().remove(home);
+        match std::fs::remove_dir(home) {
+            Ok(()) => {
+                self.pins().remove(home);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.pins().remove(home);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    home = %home.display(),
+                    %error,
+                    "failed to remove newly created isolated home during rollback"
+                );
+            }
         }
     }
 
@@ -2496,7 +2512,13 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<AccountSource, A
     }))
 }
 
-fn single_component(field: &'static str, value: &str) -> Result<(), AccountError> {
+pub(crate) fn single_component(field: &'static str, value: &str) -> Result<(), AccountError> {
+    if value.contains(['/', '\\', '\0']) {
+        return Err(AccountError::Invalid {
+            field,
+            reason: "must be a single path component".into(),
+        });
+    }
     let mut components = Path::new(value).components();
     match (components.next(), components.next()) {
         (Some(Component::Normal(part)), None) if part == value => Ok(()),
@@ -2787,6 +2809,7 @@ enum Admitted {
         label: String,
         enabled: bool,
         reads: ProxyReads,
+        staged_credentials: Option<super::local_import::StagedCredentials>,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
     },
@@ -2819,17 +2842,50 @@ async fn admit_add(
     request: &v1::AddAccountSourceRequest,
 ) -> Result<Admitted, AccountError> {
     let source = wire_source(request.source.as_ref())?;
-    let account = new_account_from_wire(source, true)?;
+    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
+    let account = new_account_from_wire_with_pool(source, true, Some(&pool))?;
     validate_label(&source.label)?;
     let admission = account_admission_locks().lock(&account.account_id).await;
     let (checked, enabled) = (account.clone(), source.enabled);
     writer_read(daemon, move |sql| ensure_insertable(sql, &checked, enabled)).await?;
-    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
     if pool.wants_new_local_home(&account) {
         pool.check_new_local_home(&account)?;
     } else {
         pool.checked_binding(&account)?;
     }
+    let staged_credentials = match request
+        .import_source_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    {
+        Some(src) => {
+            if !matches!(account.binding, Binding::Local { .. }) {
+                return Err(AccountError::Invalid {
+                    field: "import_source_path",
+                    reason: "only supported for Local account sources".into(),
+                });
+            }
+            let state_dir = pool.state_dir.clone();
+            let provider = account.provider.clone();
+            let source_home = PathBuf::from(src);
+            let owner_uid = pool.owner_uid;
+            let staged = tokio::task::spawn_blocking(move || {
+                super::local_import::stage_detected_credentials(
+                    &state_dir,
+                    &provider,
+                    &source_home,
+                    owner_uid,
+                )
+            })
+            .await
+            .map_err(|error| AccountError::Invalid {
+                field: "import_source_path",
+                reason: format!("credential staging failed: {error}"),
+            })??;
+            Some(staged)
+        }
+        None => None,
+    };
     let reads = match source.enabled {
         true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
         false => ProxyReads::new(),
@@ -2840,6 +2896,7 @@ async fn admit_add(
         label: source.label.clone(),
         enabled: source.enabled,
         reads,
+        staged_credentials,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
     })
@@ -2856,12 +2913,16 @@ pub(crate) fn add_account_source(
         label,
         enabled,
         reads,
+        staged_credentials,
         state_dir,
         _admission,
     } = admitted.admitted()?
     else {
         return Err(crate::error::invalid());
     };
+    if login_pending(&pool.state_dir, &account.account_id) {
+        return Err(named_login::sign_in_running(&account.account_id));
+    }
     if tx
         .get::<v1::Account>(&account.account_id)
         .is_some_and(|existing| existing.harness_key != harness_for_provider(&account.provider))
@@ -2873,6 +2934,7 @@ pub(crate) fn add_account_source(
     }
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let mut created_home = None;
+    let mut written_files = Vec::new();
     let row = atomic(sql, || {
         if pool.wants_new_local_home(&account) {
             ensure_insertable(sql, &account, enabled)?;
@@ -2883,12 +2945,33 @@ pub(crate) fn add_account_source(
         if !label.is_empty() {
             write_label(sql, &account.account_id, &label, false, now_ms)?;
         }
-        load(sql, &account.account_id)
+        let row = load(sql, &account.account_id)?;
+        if let (Some(staged), Binding::Local { home_path }) = (&staged_credentials, &row.binding) {
+            super::local_import::write_staged_credentials(
+                &pool.state_dir,
+                home_path,
+                pool.owner_uid,
+                staged,
+                &mut written_files,
+            )?;
+        }
+        Ok(row)
     });
-    if let (Err(_), Some(home)) = (&row, &created_home) {
-        pool.remove_created_home(home);
+    if row.is_err() {
+        super::local_import::cleanup_written_files(&written_files);
+        if let Some(home) = &created_home {
+            pool.remove_created_home(home);
+        }
     }
     let row = row.map_err(rejection)?;
+    if !written_files.is_empty() || created_home.is_some() {
+        tx.on_rollback(move || {
+            super::local_import::cleanup_written_files(&written_files);
+            if let Some(home) = &created_home {
+                pool.remove_created_home(home);
+            }
+        });
+    }
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
@@ -3164,6 +3247,7 @@ pub fn list_account_sources(
         }),
         rows: out,
         at: None,
+        accounts_root: None,
     })
 }
 
@@ -3233,6 +3317,14 @@ fn new_account_from_wire(
     source: &v1::AccountSource,
     mint_id: bool,
 ) -> Result<NewAccount, AccountError> {
+    new_account_from_wire_with_pool(source, mint_id, None)
+}
+
+fn new_account_from_wire_with_pool(
+    source: &v1::AccountSource,
+    mint_id: bool,
+    pool: Option<&AccountPool>,
+) -> Result<NewAccount, AccountError> {
     let id = source.r#ref.as_ref().map_or("", |r| r.id.as_str());
     let account_id = match (id.is_empty(), mint_id) {
         (false, _) => id.to_owned(),
@@ -3253,13 +3345,20 @@ fn new_account_from_wire(
         .and_then(|kind| v1::AccountSourceKind::try_from(kind).ok())
         .ok_or_else(|| missing("kind"))?;
     let binding = match kind {
-        v1::AccountSourceKind::Local => Binding::Local {
-            home_path: source
-                .home_path
-                .as_deref()
-                .map(PathBuf::from)
-                .ok_or_else(|| missing("home_path"))?,
-        },
+        v1::AccountSourceKind::Local => {
+            let home_path = match source.home_path.as_deref().filter(|home| !home.is_empty()) {
+                Some(explicit) => PathBuf::from(explicit),
+                None => match pool {
+                    Some(pool) => {
+                        single_component("harness_key", &source.harness_key)?;
+                        single_component("account_id", &account_id)?;
+                        pool.local_home(&source.harness_key, &account_id)
+                    }
+                    None => return Err(missing("home_path")),
+                },
+            };
+            Binding::Local { home_path }
+        }
         v1::AccountSourceKind::Cliproxy => Binding::Cliproxy {
             base_url: source.base_url.clone().ok_or_else(|| missing("base_url"))?,
             secret_ref: source
@@ -3951,12 +4050,14 @@ struct LoginTarget {
     database: PathBuf,
     source_id: String,
     provider: String,
+    named: Option<NamedLogin>,
 }
 
 struct PreparedLogin {
     provider: String,
     home: PathBuf,
     command: LocalLoginCommand,
+    named: Option<NamedHome>,
 }
 
 /// P1-6: once a `LaunchLocalAccountLogin` commits, runs the provider's official login CLI in an isolated home.
@@ -3967,11 +4068,16 @@ pub(crate) fn local_login_settled(
 ) -> Option<crate::daemon::SettledHook> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;
     let dir_key = cache_dir_key(daemon.state_dir());
+    let named = match request.account_name.as_deref() {
+        Some(name) => Some(NamedLogin::new(daemon, &request.provider_key, name)?),
+        None => None,
+    };
     let target = LoginTarget {
         state_dir: daemon.state_dir().to_path_buf(),
         database: daemon.database_path().to_path_buf(),
         source_id: request.source_id.clone(),
         provider: request.provider_key.clone(),
+        named,
     };
     Some(Box::new(move |receipt| {
         if !matches!(
@@ -3984,9 +4090,10 @@ pub(crate) fn local_login_settled(
             return;
         };
         let status = LocalLoginStatus {
-            source_id: match target.source_id.is_empty() {
-                true => session_id.clone(),
-                false => target.source_id.clone(),
+            source_id: match (&target.named, target.source_id.is_empty()) {
+                (Some(named), _) => named.account_id().to_owned(),
+                (None, true) => session_id.clone(),
+                (None, false) => target.source_id.clone(),
             },
             session_id,
             provider: target.provider.clone(),
@@ -4020,13 +4127,17 @@ async fn run_local_login(dir_key: PathBuf, target: LoginTarget, mut status: Loca
     status.provider = prepared.provider;
     status.isolated_home = prepared.home;
     update_login(&dir_key, status.clone());
-    status.outcome = spawn_login(
+    let outcome = spawn_login(
         &prepared.command,
         &status.provider,
         &status.isolated_home,
         timeout,
     )
     .await;
+    status.outcome = match prepared.named {
+        Some(named) => named.settle(outcome).await,
+        None => outcome,
+    };
     update_login(&dir_key, status);
 }
 
@@ -4058,9 +4169,14 @@ fn prepare_login(
         relogin.is_none(),
     )
     .map_err(|_| refused("account pool unavailable"))?;
-    let home = match &relogin {
-        Some((row, sql)) => relogin_home(&pool, sql, row)?,
-        None => {
+    let mut named = None;
+    let home = match (&relogin, &target.named) {
+        (Some((row, sql)), _) => relogin_home(&pool, sql, row)?,
+        (None, Some(login)) => named
+            .insert(login.prepare_home(pool, &target.database, &provider)?)
+            .path()
+            .to_path_buf(),
+        (None, None) => {
             let home = pool
                 .prepare_local_home(&provider, session_id)
                 .map_err(|_| refused("isolated home unavailable"))?;
@@ -4076,7 +4192,16 @@ fn prepare_login(
         provider,
         home,
         command,
+        named,
     })
+}
+
+fn open_login_database(database: &Path) -> rusqlite::Result<Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let sql = Connection::open_with_flags(database, flags)?;
+    sql.busy_timeout(Duration::from_secs(5))?;
+    Ok(sql)
 }
 
 /// The relogin's Local source, read on its own read-only connection; a source under a pending move is refused.
@@ -4090,11 +4215,7 @@ fn relogin_source(
             reason: "relogin lookup failed",
         }
     };
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let sql = Connection::open_with_flags(database, flags).map_err(|e| lookup_failed(&e))?;
-    sql.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| lookup_failed(&e))?;
+    let sql = open_login_database(database).map_err(|e| lookup_failed(&e))?;
     let row = match get(&sql, source_id) {
         Ok(Some(row)) if matches!(row.binding, Binding::Local { .. }) => row,
         Err(error @ AccountError::Sql(_)) => return Err(lookup_failed(&error)),
@@ -5516,6 +5637,7 @@ mod tests {
             database: dir.0.join("state").join("accounts-test.sqlite"),
             source_id: source_id.into(),
             provider: provider.into(),
+            named: None,
         }
     }
 

@@ -1,5 +1,7 @@
 //! `StageBatch`: ordered chunks under one purpose, sealed in their own tables (never the state snapshot) once the digest matches.
 
+use std::collections::BTreeSet;
+
 use akort_proto::v1;
 use akort_proto::v1::{IssueCode, StagePurpose};
 use prost::Message;
@@ -285,7 +287,7 @@ fn sweep_staged(tx: &mut Tx, now_ms: i64) -> Result<u64, Rejection> {
     if idle_chunk_sets.is_empty() && expired_batches.is_empty() {
         return Ok(0);
     }
-    let live = live_staged_references(tx);
+    let live = live_staged_references(tx, idle_chunk_sets.iter().chain(&expired_batches))?;
     let mut removed = 0u64;
     let mut unbound = Vec::new();
     for batch_id in idle_chunk_sets.iter().filter(|id| !live.contains(*id)) {
@@ -328,25 +330,28 @@ fn batch_ids(tx: &Tx, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Stri
     rows.collect::<Result<_, _>>().map_err(storage)
 }
 
-/// Batch ids still reachable from projection state: queued message bodies and transcript continuations.
-fn live_staged_references(tx: &Tx) -> std::collections::BTreeSet<String> {
-    let queued = tx
-        .rows::<v1::QueueItem>()
-        .values()
-        .filter_map(|item| item.message_ref.as_ref());
-    let continued = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter_map(|item| match &item.body {
-            Some(v1::transcript_item::Body::Text(segment)) => segment.continuation_ref.as_ref(),
-            _ => None,
-        });
-    queued
-        .chain(continued)
-        .filter(|reference| reference.kind == STAGED_BATCH_KIND)
-        .map(|reference| reference.id.clone())
-        .collect()
+/// Which of `batch_ids` a queued message body or a transcript continuation still reaches.
+fn live_staged_references<'q>(
+    tx: &Tx,
+    batch_ids: impl Iterator<Item = &'q String>,
+) -> Result<BTreeSet<String>, Rejection> {
+    let batch_ids: BTreeSet<&str> = batch_ids.map(String::as_str).collect();
+    let mut live = tx
+        .transcripts()
+        .referenced_batches(&batch_ids)
+        .map_err(crate::transcript::unreadable)?;
+    live.extend(
+        tx.rows::<v1::QueueItem>()
+            .values()
+            .filter_map(|item| item.message_ref.as_ref())
+            .filter(|reference| reference.kind == STAGED_BATCH_KIND)
+            .map(|reference| reference.id.clone()),
+    );
+    Ok(live)
 }
+
+#[cfg(test)]
+mod gc_tests;
 
 #[cfg(test)]
 mod tests {

@@ -21,6 +21,8 @@ use base64::Engine;
 
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
 const SERVER_DRAIN: Duration = Duration::from_secs(5);
+/// Longer than one git child may run (60 s and 5 s to reap it), so a hung git still ends as a recorded refusal.
+const LANE_MOVE_DRAIN: Duration = Duration::from_secs(75);
 const BRIDGE_BINARY: &str = "akort-mcp-bridge";
 const MCP_HMAC_KEY_FILE: &str = "mcp.hmac.key";
 #[cfg(unix)]
@@ -769,6 +771,30 @@ async fn drain_boot_failure(
     turn_ledger.flush_durably().await;
     daemon.shutdown();
     let _ = mesh_sweep.await;
+}
+
+/// Joins the tasks that move worktrees or resolve moves; one that outlives `limit` is dropped, which kills its git child.
+async fn join_lane_movers<const N: usize>(
+    tasks: [(&'static str, tokio::task::JoinHandle<()>); N],
+    limit: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + limit;
+    for (name, mut task) in tasks {
+        match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(task = name, %error, "worker failed before shutdown"),
+            Err(_) => {
+                tracing::error!(
+                    task = name,
+                    ?limit,
+                    "worker did not stop in time; ending it and its git, the next boot resolves any journaled move"
+                );
+                task.abort();
+                // The lock may be released only once the task, and with it the git child, is gone.
+                let _ = task.await;
+            }
+        }
+    }
 }
 
 /// The `(dev, ino)` of a socket file this process created.
@@ -2194,6 +2220,13 @@ async fn run(
         let recovered_moves = akort_daemon::routing::accounts::recover_moves_async(&daemon)
             .await
             .map_err(|error| format!("account move recovery failed: {error}"))?;
+        let design_mcp =
+            akort_daemon::mcp::presets::register_builtin_akort_design_mcp(&daemon).await;
+        tracing::info!(
+            server_key = akort_daemon::mcp::presets::AKORT_DESIGN_SERVER_KEY,
+            outcome = ?design_mcp,
+            "built-in akort-design MCP preset registration"
+        );
         let adopted = mcp_gateway
             .pool()
             .reconcile_from_store(&daemon)
@@ -2303,6 +2336,8 @@ async fn run(
         daemon.clone(),
         verify_config.clone(),
     );
+    let reconcile_worker =
+        akort_daemon::plan_engine::pipelining::spawn_reconcile_worker(daemon.clone());
     let revocation_worker = akort_daemon::process::revocation::spawn_scoped_effects_worker(
         daemon.clone(),
         Arc::new(akort_daemon::process::ProcfsHost),
@@ -2341,6 +2376,12 @@ async fn run(
     let _activation_runtime =
         activate::install_activation_runtime(&args.state_dir, update_runtime.clone());
     let mut activation_dispatcher = daemon.spawn_activation_dispatcher(stop_rx.clone());
+    let scheduled_tasks_task =
+        tokio::spawn(akort_daemon::scheduled_tasks::run_scheduled_tasks_loop(
+            daemon.clone(),
+            daemon.schedule_notify(),
+            stop_rx.clone(),
+        ));
     if outbox_worker.is_none() {
         tracing::warn!("agent outbox worker already active; not starting the pool runner");
     }
@@ -2444,6 +2485,15 @@ async fn run(
         () = &mut serve => true,
         _ = stop_seen.wait_for(|v| *v) => false,
     };
+    stop_tx.send_if_modified(|stopped| {
+        if *stopped {
+            false
+        } else {
+            *stopped = true;
+            true
+        }
+    });
+    let _ = scheduled_tasks_task.await;
     let now = tokio::time::Instant::now();
     let drain = update_runtime
         .drain_grace()
@@ -2482,13 +2532,14 @@ async fn run(
         }
     }
     turn_ledger.flush_durably().await;
+    daemon.signal_shutdown();
+    let lane_movers = [
+        ("lane reconcile", reconcile_worker),
+        ("maintenance", maintenance_task),
+    ];
+    join_lane_movers(lane_movers, LANE_MOVE_DRAIN).await;
     daemon.shutdown();
-    let _ = tokio::join!(
-        verify_worker,
-        revocation_worker,
-        maintenance_task,
-        pr_sync_task
-    );
+    let _ = tokio::join!(verify_worker, revocation_worker, pr_sync_task);
     if let Some(auto_check) = auto_check_task {
         let _ = auto_check.await;
     }
@@ -4823,5 +4874,57 @@ mod tests {
         }
         wedged_task.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lane_mover_that_outlives_the_limit_is_gone_with_its_child() {
+        let root = temp_state_dir("lane-mover-limit");
+        std::fs::create_dir_all(&root).unwrap();
+        let (started, late) = (root.join("started"), root.join("late"));
+        let script = format!(
+            ": >'{}'; sleep 1; : >'{}'",
+            started.display(),
+            late.display()
+        );
+        let (dropped_tx, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let stuck = tokio::spawn(async move {
+            let _held = dropped_tx;
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", &script])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let _ = child.wait().await;
+        });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the child started");
+
+        let tasks = [("stuck", stuck), ("idle", tokio::spawn(async {}))];
+        join_lane_movers(tasks, Duration::from_millis(50)).await;
+        assert_eq!(
+            dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+            "the task is gone before the caller may release the lock"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!late.exists(), "its child must not write after that");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_lane_mover_that_stops_in_time_is_left_to_finish() {
+        let (done_tx, mut done) = tokio::sync::oneshot::channel();
+        let finishing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = done_tx.send(());
+        });
+        join_lane_movers([("finishing", finishing)], Duration::from_secs(20)).await;
+        assert_eq!(done.try_recv(), Ok(()));
     }
 }

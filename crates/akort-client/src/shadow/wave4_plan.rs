@@ -3,7 +3,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use super::world::{Row, World, bump, ref_id, ref_rev, ts};
+use super::world::{AgentRec, MissionRec, Row, World, bump, ref_id, ref_rev, ts};
 use super::{Committed, Ctx, Rejection, Shared, issue, revision_conflict};
 use crate::client::{ArtifactStream, MAX_UPLOAD_ARTIFACT_BYTES};
 use crate::v1::event::Change;
@@ -28,9 +28,13 @@ const MAX_WAIVER_REASON_BYTES: usize = 1024;
 const MANIFESTS: &str = "imports";
 const ITEMS: &str = "import_items";
 const PROJECTS: &str = "projects";
+const MISSIONS: &str = "missions";
+const AGENTS: &str = "agent";
+const MCP_SERVERS: &str = "mcp_servers";
 const THREADS: &str = "threads";
 const TRANSCRIPT: &str = "transcript";
 const REPO_BINDING_KIND: &str = "repo_binding";
+const DIR_BINDING_KIND: &str = "dir_binding";
 const IMPORT_THREAD_PREFIX: &str = "import-";
 const IMPORT_AUTHOR_PREFIX: &str = "import:v1:";
 
@@ -61,6 +65,11 @@ struct ScanItem {
     source_path: String,
     skipped: bool,
     turns: Vec<SessionTurn>,
+    item_kind: Option<String>,
+    title: Option<String>,
+    detail: Option<String>,
+    project_key: Option<String>,
+    message_count: Option<u32>,
 }
 
 const MAX_SESSION_TURNS: usize = 5_000;
@@ -107,6 +116,104 @@ fn is_denylisted_path(path: &str) -> bool {
         .any(|c| matches!(c, std::path::Component::Normal(name) if name.to_str().is_none_or(is_denylisted_name)))
 }
 
+struct ScanMetadata {
+    item_kind: Option<String>,
+    title: Option<String>,
+    detail: Option<String>,
+    project_key: Option<String>,
+    message_count: Option<u32>,
+}
+
+fn infer_scan_metadata(
+    source_path: &str,
+    turns: &[SessionTurn],
+    explicit_kind: Option<String>,
+    explicit_title: Option<String>,
+    explicit_detail: Option<String>,
+    explicit_project_key: Option<String>,
+    explicit_message_count: Option<u32>,
+) -> ScanMetadata {
+    if source_path.contains("#skipped:") {
+        return ScanMetadata {
+            item_kind: None,
+            title: explicit_title,
+            detail: explicit_detail,
+            project_key: explicit_project_key,
+            message_count: None,
+        };
+    }
+    let kind = explicit_kind.unwrap_or_else(|| {
+        if source_path.contains("#mcp:") || source_path.starts_with("mcp:") {
+            "mcp_server".to_owned()
+        } else if source_path.contains("#project:") || source_path.starts_with("project:") {
+            "project".to_owned()
+        } else if source_path.contains("#setting:")
+            || source_path.starts_with("preferences:")
+            || source_path.starts_with("preference:")
+        {
+            "preferences".to_owned()
+        } else {
+            "thread".to_owned()
+        }
+    });
+    let title = explicit_title.unwrap_or_else(|| {
+        if let Some((_, rest)) = source_path.rsplit_once("#mcp:") {
+            rest.to_owned()
+        } else if let Some(rest) = source_path.strip_prefix("mcp:") {
+            rest.to_owned()
+        } else if let Some((_, rest)) = source_path.rsplit_once("#project:") {
+            rest.to_owned()
+        } else if let Some(rest) = source_path.strip_prefix("project:") {
+            rest.to_owned()
+        } else if let Some((_, rest)) = source_path.rsplit_once("#thread:") {
+            rest.to_owned()
+        } else if let Some(rest) = source_path.strip_prefix("thread:") {
+            rest.to_owned()
+        } else if let Some((_, rest)) = source_path.rsplit_once('#') {
+            rest.to_owned()
+        } else {
+            Path::new(source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(source_path)
+                .to_owned()
+        }
+    });
+    let message_count = explicit_message_count.or_else(|| {
+        if kind == "thread" {
+            Some(turns.len() as u32)
+        } else {
+            None
+        }
+    });
+    let detail = explicit_detail.or_else(|| match kind.as_str() {
+        "thread" => Some(format!("{} messages", turns.len())),
+        "mcp_server" => Some("MCP server definition".to_owned()),
+        "project" => Some(
+            source_path
+                .split('#')
+                .next()
+                .unwrap_or(source_path)
+                .to_owned(),
+        ),
+        _ => None,
+    });
+    let project_key = explicit_project_key.or_else(|| {
+        if kind == "project" {
+            Some(title.clone())
+        } else {
+            None
+        }
+    });
+    ScanMetadata {
+        item_kind: Some(kind),
+        title: Some(title),
+        detail,
+        project_key,
+        message_count,
+    }
+}
+
 /// One structured seed entry: `{"source_path", "skipped"?, "turns"?: [{"assistant", "text"}]}`.
 fn structured_item(entry: &str) -> Option<ScanItem> {
     let value: serde_json::Value = serde_json::from_str(entry.trim()).ok()?;
@@ -131,14 +238,55 @@ fn structured_item(entry: &str) -> Option<ScanItem> {
                 .collect()
         })
         .unwrap_or_default();
+    let explicit_kind = value
+        .get("item_kind")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let explicit_title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let explicit_detail = value
+        .get("detail")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let explicit_project_key = value
+        .get("project_key")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let explicit_message_count = value
+        .get("message_count")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n as u32);
+    let ScanMetadata {
+        item_kind,
+        title,
+        detail,
+        project_key,
+        message_count,
+    } = infer_scan_metadata(
+        &source_path,
+        &turns,
+        explicit_kind,
+        explicit_title,
+        explicit_detail,
+        explicit_project_key,
+        explicit_message_count,
+    );
+    let non_turn_entity = matches!(item_kind.as_deref(), Some("project" | "mcp_server"));
     let skipped = value
         .get("skipped")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(turns.is_empty());
+        .unwrap_or(turns.is_empty() && !non_turn_entity);
     Some(ScanItem {
         source_path,
         skipped,
         turns,
+        item_kind,
+        title,
+        detail,
+        project_key,
+        message_count,
     })
 }
 
@@ -154,10 +302,23 @@ fn snapshot_items(path: &str, source: &ImportSource) -> Result<Vec<ScanItem>, Re
     } else if structured.iter().any(Option::is_some) {
         return Err(issue(v1::IssueCode::InvalidArgument));
     } else {
+        let turns = parse_session(&source.item_ids)?;
+        let ScanMetadata {
+            item_kind,
+            title,
+            detail,
+            project_key,
+            message_count,
+        } = infer_scan_metadata(path, &turns, None, None, None, None, None);
         vec![ScanItem {
             source_path: path.to_owned(),
             skipped: false,
-            turns: parse_session(&source.item_ids)?,
+            turns,
+            item_kind,
+            title,
+            detail,
+            project_key,
+            message_count,
         }]
     };
     let mut items = Vec::new();
@@ -182,6 +343,11 @@ fn snapshot_items(path: &str, source: &ImportSource) -> Result<Vec<ScanItem>, Re
                 source_path: bounded(&item.source_path, "#skipped:path_too_long"),
                 skipped: true,
                 turns: Vec::new(),
+                item_kind: None,
+                title: None,
+                detail: None,
+                project_key: None,
+                message_count: None,
             };
         }
         if !item.skipped {
@@ -211,6 +377,11 @@ fn snapshot_items(path: &str, source: &ImportSource) -> Result<Vec<ScanItem>, Re
                 source_path: bounded(path, &format!("#skipped:{reason}:{excess}")),
                 skipped: true,
                 turns: Vec::new(),
+                item_kind: None,
+                title: None,
+                detail: None,
+                project_key: None,
+                message_count: None,
             });
         }
     }
@@ -387,6 +558,7 @@ struct NodeDesign {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
     Repo,
+    Dir,
     Session,
     T3Code,
     ClaudeCode,
@@ -397,6 +569,7 @@ impl SourceKind {
     fn parse(kind: &str) -> Option<Self> {
         match kind {
             "repo" => Some(Self::Repo),
+            "dir" | "folder" => Some(Self::Dir),
             "session" => Some(Self::Session),
             "t3_code" | "umcode" | "t3" => Some(Self::T3Code),
             "claude_code" | "claude" => Some(Self::ClaudeCode),
@@ -408,6 +581,7 @@ impl SourceKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Repo => "repo",
+            Self::Dir => "dir",
             Self::Session => "session",
             Self::T3Code => "t3_code",
             Self::ClaudeCode => "claude_code",
@@ -643,7 +817,7 @@ impl PlanWave4State {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     akort_mesh::canon::sha256(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1318,7 +1492,9 @@ impl World {
 
     fn import_has_copy(&self, kind: SourceKind, path: &str) -> bool {
         match kind {
-            SourceKind::Repo => self.plan_w4.project_roots.values().any(|root| root == path),
+            SourceKind::Repo | SourceKind::Dir => {
+                self.plan_w4.project_roots.values().any(|root| root == path)
+            }
             SourceKind::Session => self.plan_w4.imports.values().any(|row| {
                 row.state == ImportState::Committed
                     && row.kind == SourceKind::Session
@@ -1343,33 +1519,49 @@ impl World {
             .collect()
     }
 
+    fn copied_item_paths_for_source(
+        &self,
+        kind: SourceKind,
+        source_root: &str,
+    ) -> BTreeSet<String> {
+        self.plan_w4
+            .imports
+            .values()
+            .filter(|row| {
+                row.state == ImportState::Committed && row.kind == kind && row.path == source_root
+            })
+            .flat_map(|row| row.items.iter())
+            .filter(|item| item.copy_ref.is_some())
+            .map(|item| item.source_path.clone())
+            .collect()
+    }
+
     fn save_import(&mut self, id: &str, row: ImportRow) -> Committed {
         let result = row.manifest.r#ref.clone().unwrap_or_default();
         self.plan_w4.imports.insert(id.to_owned(), row);
         Committed::completed(result)
     }
 
-    fn create_import_project(&mut self, path: &str) -> (v1::Ref, Vec<v1::Ref>) {
-        let id = self.next_id("project");
+    fn create_import_project(&mut self, path: &str, binding_kind: &str) -> (v1::Ref, Vec<v1::Ref>) {
+        let id = self.next_project_id();
         let name = std::path::Path::new(path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(path)
             .to_owned();
         let project_ref = self.r(PROJECTS, &id, 1);
-        self.projects.insert(
-            id.clone(),
-            v1::Project {
-                r#ref: Some(project_ref.clone()),
-                name,
-                workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
-                created_at: ts(self.now),
-            },
-        );
+        let project = v1::Project {
+            r#ref: Some(project_ref.clone()),
+            name,
+            workspace_ref: Some(self.r(binding_kind, path, 0)),
+            created_at: ts(self.now),
+            settings: None,
+        };
+        self.projects.insert(id.clone(), project.clone());
         self.plan_w4
             .project_roots
             .insert(id.clone(), path.to_owned());
-        self.emit(Change::Invalidated(self.r(PROJECTS, &id, 0)));
+        self.emit(Change::Project(project));
         (project_ref.clone(), vec![project_ref])
     }
 
@@ -1438,6 +1630,209 @@ impl World {
         (self.r(THREADS, &thread_id, 0), created)
     }
 
+    fn create_import_project_named(
+        &mut self,
+        name: &str,
+        path: &str,
+        keep_both: bool,
+    ) -> (v1::Ref, Option<v1::Ref>) {
+        if !keep_both {
+            if let Some((existing_id, _)) = self
+                .plan_w4
+                .project_roots
+                .iter()
+                .find(|(_, root)| root.as_str() == path)
+                && let Some(proj) = self.projects.get(existing_id)
+            {
+                let r = proj
+                    .r#ref
+                    .clone()
+                    .unwrap_or_else(|| self.r(PROJECTS, existing_id, 1));
+                return (r, None);
+            }
+            if let Some((existing_id, proj)) = self.projects.iter().find(|(_, p)| p.name == name) {
+                let r = proj
+                    .r#ref
+                    .clone()
+                    .unwrap_or_else(|| self.r(PROJECTS, existing_id, 1));
+                return (r, None);
+            }
+        }
+        let id = self.next_project_id();
+        let project_ref = self.r(PROJECTS, &id, 1);
+        let project = v1::Project {
+            r#ref: Some(project_ref.clone()),
+            name: name.to_owned(),
+            workspace_ref: Some(self.r(REPO_BINDING_KIND, path, 0)),
+            created_at: ts(self.now),
+            settings: None,
+        };
+        self.projects.insert(id.clone(), project.clone());
+        self.plan_w4
+            .project_roots
+            .insert(id.clone(), path.to_owned());
+        self.emit(Change::Project(project));
+        (project_ref.clone(), Some(project_ref))
+    }
+
+    fn create_import_mission(
+        &mut self,
+        import_id: &str,
+        project_id: &str,
+        title: &str,
+        turns: &[SessionTurn],
+    ) -> (v1::Ref, Vec<v1::Ref>) {
+        let mission_id = self.next_id("mission");
+        let root_id = self.next_id("agent");
+        let thread_id = format!("thread-{root_id}");
+        let turn_id = format!("turn-{root_id}-01");
+        let stages_ref = self.r("stage", &format!("stage-{mission_id}-build"), 1);
+        let mission = v1::Mission {
+            r#ref: Some(self.r("mission", &mission_id, 1)),
+            project_id: project_id.to_owned(),
+            root_id: root_id.clone(),
+            title: title.to_owned(),
+            stage_ref: Some(stages_ref.clone()),
+            pause_phase: Some(v1::PausePhase::Live as i32),
+            counts: Some(v1::AgentCounts {
+                waiting: 1,
+                ..Default::default()
+            }),
+            request_count: 0,
+            stale_since: None,
+            archived: false,
+            title_locked_by_user: false,
+            last_title_regeneration_at_ms: 0,
+            target_folders: Vec::new(),
+        };
+        self.missions.insert(
+            mission_id.clone(),
+            MissionRec {
+                mission: mission.clone(),
+                owner_epoch: 1,
+                execution_environment_id: self.env_id.clone(),
+                checkpoint: None,
+            },
+        );
+        let root_agent = v1::Agent {
+            r#ref: Some(self.r(AGENTS, &root_id, 1)),
+            parent_id: None,
+            thread_id: thread_id.clone(),
+            title: "Coordinator".to_owned(),
+            role_key: "coordinator".to_owned(),
+            state: Some(v1::AgentState::Waiting as i32),
+            overlay: None,
+            pin_ref: None,
+            stage_ref: Some(stages_ref),
+            child_count: 0,
+            wave_id: None,
+            execution_environment_id: self.env_id.clone(),
+        };
+        self.agents.insert(
+            root_id.clone(),
+            AgentRec {
+                agent: root_agent.clone(),
+                mission_id: mission_id.clone(),
+                depth: 0,
+                ordinal: 0,
+                current_turn: turn_id.clone(),
+                recovery_paused: false,
+                explicit_stop: false,
+                turn_generation: 1,
+                turn_settled: true,
+                context_generation: 0,
+            },
+        );
+        self.labels.insert(mission_id.clone(), title.to_owned());
+        self.emit(Change::Mission(mission));
+        self.emit(Change::Agent(root_agent));
+
+        let copy_ref = self.r(MISSIONS, &mission_id, 1);
+        let mut created = vec![copy_ref.clone(), self.r(AGENTS, &root_id, 1)];
+        let quoted = |value: &str| serde_json::Value::from(value).to_string();
+        let author_id = format!(
+            "{IMPORT_AUTHOR_PREFIX}{{\"import_id\":{},\"creator\":{},\"mission_id\":{},\"scrubbed\":{}}}",
+            quoted(import_id),
+            quoted(OWNER_PRINCIPAL),
+            quoted(&mission_id),
+            !turns.is_empty(),
+        );
+        for (index, turn) in turns.iter().enumerate() {
+            let (role, label) = if turn.assistant {
+                (
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerAgent,
+                    "Imported assistant",
+                )
+            } else {
+                (
+                    v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                    "Imported user",
+                )
+            };
+            let id = self.next_id(TRANSCRIPT);
+            let item_ref = self.r(TRANSCRIPT, &id, 1);
+            let item = v1::TranscriptItem {
+                r#ref: Some(item_ref.clone()),
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                ordinal: index as u64 + 1,
+                occurred_at: ts(self.now),
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: author_id.clone(),
+                    text: turn.text.clone(),
+                    continuation_ref: None,
+                    author_role: Some(role as i32),
+                    author_label: Some(label.to_owned()),
+                })),
+                ..Default::default()
+            };
+            self.transcript.insert(id, item.clone());
+            self.emit(Change::TranscriptItem(item));
+            created.push(item_ref);
+        }
+        (copy_ref, created)
+    }
+
+    fn create_import_mcp_server(
+        &mut self,
+        raw_key: &str,
+        label: &str,
+        keep_both: bool,
+    ) -> (v1::Ref, Option<v1::Ref>) {
+        let base_key = if raw_key.trim().is_empty() {
+            "mcp".to_owned()
+        } else {
+            raw_key.trim().to_owned()
+        };
+        let key = if self.mcp_servers.contains_key(&base_key) {
+            if !keep_both {
+                return (self.r(MCP_SERVERS, &base_key, 1), None);
+            }
+            format!("{base_key}-{}", self.next_id("mcp"))
+        } else {
+            base_key
+        };
+        let server_ref = self.r(MCP_SERVERS, &key, 1);
+        self.mcp_servers.insert(
+            key.clone(),
+            v1::McpServer {
+                r#ref: Some(server_ref.clone()),
+                server_key: key.clone(),
+                label: if label.trim().is_empty() {
+                    key.clone()
+                } else {
+                    label.to_owned()
+                },
+                transport_key: "stdio".to_owned(),
+                state: Some(v1::McpServerState::Disabled as i32),
+                tool_count: 0,
+                config_ref: Some(self.r("mcp_server_config", &key, 1)),
+            },
+        );
+        self.emit(Change::Invalidated(server_ref.clone()));
+        (server_ref.clone(), Some(server_ref))
+    }
+
     fn remove_import_copy(&mut self, row: &ImportRow, copy: &v1::Ref) -> Result<(), Rejection> {
         let gate = |count: u64| -> Rejection {
             Box::new(v1::Issue {
@@ -1448,30 +1843,49 @@ impl World {
             })
         };
         match row.kind {
-            SourceKind::Repo => {
+            SourceKind::Repo | SourceKind::Dir => {
+                let project_id = if copy.kind == MANIFESTS {
+                    row.created
+                        .iter()
+                        .find(|r| r.kind == PROJECTS)
+                        .map(|r| r.id.as_str())
+                        .unwrap_or(copy.id.as_str())
+                } else {
+                    copy.id.as_str()
+                };
                 let missions = self
                     .missions
                     .values()
-                    .filter(|m| m.mission.project_id == copy.id)
+                    .filter(|m| m.mission.project_id == project_id)
                     .count() as u64;
                 if missions > 0 {
                     return Err(gate(missions));
                 }
-                if self.plan_w4.project_roots.get(&copy.id) != Some(&row.path) {
+                if self.plan_w4.project_roots.get(project_id) != Some(&row.path) {
                     return Err(gate(1));
                 }
-                self.plan_w4.project_roots.remove(&copy.id);
-                self.projects.remove(&copy.id);
-                self.emit(Change::Deleted(self.r(PROJECTS, &copy.id, 0)));
+                self.plan_w4.project_roots.remove(project_id);
+                self.projects.remove(project_id);
+                self.emit(Change::Deleted(self.r(PROJECTS, project_id, 0)));
             }
-            SourceKind::Session
-            | SourceKind::T3Code
-            | SourceKind::ClaudeCode
-            | SourceKind::Codex => {
+            SourceKind::Session => {
+                let thread_id = if copy.kind == MANIFESTS {
+                    row.items
+                        .iter()
+                        .find_map(|item| {
+                            item.copy_ref
+                                .as_ref()
+                                .filter(|c| c.kind == THREADS)
+                                .map(|c| c.id.as_str())
+                        })
+                        .unwrap_or(copy.id.as_str())
+                } else {
+                    copy.id.as_str()
+                };
                 let present = self
                     .transcript
                     .values()
-                    .filter(|item| item.thread_id == copy.id)
+                    .filter(|item| item.thread_id == thread_id)
                     .count();
                 if present != row.created.len() {
                     return Err(gate(1));
@@ -1479,6 +1893,56 @@ impl World {
                 for created in &row.created {
                     self.transcript.remove(&created.id);
                     self.emit(Change::Deleted(self.r(TRANSCRIPT, &created.id, 0)));
+                }
+            }
+            SourceKind::T3Code | SourceKind::ClaudeCode | SourceKind::Codex => {
+                let created_missions: HashSet<&str> = row
+                    .created
+                    .iter()
+                    .filter(|r| r.kind == MISSIONS)
+                    .map(|r| r.id.as_str())
+                    .collect();
+                for created in &row.created {
+                    if created.kind == PROJECTS {
+                        let blocking = self
+                            .missions
+                            .values()
+                            .filter(|m| {
+                                m.mission.project_id == created.id
+                                    && !created_missions.contains(ref_id(&m.mission.r#ref))
+                            })
+                            .count() as u64;
+                        if blocking > 0 {
+                            return Err(gate(blocking));
+                        }
+                    }
+                }
+                for created in &row.created {
+                    match created.kind.as_str() {
+                        TRANSCRIPT => {
+                            self.transcript.remove(&created.id);
+                            self.emit(Change::Deleted(self.r(TRANSCRIPT, &created.id, 0)));
+                        }
+                        AGENTS => {
+                            self.agents.remove(&created.id);
+                            self.emit(Change::Deleted(self.r(AGENTS, &created.id, 0)));
+                        }
+                        MISSIONS => {
+                            self.missions.remove(&created.id);
+                            self.labels.remove(&created.id);
+                            self.emit(Change::Deleted(self.r("mission", &created.id, 0)));
+                        }
+                        MCP_SERVERS => {
+                            self.mcp_servers.remove(&created.id);
+                            self.emit(Change::Deleted(self.r("mcp_server", &created.id, 0)));
+                        }
+                        PROJECTS => {
+                            self.plan_w4.project_roots.remove(&created.id);
+                            self.projects.remove(&created.id);
+                            self.emit(Change::Deleted(self.r(PROJECTS, &created.id, 0)));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1666,12 +2130,24 @@ impl Shared {
                 let items: Vec<v1::ImportItem> = scanned
                     .iter()
                     .enumerate()
-                    .map(|(index, item)| v1::ImportItem {
-                        r#ref: Some(w.r(ITEMS, &format!("{id}:{index:06}"), 1)),
-                        manifest_id: id.clone(),
-                        source_path: item.source_path.clone(),
-                        disposition: Some(snapshot_disposition(item, &copied) as i32),
-                        copy_ref: None,
+                    .map(|(index, item)| {
+                        let disposition = snapshot_disposition(item, &copied);
+                        v1::ImportItem {
+                            r#ref: Some(w.r(ITEMS, &format!("{id}:{index:06}"), 1)),
+                            manifest_id: id.clone(),
+                            source_path: item.source_path.clone(),
+                            disposition: Some(disposition as i32),
+                            copy_ref: None,
+                            item_kind: item.item_kind.clone(),
+                            title: item.title.clone(),
+                            detail: item.detail.clone(),
+                            project_key: item.project_key.clone(),
+                            message_count: item.message_count,
+                            selected: Some(disposition != v1::ImportItemDisposition::Skipped),
+                            workspace_root: None,
+                            updated_at: None,
+                            verified_existing_copy: None,
+                        }
                     })
                     .collect();
                 let row = ImportRow {
@@ -1718,6 +2194,8 @@ impl Shared {
                     source_path: path,
                     disposition: Some(disposition as i32),
                     copy_ref: None,
+                    selected: Some(true),
+                    ..Default::default()
                 }],
                 duplicate_policy: None,
                 fingerprint: source.fingerprint,
@@ -1742,27 +2220,51 @@ impl Shared {
             row.advance(ctx.expected_revision, ImportState::Staged)?;
             let source = w.fence_import(&row)?;
             row.duplicate_policy = Some(policy);
+            let selected_filter: Option<HashSet<&str>> = (!req.selected_item_ids.is_empty())
+                .then(|| req.selected_item_ids.iter().map(String::as_str).collect());
             if row.kind.is_snapshot() {
                 let copied = w.copied_item_paths(row.kind);
                 let scanned = snapshot_items(&row.path, &source)?;
                 let scanned = paired(&row, &scanned)?;
                 for (item, scanned) in row.items.iter_mut().zip(scanned) {
-                    item.disposition = Some(snapshot_disposition(scanned, &copied) as i32);
+                    let base = snapshot_disposition(scanned, &copied);
+                    let item_id = ref_id(&item.r#ref);
+                    if base == v1::ImportItemDisposition::Skipped {
+                        item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                        item.selected = Some(false);
+                    } else if let Some(filter) = selected_filter.as_ref()
+                        && !filter.contains(item_id)
+                    {
+                        item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                        item.selected = Some(false);
+                    } else {
+                        item.disposition = Some(base as i32);
+                        item.selected = Some(true);
+                    }
                 }
                 row.manifest.duplicate_count = duplicate_items(&row.items);
                 let id = ref_id(&row.manifest.r#ref).to_owned();
                 return Ok(w.save_import(&id, row));
             }
             let duplicate = w.import_has_copy(row.kind, &row.path);
-            let disposition = if duplicate {
+            let base = if duplicate {
                 v1::ImportItemDisposition::Duplicate
             } else {
                 v1::ImportItemDisposition::New
             };
             for item in &mut row.items {
-                item.disposition = Some(disposition as i32);
+                let item_id = ref_id(&item.r#ref);
+                if let Some(filter) = selected_filter.as_ref()
+                    && !filter.contains(item_id)
+                {
+                    item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                    item.selected = Some(false);
+                } else {
+                    item.disposition = Some(base as i32);
+                    item.selected = Some(true);
+                }
             }
-            row.manifest.duplicate_count = u64::from(duplicate);
+            row.manifest.duplicate_count = duplicate_items(&row.items);
             let id = ref_id(&row.manifest.r#ref).to_owned();
             Ok(w.save_import(&id, row))
         })
@@ -1793,46 +2295,142 @@ impl Shared {
             let keep_both = row.duplicate_policy == Some(v1::DuplicatePolicy::KeepBoth);
             if row.kind.is_snapshot() {
                 let copied = w.copied_item_paths(row.kind);
+                let same_source_copied = w.copied_item_paths_for_source(row.kind, &row.path);
                 let scanned = snapshot_items(&row.path, &source)?;
                 let scanned = paired(&row, &scanned)?;
-                let mut imported = Vec::new();
-                let mut turns = Vec::new();
+                let mut created = Vec::new();
+                let mut project_ids: HashMap<String, String> = HashMap::new();
+                let mut first_copy: Option<v1::Ref> = None;
+                let mut eligible = vec![false; row.items.len()];
                 for (index, (item, scanned)) in row.items.iter_mut().zip(scanned).enumerate() {
+                    let is_selected = item.selected != Some(false);
                     item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
                     item.copy_ref = None;
-                    if !scanned.skipped && (keep_both || !copied.contains(&item.source_path)) {
-                        imported.push(index);
-                        turns.extend(scanned.turns.iter().cloned());
+                    item.verified_existing_copy = None;
+                    if is_selected && !scanned.skipped {
+                        if !keep_both && copied.contains(&item.source_path) {
+                            if same_source_copied.contains(&item.source_path) {
+                                item.verified_existing_copy = Some(true);
+                            }
+                        } else {
+                            eligible[index] = true;
+                        }
                     }
                 }
-                if turns.is_empty() {
-                    row.created = Vec::new();
-                    return Ok(w.save_import(&id, row));
-                }
-                let mission_id = row.mission_id.clone();
-                let (copy, created) =
-                    w.create_import_transcript_turns(&id, mission_id.as_deref(), turns);
-                row.created = created;
-                for index in imported {
-                    let item = &mut row.items[index];
+                for (index, (item, scanned)) in row.items.iter_mut().zip(scanned).enumerate() {
+                    if !eligible[index] || item.item_kind.as_deref() != Some("project") {
+                        continue;
+                    }
+                    let name = item
+                        .title
+                        .clone()
+                        .or_else(|| scanned.title.clone())
+                        .unwrap_or_else(|| item.source_path.clone());
+                    let proj_path = item
+                        .detail
+                        .as_deref()
+                        .unwrap_or(&item.source_path)
+                        .to_owned();
+                    let (proj_ref, maybe_created) =
+                        w.create_import_project_named(&name, &proj_path, keep_both);
+                    if let Some(created_ref) = maybe_created {
+                        created.push(created_ref);
+                    }
+                    if let Some(key) = item.project_key.as_ref() {
+                        project_ids.insert(key.clone(), proj_ref.id.clone());
+                    }
+                    project_ids.insert(name, proj_ref.id.clone());
                     item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
-                    item.copy_ref = Some(copy.clone());
+                    item.copy_ref = Some(proj_ref.clone());
+                    if first_copy.is_none() {
+                        first_copy = Some(proj_ref);
+                    }
                 }
+                let mut fallback_project_id: Option<String> = row
+                    .mission_id
+                    .as_deref()
+                    .and_then(|m| w.missions.get(m))
+                    .map(|m| m.mission.project_id.clone())
+                    .or_else(|| w.projects.keys().next().cloned());
+                for (index, (item, scanned)) in row.items.iter_mut().zip(scanned).enumerate() {
+                    if !eligible[index] {
+                        continue;
+                    }
+                    match item.item_kind.as_deref() {
+                        Some("project") => {}
+                        Some("mcp_server" | "mcp") => {
+                            let raw_key = item
+                                .source_path
+                                .rsplit_once("#mcp:")
+                                .map(|(_, k)| k)
+                                .or(item.title.as_deref())
+                                .unwrap_or("mcp");
+                            let label = item.title.as_deref().unwrap_or(raw_key);
+                            let (mcp_ref, maybe_created) =
+                                w.create_import_mcp_server(raw_key, label, keep_both);
+                            if let Some(created_ref) = maybe_created {
+                                created.push(created_ref);
+                            }
+                            item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
+                            item.copy_ref = Some(mcp_ref.clone());
+                            if first_copy.is_none() {
+                                first_copy = Some(mcp_ref);
+                            }
+                        }
+                        _ => {
+                            let proj_id = item
+                                .project_key
+                                .as_deref()
+                                .and_then(|k| project_ids.get(k).cloned())
+                                .or_else(|| fallback_project_id.clone())
+                                .unwrap_or_else(|| {
+                                    let name = Path::new(&row.path)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Imported");
+                                    let (proj_ref, maybe_created) =
+                                        w.create_import_project_named(name, &row.path, false);
+                                    if let Some(created_ref) = maybe_created {
+                                        created.push(created_ref);
+                                    }
+                                    fallback_project_id = Some(proj_ref.id.clone());
+                                    proj_ref.id
+                                });
+                            let title = item
+                                .title
+                                .clone()
+                                .or_else(|| scanned.title.clone())
+                                .unwrap_or_else(|| format!("Imported thread {}", index + 1));
+                            let (mission_ref, mission_created) =
+                                w.create_import_mission(&id, &proj_id, &title, &scanned.turns);
+                            created.extend(mission_created);
+                            item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
+                            item.copy_ref = Some(mission_ref.clone());
+                            if first_copy.is_none() {
+                                first_copy = Some(mission_ref);
+                            }
+                        }
+                    }
+                }
+                row.created = created;
                 let committed = w.save_import(&id, row);
                 return Ok(Committed {
                     phase: v1::ReceiptPhase::Completed,
                     revision: committed.revision,
-                    result: Some(copy),
+                    result: first_copy.or(committed.result),
                 });
             }
-            if w.import_has_copy(row.kind, &row.path) && !keep_both {
+            let existing_copy = w.import_has_copy(row.kind, &row.path) && !keep_both;
+            if existing_copy || row.items.iter().all(|item| item.selected == Some(false)) {
                 for item in &mut row.items {
                     item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                    item.verified_existing_copy = existing_copy.then_some(true);
                 }
                 return Ok(w.save_import(&id, row));
             }
             let (copy, created) = match row.kind {
-                SourceKind::Repo => w.create_import_project(&row.path),
+                SourceKind::Repo => w.create_import_project(&row.path, REPO_BINDING_KIND),
+                SourceKind::Dir => w.create_import_project(&row.path, DIR_BINDING_KIND),
                 SourceKind::Session => {
                     let mission_id = row.mission_id.clone();
                     w.create_import_transcript(&id, mission_id.as_deref(), &source)?
@@ -1869,7 +2467,12 @@ impl Shared {
             let copy = req
                 .copy_ref
                 .as_ref()
-                .filter(|c| matches!(c.kind.as_str(), PROJECTS | THREADS) && !c.id.is_empty())
+                .filter(|c| {
+                    matches!(
+                        c.kind.as_str(),
+                        PROJECTS | THREADS | MISSIONS | MCP_SERVERS | MANIFESTS
+                    ) && !c.id.is_empty()
+                })
                 .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
             let mut row = w
                 .plan_w4
@@ -1877,11 +2480,12 @@ impl Shared {
                 .values()
                 .find(|row| {
                     row.state == ImportState::Committed
-                        && row.items.iter().any(|item| {
-                            item.copy_ref
-                                .as_ref()
-                                .is_some_and(|c| c.kind == copy.kind && c.id == copy.id)
-                        })
+                        && ((copy.kind == MANIFESTS && ref_id(&row.manifest.r#ref) == copy.id)
+                            || row.items.iter().any(|item| {
+                                item.copy_ref
+                                    .as_ref()
+                                    .is_some_and(|c| c.kind == copy.kind && c.id == copy.id)
+                            }))
                 })
                 .cloned()
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
@@ -1890,6 +2494,12 @@ impl Shared {
                 let current = match created.kind.as_str() {
                     PROJECTS => w.projects.get(&created.id).map(|p| ref_rev(&p.r#ref)),
                     TRANSCRIPT => w.transcript.get(&created.id).map(|t| ref_rev(&t.r#ref)),
+                    MISSIONS => w
+                        .missions
+                        .get(&created.id)
+                        .map(|m| ref_rev(&m.mission.r#ref)),
+                    AGENTS => w.agents.get(&created.id).map(|a| ref_rev(&a.agent.r#ref)),
+                    MCP_SERVERS => w.mcp_servers.get(&created.id).map(|s| ref_rev(&s.r#ref)),
                     _ => None,
                 };
                 if current != Some(created.revision) {
@@ -1932,6 +2542,54 @@ impl World {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn seed_previewed_import(
+        &mut self,
+        id: &str,
+        kind_str: &str,
+        path: &str,
+        fingerprint: &str,
+        mut items: Vec<v1::ImportItem>,
+        source_entries: Vec<String>,
+    ) -> bool {
+        if self.plan_w4.imports.contains_key(id) {
+            return false;
+        }
+        let Some(kind) = SourceKind::parse(kind_str) else {
+            return false;
+        };
+        for (index, item) in items.iter_mut().enumerate() {
+            item.r#ref = Some(self.r(ITEMS, &format!("{id}:{index:06}"), 1));
+            item.manifest_id = id.to_owned();
+        }
+        self.plan_w4.import_sources.insert(
+            (kind.as_str().to_owned(), path.to_owned()),
+            ImportSource {
+                fingerprint: fingerprint.to_owned(),
+                item_ids: source_entries,
+            },
+        );
+        let row = ImportRow {
+            kind,
+            path: path.to_owned(),
+            state: ImportState::Previewed,
+            manifest: v1::ImportManifest {
+                r#ref: Some(self.r(MANIFESTS, id, 1)),
+                source_ref: Some(self.r(kind.as_str(), path, 0)),
+                status: Some(ImportState::Previewed.status() as i32),
+                item_count: items.len() as u64,
+                duplicate_count: duplicate_items(&items),
+                created_at: ts(self.now),
+            },
+            items,
+            duplicate_policy: None,
+            fingerprint: fingerprint.to_owned(),
+            created: Vec::new(),
+            mission_id: None,
+        };
+        self.plan_w4.imports.insert(id.to_owned(), row);
+        true
     }
 }
 
@@ -2779,16 +3437,17 @@ impl Shared {
             w.plan_w4
                 .project_roots
                 .insert(req.project_id.clone(), canonical.clone());
-            if let Some(project) = w.projects.get_mut(&req.project_id)
-                && let Some(ws) = project
+            if let Some(project) = w.projects.get_mut(&req.project_id) {
+                if let Some(ws) = project
                     .workspace_ref
                     .as_mut()
                     .filter(|ws| ws.kind == REPO_BINDING_KIND && ws.id != canonical)
-            {
-                ws.id = canonical;
+                {
+                    ws.id = canonical;
+                }
                 bump(&mut project.r#ref);
-                let r = project.r#ref.clone().unwrap_or_default();
-                w.emit(Change::Invalidated(r));
+                let emitted = project.clone();
+                w.emit(Change::Project(emitted));
             }
             Ok(Committed::completed(w.r(
                 "project_repo_binding",
@@ -4013,6 +4672,7 @@ mod tests {
                 meta: meta(none.clone(), 1),
                 manifest_ref: manifest.clone(),
                 duplicate_policy: None,
+                selected_item_ids: Vec::new(),
             })
             .unwrap();
         assert_eq!(outcome(&staged), (COMPLETED, None, 2));
@@ -4037,6 +4697,66 @@ mod tests {
         assert_eq!(copy.kind, PROJECTS);
         assert!(shared.world.lock().projects.contains_key(&copy.id));
 
+        let removed = shared
+            .remove_import(v1::RemoveImportRequest {
+                meta: meta(none, 3),
+                copy_ref: Some(copy.clone()),
+            })
+            .unwrap();
+        assert_eq!(outcome(&removed), (COMPLETED, None, 4));
+        assert!(!shared.world.lock().projects.contains_key(&copy.id));
+    }
+
+    #[test]
+    fn dir_import_previews_stages_commits_dir_binding_and_removes_its_project() {
+        let (backend, _controls) = ShadowBackend::atlas();
+        let shared = &backend.shared;
+        inject_seed_import_source(
+            &mut shared.world.lock(),
+            "folder".into(),
+            "/src/plain-notes".into(),
+            "fp-dir-1".into(),
+            "Plain notes".into(),
+            Vec::new(),
+        )
+        .unwrap();
+        let none = v1::Target::default();
+        let preview = shared
+            .preview_import(v1::PreviewImportRequest {
+                meta: meta(none.clone(), 0),
+                source_ref: Some(v1::Ref {
+                    kind: "dir".into(),
+                    id: "/src/plain-notes".into(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        assert_eq!(outcome(&preview), (COMPLETED, None, 1));
+        let manifest = preview.result.clone();
+        let staged = shared
+            .stage_import(v1::StageImportRequest {
+                meta: meta(none.clone(), 1),
+                manifest_ref: manifest.clone(),
+                duplicate_policy: None,
+                selected_item_ids: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(outcome(&staged), (COMPLETED, None, 2));
+        let committed = shared
+            .commit_import(v1::CommitImportRequest {
+                meta: meta(none.clone(), 2),
+                manifest_ref: manifest,
+            })
+            .unwrap();
+        assert_eq!(committed.phase, COMPLETED);
+        let copy = committed.result.clone().unwrap();
+        assert_eq!(copy.kind, PROJECTS);
+        let ws_ref = shared.world.lock().projects[&copy.id]
+            .workspace_ref
+            .clone()
+            .unwrap();
+        assert_eq!(ws_ref.kind, DIR_BINDING_KIND);
+        assert_eq!(ws_ref.id, "/src/plain-notes");
         let removed = shared
             .remove_import(v1::RemoveImportRequest {
                 meta: meta(none, 3),
@@ -4129,6 +4849,7 @@ mod tests {
                     meta: meta(v1::Target::default(), 1),
                     manifest_ref: preview.result.clone(),
                     duplicate_policy: None,
+                    selected_item_ids: Vec::new(),
                 })
                 .unwrap();
             assert_eq!(stage.phase, COMPLETED);

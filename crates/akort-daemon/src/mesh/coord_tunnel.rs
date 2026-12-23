@@ -3798,6 +3798,10 @@ mod tests {
             "failing-boot".into()
         }
 
+        fn boottime(&self) -> Duration {
+            Duration::ZERO
+        }
+
         fn boottime_deadline(&self, _: Duration) -> crate::Io<'_, Result<(), DaemonError>> {
             Box::pin(async {
                 Err(DaemonError::Unsupported(

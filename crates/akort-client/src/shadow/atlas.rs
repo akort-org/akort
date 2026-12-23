@@ -172,6 +172,7 @@ pub(crate) fn seed(world: &mut World) {
     seed_coordinator(world);
     seed_requests(world);
     seed_plan(world);
+    super::pipelining::seed(world);
     seed_prs(world);
     seed_routing(world);
     seed_leases(world);
@@ -302,10 +303,11 @@ fn seed_projects_and_agents(world: &mut World) {
         world.projects.insert(
             id.to_owned(),
             v1::Project {
-                r#ref: Some(rref("project", id, 1, ENV_LOCAL)),
+                r#ref: Some(rref("projects", id, 1, ENV_LOCAL)),
                 name: name.to_owned(),
                 workspace_ref: Some(rref("workspace", workspace, 1, ENV_LOCAL)),
                 created_at: ts(at(7, 30)),
+                settings: None,
             },
         );
         world.labels.insert(id.to_owned(), name.to_owned());
@@ -639,6 +641,7 @@ fn insert_agent(world: &mut World, seed: &AgentSeed<'_>) {
             explicit_stop: false,
             turn_generation: 1,
             turn_settled: seed.state != v1::AgentState::Running,
+            context_generation: 0,
         },
     );
 }
@@ -689,6 +692,9 @@ fn seed_mission_records(world: &mut World) {
                     request_count: 0,
                     stale_since: None,
                     archived: false,
+                    title_locked_by_user: false,
+                    last_title_regeneration_at_ms: 0,
+                    target_folders: Vec::new(),
                 },
                 owner_epoch: 1,
                 execution_environment_id: env.to_owned(),
@@ -813,6 +819,7 @@ fn seed_coordinator(world: &mut World) {
                 occurred_at: ts(at(9, 0) + Duration::minutes(minutes)),
                 body: Some(body),
                 attachments: Vec::new(),
+                citations: Vec::new(),
             },
         );
     };
@@ -986,6 +993,7 @@ fn seed_coordinator(world: &mut World) {
                 occurred_at: ts(occurred_at),
                 body: Some(body),
                 attachments: Vec::new(),
+                citations: Vec::new(),
             },
         );
     }
@@ -2433,5 +2441,213 @@ fn seed_leases(world: &mut World) {
                 state: None,
             },
         );
+    }
+}
+
+struct SeedRepoSpec {
+    path: &'static str,
+    name: &'static str,
+    threads: usize,
+    age_minutes: i64,
+}
+
+pub const IMPORT_SHADOW_T3: &str = "imp-shadow-t3";
+pub const IMPORT_SHADOW_CLAUDE: &str = "imp-shadow-claude";
+pub const IMPORT_SHADOW_CODEX: &str = "imp-shadow-codex";
+
+/// Seeds multi-source onboarding import previews on demand so `atlas()` stays empty for parity tests.
+pub(crate) fn seed_onboarding_imports(world: &mut World) {
+    const DAY_MIN: i64 = 24 * 60;
+    let manifests: [(&str, &str, &str, &str, &[SeedRepoSpec]); 3] = [
+        (
+            IMPORT_SHADOW_T3,
+            "t3_code",
+            "/shadow/sources/t3-code",
+            "fp-shadow-t3-v1",
+            &[
+                SeedRepoSpec {
+                    path: "~/projects/akort",
+                    name: "akort",
+                    threads: 20,
+                    age_minutes: 2,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/akort-design",
+                    name: "akort-design",
+                    threads: 16,
+                    age_minutes: 14,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/sunrise",
+                    name: "sunrise",
+                    threads: 11,
+                    age_minutes: 60,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/vortex-web",
+                    name: "vortex-web",
+                    threads: 14,
+                    age_minutes: 180,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/openwa",
+                    name: "openwa",
+                    threads: 6,
+                    age_minutes: 5 * DAY_MIN,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/trendruum-go",
+                    name: "trendruum-go",
+                    threads: 5,
+                    age_minutes: 22 * DAY_MIN,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/billing-sync",
+                    name: "billing-sync",
+                    threads: 3,
+                    age_minutes: 45 * DAY_MIN,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/docs-site",
+                    name: "docs-site",
+                    threads: 2,
+                    age_minutes: 68 * DAY_MIN,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/legacy-cli",
+                    name: "legacy-cli",
+                    threads: 2,
+                    age_minutes: 120 * DAY_MIN,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/proto-v0",
+                    name: "proto-v0",
+                    threads: 1,
+                    age_minutes: 180 * DAY_MIN,
+                },
+            ],
+        ),
+        (
+            IMPORT_SHADOW_CLAUDE,
+            "claude_code",
+            "/shadow/sources/claude-code",
+            "fp-shadow-claude-v1",
+            &[
+                SeedRepoSpec {
+                    path: "~/projects/akort",
+                    name: "akort",
+                    threads: 12,
+                    age_minutes: 5,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/akort-design",
+                    name: "akort-design",
+                    threads: 12,
+                    age_minutes: 20,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/kabinet-erp",
+                    name: "kabinet-erp",
+                    threads: 9,
+                    age_minutes: 2 * DAY_MIN,
+                },
+            ],
+        ),
+        (
+            IMPORT_SHADOW_CODEX,
+            "codex",
+            "/shadow/sources/codex",
+            "fp-shadow-codex-v1",
+            &[
+                SeedRepoSpec {
+                    path: "~/projects/akort",
+                    name: "akort",
+                    threads: 10,
+                    age_minutes: 10,
+                },
+                SeedRepoSpec {
+                    path: "~/projects/sunrise",
+                    name: "sunrise",
+                    threads: 8,
+                    age_minutes: 90,
+                },
+            ],
+        ),
+    ];
+
+    for (manifest_id, kind, root, fingerprint, repos) in manifests {
+        let mut items = Vec::new();
+        let mut entries = Vec::new();
+        for repo in repos {
+            let repo_updated_at = ts(world.now - Duration::minutes(repo.age_minutes));
+            let proj_source_path = format!("{root}/projects/{}", repo.name);
+            items.push(v1::ImportItem {
+                r#ref: None,
+                manifest_id: manifest_id.to_owned(),
+                source_path: proj_source_path.clone(),
+                disposition: Some(v1::ImportItemDisposition::New as i32),
+                copy_ref: None,
+                item_kind: Some("project".to_owned()),
+                title: Some(repo.name.to_owned()),
+                detail: Some(repo.path.to_owned()),
+                project_key: Some(repo.name.to_owned()),
+                message_count: None,
+                selected: Some(true),
+                workspace_root: Some(repo.path.to_owned()),
+                updated_at: repo_updated_at,
+                verified_existing_copy: None,
+            });
+            entries.push(
+                serde_json::json!({
+                    "source_path": proj_source_path,
+                    "item_kind": "project",
+                    "title": repo.name,
+                    "detail": repo.path,
+                    "project_key": repo.name,
+                })
+                .to_string(),
+            );
+            for idx in 0..repo.threads {
+                let thread_num = idx + 1;
+                let thread_source_path =
+                    format!("{root}/threads/{}/t-{thread_num:02}.jsonl", repo.name);
+                let title = format!("{} session {thread_num}", repo.name);
+                let msg_count = 4 + (idx as u32 % 9);
+                let updated_at =
+                    ts(world.now - Duration::minutes(repo.age_minutes + (idx as i64 * 7)));
+                items.push(v1::ImportItem {
+                    r#ref: None,
+                    manifest_id: manifest_id.to_owned(),
+                    source_path: thread_source_path.clone(),
+                    disposition: Some(v1::ImportItemDisposition::New as i32),
+                    copy_ref: None,
+                    item_kind: Some("thread".to_owned()),
+                    title: Some(title.clone()),
+                    detail: Some(repo.path.to_owned()),
+                    project_key: Some(repo.name.to_owned()),
+                    message_count: Some(msg_count),
+                    selected: Some(true),
+                    workspace_root: Some(repo.path.to_owned()),
+                    updated_at,
+                    verified_existing_copy: None,
+                });
+                entries.push(
+                    serde_json::json!({
+                        "source_path": thread_source_path,
+                        "item_kind": "thread",
+                        "title": title,
+                        "detail": repo.path,
+                        "project_key": repo.name,
+                        "message_count": msg_count,
+                        "turns": [
+                            {"assistant": false, "text": format!("Work on {}", repo.name)},
+                            {"assistant": true, "text": format!("Completed step {thread_num} in {}", repo.name)},
+                        ],
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        world.seed_previewed_import(manifest_id, kind, root, fingerprint, items, entries);
     }
 }

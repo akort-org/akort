@@ -27,6 +27,8 @@ pub enum DaemonError {
     InsecureListener(std::net::SocketAddr),
     #[error("writer thread stopped")]
     WriterStopped,
+    #[error("the store's read connections are closed")]
+    ReadersStopped,
     #[error("mesh handshake failed: {0}")]
     MeshHandshake(String),
     #[error("presented TLS SPKI is not covered by a pinned rotation record; re-pair required")]
@@ -39,6 +41,9 @@ pub enum DaemonError {
     VaultUnavailable(String),
     #[error("{0}")]
     Invalid(String),
+    /// A stored row that contradicts its own table; never the caller's fault.
+    #[error("corrupt ledger row: {0}")]
+    Corrupt(String),
     /// A typed rejection from a read or maintenance path; maps to `issue_status`.
     #[error("rejected: {0:?}")]
     Rejected(Rejection),

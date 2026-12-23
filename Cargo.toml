@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
@@ -49,6 +49,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.29", features = ["v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+jiff = "0.2"
 parking_lot = "0.12"
 smallvec = "1.16"
 

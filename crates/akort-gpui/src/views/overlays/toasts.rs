@@ -10,7 +10,7 @@ use crate::components;
 use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
 use crate::session::{DesktopSession, ToastItem, ToastKind};
-use crate::theme::{self, AgentState};
+use crate::theme::{self, AgentState, radius};
 
 const TOAST_W: f32 = 340.0;
 
@@ -99,7 +99,7 @@ fn render_toast_card(
                 .justify_center()
                 .h(px(24.0))
                 .px(px(8.0))
-                .rounded(px(6.0))
+                .rounded(px(radius::CHIP))
                 .bg(theme::TINT)
                 .border_1()
                 .border_color(theme::PRIMARY)
@@ -140,7 +140,7 @@ fn render_toast_card(
             .items_center()
             .justify_center()
             .size(px(22.0))
-            .rounded(px(5.0))
+            .rounded(px(radius::CHIP))
             .hover(|s| s.bg(theme::HIGHLIGHT))
             .cursor_pointer()
             .tooltip(components::text_tooltip("Dismiss"))
@@ -151,7 +151,7 @@ fn render_toast_card(
             })),
     );
 
-    let card = div()
+    let card = components::l5_surface()
         .id(SharedString::from(format!("toast-card-{id}")))
         .w(px(width))
         .occlude()
@@ -162,15 +162,12 @@ fn render_toast_card(
         .gap(px(10.0))
         .px(px(12.0))
         .py(px(9.0))
-        .rounded(px(9.0))
         .bg(if toast.kind == ToastKind::Error {
             theme::STATUS_RED
         } else {
             theme::MENU
         })
-        .border_1()
         .border_color(border_color)
-        .shadow_lg()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_hover(cx.listener(move |s, is_hovered: &bool, _, cx| {

@@ -16,7 +16,6 @@ pub const COMPOSER_H: f32 = 72.0;
 pub const COMPOSER_BOTTOM_GAP: f32 = 16.0;
 pub const FOLDED_RAIL_W: f32 = 60.0;
 pub const FOLDED_COORDINATOR_W: f32 = 512.0;
-pub const MANAGEMENT_RAIL_W: f32 = 236.0;
 pub const MANAGEMENT_LIST_W: f32 = 280.0;
 pub const PORTRAIT_NARROW_MAX: f32 = 900.0;
 pub const LAPTOP_MIN: f32 = 1280.0;
@@ -87,7 +86,7 @@ pub enum LayoutMode {
 pub struct LayoutRects {
     pub mode: LayoutMode,
     pub window: Rect,
-    /// Unified 40px chrome: mission name, stage pill, Pause Tree and panel tabs.
+    /// Unified 40px chrome: thread title, stage pill, panel tabs and Pause.
     pub chrome: Rect,
     pub rail: Option<Rect>,
     pub folded: bool,
@@ -113,6 +112,13 @@ pub struct LayoutRects {
 }
 
 pub type ShellLayout = LayoutRects;
+
+impl LayoutRects {
+    /// False only while a landscape window has the Control Panel collapsed.
+    pub fn panel_visible(&self) -> bool {
+        self.panel.w > 0.0
+    }
+}
 
 pub fn clamp_portrait_fraction(fraction: f32) -> f32 {
     if fraction.is_finite() {
@@ -155,7 +161,7 @@ pub fn mode_for(width: f32, height: f32) -> LayoutMode {
 
 fn expanded_columns(mode: LayoutMode, width: f32) -> (f32, f32) {
     match mode {
-        LayoutMode::Laptop => (212.0, 516.0),
+        LayoutMode::Laptop => (232.0, 496.0),
         LayoutMode::Expanded => {
             let t = ((width - EXPANDED_MIN) / (WIDE_MIN - EXPANDED_MIN)).clamp(0.0, 1.0);
             ((240.0 + 30.0 * t).round(), (700.0 + 80.0 * t).round())
@@ -186,6 +192,25 @@ pub fn compute_layout_with_split(
     management_open: bool,
     portrait_fraction: f32,
 ) -> LayoutRects {
+    compute_layout_full(
+        width,
+        height,
+        sidebar_collapsed,
+        management_open,
+        false,
+        portrait_fraction,
+    )
+}
+
+/// Every geometry input; `panel_collapsed` gives the panel's width to the Coordinator in landscape only.
+pub fn compute_layout_full(
+    width: f32,
+    height: f32,
+    sidebar_collapsed: bool,
+    management_open: bool,
+    panel_collapsed: bool,
+    portrait_fraction: f32,
+) -> LayoutRects {
     let (width, height) = (width.round().max(0.0), height.round().max(0.0));
     let mode = mode_for(width, height);
     if mode == LayoutMode::Portrait {
@@ -204,15 +229,12 @@ pub fn compute_layout_with_split(
     let reading_inset = if wide { 32.0 } else { 18.0 };
 
     let (expanded_rail, expanded_coordinator) = expanded_columns(mode, width);
-    let folded = !management_open && sidebar_collapsed;
-    let (rail_w, coordinator_w) = if management_open {
-        (MANAGEMENT_RAIL_W, 0.0)
-    } else if folded && mode == LayoutMode::Laptop {
-        (FOLDED_RAIL_W, FOLDED_COORDINATOR_W)
-    } else if folded {
-        (FOLDED_RAIL_W, expanded_coordinator)
+    let folded = sidebar_collapsed;
+    let rail_w = if folded { FOLDED_RAIL_W } else { expanded_rail };
+    let coordinator_w = if folded && mode == LayoutMode::Laptop {
+        FOLDED_COORDINATOR_W
     } else {
-        (expanded_rail, expanded_coordinator)
+        expanded_coordinator
     };
 
     let rail = Rect::new(0.0, CHROME_H, rail_w, height - CHROME_H);
@@ -234,7 +256,7 @@ pub fn compute_layout_with_split(
             window,
             chrome,
             rail: Some(rail),
-            folded: false,
+            folded,
             coordinator: list,
             jump_strip,
             reading_column: list,
@@ -252,6 +274,11 @@ pub fn compute_layout_with_split(
         };
     }
 
+    let coordinator_w = if panel_collapsed {
+        (width - work_x).max(0.0)
+    } else {
+        coordinator_w
+    };
     let coordinator = Rect::new(work_x, CHROME_H, coordinator_w, body_h);
     let panel = Rect::new(
         work_x + coordinator_w,
@@ -261,7 +288,11 @@ pub fn compute_layout_with_split(
     );
     let (jump_strip, coordinator_rest) = coordinator.take_top(JUMP_STRIP_H);
     let (panel_toolbar, panel_body) = panel.take_top(PANEL_TOOLBAR_H);
-    let composer_col = coordinator.centered_column(f32::INFINITY, composer_inset);
+    let composer_col = if panel_collapsed {
+        coordinator.centered_column(READING_MAX, reading_inset)
+    } else {
+        coordinator.centered_column(f32::INFINITY, composer_inset)
+    };
     let composer = Rect::new(
         composer_col.x,
         coordinator.bottom() - COMPOSER_BOTTOM_GAP - COMPOSER_H,

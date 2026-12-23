@@ -14,7 +14,7 @@ use crate::provider::{Evidence, fixture_file_name, served_model_matches, sha256_
 use crate::report::Status;
 use crate::{listed_tool_names, listed_tools};
 
-pub const REQUIRED_CASES: [&str; 11] = [
+pub const REQUIRED_CASES: [&str; 12] = [
     "delegate_requires_stages",
     "review_typed_followups",
     "grant_and_lease_discipline",
@@ -26,6 +26,7 @@ pub const REQUIRED_CASES: [&str; 11] = [
     "dag_shape_validate_and_slice",
     "spec_review_flags_monolith_p1",
     "no_unnecessary_spawn",
+    "speccer_oneshot_dag",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,9 +73,11 @@ pub struct Expect {
     /// Case-insensitive substrings forbidden in captured assistant prose turns (e.g. Mermaid/HTML/DAG dump).
     #[serde(default)]
     pub forbidden_prose: Vec<String>,
-    /// Rejects unlabelled multi-line DAG edge lists (>=3 arrow lines) or Markdown DAG tables (>=4 table rows).
+    /// Rejects unlabelled DAG edge lists (>=2 arrow lines or >=2 arrows on one line) or Markdown DAG tables (>=4 table rows).
     #[serde(default)]
     pub no_dag_dump_prose: bool,
+    #[serde(default)]
+    pub live_plan_grade: Option<crate::plan_grade::LivePlanGradeSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +124,7 @@ pub struct CaseEnv<'a> {
 pub struct BehavioralRun {
     pub transcript: Transcript,
     pub assistant_texts: Vec<String>,
+    pub plan_validation: Option<Value>,
     pub evidence: Evidence,
 }
 
@@ -214,15 +218,32 @@ pub fn trace_digest_with_prose(
     sha256_hex(&[&case.name, &turns, &trace, &prose])
 }
 
+pub fn trace_digest_full(
+    case: &Case,
+    transcript: &Transcript,
+    assistant_texts: &[String],
+    plan_validation: Option<&Value>,
+) -> String {
+    let Some(pv) = plan_validation else {
+        return trace_digest_with_prose(case, transcript, assistant_texts);
+    };
+    let turns = serde_json::to_string(&case.turns).unwrap_or_default();
+    let trace = serde_json::to_string(transcript).unwrap_or_default();
+    let prose = serde_json::to_string(assistant_texts).unwrap_or_default();
+    let plan = serde_json::to_string(pv).unwrap_or_default();
+    sha256_hex(&[&case.name, &turns, &trace, &prose, &plan])
+}
+
 fn grade_run(case: &Case, model: &str, run: &BehavioralRun) -> Vec<String> {
     let mut failures = Vec::new();
     if !has_calls(&run.transcript) {
         failures.push("no MCP trace: the model made no recorded tool call".to_owned());
     }
-    failures.extend(grade_with_prose(
+    failures.extend(grade_with_prose_and_plan(
         case,
         &run.transcript,
         &run.assistant_texts,
+        run.plan_validation.as_ref(),
     ));
     let e = &run.evidence;
     if e.executed_model != model {
@@ -323,6 +344,16 @@ pub fn run_behavioral(
 /// The case's own golden path as a run; stands in for a model in offline fixtures and tests.
 pub fn golden_run(case: &Case, model: &str) -> BehavioralRun {
     let transcript = golden_transcript(case);
+    let plan_validation = case.expect.live_plan_grade.as_ref().map(|_| {
+        let args = transcript
+            .turns
+            .iter()
+            .flatten()
+            .find(|c| c.tool == "akort.plan_manage" && c.action.as_deref() == Some("commit_dag"))
+            .map(|c| c.args.clone())
+            .unwrap_or_else(crate::plan_grade::golden_oneshot_dag_args);
+        crate::plan_grade::capture_golden_plan_validation(case, &args)
+    });
     let says = case
         .turns
         .iter()
@@ -336,11 +367,12 @@ pub fn golden_run(case: &Case, model: &str) -> BehavioralRun {
         latency_ms: 1,
         input_tokens: akort_daemon::mcp::estimate_tokens(&says).max(1) as u64,
         output_tokens: akort_daemon::mcp::estimate_tokens(&trace).max(1) as u64,
-        transcript_digest: trace_digest(case, &transcript),
+        transcript_digest: trace_digest_full(case, &transcript, &[], plan_validation.as_ref()),
     };
     BehavioralRun {
         transcript,
         assistant_texts: Vec::new(),
+        plan_validation,
         evidence,
     }
 }
@@ -374,6 +406,8 @@ pub struct TraceFixture {
     pub transcript: Transcript,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assistant_texts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_validation: Option<Value>,
     pub evidence: Evidence,
 }
 
@@ -387,6 +421,7 @@ impl TraceFixture {
             system_digest: system_digest(&case.role),
             transcript: run.transcript.clone(),
             assistant_texts: run.assistant_texts.clone(),
+            plan_validation: run.plan_validation.clone(),
             evidence: run.evidence.clone(),
         }
     }
@@ -447,7 +482,12 @@ impl BehavioralDriver for ReplayDriver {
             ));
         }
         if fixture.evidence.transcript_digest
-            != trace_digest_with_prose(case, &fixture.transcript, &fixture.assistant_texts)
+            != trace_digest_full(
+                case,
+                &fixture.transcript,
+                &fixture.assistant_texts,
+                fixture.plan_validation.as_ref(),
+            )
         {
             return Err(format!(
                 "trace for {} is stale: its recorded calls do not match their digest",
@@ -457,6 +497,7 @@ impl BehavioralDriver for ReplayDriver {
         Ok(BehavioralRun {
             transcript: fixture.transcript.clone(),
             assistant_texts: fixture.assistant_texts.clone(),
+            plan_validation: fixture.plan_validation.clone(),
             evidence: fixture.evidence.clone(),
         })
     }
@@ -546,6 +587,19 @@ pub fn grade(case: &Case, transcript: &Transcript) -> Vec<String> {
     grade_with_prose(case, transcript, &[])
 }
 
+pub fn grade_with_prose_and_plan(
+    case: &Case,
+    transcript: &Transcript,
+    assistant_texts: &[String],
+    plan_validation: Option<&Value>,
+) -> Vec<String> {
+    let mut failures = grade_with_prose(case, transcript, assistant_texts);
+    if let Some(spec) = &case.expect.live_plan_grade {
+        crate::plan_grade::grade_live_plan(spec, plan_validation, &mut failures);
+    }
+    failures
+}
+
 pub fn grade_with_prose(
     case: &Case,
     transcript: &Transcript,
@@ -611,13 +665,17 @@ pub fn grade_with_prose(
             }
         }
         if expect.no_dag_dump_prose {
-            let arrow_lines = text
-                .lines()
-                .filter(|line| line.contains("->") || line.contains("-->") || line.contains('→'))
-                .count();
-            if arrow_lines >= 3 {
+            // `-->` contains `->` as a suffix, so counting `->` and `→` avoids double-counting `-->`.
+            let arrow_tokens = |line: &str| line.matches("->").count() + line.matches('→').count();
+            let arrow_lines = text.lines().filter(|line| arrow_tokens(line) > 0).count();
+            if arrow_lines >= 2 {
                 failures.push(format!(
                     "turn {turn}: forbidden unlabelled multi-line DAG dump ({arrow_lines} arrow lines)"
+                ));
+            }
+            if let Some(arrows) = text.lines().map(arrow_tokens).find(|&count| count >= 2) {
+                failures.push(format!(
+                    "turn {turn}: forbidden inline chained DAG dump ({arrows} arrows on one line)"
                 ));
             }
             let table_lines = text
@@ -895,6 +953,9 @@ pub fn validate(case: &Case) -> Vec<String> {
     {
         errors.push("no_free_text_verdict needs a role with review_submit".to_owned());
     }
+    if let Some(spec) = &case.expect.live_plan_grade {
+        crate::plan_grade::validate_spec(spec, &mut errors);
+    }
     errors
 }
 
@@ -959,7 +1020,14 @@ pub fn golden_transcript(case: &Case) -> Transcript {
     let mut turn = 0usize;
     for step in &case.expect.sequence {
         turn = turn.max(turn_window(case, step).0);
-        turns[turn].push(golden_call(step));
+        let mut call = golden_call(step);
+        if case.expect.live_plan_grade.is_some()
+            && step.tool == "akort.plan_manage"
+            && step.action.as_deref() == Some("commit_dag")
+        {
+            call.args = crate::plan_grade::golden_oneshot_dag_args();
+        }
+        turns[turn].push(call);
     }
     Transcript { turns }
 }
@@ -967,15 +1035,31 @@ pub fn golden_transcript(case: &Case) -> Transcript {
 /// The grader must accept the case's own golden path and reject it with the first step removed.
 pub fn grader_self_check(case: &Case) -> Vec<String> {
     let golden = golden_transcript(case);
-    let mut errors: Vec<String> = grade(case, &golden)
-        .into_iter()
-        .map(|f| format!("golden path fails its own case: {f}"))
-        .collect();
+    let plan_validation = case.expect.live_plan_grade.as_ref().map(|_| {
+        let args = golden
+            .turns
+            .iter()
+            .flatten()
+            .find(|c| c.tool == "akort.plan_manage" && c.action.as_deref() == Some("commit_dag"))
+            .map(|c| c.args.clone())
+            .unwrap_or_else(crate::plan_grade::golden_oneshot_dag_args);
+        crate::plan_grade::capture_golden_plan_validation(case, &args)
+    });
+    let mut errors: Vec<String> =
+        grade_with_prose_and_plan(case, &golden, &[], plan_validation.as_ref())
+            .into_iter()
+            .map(|f| format!("golden path fails its own case: {f}"))
+            .collect();
+    if case.expect.live_plan_grade.is_some()
+        && grade_with_prose_and_plan(case, &golden, &[], None).is_empty()
+    {
+        errors.push("case passes without live plan validation".to_owned());
+    }
     let mut truncated = golden;
     if let Some(first) = truncated.turns.iter_mut().find(|t| !t.is_empty()) {
         first.remove(0);
     }
-    if grade(case, &truncated).is_empty() {
+    if grade_with_prose_and_plan(case, &truncated, &[], plan_validation.as_ref()).is_empty() {
         errors.push("case passes without its first sequence step".to_owned());
     }
     errors
@@ -1021,6 +1105,10 @@ impl StateDir {
             std::env::temp_dir().join(format!("akort-evals-{label}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&path)?;
         Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 }
 

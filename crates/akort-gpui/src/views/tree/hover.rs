@@ -7,6 +7,7 @@ use gpui::{
 
 use crate::perf::{Camera, CameraTween};
 use crate::session::{DesktopSession, PanelTab, WindowSlot};
+use crate::views::repaint;
 use crate::views::tree::TreeInteractionTarget;
 
 pub const TRAY_HEIGHT_PX: f32 = 30.0;
@@ -455,6 +456,8 @@ pub struct WindowTreeSlot {
     pub menu_was_open_for_active: bool,
     pub focus_handle: Option<FocusHandle>,
     pub space_held: bool,
+    /// The user picked Canvas in this window, so a narrow panel keeps it.
+    pub canvas_chosen: bool,
     pub camera_tween: Option<CameraTween>,
     pub pending_camera_commit: Option<(Camera, bool)>,
     pub window_observers: Vec<Subscription>,
@@ -570,8 +573,7 @@ impl TreeWindowRegistry {
 pub fn is_main_tree_visible(session: &DesktopSession) -> bool {
     session.active_tab == PanelTab::Tree
         && session.inline_agent.is_none()
-        && session.active_management.is_none()
-        && !session.settings_open
+        && !session.full_page_open()
         && !session.tree_outline_mode
 }
 
@@ -652,7 +654,8 @@ pub fn schedule_frame_if_animating(
         if reduce_motion {
             slot.hover.snap_animation_if_reduced(true);
             slot.frame_scheduled_gen = None;
-            window.refresh();
+            // The board calls this while it is drawn, when a repaint would be lost.
+            window.defer(cx, repaint::panel);
             return;
         }
         let generation = slot.hover.generation;
@@ -688,9 +691,9 @@ pub fn schedule_frame_if_animating(
                 (stepped, slot.hover.is_animating())
             }
         };
-        // Refresh only this window so hover glide never invalidates DesktopSession or sibling windows.
+        // Repaint only the panel so hover glide never invalidates DesktopSession or sibling windows.
         if stepped {
-            window.refresh();
+            repaint::panel(window, cx);
         }
         if still_animating {
             schedule_frame_if_animating(session, target, window, window_id, cx);

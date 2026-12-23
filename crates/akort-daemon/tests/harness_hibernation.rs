@@ -1082,6 +1082,7 @@ mod gated_dispatch {
                     v1::SendRequest {
                         meta: meta(Self::coordinator_target(), 0),
                         message_ref: Some(message_ref),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1869,12 +1870,9 @@ mod gated_dispatch {
         }
 
         fn has_marker(&self, label: &str) -> bool {
-            let label = label.to_owned();
-            self.daemon.read(move |s| {
-                s.tables.transcript.values().any(|item| {
-                    item.thread_id == ids::THREAD_COORDINATOR
-                        && matches!(&item.body, Some(v1::transcript_item::Body::Marker(m)) if m.label == label)
-                })
+            let rows = self.daemon.transcript_rows(ids::THREAD_COORDINATOR);
+            rows.expect("rows").iter().any(|item| {
+                matches!(&item.body, Some(v1::transcript_item::Body::Marker(m)) if m.label == label)
             })
         }
 
@@ -3665,6 +3663,7 @@ mod dispatch_runner {
                 v1::SendRequest {
                     meta: meta(coordinator_target(), 0),
                     message_ref: Some(staged),
+                    ..Default::default()
                 },
             )
             .await
@@ -4202,15 +4201,15 @@ mod owner_live_release {
 
         /// The Owner-facing transcript marker that native context was discarded.
         fn recovered_cold(&self) -> bool {
-            self.daemon.read(|s| {
-                s.rows::<v1::TranscriptItem>().values().any(|item| {
+            super::common::agent_transcripts(&self.daemon)
+                .iter()
+                .any(|item| {
                     matches!(
                         &item.body,
                         Some(v1::transcript_item::Body::Marker(marker))
                             if marker.label.starts_with(akort_daemon::mission::OWNER_RECOVERED_COLD)
                     )
                 })
-            })
         }
 
         fn reattaches(&self) -> usize {
@@ -4269,6 +4268,7 @@ mod owner_live_release {
             .submit_owner(v1::SendRequest {
                 meta: meta(coordinator_target(), 0),
                 message_ref: Some(staged),
+                ..Default::default()
             })
             .await;
         assert_accepted(&sent);

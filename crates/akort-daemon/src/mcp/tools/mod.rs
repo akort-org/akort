@@ -14,9 +14,12 @@ use crate::{mission, plan_engine};
 
 mod actions;
 mod adopt;
+mod commit_dag;
 mod cross_read;
 mod handlers;
 pub(crate) mod next_step;
+mod pipelining;
+mod schedule;
 mod schema;
 pub(crate) mod spawn;
 #[cfg(test)]
@@ -300,7 +303,12 @@ async fn finish_call(
     raw_payload: Value,
 ) -> Result<ToolCallResult, McpError> {
     let is_error = payload_is_error(&raw_payload);
-    let (payload, artifact_ref) = spill_payload_if_oversized(daemon, actor, raw_payload).await?;
+    let is_dry_run = raw_payload.get("dry_run").and_then(Value::as_bool) == Some(true);
+    let (payload, artifact_ref) = if is_dry_run {
+        (raw_payload, None)
+    } else {
+        spill_payload_if_oversized(daemon, actor, raw_payload).await?
+    };
     Ok(ToolCallResult {
         tool_name: tool_name.to_owned(),
         client_request_id: request_id,
@@ -371,6 +379,8 @@ pub(crate) enum PreparedSpill {
         payload_bytes: Vec<u8>,
         digest: String,
         preview: String,
+        preserved_phase: Option<Value>,
+        preserved_next_step: Option<Value>,
     },
 }
 
@@ -380,6 +390,10 @@ impl PreparedSpill {
         if serialized.len() <= SPILL_THRESHOLD_BYTES {
             return Ok(Self::Inline(payload));
         }
+        let preserved_next_step = payload.get("next_step").cloned();
+        let preserved_phase = preserved_next_step
+            .as_ref()
+            .and_then(|_| payload.get("phase").cloned());
         let preview = truncate_utf8(&serialized, SPILL_PREVIEW_BYTES).to_owned();
         let payload_bytes = serialized.into_bytes();
         Ok(Self::Oversized {
@@ -387,19 +401,31 @@ impl PreparedSpill {
             digest: sha256_prefixed(&payload_bytes),
             payload_bytes,
             preview,
+            preserved_phase,
+            preserved_next_step,
         })
     }
 
     pub(crate) fn commit(self, tx: &mut crate::storage::Tx) -> (Value, Option<JsonRef>) {
-        let (author_id, payload_bytes, digest, preview) = match self {
-            Self::Inline(payload) => return (payload, None),
-            Self::Oversized {
-                author_id,
-                payload_bytes,
-                digest,
-                preview,
-            } => (author_id, payload_bytes, digest, preview),
-        };
+        let (author_id, payload_bytes, digest, preview, preserved_phase, preserved_next_step) =
+            match self {
+                Self::Inline(payload) => return (payload, None),
+                Self::Oversized {
+                    author_id,
+                    payload_bytes,
+                    digest,
+                    preview,
+                    preserved_phase,
+                    preserved_next_step,
+                } => (
+                    author_id,
+                    payload_bytes,
+                    digest,
+                    preview,
+                    preserved_phase,
+                    preserved_next_step,
+                ),
+            };
         let artifact_id = format!("mcp-spill-{}", uuid::Uuid::now_v7());
         let art_ref = tx.make_ref("artifacts", &artifact_id, 1);
         tx.put(v1::Artifact {
@@ -420,7 +446,7 @@ impl PreparedSpill {
             });
         }
         let json_ref = JsonRef::from(&art_ref);
-        let envelope = json!({
+        let mut envelope = json!({
             "spilled": true,
             "artifact_ref": json_ref,
             "total_bytes": payload_bytes.len(),
@@ -428,6 +454,14 @@ impl PreparedSpill {
             "digest": digest,
             "preview": preview,
         });
+        if let Some(map) = envelope.as_object_mut() {
+            if let Some(phase) = preserved_phase {
+                map.insert("phase".to_owned(), phase);
+            }
+            if let Some(next_step) = preserved_next_step {
+                map.insert("next_step".to_owned(), next_step);
+            }
+        }
         (envelope, Some(json_ref))
     }
 }
@@ -1153,12 +1187,19 @@ mod narrowing_tests {
                 role.as_str()
             );
             let granted = project_tools_for_role(role, &surface(Some(&every_capability)));
-            let ungated = baseline
-                .iter()
-                .filter(|tool| !matches!(tool.name.as_str(), "akort.docs" | "akort.browser"));
+            let ungated = baseline.iter().filter(|tool| {
+                !matches!(
+                    tool.name.as_str(),
+                    "akort.docs"
+                        | "akort.browser"
+                        | "akort.schedule_task"
+                        | "akort.list_scheduled_tasks"
+                        | "akort.delete_scheduled_task"
+                )
+            });
             assert!(
                 granted.iter().eq(ungated),
-                "{} keeps everything but the capability-less docs/browser tools",
+                "{} keeps everything but the capability-less docs/browser/schedule tools",
                 role.as_str()
             );
         }
@@ -1182,7 +1223,14 @@ mod narrowing_tests {
                             cap.name()
                         ),
                         None => assert!(
-                            matches!(tool, McpTool::Docs | McpTool::Browser),
+                            matches!(
+                                tool,
+                                McpTool::Docs
+                                    | McpTool::Browser
+                                    | McpTool::ScheduleTask
+                                    | McpTool::ListScheduledTasks
+                                    | McpTool::DeleteScheduledTask
+                            ),
                             "{} {} {action:?} has no capability",
                             role.as_str(),
                             tool.name()

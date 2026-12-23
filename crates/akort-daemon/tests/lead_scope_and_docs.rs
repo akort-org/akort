@@ -29,8 +29,6 @@ use common::{TestDir, clock, open_plain, open_seeded, owner};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-const COUNTS: [usize; 11] = [20, 19, 24, 11, 11, 11, 8, 12, 9, 11, 7];
-
 // ---------------------------------------------------------------- shared harness (patterns from mcp_gateway.rs)
 
 async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str, role: &str, mission_id: &str) {
@@ -579,16 +577,9 @@ impl Rotation {
     }
 
     fn markers(&self) -> Vec<v1::TranscriptItem> {
-        self.daemon.read(|s| {
-            let mut items: Vec<_> = s
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == self.thread)
-                .cloned()
-                .collect();
-            items.sort_by_key(|item| item.ordinal);
-            items
-        })
+        self.daemon
+            .transcript_rows(&self.thread)
+            .expect("transcript rows")
     }
 
     fn marker_ids(&self, prefix: &str) -> Vec<String> {
@@ -1191,6 +1182,7 @@ async fn docs_over_mcp_end_to_end() {
         depth: 1,
         worktree_path: None,
         owned_files: vec!["crates/stream/src/lib.rs".into()],
+        interaction_mode: None,
         stages: vec![],
     };
     let instructions = build_role_instructions(CanonicalRole::Lead, &[]).for_turn_one(&ctx, &hints);
@@ -1577,6 +1569,7 @@ async fn turn_one_preamble_includes_the_doc_hint() {
         depth: 1,
         worktree_path: None,
         owned_files: vec!["crates/hint/src/lib.rs".into()],
+        interaction_mode: None,
         stages: vec![],
     };
     let with = build_role_instructions(CanonicalRole::Lead, &[])
@@ -1625,6 +1618,11 @@ fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
         "list_stale",
         "rebuild_index",
     ];
+    const SCHEDULE_TOOLS: [&str; 3] = [
+        "akort.schedule_task",
+        "akort.list_scheduled_tasks",
+        "akort.delete_scheduled_task",
+    ];
     let mut counts = Vec::new();
     for role in CanonicalRole::ALL {
         let tools = list_tools_for_role(role);
@@ -1635,6 +1633,13 @@ fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
             role,
             CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
         );
+        for name in SCHEDULE_TOOLS {
+            assert_eq!(
+                tools.iter().any(|tool| tool.name == name),
+                coordinator,
+                "{role:?} {name}"
+            );
+        }
         let scope_reader = matches!(role, CanonicalRole::Reviewer | CanonicalRole::SpecReviewer);
         match (coordinator, scope_reader) {
             (true, _) => {
@@ -1671,7 +1676,7 @@ fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
             }
         }
     }
-    assert_eq!(counts, COUNTS);
+    assert_eq!(counts, common::ROLE_TOOL_COUNTS);
 }
 
 // ---------------------------------------------------------------- 8. external baseline

@@ -78,15 +78,74 @@ fn by_ref<'a, T: HasRef + Clone + 'a>(items: impl IntoIterator<Item = &'a T>) ->
         .collect()
 }
 
-fn target(window: &Option<v1::Window>) -> v1::Target {
+pub(super) fn target(window: &Option<v1::Window>) -> v1::Target {
     window
         .as_ref()
         .and_then(|w| w.target.clone())
         .unwrap_or_default()
 }
 
+pub(super) fn window_project_id(window: &Option<v1::Window>) -> &str {
+    window
+        .as_ref()
+        .and_then(|w| w.target.as_ref())
+        .and_then(|t| t.project_id.as_deref())
+        .unwrap_or_default()
+}
+
+pub(super) fn with_project_scope(base: String, project_id: &str) -> String {
+    if project_id.is_empty() {
+        base
+    } else {
+        format!("{base}:project={project_id}")
+    }
+}
+
+fn mission_in_project(w: &World, mission_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || w.missions
+            .get(mission_id)
+            .is_some_and(|m| m.mission.project_id == project_id)
+}
+
+fn agent_in_project(w: &World, agent_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || w.agent_mission(agent_id)
+            .is_some_and(|m| mission_in_project(w, &m, project_id))
+}
+
+pub(super) fn node_in_project(w: &World, node_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || w.node_mission(node_id)
+            .is_some_and(|m| mission_in_project(w, &m, project_id))
+}
+
+fn thread_in_project(w: &World, thread_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || w.thread_mission(thread_id)
+            .is_some_and(|m| mission_in_project(w, &m, project_id))
+}
+
+fn edge_in_project(w: &World, edge: &v1::Edge, project_id: &str) -> bool {
+    project_id.is_empty()
+        || w.node_mission(&edge.dependent_id)
+            .or_else(|| w.node_mission(&edge.prerequisite_id))
+            .is_some_and(|m| mission_in_project(w, &m, project_id))
+}
+
+fn pr_in_project(w: &World, pr: &v1::PullRequest, project_id: &str) -> bool {
+    project_id.is_empty() || (!pr.lane_id.is_empty() && node_in_project(w, &pr.lane_id, project_id))
+}
+
+fn pr_id_in_project(w: &World, pr_id: &str, project_id: &str) -> bool {
+    project_id.is_empty()
+        || w.prs
+            .get(pr_id)
+            .is_some_and(|pr| pr_in_project(w, pr, project_id))
+}
+
 /// The daemon's `paging::backward` on SQL-backed lists: unknown directions are invalid, AROUND is unserved.
-fn check_sql_direction(window: Option<&v1::Window>) -> R<()> {
+pub(crate) fn check_sql_direction(window: Option<&v1::Window>) -> R<()> {
     let Some(raw) = window.and_then(|w| w.direction) else {
         return Ok(());
     };
@@ -122,9 +181,22 @@ impl Shared {
         req: v1::ListProjectsRequest,
     ) -> R<v1::ListProjectsResponse> {
         let w = self.world.lock();
+        let t = target(&req.window);
+        let project_id = t.project_id.as_deref().unwrap_or_default();
+        let scope = if project_id.is_empty() {
+            "projects".to_owned()
+        } else {
+            format!("projects:{project_id}")
+        };
+        let rows = w
+            .projects
+            .values()
+            .filter(|project| project_id.is_empty() || project.rid() == project_id)
+            .map(|project| Row::new(project.rid(), project.rid(), project.clone()))
+            .collect();
         respond!(
             ListProjectsResponse,
-            w.page("projects", req.window.as_ref(), by_ref(w.projects.values()))?
+            w.page(&scope, req.window.as_ref(), rows)?
         )
     }
 
@@ -163,21 +235,17 @@ impl Shared {
         req: v1::ListMissionsRequest,
     ) -> R<v1::ListMissionsResponse> {
         let w = self.world.lock();
-        let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let rows = w
             .missions
             .values()
-            .filter(|m| {
-                t.project_id
-                    .as_ref()
-                    .is_none_or(|p| &m.mission.project_id == p)
-            })
+            .filter(|m| project_id.is_empty() || m.mission.project_id == project_id)
             .map(|m| Row::new(m.mission.rid(), m.mission.rid(), m.mission.clone()))
             .collect();
         respond!(
             ListMissionsResponse,
             w.page(
-                &format!("missions|{:?}", t.project_id),
+                &with_project_scope("missions".into(), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -187,6 +255,7 @@ impl Shared {
     pub(crate) fn list_waves(&self, req: v1::ListWavesRequest) -> R<v1::ListWavesResponse> {
         let w = self.world.lock();
         let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let root = t
             .mission_id
             .as_ref()
@@ -196,12 +265,19 @@ impl Shared {
         let rows = w
             .waves
             .values()
-            .filter(|wave| parent.as_ref().is_none_or(|p| &wave.parent_id == p))
+            .filter(|wave| {
+                parent.as_ref().is_none_or(|p| &wave.parent_id == p)
+                    && agent_in_project(&w, &wave.parent_id, project_id)
+            })
             .map(|wave| Row::new(format!("{:08}", wave.generation), wave.rid(), wave.clone()))
             .collect();
         respond!(
             ListWavesResponse,
-            w.page(&format!("waves|{parent:?}"), req.window.as_ref(), rows)?
+            w.page(
+                &with_project_scope(format!("waves|{parent:?}"), project_id),
+                req.window.as_ref(),
+                rows
+            )?
         )
     }
 
@@ -216,10 +292,14 @@ impl Shared {
         }
         let w = self.world.lock();
         let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let rows = w
             .transcript
             .values()
-            .filter(|i| t.thread_id.as_ref().is_none_or(|th| &i.thread_id == th))
+            .filter(|i| {
+                t.thread_id.as_ref().is_none_or(|th| &i.thread_id == th)
+                    && thread_in_project(&w, &i.thread_id, project_id)
+            })
             .map(|i| {
                 Row::new(
                     format!("{}:{:012}", i.thread_id, i.ordinal),
@@ -231,7 +311,7 @@ impl Shared {
         respond!(
             ListTranscriptResponse,
             w.page(
-                &format!("transcript|{:?}", t.thread_id),
+                &with_project_scope(format!("transcript|{:?}", t.thread_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -241,10 +321,14 @@ impl Shared {
     pub(crate) fn list_markers(&self, req: v1::ListMarkersRequest) -> R<v1::ListMarkersResponse> {
         let w = self.world.lock();
         let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let rows = w
             .markers
             .values()
-            .filter(|m| t.thread_id.as_ref().is_none_or(|th| &m.thread_id == th))
+            .filter(|m| {
+                t.thread_id.as_ref().is_none_or(|th| &m.thread_id == th)
+                    && thread_in_project(&w, &m.thread_id, project_id)
+            })
             .map(|m| {
                 Row::new(
                     format!("{}:{:012}", m.thread_id, m.ordinal),
@@ -256,7 +340,7 @@ impl Shared {
         respond!(
             ListMarkersResponse,
             w.page(
-                &format!("markers|{:?}", t.thread_id),
+                &with_project_scope(format!("markers|{:?}", t.thread_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -266,10 +350,14 @@ impl Shared {
     pub(crate) fn list_queue(&self, req: v1::ListQueueRequest) -> R<v1::ListQueueResponse> {
         let w = self.world.lock();
         let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let rows = w
             .queue
             .values()
-            .filter(|q| t.thread_id.as_ref().is_none_or(|th| &q.thread_id == th))
+            .filter(|q| {
+                t.thread_id.as_ref().is_none_or(|th| &q.thread_id == th)
+                    && thread_in_project(&w, &q.thread_id, project_id)
+            })
             .map(|q| {
                 Row::new(
                     format!("{}:{}", q.thread_id, q.order_key),
@@ -281,7 +369,7 @@ impl Shared {
         respond!(
             ListQueueResponse,
             w.page(
-                &format!("queue|{:?}", t.thread_id),
+                &with_project_scope(format!("queue|{:?}", t.thread_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -340,10 +428,14 @@ impl Shared {
     pub(crate) fn list_todos(&self, req: v1::ListTodosRequest) -> R<v1::ListTodosResponse> {
         let w = self.world.lock();
         let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let rows = w
             .todos
             .values()
-            .filter(|todo| t.entity_id.as_ref().is_none_or(|a| &todo.agent_id == a))
+            .filter(|todo| {
+                t.entity_id.as_ref().is_none_or(|a| &todo.agent_id == a)
+                    && agent_in_project(&w, &todo.agent_id, project_id)
+            })
             .map(|todo| {
                 Row::new(
                     format!("{}:{:06}", todo.agent_id, todo.ordinal),
@@ -355,7 +447,7 @@ impl Shared {
         respond!(
             ListTodosResponse,
             w.page(
-                &format!("todos|{:?}", t.entity_id),
+                &with_project_scope(format!("todos|{:?}", t.entity_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -369,6 +461,7 @@ impl Shared {
     ) -> R<v1::ListRequestsResponse> {
         let w = self.world.lock();
         let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let rows = w
             .requests
             .values()
@@ -376,6 +469,7 @@ impl Shared {
                 t.mission_id
                     .as_ref()
                     .is_none_or(|m| w.agent_mission(&r.source_id).as_ref() == Some(m))
+                    && agent_in_project(&w, &r.source_id, project_id)
             })
             .map(|r| {
                 let created = r.created_at.as_ref().map_or(0, |c| c.seconds);
@@ -391,7 +485,7 @@ impl Shared {
         respond!(
             ListRequestsResponse,
             w.page(
-                &format!("requests|{:?}", t.mission_id),
+                &with_project_scope(format!("requests|{:?}", t.mission_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -469,6 +563,7 @@ impl Shared {
 
     pub(crate) fn list_subtree(&self, req: v1::ListSubtreeRequest) -> R<v1::ListSubtreeResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let root = w
             .agents
             .get(&req.root_id)
@@ -485,7 +580,9 @@ impl Shared {
             .filter(|a| a.mission_id == root.mission_id && w.descends_from(&a.agent, &req.root_id))
             .filter(|a| {
                 let depth = a.depth - base;
-                depth >= req.min_depth && depth <= max
+                depth >= req.min_depth
+                    && depth <= max
+                    && agent_in_project(&w, a.agent.rid(), project_id)
             })
             .map(|a| {
                 Row::new(
@@ -495,9 +592,12 @@ impl Shared {
                 )
             })
             .collect();
-        let scope = format!(
-            "subtree|{}|{}|{}",
-            req.root_id, req.min_depth, req.max_depth
+        let scope = with_project_scope(
+            format!(
+                "subtree|{}|{}|{}",
+                req.root_id, req.min_depth, req.max_depth
+            ),
+            project_id,
         );
         respond!(
             ListSubtreeResponse,
@@ -539,16 +639,20 @@ impl Shared {
         req: v1::ListFoldedMilestonesRequest,
     ) -> R<v1::ListFoldedMilestonesResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .tree_milestones
             .values()
-            .filter(|m| req.root_id.is_empty() || m.root_agent_id == req.root_id)
+            .filter(|m| {
+                (req.root_id.is_empty() || m.root_agent_id == req.root_id)
+                    && agent_in_project(&w, &m.root_agent_id, project_id)
+            })
             .map(|m| Row::new(m.rid(), m.rid(), m.clone()))
             .collect();
         respond!(
             ListFoldedMilestonesResponse,
             w.page(
-                &format!("folded|{}", req.root_id),
+                &with_project_scope(format!("folded|{}", req.root_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -665,9 +769,16 @@ impl Shared {
 
     pub(crate) fn list_nodes(&self, req: v1::ListNodesRequest) -> R<v1::ListNodesResponse> {
         let w = self.world.lock();
+        let t = target(&req.window);
+        let mission_id = t.mission_id.as_deref().unwrap_or_default();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .nodes
             .values()
+            .filter(|n| {
+                (mission_id.is_empty() || n.mission_id == mission_id)
+                    && node_in_project(&w, &n.node.id, project_id)
+            })
             .map(|n| {
                 Row::new(
                     format!("{:08}", n.ordinal),
@@ -678,15 +789,29 @@ impl Shared {
             .collect();
         respond!(
             ListNodesResponse,
-            w.page("nodes", req.window.as_ref(), rows)?
+            w.page(
+                &with_project_scope(format!("nodes|{mission_id}"), project_id),
+                req.window.as_ref(),
+                rows
+            )?
         )
     }
 
     pub(crate) fn list_edges(&self, req: v1::ListEdgesRequest) -> R<v1::ListEdgesResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
+        let rows = by_ref(
+            w.edges
+                .values()
+                .filter(|edge| edge_in_project(&w, edge, project_id)),
+        );
         respond!(
             ListEdgesResponse,
-            w.page("edges", req.window.as_ref(), by_ref(w.edges.values()))?
+            w.page(
+                &with_project_scope("edges".into(), project_id),
+                req.window.as_ref(),
+                rows
+            )?
         )
     }
 
@@ -727,16 +852,20 @@ impl Shared {
     ) -> R<v1::ListFindingsResponse> {
         let w = self.world.lock();
         let t = target(&req.window);
+        let project_id = window_project_id(&req.window);
         let rows = w
             .findings
             .values()
-            .filter(|f| t.node_id.as_ref().is_none_or(|n| &f.lane_id == n))
+            .filter(|f| {
+                t.node_id.as_ref().is_none_or(|n| &f.lane_id == n)
+                    && node_in_project(&w, &f.lane_id, project_id)
+            })
             .map(|f| Row::new(f.rid(), f.rid(), f.clone()))
             .collect();
         respond!(
             ListFindingsResponse,
             w.page(
-                &format!("findings|{:?}", t.node_id),
+                &with_project_scope(format!("findings|{:?}", t.node_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -748,12 +877,18 @@ impl Shared {
         req: v1::ListMilestonesRequest,
     ) -> R<v1::ListMilestonesResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
+        let rows = by_ref(
+            w.plan_milestones
+                .values()
+                .filter(|m| node_in_project(&w, &m.boundary_node_id, project_id)),
+        );
         respond!(
             ListMilestonesResponse,
             w.page(
-                "milestones",
+                &with_project_scope("milestones".into(), project_id),
                 req.window.as_ref(),
-                by_ref(w.plan_milestones.values())
+                rows
             )?
         )
     }
@@ -790,10 +925,14 @@ impl Shared {
         req: v1::ListFileLocksRequest,
     ) -> R<v1::ListFileLocksResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .file_locks
             .values()
-            .filter(|l| req.repo_id.is_empty() || l.repo_id == req.repo_id)
+            .filter(|l| {
+                (req.repo_id.is_empty() || l.repo_id == req.repo_id)
+                    && node_in_project(&w, &l.holder_lane_id, project_id)
+            })
             .map(|l| {
                 Row::new(
                     format!("{}:{}", l.repo_id, l.canonical_path),
@@ -805,7 +944,7 @@ impl Shared {
         respond!(
             ListFileLocksResponse,
             w.page(
-                &format!("file_locks|{}", req.repo_id),
+                &with_project_scope(format!("file_locks|{}", req.repo_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -832,16 +971,20 @@ impl Shared {
         req: v1::ListLandingStagesRequest,
     ) -> R<v1::ListLandingStagesResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .landing_stages
             .values()
-            .filter(|s| req.lane_id.is_empty() || s.lane_id == req.lane_id)
+            .filter(|s| {
+                (req.lane_id.is_empty() || s.lane_id == req.lane_id)
+                    && node_in_project(&w, &s.lane_id, project_id)
+            })
             .map(|s| Row::new(s.rid(), s.rid(), s.clone()))
             .collect();
         respond!(
             ListLandingStagesResponse,
             w.page(
-                &format!("landing|{}", req.lane_id),
+                &with_project_scope(format!("landing|{}", req.lane_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -956,12 +1099,21 @@ impl Shared {
 
     pub(crate) fn list_prs(&self, req: v1::ListPrsRequest) -> R<v1::ListPrsResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .prs
             .values()
+            .filter(|p| pr_in_project(&w, p, project_id))
             .map(|p| Row::new(format!("{}:{:08}", p.repo_id, p.number), p.rid(), p.clone()))
             .collect();
-        respond!(ListPrsResponse, w.page("prs", req.window.as_ref(), rows)?)
+        respond!(
+            ListPrsResponse,
+            w.page(
+                &with_project_scope("prs".into(), project_id),
+                req.window.as_ref(),
+                rows
+            )?
+        )
     }
 
     pub(crate) fn list_pr_checks(
@@ -969,16 +1121,20 @@ impl Shared {
         req: v1::ListPrChecksRequest,
     ) -> R<v1::ListPrChecksResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .pr_checks
             .values()
-            .filter(|c| req.pr_id.is_empty() || c.pr_id == req.pr_id)
+            .filter(|c| {
+                (req.pr_id.is_empty() || c.pr_id == req.pr_id)
+                    && pr_id_in_project(&w, &c.pr_id, project_id)
+            })
             .map(|c| Row::new(c.rid(), c.rid(), c.clone()))
             .collect();
         respond!(
             ListPrChecksResponse,
             w.page(
-                &format!("pr_checks|{}", req.pr_id),
+                &with_project_scope(format!("pr_checks|{}", req.pr_id), project_id),
                 req.window.as_ref(),
                 rows
             )?
@@ -990,29 +1146,45 @@ impl Shared {
         req: v1::ListReviewGuideRequest,
     ) -> R<v1::ListReviewGuideResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .guide
             .values()
-            .filter(|g| req.pr_id.is_empty() || g.pr_id == req.pr_id)
+            .filter(|g| {
+                (req.pr_id.is_empty() || g.pr_id == req.pr_id)
+                    && pr_id_in_project(&w, &g.pr_id, project_id)
+            })
             .map(|g| Row::new(format!("{:08}", g.ordinal), g.rid(), g.clone()))
             .collect();
         respond!(
             ListReviewGuideResponse,
-            w.page(&format!("guide|{}", req.pr_id), req.window.as_ref(), rows)?
+            w.page(
+                &with_project_scope(format!("guide|{}", req.pr_id), project_id),
+                req.window.as_ref(),
+                rows
+            )?
         )
     }
 
     pub(crate) fn list_threads(&self, req: v1::ListThreadsRequest) -> R<v1::ListThreadsResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .threads
             .values()
-            .filter(|t| req.pr_id.is_empty() || t.pr_id == req.pr_id)
+            .filter(|t| {
+                (req.pr_id.is_empty() || t.pr_id == req.pr_id)
+                    && pr_id_in_project(&w, &t.pr_id, project_id)
+            })
             .map(|t| Row::new(t.rid(), t.rid(), t.clone()))
             .collect();
         respond!(
             ListThreadsResponse,
-            w.page(&format!("threads|{}", req.pr_id), req.window.as_ref(), rows)?
+            w.page(
+                &with_project_scope(format!("threads|{}", req.pr_id), project_id),
+                req.window.as_ref(),
+                rows
+            )?
         )
     }
 
@@ -1128,14 +1300,19 @@ impl Shared {
 
     pub(crate) fn list_pins(&self, req: v1::ListPinsRequest) -> R<v1::ListPinsResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .pins
             .values()
             .filter(|p| req.account_key.as_ref().is_none_or(|a| &p.account_key == a))
             .filter(|p| req.agent_id.as_ref().is_none_or(|a| &p.agent_id == a))
+            .filter(|p| agent_in_project(&w, &p.agent_id, project_id))
             .map(|p| Row::new(p.agent_id.clone(), p.rid(), p.clone()))
             .collect();
-        let scope = format!("pins|{:?}|{:?}", req.account_key, req.agent_id);
+        let scope = with_project_scope(
+            format!("pins|{:?}|{:?}", req.account_key, req.agent_id),
+            project_id,
+        );
         respond!(ListPinsResponse, w.page(&scope, req.window.as_ref(), rows)?)
     }
 
@@ -1236,10 +1413,12 @@ impl Shared {
         req: v1::ListRouteHistoryRequest,
     ) -> R<v1::ListRouteHistoryResponse> {
         let w = self.world.lock();
+        let project_id = window_project_id(&req.window);
         let rows = w
             .route_history
             .values()
             .filter(|e| req.agent_id.as_ref().is_none_or(|a| &e.agent_id == a))
+            .filter(|e| agent_in_project(&w, &e.agent_id, project_id))
             .map(|e| {
                 let at = e.occurred_at.as_ref().map_or(0, |t| t.seconds);
                 Row::new(
@@ -1252,7 +1431,7 @@ impl Shared {
         respond!(
             ListRouteHistoryResponse,
             w.page(
-                &format!("route_history|{:?}", req.agent_id),
+                &with_project_scope(format!("route_history|{:?}", req.agent_id), project_id),
                 req.window.as_ref(),
                 rows
             )?

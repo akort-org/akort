@@ -2286,16 +2286,13 @@ mod tests {
                 "{ADVISORY_MARKER_PREFIX}{}:agent-usage-worker",
                 AdvisoryKind::HighContext.as_str()
             );
-            daemon.read(|state| {
-                state
-                    .rows::<v1::TranscriptItem>()
-                    .values()
-                    .filter(|item| item.thread_id == "thread-agent-usage-lead")
-                    .filter(|item| {
-                        matches!(&item.body, Some(v1::transcript_item::Body::Marker(m)) if m.marker_id == marker)
-                    })
-                    .count()
-            })
+            let rows = daemon.transcript_rows("thread-agent-usage-lead");
+            rows.expect("rows")
+                .iter()
+                .filter(|item| {
+                    matches!(&item.body, Some(v1::transcript_item::Body::Marker(m)) if m.marker_id == marker)
+                })
+                .count()
         };
 
         fake.emit_usage(&worker, usage(HIGH_CONTEXT_TOKENS)).await;

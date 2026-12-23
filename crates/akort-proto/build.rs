@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
-const PROTOS: [&str; 14] = [
+const PROTOS: [&str; 16] = [
     "common",
+    "project",
     "mission",
     "tree",
     "plan",
@@ -15,6 +16,7 @@ const PROTOS: [&str; 14] = [
     "artifact",
     "browser",
     "update",
+    "schedule",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

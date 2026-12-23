@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 
 use crate::behavioral::{
     BehavioralDriver, BehavioralRun, Call, Case, CaseEnv, Outcome, Transcript, system_prompt,
-    trace_digest_with_prose,
+    trace_digest_full,
 };
 use crate::provider::{
     Evidence, ProviderRequest, claude_available, claude_print_args, parse_claude_output,
@@ -548,6 +548,7 @@ async fn seed_case(
         Some("delta_handoff_comprehension" | "no_unnecessary_spawn")
     );
     let seed_stages = case_name == Some("delegate_requires_stages");
+    let oneshot_case = case_name == Some("speccer_oneshot_dag");
     let lane_revision = if matches!(
         case_name,
         Some("delegate_requires_stages" | "nudge_convergence")
@@ -678,6 +679,14 @@ async fn seed_case(
             {
                 seed_lead_scope(tx, &agent_id, false, false)?;
             }
+            if oneshot_case {
+                crate::plan_grade::seed_oneshot_mission_tx(tx);
+                for id in [CASE_LEAD, agent_id.as_str()] {
+                    if let Some(meta) = tx.internal().agents.get_mut(id) {
+                        meta.mission_id = crate::plan_grade::CASE_ONESHOT_MISSION.to_owned();
+                    }
+                }
+            }
             if agent_id != CASE_LEAD {
                 put_pin(tx, CASE_LEAD)?;
             }
@@ -719,7 +728,11 @@ impl CaseServer {
         case_name: Option<&str>,
     ) -> Result<Self, String> {
         let agent_id = case_agent_id(role);
-        let mission_id = ids::MISSION_LIVE;
+        let mission_id = if case_name == Some("speccer_oneshot_dag") {
+            crate::plan_grade::CASE_ONESHOT_MISSION
+        } else {
+            ids::MISSION_LIVE
+        };
         let pin_generation = seed_case(&daemon, role, case_name).await?;
         let owner_epoch = daemon
             .read(|s| s.internal.missions.get(mission_id).map(|m| m.owner_epoch))
@@ -881,15 +894,28 @@ impl<A: McpAgent> McpDriver<A> {
             }
         }
         let transcript = server.transcript(case.turns.len());
+        let plan_validation = case.expect.live_plan_grade.as_ref().and_then(|spec| {
+            env.daemon
+                .read(|state| {
+                    crate::plan_grade::capture_live_plan_validation(state, &spec.mission_id)
+                })
+                .ok()
+        });
         server.shutdown().await?;
         if let Some(e) = failure {
             return Err(e);
         }
-        let digest = trace_digest_with_prose(case, &transcript, &assistant_texts);
+        let digest = trace_digest_full(
+            case,
+            &transcript,
+            &assistant_texts,
+            plan_validation.as_ref(),
+        );
         let evidence = merge_evidence(model, &usage, digest)?;
         Ok(BehavioralRun {
             transcript,
             assistant_texts,
+            plan_validation,
             evidence,
         })
     }

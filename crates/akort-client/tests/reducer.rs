@@ -95,7 +95,10 @@ fn apply(table: &mut InterestTable, actions: Vec<SyncAction>) -> Vec<v1::AckFram
                 generation,
                 cursor,
                 ..
-            } => table.committed(&interest_id, generation, cursor),
+            } => {
+                table.applied(&interest_id, generation, cursor);
+                table.committed(&interest_id, generation, cursor)
+            }
             _ => None,
         })
         .map(|f| ack(Some(f)))
@@ -288,19 +291,27 @@ fn gap_rebases_only_that_interest() {
 }
 
 #[test]
-fn buffer_overflow_rebases_and_epoch_change_forces_fresh_cuts() {
+fn buffer_overflow_resumes_after_the_load_and_epoch_change_forces_fresh_cuts() {
     let mut t = InterestTable::new(ENV).with_buffer_budget(64);
     t.subscribe(spec("A"));
     t.on_frame(ready("A", 1, 1));
-    let mut rebased = false;
     for cursor in 2..20 {
-        if let [SyncAction::Send(frame)] = t.on_frame(delta("A", 1, cursor)).as_slice() {
-            assert_eq!(subscribe(frame).generation, 2);
-            rebased = true;
-            break;
-        }
+        assert!(
+            t.on_frame(delta("A", 1, cursor)).is_empty(),
+            "an overflow never restarts the load"
+        );
     }
-    assert!(rebased, "per-interest byte budget enforced");
+    let installed = t.snapshot_installed("A", 1).unwrap();
+    let kept = apply(&mut t, vec![installed])[0].cursor;
+    assert!((1..19).contains(&kept), "per-interest byte budget enforced");
+    let resume = t.resume_after_overflow("A", 1).unwrap();
+    assert_eq!(
+        (
+            subscribe(&resume).generation,
+            subscribe(&resume).after_cursor
+        ),
+        (2, Some(kept))
+    );
 
     let mut t = InterestTable::new(ENV);
     t.observe_epoch("epoch-1");
@@ -940,6 +951,7 @@ fn arc_fingerprint(s: &akort_client::StoreSnapshot) -> Kept {
     }
     let mut items = Vec::new();
     keep(&mut items, "interests", &s.interests);
+    keep(&mut items, "projects", &s.projects);
     keep(&mut items, "missions", &s.missions);
     keep(&mut items, "agents", &s.agents);
     keep(&mut items, "waves", &s.waves);
@@ -1222,6 +1234,7 @@ fn import_item(id: &str, manifest_id: &str) -> v1::ImportItem {
         source_path: format!("docs/{id}.md"),
         disposition: Some(v1::ImportItemDisposition::New as i32),
         copy_ref: None,
+        ..Default::default()
     }
 }
 
@@ -2282,10 +2295,7 @@ fn wave4_delta_isolation_and_noop_mutations_preserve_arcs() {
             ..Default::default()
         }));
         assert_untouched(&before, &arc_fingerprint(&populated), &["requests"]);
-        assert_eq!(
-            populated.requests.len(),
-            (n + 1).min(akort_client::MAX_REQUESTS_RESIDENCY)
-        );
+        assert_eq!(populated.requests.len(), n + 1);
         assert!(populated.requests.contains_key("new-request"));
         let before = arc_fingerprint(&populated);
         populated.apply_change(Change::Agent(v1::Agent {
@@ -3145,8 +3155,8 @@ fn fix_f716_approval_requests_validated_budgeted_and_capped() {
     );
     assert!(capped.requests.contains_key("r00000"));
     capped.apply_change(Change::OwnerRequest(model_request("zz")));
-    assert_eq!(capped.requests.len(), MAX_REQUESTS_RESIDENCY);
-    assert!(!capped.requests.contains_key("r00000"));
+    assert_eq!(capped.requests.len(), MAX_REQUESTS_RESIDENCY + 1);
+    assert!(capped.requests.contains_key("r00000"));
     assert!(capped.requests.contains_key("z"));
     assert!(capped.requests.contains_key("zz"));
 }

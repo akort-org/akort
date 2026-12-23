@@ -10,6 +10,9 @@ use akort_daemon::fixture::{at, ids};
 use akort_daemon::v1;
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig};
 
+/// `tools/list` size per role, in `CanonicalRole::ALL` order.
+pub const ROLE_TOOL_COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
+
 /// Isolated state directory removed on drop.
 pub struct TestDir(PathBuf);
 
@@ -51,6 +54,24 @@ pub fn open_plain(dir: &TestDir, env: &str, clock: Arc<ManualClock>) -> Arc<Akor
             .with_clock(clock),
     )
     .expect("open daemon")
+}
+
+/// Every transcript row of every agent's thread.
+pub fn agent_transcripts(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
+    let threads: std::collections::BTreeSet<String> = daemon.read(|s| {
+        let agents = s.rows::<v1::Agent>().values();
+        agents.map(|agent| agent.thread_id.clone()).collect()
+    });
+    threads
+        .iter()
+        .flat_map(|thread| daemon.transcript_rows(thread).expect("transcript rows"))
+        .collect()
+}
+
+/// The row `id` of some agent's thread.
+pub fn transcript_item(daemon: &AkortDaemon, id: &str) -> Option<v1::TranscriptItem> {
+    let mut rows = agent_transcripts(daemon).into_iter();
+    rows.find(|item| item.r#ref.as_ref().is_some_and(|r| r.id == id))
 }
 
 pub fn owner() -> Actor {

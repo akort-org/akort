@@ -13,6 +13,8 @@ use super::sanitize::{MAX_SVG_BYTES, SanitizeViolation, sanitize_svg};
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 8192;
 pub const MAX_IMAGE_PIXELS: u64 = 33_554_432;
+pub const MAX_FAVICON_DIMENSION: u32 = 1024;
+pub const MAX_FAVICON_PIXELS: u64 = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SupportedImageFormat {
@@ -20,6 +22,7 @@ pub enum SupportedImageFormat {
     Jpeg,
     Webp,
     Svg,
+    Ico,
 }
 
 impl SupportedImageFormat {
@@ -35,6 +38,7 @@ impl SupportedImageFormat {
             "image/jpeg" | "image/jpg" => Some(Self::Jpeg),
             "image/webp" => Some(Self::Webp),
             "image/svg+xml" | "image/svg" => Some(Self::Svg),
+            "image/x-icon" | "image/vnd.microsoft.icon" | "image/ico" => Some(Self::Ico),
             _ => None,
         }
     }
@@ -46,6 +50,7 @@ impl SupportedImageFormat {
             "jpg" | "jpeg" => Some(Self::Jpeg),
             "webp" => Some(Self::Webp),
             "svg" => Some(Self::Svg),
+            "ico" => Some(Self::Ico),
             _ => None,
         }
     }
@@ -60,6 +65,9 @@ impl SupportedImageFormat {
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             return Some(Self::Webp);
         }
+        if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+            return Some(Self::Ico);
+        }
         if is_likely_svg(bytes) {
             return Some(Self::Svg);
         }
@@ -72,6 +80,7 @@ impl SupportedImageFormat {
             Self::Jpeg => ImageFormat::Jpeg,
             Self::Webp => ImageFormat::Webp,
             Self::Svg => ImageFormat::Svg,
+            Self::Ico => ImageFormat::Ico,
         }
     }
 
@@ -81,6 +90,7 @@ impl SupportedImageFormat {
             Self::Jpeg => "image/jpeg",
             Self::Webp => "image/webp",
             Self::Svg => "image/svg+xml",
+            Self::Ico => "image/x-icon",
         }
     }
 
@@ -90,6 +100,7 @@ impl SupportedImageFormat {
             Self::Jpeg => "JPEG",
             Self::Webp => "WebP",
             Self::Svg => "SVG",
+            Self::Ico => "ICO",
         }
     }
 }
@@ -184,69 +195,163 @@ pub fn max_bytes_for_format(format: SupportedImageFormat) -> usize {
     }
 }
 
+fn invalid(reason: impl Into<String>) -> DecodeError {
+    DecodeError::InvalidHeader(reason.into())
+}
+
 fn be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    Some(u32::from_be_bytes(
+        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 fn be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset.checked_add(2)?)?;
-    Some(u16::from_be_bytes([slice[0], slice[1]]))
+    Some(u16::from_be_bytes(
+        bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?,
+    ))
 }
 
 fn le_u24(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(3)?)?;
-    Some(u32::from(slice[0]) | (u32::from(slice[1]) << 8) | (u32::from(slice[2]) << 16))
+    let s = bytes.get(offset..offset.checked_add(3)?)?;
+    Some(u32::from(s[0]) | (u32::from(s[1]) << 8) | (u32::from(s[2]) << 16))
+}
+
+fn le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?,
+    ))
 }
 
 fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn le_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    Some(i32::from_le_bytes(
+        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn parse_ico_dib(payload: &[u8], max_dim: u32, max_pixels: u64) -> Result<(u32, u32), DecodeError> {
+    // ICO BMP/DIB entries store BITMAPINFOHEADER with biHeight = 2 * height (XOR + AND masks).
+    if payload.len() < 40 {
+        return Err(invalid("truncated ICO DIB header"));
+    }
+    let bi_size = le_u32(payload, 0).unwrap_or(0) as usize;
+    if bi_size < 40 || bi_size > payload.len() {
+        return Err(invalid("invalid ICO DIB header size"));
+    }
+    let (bi_width, bi_height) = (
+        le_i32(payload, 4).unwrap_or(0),
+        le_i32(payload, 8).unwrap_or(0),
+    );
+    if bi_width == 0 || bi_height == 0 {
+        return Err(DecodeError::ZeroDimensions);
+    }
+    if bi_width < 0 {
+        return Err(invalid("negative ICO DIB width"));
+    }
+    let dib_w = bi_width as u32;
+    let abs_h = bi_height.unsigned_abs();
+    let dib_h = (abs_h / 2).max(1);
+    if abs_h > max_dim.saturating_mul(2) {
+        return Err(DecodeError::DimensionCapExceeded {
+            width: dib_w,
+            height: dib_h,
+            max_dim,
+        });
+    }
+    check_dimensions_with_limits(dib_w, dib_h, max_dim, max_pixels)?;
+    Ok((dib_w, dib_h))
+}
+
+fn parse_ico(bytes: &[u8], max_dim: u32, max_pixels: u64) -> Result<(u32, u32), DecodeError> {
+    if bytes.len() < 6 {
+        return Err(invalid("truncated ICO header"));
+    }
+    let count = usize::from(le_u16(bytes, 4).unwrap_or(0));
+    if le_u16(bytes, 0) != Some(0) || le_u16(bytes, 2) != Some(1) || count == 0 {
+        return Err(invalid("invalid ICO header fields"));
+    }
+    let dir_end = count
+        .checked_mul(16)
+        .and_then(|n| 6usize.checked_add(n))
+        .ok_or_else(|| invalid("ICO directory overflow"))?;
+    if dir_end > bytes.len() {
+        return Err(invalid("truncated ICO directory entries"));
+    }
+    let (mut max_w, mut max_h) = (0u32, 0u32);
+    for i in 0..count {
+        let entry = 6 + i * 16;
+        let dir_w = if bytes[entry] == 0 {
+            256
+        } else {
+            u32::from(bytes[entry])
+        };
+        let dir_h = if bytes[entry + 1] == 0 {
+            256
+        } else {
+            u32::from(bytes[entry + 1])
+        };
+        check_dimensions_with_limits(dir_w, dir_h, max_dim, max_pixels)?;
+        let data_size = le_u32(bytes, entry + 8).unwrap_or(0) as usize;
+        let data_offset = le_u32(bytes, entry + 12).unwrap_or(0) as usize;
+        let data_end = data_offset
+            .checked_add(data_size)
+            .ok_or_else(|| invalid("ICO entry payload overflow"))?;
+        if data_size == 0 || data_offset < dir_end || data_end > bytes.len() {
+            return Err(invalid("ICO entry payload out of bounds"));
+        }
+        let payload = &bytes[data_offset..data_end];
+        let (width, height) = if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let (pw, ph) = parse_png(payload)?;
+            check_dimensions_with_limits(pw, ph, max_dim, max_pixels)?;
+            (pw, ph)
+        } else {
+            parse_ico_dib(payload, max_dim, max_pixels)?
+        };
+        max_w = max_w.max(dir_w).max(width);
+        max_h = max_h.max(dir_h).max(height);
+    }
+    Ok((max_w, max_h))
 }
 
 fn parse_png(bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
     const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
     if !bytes.starts_with(SIG) {
-        return Err(DecodeError::InvalidHeader(
-            "missing PNG signature".to_owned(),
-        ));
+        return Err(invalid("missing PNG signature"));
     }
     let mut offset = SIG.len();
     let mut dimensions: Option<(u32, u32)> = None;
     let mut first = true;
     while offset + 8 <= bytes.len() {
-        let length = be_u32(bytes, offset)
-            .ok_or_else(|| DecodeError::InvalidHeader("truncated PNG chunk length".to_owned()))?
-            as usize;
+        let length =
+            be_u32(bytes, offset).ok_or_else(|| invalid("truncated PNG chunk length"))? as usize;
         let chunk_type = bytes
             .get(offset + 4..offset + 8)
-            .ok_or_else(|| DecodeError::InvalidHeader("truncated PNG chunk type".to_owned()))?;
+            .ok_or_else(|| invalid("truncated PNG chunk type"))?;
         let data_start = offset + 8;
         let data_end = data_start
             .checked_add(length)
-            .ok_or_else(|| DecodeError::InvalidHeader("PNG chunk overflow".to_owned()))?;
+            .ok_or_else(|| invalid("PNG chunk overflow"))?;
         if data_end + 4 > bytes.len() {
-            return Err(DecodeError::InvalidHeader(
-                "PNG chunk extends past end of data".to_owned(),
-            ));
+            return Err(invalid("PNG chunk extends past end of data"));
         }
         if first {
             if chunk_type != b"IHDR" || length < 8 {
-                return Err(DecodeError::InvalidHeader(
-                    "first PNG chunk is not IHDR".to_owned(),
-                ));
+                return Err(invalid("first PNG chunk is not IHDR"));
             }
-            let width = be_u32(bytes, data_start)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated IHDR".to_owned()))?;
-            let height = be_u32(bytes, data_start + 4)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated IHDR".to_owned()))?;
+            let width = be_u32(bytes, data_start).ok_or_else(|| invalid("truncated IHDR"))?;
+            let height = be_u32(bytes, data_start + 4).ok_or_else(|| invalid("truncated IHDR"))?;
             dimensions = Some((width, height));
             first = false;
         }
         match chunk_type {
             b"acTL" => {
                 return Err(DecodeError::AnimatedMediaDisallowed(
-                    "animated PNG (acTL)".to_owned(),
+                    "animated PNG (acTL)".into(),
                 ));
             }
             b"IEND" => break,
@@ -254,12 +359,12 @@ fn parse_png(bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
         }
         offset = data_end + 4;
     }
-    dimensions.ok_or_else(|| DecodeError::InvalidHeader("missing PNG IHDR".to_owned()))
+    dimensions.ok_or_else(|| invalid("missing PNG IHDR"))
 }
 
 fn parse_jpeg(bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Err(DecodeError::InvalidHeader("missing JPEG SOI".to_owned()));
+        return Err(invalid("missing JPEG SOI"));
     }
     let mut pos = 2usize;
     while pos < bytes.len() {
@@ -281,117 +386,96 @@ fn parse_jpeg(bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
         if marker == 0xD9 || marker == 0xDA {
             break;
         }
-        let length = be_u16(bytes, pos)
-            .ok_or_else(|| DecodeError::InvalidHeader("truncated JPEG segment".to_owned()))?
-            as usize;
+        let length = be_u16(bytes, pos).ok_or_else(|| invalid("truncated JPEG segment"))? as usize;
         if length < 2 {
-            return Err(DecodeError::InvalidHeader(
-                "invalid JPEG segment length".to_owned(),
-            ));
+            return Err(invalid("invalid JPEG segment length"));
         }
         let segment_end = pos
             .checked_add(length)
-            .ok_or_else(|| DecodeError::InvalidHeader("JPEG segment overflow".to_owned()))?;
+            .ok_or_else(|| invalid("JPEG segment overflow"))?;
         if segment_end > bytes.len() {
-            return Err(DecodeError::InvalidHeader(
-                "JPEG segment extends past end".to_owned(),
-            ));
+            return Err(invalid("JPEG segment extends past end"));
         }
         if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
             if length < 7 {
-                return Err(DecodeError::InvalidHeader(
-                    "short JPEG SOF segment".to_owned(),
-                ));
+                return Err(invalid("short JPEG SOF segment"));
             }
-            let height = be_u16(bytes, pos + 3)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated SOF height".to_owned()))?
-                as u32;
-            let width = be_u16(bytes, pos + 5)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated SOF width".to_owned()))?
-                as u32;
+            let height =
+                be_u16(bytes, pos + 3).ok_or_else(|| invalid("truncated SOF height"))? as u32;
+            let width =
+                be_u16(bytes, pos + 5).ok_or_else(|| invalid("truncated SOF width"))? as u32;
             return Ok((width, height));
         }
         pos = segment_end;
     }
-    Err(DecodeError::InvalidHeader(
-        "missing JPEG SOF frame header".to_owned(),
-    ))
+    Err(invalid("missing JPEG SOF frame header"))
 }
 
 fn parse_webp(bytes: &[u8]) -> Result<(u32, u32, bool), DecodeError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return Err(DecodeError::InvalidHeader(
-            "missing WebP RIFF header".to_owned(),
-        ));
+        return Err(invalid("missing WebP RIFF header"));
     }
     let chunk = bytes
         .get(12..16)
-        .ok_or_else(|| DecodeError::InvalidHeader("truncated WebP chunk".to_owned()))?;
+        .ok_or_else(|| invalid("truncated WebP chunk"))?;
     match chunk {
         b"VP8X" => {
             let flags = *bytes
                 .get(20)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated VP8X flags".to_owned()))?;
-            let anim = flags & 0x02 != 0;
-            let width = le_u24(bytes, 24)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated VP8X width".to_owned()))?
-                + 1;
-            let height = le_u24(bytes, 27)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated VP8X height".to_owned()))?
-                + 1;
-            Ok((width, height, anim))
+                .ok_or_else(|| invalid("truncated VP8X flags"))?;
+            let width = le_u24(bytes, 24).ok_or_else(|| invalid("truncated VP8X width"))? + 1;
+            let height = le_u24(bytes, 27).ok_or_else(|| invalid("truncated VP8X height"))? + 1;
+            Ok((width, height, flags & 0x02 != 0))
         }
         b"VP8L" => {
             if bytes.get(20) != Some(&0x2F) {
-                return Err(DecodeError::InvalidHeader(
-                    "invalid VP8L signature".to_owned(),
-                ));
+                return Err(invalid("invalid VP8L signature"));
             }
-            let bits = le_u32(bytes, 21)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated VP8L header".to_owned()))?;
-            let width = (bits & 0x3FFF) + 1;
-            let height = ((bits >> 14) & 0x3FFF) + 1;
-            Ok((width, height, false))
+            let bits = le_u32(bytes, 21).ok_or_else(|| invalid("truncated VP8L header"))?;
+            Ok(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1, false))
         }
         b"VP8 " => {
             let payload = bytes
                 .get(20..)
-                .ok_or_else(|| DecodeError::InvalidHeader("truncated VP8 frame".to_owned()))?;
+                .ok_or_else(|| invalid("truncated VP8 frame"))?;
             if payload.len() >= 10 && payload[0] & 0x01 == 0 && &payload[3..6] == b"\x9d\x01\x2a" {
                 let width = u32::from(u16::from_le_bytes([payload[6], payload[7]])) & 0x3FFF;
                 let height = u32::from(u16::from_le_bytes([payload[8], payload[9]])) & 0x3FFF;
                 Ok((width, height, false))
             } else {
-                Err(DecodeError::InvalidHeader(
-                    "missing VP8 keyframe start code".to_owned(),
-                ))
+                Err(invalid("missing VP8 keyframe start code"))
             }
         }
-        other => Err(DecodeError::InvalidHeader(format!(
+        other => Err(invalid(format!(
             "unsupported WebP chunk {:?}",
             String::from_utf8_lossy(other)
         ))),
     }
 }
 
-fn check_dimensions(width: u32, height: u32) -> Result<(), DecodeError> {
+fn check_dimensions_with_limits(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<(), DecodeError> {
     if width == 0 || height == 0 {
         return Err(DecodeError::ZeroDimensions);
     }
-    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+    if width > max_dim || height > max_dim {
         return Err(DecodeError::DimensionCapExceeded {
             width,
             height,
-            max_dim: MAX_IMAGE_DIMENSION,
+            max_dim,
         });
     }
     let pixels = u64::from(width).saturating_mul(u64::from(height));
-    if pixels > MAX_IMAGE_PIXELS {
+    if pixels > max_pixels {
         return Err(DecodeError::PixelCapExceeded {
             width,
             height,
             pixels,
-            max_pixels: MAX_IMAGE_PIXELS,
+            max_pixels,
         });
     }
     Ok(())
@@ -401,6 +485,15 @@ pub fn validate_image_bytes(
     format: SupportedImageFormat,
     bytes: &[u8],
 ) -> Result<ValidatedImage, DecodeError> {
+    validate_image_bytes_with_limits(format, bytes, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS)
+}
+
+pub fn validate_image_bytes_with_limits(
+    format: SupportedImageFormat,
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<ValidatedImage, DecodeError> {
     let max = max_bytes_for_format(format);
     if bytes.len() > max {
         return Err(DecodeError::ByteCapExceeded {
@@ -408,34 +501,36 @@ pub fn validate_image_bytes(
             max,
         });
     }
-    let (width, height) = match format {
-        SupportedImageFormat::Png => parse_png(bytes)?,
-        SupportedImageFormat::Jpeg => parse_jpeg(bytes)?,
+    let (width, height, sanitized_bytes) = match format {
+        SupportedImageFormat::Png => {
+            let (w, h) = parse_png(bytes)?;
+            (w, h, bytes.to_vec())
+        }
+        SupportedImageFormat::Jpeg => {
+            let (w, h) = parse_jpeg(bytes)?;
+            (w, h, bytes.to_vec())
+        }
         SupportedImageFormat::Webp => {
             let (w, h, animated) = parse_webp(bytes)?;
             if animated {
-                return Err(DecodeError::AnimatedMediaDisallowed(
-                    "animated WebP".to_owned(),
-                ));
+                return Err(DecodeError::AnimatedMediaDisallowed("animated WebP".into()));
             }
-            (w, h)
+            (w, h, bytes.to_vec())
+        }
+        SupportedImageFormat::Ico => {
+            let (w, h) = parse_ico(bytes, max_dim, max_pixels)?;
+            (w, h, bytes.to_vec())
         }
         SupportedImageFormat::Svg => {
             let sanitized = sanitize_svg(bytes).map_err(DecodeError::SanitizeDenied)?;
-            let width = sanitized.width.unwrap_or(512);
-            let height = sanitized.height.unwrap_or(384);
-            check_dimensions(width, height)?;
-            return Ok(ValidatedImage {
-                format,
-                width,
-                height,
-                byte_size: bytes.len(),
-                sanitized_bytes: sanitized.bytes,
-            });
+            (
+                sanitized.width.unwrap_or(512),
+                sanitized.height.unwrap_or(384),
+                sanitized.bytes,
+            )
         }
     };
-    check_dimensions(width, height)?;
-    let sanitized_bytes = bytes.to_vec();
+    check_dimensions_with_limits(width, height, max_dim, max_pixels)?;
     Ok(ValidatedImage {
         format,
         width,
@@ -449,7 +544,21 @@ pub fn decode_validated_image(
     validated: ValidatedImage,
     svg_renderer: SvgRenderer,
 ) -> Result<(Arc<RenderImage>, u32, u32), DecodeError> {
-    check_dimensions(validated.width, validated.height)?;
+    decode_validated_image_with_limits(
+        validated,
+        svg_renderer,
+        MAX_IMAGE_DIMENSION,
+        MAX_IMAGE_PIXELS,
+    )
+}
+
+pub fn decode_validated_image_with_limits(
+    validated: ValidatedImage,
+    svg_renderer: SvgRenderer,
+    max_dim: u32,
+    max_pixels: u64,
+) -> Result<(Arc<RenderImage>, u32, u32), DecodeError> {
+    check_dimensions_with_limits(validated.width, validated.height, max_dim, max_pixels)?;
     let render_image = if validated.format == SupportedImageFormat::Svg {
         let parsed = svg_renderer
             .parse_svg(&validated.sanitized_bytes)
@@ -462,8 +571,7 @@ pub fn decode_validated_image(
             .render_parsed(&parsed, SvgSize::ExactSize(target_size))
             .map_err(|err| DecodeError::DecodeFailed(format!("SVG rasterize failed: {err}")))?
     } else {
-        let image = Image::from_bytes(validated.format.to_gpui_format(), validated.sanitized_bytes);
-        image
+        Image::from_bytes(validated.format.to_gpui_format(), validated.sanitized_bytes)
             .to_image_data(svg_renderer)
             .map_err(|err| DecodeError::DecodeFailed(err.to_string()))?
     };
@@ -474,10 +582,24 @@ pub fn decode_validated_image(
         )));
     }
     let size = render_image.size(0);
-    let width = size.width.0.max(0) as u32;
-    let height = size.height.0.max(0) as u32;
-    check_dimensions(width, height)?;
+    let (width, height) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
+    check_dimensions_with_limits(width, height, max_dim, max_pixels)?;
     Ok((render_image, width, height))
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_image_off_thread_with_limits(
+    format: SupportedImageFormat,
+    bytes: Vec<u8>,
+    svg_renderer: SvgRenderer,
+    executor: &BackgroundExecutor,
+    max_dim: u32,
+    max_pixels: u64,
+) -> Task<Result<(Arc<RenderImage>, u32, u32), DecodeError>> {
+    executor.spawn(async move {
+        let validated = validate_image_bytes_with_limits(format, &bytes, max_dim, max_pixels)?;
+        decode_validated_image_with_limits(validated, svg_renderer, max_dim, max_pixels)
+    })
 }
 
 #[allow(clippy::type_complexity)]
@@ -487,10 +609,31 @@ pub fn decode_image_off_thread(
     svg_renderer: SvgRenderer,
     executor: &BackgroundExecutor,
 ) -> Task<Result<(Arc<RenderImage>, u32, u32), DecodeError>> {
-    executor.spawn(async move {
-        let validated = validate_image_bytes(format, &bytes)?;
-        decode_validated_image(validated, svg_renderer)
-    })
+    decode_image_off_thread_with_limits(
+        format,
+        bytes,
+        svg_renderer,
+        executor,
+        MAX_IMAGE_DIMENSION,
+        MAX_IMAGE_PIXELS,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+pub fn decode_favicon_image_off_thread(
+    format: SupportedImageFormat,
+    bytes: Vec<u8>,
+    svg_renderer: SvgRenderer,
+    executor: &BackgroundExecutor,
+) -> Task<Result<(Arc<RenderImage>, u32, u32), DecodeError>> {
+    decode_image_off_thread_with_limits(
+        format,
+        bytes,
+        svg_renderer,
+        executor,
+        MAX_FAVICON_DIMENSION,
+        MAX_FAVICON_PIXELS,
+    )
 }
 
 #[cfg(test)]
@@ -521,41 +664,33 @@ mod tests {
 
     #[test]
     fn format_parsing_sniffing_and_labels() {
-        assert_eq!(
-            SupportedImageFormat::from_media_type("image/svg+xml; charset=utf-8"),
-            Some(SupportedImageFormat::Svg)
-        );
-        assert_eq!(
-            SupportedImageFormat::from_media_type("IMAGE/JPG"),
-            Some(SupportedImageFormat::Jpeg)
-        );
-        assert_eq!(SupportedImageFormat::from_media_type("image/gif"), None);
-        assert_eq!(
-            SupportedImageFormat::from_extension("webp"),
-            Some(SupportedImageFormat::Webp)
-        );
-        assert_eq!(
-            SupportedImageFormat::from_extension(".PNG"),
-            Some(SupportedImageFormat::Png)
-        );
-        assert_eq!(SupportedImageFormat::from_extension("gif"), None);
-        assert_eq!(
-            SupportedImageFormat::sniff_magic(PNG_4X3),
-            Some(SupportedImageFormat::Png)
-        );
-        assert_eq!(
-            SupportedImageFormat::sniff_magic(&mk_jpeg(4, 3)),
-            Some(SupportedImageFormat::Jpeg)
-        );
-        assert_eq!(
-            SupportedImageFormat::sniff_magic(WEBP_4X3),
-            Some(SupportedImageFormat::Webp)
-        );
-        assert_eq!(
-            SupportedImageFormat::sniff_magic(SVG),
-            Some(SupportedImageFormat::Svg)
-        );
-        assert_eq!(SupportedImageFormat::sniff_magic(b"plain text"), None);
+        for (raw, want) in [
+            (
+                "image/svg+xml; charset=utf-8",
+                Some(SupportedImageFormat::Svg),
+            ),
+            ("IMAGE/JPG", Some(SupportedImageFormat::Jpeg)),
+            ("image/gif", None),
+        ] {
+            assert_eq!(SupportedImageFormat::from_media_type(raw), want);
+        }
+        for (ext, want) in [
+            ("webp", Some(SupportedImageFormat::Webp)),
+            (".PNG", Some(SupportedImageFormat::Png)),
+            ("gif", None),
+        ] {
+            assert_eq!(SupportedImageFormat::from_extension(ext), want);
+        }
+        let jpg = mk_jpeg(4, 3);
+        for (bytes, want) in [
+            (PNG_4X3, Some(SupportedImageFormat::Png)),
+            (jpg.as_slice(), Some(SupportedImageFormat::Jpeg)),
+            (WEBP_4X3, Some(SupportedImageFormat::Webp)),
+            (SVG, Some(SupportedImageFormat::Svg)),
+            (b"plain text".as_slice(), None),
+        ] {
+            assert_eq!(SupportedImageFormat::sniff_magic(bytes), want);
+        }
         assert_eq!(SupportedImageFormat::Svg.to_gpui_format(), ImageFormat::Svg);
         assert_eq!(SupportedImageFormat::Png.media_type(), "image/png");
         assert_eq!(SupportedImageFormat::Jpeg.label(), "JPEG");
@@ -763,5 +898,101 @@ mod tests {
             .expect("svg decodes");
         assert_eq!(svg_image.frame_count(), 1);
         assert_eq!((svg_w, svg_h), (32, 24));
+
+        let ico_bytes = mk_1x1_ico();
+        let ico_task = decode_image_off_thread(
+            SupportedImageFormat::Ico,
+            ico_bytes,
+            cx.update(|cx| cx.svg_renderer()),
+            &executor,
+        );
+        let (ico_image, ico_w, ico_h) = cx
+            .foreground_executor()
+            .block_on(ico_task)
+            .expect("ico decodes");
+        assert_eq!(ico_image.frame_count(), 1);
+        assert_eq!((ico_w, ico_h), (1, 1));
+    }
+
+    fn mk_1x1_ico() -> Vec<u8> {
+        let mut out = vec![
+            0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, 48, 0, 0, 0, 22, 0, 0, 0,
+        ];
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&2i32.to_le_bytes());
+        out.extend_from_slice(&[1, 0, 32, 0, 0, 0, 0, 0, 8, 0, 0, 0]);
+        out.extend_from_slice(&[0; 16]);
+        out.extend_from_slice(&[0xFF, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00]);
+        out
+    }
+
+    #[test]
+    fn validates_ico_headers_and_rejects_invalid_ico() {
+        let valid = mk_1x1_ico();
+        for (raw, expected) in [
+            ("image/x-icon", Some(SupportedImageFormat::Ico)),
+            ("image/vnd.microsoft.icon", Some(SupportedImageFormat::Ico)),
+        ] {
+            assert_eq!(SupportedImageFormat::from_media_type(raw), expected);
+        }
+        assert_eq!(
+            SupportedImageFormat::from_extension("ico"),
+            Some(SupportedImageFormat::Ico)
+        );
+        assert_eq!(
+            SupportedImageFormat::sniff_magic(&valid),
+            Some(SupportedImageFormat::Ico)
+        );
+        assert_eq!(SupportedImageFormat::Ico.to_gpui_format(), ImageFormat::Ico);
+        let validated = validate_image_bytes(SupportedImageFormat::Ico, &valid).expect("ico valid");
+        assert_eq!((validated.width, validated.height), (1, 1));
+        for bad in [[0, 0, 2, 0, 1, 0], [0, 0, 1, 0, 0, 0], [1, 0, 1, 0, 1, 0]] {
+            assert!(matches!(
+                validate_image_bytes(SupportedImageFormat::Ico, &bad),
+                Err(DecodeError::InvalidHeader(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_ico_dib_dimension_bomb_and_oob_entries_before_decode() {
+        let mut bomb = mk_1x1_ico();
+        (bomb[6], bomb[7]) = (16, 16);
+        bomb[26..30].copy_from_slice(&65536i32.to_le_bytes());
+        bomb[30..34].copy_from_slice(&65536i32.to_le_bytes());
+        assert!(matches!(
+            validate_image_bytes(SupportedImageFormat::Ico, &bomb),
+            Err(DecodeError::DimensionCapExceeded { .. })
+        ));
+        for mutate in [
+            |b: &mut Vec<u8>| b[18..22].copy_from_slice(&9999u32.to_le_bytes()),
+            |b: &mut Vec<u8>| {
+                b[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+                b[18..22].copy_from_slice(&22u32.to_le_bytes());
+            },
+            |b: &mut Vec<u8>| b[22..26].copy_from_slice(&12u32.to_le_bytes()),
+        ] {
+            let mut bad = mk_1x1_ico();
+            mutate(&mut bad);
+            assert!(matches!(
+                validate_image_bytes(SupportedImageFormat::Ico, &bad),
+                Err(DecodeError::InvalidHeader(_))
+            ));
+        }
+        let big_png = mk_png(2048, 2048);
+        assert!(validate_image_bytes(SupportedImageFormat::Png, &big_png).is_ok());
+        assert!(matches!(
+            validate_image_bytes_with_limits(
+                SupportedImageFormat::Png,
+                &big_png,
+                MAX_FAVICON_DIMENSION,
+                MAX_FAVICON_PIXELS,
+            ),
+            Err(DecodeError::DimensionCapExceeded {
+                max_dim: MAX_FAVICON_DIMENSION,
+                ..
+            })
+        ));
     }
 }

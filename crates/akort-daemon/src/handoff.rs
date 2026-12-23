@@ -6,12 +6,13 @@ use akort_proto::v1::{ContextPolicy, IssueCode};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
-use crate::error::{Rejection, issue};
+use crate::error::{DaemonError, Rejection, issue};
 use crate::harness::pool::SessionKey;
 use crate::harness::session_store::{self as store, HandleState, SessionHandle};
 use crate::mcp::preamble::estimate_tokens;
 use crate::mission::{mission_of_agent, pause_phase, restart_seeded_in_tx};
 use crate::storage::Tx;
+use crate::transcript::{saturated_range, unreadable};
 
 /// The exact Compact seed a restart delivers, persisted in its outbox payload at enqueue so every retry reads the same one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -340,28 +341,31 @@ pub fn commit(
         .ok_or_else(unsupported)?;
     let key = Route::of_pin(to).session_key(agent_id);
     let target = load_handle(tx, &key)?;
-    let committed = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-        .map(|item| ordinal(item.ordinal))
-        .max()
-        .unwrap_or(0);
+    let newest = tx.transcripts().max_ordinal(&thread_id);
+    let committed = ordinal(newest.map_err(unreadable)?);
+    let internal_wm = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    let floor = i64::try_from(store::effective_replay_floor(tx.sql, agent_id, internal_wm))
+        .unwrap_or(i64::MAX);
     // A delta is valid only while the target keeps its native baseline; a restart retires it, so seed the whole thread.
     let last_delivered = target
         .as_ref()
         .filter(|row| !restart && holds_native_session(row))
         .map_or(0, |row| row.last_delivered_ordinal);
-    let covered_from = last_delivered + 1;
+    let covered_from = last_delivered.max(floor).saturating_add(1);
+    let keep_from = floor.saturating_add(1).max(1);
     let artifact_ref = match policy {
         ContextPolicy::Keep => {
-            if committed >= 1 {
+            if committed >= keep_from {
                 write_packet(
                     tx,
                     &key,
                     &thread_id,
                     (from.generation, to.generation),
-                    (1, committed),
+                    (keep_from, committed),
                     &format!("{TRANSCRIPT_ARTIFACT_PREFIX}{thread_id}"),
                 )?;
             }
@@ -372,7 +376,12 @@ pub fn commit(
             &key,
             to,
             &thread_id,
-            (from.generation, covered_from, committed, last_delivered > 0),
+            (
+                from.generation,
+                covered_from,
+                committed,
+                last_delivered > floor,
+            ),
         )?,
         ContextPolicy::Fresh => {
             write_fresh_watermark(tx, &key, target.as_ref(), committed)?;
@@ -445,7 +454,8 @@ fn write_compact(
         covered_from,
         covered_to,
         delta.then_some(covered_from - 1),
-    );
+    )
+    .map_err(unreadable)?;
     let artifact_ref = put_artifact(tx, agent_id, &record_id, thread_id, covered_to, text);
     write_packet(
         tx,
@@ -501,19 +511,44 @@ fn artifact_text(tx: &Tx, record_id: &str) -> Option<String> {
     String::from_utf8(chunk.data.clone()).ok()
 }
 
+/// Why a restart has no Compact seed to deliver.
+#[derive(Debug, thiserror::Error)]
+pub enum SeedError {
+    /// The recorded seed is missing or does not match: hold the session, never deliver.
+    #[error("{0}")]
+    Unproven(String),
+    /// Its rows could not be read, which proves nothing about the seed: abort the transaction.
+    #[error(transparent)]
+    Storage(#[from] DaemonError),
+}
+
+impl From<String> for SeedError {
+    fn from(reason: String) -> Self {
+        Self::Unproven(reason)
+    }
+}
+
 /// `(packet id, text)` a non-rotation Compact restart on `key` seeds through `covered_to`, validated against the seed its
-/// payload persisted; `Ok(None)` only for a route switch that had nothing to cover. `Err` is unproven data: hold, never deliver.
+/// payload persisted; `Ok(None)` only for a route switch that had nothing to cover.
 pub fn restart_compact_seed(
     tx: &mut Tx,
     key: &SessionKey,
     seed: Option<&RestartSeed>,
     covered_to: i64,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, String)>, SeedError> {
     let agent_id = key.agent_id.as_str();
     let pin = tx
         .get::<v1::Pin>(agent_id)
         .cloned()
         .ok_or_else(|| format!("agent {agent_id} has no pin"))?;
+    let internal_wm = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.fresh_context_watermark);
+    let floor = i64::try_from(store::effective_replay_floor(tx.sql, agent_id, internal_wm))
+        .unwrap_or(i64::MAX);
+    let expected_from = floor.saturating_add(1).max(1);
     let seed = seed.ok_or_else(|| format!("compact restart of {agent_id} carries no seed"))?;
     match seed {
         RestartSeed::RouteSwitch {
@@ -522,22 +557,24 @@ pub fn restart_compact_seed(
             covered_to: recorded_to,
         } => {
             if *pin_generation != pin.generation || *recorded_to != covered_to {
-                return Err(format!(
+                return Err(SeedError::Unproven(format!(
                     "route seed of pin {pin_generation} through #{recorded_to} does not match pin {} through #{covered_to}",
                     pin.generation
-                ));
+                )));
             }
             let Some(record_id) = recorded else {
-                return match covered_to < 1 {
+                return match covered_to < expected_from {
                     true => Ok(None),
-                    false => Err(format!("route switch left no seed through #{covered_to}")),
+                    false => Err(SeedError::Unproven(format!(
+                        "route switch left no seed through #{covered_to}"
+                    ))),
                 };
             };
             let linked: bool = tx
                 .sql
                 .query_row(
-                    "SELECT covered_from = 1 AND covered_to = ?2 AND artifact_ref = ?3 FROM handoff_packets WHERE packet_id = ?1",
-                    params![packet_id(key, pin.generation), covered_to, record_id],
+                    "SELECT covered_from = ?4 AND covered_to = ?2 AND artifact_ref = ?3 FROM handoff_packets WHERE packet_id = ?1",
+                    params![packet_id(key, pin.generation), covered_to, record_id, expected_from],
                     |row| row.get(0),
                 )
                 .unwrap_or(false);
@@ -552,12 +589,15 @@ pub fn restart_compact_seed(
             artifact_id: record_id,
         } => {
             if *pin_generation != pin.generation {
-                return Err(format!(
+                return Err(SeedError::Unproven(format!(
                     "owner seed of pin {pin_generation} does not match pin {}",
                     pin.generation
-                ));
+                )));
             }
-            let text = ensure_owner_artifact(tx, &pin, record_id, covered_to)?;
+            if floor > 0 && covered_to < expected_from {
+                return Ok(None);
+            }
+            let text = ensure_owner_artifact(tx, &pin, record_id, expected_from, covered_to)?;
             Ok(Some((record_id.clone(), text)))
         }
     }
@@ -568,30 +608,29 @@ fn ensure_owner_artifact(
     tx: &mut Tx,
     pin: &v1::Pin,
     record_id: &str,
+    covered_from: i64,
     covered_to: i64,
-) -> Result<String, String> {
+) -> Result<String, SeedError> {
     let agent_id = pin.agent_id.as_str();
     let artifact = tx.get::<v1::Artifact>(record_id).is_some();
     let chunk = tx.get::<v1::Chunk>(&format!("{record_id}/0")).is_some();
     match (artifact, chunk) {
         (true, true) => {
             return artifact_text(tx, record_id)
-                .ok_or_else(|| format!("owner seed {record_id} is unreadable"));
+                .ok_or_else(|| format!("owner seed {record_id} is unreadable").into());
         }
         (false, false) => {}
-        _ => return Err(format!("owner seed {record_id} is incomplete")),
+        _ => return Err(format!("owner seed {record_id} is incomplete").into()),
     }
-    if covered_to < 1 {
-        return Err(format!(
-            "owner compact restart of {agent_id} has no history to seed"
-        ));
+    if covered_to < covered_from {
+        return Err(format!("owner compact restart of {agent_id} has no history to seed").into());
     }
     let thread_id = tx
         .get::<v1::Agent>(agent_id)
         .map(|agent| agent.thread_id.clone())
         .filter(|thread_id| !thread_id.is_empty())
         .ok_or_else(|| format!("agent {agent_id} has no thread"))?;
-    let text = render_packet(tx, pin, &thread_id, 1, covered_to, None);
+    let text = render_packet(tx, pin, &thread_id, covered_from, covered_to, None)?;
     put_artifact(
         tx,
         agent_id,
@@ -642,6 +681,60 @@ fn write_fresh_watermark(
         1 => Ok(()),
         _ => Err(unsupported()),
     }
+}
+
+pub(crate) fn write_fresh_watermark_for_agent(
+    tx: &Tx,
+    agent_id: &str,
+    committed: i64,
+) -> Result<(), Rejection> {
+    let handles = store::list_for_agent(tx.sql, agent_id).map_err(|_| unsupported())?;
+    let marker = format!("{FRESH_CHECKPOINT_PREFIX}{committed}");
+    let mut covered_pin = false;
+    let pin_key = tx
+        .get::<v1::Pin>(agent_id)
+        .map(|pin| Route::of_pin(pin).session_key(agent_id));
+    for handle in &handles {
+        if handle
+            .checkpoint_ref
+            .as_deref()
+            .is_some_and(is_retire_marker)
+        {
+            return Err(issue(IssueCode::GateBlocked));
+        }
+        if pin_key.as_ref() == Some(&handle.key) {
+            covered_pin = true;
+        }
+        if handle.state == HandleState::Hibernated {
+            tx.sql
+                .execute(
+                    "UPDATE session_handles
+                     SET checkpoint_ref = ?5,
+                         external_session_id = NULL,
+                         resume_attempt_id = NULL,
+                         control_channel_uri = NULL,
+                         process_group_token = NULL,
+                         session_bind_token = NULL
+                     WHERE agent_id = ?1 AND harness_key = ?2 AND provider_key = ?3 AND account_key = ?4",
+                    params![
+                        handle.key.agent_id,
+                        handle.key.harness_key,
+                        handle.key.provider_key,
+                        handle.key.account_key,
+                        marker
+                    ],
+                )
+                .map_err(sql_failed)?;
+        } else {
+            write_fresh_watermark(tx, &handle.key, Some(handle), committed)?;
+        }
+    }
+    if let Some(key) = pin_key
+        && !covered_pin
+    {
+        write_fresh_watermark(tx, &key, None, committed)?;
+    }
+    Ok(())
 }
 
 fn is_retire_marker(checkpoint_ref: &str) -> bool {
@@ -731,14 +824,11 @@ fn render_packet(
     covered_from: i64,
     covered_to: i64,
     delta_after: Option<i64>,
-) -> String {
-    let range = covered_from..=covered_to;
-    let mut candidates: Vec<Candidate> = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == thread_id && range.contains(&ordinal(item.ordinal)))
-        .filter_map(candidate)
-        .collect();
+) -> Result<String, DaemonError> {
+    let covered = tx
+        .transcripts()
+        .thread_range(thread_id, saturated_range(covered_from, covered_to))?;
+    let mut candidates: Vec<Candidate> = covered.iter().filter_map(candidate).collect();
     let total = candidates.len();
     let Route { harness, model, .. } = Route::of_pin(to);
     let (harness, model) = (clip(harness), clip(model));
@@ -774,7 +864,7 @@ fn render_packet(
         text.push('\n');
         text.push_str(&line);
     }
-    text
+    Ok(text)
 }
 
 #[cfg(test)]

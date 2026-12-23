@@ -1,8 +1,9 @@
 //! Pop-out window: one surface of the shared session in its own OS window; closing it never stops work.
 
+mod breadcrumb;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{AkortStore, Collection, InterestSpec, StoreSnapshot};
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, FocusHandle, FontWeight,
@@ -14,14 +15,15 @@ use crate::brand;
 use crate::components;
 use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
 use crate::session::{
-    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, PrSubTab, WindowKey,
-    close_thread_interest_pair,
+    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, PrSubTab,
+    SessionEvent, WindowKey, close_thread_interest_pair,
 };
 use crate::theme;
 use crate::v1;
+use crate::views::chat_view::registry::{self, Surface};
 use crate::views::prs::PrInteractionTarget;
 use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
-use crate::views::{agent_chat, grid, overlays, placed, plan, prs, tree};
+use crate::views::{agent_chat, grid, overlays, placed, plan, prs, repaint, tree};
 
 static NEXT_POPOUT_INTEREST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -59,6 +61,7 @@ pub struct PopoutView {
     agent_target: Option<AgentTarget>,
     thread_interests: Option<(String, String)>,
     _observe: Subscription,
+    _observe_store: Subscription,
     _observe_local: Subscription,
 }
 
@@ -71,6 +74,7 @@ impl PopoutView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
+        let observe_store = cx.subscribe(&session, |_, _, _: &SessionEvent, cx| cx.notify());
         let (selected_pr_id, pr_sub_tab, pr_diff_open) = {
             let s = session.read(cx);
             let pr_id = if matches!(key.surface, PopoutSurface::Prs) && !key.target_id.is_empty() {
@@ -129,8 +133,21 @@ impl PopoutView {
             }
         };
 
-        cx.on_release(|view, cx| {
+        let window_id = window.window_handle().window_id();
+        let surfaces = repaint::Surfaces {
+            panel: cx.entity_id(),
+            chat: cx.entity_id(),
+        };
+        repaint::register(window_id, surfaces, cx);
+        cx.on_release(move |view, cx| {
+            repaint::unregister(window_id, surfaces, cx);
+            registry::close(Surface::Popout, window_id, cx);
             view.store.close_interest(&view.tree_interest_id);
+            if matches!(view.key.surface, PopoutSurface::Grid) {
+                view.session
+                    .read(cx)
+                    .release_grid_turns(&Some(view.key.mission_id.clone()));
+            }
             if let Some((transcript_id, queue_id)) = view.thread_interests.take() {
                 view.session
                     .read(cx)
@@ -149,6 +166,7 @@ impl PopoutView {
             agent_target,
             thread_interests,
             _observe: observe,
+            _observe_store: observe_store,
             _observe_local: observe_local,
         }
     }
@@ -369,7 +387,7 @@ fn render_popout_chrome(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let breadcrumb = popout_breadcrumb(session, key);
+    let breadcrumb = breadcrumb::label(session, key);
     let return_key = key.clone();
     let return_target = agent_target.cloned();
     let return_local = local.clone();
@@ -416,35 +434,6 @@ fn render_popout_chrome(
         .into_any_element()
 }
 
-fn popout_breadcrumb(session: &DesktopSession, key: &WindowKey) -> String {
-    let mission = session.snapshot.missions.get(&key.mission_id);
-    let project_name = match mission.map(|m| m.project_id.as_str()) {
-        Some(PROJECT_ATLAS) => "Atlas",
-        Some(PROJECT_BEACON) => "Beacon",
-        Some(other) => other,
-        None => "Atlas",
-    };
-    let mission_title = mission.map_or(key.mission_id.as_str(), |m| m.title.as_str());
-    let target = match key.surface {
-        PopoutSurface::Agent => session
-            .agent(&key.target_id)
-            .map_or(key.target_id.as_str(), |a| a.title.as_str()),
-        surface => surface.label(),
-    };
-    let machine = if session.snapshot.environment_id == ENV_LOCAL {
-        "Local"
-    } else {
-        session
-            .snapshot
-            .environments
-            .get(&session.snapshot.environment_id)
-            .map_or(session.snapshot.environment_id.as_str(), |e| {
-                e.name.as_str()
-            })
-    };
-    format!("{project_name} · {mission_title} · {target} · {machine}")
-}
-
 /// Renders the pop-out's surface into `layout.panel`, bound to `key` and this window's local state.
 fn render_surface(
     session: &mut DesktopSession,
@@ -481,7 +470,7 @@ fn render_surface(
             )
         }
         PopoutSurface::Grid => grid::render_grid_for_mission(session, &key.mission_id, layout, cx),
-        PopoutSurface::Plan => plan::render_plan(session, layout, cx),
+        PopoutSurface::Plan => plan::render_plan_for_mission(session, &key.mission_id, layout, cx),
         PopoutSurface::Prs => prs::render_prs_for_target(
             session,
             layout,
@@ -494,6 +483,7 @@ fn render_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use akort_client::shadow::atlas::ENV_LOCAL;
     use akort_client::shadow::atlas::{AGENT_MAP_VIEW, MISSION_LIVE, THREAD_MAP_VIEW};
     use akort_client::{BackendMode, DeviceScope, connect};
 

@@ -1,11 +1,12 @@
 //! Design-pin steer payload formatting, target resolution, dispatch and bounded artifact collection.
 
 use akort_client::ClientError;
-use gpui::Context;
+use gpui::{App, Context};
 use tokio_stream::StreamExt;
 
 use super::model::{Bounds, LayerKind};
-use crate::session::{AgentTarget, DesktopSession};
+use crate::session::{AgentTarget, DesktopSession, Followed, Retry};
+use crate::v1;
 
 const DEFAULT_PIN_NOTE: &str = "Inspect pinned area";
 
@@ -98,22 +99,44 @@ pub fn resolve_pin_agent_target(session: &DesktopSession, node_id: &str) -> Opti
         })
 }
 
+/// Sends the pin to the owning agent; `on_done` learns whether the backend accepted it.
 pub fn dispatch_pin_steer(
     session: &mut DesktopSession,
     pin: &DesignPin,
     cx: &mut Context<DesktopSession>,
+    on_done: impl FnOnce(&mut DesktopSession, Result<(), String>, &mut Context<DesktopSession>)
+    + 'static,
 ) -> Result<PinDispatchMode, &'static str> {
+    follow_pin(session, pin, |_| {}, cx, on_done).map(|(mode, _)| mode)
+}
+
+/// Like [`dispatch_pin_steer`], with the retry and the callback of a note that gets no answer.
+pub(super) fn follow_pin(
+    session: &DesktopSession,
+    pin: &DesignPin,
+    on_waiting: impl Fn(&mut App) + Clone + 'static,
+    cx: &mut Context<DesktopSession>,
+    on_done: impl FnOnce(&mut DesktopSession, Result<(), String>, &mut Context<DesktopSession>)
+    + 'static,
+) -> Result<(PinDispatchMode, Retry), &'static str> {
     let Some(target) = resolve_pin_agent_target(session, &pin.node_id) else {
         return Err("no agent target for design pin");
     };
     let payload = format_pin_steer_payload(pin);
-    if session.current_turn(&target.thread_id).is_some() {
-        session.steer_thread(&target, payload, cx);
-        Ok(PinDispatchMode::SteerActiveTurn)
-    } else {
-        session.send_or_queue_for_target(&target, payload, cx);
-        Ok(PinDispatchMode::QueueMessage)
-    }
+    let (mode, steer) = match session.current_turn(&target.thread_id) {
+        Some(turn) => {
+            let method = if session.composer_steer_native {
+                v1::SteerMethod::SendNow
+            } else {
+                v1::SteerMethod::SafeRestart
+            };
+            (PinDispatchMode::SteerActiveTurn, Some((turn, method)))
+        }
+        None => (PinDispatchMode::QueueMessage, None),
+    };
+    let request = Followed::message(&target, payload, steer);
+    let retry = session.follow_request("send design note", request, on_waiting, cx, on_done);
+    Ok((mode, retry))
 }
 
 pub async fn collect_artifact_bytes(
@@ -404,7 +427,7 @@ mod tests {
             node_id: NODE_MAP_VIEW.to_owned(),
             ..sample_pin()
         };
-        let mode = session.update(cx, |s, cx| dispatch_pin_steer(s, &pin, cx));
+        let mode = session.update(cx, |s, cx| dispatch_pin_steer(s, &pin, cx, |_, _, _| {}));
         assert_eq!(mode, Ok(PinDispatchMode::QueueMessage));
 
         // The coordinator has an active turn in the shadow transcript, so steer lands inline.
@@ -420,7 +443,9 @@ mod tests {
             node_id: "unknown-node".to_owned(),
             ..sample_pin()
         };
-        let mode = session.update(cx, |s, cx| dispatch_pin_steer(s, &coordinator_pin, cx));
+        let mode = session.update(cx, |s, cx| {
+            dispatch_pin_steer(s, &coordinator_pin, cx, |_, _, _| {})
+        });
         assert_eq!(mode, Ok(PinDispatchMode::SteerActiveTurn));
 
         // With no resolvable agent, dispatch rejects instead of dropping the pin.

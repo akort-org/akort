@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+use crate::file_lock::HeldFileLock;
 use crate::storage::{self, DATABASE_FILE};
 use crate::updater::control::{self, DaemonActivationOutcome};
 use crate::updater::stage::{fsync_dir, read_file_bounded_nofollow_sync};
@@ -121,7 +122,7 @@ pub enum UpdateLaunchAction {
 /// The update lock held by this process; dropping it releases the OS lock but keeps the state file.
 pub struct UpdateLockGuard {
     state_dir: PathBuf,
-    _file: std::fs::File,
+    _lock: HeldFileLock,
     state: UpdateLockState,
 }
 
@@ -163,20 +164,9 @@ fn open_lock_guard_file(state_dir: &Path) -> Result<std::fs::File, DaemonError> 
     crate::ipc::open_private_lock_file(state_dir, UPDATE_LOCK_GUARD_FILE)
 }
 
-fn try_hold(file: &std::fs::File) -> Result<bool, DaemonError> {
-    match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
-fn try_probe_shared(file: &std::fs::File) -> Result<bool, DaemonError> {
-    match file.try_lock_shared() {
-        Ok(()) => Ok(true),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-    }
+/// The update lock if nobody holds it right now.
+fn try_hold_update_lock(state_dir: &Path) -> Result<Option<HeldFileLock>, DaemonError> {
+    Ok(HeldFileLock::try_exclusive(open_lock_guard_file(state_dir)?)?.ok())
 }
 
 fn lock_held_elsewhere() -> DaemonError {
@@ -215,25 +205,19 @@ pub fn acquire_update_lock(
     state_dir: &Path,
     initial: UpdateLockState,
 ) -> Result<UpdateLockGuard, DaemonError> {
-    let file = open_lock_guard_file(state_dir)?;
     // Brief bounded retry only while no lock state file exists yet, so a concurrent shared read
     // probe in `is_activation_locked` cannot spuriously fail a starting activation.
-    let mut held = try_hold(&file)?;
-    if !held && !state_dir.join(UPDATE_LOCK_FILE).exists() {
+    let mut held = try_hold_update_lock(state_dir)?;
+    if held.is_none() && !state_dir.join(UPDATE_LOCK_FILE).exists() {
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(5));
-            if try_hold(&file)? {
-                held = true;
-                break;
-            }
-            if state_dir.join(UPDATE_LOCK_FILE).exists() {
+            held = try_hold_update_lock(state_dir)?;
+            if held.is_some() || state_dir.join(UPDATE_LOCK_FILE).exists() {
                 break;
             }
         }
     }
-    if !held {
-        return Err(lock_held_elsewhere());
-    }
+    let lock = held.ok_or_else(lock_held_elsewhere)?;
     if read_update_lock_state(state_dir)?.is_some() {
         return Err(DaemonError::Invalid(
             "an interrupted update must be recovered before another activation starts".into(),
@@ -242,21 +226,18 @@ pub fn acquire_update_lock(
     write_update_lock_state(state_dir, &initial)?;
     Ok(UpdateLockGuard {
         state_dir: state_dir.to_path_buf(),
-        _file: file,
+        _lock: lock,
         state: initial,
     })
 }
 
 /// Holds the OS lock over an interrupted update's state file so recovery is exclusive.
 fn reclaim_update_lock(state_dir: &Path) -> Result<Option<UpdateLockGuard>, DaemonError> {
-    let file = open_lock_guard_file(state_dir)?;
-    if !try_hold(&file)? {
-        return Err(lock_held_elsewhere());
-    }
+    let lock = try_hold_update_lock(state_dir)?.ok_or_else(lock_held_elsewhere)?;
     Ok(
         read_update_lock_state(state_dir)?.map(|state| UpdateLockGuard {
             state_dir: state_dir.to_path_buf(),
-            _file: file,
+            _lock: lock,
             state,
         }),
     )
@@ -269,10 +250,7 @@ pub fn check_update_lock_for_launch(state_dir: &Path) -> Result<UpdateLaunchActi
     {
         return Ok(UpdateLaunchAction::NormalBoot);
     }
-    let file = open_lock_guard_file(state_dir)?;
-    if !try_hold(&file)? {
-        return Err(lock_held_elsewhere());
-    }
+    let _lock = try_hold_update_lock(state_dir)?.ok_or_else(lock_held_elsewhere)?;
     Ok(match read_update_lock_state(state_dir)? {
         None => UpdateLaunchAction::NormalBoot,
         Some(state) if state.activation_committed => UpdateLaunchAction::RecoverForward(state),
@@ -289,8 +267,8 @@ pub fn is_activation_locked(state_dir: &Path) -> bool {
         return false;
     }
     !matches!(
-        open_lock_guard_file(state_dir).and_then(|file| try_probe_shared(&file)),
-        Ok(true)
+        open_lock_guard_file(state_dir).and_then(|file| Ok(HeldFileLock::try_shared(file)?)),
+        Ok(Ok(_))
     )
 }
 
@@ -301,8 +279,7 @@ pub fn verify_preflight_fence(
     state_dir: &Path,
     expected_update_id: &str,
 ) -> Result<(), DaemonError> {
-    let file = open_lock_guard_file(state_dir)?;
-    if try_hold(&file)? {
+    if try_hold_update_lock(state_dir)?.is_some() {
         return Err(DaemonError::Invalid(format!(
             "no live update supervisor holds {UPDATE_LOCK_GUARD_FILE}; refusing an orphaned preflight"
         )));
@@ -1169,11 +1146,15 @@ pub fn recover_interrupted_update_on_boot(
 }
 
 /// Takes `akortd.lock`, waiting a bounded time for an orphaned preflight that still holds it to exit.
-pub(crate) fn acquire_daemon_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
-    let file = crate::ipc::open_private_lock_file(state_dir, crate::daemon::LOCK_FILE)?;
+pub(crate) fn acquire_daemon_state_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
+    let mut file = crate::ipc::open_private_lock_file(state_dir, crate::daemon::LOCK_FILE)?;
     let deadline = std::time::Instant::now() + RECOVERY_STATE_LOCK_WAIT;
     let mut backoff = Duration::from_millis(5);
-    while !try_hold(&file)? {
+    loop {
+        file = match HeldFileLock::try_exclusive(file)? {
+            Ok(lock) => return Ok(lock),
+            Err(busy) => busy,
+        };
         if std::time::Instant::now() >= deadline {
             return Err(DaemonError::Invalid(format!(
                 "{} is still held; an update preflight or daemon is using the state directory",
@@ -1183,7 +1164,6 @@ pub(crate) fn acquire_daemon_state_lock(state_dir: &Path) -> Result<std::fs::Fil
         std::thread::sleep(backoff);
         backoff = (backoff * 2).min(Duration::from_millis(250));
     }
-    Ok(file)
 }
 
 /// Post-commit recovery with the Store open: import the handoff, resume each pending agent once, clear lock and handoff.

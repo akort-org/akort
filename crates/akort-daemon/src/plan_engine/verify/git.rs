@@ -189,7 +189,7 @@ fn is_hex_sha(rev: &str) -> bool {
 }
 
 /// Full lowercase hex object ids of one hash algorithm; the only revisions a verify attempt accepts.
-pub(super) fn is_sha_pair(base: &str, head: &str) -> bool {
+pub(crate) fn is_sha_pair(base: &str, head: &str) -> bool {
     is_hex_sha(base) && is_hex_sha(head) && base.len() == head.len()
 }
 
@@ -210,7 +210,7 @@ pub(super) fn pin_object_policy<'c>(command: &'c mut Command, home: &Path) -> &'
 }
 
 /// `git -C <dir> --no-replace-objects -c core.commitGraph=false` under `pin_object_policy`.
-pub(super) fn pinned_git(dir: &Path, home: &Path) -> Command {
+pub(crate) fn pinned_git(dir: &Path, home: &Path) -> Command {
     let mut command = Command::new(git_binary().unwrap_or(Path::new("git")));
     command
         .arg("-C")
@@ -245,16 +245,16 @@ fn classify_exit(status: io::Result<ExitStatus>, stderr_tail: &[u8]) -> Result<(
 }
 
 /// An isolated `HOME` for the git children, removed on drop.
-pub(super) struct TempHome(PathBuf);
+pub(crate) struct TempHome(PathBuf);
 
 impl TempHome {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!("akort-verify-home-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir(&path)?;
         Ok(Self(path))
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

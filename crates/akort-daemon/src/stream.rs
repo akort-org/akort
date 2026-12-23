@@ -25,7 +25,11 @@ use crate::mesh::read_auth::{
 };
 use crate::mesh::{BootClock, ConnCtx, Scope};
 use crate::state::DaemonState;
-use crate::storage::{change_identity, read_events};
+use crate::storage::{EventPage, change_identity, read_events};
+
+mod imports;
+
+use imports::hidden_imports;
 
 const OUTBOUND_DEPTH: usize = 256;
 const REPLAY_PAGE: usize = 512;
@@ -192,6 +196,10 @@ async fn fail(out: &mpsc::Sender<Queued>, status: Status) {
         .await;
 }
 
+fn is_scheduled_task_kind(kind: &str) -> bool {
+    matches!(kind, "scheduled_tasks" | "scheduled_task")
+}
+
 fn collection_matches(collection: &str, kind: &str) -> bool {
     if collection.is_empty() || collection == "*" || collection == kind {
         return true;
@@ -225,6 +233,7 @@ fn collection_matches(collection: &str, kind: &str) -> bool {
         "environments" => matches!(kind, "environments" | "routes" | "devices" | "handoffs"),
         "prs" => matches!(kind, "prs" | "pr_checks" | "review_threads"),
         "recovery" => matches!(kind, "recovery_batches" | "recovery_leads"),
+        "scheduled_tasks" => is_scheduled_task_kind(kind),
         _ => false,
     }
 }
@@ -241,6 +250,8 @@ pub struct EventScope {
     /// Every entity an entity-targeted interest may name to receive this event (owners, ancestors).
     #[prost(string, repeated, tag = "4")]
     pub entities: Vec<String>,
+    #[prost(string, optional, tag = "5")]
+    pub project_id: Option<String>,
 }
 
 fn agent_mission(state: &DaemonState, agent_id: &str) -> Option<String> {
@@ -249,6 +260,15 @@ fn agent_mission(state: &DaemonState, agent_id: &str) -> Option<String> {
         .agents
         .get(agent_id)
         .map(|meta| meta.mission_id.clone())
+}
+
+fn mission_project(state: &DaemonState, mission_id: &str) -> Option<String> {
+    state
+        .tables
+        .missions
+        .get(mission_id)
+        .map(|mission| mission.project_id.clone())
+        .filter(|project_id| !project_id.is_empty())
 }
 
 fn node_mission(state: &DaemonState, node_id: &str) -> Option<String> {
@@ -260,12 +280,8 @@ fn node_mission(state: &DaemonState, node_id: &str) -> Option<String> {
 }
 
 fn thread_owner(state: &DaemonState, thread_id: &str) -> Option<String> {
-    state
-        .tables
-        .agents
-        .iter()
-        .find(|(_, agent)| agent.thread_id == thread_id)
-        .map(|(agent_id, _)| agent_id.clone())
+    let owner = state.tables.agents.on_thread(thread_id);
+    owner.map(str::to_owned)
 }
 
 /// `start` and every ancestor above it, so a subtree interest on any of them matches.
@@ -298,6 +314,7 @@ pub fn receipt_scope(receipt: &v1::Receipt) -> EventScope {
         thread_id: field(|t| &t.thread_id),
         node_id: field(|t| &t.node_id),
         entities,
+        project_id: field(|t| &t.project_id),
     }
 }
 
@@ -317,7 +334,13 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
         }
         Change::Mission(mission) => {
             scope.mission_id = Some(id);
+            if !mission.project_id.is_empty() {
+                scope.project_id = Some(mission.project_id.clone());
+            }
             scope.entities.push(mission.root_id.clone());
+        }
+        Change::Project(_) => {
+            scope.project_id = Some(id);
         }
         Change::Wave(wave) => {
             scope.mission_id = agent_mission(state, &wave.parent_id);
@@ -371,15 +394,37 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                 scope.entities.push(pr.lane_id.clone());
             }
         }
+        Change::ScheduledTask(task) => {
+            if !task.project_id.is_empty() {
+                scope.project_id = Some(task.project_id.clone());
+                scope.entities.push(task.project_id.clone());
+            }
+            if let Some(mid) = non_empty(&task.bound_mission_id) {
+                scope.mission_id = Some(mid.to_owned());
+                scope.entities.push(mid.to_owned());
+            }
+        }
         Change::Account(_) | Change::Environment(_) | Change::RecoveryBatch(_) => {}
-        Change::Receipt(receipt) => return receipt_scope(receipt),
+        Change::Receipt(receipt) => {
+            let mut scope = receipt_scope(receipt);
+            if scope.project_id.is_none()
+                && let Some(mission_id) = scope.mission_id.as_deref()
+            {
+                scope.project_id = mission_project(state, mission_id);
+            }
+            return scope;
+        }
         Change::RecoveryLead(lead) => {
             scope.mission_id = agent_mission(state, &lead.lead_id);
             scope.entities.push(lead.lead_id.clone());
             scope.entities.push(lead.recovery_id.clone());
         }
         Change::Deleted(r) | Change::Invalidated(r) => match kind.as_str() {
-            "missions" => scope.mission_id = Some(r.id.clone()),
+            "project" | "projects" => scope.project_id = Some(r.id.clone()),
+            "missions" => {
+                scope.mission_id = Some(r.id.clone());
+                scope.project_id = mission_project(state, &r.id);
+            }
             "agents" => {
                 scope.mission_id = agent_mission(state, &r.id);
                 scope.thread_id = state
@@ -399,10 +444,33 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
             "review_threads" => {
                 if let Some(thread) = state.get::<v1::ReviewThread>(&r.id) {
                     scope.entities.push(thread.pr_id.clone());
+                    if let Some(pr) = state.get::<v1::PullRequest>(&thread.pr_id)
+                        && !pr.lane_id.is_empty()
+                    {
+                        scope.mission_id = node_mission(state, &pr.lane_id);
+                        scope.node_id = Some(pr.lane_id.clone());
+                    }
+                }
+            }
+            kind if is_scheduled_task_kind(kind) => {
+                if let Some(task) = state.get::<v1::ScheduledTask>(&r.id) {
+                    if !task.project_id.is_empty() {
+                        scope.project_id = Some(task.project_id.clone());
+                        scope.entities.push(task.project_id.clone());
+                    }
+                    if let Some(mid) = non_empty(&task.bound_mission_id) {
+                        scope.mission_id = Some(mid.to_owned());
+                        scope.entities.push(mid.to_owned());
+                    }
                 }
             }
             _ => {}
         },
+    }
+    if scope.project_id.is_none()
+        && let Some(mission_id) = scope.mission_id.as_deref()
+    {
+        scope.project_id = mission_project(state, mission_id);
     }
     scope.entities.retain(|entity| !entity.is_empty());
     scope.entities.dedup();
@@ -417,7 +485,8 @@ fn target_matches(scope: &EventScope, target: &v1::Target) -> bool {
     let wants = |want: &Option<String>, have: &Option<String>| {
         non_empty(want).is_none_or(|want| have.as_deref() == Some(want))
     };
-    wants(&target.mission_id, &scope.mission_id)
+    wants(&target.project_id, &scope.project_id)
+        && wants(&target.mission_id, &scope.mission_id)
         && wants(&target.thread_id, &scope.thread_id)
         && wants(&target.node_id, &scope.node_id)
         && non_empty(&target.entity_id)
@@ -438,7 +507,7 @@ pub fn matches(
     if !collection_matches(collection, &kind) {
         return false;
     }
-    if !filter.is_empty() && !id.starts_with(filter) {
+    if !filter.is_empty() && !id.contains(filter) {
         return false;
     }
     target.is_none_or(|t| target_matches(scope, t))
@@ -870,57 +939,6 @@ async fn serve_upstream(daemon: Arc<AkortDaemon>, mut request: v1::SubscribeRequ
     }
 }
 
-async fn resolve_stream_viewer<'a>(
-    daemon: &AkortDaemon,
-    subscriber: &'a Actor,
-) -> Option<crate::authz::Viewer<'a>> {
-    let (role, allow) = match &subscriber.kind {
-        ActorKind::Agent { role_key, .. } => {
-            let role_key = role_key.clone();
-            daemon
-                .store
-                .read_sql(move |conn| {
-                    Ok((
-                        crate::authz::effective_role_class(conn, &role_key),
-                        crate::authz::role_allowlist(conn, &role_key),
-                    ))
-                })
-                .await
-                .ok()?
-        }
-        _ => (None, None),
-    };
-    Some(crate::authz::Viewer::new(subscriber, role, allow))
-}
-
-fn event_has_imported_transcript(event: &v1::Event) -> bool {
-    matches!(
-        event.change.as_ref(),
-        Some(Change::TranscriptItem(item))
-            if item.thread_id.starts_with(crate::import::IMPORT_THREAD_PREFIX)
-    )
-}
-
-fn imported_event_visible_with_viewer(
-    daemon: &AkortDaemon,
-    viewer: Option<&crate::authz::Viewer<'_>>,
-    event: &v1::Event,
-) -> bool {
-    let Some(Change::TranscriptItem(item)) = event.change.as_ref() else {
-        return true;
-    };
-    if !item
-        .thread_id
-        .starts_with(crate::import::IMPORT_THREAD_PREFIX)
-    {
-        return true;
-    }
-    let Some(viewer) = viewer else {
-        return false;
-    };
-    daemon.read(|state| crate::authz::imported_transcript_item_visible_to(state, viewer, item))
-}
-
 async fn serve_interest(
     daemon: Arc<AkortDaemon>,
     device_id: String,
@@ -997,20 +1015,20 @@ async fn serve_interest(
             .read_sql(move |conn| read_events(conn, &env, &epoch, after, head, REPLAY_PAGE))
             .await;
         let events = match page {
-            Ok(events) if !events.is_empty() => events,
-            _ => {
+            Ok(EventPage::Events(events)) if !events.is_empty() => events,
+            unavailable => {
+                tracing::warn!(
+                    after,
+                    head,
+                    ?unavailable,
+                    "event replay unavailable; the client must reload"
+                );
                 let _ = out.frame(gap(last, head, "replay_unavailable")).await;
                 return;
             }
         };
-        let replay_viewer = if events
-            .iter()
-            .any(|(_, ev, _)| event_has_imported_transcript(ev))
-        {
-            resolve_stream_viewer(&daemon, &subscriber).await
-        } else {
-            None
-        };
+        let replayed = events.iter().map(|(cursor, event, _)| (*cursor, event));
+        let hidden = hidden_imports(&daemon, &subscriber, replayed).await;
         for (cursor, event, scope) in events {
             if revoked() || !out.is_current() {
                 return;
@@ -1020,14 +1038,13 @@ async fn serve_interest(
                 let _ = out.frame(gap(last, head, "replay_unscoped")).await;
                 return;
             };
-            let matched =
-                matches(
-                    &request.collection,
-                    &request.filter,
-                    request.target.as_ref(),
-                    &event,
-                    &scope,
-                ) && imported_event_visible_with_viewer(&daemon, replay_viewer.as_ref(), &event);
+            let matched = matches(
+                &request.collection,
+                &request.filter,
+                request.target.as_ref(),
+                &event,
+                &scope,
+            ) && !hidden.contains(&cursor);
             if matched && !out.frame(delta(cursor, event)).await {
                 return;
             }
@@ -1047,15 +1064,9 @@ async fn serve_interest(
                 if batch.head <= last {
                     continue;
                 }
-                let batch_viewer = if batch
-                    .events
-                    .iter()
-                    .any(|(_, ev, _)| event_has_imported_transcript(ev))
-                {
-                    resolve_stream_viewer(&daemon, &subscriber).await
-                } else {
-                    None
-                };
+                let fresh = batch.events.iter().filter(|(cursor, _, _)| *cursor > last);
+                let fresh = fresh.map(|(cursor, event, _)| (*cursor, event));
+                let hidden = hidden_imports(&daemon, &subscriber, fresh).await;
                 for (cursor, event, scope) in batch.events.iter() {
                     if *cursor <= last {
                         continue;
@@ -1066,11 +1077,7 @@ async fn serve_interest(
                         request.target.as_ref(),
                         event,
                         scope,
-                    ) && imported_event_visible_with_viewer(
-                        &daemon,
-                        batch_viewer.as_ref(),
-                        event,
-                    );
+                    ) && !hidden.contains(cursor);
                     if matched {
                         if !out.frame(delta(*cursor, event.clone())).await {
                             return;

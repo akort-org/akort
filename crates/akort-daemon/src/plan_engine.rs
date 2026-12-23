@@ -20,8 +20,11 @@ use crate::staging::{STAGED_BATCH_KIND, read_sealed};
 use crate::state::{DaemonState, NodeMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
+pub mod commit_dag;
 pub mod contracts;
-mod grants;
+pub(crate) mod grants;
+pub mod pipelining;
+pub(crate) mod pr_order;
 pub mod review_gates;
 pub mod scope;
 pub mod shape;
@@ -29,13 +32,14 @@ pub mod verify;
 
 use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
+use pipelining::launch::LaunchKind;
 use review_gates::prerequisite_blockers;
 pub use review_gates::{
     blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_gate_with_blockers,
     lane_pr, untriaged,
 };
 pub(crate) use review_gates::{
-    land_lane, mark_done, review_submit, triage_finding, update_finding,
+    land_lane, mark_done, mark_done_admitted, review_submit, triage_finding, update_finding,
 };
 pub(crate) use verify::plan_verify_lane;
 
@@ -115,6 +119,30 @@ fn reaches(state: &DaemonState, from: &str, to: &str) -> Option<Vec<String>> {
     None
 }
 
+pub(crate) fn edge_storage_key(prerequisite: &str, dependent: &str) -> String {
+    format!("edge-{}:{prerequisite}-{dependent}", prerequisite.len())
+}
+
+pub(crate) fn allocate_edge_storage_key(
+    edges: &crate::state::IndexedEdgeTable,
+    pending_keys: &BTreeSet<String>,
+    prerequisite: &str,
+    dependent: &str,
+) -> String {
+    let base = edge_storage_key(prerequisite, dependent);
+    if !edges.contains_key(&base) && !pending_keys.contains(&base) {
+        return base;
+    }
+    let mut n = 1u64;
+    loop {
+        let candidate = format!("{base}~{n}");
+        if !edges.contains_key(&candidate) && !pending_keys.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Adds `prerequisite → dependent`, rejecting cycles with the offending path as the blocker ref.
 pub(crate) fn add_edge(
     tx: &mut Tx,
@@ -133,12 +161,36 @@ pub(crate) fn add_edge(
             .with_blockers(blockers)
             .with_count(path.len() as u64));
     }
-    let id = format!("edge-{prerequisite}-{dependent}");
+    let existing = tx
+        .state()
+        .tables
+        .edges
+        .incident_edge_ids(prerequisite)
+        .find_map(|ek| {
+            let edge = tx.state().tables.edges.get(ek)?;
+            (edge.prerequisite_id == prerequisite && edge.dependent_id == dependent)
+                .then(|| (ek.to_owned(), edge.required_output.clone()))
+        });
+    let (id, effective_required_output) = if let Some((id, existing_req)) = existing {
+        let req =
+            if existing_req.starts_with("contract:") && !required_output.starts_with("contract:") {
+                existing_req
+            } else {
+                required_output.to_owned()
+            };
+        (id, req)
+    } else {
+        let pending = BTreeSet::new();
+        (
+            allocate_edge_storage_key(&tx.state().tables.edges, &pending, prerequisite, dependent),
+            required_output.to_owned(),
+        )
+    };
     let edge = v1::Edge {
         r#ref: Some(tx.make_ref("edges", &id, 1)),
         prerequisite_id: prerequisite.to_owned(),
         dependent_id: dependent.to_owned(),
-        required_output: required_output.to_owned(),
+        required_output: effective_required_output,
     };
     tx.put(edge.clone());
     bump_structure(tx, prerequisite);
@@ -180,11 +232,16 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
         node.structural_revision += 1;
     }
     let owner_or_worktree_changed = node.owner != before.0 || node.worktree_ref != before.2;
+    let ends_adoption =
+        owner_or_worktree_changed && verify::enforced_baseline(tx, &node_id)?.is_some();
     if owner_or_worktree_changed {
         clear_adoption_baseline(tx, &node_id)?;
     }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
+    if ends_adoption {
+        pipelining::hooks::on_adoption_ended(tx, &node_id)?;
+    }
     Ok(Accepted::completed(rev, result))
 }
 
@@ -252,6 +309,7 @@ pub(super) fn check_evidence_ref(
     {
         if !crate::authz::artifact_readable_by_mission(
             tx.state(),
+            Some(tx.transcripts()),
             agent_mission,
             tx.actor,
             artifact,
@@ -347,7 +405,7 @@ fn decode_run_selection(
     Ok(BTreeSet::from([selection_ref.id.clone()]))
 }
 
-/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, prerequisites done, contract outputs published.
+/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, incoming edges unlocked, contract outputs published.
 pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNode) -> bool {
     let Some(node_meta) = state.internal.nodes.get(&node.id) else {
         return false;
@@ -375,17 +433,7 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
         .rows::<v1::Edge>()
         .values()
         .filter(|edge| edge.dependent_id == node.id)
-        .all(|edge| {
-            state
-                .get::<v1::PlanNode>(&edge.prerequisite_id)
-                .is_none_or(|_| {
-                    state
-                        .internal
-                        .nodes
-                        .get(&edge.prerequisite_id)
-                        .is_some_and(|meta| meta.done)
-                })
-        })
+        .all(|edge| pipelining::launch::edge_unlocked(state, edge))
         && contracts::required_outputs_met(state, &node.id)
         && crate::design::gate::design_gate_open(state, node, &[])
 }
@@ -433,7 +481,12 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
         if !owner.is_empty() && !launched_owners.insert(owner.clone()) {
             continue;
         }
-        tx.internal().nodes.entry(node_id).or_default().running = true;
+        tx.internal()
+            .nodes
+            .entry(node_id.clone())
+            .or_default()
+            .running = true;
+        pipelining::launch::record(tx, &node_id, LaunchKind::Launch)?;
         put_node(tx, node);
         launched_count += 1;
         if !owner.is_empty()
@@ -825,6 +878,7 @@ pub fn adopt_agent_fenced(
             params![adopt_epoch_key(&node_id), owner_stamp],
         )
         .map_err(|_| unsupported())?;
+    pipelining::hooks::on_adopted(tx, &node_id)?;
     // Final O(1) non-blocking inotify re-check right before COMMIT so no mutation during the tx callback can slip in.
     if let Some(edit_fence) = fence {
         edit_fence
@@ -2690,22 +2744,26 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
             existing.r#ref.clone().unwrap_or_default(),
         ));
     }
-    let mut pr = tx
-        .get::<v1::PullRequest>(&id)
-        .cloned()
-        .unwrap_or_else(|| v1::PullRequest {
-            r#ref: Some(tx.make_ref("prs", &id, 0)),
-            forge_key: "github".to_owned(),
-            repo_id: request.repo_id.clone(),
-            number: request.number,
-            lane_id: lane_id.clone(),
-            queue_state: Some(v1::MergeQueueState::NotQueued as i32),
-            ..Default::default()
-        });
+    let linked = tx.get::<v1::PullRequest>(&id).cloned();
+    let relinked = linked.is_some();
+    let mut pr = linked.unwrap_or_else(|| v1::PullRequest {
+        r#ref: Some(tx.make_ref("prs", &id, 0)),
+        forge_key: "github".to_owned(),
+        repo_id: request.repo_id.clone(),
+        number: request.number,
+        lane_id: lane_id.clone(),
+        queue_state: Some(v1::MergeQueueState::NotQueued as i32),
+        ..Default::default()
+    });
     pr.gate_ref = Some(tx.make_ref("lane_blockers", &lane_id, 0));
     let rev = bump(&mut pr.r#ref);
     let result = pr.r#ref.clone();
     tx.put(pr);
+    if relinked {
+        pr_order::on_relinked(tx, &lane_id, &id);
+    } else {
+        pr_order::on_linked(tx, &lane_id, &id);
+    }
     Ok(Accepted::completed(rev, result))
 }
 
@@ -2865,7 +2923,13 @@ pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
             && (artifact_kind || !chunks.is_empty())
         {
             let readable = tx.get::<v1::Artifact>(&msg_ref.id).is_some_and(|artifact| {
-                crate::authz::artifact_readable_by_mission(tx.state(), mission, tx.actor, artifact)
+                crate::authz::artifact_readable_by_mission(
+                    tx.state(),
+                    Some(tx.transcripts()),
+                    mission,
+                    tx.actor,
+                    artifact,
+                )
             });
             if !readable {
                 return Err(issue(IssueCode::PermissionDenied));
@@ -3309,6 +3373,14 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         ));
     }
 
+    let speculative_deps = pipelining::launch::compaction_blockers(tx, &ids)?;
+    if speculative_deps > 0 {
+        return Err(gate_blocked(
+            tx.make_ref("speculative_deps", &request.milestone_id, 0),
+            speculative_deps,
+        ));
+    }
+
     let archived_cursor = tx.next_cursor as i64;
     for (ordinal, node) in selected.iter().enumerate() {
         let archived = v1::ArchivedNode {
@@ -3374,6 +3446,7 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         tx.remove::<v1::PlanNode>(&node.id);
         tx.internal().nodes.remove(&node.id);
         tx.internal().node_design_adoption.remove(&node.id);
+        tx.internal().lane_pr_order.remove(&node.id);
         tx.sql
             .execute(
                 "DELETE FROM meta WHERE key = ?1",
@@ -3384,6 +3457,7 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
             crate::design::gate::cleanup_compacted_node_meta(tx, &plan_id, &node.id)?;
         }
     }
+    pipelining::launch::on_compacted(tx, &ids)?;
     let milestone = v1::MilestoneSummary {
         r#ref: Some(tx.make_ref("milestones", &request.milestone_id, 1)),
         title: request.milestone_id.clone(),

@@ -14,8 +14,8 @@ use akort_client::{
 use akort_gpui::session::{AgentPresentation, AgentTarget, DesktopSession, bootstrap_store};
 use akort_gpui::v1 as wire_v1;
 use akort_gpui::views::agent_chat::{
-    self, StagedComposerAttachment, decode, links, media, overlays, prune_unmounted_composers,
-    rich_text, sanitize, stage_clipboard_item, stage_dropped_paths, stage_pasted_image,
+    self, IncomingAttachment, StagedComposerAttachment, decode, links, media, overlays,
+    prune_unmounted_composers, rich_text, sanitize, stage_in_background, stage_pasted_image,
     staged_attachments,
 };
 use akort_gpui::views::coordinator::resolve_composer_target;
@@ -142,6 +142,7 @@ fn shadow_session(cx: &mut TestAppContext) -> gpui::Entity<DesktopSession> {
         };
         let store = AkortStore::new(connected.client.clone(), scope);
         let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+        store.close();
         (store, connected.shadow, mission_id)
     });
     cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx))
@@ -318,9 +319,8 @@ fn svg_sanitizer_denies_network_host_file_and_app_bridge_access() {
         );
     }
 
-    let bridge_cases: [(&[u8], &str); 6] = [
+    let bridge_cases: [(&[u8], &str); 5] = [
         (br#"<svg><a href="akort://open">x</a></svg>"#, "akort://"),
-        (br#"<svg><a href="t3://open">x</a></svg>"#, "t3://"),
         (br#"<svg><a href="app://open">x</a></svg>"#, "app://"),
         (br#"<svg><a href="ipc://open">x</a></svg>"#, "ipc://"),
         (
@@ -1017,20 +1017,18 @@ fn composer_paste_stages_valid_media_and_rejects_unsafe_or_oversized(cx: &mut Te
 
         let svg_image = Image::from_bytes(ImageFormat::Svg, SAFE_SVG.to_vec());
         let clipboard_svg = ClipboardItem::new_image(&svg_image);
-        assert_eq!(
-            stage_clipboard_item("thread-paste", &clipboard_svg, cx).expect("svg staged"),
-            1
-        );
+        assert!(matches!(
+            IncomingAttachment::from_clipboard(clipboard_svg).as_slice(),
+            [IncomingAttachment::Image(_)]
+        ));
+        stage_pasted_image("thread-paste", &svg_image, cx).expect("svg staged");
         let list = staged_attachments("thread-paste", cx);
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].format, decode::SupportedImageFormat::Svg);
         assert_eq!((list[1].width, list[1].height), (32, 24));
 
         let plain = ClipboardItem::new_string("just text".to_owned());
-        assert_eq!(
-            stage_clipboard_item("thread-paste", &plain, cx).expect("plain text ignored"),
-            0
-        );
+        assert!(IncomingAttachment::from_clipboard(plain).is_empty());
         assert_eq!(staged_attachments("thread-paste", cx).len(), 2);
         agent_chat::clear_staged_attachments("thread-paste", cx);
 
@@ -1095,44 +1093,62 @@ fn composer_drop_reads_bounded_files_and_rejects_unsafe_or_oversized(cx: &mut Te
     huge.set_len((decode::MAX_IMAGE_BYTES + 1) as u64)
         .expect("sparse huge");
 
-    cx.update(|cx| {
-        let staged = stage_dropped_paths("thread-drop", &[ok_png.clone(), ok_svg.clone()], cx)
-            .expect("valid drops staged");
-        assert_eq!(staged, 2);
-        let list = staged_attachments("thread-drop", cx);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].name, "ok.png");
-        assert_eq!(list[1].name, "ok.svg");
-        agent_chat::clear_staged_attachments("thread-drop", cx);
+    let (_rt, session, _intercept, _store) = intercepted_session(cx);
+    let target = AgentTarget {
+        mission_id: MISSION_LIVE.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        thread_id: "thread-drop".to_owned(),
+    };
+    let mut stage = |items: Vec<IncomingAttachment>| {
+        cx.update(|cx| agent_chat::clear_staged_attachments("thread-drop", cx));
+        session.update(cx, |s, cx| {
+            s.toasts.clear();
+            stage_in_background(&target, items, "Rejected", cx);
+        });
+        cx.run_until_parked();
+        let staged = cx.read(|cx| staged_attachments("thread-drop", cx));
+        let rejected = session.read_with(cx, |s, _| {
+            s.toasts
+                .iter()
+                .find(|toast| toast.title.as_ref() == "Rejected")
+                .and_then(|toast| toast.detail.as_ref().map(ToString::to_string))
+        });
+        (
+            staged
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>(),
+            rejected,
+        )
+    };
+    let dropped = |path: &Path| vec![IncomingAttachment::File(path.to_path_buf())];
 
-        assert_eq!(
-            stage_dropped_paths("thread-drop", &[bad_svg], cx),
-            Err(decode::DecodeError::SanitizeDenied(
-                sanitize::SanitizeViolation::ScriptElement
-            ))
-        );
-        assert!(matches!(
-            stage_dropped_paths("thread-drop", &[oversized_png], cx),
-            Err(decode::DecodeError::ByteCapExceeded { .. })
-        ));
-        assert_eq!(
-            stage_dropped_paths("thread-drop", &[temp.path().to_path_buf()], cx)
-                .expect("dirs ignored"),
-            0
-        );
+    let both = [dropped(&ok_png), dropped(&ok_svg)].concat();
+    assert_eq!(
+        stage(both),
+        (vec!["ok.png".to_owned(), "ok.svg".to_owned()], None)
+    );
+    let denied = decode::DecodeError::SanitizeDenied(sanitize::SanitizeViolation::ScriptElement);
+    assert_eq!(stage(dropped(&bad_svg)), (vec![], Some(denied.to_string())));
+    let too_big = decode::DecodeError::ByteCapExceeded {
+        actual: decode::MAX_IMAGE_BYTES + 1,
+        max: decode::MAX_IMAGE_BYTES,
+    };
+    assert_eq!(
+        stage(dropped(&oversized_png)),
+        (vec![], Some(too_big.to_string()))
+    );
+    assert_eq!(stage(dropped(temp.path())), (vec![], None));
 
-        let mut paths = ExternalPaths::default();
-        paths.0.push(ok_png);
-        let item = ClipboardItem {
-            entries: vec![ClipboardEntry::ExternalPaths(paths)],
-        };
-        assert_eq!(
-            stage_clipboard_item("thread-drop-clip", &item, cx).expect("path clipboard staged"),
-            1
-        );
-        assert_eq!(staged_attachments("thread-drop-clip", cx).len(), 1);
-        agent_chat::clear_staged_attachments("thread-drop-clip", cx);
-    });
+    let mut paths = ExternalPaths::default();
+    paths.0.push(ok_png);
+    let item = ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(paths)],
+    };
+    assert_eq!(
+        stage(IncomingAttachment::from_clipboard(item)),
+        (vec!["ok.png".to_owned()], None)
+    );
 }
 
 #[gpui::test]
@@ -1277,8 +1293,8 @@ fn mermaid_participant_declarations_do_not_leak_into_messages() {
     assert_eq!(messages[0].label, "Ping");
 }
 
-#[gpui::test]
-fn non_image_clipboard_paths_are_ignored_without_error(cx: &mut TestAppContext) {
+#[test]
+fn non_image_clipboard_paths_are_ignored_without_error() {
     let temp = TempDir::new("non-image-clip");
     let txt = temp.path().join("notes.txt");
     std::fs::write(&txt, "plain text").expect("write txt");
@@ -1287,12 +1303,7 @@ fn non_image_clipboard_paths_are_ignored_without_error(cx: &mut TestAppContext) 
     let item = ClipboardItem {
         entries: vec![ClipboardEntry::ExternalPaths(paths)],
     };
-    cx.update(|cx| {
-        let count = stage_clipboard_item("thread-non-img", &item, cx)
-            .expect("non-image clipboard paths must be ignored, not rejected");
-        assert_eq!(count, 0);
-        assert!(staged_attachments("thread-non-img", cx).is_empty());
-    });
+    assert!(IncomingAttachment::from_clipboard(item).is_empty());
 }
 
 #[test]
@@ -2146,13 +2157,7 @@ fn composer_upload_and_send_with_attachments_dispatches_real_rpcs_and_clears_chi
     });
 
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "  review these two  ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "  review these two  ", cx);
     });
     drain_async(&rt, cx);
 
@@ -2235,13 +2240,7 @@ fn composer_upload_and_send_failures_preserve_staged_chips_and_surface_errors(
 
     // Submitting while a chip is failed must NOT send or wipe chips.
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "keep this draft",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "keep this draft", cx);
     });
     drain_async(&rt, cx);
     assert!(intercept.sends().is_empty());
@@ -2265,13 +2264,7 @@ fn composer_upload_and_send_failures_preserve_staged_chips_and_surface_errors(
     // Send rejection preserves staged chip + draft and surfaces error.
     intercept.queue_send(SendOutcome::Rejected);
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "keep this draft",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "keep this draft", cx);
     });
     drain_async(&rt, cx);
     assert_eq!(intercept.sends().len(), 1);
@@ -2362,13 +2355,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
     });
     rt.block_on(tokio::task::yield_now());
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "   ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "   ", cx);
     });
     assert_eq!(
         cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
@@ -2391,36 +2378,26 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
         "Steer must not silently clear staged chips"
     );
 
-    // 3. Blank Enter when SendWithAttachments fails must preserve chips and surface error.
+    // 3. Blank Enter whose SendWithAttachments got no reply keeps the attachment on the message shown as sent.
     intercept.queue_send(SendOutcome::Error(ClientError::Transport(
         "daemon offline".to_owned(),
     )));
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "  ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "  ", cx);
     });
     drain_async(&rt, cx);
-    assert_eq!(
-        cx.read(|cx| staged_attachments(&target.thread_id, cx).len()),
-        1,
-        "failed blank-Enter submit must preserve staged chips"
-    );
+    assert!(cx.read(|cx| staged_attachments(&target.thread_id, cx).is_empty()));
+    let kept = session.read_with(cx, |s, _| {
+        let sent = s.outgoing_in(&target.thread_id);
+        sent.map(|message| message.attachments.len())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(kept, [1], "an unanswered send must not lose its attachment");
 
     // 4. Blank Enter when daemon accepts attachment-only SendWithAttachments dispatches real RPC and clears on receipt.
     intercept.queue_send(SendOutcome::Accepted);
     session.update(cx, |s, cx| {
-        StagedComposerAttachment::submit_for_target(
-            s,
-            &target,
-            "   ",
-            AgentPresentation::Inline,
-            cx,
-        );
+        StagedComposerAttachment::submit_for_target(s, &target, "   ", cx);
     });
     drain_async(&rt, cx);
     let sends = intercept.sends();
@@ -2435,7 +2412,7 @@ fn blank_enter_with_staged_chips_never_silently_clears_chips_f894(cx: &mut TestA
     assert_eq!(intercept.staged_body_for(batch_id).as_deref(), Some(""));
     assert!(
         cx.read(|cx| staged_attachments(&target.thread_id, cx).is_empty()),
-        "chips clear only after attachment-only SendWithAttachments succeeds"
+        "the retry of an attachment-only message leaves no chip behind"
     );
     store.close();
 }

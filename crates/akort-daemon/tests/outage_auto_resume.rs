@@ -758,16 +758,13 @@ async fn settle_failed_hold_owner_resume() {
         1,
         "the durable usage sample is replayed"
     );
-    let notice = rig.daemon.read(|s| {
-        s.tables
-            .transcript
-            .values()
-            .filter_map(|item| match &item.body {
-                Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label.clone()),
-                _ => None,
-            })
-            .find(|label| label.starts_with("settle_failed:"))
-    });
+    let notice = common::agent_transcripts(&rig.daemon)
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
+            _ => None,
+        })
+        .find(|label| label.starts_with("settle_failed:"));
     assert_eq!(
         notice.as_deref(),
         Some("settle_failed:truncated 4096 bytes, 3 rows")
@@ -1039,6 +1036,7 @@ impl HeldRig {
                 v1::SendRequest {
                     meta: meta(Self::target(), 0),
                     message_ref: Some(staged),
+                    ..Default::default()
                 },
             )
             .await
@@ -1086,18 +1084,16 @@ impl HeldRig {
 
     /// Owner-facing record of each cold recovery: the transcript marker naming the native-context discard.
     fn cold_recovery_markers(&self) -> usize {
-        self.daemon.read(|s| {
-            s.rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| {
-                    matches!(
-                        &item.body,
-                        Some(v1::transcript_item::Body::Marker(marker))
-                            if marker.label.starts_with(OWNER_RECOVERED_COLD)
-                    )
-                })
-                .count()
-        })
+        common::agent_transcripts(&self.daemon)
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.body,
+                    Some(v1::transcript_item::Body::Marker(marker))
+                        if marker.label.starts_with(OWNER_RECOVERED_COLD)
+                )
+            })
+            .count()
     }
 
     /// Completes `turn` in the runtime and commits it through the ledger, as the real bridge would.

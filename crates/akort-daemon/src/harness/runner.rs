@@ -7,7 +7,9 @@ use akort_proto::v1;
 use parking_lot::Mutex;
 use rusqlite::{OptionalExtension, params};
 
-use super::hibernation::{Exit, HeldPass, HibernationError, Hibernator, WakeOutcome};
+use super::hibernation::{
+    Exit, HeldPass, HibernationError, Hibernator, RetireOutcome, RetirePlan, WakeOutcome,
+};
 use super::pool::{
     AdapterRegistry, CancelOutcome, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
     SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
@@ -15,19 +17,20 @@ use super::pool::{
 use super::restart::{Restarter, release_attempt_in_tx};
 use super::session_store::OutboxClaim;
 use super::session_store::{
-    self as store, DispatchBlock, HandleState, SessionHandle, StoreError, TurnFence,
+    self as store, DispatchAuthorization, DispatchBlock, Fence, HandleState, SessionHandle,
+    StoreError, TurnFence,
 };
 use super::settle::{DispatchedGovernance, TurnLedger, accept_attempt_in_tx};
 use crate::Io;
 use crate::authz::{CanonicalRole, effective_role_class};
 use crate::daemon::AkortDaemon;
 use crate::mcp::preamble::{
-    DocHintSource, NoDocHints, RoleInstructionContext, build_role_instructions,
+    DocHintSource, NoDocHints, RoleInstructionContext, StageSpecSummary, build_role_instructions,
 };
 use crate::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, CancelPhase, CancelResolution, DispatchAck,
-    DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, SafeRestartBegin, SteerFence,
-    begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx, stamp_cancel_in_tx,
+    DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, RestartPhase, SafeRestartBegin,
+    SteerFence, begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx, stamp_cancel_in_tx,
     steer_fence_in_tx,
 };
 use crate::routing::governance::{
@@ -557,6 +560,60 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
         )
         .collect();
     let mission_id = meta.map(|meta| meta.mission_id.clone()).unwrap_or_default();
+    let interaction_mode = tx
+        .internal_ref()
+        .missions
+        .get(&mission_id)
+        .and_then(|m| m.interaction_mode)
+        .and_then(|raw| v1::InteractionMode::try_from(raw).ok())
+        .map(|mode| match mode {
+            v1::InteractionMode::Plan => "orchestration-first",
+            v1::InteractionMode::Default => "direct",
+        });
+    let agent_actor = crate::daemon::Actor {
+        principal: format!("agent:{}", key.agent_id),
+        device: String::new(),
+        kind: crate::authz::ActorKind::Agent {
+            token_id: String::new(),
+            agent_id: key.agent_id.clone(),
+            role_key: agent.role_key.clone(),
+            mission_id: mission_id.clone(),
+            owner_epoch: tx
+                .internal_ref()
+                .missions
+                .get(&mission_id)
+                .map_or(0, |m| m.owner_epoch),
+            pin_generation: 0,
+        },
+    };
+    let viewer = crate::authz::Viewer::resolve(tx.sql(), &agent_actor);
+    let stage_ids = crate::mission::control::applicable_stages(tx.state(), &key.agent_id);
+    let mut stages: Vec<StageSpecSummary> = stage_ids
+        .into_iter()
+        .filter_map(|stage_id| {
+            let stage = tx.get::<v1::Stage>(&stage_id)?;
+            if !crate::authz::agent_can_see_stage(tx.state(), &viewer, stage) {
+                return None;
+            }
+            let checks: Vec<String> = tx
+                .rows::<v1::StageCheck>()
+                .values()
+                .filter(|check| {
+                    check.stage_id == stage_id
+                        && check.required
+                        && crate::authz::agent_can_see_stage_check(tx.state(), &viewer, check)
+                })
+                .map(|check| check.name.clone())
+                .collect();
+            Some(StageSpecSummary {
+                stage_id,
+                ordinal: stage.ordinal,
+                name: stage.name.clone(),
+                checks,
+            })
+        })
+        .collect();
+    stages.sort_by(|a, b| (a.ordinal, &a.stage_id).cmp(&(b.ordinal, &b.stage_id)));
     Some(FirstTurn {
         role,
         ctx: RoleInstructionContext {
@@ -565,6 +622,8 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
             thread_id: agent.thread_id.clone(),
             depth,
             owned_files: owned_files.into_iter().collect(),
+            interaction_mode,
+            stages,
             ..RoleInstructionContext::default()
         },
     })
@@ -791,6 +850,125 @@ impl PoolRunner {
         Ok((warm, prepared))
     }
 
+    async fn prepare_session_for_delivery(
+        &self,
+        key: &SessionKey,
+        authorized: bool,
+        auth: &DispatchAuthorization,
+        claim: &OutboxClaim,
+        origin: TurnFence,
+    ) -> Result<(i64, bool), DispatchError> {
+        enum SessionPrep {
+            ReuseWarm(i64),
+            AlreadyFreshWarm(i64),
+            LaunchFresh,
+            WakeCold,
+            RelaunchRetired,
+            RetireAndRelaunch(Fence),
+        }
+
+        let target = key.clone();
+        let claim_key = claim.intent_key.clone();
+        let auth_gen = auth.session_gen;
+        let prep = store::write(&self.daemon, move |tx| {
+            let pending = tx
+                .internal_ref()
+                .agents
+                .get(&target.agent_id)
+                .is_some_and(|meta| meta.pending_fresh_context);
+            let handle = store::load(tx.sql, &target)?;
+            let stale_handle = handle
+                .as_ref()
+                .is_some_and(|h| store::handle_has_stale_pre_clear_context(tx, h));
+            if !pending && !stale_handle {
+                return Ok(match authorized {
+                    true => SessionPrep::ReuseWarm(auth_gen),
+                    false => SessionPrep::LaunchFresh,
+                });
+            }
+            let Some(handle) = handle else {
+                return Ok(SessionPrep::LaunchFresh);
+            };
+            match handle.state {
+                HandleState::Closed => Ok(SessionPrep::LaunchFresh),
+                HandleState::Hibernated => {
+                    let retired_for_claim =
+                        store::restart_row(tx, &claim_key)?.is_some_and(|row| {
+                            row.envelopes
+                                .progress
+                                .as_ref()
+                                .is_some_and(|progress| progress.phase == RestartPhase::Retired)
+                                && row.retired_source.is_some_and(|source| source.is(&handle))
+                        });
+                    if retired_for_claim {
+                        Ok(SessionPrep::RelaunchRetired)
+                    } else if handle.external_session_id.is_some() {
+                        Ok(SessionPrep::RetireAndRelaunch(handle.fence()))
+                    } else {
+                        Ok(SessionPrep::WakeCold)
+                    }
+                }
+                HandleState::Warm => {
+                    let needs_retire = store::handle_has_stale_pre_clear_context(tx, &handle);
+                    if !needs_retire {
+                        Ok(SessionPrep::AlreadyFreshWarm(handle.session_gen))
+                    } else if authorized && handle.session_gen != auth_gen {
+                        Err(StoreError::Blocked(DispatchBlock::FenceMoved))
+                    } else {
+                        Ok(SessionPrep::RetireAndRelaunch(handle.fence()))
+                    }
+                }
+                _ => Err(StoreError::Blocked(DispatchBlock::FenceMoved)),
+            }
+        })
+        .await
+        .map_err(|error| match error {
+            StoreError::Blocked(block) => block_error(block),
+            other => DispatchError::Transient(format!("fresh session preparation failed: {other}")),
+        })?;
+
+        match prep {
+            SessionPrep::ReuseWarm(session_gen) => Ok((session_gen, true)),
+            SessionPrep::AlreadyFreshWarm(session_gen) => Ok((session_gen, false)),
+            SessionPrep::LaunchFresh => Ok((self.launch(key, origin).await?, false)),
+            SessionPrep::WakeCold => Ok((launched(self.launcher.wake(key).await)?, false)),
+            SessionPrep::RelaunchRetired => Ok((
+                launched(self.launcher.relaunch_retired(key, claim, origin).await)?,
+                false,
+            )),
+            SessionPrep::RetireAndRelaunch(source) => {
+                match self
+                    .launcher
+                    .retire(
+                        key,
+                        RetirePlan {
+                            claim: claim.clone(),
+                            origin,
+                            source,
+                        },
+                    )
+                    .await
+                {
+                    Ok(RetireOutcome::Retired(_)) => {}
+                    Ok(RetireOutcome::Fenced(block)) => return Err(block_error(block)),
+                    Ok(RetireOutcome::RecoveryHold) => {
+                        return Err(DispatchError::Transient(
+                            "fresh retirement held for recovery: old session exit unproven".into(),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(DispatchError::Transient(format!(
+                            "fresh retirement failed: {error}"
+                        )));
+                    }
+                }
+                let session_gen =
+                    launched(self.launcher.relaunch_retired(key, claim, origin).await)?;
+                Ok((session_gen, false))
+            }
+        }
+    }
+
     /// Delivers `text` as a new turn of kind `kind` on the authorized session.
     async fn deliver(
         &self,
@@ -815,16 +993,17 @@ impl PoolRunner {
             )
             .into());
         };
-        let expected_gen = match authorized {
-            true => auth.session_gen,
-            false => {
-                let turn = TurnFence {
-                    turn_gen: auth.turn_gen,
-                    pin_gen: auth.pin_gen,
-                };
-                self.launch(&key, turn).await?
-            }
+        let claim = OutboxClaim {
+            intent_key: intent.intent_key.clone(),
+            claim_generation: intent.claim_generation,
         };
+        let origin = TurnFence {
+            turn_gen: auth.turn_gen,
+            pin_gen: auth.pin_gen,
+        };
+        let (expected_gen, warm_reuse) = self
+            .prepare_session_for_delivery(&key, authorized, auth, &claim, origin)
+            .await?;
         let attempt = TurnAttempt {
             intent_key: intent.intent_key.clone(),
             turn_id: intent.turn_id.clone(),
@@ -834,7 +1013,8 @@ impl PoolRunner {
         let (warm, prepared) = self
             .warm(&key, expected_gen, move |tx, handle| {
                 let prepared = store::prepare_delivery(tx, &handle.key, &prepare_for)?;
-                let first = (handle.last_delivered_ordinal == 0 && prepared.replay.is_none())
+                let first = (handle.last_delivered_ordinal == 0
+                    && (prepared.replay.is_none() || prepared.is_migration_continuation))
                     .then(|| first_turn_context(tx, &handle.key))
                     .flatten();
                 Ok((prepared, first))
@@ -860,10 +1040,6 @@ impl PoolRunner {
             pin_generation: auth.pin_gen,
             phase: AttemptPhase::Reserved,
         };
-        let claim = OutboxClaim {
-            intent_key: intent.intent_key.clone(),
-            claim_generation: intent.claim_generation,
-        };
         self.launcher
             .reserve_delivery(
                 auth,
@@ -877,7 +1053,7 @@ impl PoolRunner {
             .await
             .map_err(block_error)?;
         let governance = match self
-            .governance_pre_dispatch_gate(intent, auth, &warm, authorized)
+            .governance_pre_dispatch_gate(intent, auth, &warm, warm_reuse)
             .await
         {
             Ok(governance) => governance,
@@ -991,12 +1167,20 @@ impl PoolRunner {
     async fn commit_accepted(&self, delivery: &Delivery) -> Result<(), DispatchError> {
         let delivered = delivery.clone();
         store::write(&self.daemon, move |tx| {
-            store::commit_turn_accepted(
+            let handle = store::commit_turn_accepted(
                 tx,
                 &delivered.key,
                 delivered.session_gen,
                 delivered.delivered_through,
-            )
+            )?;
+            store::clear_pending_fresh_for_attempt(
+                tx,
+                &delivered.key.agent_id,
+                &delivered.attempt.intent_key,
+                delivered.attempt.turn_generation,
+                delivered.delivered_through,
+            );
+            Ok(handle)
         })
         .await
         .map(drop)
@@ -3070,7 +3254,7 @@ mod tests {
     }
 
     fn transcript_rows(daemon: &AkortDaemon) -> usize {
-        daemon.read(|state| state.rows::<v1::TranscriptItem>().len())
+        crate::transcript::test_support::agent_rows(daemon).len()
     }
 
     #[tokio::test]
@@ -3335,5 +3519,99 @@ mod tests {
             (Some(v1::AgentState::Waiting), "turn-a1-1".into(), true)
         );
         assert!(rig.runner.dispatched_policy(&attempt.intent_key).is_none());
+    }
+
+    #[tokio::test]
+    async fn migrated_continuation_turn_one_includes_both_role_instructions_and_replay() {
+        let rig = rig("runner-migrated-turn-one", no_spec()).await;
+        rig.warm().await;
+        store::write(&rig.daemon, |tx| {
+            let mut agent = tx.get::<v1::Agent>("a1").cloned().unwrap();
+            agent.role_key = "coordinator".into();
+            tx.put(agent);
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "mig-1", 1)),
+                thread_id: "thread-a1".into(),
+                turn_id: "mig-turn-1".into(),
+                ordinal: 1,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "owner".into(),
+                    text: "Original task from t3code".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", "mig-2", 1)),
+                thread_id: "thread-a1".into(),
+                turn_id: "mig-turn-1".into(),
+                ordinal: 2,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "agent".into(),
+                    text: "Already investigated module A.".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            store::write_migrated_thread_meta(
+                tx.sql(),
+                "a1",
+                &store::MigratedThreadMeta {
+                    source_flavor: "t3code".into(),
+                    source_thread_id: "src-1".into(),
+                    source_provider: Some("claude".into()),
+                    source_model: Some("claude-sonnet".into()),
+                    native_session_id: None,
+                    imported_through_ordinal: 2,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        rig.enqueue_command("cmd-1", "Continue with module B").await;
+        assert_eq!(rig.drain().await.settled, 1);
+
+        let turns = rig.adapter.turns();
+        assert_eq!(turns.len(), 1);
+        let first_turn = &turns[0].1;
+        assert!(
+            first_turn
+                .text
+                .contains("## Message\nContinue with module B"),
+            "expected turn-1 role instructions wrapper, got: {}",
+            first_turn.text
+        );
+        let replay = first_turn
+            .replay
+            .as_ref()
+            .expect("expected migrated continuation replay on turn 1");
+        assert_eq!(replay.covered_from, 1);
+        assert_eq!(replay.covered_to, 2);
+        assert!(
+            replay
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Migrated from t3code (thread src-1)"))
+        );
+
+        let attempt = first_turn.attempt.clone();
+        SettlementBridge::new(rig.ledger.clone())
+            .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
+            .await;
+        if let Some(ticket) = rig.ledger.ticket(&attempt.intent_key) {
+            ticket.wait().await;
+        }
+
+        rig.enqueue_command("cmd-2", "Now run checks").await;
+        assert_eq!(rig.drain().await.settled, 1);
+        let turns = rig.adapter.turns();
+        assert_eq!(turns.len(), 2);
+        let second_turn = &turns[1].1;
+        assert_eq!(second_turn.text, "Now run checks");
+        assert_eq!(second_turn.replay, None);
     }
 }

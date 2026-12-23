@@ -11,7 +11,9 @@ use akort_gpui::layout::{
     LayoutMode, LayoutRects, PORTRAIT_SPLIT_MAX, PORTRAIT_SPLIT_MIN, PORTRAIT_TOP_FRACTION, Rect,
     compute_layout, compute_layout_with_split, portrait_fraction_from_pointer_y,
 };
-use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, SettingsTab};
+use akort_gpui::session::{
+    DesktopSession, ManagementView, OnboardingStep, SettingsAnchor, SettingsPage,
+};
 use akort_gpui::theme;
 use akort_gpui::v1;
 use akort_gpui::views::onboarding::reset_onboarding_ui_state;
@@ -80,13 +82,13 @@ fn narrow_and_tall_are_portrait_while_900_to_1279_stay_laptop() {
 
     let at_900 = at(900.0, 700.0);
     assert_eq!(at_900.mode, LayoutMode::Laptop);
-    assert_eq!(widths(&at_900), (212.0, 516.0, 172.0));
+    assert_eq!(widths(&at_900), (232.0, 496.0, 172.0));
     assert_no_extra_columns(&at_900);
     assert_landscape_bands(&at_900);
 
     let at_1279 = at(1279.0, 900.0);
     assert_eq!(at_1279.mode, LayoutMode::Laptop);
-    assert_eq!(widths(&at_1279), (212.0, 516.0, 551.0));
+    assert_eq!(widths(&at_1279), (232.0, 496.0, 551.0));
     assert_no_extra_columns(&at_1279);
     assert_landscape_bands(&at_1279);
 }
@@ -95,10 +97,10 @@ fn narrow_and_tall_are_portrait_while_900_to_1279_stay_laptop() {
 fn w1280_canonical_laptop() {
     let l = at(1280.0, 900.0);
     assert_eq!(l.mode, LayoutMode::Laptop);
-    assert_eq!(l.rail, Some(Rect::new(0.0, 40.0, 212.0, 860.0)));
-    assert_eq!(l.coordinator, Rect::new(212.0, 40.0, 516.0, 826.0));
+    assert_eq!(l.rail, Some(Rect::new(0.0, 40.0, 232.0, 860.0)));
+    assert_eq!(l.coordinator, Rect::new(232.0, 40.0, 496.0, 826.0));
     assert_eq!(l.panel, Rect::new(728.0, 40.0, 552.0, 826.0));
-    assert_eq!(l.status, Rect::new(212.0, 866.0, 1068.0, 34.0));
+    assert_eq!(l.status, Rect::new(232.0, 866.0, 1048.0, 34.0));
     assert_no_extra_columns(&l);
     assert_landscape_bands(&l);
 }
@@ -107,11 +109,11 @@ fn w1280_canonical_laptop() {
 fn w1440_canonical_workspace_layout() {
     let l = at(1440.0, 900.0);
     assert_eq!(l.mode, LayoutMode::Laptop);
-    assert_eq!(widths(&l), (212.0, 516.0, 712.0));
-    assert_eq!(l.coordinator, Rect::new(212.0, 40.0, 516.0, 826.0));
+    assert_eq!(widths(&l), (232.0, 496.0, 712.0));
+    assert_eq!(l.coordinator, Rect::new(232.0, 40.0, 496.0, 826.0));
     assert_eq!(l.panel, Rect::new(728.0, 40.0, 712.0, 826.0));
     assert_eq!(l.panel_body, Rect::new(728.0, 76.0, 712.0, 790.0));
-    assert_eq!(l.composer, Rect::new(230.0, 778.0, 480.0, 72.0));
+    assert_eq!(l.composer, Rect::new(250.0, 778.0, 460.0, 72.0));
     assert_eq!(l.type_bump, 0.0);
     assert!(!l.folded);
     assert_no_extra_columns(&l);
@@ -122,7 +124,7 @@ fn w1440_canonical_workspace_layout() {
 fn w1440_sidebar_only_folds_when_explicitly_collapsed() {
     let expanded = compute_layout(1440.0, 900.0, false, false);
     assert!(!expanded.folded);
-    assert_eq!(widths(&expanded), (212.0, 516.0, 712.0));
+    assert_eq!(widths(&expanded), (232.0, 496.0, 712.0));
     assert_no_extra_columns(&expanded);
 
     let collapsed = compute_layout(1440.0, 900.0, true, false);
@@ -134,15 +136,42 @@ fn w1440_sidebar_only_folds_when_explicitly_collapsed() {
 #[test]
 fn w1440_management() {
     let l = compute_layout(1440.0, 900.0, false, true);
-    assert_eq!(l.rail.map(|r| r.w), Some(236.0));
+    assert_eq!(l.rail.map(|r| r.w), Some(232.0));
     assert_eq!(
         l.management_list,
-        Some(Rect::new(236.0, 40.0, 280.0, 826.0))
+        Some(Rect::new(232.0, 40.0, 280.0, 826.0))
     );
     assert_eq!(
         l.management_detail,
-        Some(Rect::new(516.0, 40.0, 924.0, 826.0))
+        Some(Rect::new(512.0, 40.0, 928.0, 826.0))
     );
+}
+
+#[test]
+fn rail_width_is_the_same_on_threads_and_full_pages() {
+    for (w, h) in [
+        (900.0, 700.0),
+        (1280.0, 800.0),
+        (1512.0, 960.0),
+        (1680.0, 1050.0),
+        (2040.0, 1200.0),
+        (2560.0, 1440.0),
+    ] {
+        for collapsed in [false, true] {
+            let thread = compute_layout(w, h, collapsed, false);
+            let page = compute_layout(w, h, collapsed, true);
+            assert_eq!(page.rail, thread.rail, "{w}x{h} collapsed={collapsed}");
+            assert_eq!(page.status, thread.status);
+            assert_eq!((page.folded, thread.folded), (collapsed, collapsed));
+            let (rail, list, detail) = (
+                page.rail.unwrap(),
+                page.management_list.unwrap(),
+                page.management_detail.unwrap(),
+            );
+            assert_eq!(rail.w + list.w + detail.w, w);
+            assert_eq!((list.x, detail.x), (rail.right(), list.right()));
+        }
+    }
 }
 
 #[test]
@@ -340,25 +369,51 @@ fn sidebar_collapse_is_reversible() {
 
 #[test]
 fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
-    let full = include_str!("../src/views/shell.rs");
-    let prod = full.split("#[cfg(test)]").next().unwrap_or(full);
-    for forbidden in [
-        "shadow::atlas",
-        "PROJECT_ATLAS",
-        "PROJECT_BEACON",
-        "MISSION_LIVE",
-        "MISSION_SEARCH",
-        "MISSION_IMPORT",
-        "MISSION_USAGE",
-        "\"Atlas\"",
-        "\"Beacon\"",
-        "Live courier tracking",
-        "1.24M tok",
-    ] {
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+    let mut dirs = vec![views.join("shell"), views.join("home")];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).expect("read view module") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    for dir in ["shell/models", "shell/regions"] {
         assert!(
-            !prod.contains(forbidden),
-            "production shell.rs must not contain fixture reference `{forbidden}`"
+            files.iter().any(|path| path.starts_with(views.join(dir))),
+            "no file read under {dir}"
         );
+    }
+    assert!(
+        files.len() >= 9,
+        "expected every shell module, got {files:?}"
+    );
+    for path in files {
+        let full = std::fs::read_to_string(&path).expect("read view source");
+        let prod = full.split("#[cfg(test)]").next().unwrap_or(&full);
+        for forbidden in [
+            "shadow::atlas",
+            "PROJECT_ATLAS",
+            "PROJECT_BEACON",
+            "MISSION_LIVE",
+            "MISSION_SEARCH",
+            "MISSION_IMPORT",
+            "MISSION_USAGE",
+            "\"Atlas\"",
+            "\"Beacon\"",
+            "Live courier tracking",
+            "1.24M tok",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "production {} must not contain fixture reference `{forbidden}`",
+                path.display()
+            );
+        }
     }
 }
 
@@ -430,7 +485,7 @@ fn fresh_empty_shell_auto_enters_create_project_onboarding_and_surfaces_real_pro
 
     // Real projects appear dynamically in the rail without any Atlas/Beacon hardcoding.
     session.update(&mut vcx, |s, cx| {
-        s.projects.push(v1::Project {
+        Arc::make_mut(&mut s.projects).push(v1::Project {
             r#ref: Some(v1::Ref {
                 kind: "projects".to_owned(),
                 id: "project-acme-core".to_owned(),
@@ -440,6 +495,7 @@ fn fresh_empty_shell_auto_enters_create_project_onboarding_and_surfaces_real_pro
             name: "Acme Core".to_owned(),
             workspace_ref: None,
             created_at: None,
+            settings: None,
         });
         cx.notify();
     });
@@ -507,19 +563,19 @@ fn footer_update_pill_reflects_live_phases_and_navigates_to_updates_settings(
         footer_update_pill(Some(&make_status(v1::UpdatePhase::Draining)))
             .expect("draining pill")
             .label,
-        "Draining for update"
+        "Waiting for agents"
     );
     assert_eq!(
         footer_update_pill(Some(&make_status(v1::UpdatePhase::Applying)))
             .expect("applying pill")
             .label,
-        "Restarting to update"
+        "Installing update"
     );
     assert_eq!(
         footer_update_pill(Some(&make_status(v1::UpdatePhase::RolledBack)))
             .expect("rolled back pill")
             .label,
-        "Update rolled back"
+        "Update undone"
     );
     assert_eq!(
         footer_update_pill(Some(&make_status(v1::UpdatePhase::Failed)))
@@ -537,14 +593,16 @@ fn footer_update_pill_reflects_live_phases_and_navigates_to_updates_settings(
     vcx.run_until_parked();
     session.read_with(&vcx, |s, _| {
         assert!(s.settings_open);
-        assert_eq!(s.settings_tab, SettingsTab::General);
+        assert_eq!(s.settings_page, SettingsPage::App);
+        assert_eq!(s.settings_anchor, Some(SettingsAnchor::Section("updates")));
         assert_eq!(s.active_management, None);
     });
 }
 
 struct ProjectsInterceptClient {
     inner: Arc<dyn AkortClient>,
-    rows: Arc<Mutex<Vec<v1::Project>>>,
+    /// `None` makes the project list fail.
+    rows: Arc<Mutex<Option<Vec<v1::Project>>>>,
 }
 
 macro_rules! forward_projects_client {
@@ -570,6 +628,9 @@ macro_rules! forward_projects_client {
             ) -> Rpc<v1::ListProjectsResponse> {
                 let rows = self.rows.lock().clone();
                 Box::pin(async move {
+                    let rows = rows.ok_or_else(|| {
+                        akort_client::ClientError::Transport("host is asleep".to_owned())
+                    })?;
                     Ok(v1::ListProjectsResponse {
                         rows,
                         page: Some(v1::PageInfo::default()),
@@ -773,6 +834,18 @@ fn open_unloaded_root_with_projects(
     gpui::Entity<RootView>,
     gpui::VisualTestContext,
 ) {
+    open_unloaded_root(cx, Arc::new(Mutex::new(Some(rows))))
+}
+
+fn open_unloaded_root(
+    cx: &mut TestAppContext,
+    rows: Arc<Mutex<Option<Vec<v1::Project>>>>,
+) -> (
+    Arc<tokio::runtime::Runtime>,
+    gpui::Entity<DesktopSession>,
+    gpui::Entity<RootView>,
+    gpui::VisualTestContext,
+) {
     reset_onboarding_ui_state();
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -785,7 +858,7 @@ fn open_unloaded_root_with_projects(
         .expect("shadow connects");
     let client: Arc<dyn AkortClient> = Arc::new(ProjectsInterceptClient {
         inner: connected.client.clone(),
-        rows: Arc::new(Mutex::new(rows)),
+        rows,
     });
     let scope = DeviceScope {
         environment_id: "env-fresh-test".to_owned(),
@@ -816,6 +889,7 @@ fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onbo
         name: "Acme".to_owned(),
         workspace_ref: None,
         created_at: None,
+        settings: None,
     };
     let (rt, session, _root, vcx) = open_unloaded_root_with_projects(cx, vec![real_project]);
 
@@ -844,6 +918,53 @@ fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onbo
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].name, "Acme");
     });
+}
+
+#[gpui::test]
+fn home_says_why_projects_did_not_load_and_retries(cx: &mut TestAppContext) {
+    let rows = Arc::new(Mutex::new(None));
+    let (rt, session, _root, mut vcx) = open_unloaded_root(cx, rows.clone());
+    let settle = |vcx: &mut gpui::VisualTestContext| {
+        for _ in 0..16 {
+            rt.block_on(tokio::task::yield_now());
+            vcx.run_until_parked();
+        }
+    };
+    assert!(vcx.debug_bounds("home-projects-retry").is_none());
+    settle(&mut vcx);
+    session.read_with(&vcx, |s, _| {
+        assert!(!s.projects_loaded);
+        assert!(
+            s.projects_error
+                .as_ref()
+                .is_some_and(|e| e.contains("asleep"))
+        );
+    });
+    let retry = vcx
+        .debug_bounds("home-projects-retry")
+        .expect("Home offers a retry");
+
+    *rows.lock() = Some(vec![v1::Project {
+        r#ref: Some(v1::Ref {
+            kind: "projects".to_owned(),
+            id: "proj-acme".to_owned(),
+            revision: 1,
+            environment_id: "env-fresh-test".to_owned(),
+        }),
+        name: "Acme".to_owned(),
+        ..Default::default()
+    }]);
+    vcx.simulate_click(retry.center(), gpui::Modifiers::default());
+    assert_eq!(
+        session.read_with(&vcx, |s, _| s.projects_error.clone()),
+        None
+    );
+    settle(&mut vcx);
+    session.read_with(&vcx, |s, _| {
+        assert!(s.projects_loaded && s.projects.len() == 1);
+    });
+    assert!(vcx.debug_bounds("home-start-thread").is_some());
+    assert!(vcx.debug_bounds("home-projects-error").is_none());
 }
 
 #[gpui::test]

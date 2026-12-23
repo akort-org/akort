@@ -7,6 +7,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::file_lock::HeldFileLock;
 use crate::process;
 
 const FLOCK_IDENTITY_PREFIX: &str = "flock:v1:";
@@ -32,8 +33,8 @@ impl DaemonInstance {
 
     /// Mints a kernel-lock-backed verifiable identity inside a private (`0o700`, owner-verified) directory when procfs
     /// is unavailable. Fails closed on non-Unix platforms where `unsafe`-free original-file identity verification is unavailable.
-    /// The caller must retain the returned `File` for the lifetime of the process (or drop it in tests to model exit).
-    pub fn new_flock_in(dir: &Path) -> io::Result<(Self, std::fs::File)> {
+    /// The caller must retain the returned lock for the lifetime of the process (or drop it in tests to model exit).
+    pub fn new_flock_in(dir: &Path) -> io::Result<(Self, HeldFileLock)> {
         #[cfg(not(unix))]
         {
             let _ = dir;
@@ -62,29 +63,26 @@ impl DaemonInstance {
                 .mode(0o600)
                 .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
             let file = opts.open(&path)?;
-            file.try_lock().map_err(|err| match err {
-                std::fs::TryLockError::WouldBlock => {
-                    io::Error::new(io::ErrorKind::WouldBlock, "daemon instance lock contested")
-                }
-                std::fs::TryLockError::Error(error) => error,
+            let lock = HeldFileLock::try_exclusive(file)?.map_err(|_| {
+                io::Error::new(io::ErrorKind::WouldBlock, "daemon instance lock contested")
             })?;
-            let (dev, ino) = file_identity(&file)?;
+            let (dev, ino) = file_identity(&lock)?;
             let encoded_path = hex::encode(path.as_os_str().as_bytes());
             Ok((
                 Self {
                     pid,
                     start_identity: format!("{FLOCK_IDENTITY_PREFIX}{dev}:{ino}:{encoded_path}"),
                 },
-                file,
+                lock,
             ))
         }
     }
 
-    /// Mints (or reuses) a process-lifetime `flock:v1:` identity inside `dir`. The lock `File` is retained in a
+    /// Mints (or reuses) a process-lifetime `flock:v1:` identity inside `dir`. The lock is retained in a
     /// process-wide static so dropping a `Hibernator` or store handle never unlocks it while this OS process is alive.
     pub fn process_flock_in(dir: &Path) -> io::Result<Self> {
         static PROCESS_FLOCKS: OnceLock<
-            parking_lot::Mutex<BTreeMap<PathBuf, (DaemonInstance, std::fs::File)>>,
+            parking_lot::Mutex<BTreeMap<PathBuf, (DaemonInstance, HeldFileLock)>>,
         > = OnceLock::new();
         ensure_private_dir(dir)?;
         let canonical_dir = std::fs::canonicalize(dir)?;

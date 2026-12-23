@@ -409,14 +409,7 @@ impl Rig {
     /// Appends one owner message after the newest transcript item of the agent's thread.
     async fn say(&self, text: &'static str) {
         store::write(&self.daemon, move |tx| {
-            let next = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| item.thread_id == THREAD)
-                .map(|item| item.ordinal)
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let next = tx.transcripts().max_ordinal(THREAD).expect("newest") + 1;
             let id = format!("transcript-say-{next}");
             tx.put(v1::TranscriptItem {
                 r#ref: Some(tx.make_ref("transcript", &id, 1)),

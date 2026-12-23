@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Actor-scoped cross-mission transcript read authorization backed by `thread_read_grants`.
 
+use akort_proto::MAX_TRANSCRIPT_READ_TOKENS;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use akort_proto::v1::transcript_item::Body;
-use akort_proto::v1::transcript_read_bounds::Start;
-use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
 use prost::Message;
-use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 
 use serde::Serialize;
@@ -17,20 +14,36 @@ use tonic::Status;
 
 use super::{
     ActorKind, BuiltInTool, ReadScope, Viewer, agent_can_see_thread, authorize_read,
-    canonical_agent_mission, canonical_thread_agent, effective_role_class, is_direct_child,
-    is_direct_scope_role, is_imported_thread, role_allowlist, verify_actor_active_in_tx,
+    canonical_agent_mission, canonical_thread_agent, is_direct_child, is_direct_scope_role,
+    is_imported_thread, verify_actor_active_in_tx,
 };
 use crate::DaemonError;
 use crate::clock::fnv64;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{Rejection, invalid, issue, not_found, unsupported};
-use crate::harness::pool::{bearer_spans, is_bearer_char, redact_bearers};
+use crate::harness::pool::{bearer_spans, redact_bearers};
 use crate::mcp::preamble::estimate_tokens;
 use crate::paging::{DEFAULT_PAGE_SIZE, MAX_PAGE_BYTES, MAX_PAGE_SIZE, ReadCut};
-use crate::state::{DaemonState, ref_id};
+use crate::state::DaemonState;
 use crate::storage::{
     Accepted, Decision, ThreadReadGrant, Tx, active_thread_read_grant, insert_thread_read_grant,
     revoke_thread_read_grant as revoke_grant_row,
+};
+
+mod groups;
+mod window;
+
+use groups::RedactionGroup;
+use window::{TranscriptWindow, select_transcript_window_sql};
+
+#[cfg(test)]
+use {
+    crate::harness::pool::is_bearer_char,
+    crate::state::ref_id,
+    groups::{
+        AdjacentKey, Grouping, Lookaround, RowClass, Side, classify_row, group_needs_after,
+        group_needs_before, group_rows, parse_attempt_ref,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +94,7 @@ pub fn validate_transcript_bounds(bounds: &v1::TranscriptReadBounds) -> Result<(
 ///
 /// The shared `DaemonState` read lock is held ONLY to pin the SQLite WAL snapshot (`read_cut_from_sql`)
 /// and authorize the caller (`authorize_cross_mission_read`), then released immediately before any
-/// transcript row is read from SQLite `entities`. Redaction, JSON rendering, token budgeting, and
+/// transcript row is read from SQLite `transcript_items`. Redaction, JSON rendering, token budgeting, and
 /// truncation run after both the read lock and SQLite transaction are released.
 ///
 /// `bounds.max_tokens` (from [`MIN_TRANSCRIPT_READ_TOKENS`] up to `MAX_TRANSCRIPT_READ_TOKENS`)
@@ -229,12 +242,11 @@ fn authorize_cross_mission_read_with_work(
     }
     let ActorKind::Agent {
         agent_id,
-        role_key,
         mission_id,
         ..
     } = &actor.kind
     else {
-        if let Some(result) = imported_read(state, &Viewer::new(actor, None, None), target) {
+        if let Some(result) = imported_read(state, &Viewer::resolve(conn, actor), target) {
             return (result, work);
         }
         let found = resolve_target_counted(state, target, &mut work);
@@ -243,11 +255,7 @@ fn authorize_cross_mission_read_with_work(
             work,
         );
     };
-    let viewer = Viewer::new(
-        actor,
-        effective_role_class(conn, role_key),
-        role_allowlist(conn, role_key),
-    );
+    let viewer = Viewer::resolve(conn, actor);
     // Caller-only fence verification (thread_id: None never invokes canonical_thread_agent).
     if authorize_read(state, &viewer, &ReadScope::Thread { thread_id: None }).is_err() {
         return (Err(denied()), work);
@@ -322,947 +330,6 @@ fn imported_read(
             .then(|| tid.clone())
             .ok_or_else(denied)
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AttemptKey {
-    attempt_key: String,
-    turn_id: String,
-    author_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AdjacentKey {
-    turn_id: String,
-    author_id: String,
-    author_role: Option<i32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RowClass {
-    /// Streamed agent output from `harness::transcript::write_in_tx` (`transcript-{attempt}-{seq}`):
-    /// consecutive `seq` values of the same attempt stay linked across intervening events from
-    /// other sources, and break only on a non-Text row of the same attempt (such as `Output::Tool`).
-    Attempt { key: AttemptKey, seq: u64 },
-    /// Legacy/synthetic `Body::Text` rows without attempt provenance (excluding system and owner
-    /// notices): only immediately adjacent matching rows join.
-    Adjacent(AdjacentKey),
-    /// Independent row (`System` notice, `Owner` message, `Tool`, `Spawn`, `Approval`, `Marker`,
-    /// `Evidence`, `Handoff`, or `None`): always redacted strictly standalone.
-    Independent,
-}
-
-fn parse_attempt_ref(id: &str) -> Option<(&str, u64)> {
-    let rest = id.strip_prefix("transcript-")?;
-    let (attempt_key, seq_str) = rest.rsplit_once('-')?;
-    if attempt_key.is_empty() || seq_str.is_empty() {
-        return None;
-    }
-    let seq = seq_str.parse::<u64>().ok().filter(|n| *n >= 1)?;
-    Some((attempt_key, seq))
-}
-
-fn classify_row(item: &v1::TranscriptItem) -> RowClass {
-    let Some(Body::Text(seg)) = &item.body else {
-        return RowClass::Independent;
-    };
-    let system_role = v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32;
-    let owner_role = v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32;
-    let agent_role = v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32;
-    if matches!(seg.author_role, Some(r) if r == system_role || r == owner_role) {
-        return RowClass::Independent;
-    }
-    if seg.author_role == Some(agent_role) {
-        let id = ref_id(&item.r#ref);
-        if let Some((attempt_key, seq)) = parse_attempt_ref(&id) {
-            return RowClass::Attempt {
-                key: AttemptKey {
-                    attempt_key: attempt_key.to_owned(),
-                    turn_id: item.turn_id.clone(),
-                    author_id: seg.author_id.clone(),
-                },
-                seq,
-            };
-        }
-    }
-    RowClass::Adjacent(AdjacentKey {
-        turn_id: item.turn_id.clone(),
-        author_id: seg.author_id.clone(),
-        author_role: seg.author_role,
-    })
-}
-
-#[derive(Clone)]
-struct KeyedBlob {
-    key: (u64, usize),
-    blob: Vec<u8>,
-}
-
-impl PartialEq for KeyedBlob {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-
-impl Eq for KeyedBlob {}
-
-impl PartialOrd for KeyedBlob {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for KeyedBlob {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
-    }
-}
-
-fn peek_text_segment_is_empty(mut buf: &[u8]) -> Option<bool> {
-    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
-    let mut non_empty = false;
-    while !buf.is_empty() {
-        let (tag, wire_type) = decode_key(&mut buf).ok()?;
-        if tag == 2 && wire_type == WireType::LengthDelimited {
-            let len = decode_varint(&mut buf).ok()? as usize;
-            let _ = buf.get(..len)?;
-            buf = &buf[len..];
-            if len > 0 {
-                non_empty = true;
-            }
-        } else {
-            skip_field(wire_type, tag, &mut buf, DecodeContext::default()).ok()?;
-        }
-    }
-    Some(!non_empty)
-}
-
-/// Fast zero-allocation protobuf header peek for `v1::TranscriptItem`: extracts `thread_id` (tag 2),
-/// `ordinal` (tag 5), and whether the row is an empty `Body::Text` segment (tag 7 with empty text)
-/// without decoding `body` strings or `attachments`.
-fn peek_transcript_header(mut buf: &[u8]) -> Option<(&str, u64, bool)> {
-    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
-    let mut thread_id: &str = "";
-    let mut ordinal: u64 = 0;
-    let mut is_empty_text = false;
-    while !buf.is_empty() {
-        let (tag, wire_type) = decode_key(&mut buf).ok()?;
-        match (tag, wire_type) {
-            (2, WireType::LengthDelimited) => {
-                let len = decode_varint(&mut buf).ok()? as usize;
-                let bytes = buf.get(..len)?;
-                buf = &buf[len..];
-                thread_id = std::str::from_utf8(bytes).ok()?;
-            }
-            (5, WireType::Varint) => {
-                ordinal = decode_varint(&mut buf).ok()?;
-            }
-            (7, WireType::LengthDelimited) => {
-                let len = decode_varint(&mut buf).ok()? as usize;
-                let bytes = buf.get(..len)?;
-                buf = &buf[len..];
-                is_empty_text = peek_text_segment_is_empty(bytes)?;
-            }
-            _ => {
-                skip_field(wire_type, tag, &mut buf, DecodeContext::default()).ok()?;
-            }
-        }
-    }
-    Some((thread_id, ordinal, is_empty_text))
-}
-
-fn push_smallest_evict(
-    heap: &mut BinaryHeap<KeyedBlob>,
-    cap: usize,
-    entry: KeyedBlob,
-) -> Option<KeyedBlob> {
-    if cap == 0 {
-        return Some(entry);
-    }
-    if heap.len() < cap {
-        heap.push(entry);
-        None
-    } else if let Some(top) = heap.peek()
-        && entry.key < top.key
-    {
-        let evicted = heap.pop();
-        heap.push(entry);
-        evicted
-    } else {
-        Some(entry)
-    }
-}
-
-fn push_largest_evict(
-    heap: &mut BinaryHeap<Reverse<KeyedBlob>>,
-    cap: usize,
-    entry: KeyedBlob,
-) -> Option<KeyedBlob> {
-    if cap == 0 {
-        return Some(entry);
-    }
-    if heap.len() < cap {
-        heap.push(Reverse(entry));
-        None
-    } else if let Some(Reverse(top)) = heap.peek()
-        && entry.key > top.key
-    {
-        let evicted = heap.pop().map(|Reverse(k)| k);
-        heap.push(Reverse(entry));
-        evicted
-    } else {
-        Some(entry)
-    }
-}
-
-#[derive(Debug, Default)]
-struct RedactionGroup {
-    before: String,
-    members: Vec<usize>,
-    after: String,
-}
-
-#[derive(Debug, Clone, Default)]
-struct SelectStats {
-    entities_visited: usize,
-    rows_decoded: usize,
-    attempt_lookups: usize,
-    scan_vm_steps: i64,
-}
-
-struct TranscriptWindow {
-    thread_id: String,
-    rows: Vec<v1::TranscriptItem>,
-    groups: Vec<RedactionGroup>,
-    newest: Option<u64>,
-}
-
-fn collect_adjacent_before(rows: &[v1::TranscriptItem], anchor_key: &AdjacentKey) -> String {
-    let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
-    let mut pieces = Vec::new();
-    let mut need = MAX_AGENT_BEARER_LEN;
-    for row in rows.iter().rev() {
-        match classify_row(row) {
-            RowClass::Adjacent(ref key) if key == anchor_key => {}
-            _ => break,
-        }
-        let text = body_text(row);
-        if text.is_empty() {
-            continue;
-        }
-        let taken = &text[text.ceil_char_boundary(text.len().saturating_sub(need))..];
-        if taken.is_empty() {
-            break;
-        }
-        pieces.push(taken);
-        need -= taken.len();
-        if need == 0 || delimited(taken) || taken.len() < text.len() {
-            break;
-        }
-    }
-    pieces.iter().rev().copied().collect()
-}
-
-fn collect_adjacent_after(rows: &[v1::TranscriptItem], anchor_key: &AdjacentKey) -> String {
-    let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
-    let mut pieces = Vec::new();
-    let mut need = MAX_AGENT_BEARER_LEN;
-    for row in rows {
-        match classify_row(row) {
-            RowClass::Adjacent(ref key) if key == anchor_key => {}
-            _ => break,
-        }
-        let text = body_text(row);
-        if text.is_empty() {
-            continue;
-        }
-        let taken = &text[..text.floor_char_boundary(need)];
-        if taken.is_empty() {
-            break;
-        }
-        pieces.push(taken);
-        need -= taken.len();
-        if need == 0 || delimited(taken) || taken.len() < text.len() {
-            break;
-        }
-    }
-    pieces.into_iter().collect()
-}
-
-fn group_needs_before(rows: &[v1::TranscriptItem], members: &[usize]) -> bool {
-    for &idx in members {
-        let text = body_text(&rows[idx]);
-        if text.is_empty() {
-            continue;
-        }
-        return text.chars().next().is_some_and(is_bearer_char);
-    }
-    false
-}
-
-fn group_needs_after(rows: &[v1::TranscriptItem], members: &[usize]) -> bool {
-    for &idx in members.iter().rev() {
-        let text = body_text(&rows[idx]);
-        if text.is_empty() {
-            continue;
-        }
-        return text.chars().next_back().is_some_and(is_bearer_char);
-    }
-    false
-}
-
-fn lookup_attempt_before(
-    point_stmt: &mut rusqlite::Statement<'_>,
-    thread_id: &str,
-    key: &AttemptKey,
-    first_seq: u64,
-    stats: &mut SelectStats,
-) -> Result<String, DaemonError> {
-    use rusqlite::OptionalExtension;
-    let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
-    let mut pieces: Vec<String> = Vec::new();
-    let mut need = MAX_AGENT_BEARER_LEN;
-    for seq in (1..first_seq).rev() {
-        let id = format!("transcript-{}-{seq}", key.attempt_key);
-        stats.attempt_lookups += 1;
-        let Some(blob): Option<Vec<u8>> =
-            point_stmt.query_row([&id], |row| row.get(0)).optional()?
-        else {
-            break;
-        };
-        let item = v1::TranscriptItem::decode(blob.as_slice())?;
-        if item.thread_id != thread_id {
-            break;
-        }
-        match classify_row(&item) {
-            RowClass::Attempt {
-                key: ref found_key,
-                seq: found_seq,
-            } if found_key == key && found_seq == seq => {}
-            _ => break,
-        }
-        let text = body_text(&item);
-        if text.is_empty() {
-            continue;
-        }
-        let taken = &text[text.ceil_char_boundary(text.len().saturating_sub(need))..];
-        if taken.is_empty() {
-            break;
-        }
-        pieces.push(taken.to_owned());
-        need -= taken.len();
-        if need == 0 || delimited(taken) || taken.len() < text.len() {
-            break;
-        }
-    }
-    let mut out = String::new();
-    for piece in pieces.into_iter().rev() {
-        out.push_str(&piece);
-    }
-    Ok(out)
-}
-
-fn lookup_attempt_after(
-    point_stmt: &mut rusqlite::Statement<'_>,
-    thread_id: &str,
-    key: &AttemptKey,
-    last_seq: u64,
-    stats: &mut SelectStats,
-) -> Result<String, DaemonError> {
-    use rusqlite::OptionalExtension;
-    let delimited = |text: &str| text.contains(|c| !is_bearer_char(c));
-    let mut out = String::new();
-    let mut need = MAX_AGENT_BEARER_LEN;
-    let mut seq = last_seq;
-    while let Some(next_seq) = seq.checked_add(1) {
-        seq = next_seq;
-        let id = format!("transcript-{}-{seq}", key.attempt_key);
-        stats.attempt_lookups += 1;
-        let Some(blob): Option<Vec<u8>> =
-            point_stmt.query_row([&id], |row| row.get(0)).optional()?
-        else {
-            break;
-        };
-        let item = v1::TranscriptItem::decode(blob.as_slice())?;
-        if item.thread_id != thread_id {
-            break;
-        }
-        match classify_row(&item) {
-            RowClass::Attempt {
-                key: ref found_key,
-                seq: found_seq,
-            } if found_key == key && found_seq == seq => {}
-            _ => break,
-        }
-        let text = body_text(&item);
-        if text.is_empty() {
-            continue;
-        }
-        let taken = &text[..text.floor_char_boundary(need)];
-        if taken.is_empty() {
-            break;
-        }
-        out.push_str(taken);
-        need -= taken.len();
-        if need == 0 || delimited(taken) || taken.len() < text.len() {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-struct AttemptGroupMeta {
-    group_idx: usize,
-    key: AttemptKey,
-    first_seq: u64,
-    last_seq: u64,
-}
-
-fn build_redaction_groups(
-    rows: &[v1::TranscriptItem],
-    adjacent_before: &[v1::TranscriptItem],
-    adjacent_after: &[v1::TranscriptItem],
-) -> (Vec<RedactionGroup>, Vec<AttemptGroupMeta>) {
-    let mut groups: Vec<RedactionGroup> = Vec::new();
-    let mut attempt_groups: Vec<AttemptGroupMeta> = Vec::new();
-    let mut open_attempts: HashMap<AttemptKey, usize> = HashMap::new();
-    let mut prev_adjacent: Option<(AdjacentKey, usize)> = None;
-
-    for (idx, row) in rows.iter().enumerate() {
-        match classify_row(row) {
-            RowClass::Attempt { key, seq } => {
-                prev_adjacent = None;
-                let merged = open_attempts.get(&key).copied().filter(|&meta_idx| {
-                    attempt_groups[meta_idx].last_seq.checked_add(1) == Some(seq)
-                });
-                if let Some(meta_idx) = merged {
-                    let meta = &mut attempt_groups[meta_idx];
-                    meta.last_seq = seq;
-                    groups[meta.group_idx].members.push(idx);
-                } else {
-                    let group_idx = groups.len();
-                    groups.push(RedactionGroup {
-                        before: String::new(),
-                        members: vec![idx],
-                        after: String::new(),
-                    });
-                    let meta_idx = attempt_groups.len();
-                    attempt_groups.push(AttemptGroupMeta {
-                        group_idx,
-                        key: key.clone(),
-                        first_seq: seq,
-                        last_seq: seq,
-                    });
-                    open_attempts.insert(key, meta_idx);
-                }
-            }
-            RowClass::Adjacent(key) => {
-                if let Some((prev_key, group_idx)) = &prev_adjacent
-                    && *prev_key == key
-                {
-                    groups[*group_idx].members.push(idx);
-                } else {
-                    let group_idx = groups.len();
-                    groups.push(RedactionGroup {
-                        before: String::new(),
-                        members: vec![idx],
-                        after: String::new(),
-                    });
-                    prev_adjacent = Some((key, group_idx));
-                }
-            }
-            RowClass::Independent => {
-                prev_adjacent = None;
-                groups.push(RedactionGroup {
-                    before: String::new(),
-                    members: vec![idx],
-                    after: String::new(),
-                });
-            }
-        }
-    }
-
-    // Attach bounded adjacent lookaround only if the leading/trailing row is an `Adjacent` group.
-    if let Some(first_row) = rows.first()
-        && let RowClass::Adjacent(ref key) = classify_row(first_row)
-        && let Some(group) = groups.iter_mut().find(|g| g.members.first() == Some(&0))
-        && group_needs_before(rows, &group.members)
-    {
-        group.before = collect_adjacent_before(adjacent_before, key);
-    }
-    let last_idx = rows.len().saturating_sub(1);
-    if let Some(last_row) = rows.last()
-        && let RowClass::Adjacent(ref key) = classify_row(last_row)
-        && let Some(group) = groups
-            .iter_mut()
-            .find(|g| g.members.last() == Some(&last_idx))
-        && group_needs_after(rows, &group.members)
-    {
-        group.after = collect_adjacent_after(adjacent_after, key);
-    }
-
-    (groups, attempt_groups)
-}
-
-/// Selects at most `max_items` page rows and bounded edge lookaround from the pinned SQLite WAL
-/// snapshot (after `state.read()` is already released), in ONE scan over `entities WHERE kind = 'transcript'`
-/// using zero-allocation header peeking + bounded heaps, plus O(log N) PK point lookups for
-/// `harness::transcript` attempt continuations.
-fn select_transcript_window_sql(
-    sql: &rusqlite::Connection,
-    thread_id: &str,
-    bounds: &v1::TranscriptReadBounds,
-) -> Result<TranscriptWindow, DaemonError> {
-    select_transcript_window_sql_with_stats(sql, thread_id, bounds).map(|(window, _)| window)
-}
-
-/// Tracks the top-2 distinct `RowClass`es with the largest `(ordinal, idx)` keys among empty
-/// `Body::Text` rows preceding the page. By pigeonhole, for any anchor `RowClass`, at least one
-/// slot gives the exact highest-key foreign empty-row barrier in strict O(1) memory (`F314`/`F438`).
-#[derive(Default)]
-struct EmptyBarrierMax {
-    slots: [Option<(RowClass, (u64, usize))>; 2],
-}
-
-impl EmptyBarrierMax {
-    fn might_improve(&self, key: (u64, usize)) -> bool {
-        self.slots[1].as_ref().is_none_or(|(_, k)| key > *k)
-    }
-
-    fn record(&mut self, class: RowClass, key: (u64, usize)) {
-        for slot in &mut self.slots {
-            if let Some((c, k)) = slot
-                && *c == class
-            {
-                if key > *k {
-                    *k = key;
-                }
-                self.sort_desc();
-                return;
-            }
-        }
-        if self.slots[1].as_ref().is_none_or(|(_, k)| key > *k) {
-            self.slots[1] = Some((class, key));
-            self.sort_desc();
-        }
-    }
-
-    fn sort_desc(&mut self) {
-        if let (Some((_, k0)), Some((_, k1))) = (&self.slots[0], &self.slots[1]) {
-            if k1 > k0 {
-                self.slots.swap(0, 1);
-            }
-        } else if self.slots[0].is_none() && self.slots[1].is_some() {
-            self.slots.swap(0, 1);
-        }
-    }
-
-    fn barrier_for(&self, anchor: &RowClass) -> Option<(u64, usize)> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|(class, _)| class != anchor)
-            .map(|(_, key)| *key)
-    }
-}
-
-/// Mirror of [`EmptyBarrierMax`] tracking the bottom-2 distinct `RowClass`es with the smallest
-/// keys among empty `Body::Text` rows following the page.
-#[derive(Default)]
-struct EmptyBarrierMin {
-    slots: [Option<(RowClass, (u64, usize))>; 2],
-}
-
-impl EmptyBarrierMin {
-    fn might_improve(&self, key: (u64, usize)) -> bool {
-        self.slots[1].as_ref().is_none_or(|(_, k)| key < *k)
-    }
-
-    fn record(&mut self, class: RowClass, key: (u64, usize)) {
-        for slot in &mut self.slots {
-            if let Some((c, k)) = slot
-                && *c == class
-            {
-                if key < *k {
-                    *k = key;
-                }
-                self.sort_asc();
-                return;
-            }
-        }
-        if self.slots[1].as_ref().is_none_or(|(_, k)| key < *k) {
-            self.slots[1] = Some((class, key));
-            self.sort_asc();
-        }
-    }
-
-    fn sort_asc(&mut self) {
-        if let (Some((_, k0)), Some((_, k1))) = (&self.slots[0], &self.slots[1]) {
-            if k1 < k0 {
-                self.slots.swap(0, 1);
-            }
-        } else if self.slots[0].is_none() && self.slots[1].is_some() {
-            self.slots.swap(0, 1);
-        }
-    }
-
-    fn barrier_for(&self, anchor: &RowClass) -> Option<(u64, usize)> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|(class, _)| class != anchor)
-            .map(|(_, key)| *key)
-    }
-}
-
-fn select_transcript_window_sql_with_stats(
-    sql: &rusqlite::Connection,
-    thread_id: &str,
-    bounds: &v1::TranscriptReadBounds,
-) -> Result<(TranscriptWindow, SelectStats), DaemonError> {
-    let max_items = bounds.max_items.unwrap_or(MAX_TRANSCRIPT_READ_ITEMS) as usize;
-    let mut stats = SelectStats::default();
-    let mut newest: Option<u64> = None;
-
-    let mut page_blobs: Vec<KeyedBlob>;
-    let mut before_heap: BinaryHeap<Reverse<KeyedBlob>> = BinaryHeap::new();
-    let mut after_heap: BinaryHeap<KeyedBlob> = BinaryHeap::new();
-    let mut before_empty = EmptyBarrierMax::default();
-    let mut after_empty = EmptyBarrierMin::default();
-    let mut tail_after_blobs: Option<Vec<KeyedBlob>> = None;
-
-    let record_before_empty = |tracker: &mut EmptyBarrierMax,
-                               key: (u64, usize),
-                               blob: &[u8]|
-     -> Result<(), DaemonError> {
-        if tracker.might_improve(key) {
-            let item = v1::TranscriptItem::decode(blob)?;
-            tracker.record(classify_row(&item), key);
-        }
-        Ok(())
-    };
-    let record_after_empty = |tracker: &mut EmptyBarrierMin,
-                              key: (u64, usize),
-                              blob: &[u8]|
-     -> Result<(), DaemonError> {
-        if tracker.might_improve(key) {
-            let item = v1::TranscriptItem::decode(blob)?;
-            tracker.record(classify_row(&item), key);
-        }
-        Ok(())
-    };
-
-    let mut stmt = sql.prepare_cached(
-        "SELECT id, body FROM entities WHERE kind = 'transcript' ORDER BY id ASC",
-    )?;
-    stmt.reset_status(rusqlite::StatementStatus::VmStep);
-
-    match bounds.start {
-        Some(Start::Tail(tail)) => {
-            let tail_len = tail as usize;
-            let mut tail_heap: BinaryHeap<Reverse<KeyedBlob>> = BinaryHeap::with_capacity(tail_len);
-            let mut rows = stmt.query([])?;
-            let mut idx = 0usize;
-            while let Some(row) = rows.next()? {
-                stats.entities_visited += 1;
-                let cur_idx = idx;
-                idx += 1;
-                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
-                    DaemonError::Invalid("transcript entity body must be BLOB".into())
-                })?;
-                let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
-                    continue;
-                };
-                if row_thread != thread_id {
-                    continue;
-                }
-                newest = Some(newest.map_or(ordinal, |n| n.max(ordinal)));
-                let key = (ordinal, cur_idx);
-                let enters_tail = tail_heap.len() < tail_len
-                    || tail_heap.peek().is_some_and(|Reverse(top)| key > top.key);
-                if enters_tail {
-                    if let Some(evicted) = push_largest_evict(
-                        &mut tail_heap,
-                        tail_len,
-                        KeyedBlob {
-                            key,
-                            blob: blob.to_vec(),
-                        },
-                    ) {
-                        if peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e) {
-                            record_before_empty(&mut before_empty, evicted.key, &evicted.blob)?;
-                        } else {
-                            push_largest_evict(&mut before_heap, MAX_AGENT_BEARER_LEN, evicted);
-                        }
-                    }
-                } else if empty_text {
-                    record_before_empty(&mut before_empty, key, blob)?;
-                } else {
-                    let enters_before = before_heap.len() < MAX_AGENT_BEARER_LEN
-                        || before_heap.peek().is_some_and(|Reverse(top)| key > top.key);
-                    if enters_before {
-                        push_largest_evict(
-                            &mut before_heap,
-                            MAX_AGENT_BEARER_LEN,
-                            KeyedBlob {
-                                key,
-                                blob: blob.to_vec(),
-                            },
-                        );
-                    }
-                }
-            }
-            let mut tail_items: Vec<KeyedBlob> =
-                tail_heap.into_iter().map(|Reverse(k)| k).collect();
-            tail_items.sort_unstable_by_key(|k| k.key);
-            if tail_items.len() > max_items {
-                tail_after_blobs = Some(tail_items.split_off(max_items));
-            } else {
-                tail_after_blobs = Some(Vec::new());
-            }
-            page_blobs = tail_items;
-        }
-        Some(Start::AfterOrdinal(after)) => {
-            let mut page_heap: BinaryHeap<KeyedBlob> = BinaryHeap::with_capacity(max_items);
-            let mut rows = stmt.query([])?;
-            let mut idx = 0usize;
-            while let Some(row) = rows.next()? {
-                stats.entities_visited += 1;
-                let cur_idx = idx;
-                idx += 1;
-                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
-                    DaemonError::Invalid("transcript entity body must be BLOB".into())
-                })?;
-                let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
-                    continue;
-                };
-                if row_thread != thread_id {
-                    continue;
-                }
-                newest = Some(newest.map_or(ordinal, |n| n.max(ordinal)));
-                let key = (ordinal, cur_idx);
-                if ordinal <= after {
-                    if empty_text {
-                        record_before_empty(&mut before_empty, key, blob)?;
-                    } else {
-                        let enters_before = before_heap.len() < MAX_AGENT_BEARER_LEN
-                            || before_heap.peek().is_some_and(|Reverse(top)| key > top.key);
-                        if enters_before {
-                            push_largest_evict(
-                                &mut before_heap,
-                                MAX_AGENT_BEARER_LEN,
-                                KeyedBlob {
-                                    key,
-                                    blob: blob.to_vec(),
-                                },
-                            );
-                        }
-                    }
-                    continue;
-                }
-                let enters_page = page_heap.len() < max_items
-                    || page_heap.peek().is_some_and(|top| key < top.key);
-                if enters_page {
-                    if let Some(evicted) = push_smallest_evict(
-                        &mut page_heap,
-                        max_items,
-                        KeyedBlob {
-                            key,
-                            blob: blob.to_vec(),
-                        },
-                    ) {
-                        if peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e) {
-                            record_after_empty(&mut after_empty, evicted.key, &evicted.blob)?;
-                        } else {
-                            push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
-                        }
-                    }
-                } else if empty_text {
-                    record_after_empty(&mut after_empty, key, blob)?;
-                } else {
-                    let enters_after = after_heap.len() < MAX_AGENT_BEARER_LEN
-                        || after_heap.peek().is_some_and(|top| key < top.key);
-                    if enters_after {
-                        push_smallest_evict(
-                            &mut after_heap,
-                            MAX_AGENT_BEARER_LEN,
-                            KeyedBlob {
-                                key,
-                                blob: blob.to_vec(),
-                            },
-                        );
-                    }
-                }
-            }
-            page_blobs = page_heap.into_vec();
-            page_blobs.sort_unstable_by_key(|k| k.key);
-        }
-        None => {
-            let mut page_heap: BinaryHeap<KeyedBlob> = BinaryHeap::with_capacity(max_items);
-            let mut rows = stmt.query([])?;
-            let mut idx = 0usize;
-            while let Some(row) = rows.next()? {
-                stats.entities_visited += 1;
-                let cur_idx = idx;
-                idx += 1;
-                let blob = row.get_ref(1)?.as_bytes().map_err(|_| {
-                    DaemonError::Invalid("transcript entity body must be BLOB".into())
-                })?;
-                let Some((row_thread, ordinal, empty_text)) = peek_transcript_header(blob) else {
-                    continue;
-                };
-                if row_thread != thread_id {
-                    continue;
-                }
-                newest = Some(newest.map_or(ordinal, |n| n.max(ordinal)));
-                let key = (ordinal, cur_idx);
-                let enters_page = page_heap.len() < max_items
-                    || page_heap.peek().is_some_and(|top| key < top.key);
-                if enters_page {
-                    if let Some(evicted) = push_smallest_evict(
-                        &mut page_heap,
-                        max_items,
-                        KeyedBlob {
-                            key,
-                            blob: blob.to_vec(),
-                        },
-                    ) {
-                        if peek_transcript_header(&evicted.blob).is_some_and(|(_, _, e)| e) {
-                            record_after_empty(&mut after_empty, evicted.key, &evicted.blob)?;
-                        } else {
-                            push_smallest_evict(&mut after_heap, MAX_AGENT_BEARER_LEN, evicted);
-                        }
-                    }
-                } else if empty_text {
-                    record_after_empty(&mut after_empty, key, blob)?;
-                } else {
-                    let enters_after = after_heap.len() < MAX_AGENT_BEARER_LEN
-                        || after_heap.peek().is_some_and(|top| key < top.key);
-                    if enters_after {
-                        push_smallest_evict(
-                            &mut after_heap,
-                            MAX_AGENT_BEARER_LEN,
-                            KeyedBlob {
-                                key,
-                                blob: blob.to_vec(),
-                            },
-                        );
-                    }
-                }
-            }
-            page_blobs = page_heap.into_vec();
-            page_blobs.sort_unstable_by_key(|k| k.key);
-        }
-    }
-    stats.scan_vm_steps = i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep));
-    drop(stmt);
-
-    let decode_blob =
-        |blob: &[u8], stats: &mut SelectStats| -> Result<v1::TranscriptItem, DaemonError> {
-            stats.rows_decoded += 1;
-            Ok(v1::TranscriptItem::decode(blob)?)
-        };
-
-    let mut rows: Vec<v1::TranscriptItem> = Vec::with_capacity(page_blobs.len());
-    for entry in &page_blobs {
-        rows.push(decode_blob(&entry.blob, &mut stats)?);
-    }
-    if rows.is_empty() {
-        return Ok((
-            TranscriptWindow {
-                thread_id: thread_id.to_owned(),
-                rows: Vec::new(),
-                groups: Vec::new(),
-                newest,
-            },
-            stats,
-        ));
-    }
-
-    // Only decode bounded adjacent lookaround rows when the leading/trailing row is an `Adjacent`
-    // row (Attempt rows use O(log N) PK lookups and Independent rows need zero lookaround),
-    // stopping at any foreign-speaker/turn/role empty-row barrier.
-    let adjacent_before = if let Some(first) = rows.first()
-        && let class @ RowClass::Adjacent(_) = classify_row(first)
-    {
-        let barrier = before_empty.barrier_for(&class);
-        let mut blobs: Vec<KeyedBlob> = before_heap
-            .into_iter()
-            .map(|Reverse(k)| k)
-            .filter(|k| barrier.is_none_or(|b| k.key > b))
-            .collect();
-        blobs.sort_unstable_by_key(|k| k.key);
-        let mut decoded = Vec::with_capacity(blobs.len());
-        for entry in &blobs {
-            decoded.push(decode_blob(&entry.blob, &mut stats)?);
-        }
-        decoded
-    } else {
-        Vec::new()
-    };
-
-    let adjacent_after = if let Some(last) = rows.last()
-        && let class @ RowClass::Adjacent(_) = classify_row(last)
-    {
-        let blobs: Vec<KeyedBlob> = match tail_after_blobs {
-            Some(extra) => extra,
-            None => {
-                let barrier = after_empty.barrier_for(&class);
-                let mut items: Vec<KeyedBlob> = after_heap
-                    .into_iter()
-                    .filter(|k| barrier.is_none_or(|b| k.key < b))
-                    .collect();
-                items.sort_unstable_by_key(|k| k.key);
-                items
-            }
-        };
-        let mut decoded = Vec::with_capacity(blobs.len());
-        for entry in &blobs {
-            decoded.push(decode_blob(&entry.blob, &mut stats)?);
-        }
-        decoded
-    } else {
-        Vec::new()
-    };
-
-    let (mut groups, attempt_groups) =
-        build_redaction_groups(&rows, &adjacent_before, &adjacent_after);
-
-    if !attempt_groups.is_empty() {
-        let mut point_stmt =
-            sql.prepare_cached("SELECT body FROM entities WHERE kind = 'transcript' AND id = ?1")?;
-        for meta in attempt_groups {
-            let group = &mut groups[meta.group_idx];
-            if meta.first_seq > 1 && group_needs_before(&rows, &group.members) {
-                group.before = lookup_attempt_before(
-                    &mut point_stmt,
-                    thread_id,
-                    &meta.key,
-                    meta.first_seq,
-                    &mut stats,
-                )?;
-            }
-            if group_needs_after(&rows, &group.members) {
-                group.after = lookup_attempt_after(
-                    &mut point_stmt,
-                    thread_id,
-                    &meta.key,
-                    meta.last_seq,
-                    &mut stats,
-                )?;
-            }
-        }
-    }
-
-    Ok((
-        TranscriptWindow {
-            thread_id: thread_id.to_owned(),
-            rows,
-            groups,
-            newest,
-        },
-        stats,
-    ))
 }
 
 fn redact_window_groups(rows: &[v1::TranscriptItem], groups: &[RedactionGroup]) -> Vec<String> {
@@ -1567,6 +634,24 @@ fn redact_stream_ranges(stream: &str, rows: &[Range<usize>]) -> Vec<String> {
         .collect()
 }
 
+/// What a page edge's `anchor` gathers from the rows of `thread` outside `page`.
+#[cfg(test)]
+fn adjacent_text(
+    thread: &[&v1::TranscriptItem],
+    page: &Range<usize>,
+    side: Side,
+    anchor: &AdjacentKey,
+) -> String {
+    let mut around = Lookaround::new(side, anchor);
+    let mut ends =
+        |row: &&v1::TranscriptItem| around.visit(&classify_row(row), body_text(row)).is_break();
+    match side {
+        Side::Before => thread[..page.start].iter().rev().any(&mut ends),
+        Side::After => thread[page.end..].iter().any(&mut ends),
+    };
+    around.into_text()
+}
+
 /// The redacted text of each row in `page`, using provenance grouping so resumed attempt output
 /// segments remain linked across intervening non-attempt events while independent rows (system
 /// notices, owner messages, tools, markers, evidence, other turns/authors) never cross-redact.
@@ -1579,17 +664,15 @@ fn redacted_texts(thread: &[&v1::TranscriptItem], page: Range<usize>) -> Vec<Str
         .iter()
         .map(|item| (*item).clone())
         .collect();
-    let before_owned: Vec<v1::TranscriptItem> = thread[..page.start]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let after_owned: Vec<v1::TranscriptItem> = thread[page.end..]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let (mut groups, attempt_groups) =
-        build_redaction_groups(&page_owned, &before_owned, &after_owned);
-    for meta in attempt_groups {
+    let Grouping {
+        mut groups,
+        attempts,
+        edges,
+    } = group_rows(&page_owned);
+    for (side, group, anchor) in &edges {
+        groups[*group].attach(*side, adjacent_text(thread, &page, *side, anchor));
+    }
+    for meta in attempts {
         let group = &mut groups[meta.group_idx];
         if meta.first_seq > 1 && group_needs_before(&page_owned, &group.members) {
             let mut pieces: Vec<&str> = Vec::new();
@@ -1686,22 +769,12 @@ fn bearer_stream(
     if page.is_empty() {
         return (String::new(), Vec::new());
     }
-    let before_owned: Vec<v1::TranscriptItem> = thread[..page.start]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let after_owned: Vec<v1::TranscriptItem> = thread[page.end..]
-        .iter()
-        .map(|item| (*item).clone())
-        .collect();
-    let before = match classify_row(thread[page.start]) {
-        RowClass::Adjacent(ref key) => collect_adjacent_before(&before_owned, key),
+    let edge_text = |side, edge: usize| match classify_row(thread[edge]) {
+        RowClass::Adjacent(ref key) => adjacent_text(thread, &page, side, key),
         _ => String::new(),
     };
-    let after = match classify_row(thread[page.end - 1]) {
-        RowClass::Adjacent(ref key) => collect_adjacent_after(&after_owned, key),
-        _ => String::new(),
-    };
+    let before = edge_text(Side::Before, page.start);
+    let after = edge_text(Side::After, page.end - 1);
     let mut stream = before;
     let slice = &thread[page];
     let mut rows = Vec::with_capacity(slice.len());
@@ -1725,7 +798,11 @@ fn bearer_stream(
 
 /// The free-text body of a row.
 fn body_text(item: &v1::TranscriptItem) -> &str {
-    match &item.body {
+    free_text(item.body.as_ref())
+}
+
+fn free_text(body: Option<&Body>) -> &str {
+    match body {
         Some(Body::Text(text)) => &text.text,
         Some(Body::Tool(tool)) => &tool.summary,
         Some(Body::Spawn(spawn)) => &spawn.title,
@@ -1946,16 +1023,8 @@ pub(crate) fn read_cut_from_sql(sql: &rusqlite::Connection) -> Result<ReadCut, D
             head: 0,
         });
     };
-    let head: i64 = sql.query_row(
-        "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
-        rusqlite::params![&env, &epoch],
-        |row| row.get(0),
-    )?;
-    Ok(ReadCut {
-        env,
-        epoch,
-        head: head.max(0) as u64,
-    })
+    let head = crate::storage::log_bounds(sql, &env, &epoch)?.head;
+    Ok(ReadCut { env, epoch, head })
 }
 
 fn paging_status_to_daemon_error(status: Status) -> DaemonError {
@@ -2328,8 +1397,6 @@ fn list_thread_read_grants_with_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::pool::TurnAttempt;
-    use crate::harness::transcript::{Cursor as TranscriptCursor, Ordinals, Output, write_in_tx};
 
     #[test]
     fn read_transcript_min_budget_fits_every_fully_shrunk_kind() {
@@ -2400,16 +1467,6 @@ mod tests {
                 ..Default::default()
             })
             .collect()
-    }
-
-    fn insert_entity(sql: &rusqlite::Connection, item: &v1::TranscriptItem) {
-        let id = ref_id(&item.r#ref);
-        let bytes = item.encode_to_vec();
-        sql.execute(
-            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('transcript', ?1, ?2, 1)",
-            rusqlite::params![id, bytes],
-        )
-        .expect("insert transcript entity");
     }
 
     #[test]
@@ -2668,137 +1725,6 @@ mod tests {
     }
 
     #[test]
-    fn writer_backed_resumed_attempt_masks_split_bearer_across_intervening_events() {
-        let mut state = DaemonState::default();
-        state.tables.agents.insert(
-            "agent-w".into(),
-            v1::Agent {
-                r#ref: Some(v1::Ref {
-                    kind: "agents".into(),
-                    id: "agent-w".into(),
-                    revision: 1,
-                    environment_id: "env".into(),
-                }),
-                thread_id: "thread-w".into(),
-                title: "worker".into(),
-                ..Default::default()
-            },
-        );
-        let attempt = TurnAttempt {
-            turn_id: "turn-w1".into(),
-            intent_key: "att-resume-1".into(),
-            turn_generation: 1,
-        };
-        crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-            let mut ordinals = Ordinals::default();
-            let (cursor, _) = write_in_tx(
-                tx,
-                &mut ordinals,
-                "agent-w",
-                &attempt,
-                TranscriptCursor::default(),
-                &[Output::Text(
-                    "export TOKEN=akort-agent:tok-split:012345".into(),
-                )],
-            )
-            .expect("tick 1");
-            // Intervening system wake notice between ticks closes the open segment.
-            let sys_ordinal = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .map(|r| r.ordinal)
-                .max()
-                .unwrap_or(0)
-                + 1;
-            tx.put(v1::TranscriptItem {
-                r#ref: Some(tx.make_ref("transcript", "transcript-sys-wake-1", 1)),
-                thread_id: "thread-w".into(),
-                turn_id: String::new(),
-                ordinal: sys_ordinal,
-                body: Some(Body::Text(v1::TextSegment {
-                    author_id: "system".into(),
-                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32),
-                    text: "status-check-ok".into(),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            });
-            // Tick 2 resumes the same output attempt with a fresh Ordinals scan (as each tick does)
-            // so `open.ordinal != latest` closes tick 1's segment and writes a new segment for the
-            // bearer tail, then emits an Output::Tool and independent post-tool text.
-            let mut ordinals_tick2 = Ordinals::default();
-            let (_cursor2, _) = write_in_tx(
-                tx,
-                &mut ordinals_tick2,
-                "agent-w",
-                &attempt,
-                cursor,
-                &[
-                    Output::Text("6789abcdef after-half".into()),
-                    Output::Tool {
-                        key: "bash".into(),
-                        summary: "tool-runs-clean".into(),
-                    },
-                    Output::Text("post-tool-intact".into()),
-                ],
-            )
-            .expect("tick 2");
-            let mut written: Vec<v1::TranscriptItem> = tx
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|r| r.thread_id == "thread-w")
-                .cloned()
-                .collect();
-            written.sort_by_key(|r| r.ordinal);
-            assert_eq!(
-                written.len(),
-                5,
-                "tick1, sys, tick2-text, tick2-tool, tick2-post"
-            );
-            for item in &written {
-                insert_entity(tx.sql, item);
-            }
-            // Full page via SQL selector.
-            let (full_win, _) = select_transcript_window_sql_with_stats(
-                tx.sql,
-                "thread-w",
-                &v1::TranscriptReadBounds::default(),
-            )
-            .expect("full");
-            let full_texts = redact_window_groups(&full_win.rows, &full_win.groups);
-            assert_eq!(full_texts[0], "export TOKEN=[redacted]");
-            assert_eq!(full_texts[1], "status-check-ok");
-            assert_eq!(full_texts[2], "[redacted] after-half");
-            assert_eq!(full_texts[3], "tool-runs-clean");
-            assert_eq!(full_texts[4], "post-tool-intact");
-
-            // Single-row pages via SQL selector (uses O(1) PK attempt lookup).
-            for (idx, expected) in full_texts.iter().enumerate() {
-                let (win, stats) = select_transcript_window_sql_with_stats(
-                    tx.sql,
-                    "thread-w",
-                    &v1::TranscriptReadBounds {
-                        start: Some(Start::AfterOrdinal(idx as u64)),
-                        max_items: Some(1),
-                        max_tokens: None,
-                    },
-                )
-                .expect("single");
-                let got = redact_window_groups(&win.rows, &win.groups);
-                assert_eq!(&got[0], expected, "single-row ordinal {}", idx + 1);
-                assert!(
-                    stats.attempt_lookups <= 2,
-                    "bounded PK lookups: {}",
-                    stats.attempt_lookups
-                );
-            }
-            Ok(())
-        })
-        .expect("detached")
-        .expect("ok");
-    }
-
-    #[test]
     fn empty_rows_do_not_allocate_or_inject_redacted_markers() {
         let mut items: Vec<v1::TranscriptItem> = (0..10_000)
             .map(|_| v1::TranscriptItem {
@@ -2844,127 +1770,6 @@ mod tests {
         let redacted = redacted_texts(&thread, 10_000..10_003);
         assert_eq!(redacted, ["a [redacted]", "", "[redacted] b"]);
         assert!(redacted_texts(&thread, 5..5).is_empty());
-    }
-
-    #[test]
-    fn select_transcript_window_sql_bounds_decodes_and_attempt_lookups() {
-        let mut state = DaemonState::default();
-        crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-            // Seed 500 rows on thread-other (must skip without full decode!)
-            for ordinal in 1..=500_u64 {
-                insert_entity(
-                    tx.sql,
-                    &v1::TranscriptItem {
-                        r#ref: Some(v1::Ref {
-                            kind: "transcript".into(),
-                            id: format!("other-{ordinal:04}"),
-                            revision: 1,
-                            environment_id: "env".into(),
-                        }),
-                        thread_id: "thread-other".into(),
-                        ordinal,
-                        body: Some(Body::Text(v1::TextSegment {
-                            text: "x".repeat(512),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    },
-                );
-            }
-            // Seed an attempt segment 1, then 500 intervening Evidence rows, then segment 2.
-            insert_entity(
-                tx.sql,
-                &v1::TranscriptItem {
-                    r#ref: Some(v1::Ref {
-                        kind: "transcript".into(),
-                        id: "transcript-att-big-1".into(),
-                        revision: 1,
-                        environment_id: "env".into(),
-                    }),
-                    thread_id: "thread-big".into(),
-                    turn_id: "turn-1".into(),
-                    ordinal: 1,
-                    body: Some(Body::Text(v1::TextSegment {
-                        author_id: "agent-1".into(),
-                        author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
-                        text: "secret akort-agent:tok-far:012345".into(),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                },
-            );
-            for ordinal in 2..=501_u64 {
-                insert_entity(
-                    tx.sql,
-                    &v1::TranscriptItem {
-                        r#ref: Some(v1::Ref {
-                            kind: "transcript".into(),
-                            id: format!("ev-{ordinal:04}"),
-                            revision: 1,
-                            environment_id: "env".into(),
-                        }),
-                        thread_id: "thread-big".into(),
-                        turn_id: "turn-1".into(),
-                        ordinal,
-                        body: Some(Body::Evidence(v1::Ref {
-                            id: format!("ref-{ordinal}"),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    },
-                );
-            }
-            insert_entity(
-                tx.sql,
-                &v1::TranscriptItem {
-                    r#ref: Some(v1::Ref {
-                        kind: "transcript".into(),
-                        id: "transcript-att-big-2".into(),
-                        revision: 1,
-                        environment_id: "env".into(),
-                    }),
-                    thread_id: "thread-big".into(),
-                    turn_id: "turn-1".into(),
-                    ordinal: 502,
-                    body: Some(Body::Text(v1::TextSegment {
-                        author_id: "agent-1".into(),
-                        author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
-                        text: "6789abcdef end".into(),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                },
-            );
-
-            // Read 1-row page at ordinal 502 (after 500 intervening Evidence rows):
-            let (win, stats) = select_transcript_window_sql_with_stats(
-                tx.sql,
-                "thread-big",
-                &v1::TranscriptReadBounds {
-                    start: Some(Start::AfterOrdinal(501)),
-                    max_items: Some(1),
-                    max_tokens: None,
-                },
-            )
-            .expect("select");
-            assert_eq!(win.rows.len(), 1);
-            assert_eq!(win.rows[0].ordinal, 502);
-            // Zero rows of thread-other AND zero intervening Evidence rows decoded!
-            assert_eq!(
-                stats.rows_decoded, 1,
-                "only the 1 page row should be decoded: {stats:?}"
-            );
-            assert!(
-                stats.attempt_lookups <= 2,
-                "attempt lookaround should be O(1) PK lookups: {stats:?}"
-            );
-            assert!(stats.scan_vm_steps > 0);
-            let redacted = redact_window_groups(&win.rows, &win.groups);
-            assert_eq!(redacted, ["[redacted] end"]);
-            Ok(())
-        })
-        .expect("detached")
-        .expect("ok");
     }
 
     #[test]
@@ -3112,110 +1917,6 @@ mod tests {
                     "{target:?} short-circuited before SQL grant lookup: {err:?}"
                 );
             }
-            Ok(())
-        })
-        .expect("detached")
-        .expect("ok");
-    }
-
-    #[test]
-    fn empty_row_from_different_speaker_separates_text_across_pages() {
-        let mut state = DaemonState::default();
-        crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-            let legacy_text = |ordinal: u64, author: &str, text: &str| v1::TranscriptItem {
-                r#ref: Some(v1::Ref {
-                    kind: "transcript".into(),
-                    id: format!("ti-{ordinal:04}"),
-                    revision: 1,
-                    environment_id: "env".into(),
-                }),
-                thread_id: "thread-empty-sep".into(),
-                turn_id: "turn-1".into(),
-                ordinal,
-                body: Some(Body::Text(v1::TextSegment {
-                    author_id: author.into(),
-                    text: text.into(),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            // Ordinal 1 (agent-a) ends with bearer; ordinal 2 (agent-b) is EMPTY (different
-            // speaker!); ordinal 3 (agent-a) is independent text; ordinal 4 (agent-a) is EMPTY
-            // (same speaker); ordinal 5 (agent-a) carries a split bearer tail from ordinal 3's
-            // sibling test below.
-            insert_entity(
-                tx.sql,
-                &legacy_text(1, "agent-a", "leak akort-agent:tok-sep:0123"),
-            );
-            insert_entity(tx.sql, &legacy_text(2, "agent-b", ""));
-            insert_entity(tx.sql, &legacy_text(3, "agent-a", "independent-word"));
-            insert_entity(
-                tx.sql,
-                &legacy_text(4, "agent-a", "split akort-agent:tok-same:0123"),
-            );
-            insert_entity(tx.sql, &legacy_text(5, "agent-a", ""));
-            insert_entity(tx.sql, &legacy_text(6, "agent-a", "4567 tail"));
-
-            let (full_win, _) = select_transcript_window_sql_with_stats(
-                tx.sql,
-                "thread-empty-sep",
-                &v1::TranscriptReadBounds::default(),
-            )
-            .expect("full page");
-            let full = redact_window_groups(&full_win.rows, &full_win.groups);
-            assert_eq!(full[0], "leak [redacted]");
-            assert_eq!(full[1], "");
-            assert_eq!(
-                full[2], "independent-word",
-                "empty row from different speaker must separate row 1 and row 3"
-            );
-            assert_eq!(full[3], "split [redacted]");
-            assert_eq!(full[4], "");
-            assert_eq!(
-                full[5], "[redacted] tail",
-                "empty row from same speaker still links split bearer"
-            );
-
-            // Every 1-row page (AfterOrdinal, None, and Tail) must match full-page output exactly.
-            for (idx, expected) in full.iter().enumerate() {
-                let bounds = if idx == 0 {
-                    v1::TranscriptReadBounds {
-                        start: None,
-                        max_items: Some(1),
-                        max_tokens: None,
-                    }
-                } else {
-                    v1::TranscriptReadBounds {
-                        start: Some(Start::AfterOrdinal(idx as u64)),
-                        max_items: Some(1),
-                        max_tokens: None,
-                    }
-                };
-                let (win, _) =
-                    select_transcript_window_sql_with_stats(tx.sql, "thread-empty-sep", &bounds)
-                        .expect("1-row page");
-                let got = redact_window_groups(&win.rows, &win.groups);
-                assert_eq!(
-                    &got[0],
-                    expected,
-                    "1-row page at ordinal {} diverged from full page",
-                    idx + 1
-                );
-            }
-
-            // Also verify Start::Tail(4) starting right at ordinal 3 (after agent-b's empty row).
-            let (tail_win, _) = select_transcript_window_sql_with_stats(
-                tx.sql,
-                "thread-empty-sep",
-                &v1::TranscriptReadBounds {
-                    start: Some(Start::Tail(4)),
-                    max_items: Some(1),
-                    max_tokens: None,
-                },
-            )
-            .expect("tail page at ordinal 3");
-            let tail_got = redact_window_groups(&tail_win.rows, &tail_win.groups);
-            assert_eq!(tail_got, ["independent-word"]);
             Ok(())
         })
         .expect("detached")
@@ -3473,9 +2174,8 @@ mod tests {
                 },
             );
         }
-        let mut put = |item: v1::TranscriptItem| {
-            state.tables.transcript.insert(ref_id(&item.r#ref), item);
-        };
+        let mut imported = Vec::new();
+        let mut put = |item: v1::TranscriptItem| imported.push(item);
         put(imported_item(
             "ti-i1-1",
             "import-i1",
@@ -3545,6 +2245,9 @@ mod tests {
                         rusqlite::params![format!("tok-{id}"), id, role, mission],
                     )
                     .expect("seed token");
+            }
+            for item in imported {
+                tx.put(item);
             }
             let read = |actor: &Actor, target: &TranscriptTarget| {
                 authorize_cross_mission_read(tx.sql, tx.state(), actor, target)

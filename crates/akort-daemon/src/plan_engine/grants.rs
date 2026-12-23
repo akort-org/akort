@@ -7,10 +7,12 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
+use super::pipelining::hooks;
 use super::{MAX_GRANT_PATHS, canonical_scope, live_node, lock_key, node_target, put_node, target};
 use crate::clock::ts;
 use crate::error::{GuardrailKind, invalid, issue, not_found, revision_conflict};
 use crate::staging::read_sealed;
+use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
 const MAX_BATCH_GRANT_PATHS: usize = 4096;
@@ -57,22 +59,27 @@ fn batch_paths(
     Ok(paths)
 }
 
+fn path_covers(released: &str, planned: &str) -> bool {
+    let (released, planned) = (
+        released.trim_end_matches('/'),
+        planned.trim_end_matches('/'),
+    );
+    released == planned
+        || planned
+            .strip_prefix(released)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Canonical scopes overlap when equal or one is a prefix of the other at a segment boundary; conservative for files too.
 pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
-    let nested = |outer: &str, inner: &str| {
-        inner
-            .strip_prefix(outer)
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    a == b || nested(a, b) || nested(b, a)
+    path_covers(a, b) || path_covers(b, a)
 }
 
 /// Per-path bounds, checked on every inline and batch path before canonicalization or any lock lookup.
 const MAX_GRANT_PATH_BYTES: usize = 4096;
 const MAX_GRANT_PATH_SEGMENTS: usize = 64;
 
-fn bounded_canonical_path(raw: &str) -> Result<String, crate::error::Rejection> {
+pub(crate) fn bounded_canonical_path(raw: &str) -> Result<String, crate::error::Rejection> {
     if raw.len() > MAX_GRANT_PATH_BYTES {
         return Err(invalid());
     }
@@ -86,12 +93,12 @@ fn bounded_canonical_path(raw: &str) -> Result<String, crate::error::Rejection> 
 /// Locks in `repo_id` overlapping any of the canonical `paths`, each lock once.
 /// Per path (≤ 64 segments, ≤ 4,096 bytes): one key allocation, ≤ 2 lookups per ancestor (file and
 /// `/`-marked directory key) on borrowed prefixes of that key, and one descendant range scan: O((d + k) log N) for N locks and k hits.
-fn overlapping_locks<'a>(
-    tx: &'a Tx,
+pub(crate) fn overlapping_locks_for_paths<'a>(
+    state: &'a DaemonState,
     repo_id: &str,
     paths: &BTreeSet<String>,
 ) -> Vec<&'a v1::FileLock> {
-    let locks = tx.rows::<v1::FileLock>();
+    let locks = state.rows::<v1::FileLock>();
     let mut hits: BTreeMap<&str, &v1::FileLock> = BTreeMap::new();
     let repo_prefix = lock_key(repo_id, "");
     let prefix = repo_prefix.len();
@@ -124,6 +131,16 @@ fn overlapping_locks<'a>(
         }
     }
     hits.into_values().collect()
+}
+
+pub(crate) fn overlapping_locks<'a>(
+    state: &'a DaemonState,
+    repo_id: &str,
+    path: &str,
+) -> Vec<&'a v1::FileLock> {
+    let mut set = BTreeSet::new();
+    set.insert(path.to_owned());
+    overlapping_locks_for_paths(state, repo_id, &set)
 }
 
 /// Bumps the node's ownership, evidence and structural revisions after a lock-scope change.
@@ -181,10 +198,11 @@ pub(crate) fn grant_files(tx: &mut Tx, request: &v1::GrantFilesRequest) -> Decis
     for path in &raw_paths {
         paths.insert(bounded_canonical_path(path)?);
     }
-    let conflicts: Vec<&v1::FileLock> = overlapping_locks(tx, &request.repo_id, &paths)
-        .into_iter()
-        .filter(|lock| lock.holder_lane_id != lane_id)
-        .collect();
+    let conflicts: Vec<&v1::FileLock> =
+        overlapping_locks_for_paths(tx.state(), &request.repo_id, &paths)
+            .into_iter()
+            .filter(|lock| lock.holder_lane_id != lane_id)
+            .collect();
     if let Some(first) = conflicts.first() {
         return Err(issue(IssueCode::GateBlocked)
             .with_winner(first.r#ref.clone().unwrap_or_default())
@@ -249,24 +267,254 @@ pub(super) fn unsettled_claims(
     Ok(count)
 }
 
+fn node_repo_id<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a str> {
+    state
+        .internal
+        .node_specs
+        .get(node_id)
+        .map(|s| s.repo_id.as_str())
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            state
+                .internal
+                .nodes
+                .get(node_id)
+                .map(|m| m.repo_id.as_str())
+                .filter(|r| !r.is_empty())
+        })
+}
+
+/// Returns `(repo_id, unreleased_planned_paths)` for a live non-done node, or `None` when done or empty.
+pub(crate) fn unreleased_planned_paths(
+    state: &DaemonState,
+    node_id: &str,
+) -> Option<(String, Vec<String>)> {
+    if state.internal.nodes.get(node_id).is_none_or(|m| m.done) {
+        return None;
+    }
+    let spec = state.internal.node_specs.get(node_id)?;
+    let repo_id = node_repo_id(state, node_id)?;
+    let paths: Vec<String> = spec
+        .planned_owned_files
+        .iter()
+        .filter(|p| !spec.released_files.contains(p.as_str()))
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    Some((repo_id.to_owned(), paths))
+}
+
+/// Whether `(repo_id, path)` has no overlapping active lock or earlier reserved planned path.
+pub(crate) fn path_available_for_lock(
+    state: &DaemonState,
+    reserved_paths: &[(String, String)],
+    repo_id: &str,
+    path: &str,
+) -> bool {
+    !reserved_paths
+        .iter()
+        .any(|(r, p)| r == repo_id && paths_overlap(p, path))
+        && overlapping_locks(state, repo_id, path).is_empty()
+}
+
+fn prereq_blocks_path(state: &DaemonState, prereq_id: &str, repo_id: &str, path: &str) -> bool {
+    if state.internal.nodes.get(prereq_id).is_none_or(|m| m.done) {
+        return false;
+    }
+    if state
+        .tables
+        .file_locks
+        .lock_keys_for_holder(prereq_id)
+        .filter_map(|lk| state.tables.file_locks.get(lk))
+        .any(|lock| lock.repo_id == repo_id && paths_overlap(&lock.canonical_path, path))
+    {
+        return true;
+    }
+    unreleased_planned_paths(state, prereq_id)
+        .is_some_and(|(r, paths)| r == repo_id && paths.iter().any(|p| paths_overlap(p, path)))
+}
+
+/// Acquires deferred planned `FileLock`s for live non-done nodes in `mission_id` in deterministic topological order.
+pub(crate) fn handoff_planned_locks(tx: &mut Tx, mission_id: &str) {
+    let live_ids: Vec<String> = tx
+        .internal_ref()
+        .nodes
+        .node_ids_for_mission(mission_id)
+        .filter(|id| tx.get::<v1::PlanNode>(id).is_some())
+        .map(str::to_owned)
+        .collect();
+    if live_ids.is_empty() {
+        return;
+    }
+    let idx_by_id: BTreeMap<&str, usize> = live_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let n = live_ids.len();
+    let mut indegree = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut prereqs_by_node: Vec<Vec<String>> = vec![Vec::new(); n];
+    let mut seen_edges: BTreeSet<&str> = BTreeSet::new();
+    for id in &live_ids {
+        for ek in tx.state().tables.edges.incident_edge_ids(id) {
+            if !seen_edges.insert(ek) {
+                continue;
+            }
+            let Some(edge) = tx.state().tables.edges.get(ek) else {
+                continue;
+            };
+            if let Some(&to) = idx_by_id.get(edge.dependent_id.as_str()) {
+                prereqs_by_node[to].push(edge.prerequisite_id.clone());
+                if let Some(&from) = idx_by_id.get(edge.prerequisite_id.as_str()) {
+                    adj[from].push(to);
+                    indegree[to] += 1;
+                }
+            }
+        }
+    }
+    let mut ready: BTreeSet<(&str, usize)> = (0..n)
+        .filter(|&i| indegree[i] == 0)
+        .map(|i| (live_ids[i].as_str(), i))
+        .collect();
+    let mut ordered = Vec::with_capacity(n);
+    while let Some((_, u)) = ready.pop_first() {
+        ordered.push(u);
+        for &v in &adj[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                ready.insert((live_ids[v].as_str(), v));
+            }
+        }
+    }
+    for (i, &deg) in indegree.iter().enumerate() {
+        if deg > 0 {
+            ordered.push(i);
+        }
+    }
+
+    let mut visited = vec![false; n];
+    let mut reserved_paths: Vec<(String, String)> = Vec::new();
+    for node_idx in ordered {
+        visited[node_idx] = true;
+        let node_id = &live_ids[node_idx];
+        let Some((repo_id, unreleased)) = unreleased_planned_paths(tx.state(), node_id) else {
+            continue;
+        };
+        let prereqs = &prereqs_by_node[node_idx];
+        let mut to_acquire: Vec<String> = Vec::new();
+        for path in unreleased {
+            if tx
+                .get::<v1::FileLock>(&lock_key(&repo_id, &path))
+                .is_some_and(|l| l.holder_lane_id == *node_id)
+            {
+                reserved_paths.push((repo_id.clone(), path));
+                continue;
+            }
+            let blocked_by_unvisited_prereq = prereqs.iter().any(|prereq_id| {
+                let already_visited = idx_by_id
+                    .get(prereq_id.as_str())
+                    .is_some_and(|&from| visited[from]);
+                !already_visited && prereq_blocks_path(tx.state(), prereq_id, &repo_id, &path)
+            });
+            if !blocked_by_unvisited_prereq
+                && path_available_for_lock(tx.state(), &reserved_paths, &repo_id, &path)
+            {
+                to_acquire.push(path.clone());
+            }
+            reserved_paths.push((repo_id.clone(), path));
+        }
+        if to_acquire.is_empty() {
+            continue;
+        }
+        let before = hooks::scope_stamp(tx.state(), node_id);
+        let Ok(version) = bump_scope(tx, node_id) else {
+            continue;
+        };
+        hooks::carry_attestation(tx, node_id, before);
+        let grant_ref = tx.make_ref("grants", &format!("commit-dag-{node_id}"), version);
+        for path in to_acquire {
+            let key = lock_key(&repo_id, &path);
+            tx.put(v1::FileLock {
+                r#ref: Some(tx.make_ref("file_locks", &key, 1)),
+                repo_id: repo_id.clone(),
+                canonical_path: path,
+                holder_lane_id: node_id.clone(),
+                ownership_version: version,
+                grant_ref: Some(grant_ref.clone()),
+                acquired_at: Some(ts(tx.now)),
+            });
+        }
+    }
+}
+
+/// Removes `locks`, marks released and covered planned paths on each holder, and runs topological handoff per affected mission.
+pub(crate) fn release_locks_and_handoff(
+    tx: &mut Tx,
+    locks: &[(String, String, String)],
+) -> Result<(), crate::error::Rejection> {
+    let mut affected_missions = BTreeSet::new();
+    for (key, holder, path) in locks {
+        tx.remove::<v1::FileLock>(key);
+        if let Some(spec) = tx.internal().node_specs.get_mut(holder) {
+            spec.released_files.insert(path.clone());
+            let covered: Vec<String> = spec
+                .planned_owned_files
+                .iter()
+                .filter(|planned| path_covers(path, planned))
+                .cloned()
+                .collect();
+            spec.released_files.extend(covered);
+        }
+        if let Some(mission_id) = tx
+            .internal_ref()
+            .nodes
+            .get(holder)
+            .map(|m| m.mission_id.as_str())
+            .filter(|m| !m.is_empty())
+        {
+            affected_missions.insert(mission_id.to_owned());
+        }
+    }
+    for mission_id in affected_missions {
+        handoff_planned_locks(tx, &mission_id);
+    }
+    Ok(())
+}
+
+/// Frees every lock of the grant; a non-zero `ownership_version` must be the lane's current one, which every added path moves.
 pub(crate) fn release_files(tx: &mut Tx, request: &v1::ReleaseFilesRequest) -> Decision {
     let grant = request.grant_ref.clone().ok_or_else(invalid)?;
-    let held: Vec<(String, String)> = tx
+    let held: Vec<(String, String, String)> = tx
         .rows::<v1::FileLock>()
         .iter()
         .filter(|(_, lock)| lock.grant_ref.as_ref().is_some_and(|g| g.id == grant.id))
-        .map(|(key, lock)| (key.clone(), lock.holder_lane_id.clone()))
+        .map(|(key, lock)| {
+            (
+                key.clone(),
+                lock.holder_lane_id.clone(),
+                lock.canonical_path.clone(),
+            )
+        })
         .collect();
-    let Some((_, lane)) = held.first().cloned() else {
+    let Some((_, lane, _)) = held.first().cloned() else {
         return Err(not_found());
     };
+    let current = tx
+        .internal_ref()
+        .nodes
+        .get(&lane)
+        .map_or(0, |meta| meta.ownership_version);
+    if request.ownership_version != 0 && request.ownership_version != current {
+        return Err(revision_conflict(current));
+    }
     if unsettled_claims(tx.sql, std::slice::from_ref(&lane))? > 0 {
         return Err(issue(IssueCode::GateBlocked));
     }
-    for (key, _) in held {
-        tx.remove::<v1::FileLock>(&key);
-    }
     bump_scope(tx, &lane)?;
+    release_locks_and_handoff(tx, &held)?;
     Ok(Accepted::completed(grant.revision + 1, Some(grant)))
 }
 
@@ -338,5 +586,85 @@ mod tests {
         assert_eq!(guardrail.plan_node_id.as_deref(), Some("guard-b"));
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const LANE: &str = "lane-a";
+    const GRANT: &str = "commit-dag-lane-a";
+
+    fn run<R>(
+        state: &mut DaemonState,
+        decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection>,
+    ) -> Result<R, crate::error::Rejection> {
+        crate::storage::run_detached(state, "env", at(10, 50), decide).expect("ledger")
+    }
+
+    /// One grant whose second path a handoff added at version 3; another grant then moved the lane to 4.
+    fn handed_off() -> DaemonState {
+        let mut state = DaemonState::default();
+        run(&mut state, |tx| {
+            tx.internal().nodes.insert(
+                LANE.into(),
+                NodeMeta {
+                    ownership_version: 4,
+                    ..Default::default()
+                },
+            );
+            tx.put(v1::PlanNode {
+                id: LANE.into(),
+                ownership_version: 4,
+                ..Default::default()
+            });
+            for (path, version) in [("src/seen.rs", 2), ("src/added.rs", 3)] {
+                let key = lock_key("repo", path);
+                tx.put(v1::FileLock {
+                    r#ref: Some(tx.make_ref("file_locks", &key, 1)),
+                    repo_id: "repo".into(),
+                    canonical_path: path.into(),
+                    holder_lane_id: LANE.into(),
+                    ownership_version: version,
+                    grant_ref: Some(tx.make_ref("grants", GRANT, version)),
+                    acquired_at: None,
+                });
+            }
+            Ok(())
+        })
+        .expect("seed");
+        state
+    }
+
+    fn release(
+        state: &mut DaemonState,
+        ownership_version: u64,
+    ) -> Result<(), crate::error::Rejection> {
+        run(state, |tx| {
+            let request = v1::ReleaseFilesRequest {
+                grant_ref: Some(tx.make_ref("grants", GRANT, 2)),
+                ownership_version,
+                ..Default::default()
+            };
+            release_files(tx, &request).map(|_| ())
+        })
+    }
+
+    #[test]
+    fn release_at_another_version_than_the_lanes_refuses_and_frees_nothing() {
+        for stale in [2, 3, 5] {
+            let mut state = handed_off();
+            let node = state.get::<v1::PlanNode>(LANE).cloned();
+            let refused = release(&mut state, stale).expect_err("refused");
+            assert_eq!(refused.code(), Some(IssueCode::RevisionConflict));
+            assert_eq!(refused.issue().current_revision, Some(4));
+            assert_eq!(state.rows::<v1::FileLock>().len(), 2);
+            assert_eq!(state.get::<v1::PlanNode>(LANE).cloned(), node);
+        }
+    }
+
+    #[test]
+    fn release_at_the_lanes_version_or_unchecked_frees_the_whole_grant() {
+        for version in [4, 0] {
+            let mut state = handed_off();
+            release(&mut state, version).expect("released");
+            assert!(state.rows::<v1::FileLock>().is_empty(), "{version}");
+        }
     }
 }

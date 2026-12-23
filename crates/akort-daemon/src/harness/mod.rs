@@ -409,6 +409,8 @@ pub(crate) fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> 
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .unwrap_or(0);
             let (transport_key, config_ref) = commit_config(tx, generation_floor + 1)?;
+            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, false)
+                .map_err(|_| issue(IssueCode::Unsupported))?;
             let server = v1::McpServer {
                 r#ref: Some(tx.make_ref("mcp_servers", &key, generation_floor + 1)),
                 server_key: key.clone(),
@@ -428,6 +430,8 @@ pub(crate) fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> 
                 .cloned()
                 .ok_or_else(not_found)?;
             let (transport_key, config_ref) = commit_config(tx, revision(&server.r#ref) + 1)?;
+            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, false)
+                .map_err(|_| issue(IssueCode::Unsupported))?;
             server.transport_key = transport_key;
             server.config_ref = Some(config_ref);
             let rev = bump(&mut server.r#ref);
@@ -448,6 +452,8 @@ pub(crate) fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> 
             let rev = bump(&mut server.r#ref);
             let result = server.r#ref.clone();
             tx.put(server);
+            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, false)
+                .map_err(|_| issue(IssueCode::Unsupported))?;
             if action == A::Disable {
                 close_unreadable_mcp_drains_for_server(tx, &key)?;
                 let event = McpServerDrainEvent {
@@ -474,6 +480,8 @@ pub(crate) fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> 
                 )
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             set_meta(tx.sql, &generation_meta_key, &rev.to_string())
+                .map_err(|_| issue(IssueCode::Unsupported))?;
+            crate::mcp::presets::record_builtin_preset_owner_action(tx.sql, &key, true)
                 .map_err(|_| issue(IssueCode::Unsupported))?;
             close_unreadable_mcp_drains_for_server(tx, &key)?;
             let event = McpServerDrainEvent {

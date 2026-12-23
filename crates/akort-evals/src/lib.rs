@@ -4,6 +4,7 @@ pub mod cases;
 pub mod cli;
 pub mod gate;
 pub mod mcp_driver;
+pub mod plan_grade;
 pub mod provider;
 pub mod red_first;
 pub mod redact;
@@ -20,7 +21,7 @@ use akort_daemon::mcp::{
 };
 
 pub const ADAPTERS: [&str; 5] = ["claude", "codex", "opencode", "antigravity", "local-v1"];
-pub const EXPECTED_COUNTS: [usize; 11] = [20, 19, 24, 11, 11, 11, 8, 12, 9, 11, 7];
+pub const EXPECTED_COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
 
 pub const fn is_coordinator(role: CanonicalRole) -> bool {
     matches!(

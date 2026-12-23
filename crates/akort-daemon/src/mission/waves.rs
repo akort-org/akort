@@ -398,14 +398,7 @@ pub fn enqueue_system_wake(
     if inbox_holds(tx, agent_id, key) {
         return Ok(());
     }
-    let ordinal = tx
-        .rows::<v1::TranscriptItem>()
-        .values()
-        .filter(|item| item.thread_id == agent.thread_id)
-        .map(|item| item.ordinal)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let ordinal = super::citations::next_ordinal(tx, &agent.thread_id)?;
     let id = tx.next_id("transcript");
     tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),
@@ -465,8 +458,11 @@ pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
     }
 }
 
-/// Turn-boundary hook: an inbox filled during the turn gets the next turn.
+/// Turn-boundary hook: promotes queued Send items before waking system inbox.
 pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    if super::delivery::promote_next_queued_send(tx, agent_id, false)? {
+        return Ok(());
+    }
     wake_if_idle(tx, agent_id)
 }
 
@@ -518,7 +514,7 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         .rows::<v1::QueueItem>()
         .values()
         .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none());
-    if backlog || super::unsettled_send(tx, agent_id)? {
+    if backlog || super::unsettled_send_or_restart(tx, agent_id)? {
         // If that Send fails, maintenance still owes this inbox a wake.
         if meta.wake_retry_at_ms.is_none() {
             let at = tx.now.timestamp_millis() + retry_backoff_ms(meta.wake_attempts + 1);
@@ -636,7 +632,8 @@ pub(super) fn on_send_started(
         meta.wake_retry_at_ms = None;
     }
     for wake in delivered {
-        if let Some(mut item) = tx.get::<v1::TranscriptItem>(&wake.transcript_id).cloned() {
+        let notice = tx.transcripts().get(&wake.transcript_id);
+        if let Some(mut item) = notice.map_err(crate::transcript::unreadable)? {
             item.turn_id = turn_id.to_owned();
             bump(&mut item.r#ref);
             tx.put(item);

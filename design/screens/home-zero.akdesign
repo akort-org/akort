@@ -1,0 +1,79 @@
+use "components/chrome.akdesign" as chrome
+use "components/home.akdesign" as home
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Home Zero" id="home-zero.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="home-zero.rail" {
+    slot "home-row" {
+      instance "chrome::NavHomeActive" id="home-zero.rail.home"
+    }
+    slot "needs-row" {
+      instance "chrome::NavNeedsZero" id="home-zero.rail.needs"
+    }
+  }
+  frame "Main" id="home-zero.main" w=1280 h=960 layout=column {
+    instance "chrome::PageHeader" id="home-zero.header"
+    frame "Page" id="home-zero.page" w=1280 h=886 layout=column items=center gap=$tok.space.xxl py=$tok.space.xxl {
+      instance "home::HomeTopRow" id="home-zero.top"
+      instance "home::LaunchComposer" id="home-zero.launch"
+      frame "Caught Up" id="home-zero.caught-up" w=1080 h=45 layout=row justify=center items=center gap=$tok.space.sm {
+        icon "circle-check" id="home-zero.caught-up.icon" size=16 color=$tok.state.running
+        text "You're all caught up" id="home-zero.caught-up.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-title
+      }
+      frame "Active" id="home-zero.active" w=1080 h=hug layout=column gap=$tok.space.lg {
+        instance "home::SectionActive" id="home-zero.active.label" {
+          override "home.section.active.count/prim.count-pill.neutral.label" text="4"
+        }
+        frame "Atlas" id="home-zero.atlas" clip=true w=1080 h=hug layout=column p=$tok.space.line fill=$tok.bg.card radius=$tok.radius.card {
+          stroke $tok.border.card
+          instance "home::ProjectHead" id="home-zero.atlas.head" {
+            override "home.project-head.name" text="Atlas"
+            override "home.project-head.count" text="3 threads"
+            override "home.project-head.tile/prim.tile.project.label" text="A"
+          }
+          instance "home::HomeThreadRow" id="home-zero.live" {
+            override "home.thread-row.title" text="Live courier tracking"
+            override "home.thread-row.summary" text="18 agents working, 7 waiting, 1 queued"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="home-zero.live.state"
+            }
+          }
+          instance "home::HomeThreadRow" id="home-zero.search" {
+            override "home.thread-row.title" text="Search ranking"
+            override "home.thread-row.summary" text="4 agents working, 1 waiting"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="home-zero.search.state"
+            }
+          }
+          instance "home::HomeThreadRow" id="home-zero.address" {
+            override "home.thread-row.title" text="Address import"
+            override "home.thread-row.summary" text="3 agents waiting"
+            override "home.thread-row.dot" fill=$tok.state.waiting
+            slot "state" {
+              instance "prim::StateWaiting" id="home-zero.address.state"
+            }
+          }
+        }
+        frame "Beacon" id="home-zero.beacon" clip=true w=1080 h=hug layout=column p=$tok.space.line fill=$tok.bg.card radius=$tok.radius.card {
+          stroke $tok.border.card
+          instance "home::ProjectHead" id="home-zero.beacon.head" {
+            override "home.project-head.name" text="Beacon"
+            override "home.project-head.count" text="1 thread"
+            override "home.project-head.tile/prim.tile.project.label" text="B"
+          }
+          instance "home::HomeThreadRow" id="home-zero.usage" {
+            override "home.thread-row.title" text="Usage export"
+            override "home.thread-row.summary" text="2 agents working"
+            override "home.thread-row.dot" fill=$tok.state.running
+            slot "state" {
+              instance "prim::StateRunning" id="home-zero.usage.state"
+            }
+          }
+        }
+      }
+    }
+    instance "chrome::StatusBar" id="home-zero.status"
+  }
+}

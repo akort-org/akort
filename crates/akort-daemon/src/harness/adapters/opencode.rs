@@ -42,6 +42,7 @@ use crate::harness::pool::{
     ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
     TurnRequest, opencode_disabled_tools, terminate_verified,
 };
+use crate::harness::workspace::{ENV_FOLDERS_MANIFEST, launch_folder_env};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
 
@@ -344,6 +345,9 @@ impl ProcessServe {
         }
         for (name, value) in serve.env {
             if name != ENV_AGENT_TOKEN && name != ENV_SERVER_PASSWORD {
+                if name == ENV_FOLDERS_MANIFEST {
+                    sandbox = sandbox.with_ro_state_file(value);
+                }
                 sandbox = sandbox.with_extra_env(name, value);
             }
         }
@@ -1252,6 +1256,7 @@ struct AgentHost {
     /// The agent's canonical MCP socket; always set when an MCP bridge is configured, which points `mcp.akort` at it.
     mcp_endpoint: Option<String>,
     role: Option<CanonicalRole>,
+    folder_env: BTreeMap<String, String>,
 }
 
 /// Starts, reconnects and tracks bindings for `opencode serve` hosts.
@@ -1404,6 +1409,7 @@ impl OpenCodeLauncher {
         let staged = async {
             let port = free_port()?;
             let mut env = self.config.env.clone();
+            env.extend(agent.folder_env.iter().map(|(k, v)| (k.clone(), v.clone())));
             let mcp = self
                 .config
                 .mcp_bridge
@@ -2166,6 +2172,7 @@ impl OpenCodeServe {
                     worktree,
                     mcp_endpoint,
                     role: spec.role(),
+                    folder_env: launch_folder_env(&spec.env),
                 },
             );
         }
@@ -3533,5 +3540,45 @@ mod tests {
             assert_eq!(ro_cfg["tools"]["patch"], false);
             assert_eq!(ro_cfg["tools"]["bash"], true);
         }
+    }
+
+    #[test]
+    fn sandbox_grants_ro_state_file_for_folders_manifest() {
+        let dir = crate::harness::session_store::test_support::TempDir::new("opencode-manifest");
+        let state_dir = dir.0.join("state");
+        let worktree = dir.0.join("wt");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let manifest = state_dir.join("launch_context/folders-a1.json");
+        let backend = ProcessServe::with_config(
+            OpenCodeConfig {
+                state_dir: state_dir.join("opencode"),
+                ..OpenCodeConfig::default()
+            },
+            Arc::new(ProcfsHost),
+        );
+        let env = BTreeMap::from([(
+            ENV_FOLDERS_MANIFEST.to_owned(),
+            manifest.to_string_lossy().into_owned(),
+        )]);
+        let serve = AgentServe {
+            agent_id: "a1",
+            instance_id: "inst-1",
+            worktree: &worktree,
+            workdir: &dir.0,
+            port: 0,
+            password: "pw",
+            env: &env,
+            mcp_endpoint: None,
+        };
+        let sandbox = backend.sandbox(&serve, &[], None).unwrap();
+        assert_eq!(sandbox.ro_state_files, vec![manifest.clone()]);
+        assert_eq!(
+            sandbox
+                .extra_env
+                .get(ENV_FOLDERS_MANIFEST)
+                .map(String::as_str),
+            Some(manifest.to_string_lossy().as_ref())
+        );
     }
 }

@@ -9,6 +9,13 @@ use akort_proto::v1::event::Change;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::DaemonError;
+use crate::storage::Tx;
+
+mod agents;
+mod secondary;
+
+pub use agents::IndexedAgentTable;
+use secondary::{insert_secondary, remove_secondary};
 
 /// Capability matrix row: one effective capability for a (harness, model) pair.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -21,29 +28,6 @@ pub struct CapabilityRow {
     pub model_key: String,
     #[prost(message, optional, tag = "4")]
     pub capability: Option<v1::Capability>,
-}
-
-fn insert_secondary(index: &mut BTreeMap<String, BTreeSet<String>>, bucket: &str, key: &str) {
-    if bucket.is_empty() {
-        return;
-    }
-    index
-        .entry(bucket.to_owned())
-        .or_default()
-        .insert(key.to_owned());
-}
-
-fn remove_secondary(index: &mut BTreeMap<String, BTreeSet<String>>, bucket: &str, key: &str) {
-    if bucket.is_empty() {
-        return;
-    }
-    let empty = index.get_mut(bucket).is_some_and(|keys| {
-        keys.remove(key);
-        keys.is_empty()
-    });
-    if empty {
-        index.remove(bucket);
-    }
 }
 
 /// Edge table with an eagerly maintained `node_id -> incident edge keys` secondary index.
@@ -329,8 +313,6 @@ impl<T> TableMut<'_, T> {
 pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
     const KIND: &'static str;
     fn key(&self) -> String;
-    fn table(tables: &Tables) -> &BTreeMap<String, Self>;
-    fn table_mut(tables: &mut Tables) -> TableMut<'_, Self>;
     fn change(&self) -> Option<Change> {
         None
     }
@@ -338,6 +320,16 @@ pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
     fn admit(&self) -> Result<(), String> {
         Ok(())
     }
+    /// The row `tx` would replace or remove.
+    fn stored(tx: &mut Tx<'_>, key: &str) -> Option<Self>;
+    fn store(self, tx: &mut Tx<'_>, key: String);
+    fn erase(tx: &mut Tx<'_>, key: &str);
+}
+
+/// An [`Entity`] whose rows are served from a table of the in-memory projection.
+pub trait TableEntity: Entity {
+    fn table(tables: &Tables) -> &BTreeMap<String, Self>;
+    fn table_mut(tables: &mut Tables) -> TableMut<'_, Self>;
 }
 
 pub fn ref_id(value: &Option<v1::Ref>) -> String {
@@ -380,11 +372,14 @@ macro_rules! tables {
                     let $v = self;
                     $key
                 }
-                fn table(tables: &Tables) -> &BTreeMap<String, Self> {
-                    &tables.$field
+                fn stored(tx: &mut Tx<'_>, key: &str) -> Option<Self> {
+                    tx.get::<Self>(key).cloned()
                 }
-                fn table_mut(tables: &mut Tables) -> TableMut<'_, Self> {
-                    table_mut_expr!(tables, $field $(, $store)?)
+                fn store(self, tx: &mut Tx<'_>, key: String) {
+                    tx.store_in_table(key, self);
+                }
+                fn erase(tx: &mut Tx<'_>, key: &str) {
+                    tx.erase_from_table::<Self>(key);
                 }
                 $(fn change(&self) -> Option<Change> {
                     Some(Change::$variant(self.clone()))
@@ -392,6 +387,15 @@ macro_rules! tables {
                 $(fn admit(&self) -> Result<(), String> {
                     $admit(self)
                 })?
+            }
+
+            impl TableEntity for $ty {
+                fn table(tables: &Tables) -> &BTreeMap<String, Self> {
+                    &tables.$field
+                }
+                fn table_mut(tables: &mut Tables) -> TableMut<'_, Self> {
+                    table_mut_expr!(tables, $field $(, $store)?)
+                }
             }
         )*
 
@@ -414,6 +418,7 @@ macro_rules! tables {
         pub(crate) fn admit_change(change: &Change) -> Result<(), String> {
             match change {
                 $($(Change::$variant(v) => v.admit(),)?)*
+                Change::TranscriptItem(v) => v.admit(),
                 Change::Receipt(_) | Change::Deleted(_) | Change::Invalidated(_) => Ok(()),
             }
         }
@@ -421,14 +426,13 @@ macro_rules! tables {
 }
 
 tables! {
-    agents: v1::Agent => "agents", |v| ref_id(&v.r#ref), change Agent;
+    agents: v1::Agent => "agents", |v| ref_id(&v.r#ref), change Agent, indexed IndexedAgentTable;
     missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
     waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
     queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;
-    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem, admit admit_transcript_item;
     requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
-    projects: v1::Project => "projects", |v| ref_id(&v.r#ref);
+    projects: v1::Project => "projects", |v| ref_id(&v.r#ref), change Project, admit admit_project;
     tree_milestones: v1::Milestone => "tree_milestones", |v| ref_id(&v.r#ref);
     watchers: v1::Watcher => "watchers", |v| ref_id(&v.r#ref);
     plan_nodes: v1::PlanNode => "plan_nodes", |v| v.id.clone(), change PlanNode;
@@ -472,10 +476,14 @@ tables! {
     watcher_runs: v1::WatcherRun => "watcher_runs", |v| ref_id(&v.r#ref);
     contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
     log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
+    scheduled_tasks: v1::ScheduledTask => "scheduled_tasks", |v| v.id.clone(), change ScheduledTask;
 }
 
-fn admit_transcript_item(item: &v1::TranscriptItem) -> Result<(), String> {
-    akort_proto::validate_attachments(&item.attachments).map_err(|error| error.to_string())
+fn admit_project(project: &v1::Project) -> Result<(), String> {
+    if let Some(settings) = project.settings.as_ref() {
+        akort_proto::validate_project_settings(settings).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn default_turn_generation() -> u64 {
@@ -574,6 +582,10 @@ pub struct AgentMeta {
     /// The Owner resumed this agent after Stop, and its re-pin was not admitted; its Sends wait for a pin.
     #[serde(default)]
     pub awaiting_repin: bool,
+    #[serde(default)]
+    pub pending_fresh_context: bool,
+    #[serde(default)]
+    pub fresh_context_watermark: Option<u64>,
 }
 
 /// The daemon instance that reserved one attempt.
@@ -781,6 +793,8 @@ impl Default for AgentMeta {
             attempt_daemon: None,
             boot_absence: None,
             awaiting_repin: false,
+            pending_fresh_context: false,
+            fresh_context_watermark: None,
         }
     }
 }
@@ -976,6 +990,15 @@ pub struct LeaseScope {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAutoTitle {
+    pub trigger_ref_id: String,
+    pub observed_rev: u64,
+    pub observed_title: String,
+    pub observed_title_rev: u64,
+    pub prompt: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissionMeta {
     pub owner_epoch: u64,
     pub owner_environment_id: String,
@@ -985,6 +1008,44 @@ pub struct MissionMeta {
     /// Mission-scope `v1::RuntimeMode`, validated at create and updated by `SetPermissions`.
     #[serde(default)]
     pub runtime_mode: Option<i32>,
+    /// Mission-scope `v1::InteractionMode`, validated and persisted at create.
+    #[serde(default)]
+    pub interaction_mode: Option<i32>,
+    #[serde(default)]
+    pub auto_title_reserved: bool,
+    #[serde(default)]
+    pub auto_title_pending: Option<PendingAutoTitle>,
+    #[serde(default)]
+    pub title_revision: u64,
+    #[serde(default)]
+    pub target_folders: Vec<String>,
+    #[serde(default)]
+    pub plan_revision: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSpecMeta {
+    #[serde(default)]
+    pub spec: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub planned_owned_files: Vec<String>,
+    #[serde(default)]
+    pub released_files: BTreeSet<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitDagMetrics {
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub critical_path: usize,
+    pub widest_level: usize,
+    pub max_ready_antichain: usize,
+    pub ownership_entries: usize,
+    pub ownership_bytes: usize,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,6 +1109,45 @@ pub struct InternalState {
     /// `--route-endpoint` routes as of this boot, keyed by account; an account connected later starts with its route.
     #[serde(default)]
     pub route_endpoints: BTreeMap<String, AccountEndpoint>,
+    #[serde(default)]
+    pub queued_send_meta: BTreeMap<String, QueuedSendMeta>,
+    #[serde(default)]
+    pub node_specs: BTreeMap<String, NodeSpecMeta>,
+    /// Lane id to its linked PR ids as far as their order is known, last link last; only lanes with several PRs have an entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_pr_order: BTreeMap<String, Vec<String>>,
+    /// Mirror of the 0019 tables, loaded by `load_state`; never part of the JSON snapshot.
+    #[serde(skip)]
+    pub pipelining: std::sync::Arc<crate::plan_engine::pipelining::PipeliningState>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedCitation {
+    pub id: String,
+    pub source_item_id: String,
+    pub quoted_text: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub start_offset: u32,
+    #[serde(default)]
+    pub end_offset: u32,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSendMeta {
+    #[serde(default)]
+    pub citations: Vec<QueuedCitation>,
+    #[serde(default)]
+    pub fresh_context: bool,
+    #[serde(default)]
+    pub attachments: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub legacy_parked: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1123,11 +1223,11 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    pub fn get<T: Entity>(&self, key: &str) -> Option<&T> {
+    pub fn get<T: TableEntity>(&self, key: &str) -> Option<&T> {
         T::table(&self.tables).get(key)
     }
 
-    pub fn rows<T: Entity>(&self) -> &BTreeMap<String, T> {
+    pub fn rows<T: TableEntity>(&self) -> &BTreeMap<String, T> {
         T::table(&self.tables)
     }
 

@@ -2615,19 +2615,16 @@ mod stop_and_steer {
                 .read(|state| state.internal.agents[AGENT].boot_absence.is_none()),
             "the proof was consumed"
         );
-        let cold_reports = rig.daemon.read(|state| {
-            state
-                .rows::<v1::TranscriptItem>()
-                .values()
-                .filter(|item| {
-                    matches!(
-                        &item.body,
-                        Some(v1::transcript_item::Body::Marker(marker))
-                            if marker.label.starts_with(akort_daemon::mission::OWNER_RECOVERED_COLD)
-                    )
-                })
-                .count()
-        });
+        let cold_reports = common::agent_transcripts(&rig.daemon)
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.body,
+                    Some(v1::transcript_item::Body::Marker(marker))
+                        if marker.label.starts_with(akort_daemon::mission::OWNER_RECOVERED_COLD)
+                )
+            })
+            .count();
         assert_eq!(
             cold_reports, 1,
             "the Owner's resume recovered the session cold"

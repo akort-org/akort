@@ -12,9 +12,16 @@ use crate::error::DaemonError;
 use crate::plan_engine::{MAX_COMPACT_SELECTION, decode_run_selection_bytes};
 use crate::staging::{STAGED_BATCH_KIND, digest as staged_digest, target_key};
 use crate::state::{DaemonState, ref_id};
+use crate::transcript::{Transcripts, is_imported_thread};
 
 pub mod cross_read;
 pub mod custom_roles;
+mod transcript_scope;
+
+use transcript_scope::{ImportMemo, verified_import_scope};
+pub(crate) use transcript_scope::{
+    artifact_readable_by_mission, imported_transcript_item_visible_to,
+};
 
 pub const AGENT_TOKEN_PREFIX: &str = "akort-agent:";
 pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
@@ -356,6 +363,10 @@ pub enum ReadScope {
         mission_id: Option<String>,
         project_id: Option<String>,
     },
+    ScheduledTasks {
+        project_id: Option<String>,
+        scheduled_task_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +378,18 @@ pub enum CommandAction {
         criteria: Vec<v1::ScopeCriterion>,
     },
     DocsWrite,
+    UpsertScheduledTask {
+        scheduled_task_id: Option<String>,
+        project_id: Option<String>,
+        bound_mission_id: Option<String>,
+        clear_bound_mission: bool,
+    },
+    DeleteScheduledTask {
+        scheduled_task_id: String,
+    },
+    RunScheduledTaskNow {
+        scheduled_task_id: String,
+    },
     UpdateStage {
         check_id: String,
         waive: bool,
@@ -487,12 +510,7 @@ pub fn canonical_node_mission<'a>(state: &'a DaemonState, node_id: &str) -> Opti
 }
 
 pub fn canonical_thread_agent<'a>(state: &'a DaemonState, thread_id: &str) -> Option<&'a str> {
-    state
-        .tables
-        .agents
-        .iter()
-        .find(|(_, agent)| agent.thread_id == thread_id)
-        .map(|(id, _)| id.as_str())
+    state.tables.agents.on_thread(thread_id)
 }
 
 pub fn is_same_or_descendant(state: &DaemonState, ancestor_id: &str, candidate_id: &str) -> bool {
@@ -725,6 +743,78 @@ fn non_empty(value: Option<&String>) -> Option<&str> {
     value.map(String::as_str).filter(|s| !s.is_empty())
 }
 
+fn trimmed_non_empty(value: Option<&String>) -> Option<&str> {
+    value.map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn mission_project<'a>(state: &'a DaemonState, mission_id: &str) -> Option<&'a str> {
+    state
+        .get::<v1::Mission>(mission_id)
+        .map(|mission| mission.project_id.as_str())
+        .filter(|project| !project.is_empty())
+}
+
+fn require_schedule_manager(role: CanonicalRole) -> Result<(), Status> {
+    if matches!(
+        role,
+        CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+    ) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "scheduled tasks restricted to root, sub_coordinator, or lead",
+        ))
+    }
+}
+
+fn require_schedule_own_project<'a>(
+    state: &'a DaemonState,
+    mission_id: &str,
+) -> Result<&'a str, Status> {
+    mission_project(state, mission_id)
+        .ok_or_else(|| Status::permission_denied("agent mission project not found"))
+}
+
+fn ensure_agent_schedule_binding(
+    existing: &v1::ScheduledTask,
+    mission_id: &str,
+) -> Result<(), Status> {
+    if trimmed_non_empty(existing.bound_mission_id.as_ref()).is_some_and(|m| m != mission_id) {
+        return Err(Status::permission_denied(
+            "cannot mutate or run a schedule bound to another mission",
+        ));
+    }
+    Ok(())
+}
+
+fn authorize_agent_schedule_target(
+    state: &DaemonState,
+    role: CanonicalRole,
+    mission_id: &str,
+    scheduled_task_id: &str,
+    target: &v1::Target,
+) -> Result<(), Status> {
+    require_schedule_manager(role)?;
+    let own = require_schedule_own_project(state, mission_id)?;
+    if trimmed_non_empty(target.project_id.as_ref()).is_some_and(|p| p != own) {
+        return Err(Status::permission_denied(
+            "cross-project scheduled task access denied",
+        ));
+    }
+    let id = scheduled_task_id.trim();
+    if !id.is_empty()
+        && let Some(task) = state.get::<v1::ScheduledTask>(id)
+    {
+        if task.project_id != own {
+            return Err(Status::permission_denied(
+                "cross-project scheduled task access denied",
+            ));
+        }
+        ensure_agent_schedule_binding(task, mission_id)?;
+    }
+    Ok(())
+}
+
 fn holder_authorized_for_agent(
     state: &DaemonState,
     role: CanonicalRole,
@@ -869,6 +959,23 @@ pub fn verify_actor_active_in_tx_at(
     actor: &Actor,
     now_ms: i64,
 ) -> Result<(), Status> {
+    verify_actor_active_at(conn, state, actor, now_ms, UnknownBridge::Denied)
+}
+
+/// How a bridge whose token record is gone is refused.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UnknownBridge {
+    Denied,
+    Unauthenticated,
+}
+
+pub(crate) fn verify_actor_active_at(
+    conn: &rusqlite::Connection,
+    state: &DaemonState,
+    actor: &Actor,
+    now_ms: i64,
+    unknown_bridge: UnknownBridge,
+) -> Result<(), Status> {
     if state
         .get::<v1::Device>(&actor.device)
         .is_some_and(|device| device.revoked)
@@ -876,8 +983,17 @@ pub fn verify_actor_active_in_tx_at(
         return Err(Status::permission_denied("device revoked"));
     }
     if let ActorKind::Bridge { token_id, .. } = &actor.kind {
-        let record = crate::ipc::lookup_bridge_token(conn, token_id)?
-            .ok_or_else(|| Status::permission_denied("bridge token revoked or unknown"))?;
+        let record =
+            crate::ipc::lookup_bridge_token(conn, token_id)?.ok_or_else(
+                || match unknown_bridge {
+                    UnknownBridge::Denied => {
+                        Status::permission_denied("bridge token revoked or unknown")
+                    }
+                    UnknownBridge::Unauthenticated => {
+                        Status::unauthenticated("unknown bridge token")
+                    }
+                },
+            )?;
         check_bridge_token_live(&record, now_ms)?;
     }
     if let ActorKind::Agent {
@@ -999,6 +1115,7 @@ pub fn authorize_read(
             )?;
             authorize_agent_read(
                 state,
+                viewer.transcripts,
                 role,
                 viewer.allow.as_deref(),
                 agent_id,
@@ -1017,6 +1134,7 @@ const BRIDGE_LIMITED: &str = "bridge credential is limited to local browser RPCs
 
 fn authorize_agent_read(
     state: &DaemonState,
+    transcripts: Option<Transcripts<'_>>,
     role: CanonicalRole,
     allow: Option<&[String]>,
     agent_id: &str,
@@ -1051,6 +1169,7 @@ fn authorize_agent_read(
             node_id,
         } => authorize_agent_read(
             state,
+            transcripts,
             role,
             allow,
             agent_id,
@@ -1145,7 +1264,7 @@ fn authorize_agent_read(
                 return Ok(());
             };
             if is_imported_thread(tid) {
-                let visible = imported_thread_scope(state, tid).is_some_and(|scope| {
+                let visible = verified_import_scope(transcripts, tid).is_some_and(|scope| {
                     scope.scrubbed
                         && scope.mission_id.as_deref() == Some(mission_id)
                         && has(BuiltInTool::SubtreeRead)
@@ -1220,7 +1339,13 @@ fn authorize_agent_read(
                 if let Some(artifact) = state
                     .get::<v1::Artifact>(aid)
                     .or_else(|| state.get::<v1::Artifact>(base_id))
-                    && !artifact_readable_by_mission(state, mission_id, agent_id, artifact)
+                    && !artifact_readable_by_mission(
+                        state,
+                        transcripts,
+                        mission_id,
+                        agent_id,
+                        artifact,
+                    )
                 {
                     return Err(Status::permission_denied(
                         "artifact outside agent mission scope",
@@ -1334,6 +1459,27 @@ fn authorize_agent_read(
             }
             require_own_docs_project(state, mission_id, non_empty(project_id.as_ref()))
         }
+        ReadScope::ScheduledTasks {
+            project_id,
+            scheduled_task_id,
+        } => {
+            require_schedule_manager(role)?;
+            let own = require_schedule_own_project(state, mission_id)?;
+            if trimmed_non_empty(project_id.as_ref()).is_some_and(|p| p != own) {
+                return Err(Status::permission_denied(
+                    "cross-project scheduled task read denied",
+                ));
+            }
+            if let Some(id) = trimmed_non_empty(scheduled_task_id.as_ref())
+                && let Some(task) = state.get::<v1::ScheduledTask>(id)
+                && task.project_id != own
+            {
+                return Err(Status::permission_denied(
+                    "cross-project scheduled task read denied",
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1343,10 +1489,7 @@ fn require_own_docs_project(
     mission_id: &str,
     requested: Option<&str>,
 ) -> Result<(), Status> {
-    let own = state
-        .get::<v1::Mission>(mission_id)
-        .map(|mission| mission.project_id.as_str())
-        .filter(|project| !project.is_empty());
+    let own = mission_project(state, mission_id);
     match (requested, own) {
         (Some(requested), Some(own)) if requested == own => Ok(()),
         (None, _) => Err(Status::permission_denied("docs project is required")),
@@ -1543,6 +1686,7 @@ fn read_sealed_for_authz(
 }
 
 fn authorize_agent_artifact_ref(
+    sql: Option<&rusqlite::Connection>,
     state: &DaemonState,
     mission_id: &str,
     agent_id: &str,
@@ -1578,7 +1722,8 @@ fn authorize_agent_artifact_ref(
         .get::<v1::Artifact>(&reference.id)
         .or_else(|| state.get::<v1::Artifact>(base_id))
     {
-        if !artifact_readable_by_mission(state, mission_id, agent_id, artifact) {
+        let transcripts = sql.map(Transcripts::new);
+        if !artifact_readable_by_mission(state, transcripts, mission_id, agent_id, artifact) {
             return Err(Status::permission_denied(
                 "referenced artifact is outside caller mission scope",
             ));
@@ -1935,6 +2080,7 @@ fn authorize_agent_command(
             }
             if let Some(evidence) = evidence_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -1993,6 +2139,7 @@ fn authorize_agent_command(
             }
             if let Some(context) = context_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -2054,6 +2201,7 @@ fn authorize_agent_command(
             }
             if let Some(task) = task_ref {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -2705,6 +2853,7 @@ fn authorize_agent_command(
             }
             if let Some(signature) = signature_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -2902,6 +3051,7 @@ fn authorize_agent_command(
             }
             for evidence in &evidence_refs {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -3042,6 +3192,7 @@ fn authorize_agent_command(
             }
             if let Some(evidence) = evidence_ref.as_ref() {
                 authorize_agent_artifact_ref(
+                    sql,
                     state,
                     mission_id,
                     agent_id,
@@ -3201,6 +3352,64 @@ fn authorize_agent_command(
             let requested = crate::docs::project_for_target(state, Some(target));
             require_own_docs_project(state, mission_id, requested.as_deref())
         }
+        CommandAction::UpsertScheduledTask {
+            scheduled_task_id,
+            project_id,
+            bound_mission_id,
+            clear_bound_mission,
+        } => {
+            require_schedule_manager(role)?;
+            let own = require_schedule_own_project(state, mission_id)?;
+            if trimmed_non_empty(target.project_id.as_ref()).is_some_and(|p| p != own)
+                || trimmed_non_empty(project_id.as_ref()).is_some_and(|p| p != own)
+            {
+                return Err(Status::permission_denied(
+                    "cross-project scheduled task access denied",
+                ));
+            }
+            if trimmed_non_empty(bound_mission_id.as_ref()).is_some_and(|m| m != mission_id) {
+                return Err(Status::permission_denied(
+                    "agent may only bind scheduled tasks to its own mission",
+                ));
+            }
+            if let Some(id) = trimmed_non_empty(scheduled_task_id.as_ref()) {
+                if let Some(existing) = state.get::<v1::ScheduledTask>(id) {
+                    if existing.project_id != own {
+                        return Err(Status::permission_denied(
+                            "cross-project scheduled task access denied",
+                        ));
+                    }
+                    ensure_agent_schedule_binding(existing, mission_id)?;
+                    let effective_bound = if *clear_bound_mission {
+                        None
+                    } else {
+                        trimmed_non_empty(bound_mission_id.as_ref())
+                            .or_else(|| trimmed_non_empty(existing.bound_mission_id.as_ref()))
+                    };
+                    if effective_bound.is_some_and(|m| m != mission_id) {
+                        return Err(Status::permission_denied(
+                            "cannot mutate or run a schedule bound to another mission",
+                        ));
+                    }
+                }
+            } else {
+                let effective = project_id
+                    .as_deref()
+                    .or(target.project_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if effective != Some(own) {
+                    return Err(Status::permission_denied(
+                        "scheduled task project_id must match agent mission project",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        CommandAction::DeleteScheduledTask { scheduled_task_id }
+        | CommandAction::RunScheduledTaskNow { scheduled_task_id } => {
+            authorize_agent_schedule_target(state, role, mission_id, scheduled_task_id, target)
+        }
         CommandAction::SetPermissions | CommandAction::DeclareResource => {
             Err(Status::permission_denied(format!(
                 "agent role {} is not authorized for {action:?}",
@@ -3237,30 +3446,37 @@ pub struct Viewer<'a> {
     pub actor: &'a Actor,
     role: Option<CanonicalRole>,
     allow: Option<Vec<String>>,
-    imported_threads: std::sync::OnceLock<
-        std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>>,
-    >,
+    /// Decides import scopes and artifact links; without it both deny.
+    transcripts: Option<Transcripts<'a>>,
+    imports: ImportMemo,
 }
 
 impl<'a> Viewer<'a> {
-    pub fn new(actor: &'a Actor, role: Option<CanonicalRole>, allow: Option<Vec<String>>) -> Self {
+    pub fn new(
+        actor: &'a Actor,
+        role: Option<CanonicalRole>,
+        allow: Option<Vec<String>>,
+        transcripts: Option<Transcripts<'a>>,
+    ) -> Self {
         Self {
             actor,
             role,
             allow,
-            imported_threads: std::sync::OnceLock::new(),
+            transcripts,
+            imports: ImportMemo::default(),
         }
     }
 
-    fn imported_thread_scope(
-        &self,
-        state: &DaemonState,
-        thread_id: &str,
-    ) -> Option<&crate::import::ImportedThreadScope> {
-        self.imported_threads
-            .get_or_init(|| index_imported_threads(state))
-            .get(thread_id)
-            .and_then(|scope| scope.as_ref())
+    /// The viewer for `actor` on one snapshot, an agent's effective role class and allowlist read from `sql`.
+    pub fn resolve(sql: &'a rusqlite::Connection, actor: &'a Actor) -> Self {
+        let (role, allow) = match &actor.kind {
+            ActorKind::Agent { role_key, .. } => (
+                effective_role_class(sql, role_key),
+                role_allowlist(sql, role_key),
+            ),
+            ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => (None, None),
+        };
+        Self::new(actor, role, allow, Some(Transcripts::new(sql)))
     }
 
     /// Canonical role key, no `UpdateRole` narrowing.
@@ -3270,7 +3486,21 @@ impl<'a> Viewer<'a> {
             ActorKind::Agent { role_key, .. } => CanonicalRole::parse(role_key),
             ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
         };
-        Self::new(actor, role, None)
+        Self::new(actor, role, None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reading(self, transcripts: Transcripts<'a>) -> Self {
+        Self {
+            transcripts: Some(transcripts),
+            ..self
+        }
+    }
+
+    /// The snapshot's transcript, for a read that already authorized its rows.
+    pub(crate) fn transcripts(&self) -> Result<Transcripts<'a>, DaemonError> {
+        self.transcripts
+            .ok_or_else(|| DaemonError::Unsupported("this viewer reads no transcript".into()))
     }
 
     /// Effective capability check for an agent viewer; owner/device have no role and predicates admit them first.
@@ -3423,130 +3653,9 @@ fn own_unlink_pr_receipt(
         && non_empty(req_target.node_id.as_ref()) == non_empty(target.node_id.as_ref())
 }
 
-fn is_imported_thread(thread_id: &str) -> bool {
-    thread_id.starts_with(crate::import::IMPORT_THREAD_PREFIX)
-}
-
-fn verified_item_import_scope(
-    item: &v1::TranscriptItem,
-) -> Option<crate::import::ImportedThreadScope> {
-    if !is_imported_thread(&item.thread_id) {
-        return None;
-    }
-    let Some(v1::transcript_item::Body::Text(text)) = item.body.as_ref() else {
-        return None;
-    };
-    let scope = crate::import::parse_imported_author(&text.author_id)?;
-    if !scope.scrubbed
-        || format!("{}{}", crate::import::IMPORT_THREAD_PREFIX, scope.import_id) != item.thread_id
-    {
-        return None;
-    }
-    Some(scope)
-}
-
-/// Indexes all imported session threads in a single O(N) pass over `state.tables.transcript`.
-/// Any thread containing an unscrubbed, non-text, malformed, or conflicting item maps to `None`
-/// (fail-closed).
-fn index_imported_threads(
-    state: &DaemonState,
-) -> std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>> {
-    let mut index: std::collections::HashMap<String, Option<crate::import::ImportedThreadScope>> =
-        std::collections::HashMap::new();
-    for item in state.tables.transcript.values() {
-        if !is_imported_thread(&item.thread_id) {
-            continue;
-        }
-        let parsed = verified_item_import_scope(item);
-        match index.get_mut(&item.thread_id) {
-            None => {
-                index.insert(item.thread_id.clone(), parsed);
-            }
-            Some(existing) => {
-                if existing.is_some() && *existing != parsed {
-                    *existing = None;
-                }
-            }
-        }
-    }
-    index
-}
-
-/// Verified creator/mission scope of one imported session thread; fails closed unless every item
-/// in the thread carries an identical scrubbed `import:v1:` scope matching `thread_id`.
-fn imported_thread_scope(
-    state: &DaemonState,
-    thread_id: &str,
-) -> Option<crate::import::ImportedThreadScope> {
-    if !is_imported_thread(thread_id) {
-        return None;
-    }
-    let mut verified: Option<crate::import::ImportedThreadScope> = None;
-    for item in state
-        .tables
-        .transcript
-        .values()
-        .filter(|item| item.thread_id == thread_id)
-    {
-        let scope = verified_item_import_scope(item)?;
-        match &verified {
-            Some(existing) if existing != &scope => return None,
-            Some(_) => {}
-            None => verified = Some(scope),
-        }
-    }
-    verified
-}
-
-fn imported_scope_visible_to(
-    viewer: &Viewer<'_>,
-    scope: &crate::import::ImportedThreadScope,
-) -> bool {
-    if !scope.scrubbed {
-        return false;
-    }
-    match &viewer.actor.kind {
-        ActorKind::Owner => true,
-        ActorKind::Device => viewer.actor.principal == scope.creator,
-        ActorKind::Agent { mission_id, .. } => {
-            scope.mission_id.as_deref() == Some(mission_id.as_str())
-                && viewer.has(BuiltInTool::SubtreeRead)
-        }
-        ActorKind::Bridge { .. } => false,
-    }
-}
-
-/// Import visibility gate for a single `TranscriptItem` event (used by `SyncEvents` live + replay).
-/// Fails closed if the item itself lacks a scrubbed `import:v1:` scope or if live state shows a
-/// conflicting/unscrubbed row on the same imported thread.
-pub(crate) fn imported_transcript_item_visible_to(
-    state: &DaemonState,
-    viewer: &Viewer<'_>,
-    item: &v1::TranscriptItem,
-) -> bool {
-    if !is_imported_thread(&item.thread_id) {
-        return true;
-    }
-    let Some(scope) = verified_item_import_scope(item) else {
-        return false;
-    };
-    let index = viewer
-        .imported_threads
-        .get_or_init(|| index_imported_threads(state));
-    if let Some(live_entry) = index.get(&item.thread_id)
-        && live_entry.as_ref() != Some(&scope)
-    {
-        return false;
-    }
-    imported_scope_visible_to(viewer, &scope)
-}
-
 pub fn agent_can_see_thread(state: &DaemonState, viewer: &Viewer<'_>, thread_id: &str) -> bool {
     if is_imported_thread(thread_id) {
-        let Some(scope) = viewer.imported_thread_scope(state, thread_id) else {
-            return false;
-        };
-        return imported_scope_visible_to(viewer, scope);
+        return transcript_scope::imported_thread_visible_to(viewer, thread_id);
     }
     match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
@@ -3596,139 +3705,6 @@ fn mission_from_identifier<'a>(state: &'a DaemonState, identifier: &'a str) -> O
         })
 }
 
-fn artifact_linked_to_mission(state: &DaemonState, mission_id: &str, artifact_id: &str) -> bool {
-    if artifact_id.is_empty() {
-        return false;
-    }
-    let mut matched = false;
-    let mut record = |linked: Option<&str>| -> bool {
-        match linked {
-            Some(found) if found == mission_id => {
-                matched = true;
-                true
-            }
-            Some(_) => false,
-            None => true,
-        }
-    };
-    let artifact_ref = state
-        .tables
-        .artifacts
-        .get(artifact_id)
-        .and_then(|artifact| artifact.r#ref.as_ref());
-    let matches_ref = |r: &Option<v1::Ref>| {
-        r.as_ref().is_some_and(|v| {
-            let kind_ok = matches!(v.kind.as_str(), "artifact" | "artifacts")
-                || artifact_ref.is_some_and(|ar| !ar.kind.is_empty() && v.kind == ar.kind);
-            let env_ok = match artifact_ref {
-                Some(ar) if !ar.environment_id.is_empty() && !v.environment_id.is_empty() => {
-                    v.environment_id == ar.environment_id
-                }
-                _ => true,
-            };
-            kind_ok && env_ok && v.kind != STAGED_BATCH_KIND && v.id == artifact_id
-        })
-    };
-
-    for ms in state.tables.milestones.values() {
-        if matches_ref(&ms.evidence_ref)
-            && !record(canonical_node_mission(state, &ms.boundary_node_id))
-        {
-            return false;
-        }
-    }
-    for ms in state.tables.tree_milestones.values() {
-        if matches_ref(&ms.evidence_ref)
-            && !record(canonical_agent_mission(state, &ms.root_agent_id))
-        {
-            return false;
-        }
-    }
-    for item in state.tables.transcript.values() {
-        let body_linked = match item.body.as_ref() {
-            Some(v1::transcript_item::Body::Text(text)) => matches_ref(&text.continuation_ref),
-            Some(v1::transcript_item::Body::Tool(tool)) => matches_ref(&tool.detail_ref),
-            Some(v1::transcript_item::Body::Handoff(handoff)) => matches_ref(&handoff.artifact_ref),
-            _ => false,
-        };
-        let attachment_linked = item.attachments.iter().any(|att| {
-            att.artifact
-                .as_ref()
-                .map_or(att.id == artifact_id, |_| matches_ref(&att.artifact))
-        });
-        if body_linked || attachment_linked {
-            let thread_mission = canonical_thread_agent(state, &item.thread_id)
-                .and_then(|owner| canonical_agent_mission(state, owner));
-            if !record(thread_mission) {
-                return false;
-            }
-        }
-    }
-    for pin in state.tables.pins.values() {
-        if matches_ref(&pin.checkpoint_ref)
-            && !record(canonical_agent_mission(state, &pin.agent_id))
-        {
-            return false;
-        }
-    }
-    for handoff in state.tables.handoffs.values() {
-        if matches_ref(&handoff.checkpoint_ref)
-            && !record((!handoff.mission_id.is_empty()).then_some(handoff.mission_id.as_str()))
-        {
-            return false;
-        }
-    }
-    for req in state.tables.requests.values() {
-        let linked_here = matches!(
-            req.body.as_ref(),
-            Some(v1::owner_request::Body::Approval(approval)) if matches_ref(&approval.detail_ref)
-        );
-        if linked_here {
-            let req_mission = canonical_agent_mission(state, &req.source_id)
-                .or_else(|| non_empty(req.source_mission_id.as_ref()));
-            if !record(req_mission) {
-                return false;
-            }
-        }
-    }
-    for meta in state.internal.nodes.values() {
-        if meta
-            .attestation
-            .as_ref()
-            .and_then(|att| att.artifact_ref.as_deref())
-            == Some(artifact_id)
-            && !record((!meta.mission_id.is_empty()).then_some(meta.mission_id.as_str()))
-        {
-            return false;
-        }
-    }
-    matched
-}
-
-pub(crate) fn artifact_readable_by_mission(
-    state: &DaemonState,
-    mission_id: &str,
-    agent_id: &str,
-    artifact: &v1::Artifact,
-) -> bool {
-    if !agent_id.is_empty() && artifact.author_id == agent_id {
-        return true;
-    }
-    if let Some(author_mission) = mission_from_identifier(state, &artifact.author_id) {
-        return author_mission == mission_id;
-    }
-    let unattributed_author = artifact.author_id.is_empty()
-        || matches!(artifact.author_id.as_str(), "owner" | "host")
-        || state.rows::<v1::Device>().values().any(|device| {
-            device.principal_id == artifact.author_id || ref_id(&device.r#ref) == artifact.author_id
-        });
-    if !unattributed_author {
-        return false;
-    }
-    let artifact_id = ref_id(&artifact.r#ref);
-    artifact_linked_to_mission(state, mission_id, &artifact_id)
-}
-
 pub fn agent_can_see_artifact(
     state: &DaemonState,
     viewer: &Viewer<'_>,
@@ -3740,7 +3716,9 @@ pub fn agent_can_see_artifact(
             agent_id,
             mission_id,
             ..
-        } => artifact_readable_by_mission(state, mission_id, agent_id, artifact),
+        } => {
+            artifact_readable_by_mission(state, viewer.transcripts, mission_id, agent_id, artifact)
+        }
         ActorKind::Bridge { .. } => false,
     }
 }
@@ -3913,6 +3891,7 @@ pub fn chunk_readable(state: &DaemonState, viewer: &Viewer<'_>, chunk: &v1::Chun
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::test_support::{ledger, seed};
 
     #[test]
     fn capability_allowed_intersects_role_and_allowlist() {
@@ -4029,6 +4008,7 @@ mod tests {
         let read = |root_id: &str| {
             authorize_agent_read(
                 &state,
+                None,
                 role,
                 None,
                 "sub",
@@ -4438,8 +4418,9 @@ mod tests {
                     &v1::Target::default(),
                 )
             };
-            let read =
-                |scope: ReadScope| authorize_agent_read(&state, role, None, caller, "m1", &scope);
+            let read = |scope: ReadScope| {
+                authorize_agent_read(&state, None, role, None, caller, "m1", &scope)
+            };
             let subtree = |id: &str| ReadScope::Subtree {
                 root_id: id.to_owned(),
             };
@@ -4668,6 +4649,7 @@ mod tests {
         let read = |scope: &ReadScope| {
             authorize_agent_read(
                 &state,
+                None,
                 CanonicalRole::Lead,
                 allow.as_deref(),
                 "lead",
@@ -4734,13 +4716,13 @@ mod tests {
             root_id: "root".to_owned(),
             ..Default::default()
         };
-        let full_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), None);
-        let narrow_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), narrowed());
+        let full_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), None, None);
+        let narrow_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), narrowed(), None);
         assert!(agent_can_see_agent(&state, &full_lead, "implementer"));
         assert!(!agent_can_see_agent(&state, &narrow_lead, "implementer"));
         assert!(agent_can_see_agent(&state, &narrow_lead, "lead"));
-        let full_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), None);
-        let narrow_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), narrowed());
+        let full_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), None, None);
+        let narrow_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), narrowed(), None);
         assert!(agent_can_see_watcher(&state, &full_root, &watcher));
         assert!(!agent_can_see_watcher(&state, &narrow_root, &watcher));
         assert!(!agent_can_see_thread(
@@ -4762,8 +4744,9 @@ mod tests {
         );
         let lead_actor = agent_actor("lead", "lead");
         let allow = |caps: &[&str]| Some(caps.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>());
-        let viewer =
-            |caps: Option<Vec<String>>| Viewer::new(&lead_actor, Some(CanonicalRole::Lead), caps);
+        let viewer = |caps: Option<Vec<String>>| {
+            Viewer::new(&lead_actor, Some(CanonicalRole::Lead), caps, None)
+        };
         let narrowed = viewer(allow(&["wave_manage"]));
         assert!(!narrowed.has(BuiltInTool::SubtreeRead));
         for own in ["w-lead", "w-fanout"] {
@@ -4774,6 +4757,7 @@ mod tests {
             };
             authorize_agent_read(
                 &state,
+                None,
                 CanonicalRole::Lead,
                 narrowed.allow.as_deref(),
                 "lead",
@@ -4791,6 +4775,7 @@ mod tests {
         assert!(
             authorize_agent_read(
                 &state,
+                None,
                 CanonicalRole::Lead,
                 narrowed.allow.as_deref(),
                 "lead",
@@ -4811,10 +4796,12 @@ mod tests {
     #[test]
     fn token_without_live_pin_is_denied() {
         let mut state = spawn_tree(&[]);
-        state.tables.agents.get_mut("lead").unwrap().r#ref = Some(v1::Ref {
+        let mut lead = state.tables.agents.remove("lead").unwrap();
+        lead.r#ref = Some(v1::Ref {
             id: "lead".to_owned(),
             ..Default::default()
         });
+        state.tables.agents.insert("lead".to_owned(), lead);
         state
             .internal
             .missions
@@ -4997,7 +4984,7 @@ mod tests {
         );
         let allow = agent_allowlist(Some(&conn), &state, "lead");
         let read = |role, allow: Option<&[String]>, scope: &ReadScope| {
-            authorize_agent_read(&state, role, allow, "lead", "m1", scope)
+            authorize_agent_read(&state, None, role, allow, "lead", "m1", scope)
         };
         let scope_read = ReadScope::Scope {
             mission_id: None,
@@ -5108,8 +5095,10 @@ mod tests {
                 .artifacts
                 .insert(ref_id(&item.r#ref), item.clone());
         }
+        let sql = ledger();
         let readable = |state: &DaemonState, mission: &str, agent: &str, a: &v1::Artifact| {
-            artifact_readable_by_mission(state, mission, agent, a)
+            let transcripts = Some(Transcripts::new(&sql));
+            artifact_readable_by_mission(state, transcripts, mission, agent, a)
         };
 
         for item in &artifacts {
@@ -5128,8 +5117,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        state.tables.transcript.insert(
-            "tx-1".to_owned(),
+        seed(
+            &sql,
             v1::TranscriptItem {
                 r#ref: Some(v1::Ref {
                     kind: "transcript".into(),
@@ -5157,9 +5146,14 @@ mod tests {
             .tables
             .artifacts
             .insert("art-env".to_owned(), env_artifact.clone());
-        state.tables.transcript.insert(
-            "tx-2".to_owned(),
+        seed(
+            &sql,
             v1::TranscriptItem {
+                r#ref: Some(v1::Ref {
+                    kind: "transcript".into(),
+                    id: "tx-2".into(),
+                    ..Default::default()
+                }),
                 thread_id: "thread-m1".into(),
                 attachments: vec![v1::Attachment {
                     id: "art-env".into(),
@@ -5182,10 +5176,11 @@ mod tests {
 
     #[test]
     fn imported_thread_visibility_requires_scrubbed_scope_matching_creator_and_mission() {
-        let mut state = spawn_tree(&[]);
-        let put_item = |state: &mut DaemonState, id: &str, thread: &str, author: String| {
-            state.tables.transcript.insert(
-                id.to_owned(),
+        let state = spawn_tree(&[]);
+        let sql = ledger();
+        let put_item = |id: &str, thread: &str, author: String| {
+            seed(
+                &sql,
                 v1::TranscriptItem {
                     r#ref: Some(v1::Ref {
                         kind: "transcript".into(),
@@ -5210,15 +5205,10 @@ mod tests {
                 mission_id: Some("m1".into()),
                 scrubbed: true,
             });
-        put_item(&mut state, "tx-1", "import-imp-1", scoped_author);
+        put_item("tx-1", "import-imp-1", scoped_author);
 
         // Legacy unscrubbed import row must fail closed for every caller.
-        put_item(
-            &mut state,
-            "tx-legacy",
-            "import-legacy",
-            "import:legacy".into(),
-        );
+        put_item("tx-legacy", "import-legacy", "import:legacy".into());
 
         let owner = Actor::owner();
         let creator_device = Actor::device("principal-a", "dev-a");
@@ -5230,48 +5220,49 @@ mod tests {
             *mission_id = "m2".into();
         }
 
+        let viewer = |actor| Viewer::canonical(actor).reading(Transcripts::new(&sql));
         assert!(agent_can_see_thread(
             &state,
-            &Viewer::canonical(&owner),
-            "import-imp-1"
-        ));
-        assert!(agent_can_see_thread(
-            &state,
-            &Viewer::canonical(&creator_device),
-            "import-imp-1"
-        ));
-        assert!(!agent_can_see_thread(
-            &state,
-            &Viewer::canonical(&other_device),
+            &viewer(&owner),
             "import-imp-1"
         ));
         assert!(agent_can_see_thread(
             &state,
-            &Viewer::canonical(&root_m1),
+            &viewer(&creator_device),
             "import-imp-1"
         ));
         assert!(!agent_can_see_thread(
             &state,
-            &Viewer::canonical(&impl_m1),
+            &viewer(&other_device),
+            "import-imp-1"
+        ));
+        assert!(agent_can_see_thread(
+            &state,
+            &viewer(&root_m1),
             "import-imp-1"
         ));
         assert!(!agent_can_see_thread(
             &state,
-            &Viewer::canonical(&root_m2),
+            &viewer(&impl_m1),
+            "import-imp-1"
+        ));
+        assert!(!agent_can_see_thread(
+            &state,
+            &viewer(&root_m2),
             "import-imp-1"
         ));
 
         for actor in [&owner, &creator_device, &other_device, &root_m1] {
             assert!(!agent_can_see_thread(
                 &state,
-                &Viewer::canonical(actor),
+                &viewer(actor),
                 "import-legacy"
             ));
         }
         assert_eq!(
             authorize_read(
                 &state,
-                &Viewer::canonical(&other_device),
+                &viewer(&other_device),
                 &ReadScope::Thread {
                     thread_id: Some("import-imp-1".into()),
                 },
@@ -5594,6 +5585,319 @@ mod tests {
         );
         assert_eq!(
             authorize_command_with_sql(Some(&conn), &state, &actor, &action, &target)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn scheduled_tasks_authz_enforces_role_and_project_boundaries() {
+        let mut state = spawn_tree(&[
+            ("researcher", "researcher", "lead"),
+            ("reviewer", "reviewer", "lead"),
+            ("watcher", "watcher", "root"),
+            ("tester", "tester", "implementer"),
+        ]);
+        let agent_ids: Vec<String> = state.tables.agents.keys().cloned().collect();
+        for id in agent_ids {
+            state.tables.pins.insert(
+                id.clone(),
+                v1::Pin {
+                    agent_id: id,
+                    ..Default::default()
+                },
+            );
+        }
+        state.internal.missions.insert(
+            "m1".into(),
+            crate::state::MissionMeta {
+                owner_epoch: 0,
+                ..Default::default()
+            },
+        );
+        state.tables.missions.insert(
+            "m1".into(),
+            v1::Mission {
+                project_id: "proj-1".into(),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-own".into(),
+            v1::ScheduledTask {
+                id: "sched-own".into(),
+                project_id: "proj-1".into(),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-other".into(),
+            v1::ScheduledTask {
+                id: "sched-other".into(),
+                project_id: "proj-2".into(),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-same-proj-m2".into(),
+            v1::ScheduledTask {
+                id: "sched-same-proj-m2".into(),
+                project_id: "proj-1".into(),
+                bound_mission_id: Some("m2".into()),
+                ..Default::default()
+            },
+        );
+        state.tables.scheduled_tasks.insert(
+            "sched-own-bound".into(),
+            v1::ScheduledTask {
+                id: "sched-own-bound".into(),
+                project_id: "proj-1".into(),
+                bound_mission_id: Some("m1".into()),
+                ..Default::default()
+            },
+        );
+        let target = v1::Target {
+            environment_id: "env-1".into(),
+            ..Default::default()
+        };
+        let create_own = CommandAction::UpsertScheduledTask {
+            scheduled_task_id: None,
+            project_id: Some("proj-1".into()),
+            bound_mission_id: Some("m1".into()),
+            clear_bound_mission: false,
+        };
+        let read_any = ReadScope::ScheduledTasks {
+            project_id: None,
+            scheduled_task_id: None,
+        };
+
+        for actor in [Actor::owner(), Actor::device("owner", "dev-1")] {
+            let viewer = Viewer::new(&actor, None, None, None);
+            assert!(authorize_read(&state, &viewer, &read_any).is_ok());
+            assert!(authorize_command_with_sql(None, &state, &actor, &create_own, &target).is_ok());
+        }
+        let bridge = Actor::bridge("btok", "prof");
+        let bridge_viewer = Viewer::new(&bridge, None, None, None);
+        assert_eq!(
+            authorize_read(&state, &bridge_viewer, &read_any)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            authorize_command_with_sql(None, &state, &bridge, &create_own, &target)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        for (id, role_key, role) in [
+            ("root", "root", CanonicalRole::Root),
+            ("sub", "sub_coordinator", CanonicalRole::SubCoordinator),
+            ("lead", "lead", CanonicalRole::Lead),
+        ] {
+            let actor = agent_actor(id, role_key);
+            let viewer = Viewer::new(&actor, Some(role), None, None);
+            assert!(authorize_read(&state, &viewer, &read_any).is_ok());
+            assert!(
+                authorize_read(
+                    &state,
+                    &viewer,
+                    &ReadScope::ScheduledTasks {
+                        project_id: Some("proj-1".into()),
+                        scheduled_task_id: Some("sched-own".into()),
+                    }
+                )
+                .is_ok()
+            );
+            assert!(authorize_command_with_sql(None, &state, &actor, &create_own, &target).is_ok());
+            assert!(
+                authorize_command_with_sql(
+                    None,
+                    &state,
+                    &actor,
+                    &CommandAction::DeleteScheduledTask {
+                        scheduled_task_id: "sched-own".into(),
+                    },
+                    &target,
+                )
+                .is_ok()
+            );
+            assert!(
+                authorize_command_with_sql(
+                    None,
+                    &state,
+                    &actor,
+                    &CommandAction::RunScheduledTaskNow {
+                        scheduled_task_id: "sched-missing".into(),
+                    },
+                    &target,
+                )
+                .is_ok()
+            );
+        }
+
+        for (id, role_key, role) in [
+            ("implementer", "implementer", CanonicalRole::Implementer),
+            (
+                "hri",
+                "high_reasoning_implementer",
+                CanonicalRole::HighReasoningImplementer,
+            ),
+            ("fanout", "fanout", CanonicalRole::Fanout),
+            ("researcher", "researcher", CanonicalRole::Researcher),
+            ("reviewer", "reviewer", CanonicalRole::Reviewer),
+            ("watcher", "watcher", CanonicalRole::Watcher),
+            ("tester", "tester", CanonicalRole::Tester),
+        ] {
+            let actor = agent_actor(id, role_key);
+            let viewer = Viewer::new(&actor, Some(role), None, None);
+            assert_eq!(
+                authorize_read(&state, &viewer, &read_any)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "{role_key} read"
+            );
+            assert_eq!(
+                authorize_command_with_sql(None, &state, &actor, &create_own, &target)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "{role_key} upsert"
+            );
+        }
+
+        let lead = agent_actor("lead", "lead");
+        let lead_viewer = Viewer::new(&lead, Some(CanonicalRole::Lead), None, None);
+        for scope in [
+            ReadScope::ScheduledTasks {
+                project_id: Some("proj-2".into()),
+                scheduled_task_id: None,
+            },
+            ReadScope::ScheduledTasks {
+                project_id: None,
+                scheduled_task_id: Some(" sched-other ".into()),
+            },
+        ] {
+            assert_eq!(
+                authorize_read(&state, &lead_viewer, &scope)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        for denied in [
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: None,
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: None,
+                project_id: Some("proj-2".into()),
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: None,
+                project_id: Some("proj-1".into()),
+                bound_mission_id: Some(" m2 ".into()),
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some(" sched-other ".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-own".into()),
+                project_id: Some("proj-2".into()),
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-same-proj-m2".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-same-proj-m2".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: true,
+            },
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-same-proj-m2".into()),
+                project_id: None,
+                bound_mission_id: Some("m1".into()),
+                clear_bound_mission: false,
+            },
+            CommandAction::DeleteScheduledTask {
+                scheduled_task_id: " sched-other ".into(),
+            },
+            CommandAction::DeleteScheduledTask {
+                scheduled_task_id: "sched-same-proj-m2".into(),
+            },
+            CommandAction::RunScheduledTaskNow {
+                scheduled_task_id: " sched-other ".into(),
+            },
+            CommandAction::RunScheduledTaskNow {
+                scheduled_task_id: "sched-same-proj-m2".into(),
+            },
+        ] {
+            assert_eq!(
+                authorize_command_with_sql(None, &state, &lead, &denied, &target)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "{denied:?}"
+            );
+        }
+        // Same-mission bound schedule stays mutable and runnable by its own coordinator.
+        for allowed in [
+            CommandAction::UpsertScheduledTask {
+                scheduled_task_id: Some("sched-own-bound".into()),
+                project_id: None,
+                bound_mission_id: None,
+                clear_bound_mission: false,
+            },
+            CommandAction::DeleteScheduledTask {
+                scheduled_task_id: "sched-own-bound".into(),
+            },
+            CommandAction::RunScheduledTaskNow {
+                scheduled_task_id: "sched-own-bound".into(),
+            },
+        ] {
+            assert!(
+                authorize_command_with_sql(None, &state, &lead, &allowed, &target).is_ok(),
+                "{allowed:?}"
+            );
+        }
+        // Update of missing task with own/unspecified project lets decide_upsert return NotFound.
+        assert!(
+            authorize_command_with_sql(
+                None,
+                &state,
+                &lead,
+                &CommandAction::UpsertScheduledTask {
+                    scheduled_task_id: Some("sched-missing".into()),
+                    project_id: None,
+                    bound_mission_id: None,
+                    clear_bound_mission: false,
+                },
+                &target,
+            )
+            .is_ok()
+        );
+        // Missing mission fails closed.
+        state.tables.missions.remove("m1");
+        assert_eq!(
+            authorize_read(&state, &lead_viewer, &read_any)
                 .unwrap_err()
                 .code(),
             tonic::Code::PermissionDenied

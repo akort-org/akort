@@ -1,0 +1,74 @@
+# Akort Desktop design-parity manifest for comparing akort-design (or OpenPencil fallback) exports against live captures.
+
+[defaults]
+engine = "akort-design"
+scale = 1.0
+backend = "shadow"
+seed_atlas = false
+mode = "dense"
+max_diff_pct = 2.0
+color_threshold = 0.10
+min_ssim = 0.95
+ignore_aa = true
+font_policy = "warn"
+enabled = true
+
+# Every enabled screen passes `./scripts/design-parity check` at the defaults above; never loosen them to enable one.
+
+[[screen]]
+id = "home-triage"
+source = "design/screens/home-triage.akdesign"
+view = "w2-home"
+size = "1512x960"
+
+[[screen]]
+id = "home-zero"
+source = "design/screens/home-zero.akdesign"
+view = "w2-home-zero"
+size = "1512x960"
+
+[[screen]]
+id = "thread-tree"
+source = "design/screens/thread-tree.akdesign"
+view = "101-focused"
+size = "1512x960"
+
+[[screen]]
+id = "thread-focus"
+source = "design/screens/thread-focus.akdesign"
+view = "w2-thread-focus"
+size = "1512x960"
+
+[[screen]]
+id = "thread-chat"
+source = "design/screens/thread-chat.akdesign"
+view = "131-inline-agent-chat"
+size = "1512x960"
+
+[[screen]]
+id = "needs-you"
+source = "design/screens/needs-you.akdesign"
+view = "109-needs-you"
+size = "1512x960"
+
+[[screen]]
+id = "plan"
+source = "design/screens/plan.akdesign"
+view = "104-plan"
+size = "1512x960"
+
+[[screen]]
+id = "onboarding-connect"
+source = "design/screens/onboarding-providers.akdesign"
+view = "w2-onboarding-connect"
+size = "1512x960"
+mode = "guided"
+enabled = false # design source predates the shipped onboarding copy and rows: 3.53% diff, SSIM 0.724
+
+[[screen]]
+id = "onboarding-project"
+source = "design/screens/onboarding-import.akdesign"
+view = "w2-onboarding-project"
+size = "1512x960"
+mode = "guided"
+enabled = false # design source predates the shipped workspace step: 3.71% diff, SSIM 0.731

@@ -1,12 +1,16 @@
 //! Deterministic in-memory peer implementing every `AkortClient` method against the Atlas fixture.
 
 pub mod atlas;
+mod chat_ux;
 mod commands;
 mod faults;
 mod lists;
 mod mesh;
+mod pipelining;
+mod projects;
 mod recovery;
 mod routing;
+mod schedule;
 mod search;
 mod wave4_governance;
 mod wave4_plan;
@@ -18,7 +22,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use prost::Message;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -67,9 +71,12 @@ fn current_caller_device_id() -> String {
     })
 }
 
+type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
 pub(crate) struct Shared {
     pub(crate) world: Mutex<World>,
     pub(crate) mesh: mesh::MeshHost,
+    pub(crate) project_list_gate: Mutex<Option<Gate>>,
 }
 
 /// Validated command context handed to a handler under the single simulated writer.
@@ -163,6 +170,7 @@ impl ShadowBackend {
         let shared = Arc::new(Shared {
             world: Mutex::new(world),
             mesh: mesh::MeshHost::new(),
+            project_list_gate: Mutex::new(None),
         });
         (
             Self {
@@ -185,6 +193,20 @@ impl ShadowBackend {
 }
 
 impl ShadowControls {
+    pub fn seed_onboarding_imports(&self) {
+        atlas::seed_onboarding_imports(&mut self.shared.world.lock());
+    }
+
+    /// Stores `(name, path)` folders on a project; the demo's paths do not exist here, so `UpdateProject` refuses them.
+    pub fn seed_project_folders(&self, project_id: &str, folders: &[(&str, &str)]) -> bool {
+        projects::seed_tracked_folders(&mut self.shared.world.lock(), project_id, folders)
+    }
+
+    /// Gives every account of `harness_key` without a sign-in source its own folder below the demo's accounts root.
+    pub fn seed_account_homes(&self, harness_key: &str) {
+        wave4_governance::seed_account_homes(&mut self.shared.world.lock(), harness_key);
+    }
+
     pub fn inject(&self, input: ScenarioInput) -> Rpc<()> {
         let shared = self.shared.clone();
         Box::pin(async move { shared.inject(input) })
@@ -233,6 +255,61 @@ impl ShadowControls {
     /// The mission's recorded pause checkpoint, if the tree is currently paused.
     pub fn mission_checkpoint(&self, mission_id: &str) -> Option<v1::Ref> {
         self.shared.world.lock().mission_checkpoint(mission_id)
+    }
+
+    /// Removes a project without emitting a delta to simulate server-side deletion across a replay gap.
+    pub fn remove_project_silently(&self, project_id: &str) -> bool {
+        self.shared
+            .world
+            .lock()
+            .projects
+            .remove(project_id)
+            .is_some()
+    }
+
+    /// Deletes a project and emits a live `Change::Deleted` delta, simulating a server-side deletion.
+    pub fn delete_project(&self, project_id: &str) -> bool {
+        let mut w = self.shared.world.lock();
+        let Some(removed) = w.projects.remove(project_id) else {
+            return false;
+        };
+        let rev = world::ref_rev(&removed.r#ref) + 1;
+        let r = w.r("projects", project_id, rev);
+        w.emit(Change::Deleted(r));
+        true
+    }
+
+    /// Emits a `Change::Project` delta without mutating the snapshot table, for testing `keep_newer` and buffered deltas.
+    pub fn emit_project_delta(&self, project: v1::Project) {
+        self.shared.world.lock().emit(Change::Project(project));
+    }
+
+    /// Sends a `GapFrame` to every live session holding `interest_id` and advances `log_floor` past `head`.
+    pub fn emit_gap(&self, interest_id: &str, reason: &str) {
+        let mut w = self.shared.world.lock();
+        let from = w.head;
+        w.head += 1;
+        w.log_floor = w.head;
+        let to = w.head;
+        for session in &w.sessions {
+            if let Some(interest) = session.interests.get(interest_id) {
+                let _ = session.tx.try_send(Ok(world::frame_gap(
+                    interest_id,
+                    interest.generation,
+                    from,
+                    to,
+                    reason,
+                )));
+            }
+        }
+    }
+
+    /// Pauses the next `list_project_records` call until the returned sender fires, notifying on entry.
+    pub fn pause_next_project_list(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.shared.project_list_gate.lock() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
     }
 
     /// Records destination acceptance of a prepared transfer so `HandoffMission` can retire the source.
@@ -491,6 +568,40 @@ impl Shared {
         })
     }
 
+    pub(crate) fn require_owner(&self, method: &'static str) -> Result<(), ClientError> {
+        let caller = current_caller_device_id();
+        let is_owner = !self.mesh.is_paired(&caller)
+            && matches!(
+                caller.as_str(),
+                crate::grpc::DEFAULT_DESKTOP_DEVICE_ID | "device-desktop"
+            );
+        if is_owner {
+            Ok(())
+        } else {
+            Err(ClientError::Unauthorized(format!(
+                "paired device is not authorized for owner-only command {method}"
+            )))
+        }
+    }
+
+    async fn wait_project_list_gate(&self) {
+        let gate = self.project_list_gate.lock().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
+    pub(crate) fn render_design_preview(
+        &self,
+        _request: v1::RenderDesignPreviewRequest,
+    ) -> Result<v1::RenderDesignPreviewResponse, ClientError> {
+        Ok(v1::RenderDesignPreviewResponse {
+            unavailable_reason: "akort-design preview is unavailable in shadow mode".into(),
+            ..Default::default()
+        })
+    }
+
     fn open_session(self: &Arc<Self>, outbound: ReceiverStream<v1::ClientFrame>) -> Inbound {
         let (tx, rx) = mpsc::channel(SESSION_CAPACITY);
         let session_id = {
@@ -536,7 +647,11 @@ macro_rules! impl_shadow_extended_methods {
                 let shared = self.shared.clone();
                 let caller_device_id = self.caller_device_id.clone();
                 Box::pin(async move {
-                    with_caller_device(&caller_device_id, || shared.$method(request))
+                    let response = with_caller_device(&caller_device_id, || shared.$method(request));
+                    if stringify!($method) == "list_project_records" {
+                        shared.wait_project_list_gate().await;
+                    }
+                    response
                 })
             }
         )*)*
@@ -927,5 +1042,99 @@ mod tests {
             digest_mismatch.issue.and_then(|i| i.code),
             Some(v1::IssueCode::IdempotencyConflict as i32)
         );
+    }
+
+    #[tokio::test]
+    async fn onboarding_imports_seed_on_demand_and_commit_end_to_end() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let empty = backend
+            .list_imports(v1::ListImportsRequest::default())
+            .await
+            .unwrap();
+        assert!(empty.rows.is_empty(), "atlas() starts with no imports");
+
+        controls.seed_onboarding_imports();
+        controls.seed_onboarding_imports();
+        let manifests = backend
+            .list_imports(v1::ListImportsRequest::default())
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(manifests.len(), 3);
+
+        let mut thread_counts = BTreeMap::<String, usize>::new();
+        for manifest in &manifests {
+            let mref = manifest.r#ref.clone().unwrap();
+            let items = backend
+                .list_import_items(v1::ListImportItemsRequest {
+                    window: Some(v1::Window {
+                        page: Some(v1::PageRequest {
+                            page_size: 200,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    manifest_ref: Some(mref),
+                })
+                .await
+                .unwrap()
+                .rows;
+            assert!(!items.is_empty());
+            for item in &items {
+                assert!(item.workspace_root.is_some());
+                assert!(item.updated_at.is_some());
+                if item.item_kind.as_deref() == Some("thread") {
+                    *thread_counts
+                        .entry(item.workspace_root.clone().unwrap())
+                        .or_default() += 1;
+                }
+            }
+        }
+        assert_eq!(thread_counts.get("~/projects/akort"), Some(&42));
+        assert_eq!(thread_counts.get("~/projects/akort-design"), Some(&28));
+        assert_eq!(thread_counts.get("~/projects/sunrise"), Some(&19));
+        assert_eq!(thread_counts.get("~/projects/vortex-web"), Some(&14));
+        assert_eq!(thread_counts.get("~/projects/openwa"), Some(&6));
+        assert_eq!(thread_counts.get("~/projects/kabinet-erp"), Some(&9));
+        assert!(thread_counts.contains_key("~/projects/trendruum-go"));
+        assert!(thread_counts.contains_key("~/projects/legacy-cli"));
+
+        let codex_ref = manifests
+            .iter()
+            .find(|m| m.r#ref.as_ref().map(|r| r.id.as_str()) == Some(atlas::IMPORT_SHADOW_CODEX))
+            .and_then(|m| m.r#ref.clone())
+            .unwrap();
+        let staged = backend
+            .stage_import(v1::StageImportRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: uuid::Uuid::now_v7().to_string(),
+                    device_id: "desktop-local".into(),
+                    target: Some(v1::Target::default()),
+                    expected_revision: codex_ref.revision,
+                }),
+                manifest_ref: Some(codex_ref),
+                duplicate_policy: Some(v1::DuplicatePolicy::Skip as i32),
+                selected_item_ids: vec![
+                    format!("{}:000000", atlas::IMPORT_SHADOW_CODEX),
+                    format!("{}:000001", atlas::IMPORT_SHADOW_CODEX),
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(staged.phase, Some(v1::ReceiptPhase::Completed as i32));
+        let staged_ref = staged.result.unwrap();
+        let committed = backend
+            .commit_import(v1::CommitImportRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: uuid::Uuid::now_v7().to_string(),
+                    device_id: "desktop-local".into(),
+                    target: Some(v1::Target::default()),
+                    expected_revision: staged_ref.revision,
+                }),
+                manifest_ref: Some(staged_ref),
+            })
+            .await
+            .unwrap();
+        assert_eq!(committed.phase, Some(v1::ReceiptPhase::Completed as i32));
     }
 }

@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod gateway;
 pub mod pool;
 pub mod preamble;
+pub mod presets;
 pub mod tools;
 
 use akort_proto::v1;
@@ -20,11 +21,12 @@ pub use gateway::{
 #[cfg(unix)]
 pub use gateway::{bind_agent_mcp_uds, bind_mcp_uds, serve_mcp_uds_with_shutdown};
 pub use pool::{
-    AgentExternalScope, DEFAULT_DRAIN_TIMEOUT, DEFAULT_EXTERNAL_TOOL_CAP, DEFAULT_RPC_TIMEOUT,
-    EXTERNAL_TOOL_PREFIX, ExternalHttpClient, ExternalHttpFuture, ExternalHttpRequest,
-    ExternalHttpResponse, ExternalMcpPool, ExternalMcpServerSpec, ExternalMcpTransport,
-    ExternalPoolConfig, HyperStreamableHttpClient, MAX_EXTERNAL_SCHEMA_TOKENS, PoolKey,
-    format_external_tool_name, parse_external_tool_name, validate_external_segment,
+    AgentExternalScope, ConfigValue, DEFAULT_DRAIN_TIMEOUT, DEFAULT_EXTERNAL_TOOL_CAP,
+    DEFAULT_RPC_TIMEOUT, EXTERNAL_TOOL_PREFIX, ExternalHttpClient, ExternalHttpFuture,
+    ExternalHttpRequest, ExternalHttpResponse, ExternalMcpPool, ExternalMcpServerConfig,
+    ExternalMcpServerSpec, ExternalMcpTransport, ExternalPoolConfig, HyperStreamableHttpClient,
+    MAX_EXTERNAL_SCHEMA_TOKENS, PoolKey, format_external_tool_name, parse_external_tool_name,
+    validate_external_segment,
 };
 pub use preamble::{
     DeltaCursorState, DeltaPreambleBuilder, HARD_SECTION_LIMIT_BYTES, InstructionSection,
@@ -32,6 +34,12 @@ pub use preamble::{
     PreambleResult, RoleInstructionContext, RoleInstructions, StageSpecSummary,
     TARGET_DELTA_PREAMBLE_TOKENS, build_role_instructions, commit_delivered_cursors,
     estimate_tokens, initialize_cursors_at_head, read_cursors,
+};
+pub use presets::{
+    AKORT_DESIGN_ALLOWED_ROLES, AKORT_DESIGN_MAX_TOOLS, AKORT_DESIGN_READ_ONLY_TOOLS,
+    AKORT_DESIGN_SCHEMA_TOKEN_BUDGET, AKORT_DESIGN_SERVER_KEY, AKORT_DESIGN_WORKSPACE_ROOT_FLAG,
+    AkortDesignMcpStatus, akort_design_server_config, register_builtin_akort_design_mcp,
+    register_builtin_akort_design_mcp_with,
 };
 pub use tools::{
     JsonRef, MAX_COORDINATOR_SCHEMA_TOKENS, MAX_WORKER_SCHEMA_TOKENS, MCP_TOOL_PREFIX,

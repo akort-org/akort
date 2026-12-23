@@ -880,7 +880,7 @@ struct MetaProbe {
 }
 
 /// The daemon's `mesh::forward` allowlist; Owner-only, wave/scope and tab-binding commands stay local.
-const FORWARDABLE_METHODS: [&str; 35] = [
+const FORWARDABLE_METHODS: [&str; 38] = [
     "/akort.v1.MissionService/StageBatch",
     "/akort.v1.MissionService/CreateProject",
     "/akort.v1.MissionService/PreviewImport",
@@ -890,6 +890,9 @@ const FORWARDABLE_METHODS: [&str; 35] = [
     "/akort.v1.MissionService/RemoveImport",
     "/akort.v1.MissionService/CreateMission",
     "/akort.v1.MissionService/ArchiveMission",
+    "/akort.v1.MissionService/RenameMission",
+    "/akort.v1.MissionService/RegenerateMissionTitle",
+    "/akort.v1.MissionService/ClearContext",
     "/akort.v1.MissionService/Send",
     "/akort.v1.MissionService/Queue",
     "/akort.v1.MissionService/EditQueue",
@@ -940,29 +943,95 @@ fn method_path(client: &str, method: &str) -> String {
 macro_rules! impl_forward_dispatch {
     ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
         impl Shared {
-            /// Applies a verified payload through the shadow's own command path; only `Receipt` RPCs forward.
-            fn dispatch_forwarded(&self, method: &str, payload: &[u8]) -> Result<v1::Receipt, ClientError> {
+            fn dispatch_forwarded_core(
+                &self,
+                method: &str,
+                payload: &[u8],
+            ) -> Option<Result<v1::Receipt, ClientError>> {
                 $($(
                     if method == method_path(stringify!($client), stringify!($method)) {
                         if TypeId::of::<v1::$resp>() != TypeId::of::<v1::Receipt>() {
-                            return Err(invalid("method is not a command"));
+                            return Some(Err(invalid("method is not a command")));
                         }
-                        let request = v1::$req::decode(payload)
-                            .map_err(|_| invalid("payload does not decode under the signed method"))?;
-                        let response = self.$method(request)?;
+                        let request = match v1::$req::decode(payload) {
+                            Ok(request) => request,
+                            Err(_) => {
+                                return Some(Err(invalid(
+                                    "payload does not decode under the signed method",
+                                )));
+                            }
+                        };
+                        let response = match self.$method(request) {
+                            Ok(response) => response,
+                            Err(err) => return Some(Err(err)),
+                        };
                         let any: &dyn std::any::Any = &response;
-                        return any
-                            .downcast_ref::<v1::Receipt>()
-                            .cloned()
-                            .ok_or_else(|| invalid("method is not a command"));
+                        return Some(
+                            any.downcast_ref::<v1::Receipt>()
+                                .cloned()
+                                .ok_or_else(|| invalid("method is not a command")),
+                        );
                     }
                 )*)*
-                Err(invalid("unknown method"))
+                None
             }
         }
     };
 }
 crate::client::for_each_unary_rpc!(impl_forward_dispatch);
+
+macro_rules! impl_forward_dispatch_extended {
+    ($( $module:ident :: $client:ident { $( $trait_method:ident => $rpc_method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        impl Shared {
+            fn dispatch_forwarded_extended(
+                &self,
+                method: &str,
+                payload: &[u8],
+            ) -> Option<Result<v1::Receipt, ClientError>> {
+                $($(
+                    if method == method_path(stringify!($client), stringify!($rpc_method)) {
+                        if TypeId::of::<v1::$resp>() != TypeId::of::<v1::Receipt>() {
+                            return Some(Err(invalid("method is not a command")));
+                        }
+                        let request = match v1::$req::decode(payload) {
+                            Ok(request) => request,
+                            Err(_) => {
+                                return Some(Err(invalid(
+                                    "payload does not decode under the signed method",
+                                )));
+                            }
+                        };
+                        let response = match self.$trait_method(request) {
+                            Ok(response) => response,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        let any: &dyn std::any::Any = &response;
+                        return Some(
+                            any.downcast_ref::<v1::Receipt>()
+                                .cloned()
+                                .ok_or_else(|| invalid("method is not a command")),
+                        );
+                    }
+                )*)*
+                None
+            }
+        }
+    };
+}
+crate::client::for_each_extended_unary_rpc!(impl_forward_dispatch_extended);
+
+impl Shared {
+    /// Applies a verified payload through the shadow's own command path; only `Receipt` RPCs forward.
+    fn dispatch_forwarded(&self, method: &str, payload: &[u8]) -> Result<v1::Receipt, ClientError> {
+        if let Some(res) = self.dispatch_forwarded_core(method, payload) {
+            return res;
+        }
+        if let Some(res) = self.dispatch_forwarded_extended(method, payload) {
+            return res;
+        }
+        Err(invalid("unknown method"))
+    }
+}
 
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -1393,21 +1462,39 @@ mod tests {
         assert_eq!(client.remote_route("env-remote"), Some(route));
     }
 
-    macro_rules! receipt_rpcs {
+    macro_rules! receipt_rpcs_core {
         ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
-            /// `(gRPC path, request type)` for every unary RPC that answers with a `Receipt`.
-            fn receipt_rpcs() -> Vec<(String, &'static str)> {
-                let mut rpcs = Vec::new();
+            fn push_core_receipt_rpcs(rpcs: &mut Vec<(String, &'static str)>) {
                 $($(
                     if TypeId::of::<v1::$resp>() == TypeId::of::<v1::Receipt>() {
                         rpcs.push((method_path(stringify!($client), stringify!($method)), stringify!($req)));
                     }
                 )*)*
-                rpcs
             }
         };
     }
-    crate::client::for_each_unary_rpc!(receipt_rpcs);
+    crate::client::for_each_unary_rpc!(receipt_rpcs_core);
+
+    macro_rules! receipt_rpcs_extended {
+        ($( $module:ident :: $client:ident { $( $trait_method:ident => $rpc_method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+            fn push_extended_receipt_rpcs(rpcs: &mut Vec<(String, &'static str)>) {
+                $($(
+                    if TypeId::of::<v1::$resp>() == TypeId::of::<v1::Receipt>() {
+                        rpcs.push((method_path(stringify!($client), stringify!($rpc_method)), stringify!($req)));
+                    }
+                )*)*
+            }
+        };
+    }
+    crate::client::for_each_extended_unary_rpc!(receipt_rpcs_extended);
+
+    /// `(gRPC path, request type)` for every unary RPC that answers with a `Receipt`.
+    fn receipt_rpcs() -> Vec<(String, &'static str)> {
+        let mut rpcs = Vec::new();
+        push_core_receipt_rpcs(&mut rpcs);
+        push_extended_receipt_rpcs(&mut rpcs);
+        rpcs
+    }
 
     fn path_of(request_type: &str) -> String {
         receipt_rpcs()
@@ -1434,7 +1521,7 @@ mod tests {
             );
             allowed += usize::from(daemon.is_some());
         }
-        assert_eq!((rpcs.len(), allowed), (100, 35));
+        assert_eq!((rpcs.len(), allowed), (116, 38));
         assert!(
             FORWARDABLE_METHODS
                 .iter()

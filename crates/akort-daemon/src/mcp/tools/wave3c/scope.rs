@@ -319,7 +319,7 @@ fn lane_inspection_json(
         .collect();
     file_locks.sort_unstable();
     file_locks.dedup();
-    json!({
+    let mut payload = json!({
         "node_id": node_id,
         "revision": node.revision,
         "title": node.title,
@@ -364,7 +364,11 @@ fn lane_inspection_json(
             "head_sha": pr.head_sha,
             "unresolved_count": pr.unresolved_count,
         })),
-    })
+    });
+    if let Some(speculative) = pipelining::node_json(state, node_id) {
+        payload["pipelining"] = speculative;
+    }
+    payload
 }
 
 /// Compact lane state for leads: gate, review, verification, diffstat and finding counts.
@@ -393,28 +397,26 @@ pub(in crate::mcp::tools) async fn plan_lane_inspect(
         mission_id,
         node_id: Some(node_id.clone()),
     };
-    let visible_id = node_id.clone();
-    let visible = daemon
-        .read_visible(actor, scope, move |state, viewer| {
-            authz::agent_can_see_node(state, viewer, &visible_id)
-        })
-        .await?;
-    if !visible {
-        return Err(McpError::NotFound("lane not found".into()));
-    }
-    let state = daemon.store.state.clone();
     let payload = daemon
-        .query_ledger(move |sql| {
-            let state = state.read();
-            let Some((inspection, blockers)) =
-                plan_engine::scope::lane_inspect_with_blockers(&state, sql, &env_id, &target)?
-            else {
-                return Ok(None);
-            };
-            Ok(state
-                .get::<v1::PlanNode>(&node_id)
-                .map(|node| lane_inspection_json(&state, node, &inspection, blockers)))
-        })
+        .read_pinned(
+            actor,
+            scope,
+            authz::UnknownBridge::Unauthenticated,
+            move |state, viewer, sql| {
+                if !authz::agent_can_see_node(state, viewer, &node_id) {
+                    return Ok(None);
+                }
+                let Some((inspection, blockers)) =
+                    plan_engine::scope::lane_inspect_with_blockers(state, sql, &env_id, &target)?
+                else {
+                    return Ok(None);
+                };
+                Ok(state
+                    .get::<v1::PlanNode>(&node_id)
+                    .map(|node| lane_inspection_json(state, node, &inspection, blockers)))
+            },
+            |payload, _| Ok(payload),
+        )
         .await?
         .ok_or_else(|| McpError::NotFound("lane not found".into()))?;
     Ok((payload, false))
@@ -422,6 +424,8 @@ pub(in crate::mcp::tools) async fn plan_lane_inspect(
 
 #[cfg(test)]
 pub(in crate::mcp::tools) mod tests {
+    mod pipelining;
+
     use super::super::super::handlers::dispatch_tests::open_daemon;
     use super::super::super::*;
     use crate::fixture::ids;

@@ -2,34 +2,56 @@
 
 use std::collections::HashMap;
 
-use akort_client::StoreSnapshot;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, EntityId, FocusHandle, Focusable as _,
-    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
+    AnyElement, ClickEvent, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Global,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
 };
 
 use crate::components;
 use crate::layout::{LayoutRects, Rect};
 use crate::session::{
-    AgentAction, DesktopSession, DetailsSubView, ManagementView, OperationalStopKind, PanelTab,
-    RoutingTab, operational_stop_kind,
+    DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::placed;
+use crate::views::settings::{self, SearchTarget};
 use crate::views::shortcuts::{chord, shift_chord};
 
 mod account_popover;
+mod context_menu;
+mod folder_picker;
+mod import_modal;
 mod new_thread;
+mod palette_settings;
+mod palette_view;
+mod recovery_banner;
 mod route_picker;
+mod thread_recency;
 mod toasts;
+
+pub use context_menu::{handle_context_menu_key, handle_context_menu_key_for_window};
+pub(crate) use folder_picker::{
+    next_project_id, resolve_selected_project, validate_submission_selection,
+};
+pub use new_thread::{
+    ProjectChoice, available_projects, new_thread_error, selected_new_thread_folders,
+    selected_new_thread_project_id, submit_new_thread, toggle_new_thread_folder,
+};
+pub(crate) use new_thread::{
+    available_environments, available_starting_routes, available_worktrees,
+    should_clear_new_thread_prompt,
+};
+
+use palette_view::footer_hint;
+use thread_recency::{Recency, cached_thread_recency};
 
 pub const PALETTE_W: f32 = 640.0;
 pub const PALETTE_MAX_H: f32 = 480.0;
-pub const IMPORT_MODAL_W: f32 = 820.0;
-pub const IMPORT_MODAL_MAX_H: f32 = 640.0;
+pub const IMPORT_MODAL_W: f32 = 880.0;
+pub const IMPORT_MODAL_MAX_H: f32 = 776.0;
 pub const ROUTE_PICKER_W: f32 = 532.0;
 pub const ROUTE_PICKER_H: f32 = 590.0;
 pub const MENU_W: f32 = 256.0;
@@ -104,7 +126,7 @@ pub(super) fn auto_focus_hook(
     .size(px(0.0))
 }
 
-pub(super) fn project_display_name(project_id: &str) -> String {
+pub(crate) fn project_display_name(project_id: &str) -> String {
     let trimmed = project_id
         .trim()
         .strip_prefix("proj-")
@@ -143,7 +165,7 @@ pub fn palette_rect(layout: &LayoutRects) -> Rect {
 pub fn import_modal_rect(layout: &LayoutRects) -> Rect {
     let window = layout.window;
     let w = IMPORT_MODAL_W.min((window.w - 48.0).max(360.0));
-    let h = IMPORT_MODAL_MAX_H.min((window.h - 72.0).max(320.0));
+    let h = IMPORT_MODAL_MAX_H.min((window.h - 48.0).max(320.0));
     Rect::new(
         ((window.w - w) / 2.0).max(12.0).round(),
         ((window.h - h) / 2.0).max(12.0).round(),
@@ -226,14 +248,10 @@ pub(super) fn overlay_keycap(label: impl Into<SharedString>) -> Div {
         .h(px(20.0))
         .min_w(px(20.0))
         .px(px(5.0))
-        .rounded(px(5.0))
+        .rounded(px(theme::radius::CHIP))
         .bg(theme::LIP)
         .text_color(theme::BODY)
         .child(label.into())
-}
-
-pub(super) fn top_highlight_seam() -> Div {
-    div().w_full().h(px(1.0)).flex_none().bg(theme::HIGHLIGHT)
 }
 
 fn context_menu_visible_in_window(
@@ -272,6 +290,8 @@ pub fn render_overlays_for_window(
     palette_focus: Option<&FocusHandle>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Overlays);
     let mut layers = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
     let mut any = false;
 
@@ -287,7 +307,9 @@ pub fn render_overlays_for_window(
             .filter(|b| b.unresolved_count > 0 && !session.recovery_banner_dismissed)
         {
             any = true;
-            layers = layers.child(render_recovery_banner(session, layout, &banner, cx));
+            layers = layers.child(recovery_banner::render_recovery_banner(
+                session, layout, &banner, cx,
+            ));
         }
 
         if session.import_modal_open {
@@ -302,7 +324,7 @@ pub fn render_overlays_for_window(
                             s.close_import_modal(cx);
                         })),
                 )
-                .child(render_import_modal(session, layout, cx));
+                .child(import_modal::render_import_modal(session, layout, cx));
         }
 
         if session.command_palette_open {
@@ -319,7 +341,12 @@ pub fn render_overlays_for_window(
                             s.toggle_command_palette(cx);
                         })),
                 )
-                .child(render_command_palette(session, layout, palette_focus, cx));
+                .child(palette_view::render_command_palette(
+                    session,
+                    layout,
+                    palette_focus,
+                    cx,
+                ));
         }
 
         if session.route_picker_open {
@@ -348,7 +375,7 @@ pub fn render_overlays_for_window(
         }
 
         // Register Lightbox/media overlays whenever Coordinator is not already mounting the same window slot.
-        if session.active_management.is_some()
+        if session.full_page_open()
             && let Some(media) =
                 crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
                     window_id,
@@ -359,8 +386,7 @@ pub fn render_overlays_for_window(
             any = true;
             layers = layers.child(media);
         }
-        if (window_id.is_some()
-            || (session.active_management.is_none() && session.main_window_id.is_some()))
+        if (window_id.is_some() || (!session.full_page_open() && session.main_window_id.is_some()))
             && let Some(media) =
                 crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
                     None,
@@ -394,7 +420,7 @@ pub fn render_overlays_for_window(
                         }
                     })),
             )
-            .child(render_context_menu(
+            .child(context_menu::render_context_menu(
                 session,
                 layout,
                 menu,
@@ -425,331 +451,6 @@ fn sync_account_popover_lifecycle(
         state.account_was_open = false;
     }
     state.account_open_gen
-}
-
-fn outcome_badge(status: Option<i32>) -> (&'static str, theme::Token, theme::Token) {
-    match status.and_then(|s| v1::RecoveryOutcomeStatus::try_from(s).ok()) {
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeResumed) => (
-            "Resumed",
-            theme::STATUS_POSITIVE,
-            AgentState::Running.color(),
-        ),
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeStillPaused) => {
-            ("Paused", theme::STATUS_WARN, AgentState::NeedsYou.color())
-        }
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeFailedRetryable) => {
-            ("Needs retry", theme::STATUS_RED, AgentState::Failed.color())
-        }
-        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeSkipped) => {
-            ("Skipped", theme::RAISED, theme::MUTED)
-        }
-        None => ("Paused", theme::STATUS_WARN, theme::RECONNECT),
-    }
-}
-
-fn render_recovery_banner(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    banner: &akort_client::RecoveryBanner,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let outcomes: Vec<&v1::RecoveryLeadOutcome> = session
-        .snapshot
-        .recovery_outcomes
-        .iter()
-        .filter(|((rid, _), _)| rid == &banner.recovery_id)
-        .map(|(_, o)| o)
-        .collect();
-    let drawer_open = session.recovery_drawer_open;
-    let banner_w = 560.0_f32.min((layout.window.w - 24.0).max(320.0));
-    let x = (layout.window.w - banner_w - 16.0).max(8.0).round();
-    let y = (layout.chrome.bottom() + 8.0).round();
-    let headline = format!(
-        "Connection restored · {} leads paused",
-        banner.unresolved_count
-    );
-
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .w(px(banner_w))
-        .rounded(px(8.0))
-        .bg(theme::WARN)
-        .border_1()
-        .border_color(theme::RECONNECT.alpha(0.5))
-        .shadow_lg()
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .h(px(40.0))
-                .px(px(12.0))
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w_0()
-                        .child(components::icon(
-                            theme::RECONNECTING.glyph,
-                            14.0,
-                            theme::RECONNECT,
-                        ))
-                        .child(
-                            components::text(theme::size::CHROME + bump, theme::INK, headline)
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .flex_none()
-                        .gap(px(6.0))
-                        .child(
-                            components::secondary_button(
-                                "recovery-toggle-drawer",
-                                if drawer_open { "Hide" } else { "Details" },
-                            )
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(
-                                |s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = !s.recovery_drawer_open;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            components::secondary_button("recovery-resume-all", "Resume all")
-                                .h(px(24.0))
-                                .border_color(theme::RECONNECT)
-                                .text_color(theme::RECONNECT)
-                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = true;
-                                    s.resume_all_recovery(cx);
-                                })),
-                        )
-                        .child(
-                            components::secondary_button("recovery-dismiss", "Dismiss")
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = false;
-                                    s.dismiss_recovery_banner(cx);
-                                })),
-                        ),
-                ),
-        );
-
-    if drawer_open {
-        let mut rows: Vec<(String, Option<i32>, String)> = outcomes
-            .iter()
-            .map(|o| (o.lead_id.clone(), o.status, o.detail.clone()))
-            .collect();
-        for ((rid, lead_id), entry) in session.snapshot.recovery_leads.iter() {
-            if rid == &banner.recovery_id
-                && entry.unresolved
-                && !rows.iter().any(|(id, _, _)| id == lead_id)
-            {
-                let status = entry.last_outcome.as_ref().and_then(|o| o.status);
-                let detail = entry
-                    .last_outcome
-                    .as_ref()
-                    .map(|o| o.detail.clone())
-                    .unwrap_or_else(|| "Paused during disconnect".to_owned());
-                rows.push((lead_id.clone(), status, detail));
-            }
-        }
-        let mut drawer = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .border_t_1()
-            .border_color(theme::RECONNECT.alpha(0.25))
-            .bg(theme::PANEL);
-        if rows.is_empty() {
-            drawer = drawer.child(components::text(
-                theme::size::CHROME_SMALL + bump,
-                theme::MUTED,
-                format!(
-                    "{} of {} paused leads awaiting resume.",
-                    banner.unresolved_count, banner.total_leads
-                ),
-            ));
-        } else {
-            for (lead_id, status, detail) in rows.into_iter().take(6) {
-                let (label, fill, color) = outcome_badge(status);
-                let name = session
-                    .agent(&lead_id)
-                    .map_or_else(|| lead_id.clone(), |a| a.title.clone());
-                drawer = drawer.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .h(px(24.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(
-                                    components::mono(
-                                        theme::size::MONO_COUNTER + bump,
-                                        color,
-                                        label,
-                                    )
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(fill),
-                                )
-                                .child(
-                                    components::text(
-                                        theme::size::CHROME_SMALL + bump,
-                                        theme::INK,
-                                        name,
-                                    )
-                                    .truncate(),
-                                ),
-                        )
-                        .child(
-                            components::text(theme::size::TRAY_LABEL + bump, theme::MUTED, detail)
-                                .truncate(),
-                        ),
-                );
-            }
-        }
-        drawer = drawer.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .pt(px(4.0))
-                .border_t_1()
-                .border_color(theme::HAIRLINE)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    format!(
-                        "batch {} · {} unresolved",
-                        banner.recovery_id, banner.unresolved_count
-                    ),
-                ))
-                .child(
-                    components::secondary_button("recovery-retry-unresolved", "Retry unresolved")
-                        .h(px(24.0))
-                        .border_color(theme::RECONNECT)
-                        .text_color(theme::RECONNECT)
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.resume_all_recovery(cx);
-                        })),
-                ),
-        );
-        card = card.child(drawer);
-    }
-
-    div()
-        .absolute()
-        .left(px(x))
-        .top(px(y))
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(card)
-        .into_any_element()
-}
-
-fn render_import_modal(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let rect = import_modal_rect(layout);
-    let header = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .h(px(40.0))
-        .px(px(14.0))
-        .bg(theme::NAV)
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon("archive", 14.0, theme::ACCENT))
-                .child(
-                    components::text(theme::size::CHROME + bump, theme::INK, "Import Wizard")
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(overlay_keycap("Esc"))
-                .child(
-                    div()
-                        .id("import-modal-close")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(26.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(theme::RAISED))
-                        .cursor_pointer()
-                        .child(components::icon("x", 14.0, theme::MUTED))
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            s.close_import_modal(cx);
-                        })),
-                ),
-        );
-
-    let surface = components::l6_surface()
-        .key_context("ImportModal")
-        .flex()
-        .flex_col()
-        .size_full()
-        .overflow_hidden()
-        .child(top_highlight_seam())
-        .child(header)
-        .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-            crate::views::import_wizard::render_import_wizard(session, layout, cx),
-        ));
-
-    placed(rect)
-        .id("import-modal-card")
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(surface)
-        .into_any_element()
 }
 
 const SCOPE_CHIPS: [(&str, &str); 6] = [
@@ -786,33 +487,63 @@ fn active_scope(query: &str) -> (Option<&'static str>, &str) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PaletteAction {
+pub enum PaletteAction {
     SelectThread(String),
     OpenAgentInline(String),
     OpenPr(String),
     OpenNeedsYou,
-    OpenRoutingRegistry,
+    /// By harness key.
+    OpenProvider(String),
+    /// By account id.
+    OpenAccount(String),
+    OpenAccounts,
+    OpenModels,
     OpenNewThread,
+    OpenNewThreadForProject(String),
+    OpenProjectSettings(String),
     OpenCreateProject,
     OpenDocs,
+    OpenSchedules,
+    NewSchedule,
+    SelectSchedule(String),
     OpenImportModal,
     OpenDesignInspector,
     OpenSettings,
+    OpenSetting(SearchTarget),
     OpenDetailsStages,
     OpenRoutePicker,
     TogglePauseTree,
+    RegenerateMissionTitle,
+    ClearContext,
 }
 
-struct PaletteEntry {
+struct PaletteProjectIcon {
     id: String,
-    icon: &'static str,
-    icon_color: theme::Token,
-    title: String,
-    status: Option<AgentState>,
-    shortcut: Option<SharedString>,
-    metric: String,
-    breadcrumb: String,
-    action: PaletteAction,
+    name: String,
+    settings: Option<v1::ProjectSettings>,
+    revision: u64,
+}
+
+pub struct PaletteEntry {
+    pub id: String,
+    pub icon: &'static str,
+    pub icon_color: theme::Token,
+    project_icon: Option<PaletteProjectIcon>,
+    pub title: String,
+    pub status: Option<AgentState>,
+    pub shortcut: Option<SharedString>,
+    pub metric: String,
+    pub breadcrumb: String,
+    pub action: PaletteAction,
+}
+
+fn active_context_thread_id(session: &DesktopSession) -> Option<String> {
+    session
+        .inline_agent
+        .as_ref()
+        .map(|t| t.thread_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| session.coordinator_thread_id())
 }
 
 fn palette_selected_index(session_id: EntityId, cx: &mut Context<DesktopSession>) -> usize {
@@ -914,12 +645,12 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
                     cx.notify();
                 }
                 TextInputEvent::Up => {
-                    let count = count_palette_entries(session);
+                    let count = palette_settings::actions(session, cx).len();
                     move_palette_selection(session_id, -1, count, cx);
                     cx.notify();
                 }
                 TextInputEvent::Down => {
-                    let count = count_palette_entries(session);
+                    let count = palette_settings::actions(session, cx).len();
                     move_palette_selection(session_id, 1, count, cx);
                     cx.notify();
                 }
@@ -932,7 +663,7 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
                     cx.notify();
                 }
                 TextInputEvent::Submit | TextInputEvent::SecondarySubmit => {
-                    let actions = collect_palette_actions(session);
+                    let actions = palette_settings::actions(session, cx);
                     if !actions.is_empty() {
                         let idx = palette_selected_index(session_id, cx).min(actions.len() - 1);
                         let action = actions[idx].clone();
@@ -972,60 +703,6 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
     }
 }
 
-fn thread_latest_timestamp(snapshot: &StoreSnapshot, mission_id: &str) -> (i64, i32, u64) {
-    let mut best = (0i64, 0i32);
-    let mut consider = |ts: (i64, i32)| {
-        if ts > best {
-            best = ts;
-        }
-    };
-
-    if let Some(mission) = snapshot.missions.get(mission_id)
-        && let Some(ts) = mission.stale_since.as_ref()
-    {
-        consider((ts.seconds, ts.nanos));
-    }
-
-    let mission_threads: std::collections::HashSet<&str> = snapshot
-        .agents
-        .iter()
-        .filter(|(agent_id, _)| snapshot.agent_mission(agent_id).as_deref() == Some(mission_id))
-        .map(|(_, a)| a.thread_id.as_str())
-        .collect();
-
-    for item in snapshot.transcript.values() {
-        if mission_threads.contains(item.thread_id.as_str())
-            && let Some(ts) = item.occurred_at.as_ref()
-        {
-            consider((ts.seconds, ts.nanos));
-        }
-    }
-
-    for event in snapshot.route_events.values() {
-        if snapshot.agent_mission(&event.agent_id).as_deref() == Some(mission_id)
-            && let Some(ts) = event.occurred_at.as_ref()
-        {
-            consider((ts.seconds, ts.nanos));
-        }
-    }
-
-    for req in snapshot.requests.values() {
-        let source = snapshot.needs_you_source(req);
-        if source.mission_id == Some(mission_id)
-            && let Some(ts) = req.created_at.as_ref()
-        {
-            consider((ts.seconds, ts.nanos));
-        }
-    }
-
-    let rev = snapshot
-        .missions
-        .get(mission_id)
-        .and_then(|m| m.r#ref.as_ref())
-        .map_or(0, |r| r.revision);
-    (best.0, best.1, rev)
-}
-
 fn request_title(req: &v1::OwnerRequest) -> String {
     match req.body.as_ref() {
         Some(v1::owner_request::Body::Decision(d)) => d.question.clone(),
@@ -1053,7 +730,7 @@ fn request_title(req: &v1::OwnerRequest) -> String {
     }
 }
 
-fn build_palette_sections(
+pub fn build_palette_sections(
     session: &DesktopSession,
 ) -> (Vec<(String, Vec<PaletteEntry>, bool)>, u64) {
     let (scope, needle) = active_scope(&session.command_palette_query);
@@ -1124,12 +801,13 @@ fn build_palette_sections(
     let mut seen_actions: Vec<PaletteAction> = Vec::new();
 
     if scope.is_none() || scope == Some("t:") {
-        let mut threads: Vec<(&String, &v1::Mission, (i64, i32, u64))> = session
+        let recency = cached_thread_recency(&session.snapshot);
+        let mut threads: Vec<(&String, &v1::Mission, Recency)> = session
             .snapshot
             .missions
             .iter()
             .filter(|(_, m)| !m.archived)
-            .map(|(id, m)| (id, m, thread_latest_timestamp(&session.snapshot, id)))
+            .map(|(id, m)| (id, m, recency.get(id).copied().unwrap_or_default()))
             .collect();
         threads.sort_by(|(a_id, a_m, a_ts), (b_id, b_m, b_ts)| {
             b_ts.cmp(a_ts)
@@ -1156,6 +834,7 @@ fn build_palette_sections(
                 id: format!("palette-thread-{id}"),
                 icon: "layers",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: thread.title.clone(),
                 status: None,
                 shortcut: None,
@@ -1192,6 +871,7 @@ fn build_palette_sections(
                 id: format!("palette-needs-{req_id}"),
                 icon: "inbox",
                 icon_color: AgentState::NeedsYou.color(),
+                project_icon: None,
                 title,
                 status: Some(AgentState::NeedsYou),
                 shortcut: None,
@@ -1238,6 +918,7 @@ fn build_palette_sections(
                 id: format!("palette-agent-{id}"),
                 icon: theme::role_icon_name(&agent.role_key),
                 icon_color: theme::BODY,
+                project_icon: None,
                 title: agent.title.clone(),
                 status: Some(state),
                 shortcut: None,
@@ -1275,6 +956,7 @@ fn build_palette_sections(
                 id: format!("palette-pr-{id}"),
                 icon: "git-pull-request",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: label,
                 status: None,
                 shortcut: None,
@@ -1303,45 +985,60 @@ fn build_palette_sections(
                 id: format!("palette-harness-{id}"),
                 icon: "cpu",
                 icon_color: theme::MUTED,
+                project_icon: None,
                 title: label,
                 status: None,
                 shortcut: None,
                 metric: format!("{pins} pins"),
-                breadcrumb: "Routing & Accounts".to_owned(),
-                action: PaletteAction::OpenRoutingRegistry,
+                breadcrumb: "Settings / Accounts".to_owned(),
+                action: PaletteAction::OpenAccount(id.clone()),
             });
         }
         sections.push(("HARNESSES".to_owned(), harness_entries, false));
     }
 
     if scope.is_none() && !needle_lower.is_empty() {
+        let mut matched_projects: Vec<(bool, String, String, u64, v1::Project)> = session
+            .all_projects()
+            .into_iter()
+            .filter_map(|project| {
+                let r = project.r#ref.as_ref()?;
+                let pid = r.id.trim().to_owned();
+                if pid.is_empty() {
+                    return None;
+                }
+                let title = if project.name.trim().is_empty() {
+                    project_display_name(&pid)
+                } else {
+                    project.name.trim().to_owned()
+                };
+                if !matches_query(&title) && !matches_query(&pid) {
+                    return None;
+                }
+                let archived = project.settings.as_ref().is_some_and(|s| s.archived);
+                Some((archived, title, pid, r.revision, project))
+            })
+            .collect();
+        matched_projects.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         let mut proj_entries = Vec::new();
-        for project in session.all_projects() {
-            let pid = project
-                .r#ref
-                .as_ref()
-                .map(|r| r.id.clone())
-                .unwrap_or_default();
-            if pid.is_empty() {
-                continue;
-            }
-            let title = if project.name.trim().is_empty() {
-                project_display_name(&pid)
-            } else {
-                project.name.trim().to_owned()
-            };
-            if !matches_query(&title) && !matches_query(&pid) {
-                continue;
-            }
+        for (archived, title, pid, revision, project) in matched_projects {
             let first_thread = session
                 .snapshot
                 .missions
                 .iter()
                 .find(|(_, m)| !m.archived && m.project_id == pid)
                 .map(|(id, _)| id.clone());
-            let action = first_thread
-                .map(PaletteAction::SelectThread)
-                .unwrap_or(PaletteAction::OpenNewThread);
+            let action = if archived {
+                PaletteAction::OpenProjectSettings(pid.clone())
+            } else {
+                first_thread
+                    .map(PaletteAction::SelectThread)
+                    .unwrap_or_else(|| PaletteAction::OpenNewThreadForProject(pid.clone()))
+            };
             if seen_actions.contains(&action) {
                 continue;
             }
@@ -1350,11 +1047,25 @@ fn build_palette_sections(
                 id: format!("palette-project-{pid}"),
                 icon: "folder",
                 icon_color: theme::ACCENT,
+                project_icon: Some(PaletteProjectIcon {
+                    id: pid.clone(),
+                    name: title.clone(),
+                    settings: project.settings.clone(),
+                    revision,
+                }),
                 title,
                 status: None,
                 shortcut: None,
-                metric: "Project".to_owned(),
-                breadcrumb: pid,
+                metric: if archived {
+                    "Archived".to_owned()
+                } else {
+                    "Project".to_owned()
+                },
+                breadcrumb: if archived {
+                    format!("{pid} · Archived")
+                } else {
+                    pid
+                },
                 action,
             });
             if proj_entries.len() >= 4 {
@@ -1363,6 +1074,44 @@ fn build_palette_sections(
         }
         if !proj_entries.is_empty() {
             sections.push(("PROJECTS".to_owned(), proj_entries, false));
+        }
+
+        let mut sched_tasks: Vec<&v1::ScheduledTask> =
+            session.snapshot.scheduled_tasks.values().collect();
+        sched_tasks.sort_by_key(|t| (!t.enabled, t.title.to_lowercase(), t.id.clone()));
+        let mut sched_entries = Vec::new();
+        for task in sched_tasks {
+            let summary = crate::views::schedules::format_trigger_summary(task.trigger.as_ref());
+            if !matches_query(&task.title)
+                && !matches_query(&task.prompt)
+                && !matches_query(&summary)
+            {
+                continue;
+            }
+            let action = PaletteAction::SelectSchedule(task.id.clone());
+            if seen_actions.contains(&action) {
+                continue;
+            }
+            seen_actions.push(action.clone());
+            let status_label = crate::views::schedules::schedule_status(task).spec().0;
+            sched_entries.push(PaletteEntry {
+                id: format!("palette-schedule-{}", task.id),
+                icon: "clock",
+                icon_color: theme::ACCENT,
+                project_icon: None,
+                title: task.title.clone(),
+                status: None,
+                shortcut: None,
+                metric: status_label.to_owned(),
+                breadcrumb: summary,
+                action,
+            });
+            if sched_entries.len() >= 4 {
+                break;
+            }
+        }
+        if !sched_entries.is_empty() {
+            sections.push(("SCHEDULES".to_owned(), sched_entries, false));
         }
     }
 
@@ -1383,6 +1132,7 @@ fn build_palette_sections(
                 id: format!("palette-doc-{idx}-{}-{}", hit.doc_id, hit.heading),
                 icon: "file-text",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title,
                 status: None,
                 shortcut: None,
@@ -1396,6 +1146,7 @@ fn build_palette_sections(
                 id: "palette-doc-open".to_owned(),
                 icon: "file-text",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Open Docs".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("D")),
@@ -1437,6 +1188,7 @@ fn build_palette_sections(
                 id: "palette-cmd-new-thread".to_owned(),
                 icon: "plus",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "New thread".to_owned(),
                 status: None,
                 shortcut: Some(chord("N")),
@@ -1450,6 +1202,7 @@ fn build_palette_sections(
                 id: "palette-cmd-new-project".to_owned(),
                 icon: "folder",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "New project".to_owned(),
                 status: None,
                 shortcut: None,
@@ -1463,6 +1216,7 @@ fn build_palette_sections(
                 id: "palette-cmd-docs".to_owned(),
                 icon: "file-text",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Docs".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("D")),
@@ -1471,11 +1225,47 @@ fn build_palette_sections(
                 action: PaletteAction::OpenDocs,
             });
         }
+        if matches_query("Open Schedules")
+            || matches_query("schedules")
+            || matches_query("cron")
+            || matches_query("timer")
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-open-schedules".to_owned(),
+                icon: "clock",
+                icon_color: theme::ACCENT,
+                project_icon: None,
+                title: "Open Schedules".to_owned(),
+                status: None,
+                shortcut: Some(shift_chord("S")),
+                metric: "Schedules".to_owned(),
+                breadcrumb: "View and manage recurring and one-shot tasks".to_owned(),
+                action: PaletteAction::OpenSchedules,
+            });
+        }
+        if matches_query("New Schedule")
+            || matches_query("create schedule")
+            || matches_query("schedule task")
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-new-schedule".to_owned(),
+                icon: "clock",
+                icon_color: theme::ACCENT,
+                project_icon: None,
+                title: "New Schedule".to_owned(),
+                status: None,
+                shortcut: None,
+                metric: "Schedules".to_owned(),
+                breadcrumb: "Create a recurring or one-shot scheduled task".to_owned(),
+                action: PaletteAction::NewSchedule,
+            });
+        }
         if matches_query("Import existing work") || matches_query("import wizard") {
             cmd_entries.push(PaletteEntry {
                 id: "palette-cmd-import".to_owned(),
                 icon: "archive",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Import existing work".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("I")),
@@ -1489,6 +1279,7 @@ fn build_palette_sections(
                 id: "palette-cmd-design-inspector".to_owned(),
                 icon: "drafting-compass",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Design Inspector".to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("E")),
@@ -1502,6 +1293,7 @@ fn build_palette_sections(
                 id: "palette-cmd-switch-model".to_owned(),
                 icon: "arrow-left-right",
                 icon_color: theme::ACCENT,
+                project_icon: None,
                 title: "Switch model / hand off".to_owned(),
                 status: None,
                 shortcut: Some(chord("M")),
@@ -1516,12 +1308,47 @@ fn build_palette_sections(
                 id: "palette-cmd-pause-tree".to_owned(),
                 icon: if session.is_paused() { "play" } else { "pause" },
                 icon_color: theme::MUTED,
+                project_icon: None,
                 title: pause_label.to_owned(),
                 status: None,
                 shortcut: Some(shift_chord("P")),
                 metric: "Thread".to_owned(),
                 breadcrumb: thread_breadcrumb.clone(),
                 action: PaletteAction::TogglePauseTree,
+            });
+        }
+        if session.active_mission().is_some()
+            && (matches_query("Regenerate title") || matches_query("auto title"))
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-regenerate-title".to_owned(),
+                icon: "rotate-cw",
+                icon_color: theme::ACCENT,
+                project_icon: None,
+                title: "Regenerate title".to_owned(),
+                status: None,
+                shortcut: None,
+                metric: "Thread".to_owned(),
+                breadcrumb: format!("{thread_breadcrumb} · Auto-generate title"),
+                action: PaletteAction::RegenerateMissionTitle,
+            });
+        }
+        if active_context_thread_id(session).is_some()
+            && (matches_query("Clear context")
+                || matches_query("/clear")
+                || matches_query("fresh session"))
+        {
+            cmd_entries.push(PaletteEntry {
+                id: "palette-cmd-clear-context".to_owned(),
+                icon: "rotate-ccw",
+                icon_color: theme::MUTED,
+                project_icon: None,
+                title: "Clear context".to_owned(),
+                status: None,
+                shortcut: None,
+                metric: "Thread".to_owned(),
+                breadcrumb: akort_proto::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
+                action: PaletteAction::ClearContext,
             });
         }
         if !cmd_entries.is_empty() || scope == Some(">") {
@@ -1584,7 +1411,12 @@ fn palette_entry_from_search_hit(
             "cpu",
             theme::MUTED,
             "Route",
-            PaletteAction::OpenRoutingRegistry,
+            match kind {
+                v1::SearchKind::Harness => PaletteAction::OpenProvider(ref_id.clone()),
+                v1::SearchKind::Account => PaletteAction::OpenAccount(ref_id.clone()),
+                v1::SearchKind::Model => PaletteAction::OpenModels,
+                _ => PaletteAction::OpenAccounts,
+            },
         ),
         v1::SearchKind::Command => {
             let action = match ref_id.as_str() {
@@ -1614,6 +1446,7 @@ fn palette_entry_from_search_hit(
         id: format!("palette-search-{}-{ref_id}", kind as i32),
         icon,
         icon_color,
+        project_icon: None,
         title,
         status: state,
         shortcut: hit.shortcut_key.clone().map(SharedString::from),
@@ -1623,20 +1456,7 @@ fn palette_entry_from_search_hit(
     })
 }
 
-fn collect_palette_actions(session: &DesktopSession) -> Vec<PaletteAction> {
-    let (sections, _) = build_palette_sections(session);
-    sections
-        .into_iter()
-        .flat_map(|(_, items, _)| items.into_iter().map(|entry| entry.action))
-        .collect()
-}
-
-fn count_palette_entries(session: &DesktopSession) -> usize {
-    let (sections, _) = build_palette_sections(session);
-    sections.iter().map(|(_, items, _)| items.len()).sum()
-}
-
-fn activate_palette_action(
+pub fn activate_palette_action(
     session: &mut DesktopSession,
     action: PaletteAction,
     cx: &mut Context<DesktopSession>,
@@ -1666,33 +1486,56 @@ fn activate_palette_action(
                 session.open_agent_inline(target, cx);
             } else {
                 session.selected_agent_id = Some(agent_id);
-                session.active_management = None;
-                session.active_tab = PanelTab::Tree;
-                cx.notify();
+                session.set_tab(PanelTab::Tree, cx);
             }
         }
         PaletteAction::OpenPr(pr_id) => {
             if !pr_id.is_empty() {
                 session.selected_pr_id = pr_id;
             }
-            session.active_management = None;
-            session.active_tab = PanelTab::Prs;
-            cx.notify();
+            session.set_tab(PanelTab::Prs, cx);
         }
         PaletteAction::OpenNeedsYou => {
             session.set_tab(PanelTab::NeedsYou, cx);
         }
-        PaletteAction::OpenRoutingRegistry => {
-            session.open_management(Some(ManagementView::Routing(RoutingTab::Registry)), cx);
+        PaletteAction::OpenProvider(harness_key) => {
+            session.open_settings(SettingsPage::Provider(harness_key), cx);
         }
+        PaletteAction::OpenAccount(id) => match session.snapshot.accounts.get(&id) {
+            Some(account) => {
+                let provider = SettingsPage::Provider(account.harness_key.clone());
+                session.open_settings_at(provider, SettingsAnchor::Account(id), cx);
+            }
+            None => {
+                tracing::warn!(account = %id, "a found account is not in this workspace");
+                session.open_settings(SettingsPage::Accounts, cx);
+            }
+        },
+        PaletteAction::OpenAccounts => session.open_settings(SettingsPage::Accounts, cx),
+        PaletteAction::OpenModels => session.open_settings(SettingsPage::Models, cx),
         PaletteAction::OpenNewThread => {
             session.open_new_thread_popover(cx);
+        }
+        PaletteAction::OpenNewThreadForProject(project_id) => {
+            session.open_new_thread_popover_for(Some(project_id), cx);
+        }
+        PaletteAction::OpenProjectSettings(project_id) => {
+            session.open_project_settings(project_id, cx);
         }
         PaletteAction::OpenCreateProject => {
             crate::views::onboarding::open_create_project_flow(session, cx);
         }
         PaletteAction::OpenDocs => {
             session.open_management(Some(ManagementView::Docs), cx);
+        }
+        PaletteAction::OpenSchedules => {
+            session.open_schedules(cx);
+        }
+        PaletteAction::NewSchedule => {
+            session.open_new_schedule_form(cx);
+        }
+        PaletteAction::SelectSchedule(task_id) => {
+            session.select_schedule(task_id, cx);
         }
         PaletteAction::OpenImportModal => {
             session.open_import_modal(cx);
@@ -1701,9 +1544,9 @@ fn activate_palette_action(
             crate::views::details::open_design_inspector(session, None, cx);
         }
         PaletteAction::OpenSettings => {
-            session.open_management(None, cx);
-            session.set_settings_open(true, cx);
+            session.reopen_settings(cx);
         }
+        PaletteAction::OpenSetting(target) => settings::search::activate(session, target, cx),
         PaletteAction::OpenDetailsStages => {
             session.active_details = DetailsSubView::Stages;
             session.set_tab(PanelTab::Details, cx);
@@ -1714,323 +1557,18 @@ fn activate_palette_action(
         PaletteAction::TogglePauseTree => {
             session.pause_or_resume_tree(cx);
         }
-    }
-}
-
-fn render_command_palette(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    palette_focus: Option<&FocusHandle>,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let rect = palette_rect(layout);
-    let session_id = cx.entity_id();
-    let input = palette_input(cx);
-    let input_focus = input.focus_handle(cx);
-    let (scope, _) = active_scope(&session.command_palette_query);
-
-    let (sections, running_count) = build_palette_sections(session);
-    let key_actions: Vec<PaletteAction> = sections
-        .iter()
-        .flat_map(|(_, items, _)| items.iter().map(|entry| entry.action.clone()))
-        .collect();
-    let visible_count = key_actions.len();
-    let selected_idx = if visible_count == 0 {
-        0
-    } else {
-        palette_selected_index(session_id, cx).min(visible_count - 1)
-    };
-    set_palette_selected_index(session_id, selected_idx, cx);
-
-    let focus_for_click = input_focus.clone();
-    let search_bar = div()
-        .id("palette-search-input")
-        .w_full()
-        .flex_none()
-        .h(px(40.0))
-        .px(px(10.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_2()
-        .border_color(theme::FOCUS)
-        .cursor_text()
-        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-            window.focus(&focus_for_click, cx);
-            cx.notify();
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .flex_1()
-                .min_w_0()
-                .child(components::icon("search", 14.0, theme::MUTED))
-                .child(div().flex_1().min_w_0().child(input.clone())),
-        )
-        .child(
-            overlay_keycap("Esc")
-                .id("palette-esc")
-                .cursor_pointer()
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    set_palette_selected_index(session_id, 0, cx);
-                    s.toggle_command_palette(cx);
-                })),
-        );
-
-    let chips_row = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .pt(px(8.0))
-        .pb(px(6.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .children(SCOPE_CHIPS.into_iter().map(|(prefix, label)| {
-                    let selected = scope == Some(prefix);
-                    let chip_input = input.clone();
-                    components::pill_chip(label, selected)
-                        .id(SharedString::from(format!("palette-scope-{prefix}")))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            if active_scope(&s.command_palette_query).0 == Some(prefix) {
-                                s.command_palette_query.clear();
-                            } else {
-                                s.command_palette_query = format!("{prefix} ");
-                            }
-                            let next = s.command_palette_query.clone();
-                            chip_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                            set_palette_selected_index(session_id, 0, cx);
-                            s.schedule_palette_search(cx);
-                            cx.notify();
-                        }))
-                })),
-        )
-        .child(components::text(
-            theme::size::TRAY_LABEL + bump,
-            theme::TERTIARY,
-            "Tab cycles scope",
-        ));
-
-    let mut list = div()
-        .id("palette-results-scroll")
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .py(px(4.0))
-        .overflow_y_scroll();
-
-    let mut flat_idx = 0usize;
-    for (section_idx, (label, entries, show_all_agents)) in sections.into_iter().enumerate() {
-        let mut header = components::section_label(label).px(px(8.0)).pb(px(4.0));
-        header = if section_idx == 0 {
-            header.pt(px(4.0))
-        } else {
-            header.pt(px(6.0))
-        };
-        list = list.child(header);
-        for entry in entries {
-            let is_active = flat_idx == selected_idx;
-            flat_idx += 1;
-            let action = entry.action;
-            list = list.child(
-                palette_row(
-                    entry.id,
-                    entry.icon,
-                    entry.icon_color,
-                    entry.title,
-                    entry.status,
-                    entry.shortcut,
-                    entry.metric,
-                    entry.breadcrumb,
-                    is_active,
-                    bump,
-                )
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    activate_palette_action(s, action.clone(), cx);
-                })),
-            );
+        PaletteAction::RegenerateMissionTitle => {
+            if !session.active_mission_id.is_empty() {
+                let mission_id = session.active_mission_id.clone();
+                session.regenerate_mission_title(mission_id, cx);
+            }
         }
-        if show_all_agents {
-            list = list.child(
-                div()
-                    .id("palette-show-all-agents")
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::HIGHLIGHT))
-                    .child(components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        theme::ACCENT,
-                        format!("Show all {running_count} agents"),
-                    ))
-                    .child(components::icon("arrow-right", 12.0, theme::ACCENT))
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.active_management = None;
-                        s.active_tab = PanelTab::Tree;
-                        s.command_palette_open = false;
-                        s.command_palette_query.clear();
-                        set_palette_selected_index(session_id, 0, cx);
-                        cx.notify();
-                    })),
-            );
+        PaletteAction::ClearContext => {
+            if let Some(thread_id) = active_context_thread_id(session) {
+                session.clear_context_for_thread(thread_id, cx);
+            }
         }
     }
-
-    let footer = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .h(px(34.0))
-        .px(px(12.0))
-        .bg(theme::PALETTE)
-        .border_t_1()
-        .border_color(theme::HAIRLINE)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(footer_hint("↑↓", "Navigate", bump))
-                .child(footer_hint("↵", "Open", bump))
-                .child(footer_hint("Tab", "Scope", bump))
-                .child(footer_hint("Esc", "Close", bump)),
-        )
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            if session.palette_search_loading {
-                format!("Searching… · {visible_count} shown")
-            } else {
-                format!("{visible_count} shown")
-            },
-        ));
-
-    let mut surface = components::l6_surface()
-        .key_context("PaletteSearch")
-        .flex()
-        .flex_col()
-        .size_full()
-        .overflow_hidden();
-    if let Some(focus) = palette_focus {
-        surface = surface.track_focus(focus);
-    }
-    let key_input = input.clone();
-    // Handle keys on the outer palette focus handle too so RootView's palette_focus works seamlessly before clicking TextInput.
-    surface = surface
-        .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-            if key_input.read(cx).is_focused(window) {
-                return;
-            }
-            let ks = &event.keystroke;
-            if ks.key == "escape" || ks.modifiers.control || ks.modifiers.platform {
-                return;
-            }
-            match ks.key.as_str() {
-                "up" => {
-                    move_palette_selection(session_id, -1, key_actions.len(), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "down" => {
-                    move_palette_selection(session_id, 1, key_actions.len(), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "enter" => {
-                    if !key_actions.is_empty() {
-                        let idx = palette_selected_index(session_id, cx).min(key_actions.len() - 1);
-                        let action = key_actions[idx].clone();
-                        activate_palette_action(s, action, cx);
-                    }
-                    cx.stop_propagation();
-                }
-                "backspace" => {
-                    s.command_palette_query.pop();
-                    let next = s.command_palette_query.clone();
-                    key_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                    set_palette_selected_index(session_id, 0, cx);
-                    s.schedule_palette_search(cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "tab" => {
-                    cycle_palette_scope(&mut s.command_palette_query, ks.modifiers.shift);
-                    let next = s.command_palette_query.clone();
-                    key_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                    set_palette_selected_index(session_id, 0, cx);
-                    s.schedule_palette_search(cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                _ => {
-                    if !ks.modifiers.alt
-                        && let Some(ch) = ks.key_char.as_deref()
-                        && !ch.is_empty()
-                        && !ch.chars().any(char::is_control)
-                    {
-                        s.command_palette_query.push_str(ch);
-                        let next = s.command_palette_query.clone();
-                        key_input.update(cx, |i, cx| i.sync_external(&next, cx));
-                        set_palette_selected_index(session_id, 0, cx);
-                        s.schedule_palette_search(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }
-            }
-        }))
-        .child(top_highlight_seam())
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .px(px(10.0))
-                .pt(px(10.0))
-                .overflow_hidden()
-                .child(search_bar)
-                .child(chips_row)
-                .child(components::hairline_h())
-                .child(list),
-        )
-        .child(footer);
-
-    // Keep occlusion on the outer positioned wrapper so `surface`'s `track_focus` mouse-down still runs first.
-    placed(rect)
-        .id("command-palette-card")
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(surface)
-        .into_any_element()
 }
 
 fn capitalize_role(role: &str) -> String {
@@ -2039,418 +1577,6 @@ fn capitalize_role(role: &str) -> String {
         Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
         None => "Agent".to_owned(),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn palette_row(
-    id: impl Into<gpui::ElementId>,
-    icon_name: &'static str,
-    icon_color: theme::Token,
-    title: impl Into<SharedString>,
-    status: Option<AgentState>,
-    shortcut: Option<SharedString>,
-    metric: impl Into<SharedString>,
-    breadcrumb: impl Into<SharedString>,
-    active: bool,
-    bump: f32,
-) -> gpui::Stateful<Div> {
-    let right = if let Some(key) = shortcut {
-        overlay_keycap(key).into_any_element()
-    } else if let Some(state) = status {
-        components::status_badge(state).into_any_element()
-    } else {
-        components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, metric)
-            .flex_none()
-            .into_any_element()
-    };
-    let mut row = div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .h(px(42.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::HIGHLIGHT))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.0))
-                        .rounded(px(6.0))
-                        .bg(theme::TILE)
-                        .border_1()
-                        .border_color(theme::CARD_EDGE)
-                        .child(components::icon(icon_name, 14.0, icon_color)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .flex_1()
-                        .child(components::title(theme::size::NODE_TITLE + bump, title).truncate())
-                        .child(
-                            components::metadata(theme::size::TRAY_LABEL + bump, breadcrumb)
-                                .truncate(),
-                        ),
-                ),
-        )
-        .child(right);
-    if active {
-        row = row.bg(theme::HIGHLIGHT);
-    }
-    row
-}
-
-pub(super) fn footer_hint(key: &'static str, label: &'static str, bump: f32) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(overlay_keycap(key))
-        .child(components::text(
-            theme::size::TRAY_LABEL + bump,
-            theme::MUTED,
-            label,
-        ))
-}
-
-fn step_context_menu_index(current: usize, delta: isize, len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let clamped = current.min(len - 1);
-    if delta < 0 {
-        if clamped == 0 { len - 1 } else { clamped - 1 }
-    } else {
-        (clamped + 1) % len
-    }
-}
-
-/// Handles Up/Down/Enter for an open main-window context menu; returns `false` for all other keys.
-pub fn handle_context_menu_key(
-    session: &mut DesktopSession,
-    event: &KeyDownEvent,
-    window: &mut Window,
-    cx: &mut Context<DesktopSession>,
-) -> bool {
-    handle_context_menu_key_for_window(session, event, true, window, cx)
-}
-
-/// Handles Up/Down/Enter only when the open context menu belongs to `window`.
-pub fn handle_context_menu_key_for_window(
-    session: &mut DesktopSession,
-    event: &KeyDownEvent,
-    is_main_window: bool,
-    window: &mut Window,
-    cx: &mut Context<DesktopSession>,
-) -> bool {
-    if !session
-        .context_menu
-        .as_ref()
-        .is_some_and(|m| m.matches_window(window.window_handle().window_id(), is_main_window))
-    {
-        return false;
-    }
-    let ks = &event.keystroke;
-    if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
-        return false;
-    }
-    let count = AgentAction::ALL.len();
-    match ks.key.as_str() {
-        "up" => {
-            if let Some(menu) = &mut session.context_menu {
-                menu.selected_index = step_context_menu_index(menu.selected_index, -1, count);
-            }
-            cx.notify();
-            true
-        }
-        "down" => {
-            if let Some(menu) = &mut session.context_menu {
-                menu.selected_index = step_context_menu_index(menu.selected_index, 1, count);
-            }
-            cx.notify();
-            true
-        }
-        "enter" => {
-            let Some(menu) = session.context_menu.take() else {
-                return false;
-            };
-            let selected = menu.selected_index.min(count - 1);
-            let action = AgentAction::ALL[selected];
-            let target = menu
-                .target
-                .or_else(|| session.resolve_agent_target(&menu.agent_id));
-            if let Some(target) = target {
-                session.dispatch_agent_action(target, action, window, cx);
-            } else {
-                cx.notify();
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ContextMenuItemSpec {
-    action: AgentAction,
-    id: &'static str,
-    icon: &'static str,
-    label: &'static str,
-    shortcut: Option<&'static str>,
-    destructive: bool,
-}
-
-fn context_menu_specs(
-    is_pinned: bool,
-    can_pin: bool,
-    stop_kind: OperationalStopKind,
-    watcher_paused: bool,
-    selected_index: usize,
-) -> Vec<ContextMenuItemSpec> {
-    let selected = selected_index.min(AgentAction::ALL.len() - 1);
-    AgentAction::ALL
-        .into_iter()
-        .enumerate()
-        .map(|(idx, action)| {
-            let (id, icon, label, destructive) = match action {
-                AgentAction::OpenInline => {
-                    ("ctx-open-inline", "message-square", action.label(), false)
-                }
-                AgentAction::PopOutWindow => {
-                    ("ctx-pop-out", "external-link", action.label(), false)
-                }
-                AgentAction::PinToGrid => (
-                    "ctx-pin-grid",
-                    "pin",
-                    if is_pinned {
-                        "Unpin from Grid"
-                    } else {
-                        action.label()
-                    },
-                    false,
-                ),
-                AgentAction::SteerNow => ("ctx-steer-now", "zap", action.label(), false),
-                AgentAction::SwitchModel => (
-                    "ctx-switch-model",
-                    "arrow-left-right",
-                    action.label(),
-                    false,
-                ),
-                AgentAction::FocusSubtree => ("ctx-focus-subtree", "focus", action.label(), false),
-                AgentAction::ViewDetailsAndLogs => ("ctx-view-logs", "logs", action.label(), false),
-                AgentAction::CopyThreadLink => ("ctx-copy-link", "link", action.label(), false),
-                AgentAction::RestartFresh => ("ctx-restart", "rotate-ccw", action.label(), true),
-                AgentAction::StopAgentOrSubtree => {
-                    let (icon, label, destructive) = match stop_kind {
-                        OperationalStopKind::Watcher if watcher_paused => {
-                            ("play", "Resume watcher", false)
-                        }
-                        OperationalStopKind::Watcher => ("pause", "Pause watcher", true),
-                        OperationalStopKind::Subtree => ("square", "Stop subtree", true),
-                        OperationalStopKind::SingleAgent => ("square", "Stop agent", true),
-                    };
-                    ("ctx-stop-agent", icon, label, destructive)
-                }
-            };
-            let shortcut = if action == AgentAction::PinToGrid && !is_pinned && !can_pin {
-                Some("4/4")
-            } else if idx == selected {
-                Some("↵")
-            } else {
-                None
-            };
-            ContextMenuItemSpec {
-                action,
-                id,
-                icon,
-                label,
-                shortcut,
-                destructive,
-            }
-        })
-        .collect()
-}
-
-fn menu_item(spec: &ContextMenuItemSpec, focused: bool, bump: f32) -> gpui::Stateful<Div> {
-    let text_color = if spec.destructive {
-        theme::DANGER
-    } else if focused {
-        theme::INK
-    } else {
-        theme::BODY
-    };
-    let icon_color = if spec.destructive {
-        theme::DANGER
-    } else if focused {
-        theme::INK
-    } else {
-        theme::MUTED
-    };
-    let hover_bg = if spec.destructive {
-        theme::STATUS_RED.alpha(0.65)
-    } else {
-        theme::HIGHLIGHT.hsla()
-    };
-    let mut row = div()
-        .id(spec.id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(px(28.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(components::icon(spec.icon, 14.0, icon_color))
-                .child(
-                    components::text(theme::size::NODE_TITLE + bump, text_color, spec.label)
-                        .font_weight(FontWeight::MEDIUM),
-                ),
-        );
-    if focused {
-        row = row.bg(if spec.destructive {
-            theme::STATUS_RED.alpha(0.65)
-        } else {
-            theme::RAISED.hsla()
-        });
-    }
-    if let Some(key) = spec.shortcut {
-        row = row.child(
-            components::mono(
-                theme::size::MONO_COUNTER + bump,
-                if spec.destructive {
-                    theme::DANGER
-                } else {
-                    theme::MUTED
-                },
-                key,
-            )
-            .font_weight(FontWeight::MEDIUM),
-        );
-    }
-    row
-}
-
-fn menu_divider() -> Div {
-    div().py(px(4.0)).child(
-        div()
-            .w_full()
-            .h(px(1.0))
-            .flex_none()
-            .bg(theme::hairline_rgba()),
-    )
-}
-
-fn render_context_menu(
-    session: &DesktopSession,
-    layout: &LayoutRects,
-    menu: &crate::session::ContextMenuState,
-    window_id: Option<WindowId>,
-    is_main_window: bool,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let bump = layout.type_bump;
-    let rect = menu_rect(layout, menu.position, MENU_H);
-    let target_agent_id = menu
-        .target
-        .as_ref()
-        .map_or(menu.agent_id.as_str(), |t| t.agent_id.as_str());
-    let is_pinned = session.is_pinned_to_grid(target_agent_id);
-    let can_pin = session.can_pin_to_grid();
-    let stop_kind = operational_stop_kind(session.agent(target_agent_id));
-    let watcher_paused = session.is_watcher_agent_paused(target_agent_id);
-    let selected_index = menu.selected_index.min(AgentAction::ALL.len() - 1);
-    let specs = context_menu_specs(
-        is_pinned,
-        can_pin,
-        stop_kind,
-        watcher_paused,
-        selected_index,
-    );
-
-    let mut content = div().flex().flex_col().p(px(6.0));
-    let mut emitted_destructive_divider = false;
-
-    for (idx, spec) in specs.iter().enumerate() {
-        if spec.action.is_destructive() && !emitted_destructive_divider {
-            emitted_destructive_divider = true;
-            content = content.child(menu_divider());
-        }
-        let action = spec.action;
-        let menu_target = menu.target.clone();
-        let agent_id = menu.agent_id.clone();
-        content = content.child(
-            menu_item(spec, idx == selected_index, bump)
-                .on_hover(cx.listener(move |s, is_hovered: &bool, _, cx| {
-                    if *is_hovered
-                        && let Some(menu) = &mut s.context_menu
-                        && context_menu_visible_in_window(menu, window_id, is_main_window)
-                        && menu.selected_index != idx
-                    {
-                        menu.selected_index = idx;
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    let target = menu_target
-                        .clone()
-                        .or_else(|| s.resolve_agent_target(&agent_id));
-                    if s.context_menu.as_ref().is_some_and(|m| {
-                        context_menu_visible_in_window(m, window_id, is_main_window)
-                    }) {
-                        s.context_menu = None;
-                    }
-                    if let Some(target) = target {
-                        s.dispatch_agent_action(target, action, window, cx);
-                    } else {
-                        cx.notify();
-                    }
-                })),
-        );
-    }
-
-    placed(rect)
-        .id("context-menu-card")
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(
-            components::l5_surface()
-                .rounded(px(8.0))
-                .flex()
-                .flex_col()
-                .size_full()
-                .overflow_hidden()
-                .child(top_highlight_seam())
-                .child(content),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -2463,16 +1589,19 @@ mod tests {
     };
     use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
     use gpui::{
-        AppContext as _, AssetSource, Keystroke, Modifiers, TestAppContext, VisualContext as _,
-        point, size,
+        AppContext as _, AssetSource, KeyDownEvent, Keystroke, Modifiers, TestAppContext,
+        VisualContext as _, point, size,
     };
 
+    use super::context_menu::{context_menu_specs, step_context_menu_index};
+    use super::recovery_banner::outcome_badge;
     use super::*;
     use crate::RootView;
     use crate::layout::compute_layout;
     use crate::perf::layout_tree;
     use crate::session::{
-        HandoffContextMode, HandoffTiming, ToastUndoAction, bootstrap_store, is_watcher_paused,
+        AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ThreadLaunch,
+        ToastUndoAction, bootstrap_store, is_watcher_paused, operational_stop_kind,
     };
     use crate::views::shortcuts::register_keybindings;
     use crate::views::tree::{TreeViewState, build_topology, effective_camera, metrics_for_layout};
@@ -3235,8 +2364,8 @@ mod tests {
                 s.snapshot
                     .missions
                     .values()
-                    .any(|m| m.title == "Untitled thread"),
-                "empty thread creation must title mission Untitled thread"
+                    .any(|m| m.title == "New thread"),
+                "an empty prompt must create a thread with the placeholder title"
             );
         });
 
@@ -3260,7 +2389,8 @@ mod tests {
                 "Keep this prompt on failure".to_owned(),
                 None,
                 cx,
-                move |accepted, cx| {
+                move |launch, cx| {
+                    let accepted = launch == ThreadLaunch::Accepted;
                     if accepted {
                         input_for_cb.update(cx, |i, cx| i.sync_external("", cx));
                     }
@@ -3351,8 +2481,8 @@ mod tests {
 
         let laptop = compute_layout(1440.0, 900.0, false, false);
         let clamped = route_picker::clamped_route_picker_rect(&laptop);
-        assert_eq!(clamped.x, 224.0);
-        assert_eq!(clamped.w, 484.0);
+        assert_eq!(clamped.x, 244.0);
+        assert_eq!(clamped.w, 464.0);
         assert!(
             clamped.right() <= laptop.panel.x,
             "clamped route picker ({}) must not overlap right panel ({})",
@@ -3481,18 +2611,8 @@ mod tests {
 
     #[gpui::test]
     fn account_popover_renders_and_dismisses_on_outside_click(cx: &mut TestAppContext) {
-        assert_eq!(
-            account_popover::display_server_host("https://sync.akort.dev/"),
-            "sync.akort.dev"
-        );
-        assert_eq!(
-            account_popover::display_server_host("   "),
-            "Not configured"
-        );
-
         let (session, mut vcx) = open_test_session(cx);
         session.update(&mut vcx, |s, cx| {
-            s.coordination_account.sync_error = Some("Relay unreachable".to_owned());
             s.toggle_account_popover(cx);
         });
         vcx.run_until_parked();
@@ -3504,15 +2624,13 @@ mod tests {
 
         session.update(&mut vcx, |s, cx| {
             s.toggle_account_popover(cx);
-            account_popover::open_remote_account_settings(s, cx);
+            s.open_settings(SettingsPage::Machines, cx);
         });
         vcx.run_until_parked();
         session.read_with(&vcx, |s, _| {
             assert!(!s.account_popover_open);
             assert!(s.settings_open);
-            assert_eq!(s.settings_tab, crate::session::SettingsTab::Remote);
-            assert!(!s.coordination_account.signed_in);
-            assert_eq!(s.coordination_account.user_email, None);
+            assert_eq!(s.settings_page, SettingsPage::Machines);
         });
     }
 

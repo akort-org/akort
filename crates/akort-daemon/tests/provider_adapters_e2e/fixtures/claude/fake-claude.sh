@@ -110,7 +110,8 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >>"$store/$session"
   printf 'user %s\n' "$line" >>"$log"
   n=$(wc -l <"$store/$session" | tr -d ' ')
-  text=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+  # Keeps the JSON escapes, so quoted prompts still echo as valid JSON.
+  text=$(printf '%s' "$line" | sed -nE 's/.*"text":"(([^"\\]|\\.)*)".*/\1/p')
   printf '{"type":"system","subtype":"init","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
   if [ "$text" = MULTI ]; then
     multi

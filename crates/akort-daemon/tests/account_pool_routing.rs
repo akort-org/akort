@@ -98,6 +98,7 @@ async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Rece
             v1::AddAccountSourceRequest {
                 meta: wire_meta(),
                 source: Some(source),
+                import_source_path: None,
             },
         )
         .await
@@ -1276,6 +1277,7 @@ mod local_login {
                     provider_key: "claude".into(),
                     login_profile: None,
                     callback_uri: None,
+                    account_name: None,
                 },
             )
             .await
@@ -1501,6 +1503,7 @@ exit 0
             provider_key: "claude".into(),
             login_profile: None,
             callback_uri: None,
+            account_name: None,
         };
         let first = daemon
             .submit(&owner(), request.clone())
