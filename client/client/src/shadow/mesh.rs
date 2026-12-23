@@ -1071,8 +1071,8 @@ mod tests {
 
     use super::*;
     use crate::client::{AkortClient, RouteHop, RouteKind};
-    use crate::identity::sign_forwarded_fields;
     use crate::shadow::ShadowBackend;
+    use crate::test_support::sign_forwarded_fields;
 
     fn backend() -> ShadowBackend {
         ShadowBackend::atlas().0

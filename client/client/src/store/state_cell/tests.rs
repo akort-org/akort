@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::client::idle::IdleClient;
 use crate::outbox::DeviceScope;
 use crate::store::{AkortStore, Inner};
 use crate::sync::{Collection, InterestPhase, InterestSpec};
@@ -38,7 +39,7 @@ fn shadow_store() -> AkortStore {
         principal_id: "owner".into(),
         device_id: "dev".into(),
     };
-    AkortStore::new(Arc::new(crate::shadow::ShadowBackend::atlas().0), scope)
+    AkortStore::new(Arc::new(IdleClient), scope)
 }
 
 fn spec(interest_id: &str) -> InterestSpec {

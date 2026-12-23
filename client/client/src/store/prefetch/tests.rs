@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::TailRead;
+use crate::client::idle::IdleClient;
 use crate::outbox::DeviceScope;
 use crate::store::{AkortStore, ConnectionState};
 use crate::v1;
@@ -19,7 +20,7 @@ fn new_store() -> AkortStore {
         principal_id: "owner".into(),
         device_id: "dev".into(),
     };
-    AkortStore::new(Arc::new(crate::shadow::ShadowBackend::atlas().0), scope)
+    AkortStore::new(Arc::new(IdleClient), scope)
 }
 
 fn live_store() -> AkortStore {

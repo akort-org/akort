@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
+use crate::client::idle::IdleClient;
 use crate::outbox::{DeviceScope, MemoryDeviceStorage};
 use crate::store::AkortStore;
 
 fn store_on(storage: &MemoryDeviceStorage) -> AkortStore {
-    let (client, _) = crate::shadow::ShadowBackend::atlas();
     let scope = DeviceScope {
         environment_id: "env-local".into(),
         principal_id: "owner".into(),
         device_id: "dev".into(),
     };
-    AkortStore::with_storage(Arc::new(client), scope, Arc::new(storage.clone()))
+    AkortStore::with_storage(Arc::new(IdleClient), scope, Arc::new(storage.clone()))
 }
 
 #[tokio::test]

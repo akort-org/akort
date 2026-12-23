@@ -3669,9 +3669,9 @@ mod tests {
 
         use super::*;
         use crate::client::{RouteHop, RouteKind};
-        use crate::mesh::{ChannelBinding, DeviceKeys};
-        use crate::sync::test_support::verify_proof;
+        use crate::identity::{ChannelBinding, DeviceKeys};
         use crate::sync::{Collection, InterestSpec, InterestTable};
+        use crate::test_support::verify_proof;
 
         fn interest(id: &str, env: &str) -> InterestSpec {
             InterestSpec {

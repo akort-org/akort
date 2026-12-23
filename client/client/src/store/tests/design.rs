@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 
 use super::helpers::{model_request, reference, seed};
 use crate::client::Rpc;
+use crate::client::idle::IdleClient;
 use crate::command::Command;
 use crate::outbox::{DeviceScope, DeviceStorage, LocalBatch, MemoryDeviceStorage, PendingIntent};
 use crate::store::{AkortStore, MAX_DESIGN_ARTIFACT_ROW_BYTES, StoreSnapshot};
@@ -122,10 +123,9 @@ impl DeviceStorage for CapturingStorage {
 
 #[tokio::test]
 async fn f709_design_decisions_guard_the_reviewed_structural_revision() {
-    let (client, _) = crate::shadow::ShadowBackend::atlas();
     let storage = Arc::new(CapturingStorage::default());
     let store = AkortStore::with_storage(
-        Arc::new(client),
+        Arc::new(IdleClient),
         DeviceScope {
             environment_id: "env-local".into(),
             principal_id: "owner".into(),

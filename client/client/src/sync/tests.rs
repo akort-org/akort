@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use akort_mesh::canon::{self, DestinationBinding};
 
-use super::test_support::verify_proof;
 use super::*;
 use crate::identity::{
     ChannelBinding, DeviceKeys, DeviceSigner, subscribe_request_digest, subscribe_scope_digest,
 };
+use crate::test_support::verify_proof;
 
 const NOW: u64 = 5_000_000;
 

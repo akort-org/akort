@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use crate::client::idle::IdleClient;
 use crate::outbox::DeviceScope;
 use crate::store::cursor_flush::CursorLedger;
 use crate::store::listing::ShortLists;
@@ -152,9 +153,8 @@ pub(super) fn test_state() -> State {
 }
 
 pub(super) fn shadow_store() -> AkortStore {
-    let (client, _) = crate::shadow::ShadowBackend::atlas();
     AkortStore::new(
-        Arc::new(client),
+        Arc::new(IdleClient),
         DeviceScope {
             environment_id: "env-local".into(),
             principal_id: "owner".into(),

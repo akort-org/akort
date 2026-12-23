@@ -17,6 +17,14 @@ pub mod shadow;
 pub mod staging;
 mod store;
 mod sync;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only the SDK's own tests call it")
+)]
+mod test_support;
+#[cfg(test)]
+mod tests;
 pub mod transcripts;
 mod transport;
 

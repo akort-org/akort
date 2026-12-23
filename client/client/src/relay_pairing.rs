@@ -30,7 +30,7 @@ pub(crate) fn pairing_status(status: tonic::Status) -> ClientError {
     ClientError::Pairing(failure)
 }
 
-pub(crate) fn refused(code: ErrorCode) -> ClientError {
+fn refused(code: ErrorCode) -> ClientError {
     ClientError::Pairing(match code {
         ErrorCode::NotFound => PairingFailure::NotFound,
         ErrorCode::LockedOut => PairingFailure::LockedOut,
@@ -50,7 +50,7 @@ fn closed(reason: mode2::CloseReason) -> ClientError {
 }
 
 /// Decodes the origin's next pairing frame, turning an error frame into its uniform refusal.
-pub(crate) fn origin_reply(frame: &[u8]) -> Result<PairingFrame<'_>, ClientError> {
+fn origin_reply(frame: &[u8]) -> Result<PairingFrame<'_>, ClientError> {
     if let Ok(reason) = mode2::decode_close(frame) {
         return Err(closed(reason));
     }
@@ -170,3 +170,6 @@ async fn start_over_session(
     };
     joiner.finish_start(&started, path, signer, now_ms)
 }
+
+#[cfg(test)]
+mod tests;
