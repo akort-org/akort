@@ -86,6 +86,7 @@ impl PartialEq for SnapshotArcs {
             drafts,
             stale,
             account_sources,
+            accounts_root,
             model_approval_policies,
             tab_bindings,
             thread_read_grants,
@@ -114,6 +115,7 @@ impl PartialEq for SnapshotArcs {
         same_update
             && all_eq!(other;
                 environment_id,
+                accounts_root,
                 connection,
                 projects_hydrated,
                 usage_pages_complete,

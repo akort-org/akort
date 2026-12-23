@@ -174,8 +174,12 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::ListAccountSourcesRequest,
     ) -> Result<v1::ListAccountSourcesResponse, Status> {
+        let state_dir = self.state_dir().to_path_buf();
         self.read_sql_authorized(actor, authz::ReadScope::OwnerOnly, move |sql| {
-            crate::routing::accounts::list_account_sources(sql, &request)
+            Ok(v1::ListAccountSourcesResponse {
+                accounts_root: crate::routing::accounts::accounts_root(&state_dir),
+                ..crate::routing::accounts::list_account_sources(sql, &request)?
+            })
         })
         .await
     }

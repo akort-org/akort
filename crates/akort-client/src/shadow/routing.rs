@@ -405,6 +405,71 @@ impl World {
         self.settle_account(&pin.account_key);
     }
 
+    /// Adds an account and counts it on its harness and pool, making the pool when it is new.
+    pub(crate) fn insert_account(
+        &mut self,
+        harness_key: &str,
+        pool_key: &str,
+        account_key: &str,
+        label: &str,
+    ) {
+        if let Some(harness) = self.harnesses.get_mut(harness_key) {
+            harness.account_count += 1;
+            bump(&mut harness.r#ref);
+        }
+        let pool_ref = self.r("pool", pool_key, 0);
+        let pool = self
+            .pools
+            .entry(pool_key.to_owned())
+            .or_insert_with(|| v1::Pool {
+                r#ref: Some(pool_ref),
+                pool_key: pool_key.to_owned(),
+                harness_key: harness_key.to_owned(),
+                label: pool_key.to_owned(),
+                account_count: 0,
+            });
+        pool.account_count += 1;
+        bump(&mut pool.r#ref);
+        let account = v1::Account {
+            r#ref: Some(self.r("account", account_key, 0)),
+            harness_key: harness_key.to_owned(),
+            label: label.to_owned(),
+            quotas_ref: Some(self.r("quotas", account_key, 1)),
+            ..Default::default()
+        };
+        self.accounts.insert(
+            account_key.to_owned(),
+            AccountRec {
+                account,
+                pool_key: pool_key.to_owned(),
+                outage_since: None,
+                fatal: false,
+            },
+        );
+        self.labels.insert(
+            format!("account:{account_key}"),
+            format!("{label} · {pool_key}"),
+        );
+    }
+
+    pub(crate) fn activate_account(&mut self, account_key: &str) -> Result<v1::Ref, Rejection> {
+        let rec = self
+            .accounts
+            .get_mut(account_key)
+            .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+        rec.account.status = Some(Status::AccountStatusActive as i32);
+        rec.account.pending_status = None;
+        rec.account.health = Some(v1::AccountHealth::Unknown as i32);
+        rec.account.measured_at = None;
+        rec.outage_since = None;
+        rec.fatal = false;
+        bump(&mut rec.account.r#ref);
+        let account = rec.account.clone();
+        let r = account.r#ref.clone().unwrap_or_default();
+        self.emit(Change::Account(account));
+        Ok(r)
+    }
+
     fn pin_count(&self, account: &str) -> usize {
         self.pins
             .values()
@@ -1186,55 +1251,9 @@ impl Shared {
                     return Err(gate(w, "account_not_reconnectable", &account_key));
                 }
             } else {
-                if let Some(harness) = w.harnesses.get_mut(&harness_key) {
-                    harness.account_count += 1;
-                    bump(&mut harness.r#ref);
-                }
-                let pool_ref = w.r("pool", &pool_key, 0);
-                let pool = w.pools.entry(pool_key.clone()).or_insert_with(|| v1::Pool {
-                    r#ref: Some(pool_ref),
-                    pool_key: pool_key.clone(),
-                    harness_key: harness_key.clone(),
-                    label: pool_key.clone(),
-                    account_count: 0,
-                });
-                pool.account_count += 1;
-                bump(&mut pool.r#ref);
-                w.accounts.insert(
-                    account_key.clone(),
-                    AccountRec {
-                        account: v1::Account {
-                            r#ref: Some(w.r("account", &account_key, 0)),
-                            harness_key: harness_key.clone(),
-                            label: account_key.clone(),
-                            quotas_ref: Some(w.r("quotas", &account_key, 1)),
-                            ..Default::default()
-                        },
-                        pool_key: pool_key.clone(),
-                        outage_since: None,
-                        fatal: false,
-                    },
-                );
-                w.labels.insert(
-                    format!("account:{account_key}"),
-                    format!("{account_key} · {pool_key}"),
-                );
+                w.insert_account(&harness_key, &pool_key, &account_key, &account_key);
             }
-            let rec = w
-                .accounts
-                .get_mut(&account_key)
-                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-            rec.account.status = Some(Status::AccountStatusActive as i32);
-            rec.account.pending_status = None;
-            rec.account.health = Some(v1::AccountHealth::Unknown as i32);
-            rec.account.measured_at = None;
-            rec.outage_since = None;
-            rec.fatal = false;
-            bump(&mut rec.account.r#ref);
-            let account = rec.account.clone();
-            let r = account.r#ref.clone().unwrap_or_default();
-            w.emit(Change::Account(account));
-            Ok(Committed::completed(r))
+            Ok(Committed::completed(w.activate_account(&account_key)?))
         })
     }
 
