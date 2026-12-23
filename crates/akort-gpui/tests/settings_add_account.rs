@@ -234,6 +234,66 @@ fn a_sign_in_can_be_started_again_until_it_is_verified(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_sign_in_that_ended_without_an_account_says_why_and_can_start_again(cx: &mut TestAppContext) {
+    use v1::{IssueCode, ReceiptPhase};
+    let _ui = UI.lock();
+    let mut page = open(cx, Some("codex"));
+    let duplicate =
+        "add-account-refusal:Already connected as Personal. Sign in with a different account.";
+    let failed =
+        "add-account-refusal:The sign-in to Codex did not finish, so no account was added.";
+    let ends = [
+        (
+            ReceiptPhase::Rejected,
+            IssueCode::GateBlocked,
+            Some(("codex-personal", "Personal")),
+            duplicate,
+        ),
+        (
+            ReceiptPhase::Failed,
+            IssueCode::ProviderFailure,
+            None,
+            failed,
+        ),
+        (
+            ReceiptPhase::Rejected,
+            IssueCode::RevisionConflict,
+            None,
+            failed,
+        ),
+    ];
+    start_client_work(&mut page);
+    for (asked, (phase, code, existing, shown)) in ends.into_iter().enumerate() {
+        page.end_last(phase, code, existing);
+        assert!(page.has(shown), "{shown}");
+        assert!(!page.has("add-account-started") && !page.has(CONNECTED));
+        assert_eq!(page.text(NAME), "Client work");
+        page.host.answers.lock().push_back(Answer::Open);
+        page.click("add-account-again");
+        page.settle();
+        assert_eq!(page.host.sign_ins.lock().len(), asked + 2);
+        assert!(page.has("add-account-started") && !page.has(shown));
+    }
+}
+
+#[gpui::test]
+fn two_names_sign_in_side_by_side(cx: &mut TestAppContext) {
+    let _ui = UI.lock();
+    let mut page = open(cx, Some("codex"));
+    start_client_work(&mut page);
+    page.write(NAME, "Side job");
+    assert!(page.has(SIGN_IN), "the other one does not block it");
+    page.host.answers.lock().push_back(Answer::Open);
+    page.click(SIGN_IN);
+    page.settle();
+    page.verify("codex", "Side job");
+    page.until("the account", |s| s.accounts.contains_key("codex-side-job"));
+    assert!(page.has("add-account-connected:Side job is connected"));
+    page.write(NAME, "Client work");
+    assert!(page.has("add-account-started") && !page.has(CONNECTED));
+}
+
+#[gpui::test]
 fn a_provider_without_its_own_sign_in_opens_the_form_that_fits(cx: &mut TestAppContext) {
     let _ui = UI.lock();
     let mut page = open(cx, Some("antigravity"));

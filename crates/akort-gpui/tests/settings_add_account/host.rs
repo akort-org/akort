@@ -18,6 +18,7 @@ use gpui::{
     ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
 /// The host's answer to the next sign-in.
@@ -26,6 +27,8 @@ pub enum Answer {
     Open,
     Refuse(v1::IssueCode),
     Lose,
+    /// Gives the answer once the test lets it.
+    After(oneshot::Receiver<()>, Box<Answer>),
 }
 
 #[derive(Default)]
@@ -38,6 +41,23 @@ pub struct Host {
 struct ScriptedClient {
     inner: Arc<dyn AkortClient>,
     host: Arc<Host>,
+}
+
+fn scripted(request: v1::LaunchLocalAccountLoginRequest, next: Answer) -> Rpc<v1::Receipt> {
+    let receipt = match next {
+        Answer::Lose => {
+            return Box::pin(async { Err(ClientError::Transport("host down".into())) });
+        }
+        Answer::After(released, next) => {
+            return Box::pin(async move {
+                released.await.expect("the test lets the answer go");
+                scripted(request, *next).await
+            });
+        }
+        Answer::Open => answer(&request, v1::ReceiptPhase::Accepted, None),
+        Answer::Refuse(code) => answer(&request, v1::ReceiptPhase::Rejected, Some(code)),
+    };
+    Box::pin(async { Ok(receipt) })
 }
 
 fn answer(
@@ -76,17 +96,10 @@ macro_rules! scripted_client {
                 request: v1::LaunchLocalAccountLoginRequest,
             ) -> Rpc<v1::Receipt> {
                 self.host.sign_ins.lock().push(request.clone());
-                let receipt = match self.host.answers.lock().pop_front() {
-                    None => return self.inner.launch_local_account_login(request),
-                    Some(Answer::Lose) => {
-                        return Box::pin(async { Err(ClientError::Transport("host down".into())) });
-                    }
-                    Some(Answer::Open) => answer(&request, v1::ReceiptPhase::Accepted, None),
-                    Some(Answer::Refuse(code)) => {
-                        answer(&request, v1::ReceiptPhase::Rejected, Some(code))
-                    }
-                };
-                Box::pin(async { Ok(receipt) })
+                match self.host.answers.lock().pop_front() {
+                    None => self.inner.launch_local_account_login(request),
+                    Some(next) => scripted(request, next),
+                }
             }
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
@@ -283,6 +296,35 @@ impl Page {
             .block_on(self.client.launch_local_account_login(command))
             .expect("the host answers");
         assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    }
+
+    /// The host settles the last sign-in it was asked for; `existing` is the id and label of the account in its way.
+    pub fn end_last(
+        &mut self,
+        phase: v1::ReceiptPhase,
+        code: v1::IssueCode,
+        existing: Option<(&str, &str)>,
+    ) {
+        let request = self.host.sign_ins.lock().last().cloned().expect("asked");
+        let mut receipt = answer(&request, phase, Some(code));
+        if let Some(issue) = &mut receipt.issue {
+            issue.blockers = existing.map(|(id, _)| v1::Ref {
+                kind: "account_sources".to_owned(),
+                id: id.to_owned(),
+                ..Default::default()
+            });
+        }
+        self.edit(|snapshot| {
+            if let Some((id, label)) = existing {
+                let source = v1::AccountSource {
+                    label: label.to_owned(),
+                    ..Default::default()
+                };
+                Arc::make_mut(&mut snapshot.account_sources).insert(id.to_owned(), source);
+            }
+            Arc::make_mut(&mut snapshot.receipts)
+                .insert(receipt.client_request_id.clone(), receipt);
+        });
     }
 
     pub fn stored(&self) -> Arc<StoreSnapshot> {
