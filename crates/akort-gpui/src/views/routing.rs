@@ -51,6 +51,7 @@ pub use account_rows::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, move_source_by_delta,
     reorder_source_ids, unified_account_rows_for_harness,
 };
+pub(crate) use account_setup::provider_title;
 pub(in crate::views) use accounts_model::now_unix_secs;
 pub(crate) use add_account_sign_in::capture_open_sign_in;
 pub(crate) use add_source::prefill_account_name;

@@ -103,6 +103,8 @@ impl DesktopSession {
             onboarding_accounts_batch: OnboardingBatchState::default(),
             onboarding_workspaces_batch: OnboardingBatchState::default(),
             onboarding_accounts_batch_seq: 0,
+            named_sign_ins: Vec::new(),
+            named_sign_in_seq: 0,
             onboarding_workspaces_batch_seq: 0,
             default_interaction_mode: v1::InteractionMode::Default,
             default_workflow_stages: Vec::new(),

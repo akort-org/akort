@@ -39,7 +39,7 @@ pub(super) fn supported_provider(harness_key: &str) -> Option<&'static str> {
 }
 
 /// Name of a supported provider the registry has no label for.
-pub(super) fn provider_title(harness_key: &str) -> Option<&'static str> {
+pub(crate) fn provider_title(harness_key: &str) -> Option<&'static str> {
     Some(match supported_provider(harness_key)? {
         "claude" => "Claude",
         "codex" => "Codex",
