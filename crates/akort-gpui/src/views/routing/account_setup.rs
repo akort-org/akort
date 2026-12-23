@@ -151,29 +151,6 @@ pub(super) fn check_login(
     }
 }
 
-/// CLI sign-in for the provider the user was shown.
-pub(super) fn sign_in(
-    session: &mut DesktopSession,
-    binding: ProviderBinding,
-    source_id: &str,
-    login_profile: Option<String>,
-    cx: &mut Context<DesktopSession>,
-) {
-    if let Some(message) = binding.refusal(&session.snapshot) {
-        let label = providers::provider_label(&session.snapshot, binding.provider);
-        fail_local_login(label, message, cx);
-        return;
-    }
-    trigger_local_account_login(
-        session,
-        source_id,
-        binding.provider,
-        login_profile,
-        None,
-        cx,
-    );
-}
-
 pub(super) fn next_source_priority(snapshot: &StoreSnapshot, provider: &str) -> u32 {
     snapshot
         .account_sources_for_harness(provider)

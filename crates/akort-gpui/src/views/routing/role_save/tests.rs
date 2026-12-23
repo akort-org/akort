@@ -6,6 +6,7 @@ use akort_client::shadow::atlas::{ENV_STUDIO, MODEL_QWEN, POOL_STUDIO_GPU};
 use super::role_chain::{
     try_add_fallback_entry, try_move_fallback_down, try_move_fallback_up, try_remove_fallback_entry,
 };
+use super::role_draft::hydrate_policy_draft_with_entries;
 use super::*;
 
 #[test]
@@ -85,7 +86,13 @@ fn fallback_policy_save_preserves_custom_chains_and_only_stages_entries_when_cha
     let mut unhydrated = hydrate_policy_draft_with_entries(&snap, "reviewer", None);
     assert_eq!(unhydrated.entries_loaded_revision, None);
     assert!(!chain_edits_ready(&snap, "reviewer", &unhydrated));
-    assert!(!try_add_fallback_entry(&snap, "reviewer", &mut unhydrated));
+    let another = unhydrated.chain[0].clone();
+    assert!(!try_add_fallback_entry(
+        &snap,
+        "reviewer",
+        &mut unhydrated,
+        another
+    ));
     assert!(!try_move_fallback_up(&snap, "reviewer", &mut unhydrated, 0));
     assert!(!try_move_fallback_down(
         &snap,
@@ -104,7 +111,7 @@ fn fallback_policy_save_preserves_custom_chains_and_only_stages_entries_when_cha
     // Trigger-only save while unhydrated still works and omits replacement entries.
     unhydrated.on_model_error = true;
     unhydrated.dirty = true;
-    let (trig_policy, trig_entries) = build_fallback_policy_save(&snap, "Reviewer", &unhydrated);
+    let (trig_policy, trig_entries) = build_fallback_policy_save(&snap, "reviewer", &unhydrated);
     assert!(trig_policy.trigger.as_ref().unwrap().on_model_error);
     assert!(trig_entries.is_empty());
 
@@ -133,7 +140,7 @@ fn fallback_policy_save_preserves_custom_chains_and_only_stages_entries_when_cha
     // Trigger-only save (!chain_dirty) clamps outage to >=45s and omits replacement entries.
     draft.outage_after_secs = Some(30);
     draft.dirty = true;
-    let (policy, entries) = build_fallback_policy_save(&snap, "Reviewer", &draft);
+    let (policy, entries) = build_fallback_policy_save(&snap, "reviewer", &draft);
     assert_eq!(policy.r#ref.as_ref().unwrap().id, "policy-role-reviewer");
     assert_eq!(policy.r#ref.as_ref().unwrap().revision, 4);
     assert_eq!(policy.primary, Some(custom_primary.clone()));
@@ -158,7 +165,7 @@ fn fallback_policy_save_preserves_custom_chains_and_only_stages_entries_when_cha
     draft.chain.swap(0, 1);
     draft.chain_dirty = true;
     let (reordered_policy, reordered_entries) =
-        build_fallback_policy_save(&snap, "Reviewer", &draft);
+        build_fallback_policy_save(&snap, "reviewer", &draft);
     assert_eq!(reordered_entries.len(), 2);
     assert_eq!(reordered_entries[0].ordinal, 1);
     assert_eq!(reordered_entries[1].ordinal, 2);
@@ -189,7 +196,7 @@ fn fallback_policy_save_preserves_custom_chains_and_only_stages_entries_when_cha
 
     // Unseeded role gets its own role-scoped id.
     let (new_policy, new_entries) =
-        build_fallback_policy_save(&snap, "Architect", &PolicyDraft::default());
+        build_fallback_policy_save(&snap, "architect", &PolicyDraft::default());
     assert_eq!(
         new_policy.r#ref.as_ref().unwrap().id,
         "policy-role-architect"
@@ -200,4 +207,37 @@ fn fallback_policy_save_preserves_custom_chains_and_only_stages_entries_when_cha
         Some(v1::fallback_policy::Scope::RoleKey("architect".to_owned()))
     );
     assert!(new_entries.is_empty());
+}
+
+#[test]
+fn the_order_shown_starts_with_the_model_the_host_tries_first() {
+    let route = |model: &str| v1::RouteTarget {
+        environment_id: ENV_LOCAL.to_owned(),
+        harness_key: "codex".to_owned(),
+        model_key: model.to_owned(),
+        pool_key: "pool".to_owned(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let entries = |models: &[&str]| -> Vec<v1::FallbackEntry> {
+        models
+            .iter()
+            .zip(1u64..)
+            .map(|(model, ordinal)| v1::FallbackEntry {
+                ordinal,
+                route: Some(route(model)),
+                ..Default::default()
+            })
+            .collect()
+    };
+    let shown = |primary: &str, stored: &[&str]| -> Vec<String> {
+        ordered_chain(Some(&route(primary)), &entries(stored))
+            .into_iter()
+            .map(|item| item.model_key)
+            .collect()
+    };
+    assert_eq!(shown("a", &["a", "b"]), ["a", "b"]);
+    assert_eq!(shown("a", &["b", "c"]), ["a", "b", "c"]);
+    assert_eq!(shown("b", &["a", "b"]), ["b", "a"]);
+    assert_eq!(shown("a", &[]), ["a"]);
 }

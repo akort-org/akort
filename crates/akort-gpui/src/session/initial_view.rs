@@ -6,7 +6,7 @@ use akort_client::shadow::atlas::{
 
 use super::{
     AgentTarget, ContextMenuState, DesktopSession, DetailsSubView, ManagementView, OnboardingStep,
-    PanelTab, PlanSubView, PrSubTab, SettingsPage, VIEW_STEMS,
+    PanelTab, PlanSubView, PrSubTab, SettingsAnchor, SettingsPage, VIEW_STEMS,
 };
 
 impl DesktopSession {
@@ -182,6 +182,12 @@ impl DesktopSession {
                 self.dev_mode = false;
                 management = Some(ManagementView::Usage);
             }
+            "settings-models" => {
+                self.dev_mode = false;
+                self.capture_settings(SettingsPage::Models, "");
+                self.seed_shadow_role_rules();
+                self.settings_anchor = Some(SettingsAnchor::Role("implementer".to_owned()));
+            }
             _ => match settings_stem(view_stem) {
                 Some((page, query)) => {
                     self.dev_mode &= view_stem.starts_with('1');
@@ -209,7 +215,7 @@ fn settings_stem(stem: &str) -> Option<(SettingsPage, &'static str)> {
         "settings-add-account" => SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned())),
         "106-matrix" => SettingsPage::CompareProviders,
         "124-registry" => SettingsPage::OtherProviders,
-        "settings-models" | "126-role-routing" => SettingsPage::Models,
+        "126-role-routing" => SettingsPage::Models,
         "settings-app" | "w2-settings" => SettingsPage::App,
         "settings-tools" | "116-mcp" => SettingsPage::Tools,
         "settings-machines" | "117-machines" | "127-connect" | "w2-environments-3mode" => {

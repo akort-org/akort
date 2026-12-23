@@ -1,237 +1,180 @@
-//! The open thread's route, handoff behaviour and model approval policies.
+//! The approval controls of one role and model, as every route and rule row shows them.
 
-pub(in crate::views) use super::approval_rule::open_rule;
-use super::approval_rule::{
-    edit_listed_rule, edit_rule_values, load_typed_rule, model_key_input, model_role_input,
-    rule_editor, save_rule,
+use super::approval_rule::{RuleValues, RuleView, approval_rule, edit_rule};
+pub(in crate::views) use super::approval_rule::{
+    abandon_save, begin_save, discard_rules, finish_save, has_unsaved, load_rules, other_rules,
+    roles_with_rules, rules_state, send_rules, unread_rules,
 };
-use super::widgets::{
-    col, field, notice, row, rows_card, section, setting_row, switch, switch_locked, value_row,
-};
+use super::parts::select;
+use super::widgets::{row, switch, switch_locked};
 use super::*;
-use crate::components::Tone;
+use crate::views::routing::models_menu::{MenuItem, menu};
 
-pub(in crate::views) fn render_approvals(
+/// Every "Keep free" menu is this wide, so the switches of two rows line up.
+const KEEP_FREE_W: f32 = 72.0;
+const CHANGED: &str = "This rule changed while you were editing it.";
+
+/// One role and model, and the row that shows them; several rows can show the same rule.
+#[derive(Clone)]
+pub(in crate::views) struct RuleSlot {
+    pub(in crate::views) role: String,
+    pub(in crate::views) model: String,
+    /// Tells the controls of two rows apart.
+    pub(in crate::views) slot: String,
+}
+
+impl RuleSlot {
+    fn id(&self, control: &str) -> SharedString {
+        format!("models-{control}-{}", self.slot).into()
+    }
+}
+
+fn keep_free_label(pct: Option<u32>) -> SharedString {
+    pct.map_or_else(|| "Off".into(), |pct| format!("{pct}%").into())
+}
+
+fn quiet(text: impl Into<SharedString>, bump: f32) -> Div {
+    components::metadata(theme::size::CHROME_SMALL + bump, text).flex_none()
+}
+
+/// "Ask first" and "Keep free", or why they cannot be shown yet.
+pub(in crate::views) fn rule_controls(
     session: &DesktopSession,
+    rule: &RuleSlot,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let thread_route = session.active_mission().map(|mission| {
-        value_row(
-            format!("{} runs on", mission.title.trim()),
-            active_thread_route(session),
-            bump,
-        )
-    });
-    let route_card = rows_card(
-        thread_route
-            .into_iter()
-            .chain([
-                value_row("Switching provider", "Hands over a summary", bump),
-                value_row("Switching account", "Keeps the full conversation", bump),
-                value_row("Switches happen", "After the current turn", bump),
-            ])
-            .map(IntoElement::into_any_element),
-    );
-    col()
-        .gap(px(24.0))
-        .child(section("ROUTE AND HANDOFF", route_card))
-        .child(section(
-            "MODEL APPROVALS",
-            col()
-                .gap(px(12.0))
-                .child(render_policy_list(session, bump, cx))
-                .child(render_editor(session, bump, cx)),
-        ))
-}
-
-fn quota_label(pct: Option<u32>) -> String {
-    match pct {
-        Some(pct) => format!("Needs at least {pct}% quota left"),
-        None => "No quota limit".to_owned(),
-    }
-}
-
-fn render_policy_list(
-    session: &DesktopSession,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let policies = session.model_approval_policies();
-    if policies.is_empty() {
-        return components::card().child(components::empty_state(
-            "shield-check",
-            "No approval rules yet",
-            "Add a rule below to be asked before an agent uses a specific model.",
-        ));
-    }
-    let rows: Vec<AnyElement> = policies
-        .into_iter()
-        .map(|policy| render_policy_row(policy, session.dev_mode, bump, cx).into_any_element())
-        .collect();
-    rows_card(rows)
-}
-
-fn render_policy_row(
-    policy: &v1::ModelApprovalPolicy,
-    dev_mode: bool,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let (role, model) = (policy.role_key.clone(), policy.model_key.clone());
-    let revision = policy.policy_revision.max(1);
-    let require = policy.require_owner_approval;
-    let quota = policy.min_remaining_quota_pct;
-    let toggled = v1::ModelApprovalPolicy {
-        require_owner_approval: !require,
-        policy_revision: revision,
-        ..policy.clone()
-    };
-    let strict = strict_default_model_policy(&role, &model, revision);
-
-    let toggle = switch(
-        SharedString::from(format!("model-policy-toggle-{role}-{model}")),
-        require,
-    )
-    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-        s.set_model_approval_policy(toggled.clone(), cx);
-    }));
-    let reset = components::ghost_button(
-        SharedString::from(format!("model-policy-reset-{role}-{model}")),
-        "Use strict",
-    )
-    .tooltip(components::text_tooltip(
-        "Go back to always asking for approval",
-    ))
-    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-        s.set_model_approval_policy(strict.clone(), cx);
-    }));
-    let listed = policy.clone();
-    let edit = components::ghost_button(
-        SharedString::from(format!("model-policy-edit-{role}-{model}")),
-        "Edit",
-    )
-    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| edit_listed_rule(&listed, cx)));
-    let mut detail = quota_label(quota);
-    if dev_mode {
-        detail = format!("{detail} · rev {}", policy.policy_revision);
-    }
-    setting_row(
-        format!("{role} on {model}"),
-        Some(detail.into()),
-        row()
-            .gap(px(6.0))
-            .child(edit)
-            .child(reset)
-            .child(components::metadata(
-                theme::size::CHROME_SMALL + bump,
-                "Ask first",
-            ))
-            .child(toggle),
-        bump,
-    )
-}
-
-fn render_editor(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let role_input = model_role_input(cx);
-    let model_input = model_key_input(cx);
-    let editor = rule_editor(cx.entity_id(), cx).clone();
-    let blocked = editor.blocked(session);
-
-    let quota = components::segmented(QUOTA_PRESETS.into_iter().map(|pct| {
-        let wanted = (pct != 0).then_some(pct);
-        let label = if pct == 0 {
-            "Off".to_owned()
-        } else {
-            format!("{pct}%")
-        };
-        let segment = components::segment(
-            SharedString::from(format!("model-policy-quota-{pct}")),
-            label,
-            editor.min_quota_pct() == wanted,
-        );
-        match blocked {
-            Some(reason) => segment
-                .text_color(theme::DISABLED)
-                .cursor_not_allowed()
-                .tooltip(components::text_tooltip(reason)),
-            None => segment.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                edit_rule_values(s, None, Some(wanted), cx);
-            })),
+    let wrap = row().flex_none().gap(px(20.0));
+    let (values, outdated) = match approval_rule(session, &rule.role, &rule.model, cx) {
+        RuleView::Known { values, outdated } => (values, outdated),
+        RuleView::Loading => {
+            let id = rule.id("rule-loading");
+            return wrap.child(
+                quiet("Loading its approval rule", bump).debug_selector(move || id.to_string()),
+            );
         }
-    }));
-    let require = editor.require_approval();
-    let require_switch = match blocked {
-        Some(reason) => switch_locked("model-policy-require-toggle", require, reason),
-        None => switch("model-policy-require-toggle", require).on_click(cx.listener(
-            move |s, _: &ClickEvent, _, cx| edit_rule_values(s, Some(!require), None, cx),
-        )),
-    }
-    .debug_selector(|| "model-policy-require-toggle".to_owned());
-    let save = match blocked {
-        Some(reason) => components::disabled_cta("model-policy-save", "Save rule", reason),
-        None => components::primary_button("model-policy-save", "Save rule")
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| save_rule(s, cx))),
-    }
-    .debug_selector(|| "model-policy-save".to_owned());
-    let strict = match editor.strict_blocked(session) {
-        Some(reason) => {
-            components::disabled_cta("model-policy-reset-form", "Use strict default", reason)
-        }
-        None => components::secondary_button("model-policy-reset-form", "Use strict default")
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                let _ = reset_model_policy_editor_to_strict(s, cx);
-            })),
-    };
-    let load = match editor.load_blocked() {
-        Some(reason) => {
-            components::disabled_cta("model-policy-refresh", "Load current rule", reason)
-        }
-        None => components::secondary_button("model-policy-refresh", "Load current rule")
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| load_typed_rule(s, cx))),
-    }
-    .debug_selector(|| "model-policy-refresh".to_owned());
-
-    let mut footer = col()
-        .gap(px(12.0))
-        .p(px(16.0))
-        .child(row().gap(px(8.0)).child(save).child(load).child(strict));
-    if let Some(reason) = blocked {
-        footer = footer.child(components::metadata(
-            theme::size::CHROME_SMALL + bump,
-            reason,
-        ));
-    }
-    if let Some(error) = editor.error {
-        footer = footer.child(notice(Tone::Danger, error, bump));
-    }
-    if let Some(done) = editor.notice {
-        footer = footer.child(notice(Tone::Positive, done, bump));
-    }
-    rows_card(
-        [
-            col()
-                .gap(px(12.0))
-                .p(px(16.0))
-                .child(components::title(
-                    theme::size::NODE_TITLE + bump,
-                    "Add or change a rule",
-                ))
+        RuleView::Failed => {
+            let id = rule.id("rule-retry");
+            let selector = id.clone();
+            let again = rule.clone();
+            return wrap
+                .gap(px(4.0))
+                .child(quiet("Its approval rule did not load", bump))
                 .child(
-                    row()
-                        .gap(px(12.0))
-                        .child(field("Role", role_input, bump))
-                        .child(field("Model", model_input, bump)),
-                ),
-            setting_row(
-                "Ask me first",
-                Some("The agent waits for your approval before it uses this model.".into()),
-                require_switch,
-                bump,
-            ),
-            setting_row("Keep this much quota free", None, quota, bump),
-            footer,
-        ]
-        .map(IntoElement::into_any_element),
+                    components::ghost_button(gpui::ElementId::from(id), "Try again")
+                        .debug_selector(move || selector.to_string())
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            load_rules(s, &again.role, [again.model.clone()], true, cx);
+                            cx.notify();
+                        })),
+                );
+        }
+    };
+    let ask_id = rule.id("ask");
+    let selector = ask_id.clone();
+    let ask = if outdated {
+        switch_locked(ask_id, values.ask_first, CHANGED)
+    } else {
+        let edited = rule.clone();
+        switch(ask_id, values.ask_first).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            edit_rule(
+                s,
+                &edited.role,
+                &edited.model,
+                |values| values.ask_first = !values.ask_first,
+                cx,
+            );
+        }))
+    }
+    .debug_selector(move || selector.to_string());
+    let edited = rule.clone();
+    let presets = QUOTA_PRESETS.map(|pct| {
+        let pct = (pct != 0).then_some(pct);
+        (keep_free_label(pct), pct)
+    });
+    let keep_free = if outdated {
+        quiet(keep_free_label(values.keep_free_pct), bump)
+    } else {
+        select(
+            session,
+            rule.id("keep-free"),
+            keep_free_label(values.keep_free_pct),
+            presets,
+            move |s, pct, cx| {
+                edit_rule(
+                    s,
+                    &edited.role,
+                    &edited.model,
+                    |values| values.keep_free_pct = pct,
+                    cx,
+                );
+            },
+            bump,
+            cx,
+        )
+        .w(px(KEEP_FREE_W + 6.0 * bump))
+    };
+    wrap.child(
+        row()
+            .gap(px(12.0))
+            .child(quiet("Ask first", bump))
+            .child(ask),
     )
+    .child(
+        row()
+            .gap(px(8.0))
+            .child(
+                quiet("Keep free", bump)
+                    .id(gpui::ElementId::from(rule.id("keep-free-label")))
+                    .tooltip(components::text_tooltip(
+                        "Asks you when the account has less quota left than this",
+                    )),
+            )
+            .child(keep_free),
+    )
+}
+
+/// The row's own menu, with "Always ask".
+pub(in crate::views) fn rule_menu(
+    session: &DesktopSession,
+    rule: &RuleSlot,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<Div> {
+    let RuleView::Known {
+        values,
+        outdated: false,
+    } = approval_rule(session, &rule.role, &rule.model, cx)
+    else {
+        return None;
+    };
+    let id = rule.id("menu");
+    let selector = id.clone();
+    let trigger = components::icon_button(gpui::ElementId::from(id.clone()), "ellipsis", false)
+        .tooltip(components::text_tooltip("More"))
+        .debug_selector(move || selector.to_string());
+    let strict = RuleValues::always_ask();
+    let item = MenuItem {
+        label: "Always ask".into(),
+        detail: Some("Ask first, whatever quota is left".into()),
+        active: values == strict,
+    };
+    let edited = rule.clone();
+    Some(menu(
+        session,
+        id,
+        trigger,
+        vec![(item, strict)],
+        move |s, strict, cx| {
+            edit_rule(
+                s,
+                &edited.role,
+                &edited.model,
+                |values| *values = strict,
+                cx,
+            );
+        },
+        bump,
+        cx,
+    ))
 }

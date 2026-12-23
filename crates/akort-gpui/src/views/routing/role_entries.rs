@@ -21,12 +21,36 @@ fn fallback_entries_complete(
     completed_final_page && (entries.len() as u64) >= expected_entry_count
 }
 
-pub(super) fn chain_disabled_tooltip(is_fetching: bool) -> &'static str {
-    if is_fetching {
-        "Loading chain…"
-    } else {
-        "Full chain not loaded"
+/// How much of a role's route order is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteList {
+    Loaded,
+    Loading,
+    Failed,
+}
+
+pub(super) fn route_list(session: &DesktopSession, role_key: &str, cx: &App) -> RouteList {
+    let Some(policy) = find_policy_for_role(&session.snapshot, role_key) else {
+        return RouteList::Loaded;
+    };
+    let (id, revision) = role_policy_base(&session.snapshot, role_key).unwrap_or_default();
+    let Some(ui) = models_state::peek(session.entity_id, cx) else {
+        return RouteList::Loading;
+    };
+    match ui.entries.get(&id).filter(|c| c.revision == revision) {
+        Some(cached) if entries_complete(policy, cached) => RouteList::Loaded,
+        Some(_) => RouteList::Failed,
+        None if ui.entries_failed.contains(&(id, revision)) => RouteList::Failed,
+        None => RouteList::Loading,
     }
+}
+
+fn entries_complete(policy: &v1::FallbackPolicy, cached: &CachedFallbackEntries) -> bool {
+    fallback_entries_complete(
+        cached.completed_final_page,
+        &cached.rows,
+        policy_expected_entry_count(policy),
+    )
 }
 
 async fn collect_fallback_entry_pages<F, Fut>(
@@ -60,27 +84,32 @@ where
 }
 
 pub(super) fn apply_cached_fallback_entries(
-    snapshot: &StoreSnapshot,
     policy: &v1::FallbackPolicy,
     cached: &CachedFallbackEntries,
     draft: &mut PolicyDraft,
 ) {
     let policy_rev = policy.r#ref.as_ref().map_or(0, |r| r.revision);
-    let expected_count = policy_expected_entry_count(policy);
-    let complete = cached.revision == policy_rev
-        && fallback_entries_complete(cached.completed_final_page, &cached.rows, expected_count);
+    let complete = cached.revision == policy_rev && entries_complete(policy, cached);
     draft.entries_loaded_revision = complete.then_some(cached.revision);
-    let stored_chain = fallback_entries_to_chain_drafts(&cached.rows, snapshot);
-    if !stored_chain.is_empty() {
-        draft.primary_in_chain = policy
-            .primary
-            .as_ref()
-            .is_none_or(|p| stored_chain.iter().any(|item| same_route_target(item, p)));
-        draft.chain = stored_chain;
-    } else if let Some(primary) = policy.primary.as_ref() {
-        draft.chain = vec![route_to_chain_draft(primary, snapshot, None)];
-        draft.primary_in_chain = true;
+    draft.chain = ordered_chain(policy.primary.as_ref(), &cached.rows);
+}
+
+/// Asks again for a route order that did not load.
+pub(super) fn retry_route_list(
+    session: &DesktopSession,
+    role_key: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    let Some(key) = role_policy_base(&session.snapshot, role_key) else {
+        return;
+    };
+    let ui = models_ui(cx.entity_id(), cx);
+    ui.entries.remove(&key.0);
+    ui.entries_failed.remove(&key);
+    if let Some(policy) = find_policy_for_role(&session.snapshot, role_key) {
+        ensure_fallback_entries_fetched(session, policy, cx);
     }
+    cx.notify();
 }
 
 pub(super) fn ensure_fallback_entries_fetched(
@@ -102,16 +131,14 @@ pub(super) fn ensure_fallback_entries_fetched(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("chain-{policy_id}"));
     let fetch_key = (policy_id.clone(), policy_rev);
+    let session_id = cx.entity_id();
+    let ui = models_ui(session_id, cx);
+    let known = ui.entries.get(&policy_id);
+    if known.is_some_and(|c| c.revision == policy_rev)
+        || ui.entries_failed.contains(&fetch_key)
+        || !ui.entries_fetching.insert(fetch_key.clone())
     {
-        let mut st = ui_state().lock();
-        if st
-            .fallback_entries_cache
-            .get(&policy_id)
-            .is_some_and(|c| c.revision == policy_rev)
-            || !st.fallback_entries_fetching.insert(fetch_key.clone())
-        {
-            return;
-        }
+        return;
     }
     let client = session.store.client();
     let handle = session.rt.spawn(async move {
@@ -136,26 +163,34 @@ pub(super) fn ensure_fallback_entries_fetched(
         .await
     });
     cx.spawn(async move |this, cx| {
-        let result = handle.await;
-        let mut updated = false;
-        {
-            let mut st = ui_state().lock();
-            st.fallback_entries_fetching.remove(&fetch_key);
-            if let Ok(Ok((rows, completed_final_page))) = result {
-                st.fallback_entries_cache.insert(
-                    policy_id.clone(),
-                    CachedFallbackEntries {
+        let result = match handle.await {
+            Ok(Ok(loaded)) => Ok(loaded),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(join) => Err(join.to_string()),
+        };
+        this.update(cx, |_, cx| {
+            let ui = models_ui(session_id, cx);
+            ui.entries_fetching.remove(&fetch_key);
+            match result {
+                Ok((rows, completed_final_page)) => {
+                    if !completed_final_page {
+                        tracing::warn!(policy_id, "a role's route order was only partly read");
+                    }
+                    let entries = CachedFallbackEntries {
                         revision: policy_rev,
                         rows,
                         completed_final_page,
-                    },
-                );
-                updated = true;
+                    };
+                    ui.entries.insert(policy_id, entries);
+                }
+                Err(reason) => {
+                    tracing::warn!(policy_id, reason, "a role's route order did not load");
+                    ui.entries_failed.insert(fetch_key);
+                }
             }
-        }
-        if updated {
-            let _ = this.update(cx, |_, cx| cx.notify());
-        }
+            cx.notify();
+        })
+        .ok();
     })
     .detach();
 }

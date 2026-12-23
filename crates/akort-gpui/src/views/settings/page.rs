@@ -123,7 +123,7 @@ pub(in crate::views) fn has_unsaved(
     cx: &App,
 ) -> bool {
     match page {
-        SettingsPage::Models => routing::has_unsaved_roles(session.entity_id),
+        SettingsPage::Models => routing::has_unsaved_roles(session.entity_id, cx),
         SettingsPage::Project(id) => project_settings::has_unsaved(session.entity_id, id, cx),
         _ => false,
     }

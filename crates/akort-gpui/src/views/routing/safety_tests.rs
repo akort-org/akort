@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use gpui::TestAppContext;
 
+use super::state::RoutingUiState;
 use super::*;
 use crate::views::settings::test_support::Harness;
 
@@ -100,8 +101,9 @@ fn live_users_see_no_controls_that_only_change_the_page(cx: &mut TestAppContext)
         assert!(h.shows("provider-tab-agents"));
         assert!(!h.shows("pools-handoff-preference"));
         show(&mut h, SettingsPage::Models);
-        assert_eq!(h.shows("roles-pool-rules"), !live);
-        assert_eq!(h.shows("roles-guideline-scope"), !live);
+        for gone in ["roles-pool-rules", "roles-guideline-scope"] {
+            assert!(!h.shows(gone), "{gone} has nothing behind it");
+        }
     }
 }
 

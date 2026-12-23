@@ -12,12 +12,17 @@ mod add_source;
 mod add_source_draft;
 mod add_source_submit;
 mod cooldown;
+pub(in crate::views) mod fault_simulator;
 mod frame;
 mod local_login;
 pub(in crate::views) mod matrix;
 mod matrix_data;
 pub(in crate::views) mod mcp;
 pub(in crate::views) mod models;
+pub(in crate::views) mod models_menu;
+mod models_rules;
+mod models_state;
+mod models_text;
 mod pins;
 mod pool_account;
 mod pools;
@@ -64,10 +69,12 @@ pub use mcp::{
     invalidate_mcp_cache, mcp_fetch_count_for_session, mcp_pending_toggles_for_session,
     mcp_toggle_error_for_session, reset_mcp_cache_for_test, toggle_mcp_server_state,
 };
+pub use models_text::role_chain_text;
 pub use pins::{RouteHistoryRow, build_route_history_rows};
 pub(in crate::views) use providers::provider_name;
 pub(in crate::views) use role_draft::has_unsaved_roles;
 pub use role_draft::hydrate_role_fallback_chain;
+pub use roles::{MODELS_COLUMNS, ModelsRow, models_rows};
 pub use state::set_selected_harness;
 
 use std::collections::{HashMap, HashSet};
@@ -82,7 +89,7 @@ use akort_client::shadow::atlas::{
 use akort_client::{Command, DelegationEfficiency, ScenarioInput, StoreSnapshot};
 use chrono::DateTime;
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, CursorStyle, Div, EmptyView, Entity,
+    AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, Div, EmptyView, Entity,
     EntityId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, relative,
 };
@@ -93,25 +100,25 @@ use add_source::AddSourceForm;
 use add_source_draft::normalize_account_harness;
 use add_source_submit::{AddSourceSubmissionEntry, fail_add_source};
 use cooldown::CooldownTickerState;
-use local_login::{LocalLoginEntry, fail_local_login};
+use local_login::LocalLoginEntry;
 use matrix_data::{
     CapLevel, MATRIX_COLS, MatrixRowData, build_matrix_rows, built_in_notice, cap_level_glyph,
     ensure_capabilities_fetched,
 };
+use models_state::models_ui;
 use roi_cards::{ROI_COUNTERFACTUAL_NOTE, RoiCard, RoiDrawer, roi_cards, roi_drawer};
 use roi_usage::{
     RoiFetch, RoiFingerprint, UsageBreakdown, UsageSegment, cached_roi_inputs, ensure_roi_fetched,
 };
 use role_draft::{
-    ChainDraft, PolicyDraft, chain_draft_to_route, chain_edits_ready,
-    fallback_entries_to_chain_drafts, find_policy_for_role, hydrate_policy_draft_with_entries,
-    role_policy_base, route_to_chain_draft, same_route_target,
+    ChainDraft, PolicyDraft, chain_draft_to_route, chain_edits_ready, find_policy_for_role,
+    ordered_chain, role_policy_base,
 };
 use role_entries::{
-    CachedFallbackEntries, apply_cached_fallback_entries, chain_disabled_tooltip,
-    ensure_fallback_entries_fetched,
+    CachedFallbackEntries, RouteList, apply_cached_fallback_entries,
+    ensure_fallback_entries_fetched, route_list,
 };
-use state::{GuidelinesScope, MatrixFilter, PoolsSubTab, RoutingUiState, UsageScope, ui_state};
+use state::{MatrixFilter, PoolsSubTab, UsageScope, ui_state};
 use usage_metrics::{
     format_cost_micros, format_efficiency_estimated_cost, format_efficiency_recorded_cost,
     format_first_pass_approval, format_spec_decisions_summary, format_tokens,
@@ -127,6 +134,7 @@ use crate::session::{
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, Token};
 use crate::v1;
+use crate::views::settings::approvals;
 use crate::views::settings::widgets::{
     card_header, col, divided, notice, row, rows_card, setting_row, title_block,
 };

@@ -5,6 +5,7 @@ use super::tools_rows::{copy_row, disclosure_body};
 use super::updates::PolicyView;
 use super::widgets::{code_row, rows_card, setting_row};
 use super::*;
+use crate::views::routing::fault_simulator::render_fault_simulator;
 
 const SHORT_REVISION: usize = 12;
 
@@ -123,7 +124,6 @@ fn render_developer(
                 snapshot.agents.len(),
                 session.window_registry.len()
             );
-            // The fault simulator goes here, as the last child of this body.
             disclosure_body()
                 .child(code_row(label, backend, bump))
                 .child(copy_row(
@@ -141,6 +141,7 @@ fn render_developer(
                     cx,
                 ))
                 .child(code_row("Loaded state", loaded, bump))
+                .child(render_fault_simulator(session, bump, cx))
         },
     )
 }

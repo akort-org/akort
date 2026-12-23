@@ -3,7 +3,7 @@
 mod app;
 mod app_advanced;
 mod app_update_status;
-mod approval_rule;
+pub(in crate::views) mod approval_rule;
 pub(in crate::views) mod approvals;
 mod bridge;
 mod forge;
@@ -25,8 +25,8 @@ mod updates;
 pub(in crate::views) mod widgets;
 
 pub use approval_rule::{
-    ModelPolicyDraft, build_model_approval_policy, model_policy_editor_feedback,
-    reset_model_policy_editor_to_strict, set_model_policy_editor_draft_for_test,
+    ModelPolicyDraft, RuleValues, RuleView, approval_rule as model_approval_rule,
+    build_model_approval_policy, edit_rule as edit_model_approval_rule,
     strict_default_model_policy,
 };
 pub use bridge::{
@@ -59,7 +59,6 @@ use crate::components;
 use crate::layout::{LayoutRects, PORTRAIT_TOP_FRACTION};
 use crate::session::{
     CoordinationAccountState, DesktopSession, ReceiptOutcome, SettingsAnchor, classify_receipt,
-    resolve_agent_route_view,
 };
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
@@ -162,16 +161,6 @@ fn coord_signin_notice(_coord: &CoordinationAccountState) -> (&'static str, &'st
         "Sign-in requires server handshake",
         "Enter a reachable Coordination Server URL — sign-in completes via server auth handshake",
     )
-}
-
-fn active_thread_route(session: &DesktopSession) -> String {
-    if let Some(root_id) = session.coordinator_agent_id() {
-        let view = resolve_agent_route_view(&session.snapshot, &root_id);
-        if !view.display_full.is_empty() {
-            return view.display_full;
-        }
-    }
-    "No route reported yet".to_owned()
 }
 
 #[cfg(test)]

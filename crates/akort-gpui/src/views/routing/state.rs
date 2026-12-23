@@ -12,13 +12,6 @@ pub(super) enum MatrixFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GuidelinesScope {
-    Global,
-    Repository,
-    RootTree,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UsageScope {
     Thread,
     Tree,
@@ -47,14 +40,6 @@ pub(super) struct RoutingUiState {
     pub(super) capabilities_unread: HashSet<String>,
     pub(super) capabilities_fetched_rev: Option<u64>,
     pub(super) selected_cell: (String, usize),
-    pub(super) selected_role: String,
-    pub(super) guidelines_scope: GuidelinesScope,
-    pub(super) role_drafts: HashMap<(EntityId, String), PolicyDraft>,
-    pub(super) fallback_entries_cache: HashMap<String, CachedFallbackEntries>,
-    pub(super) fallback_entries_fetching: HashSet<(String, u64)>,
-    pub(super) pool_sticky_cache: bool,
-    pub(super) pool_keep_brief_rate_limit: bool,
-    pub(super) pool_exhaust_tier1: bool,
     pub(super) usage_scope: UsageScope,
     pub(super) roi_fetch: Option<RoiFetch>,
     pub(super) roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
@@ -81,14 +66,6 @@ impl Default for RoutingUiState {
             capabilities_unread: HashSet::new(),
             capabilities_fetched_rev: None,
             selected_cell: (HARNESS_CLAUDE.to_owned(), 8),
-            selected_role: "Implementer".to_owned(),
-            guidelines_scope: GuidelinesScope::Repository,
-            role_drafts: HashMap::new(),
-            fallback_entries_cache: HashMap::new(),
-            fallback_entries_fetching: HashSet::new(),
-            pool_sticky_cache: true,
-            pool_keep_brief_rate_limit: true,
-            pool_exhaust_tier1: true,
             usage_scope: UsageScope::Tree,
             roi_fetch: None,
             roi_fingerprint_cache: None,
