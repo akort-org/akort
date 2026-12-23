@@ -1,8 +1,29 @@
 //! MCP servers of the connected machine.
 
+use std::cell::RefCell;
+
 use super::*;
 use crate::components::Tone;
 use crate::views::settings::widgets::switch;
+
+/// What the host last answered for this window, ready to draw.
+struct McpView {
+    servers: Vec<McpServerRow>,
+    loading: bool,
+    fetch_error: Option<String>,
+    toggle_error: Option<String>,
+    pending: HashSet<String>,
+}
+
+fn mcp_view(session_id: EntityId) -> McpView {
+    edit_cache(session_id, |entry| McpView {
+        servers: build_mcp_server_rows(&entry.rows),
+        loading: entry.in_flight,
+        fetch_error: entry.fetch_error.clone(),
+        toggle_error: entry.toggle_error.clone(),
+        pending: entry.pending_toggles.clone(),
+    })
+}
 
 pub(in crate::views) fn render_mcp(
     session: &DesktopSession,
@@ -10,82 +31,83 @@ pub(in crate::views) fn render_mcp(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     ensure_mcp_servers_fetched(session, false, cx);
-    let session_id = cx.entity_id();
-    let (servers, loading, fetch_error, toggle_error, pending) = {
-        let st = ui_state().lock();
-        let entry = st.mcp_servers_cache.get(&session_id);
-        (
-            entry.map_or_else(Vec::new, |e| build_mcp_server_rows(&e.rows)),
-            entry.is_some_and(|e| e.in_flight),
-            entry.and_then(|e| e.fetch_error.clone()),
-            entry.and_then(|e| e.toggle_error.clone()),
-            entry.map(|e| e.pending_toggles.clone()).unwrap_or_default(),
-        )
-    };
-    let env_id = &session.snapshot.environment_id;
-    let env_label = session
-        .snapshot
-        .environments
-        .get(env_id)
-        .map(|e| e.name.clone())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "this machine".to_owned());
-
-    let refresh = components::secondary_button("mcp-refresh", "Refresh").on_click(cx.listener(
-        |s, _: &ClickEvent, _, cx| {
-            ensure_mcp_servers_fetched(s, true, cx);
-            cx.notify();
-        },
-    ));
-    let mut content = col().gap(px(16.0)).child(
-        row()
-            .justify_between()
-            .gap(px(16.0))
-            .child(title_block(
-                format!("Tools on {env_label}"),
-                Some("Servers your agents can call while they work.".into()),
-                bump,
-            ))
-            .child(refresh),
-    );
-    let failed = fetch_error.is_some();
-    if let Some(err) = fetch_error {
-        content = content.child(notice(Tone::Danger, err, bump));
-    }
-    if let Some(err) = toggle_error {
-        content = content.child(notice(Tone::Danger, err, bump).child(
-            components::ghost_button("mcp-toggle-error-dismiss", "Dismiss").on_click(cx.listener(
-                |_, _: &ClickEvent, _, cx| {
-                    dismiss_mcp_toggle_error(cx.entity_id());
-                    cx.notify();
-                },
-            )),
-        ));
-    }
-    if servers.is_empty() {
-        let (title, body) = if loading {
-            ("Loading servers", "Asking the connected machine.")
-        } else if failed {
-            ("Servers could not be loaded", "Refresh to try again.")
-        } else {
-            (
-                "No MCP servers",
-                "Servers configured on this machine appear here.",
-            )
-        };
-        content =
-            content.child(components::card().child(components::empty_state("blocks", title, body)));
+    let view = mcp_view(cx.entity_id());
+    let refresh = if view.loading {
+        components::disabled_cta("mcp-refresh", "Loading…", "Asking the host for its servers")
     } else {
-        let rows: Vec<AnyElement> = servers
-            .into_iter()
-            .map(|server| {
-                let updating = pending.contains(&server.server_key);
-                render_server(server, updating, bump, cx).into_any_element()
-            })
-            .collect();
-        content = content.child(rows_card(rows));
+        components::ghost_button("mcp-refresh", "Refresh").on_click(cx.listener(
+            |s, _: &ClickEvent, _, cx| {
+                ensure_mcp_servers_fetched(s, true, cx);
+                cx.notify();
+            },
+        ))
+    };
+    let head = row()
+        .justify_between()
+        .gap(px(16.0))
+        .child(components::section_label("MCP SERVERS"))
+        .child(
+            refresh
+                .h(px(20.0))
+                .debug_selector(|| "mcp-refresh".to_owned()),
+        );
+    let toggle_error = view.toggle_error.map(|error| {
+        let dismiss = components::ghost_button("mcp-toggle-error-dismiss", "Dismiss")
+            .debug_selector(|| "mcp-toggle-error-dismiss".to_owned())
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                dismiss_mcp_toggle_error(cx.entity_id());
+                cx.notify();
+            }));
+        notice(Tone::Danger, error, bump).child(dismiss)
+    });
+    let content = col().gap(px(10.0)).child(head).children(toggle_error);
+    if view.servers.is_empty() {
+        return content.child(render_no_servers(view.loading, view.fetch_error));
     }
+    let rows: Vec<AnyElement> = view
+        .servers
+        .into_iter()
+        .map(|server| {
+            let updating = view.pending.contains(&server.server_key);
+            render_server(server, updating, bump, cx).into_any_element()
+        })
+        .collect();
     content
+        .children(
+            view.fetch_error
+                .map(|error| notice(Tone::Danger, error, bump)),
+        )
+        .child(rows_card(rows))
+}
+
+fn render_no_servers(loading: bool, error: Option<String>) -> Div {
+    let (selector, title, body) = match (loading, error) {
+        (true, _) => (
+            "mcp-loading",
+            "Loading servers",
+            "Asking the host.".to_owned(),
+        ),
+        (false, Some(error)) => ("mcp-load-failed", "No answer from the host", error),
+        (false, None) => (
+            "mcp-empty",
+            "No MCP servers",
+            "Your agents have no extra tools yet. Servers set up on the host appear here."
+                .to_owned(),
+        ),
+    };
+    components::card()
+        .debug_selector(move || selector.to_owned())
+        .child(components::empty_state("blocks", title, body))
+}
+
+/// Transport names as people know them; an unfamiliar one is shown as the host sent it.
+fn transport_name(key: &str) -> String {
+    match key {
+        "stdio" => "runs on the host".to_owned(),
+        "http" | "streamable_http" => "over HTTP".to_owned(),
+        "" => "connection unknown".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 fn render_server(
@@ -98,24 +120,39 @@ fn render_server(
         1 => "1 tool".to_owned(),
         n => format!("{n} tools"),
     };
+    let failed = server.state_label == "Error";
+    let detail = format!(
+        "{tools}, {}{}",
+        server.transport_label,
+        if failed {
+            ". It stopped with an error. Turn it on to try again."
+        } else {
+            ""
+        }
+    );
     let toggle_id = SharedString::from(format!("mcp-toggle-{}", server.server_key));
+    let selector = toggle_id.to_string();
+    let error_selector = format!("mcp-error-{}", server.server_key);
     let next_enabled = !server.enabled;
     let key = server.server_key;
     let control = if updating {
-        components::disabled_cta(toggle_id, "Updating…", "Applying the change").into_any_element()
+        components::disabled_cta(toggle_id, "Updating…", "Applying the change")
     } else {
-        switch(toggle_id, server.enabled)
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                toggle_mcp_server_state(s, &key, next_enabled, cx);
-            }))
-            .into_any_element()
+        switch(toggle_id, server.enabled).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            toggle_mcp_server_state(s, &key, next_enabled, cx);
+        }))
     };
-    let error = (server.state_label == "Error")
-        .then(|| components::state_pill("Error", Tone::Danger.fg(), Tone::Danger.fill()));
+    let error = failed.then(|| {
+        components::state_pill("Error", Tone::Danger.fg(), Tone::Danger.fill())
+            .debug_selector(move || error_selector)
+    });
     setting_row(
         server.label,
-        Some(format!("{tools}, {}", server.transport_label).into()),
-        row().gap(px(10.0)).children(error).child(control),
+        Some(detail.into()),
+        row()
+            .gap(px(10.0))
+            .children(error)
+            .child(control.debug_selector(move || selector)),
         bump,
     )
 }
@@ -131,7 +168,7 @@ pub struct McpServerRow {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct CachedMcpServers {
+struct CachedMcpServers {
     loaded_env_id: Option<String>,
     in_flight: bool,
     fetch_seq: u64,
@@ -140,6 +177,19 @@ pub(super) struct CachedMcpServers {
     fetch_error: Option<String>,
     toggle_error: Option<String>,
     pending_toggles: HashSet<String>,
+}
+
+thread_local! {
+    /// The server lists by window; only the UI thread reads and writes them.
+    static CACHE: RefCell<HashMap<EntityId, CachedMcpServers>> = RefCell::default();
+}
+
+fn read_cache<T>(session_id: EntityId, read: impl FnOnce(&CachedMcpServers) -> T) -> Option<T> {
+    CACHE.with_borrow(|cache| cache.get(&session_id).map(read))
+}
+
+fn edit_cache<T>(session_id: EntityId, edit: impl FnOnce(&mut CachedMcpServers) -> T) -> T {
+    CACHE.with_borrow_mut(|cache| edit(cache.entry(session_id).or_default()))
 }
 
 pub fn build_mcp_server_rows(servers: &[v1::McpServer]) -> Vec<McpServerRow> {
@@ -151,11 +201,7 @@ pub fn build_mcp_server_rows(servers: &[v1::McpServer]) -> Vec<McpServerRow> {
             } else {
                 s.label.clone()
             };
-            let transport_label = if s.transport_key.trim().is_empty() {
-                "unknown".to_owned()
-            } else {
-                s.transport_key.clone()
-            };
+            let transport_label = transport_name(s.transport_key.trim());
             let state = s
                 .state
                 .and_then(|raw| v1::McpServerState::try_from(raw).ok());
@@ -185,7 +231,7 @@ pub fn build_mcp_server_rows(servers: &[v1::McpServer]) -> Vec<McpServerRow> {
 }
 
 pub fn invalidate_mcp_cache(session_id: EntityId) {
-    ui_state().lock().mcp_servers_cache.remove(&session_id);
+    CACHE.with_borrow_mut(|cache| cache.remove(&session_id));
 }
 
 pub fn reset_mcp_cache_for_test(session_id: EntityId) {
@@ -193,43 +239,27 @@ pub fn reset_mcp_cache_for_test(session_id: EntityId) {
 }
 
 pub fn cached_mcp_servers_for_session(session_id: EntityId) -> Option<Vec<McpServerRow>> {
-    ui_state()
-        .lock()
-        .mcp_servers_cache
-        .get(&session_id)
-        .filter(|entry| entry.loaded_env_id.is_some() && !entry.in_flight)
-        .map(|entry| build_mcp_server_rows(&entry.rows))
+    read_cache(session_id, |entry| {
+        (entry.loaded_env_id.is_some() && !entry.in_flight)
+            .then(|| build_mcp_server_rows(&entry.rows))
+    })
+    .flatten()
 }
 
 pub fn mcp_fetch_count_for_session(session_id: EntityId) -> u64 {
-    ui_state()
-        .lock()
-        .mcp_servers_cache
-        .get(&session_id)
-        .map_or(0, |entry| entry.fetch_count)
+    read_cache(session_id, |entry| entry.fetch_count).unwrap_or(0)
 }
 
 pub fn mcp_toggle_error_for_session(session_id: EntityId) -> Option<String> {
-    ui_state()
-        .lock()
-        .mcp_servers_cache
-        .get(&session_id)
-        .and_then(|entry| entry.toggle_error.clone())
+    read_cache(session_id, |entry| entry.toggle_error.clone()).flatten()
 }
 
 pub fn mcp_pending_toggles_for_session(session_id: EntityId) -> HashSet<String> {
-    ui_state()
-        .lock()
-        .mcp_servers_cache
-        .get(&session_id)
-        .map(|entry| entry.pending_toggles.clone())
-        .unwrap_or_default()
+    read_cache(session_id, |entry| entry.pending_toggles.clone()).unwrap_or_default()
 }
 
 pub fn dismiss_mcp_toggle_error(session_id: EntityId) {
-    if let Some(entry) = ui_state().lock().mcp_servers_cache.get_mut(&session_id) {
-        entry.toggle_error = None;
-    }
+    edit_cache(session_id, |entry| entry.toggle_error = None);
 }
 
 fn ensure_mcp_servers_fetched(
@@ -239,15 +269,10 @@ fn ensure_mcp_servers_fetched(
 ) {
     let session_id = cx.entity_id();
     let env_id = session.snapshot.environment_id.clone();
-    let seq = {
-        let mut st = ui_state().lock();
-        let entry = st.mcp_servers_cache.entry(session_id).or_default();
+    let seq = edit_cache(session_id, |entry| {
         let env_changed = entry.loaded_env_id.as_deref() != Some(env_id.as_str());
         if !force && !env_changed {
-            return;
-        }
-        if entry.in_flight && !env_changed && !force {
-            return;
+            return None;
         }
         if env_changed {
             entry.rows.clear();
@@ -259,7 +284,10 @@ fn ensure_mcp_servers_fetched(
         entry.fetch_seq = entry.fetch_seq.wrapping_add(1);
         entry.fetch_count = entry.fetch_count.saturating_add(1);
         entry.fetch_error = None;
-        entry.fetch_seq
+        Some(entry.fetch_seq)
+    });
+    let Some(seq) = seq else {
+        return;
     };
     let client = session.store.client();
     let handle = session.rt.spawn(async move {
@@ -289,28 +317,23 @@ fn ensure_mcp_servers_fetched(
     });
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
-        let updated = {
-            let mut st = ui_state().lock();
-            let entry = st.mcp_servers_cache.entry(session_id).or_default();
+        let updated = edit_cache(session_id, |entry| {
             if entry.fetch_seq != seq {
-                false
-            } else {
-                entry.in_flight = false;
-                match outcome {
-                    Ok(Ok(rows)) => {
-                        entry.rows = rows;
-                        entry.fetch_error = None;
-                    }
-                    Ok(Err(err)) => {
-                        entry.fetch_error = Some(format!("list mcp servers: {err}"));
-                    }
-                    Err(join) => {
-                        entry.fetch_error = Some(format!("list mcp servers: {join}"));
-                    }
-                }
-                true
+                return false;
             }
-        };
+            entry.in_flight = false;
+            let failure = match outcome {
+                Ok(Ok(rows)) => {
+                    entry.rows = rows;
+                    return true;
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(join) => join.to_string(),
+            };
+            tracing::warn!(error = %failure, "MCP servers were not loaded");
+            entry.fetch_error = Some(format!("Servers could not be loaded: {failure}"));
+            true
+        });
         if updated {
             let _ = this.update(cx, |_, cx| cx.notify());
         }
@@ -326,14 +349,21 @@ pub fn toggle_mcp_server_state(
 ) {
     let session_id = cx.entity_id();
     let server_key_owned = server_key.to_owned();
-    {
-        let mut st = ui_state().lock();
-        let entry = st.mcp_servers_cache.entry(session_id).or_default();
+    let failure = edit_cache(session_id, |entry| {
         if !entry.pending_toggles.insert(server_key_owned.clone()) {
-            return;
+            return None;
         }
         entry.toggle_error = None;
-    }
+        let name = build_mcp_server_rows(&entry.rows)
+            .into_iter()
+            .find(|row| row.server_key == server_key)
+            .map_or_else(|| server_key.to_owned(), |row| row.label);
+        let state = if enable { "on" } else { "off" };
+        Some(format!("{name} was not turned {state}"))
+    });
+    let Some(failure) = failure else {
+        return;
+    };
     cx.notify();
     let action = if enable {
         v1::McpServerAction::Enable
@@ -357,28 +387,24 @@ pub fn toggle_mcp_server_state(
     cx.spawn(async move |this, cx| {
         let outcome = handle.await;
         this.update(cx, |session, cx| {
-            let mut should_refresh = false;
-            {
-                let mut st = ui_state().lock();
-                let entry = st.mcp_servers_cache.entry(session_id).or_default();
-                entry.pending_toggles.remove(&server_key_owned);
-                match outcome {
-                    Ok(Ok(receipt)) => match classify_receipt("set mcp server", &receipt) {
-                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            should_refresh = true;
-                        }
-                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                            entry.toggle_error = Some(message);
-                        }
-                    },
-                    Ok(Err(err)) => {
-                        entry.toggle_error = Some(format!("set mcp server: {err}"));
+            let error = match outcome {
+                Ok(Ok(receipt)) => match classify_receipt(&failure, &receipt) {
+                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => None,
+                    ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                        Some(message)
                     }
-                    Err(join) => {
-                        entry.toggle_error = Some(format!("set mcp server: {join}"));
-                    }
-                }
+                },
+                Ok(Err(error)) => Some(format!("{failure}: {error}")),
+                Err(join) => Some(format!("{failure}: {join}")),
+            };
+            let should_refresh = error.is_none();
+            if let Some(error) = &error {
+                tracing::warn!(%error, "MCP server change failed");
             }
+            edit_cache(session_id, |entry| {
+                entry.pending_toggles.remove(&server_key_owned);
+                entry.toggle_error = error;
+            });
             if should_refresh {
                 ensure_mcp_servers_fetched(session, true, cx);
             }
@@ -387,4 +413,48 @@ pub fn toggle_mcp_server_state(
         .ok();
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::views::settings::test_support::Harness;
+
+    fn show(h: &mut Harness, edit: impl FnOnce(&mut CachedMcpServers)) {
+        h.session.update(&mut h.vcx, |_, cx| {
+            edit_cache(cx.entity_id(), edit);
+            cx.notify();
+        });
+        h.vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_failed_server_an_empty_host_and_a_failed_load_look_different(cx: &mut TestAppContext) {
+        let mut h = Harness::open(cx, true);
+        h.session.update(&mut h.vcx, |s, cx| {
+            s.open_settings(SettingsPage::Tools, cx);
+        });
+        h.vcx.run_until_parked();
+        assert!(h.shows("mcp-loading"));
+        h.drive();
+        assert!(h.shows("mcp-toggle-linear") && !h.shows("mcp-error-linear"));
+
+        show(&mut h, |entry| {
+            for row in &mut entry.rows {
+                if row.server_key == "linear" {
+                    row.state = Some(v1::McpServerState::Error as i32);
+                }
+            }
+        });
+        assert!(h.shows("mcp-error-linear") && !h.shows("mcp-error-github"));
+
+        show(&mut h, |entry| entry.rows.clear());
+        assert!(h.shows("mcp-empty"));
+        show(&mut h, |entry| {
+            entry.fetch_error = Some("offline".to_owned())
+        });
+        assert!(h.shows("mcp-load-failed") && !h.shows("mcp-empty"));
+    }
 }

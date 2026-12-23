@@ -10,11 +10,11 @@ use akort_gpui::views::routing::{
     toggle_mcp_server_state,
 };
 use akort_gpui::views::settings::{
-    BridgeOperation, BridgeTokenState, FORGE_VAULT_MANAGED_BADGE, ForgeCredentialSourceView,
-    ForgeCredentialStatusView, UpdatePolicyPatch, bridge_token_ui_state, build_updated_policy,
-    forge_ref_cli_command, format_bridge_token_response, format_forge_cli_command,
-    parse_forge_credential_ref, redact_forge_display, reset_bridge_token_ui_state,
-    trigger_mint_bridge_token, trigger_revoke_bridge_token, update_banner_summary,
+    BridgeOperation, BridgeTokenState, ForgeCredentialSourceView, ForgeCredentialStatusView,
+    UpdatePolicyPatch, bridge_token_ui_state, build_updated_policy, forge_ref_cli_command,
+    format_bridge_token_response, format_forge_cli_command, parse_forge_credential_ref,
+    redact_forge_display, reset_bridge_token_ui_state, trigger_mint_bridge_token,
+    trigger_revoke_bridge_token, update_banner_summary,
 };
 use gpui::TestAppContext;
 use std::sync::Arc;
@@ -85,7 +85,7 @@ fn update_banner_summary_reports_phases_and_rollback() {
 
     let available = update_banner_summary(Some(&status(gpui_v1::UpdatePhase::Available)));
     assert_eq!(available.badge, "Update available");
-    assert!(available.headline.contains("v1.2.0"));
+    assert!(available.detail.contains("Version 1.2.0"));
     assert!(!available.is_ready);
     assert!(!available.is_error);
 
@@ -95,7 +95,7 @@ fn update_banner_summary_reports_phases_and_rollback() {
         total_bytes: 100,
     });
     let staging = update_banner_summary(Some(&staging_status));
-    assert_eq!(staging.badge, "Staging");
+    assert_eq!(staging.badge, "Downloading");
     assert!(
         staging
             .progress_pct
@@ -107,27 +107,42 @@ fn update_banner_summary_reports_phases_and_rollback() {
     let mut staged_status = status(gpui_v1::UpdatePhase::Staged);
     staged_status.staged = Some(candidate("1.2.3"));
     let staged = update_banner_summary(Some(&staged_status));
-    assert_eq!(staged.headline, "Update ready · v1.2.3");
+    assert_eq!(staged.badge, "Update ready");
+    assert!(staged.detail.contains("Version 1.2.3"));
     assert!(staged.is_ready);
     assert!(!staged.is_error);
 
     let draining = update_banner_summary(Some(&status(gpui_v1::UpdatePhase::Draining)));
-    assert_eq!(draining.badge, "Draining");
-    assert!(draining.headline.to_lowercase().contains("draining"));
+    assert_eq!(draining.badge, "Waiting for agents");
 
     let rolled_back = update_banner_summary(Some(&status(gpui_v1::UpdatePhase::RolledBack)));
-    assert_eq!(rolled_back.badge, "Rolled back");
-    assert!(rolled_back.headline.to_lowercase().contains("rolled back"));
+    assert_eq!(rolled_back.badge, "Update undone");
+    assert!(rolled_back.detail.contains("previous one was restored"));
     assert!(rolled_back.is_error);
 
     let mut failed_status = status(gpui_v1::UpdatePhase::Failed);
     failed_status.last_error = Some("signature mismatch".to_owned());
     let failed = update_banner_summary(Some(&failed_status));
-    assert_eq!(failed.badge, "Failed");
+    assert_eq!(failed.badge, "Update failed");
     assert!(failed.detail.contains("signature mismatch"));
     assert!(failed.is_error);
 
+    let idle = update_banner_summary(Some(&status(gpui_v1::UpdatePhase::Idle)));
+    assert_eq!(idle.badge, "Not checked yet", "never claimed up to date");
+    let mut checked_status = status(gpui_v1::UpdatePhase::Idle);
+    checked_status
+        .last_checked_at
+        .get_or_insert_default()
+        .seconds = 1_760_000_000;
+    let checked = update_banner_summary(Some(&checked_status));
+    assert_eq!(checked.badge, "Up to date");
+    checked_status.last_error = Some("no route to the release server".to_owned());
+    let failed_check = update_banner_summary(Some(&checked_status));
+    assert_eq!(failed_check.badge, "Last try failed");
+    assert!(failed_check.is_error && failed_check.detail.contains("no route"));
+
     let none = update_banner_summary(None);
+    assert_eq!(none.badge, "Status unknown");
     assert!(!none.is_ready);
     assert!(!none.is_error);
 }
@@ -206,7 +221,6 @@ fn forge_display_and_source_test_never_echo_token_text() {
             && !vault_error.cli_hint.contains("ghp_F264VAULTERROR")
     );
 
-    assert_eq!(FORGE_VAULT_MANAGED_BADGE, "Managed by akortd vault");
     assert_eq!(
         format_forge_cli_command(&ForgeCredentialSourceView::Env("GH_TOKEN".to_owned())).as_deref(),
         Some("akortd --forge-token github=env:GH_TOKEN")
@@ -346,7 +360,7 @@ fn shadow_routing_renders_live_mcp_servers_and_empty_states_without_fakes(cx: &m
     });
     let toggle_err = mcp_toggle_error_for_session(session_id).expect("toggle error");
     assert!(
-        toggle_err.contains("set mcp server"),
+        toggle_err.contains("nonexistent-mcp was not turned off"),
         "unexpected toggle error: {toggle_err}"
     );
     h.session.update(&mut h.vcx, |s, cx| {

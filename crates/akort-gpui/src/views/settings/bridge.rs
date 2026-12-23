@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use super::remote::credential_header;
-use super::widgets::{
-    code_row, col, disclosure, field, notice, row, rows_card, setting_row, value_row,
-};
+use super::parts::{disclosure_row, select};
+use super::tools_rows::{copy_row, disclosure_body};
+use super::widgets::{col, field, notice, row, rows_card, setting_row};
 use super::*;
 use crate::components::Tone;
+use crate::views::needs_you::active_browser_tab_bindings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeTokenDisplay {
@@ -101,7 +101,7 @@ pub fn format_bridge_token_response(
     response: &v1::MintBridgeTokenResponse,
 ) -> Result<BridgeTokenDisplay, String> {
     if let Some(receipt) = response.receipt.as_ref() {
-        match classify_receipt("mint bridge token", receipt) {
+        match classify_receipt("Access was not created", receipt) {
             ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {}
             ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                 return Err(message);
@@ -111,13 +111,13 @@ pub fn format_bridge_token_response(
     let token_id = response.token_id.trim();
     let token_path = response.token_path.trim();
     if token_id.is_empty() || token_path.is_empty() {
-        return Err("mint bridge token: daemon returned incomplete token metadata".to_owned());
+        return Err("Access was not created: the host did not return the token file.".to_owned());
     }
     let expires_at_label = response
         .expires_at
         .as_ref()
         .map(|ts| format_utc_timestamp(ts.seconds, ts.nanos))
-        .unwrap_or_else(|| "Unknown".to_owned());
+        .unwrap_or_else(|| "at an unknown time".to_owned());
     Ok(BridgeTokenDisplay {
         token_id: token_id.to_owned(),
         token_path: token_path.to_owned(),
@@ -172,8 +172,8 @@ pub fn trigger_mint_bridge_token(
                 Ok(Ok(response)) => {
                     format_bridge_token_response(&profile, &response).map(BridgeTokenState::Minted)
                 }
-                Ok(Err(err)) => Err(format!("mint bridge token: {err}")),
-                Err(join) => Err(format!("mint bridge token: {join}")),
+                Ok(Err(err)) => Err(format!("Access was not created: {err}")),
+                Err(join) => Err(format!("Access was not created: {join}")),
             };
             if bridge_ui(session_id, cx).finish(seq, result) {
                 cx.notify();
@@ -200,7 +200,7 @@ pub fn trigger_revoke_bridge_token(
         let outcome = handle.await;
         this.update(cx, |session, cx| {
             let result = match outcome {
-                Ok(Ok(receipt)) => match classify_receipt("revoke bridge token", &receipt) {
+                Ok(Ok(receipt)) => match classify_receipt("Access was not removed", &receipt) {
                     ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
                         Ok(BridgeTokenState::Revoked)
                     }
@@ -208,8 +208,8 @@ pub fn trigger_revoke_bridge_token(
                         Err(message)
                     }
                 },
-                Ok(Err(err)) => Err(format!("revoke bridge token: {err}")),
-                Err(join) => Err(format!("revoke bridge token: {join}")),
+                Ok(Err(err)) => Err(format!("Access was not removed: {err}")),
+                Err(join) => Err(format!("Access was not removed: {join}")),
             };
             let revoked = result.is_ok();
             if bridge_ui(session_id, cx).finish(seq, result) {
@@ -251,44 +251,54 @@ pub(super) fn render_bridge_card(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let session_id = cx.entity_id();
-    let ui = bridge_ui(session_id, cx).clone();
-    let shared_tabs = session.snapshot.tab_bindings.len();
+    let ui = bridge_ui(cx.entity_id(), cx).clone();
+    let shared_tabs = active_browser_tab_bindings(&session.snapshot).len();
+    let shared_tabs = components::text(
+        theme::size::CHROME + bump,
+        theme::BODY,
+        shared_tabs.to_string(),
+    );
     let (label, tone) = match (&ui.token.pending, &ui.token.confirmed) {
-        (Some(BridgeOperation::Minting { .. }), _) => ("Pairing", Tone::Info),
+        (Some(BridgeOperation::Minting { .. }), _) => ("Creating access", Tone::Info),
         (Some(BridgeOperation::Revoking), _) => ("Removing access", Tone::Info),
-        (None, BridgeTokenState::Minted(_)) => ("Ready to pair", Tone::Positive),
         (None, _) if ui.token.error.is_some() => ("Failed", Tone::Danger),
+        (None, BridgeTokenState::Minted(_)) => ("Ready to pair", Tone::Positive),
         (None, BridgeTokenState::Idle) => ("Not paired here", Tone::Neutral),
         (None, BridgeTokenState::Revoked) => ("Access removed", Tone::Neutral),
     };
-    let header = credential_header(
+    let status = setting_row(
         "Browser pairing",
-        "Lets the Akort extension share browser tabs with your agents.",
-        components::state_pill(label, tone.fg(), tone.fill()),
+        Some("Lets the Akort extension share browser tabs with your agents.".into()),
+        components::state_pill(label, tone.fg(), tone.fill())
+            .debug_selector(move || format!("settings-bridge-status:{label}")),
         bump,
     );
-
-    let ttl = components::segmented(BRIDGE_TTL_PRESETS.into_iter().map(|(ttl, label)| {
-        components::segment(
-            SharedString::from(format!("settings-bridge-ttl-{label}")),
-            label,
-            ui.ttl_secs == ttl,
-        )
-        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-            bridge_ui(session_id, cx).ttl_secs = ttl;
-            cx.notify();
-        }))
-    }));
-
+    let expires = select(
+        session,
+        "settings-bridge-ttl",
+        BRIDGE_TTL_PRESETS
+            .into_iter()
+            .find(|(ttl, _)| *ttl == ui.ttl_secs)
+            .map_or("Custom", |(_, label)| label),
+        BRIDGE_TTL_PRESETS.map(|(ttl, label)| (label.into(), ttl)),
+        |_, ttl, cx| bridge_ui(cx.entity_id(), cx).ttl_secs = ttl,
+        bump,
+        cx,
+    );
     let mut rows = vec![
-        header.into_any_element(),
-        value_row("Tabs shared now", shared_tabs.to_string(), bump).into_any_element(),
-        setting_row("Access expires after", None, ttl, bump).into_any_element(),
+        status.into_any_element(),
+        setting_row("Tabs shared now", None, shared_tabs, bump).into_any_element(),
         setting_row(
-            "Pairing token",
-            Some("Saved in a private file on the host, never shown here.".into()),
-            render_actions(session, &ui, cx),
+            "Access expires after",
+            Some("Used the next time you create access.".into()),
+            expires,
+            bump,
+        )
+        .into_any_element(),
+        setting_row(
+            "Extension access",
+            Some("Kept in a private file on the host, never shown here.".into()),
+            render_actions(&ui, cx),
             bump,
         )
         .into_any_element(),
@@ -296,32 +306,55 @@ pub(super) fn render_bridge_card(
     if let Some(outcome) = render_outcome(&ui.token, bump) {
         rows.push(col().p(px(12.0)).child(outcome).into_any_element());
     }
-    rows.push(
-        disclosure("settings-bridge-advanced", "Advanced", bump, cx, |cx| {
-            let profile = bridge_profile_input(cx);
-            let mut body = col().child(field("Browser profile", profile, bump));
-            if let BridgeTokenState::Minted(display) = &ui.token.confirmed {
-                body = body.child(
-                    col()
-                        .child(code_row("Token id", display.token_id.clone(), bump))
-                        .child(code_row("Token file", display.token_path.clone(), bump))
-                        .child(code_row("Profile", display.profile_id.clone(), bump)),
-                );
-            }
-            body
-        })
-        .into_any_element(),
-    );
+    rows.push(render_advanced(&ui, bump, cx).into_any_element());
     rows_card(rows)
 }
 
-fn render_actions(
-    session: &DesktopSession,
-    ui: &BridgeUi,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let coord = &session.coordination_account;
-    let sign_in_is_primary = coord.enabled && !coord.signed_in;
+fn render_advanced(ui: &BridgeUi, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let profile = ui.profile_draft.trim();
+    let value = if profile.is_empty() {
+        "No profile".to_owned()
+    } else {
+        format!("Profile: {profile}")
+    };
+    disclosure_row(
+        "settings-bridge-advanced",
+        "Advanced",
+        None,
+        value,
+        bump,
+        cx,
+        |cx| {
+            let input = bridge_profile_input(cx);
+            let body = disclosure_body().child(field("Browser profile", input, bump));
+            let BridgeTokenState::Minted(display) = &ui.token.confirmed else {
+                return body;
+            };
+            let rows = [
+                (
+                    "settings-bridge-copy-file",
+                    "Token file",
+                    display.token_path.clone(),
+                ),
+                (
+                    "settings-bridge-copy-profile",
+                    "Profile with access",
+                    display.profile_id.clone(),
+                ),
+                (
+                    "settings-bridge-copy-id",
+                    "Token id",
+                    display.token_id.clone(),
+                ),
+            ];
+            body.child(
+                col().children(rows.map(|(id, label, value)| copy_row(id, label, value, bump, cx))),
+            )
+        },
+    )
+}
+
+fn render_actions(ui: &BridgeUi, cx: &mut Context<DesktopSession>) -> Div {
     let minted = match &ui.token.confirmed {
         BridgeTokenState::Minted(display) => Some(display.token_id.clone()),
         _ => None,
@@ -329,16 +362,16 @@ fn render_actions(
     let (revoke_label, mint_label, reason) = match &ui.token.pending {
         Some(BridgeOperation::Revoking) => (
             "Removing…",
-            "Replace token",
+            "Replace access",
             Some("Waiting for the host to remove access"),
         ),
         Some(BridgeOperation::Minting { .. }) => (
             "Remove access",
             "Creating…",
-            Some("Waiting for the host to create the token"),
+            Some("Waiting for the host to create access"),
         ),
-        None if minted.is_some() => ("Remove access", "Replace token", None),
-        None => ("Remove access", "Create token", None),
+        None if minted.is_some() => ("Remove access", "Replace access", None),
+        None => ("Remove access", "Create access", None),
     };
     let mut actions = row().gap(px(8.0));
     if let Some(token_id) = minted.clone() {
@@ -357,7 +390,7 @@ fn render_actions(
     let mint = match reason {
         Some(reason) => components::disabled_cta("settings-bridge-mint", mint_label, reason),
         None => {
-            let button = if minted.is_some() || sign_in_is_primary {
+            let button = if minted.is_some() {
                 components::secondary_button("settings-bridge-mint", mint_label)
             } else {
                 components::primary_button("settings-bridge-mint", mint_label)
@@ -376,7 +409,7 @@ fn render_outcome(token: &BridgeTokenUi, bump: f32) -> Option<Div> {
     let confirmed = match (&token.pending, &token.confirmed) {
         (Some(BridgeOperation::Minting { profile_id }), _) => Some(notice(
             Tone::Info,
-            format!("Creating a token for the {profile_id} profile…"),
+            format!("Creating access for the {profile_id} profile…"),
             bump,
         )),
         (Some(BridgeOperation::Revoking), _) => {
@@ -385,12 +418,12 @@ fn render_outcome(token: &BridgeTokenUi, bump: f32) -> Option<Div> {
         (None, BridgeTokenState::Idle) => None,
         (None, BridgeTokenState::Minted(display)) => Some(notice(
             Tone::Positive,
-            format!("Token ready. Expires {}.", display.expires_at_label),
+            format!("Access created. Expires {}.", display.expires_at_label),
             bump,
         )),
         (None, BridgeTokenState::Revoked) => Some(notice(
             Tone::Neutral,
-            "The last token no longer works. Create a new one to pair again.",
+            "The extension can no longer reach your agents. Create access to pair again.",
             bump,
         )),
     };

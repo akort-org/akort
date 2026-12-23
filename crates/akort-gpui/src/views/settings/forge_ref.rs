@@ -41,28 +41,21 @@ fn is_valid_forge_secret_path(path: &str) -> bool {
 pub fn parse_forge_credential_ref(raw: &str) -> Result<ForgeCredentialSourceView, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(
-            "Forge credential reference must be env:NAME or file:/absolute/path".to_owned(),
-        );
+        return Err(REF_FORMAT.to_owned());
     }
     if let Some(name) = trimmed.strip_prefix("env:") {
         if is_valid_forge_env_name(name) {
             return Ok(ForgeCredentialSourceView::Env(name.to_owned()));
         }
-        return Err("Environment reference must use an identifier like env:GH_TOKEN".to_owned());
+        return Err("Enter a variable name like env:GH_TOKEN.".to_owned());
     }
     if let Some(path) = trimmed.strip_prefix("file:") {
         if is_valid_forge_secret_path(path) {
             return Ok(ForgeCredentialSourceView::File(path.to_owned()));
         }
-        return Err(
-            "File reference must use an absolute path like file:/run/secrets/gh".to_owned(),
-        );
+        return Err("Enter a full path like file:/run/secrets/gh.".to_owned());
     }
-    Err(
-        "Forge credential reference must be env:NAME or file:/absolute/path (never a raw token)"
-            .to_owned(),
-    )
+    Err(REF_FORMAT.to_owned())
 }
 
 pub fn redact_forge_display(status: &ForgeCredentialStatusView) -> ForgeCredentialDisplay {
@@ -106,7 +99,7 @@ pub fn redact_forge_display(status: &ForgeCredentialStatusView) -> ForgeCredenti
     }
 }
 
-pub const FORGE_VAULT_MANAGED_BADGE: &str = "Managed by akortd vault";
+const REF_FORMAT: &str = "Enter env:NAME or file:/absolute/path, never the token itself.";
 
 fn shell_quote_arg(arg: &str) -> String {
     let is_safe = !arg.is_empty()
@@ -145,8 +138,5 @@ pub fn forge_ref_helper_error(raw: &str) -> Option<String> {
 
 pub fn forge_ref_cli_command(raw: &str) -> Result<String, String> {
     let source = parse_forge_credential_ref(raw)?;
-    format_forge_cli_command(&source).ok_or_else(|| {
-        "Forge credential reference must be env:NAME or file:/absolute/path (never a raw token)"
-            .to_owned()
-    })
+    format_forge_cli_command(&source).ok_or_else(|| REF_FORMAT.to_owned())
 }

@@ -6,6 +6,7 @@ use super::approval_rule::{edit_listed_rule, model_key_input, model_role_input, 
 use super::bridge::confirm_token_for_test;
 use super::test_support::Harness;
 use super::*;
+use crate::session::SettingsPage;
 
 const ROLE: &str = "builder";
 const OPEN: &str = "model-open";
