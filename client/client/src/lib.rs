@@ -1,20 +1,15 @@
 //! Akort client SDK: one transport-neutral `AkortClient`, the shared `AkortStore` reducer, `GrpcTransport` and the Shadow peer.
 
 pub use akort_client_core::{staging, transcripts};
+pub use akort_client_grpc::mesh;
 pub use akort_client_shadow as shadow;
 pub use akort_proto::v1;
 
-use akort_client_core::{client, identity, pairing, sync};
+#[cfg(test)]
+use akort_client_core::client;
 
-mod grpc;
-pub mod mesh;
-mod relay_pairing;
 #[cfg(test)]
 mod tests;
-mod transport;
-
-#[cfg(test)]
-use akort_client_core::test_support;
 
 #[cfg(feature = "test-support")]
 pub use akort_client_core::ShutdownProbe;
@@ -52,6 +47,8 @@ pub use akort_client_core::{
     mint_bridge_token_request, named_login_outcome, parse_query, subscribe_request_digest,
     subscribe_scope_digest, validate_transcript_attachments,
 };
-pub use grpc::{GrpcAuth, GrpcTransport, http_uri};
+pub use akort_client_grpc::{
+    BackendMode, ConnectedClient, GrpcAuth, GrpcTransport, RelayTls, connect, connect_with_auth,
+    http_uri,
+};
 pub use shadow::{ScenarioInput, ShadowBackend, ShadowControls};
-pub use transport::{BackendMode, ConnectedClient, RelayTls, connect, connect_with_auth};

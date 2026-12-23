@@ -16,6 +16,7 @@ test-support = ["akort-client-core/test-support"]
 
 [dependencies]
 akort-client-core.workspace = true
+akort-client-grpc.workspace = true
 akort-client-shadow.workspace = true
 akort-proto.workspace = true
 akort-mesh.workspace = true

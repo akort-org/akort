@@ -171,6 +171,7 @@ name = "akort-client"
 version = "0.1.0"
 dependencies = [
  "akort-client-core",
+ "akort-client-grpc",
  "akort-client-shadow",
  "akort-daemon",
  "akort-mesh",
@@ -225,6 +226,36 @@ dependencies = [
 [[package]]
 name = "akort-client-grpc"
 version = "0.1.0"
+dependencies = [
+ "akort-client-core",
+ "akort-client-shadow",
+ "akort-mesh",
+ "akort-proto",
+ "base64 0.22.1",
+ "chrono",
+ "ed25519-dalek",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "prost",
+ "rand 0.9.5",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "tonic",
+ "tower",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-client-shadow"
