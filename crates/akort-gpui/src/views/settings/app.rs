@@ -3,6 +3,8 @@
 use super::parts::{anchor_target, page_title};
 use super::widgets::{col, rows_card, section, setting_row, switch};
 use super::*;
+use crate::theme::{ThemeId, Token};
+use gpui::{Stateful, prelude::FluentBuilder as _};
 
 pub(in crate::views) fn render_app(
     session: &DesktopSession,
@@ -11,6 +13,14 @@ pub(in crate::views) fn render_app(
 ) -> Div {
     let bump = layout.type_bump;
     let at = SettingsAnchor::Section;
+    let appearance = section(
+        "APPEARANCE",
+        div()
+            .grid()
+            .grid_cols(2)
+            .gap(px(10.0))
+            .children(ThemeId::ALL.map(|id| theme_card(id, bump, cx))),
+    );
     let display = section("LAYOUT", render_layout_card(session, bump, cx));
     let updates = section("UPDATES", updates::render_updates_card(session, bump, cx));
     let advanced = section(
@@ -20,6 +30,7 @@ pub(in crate::views) fn render_app(
     col()
         .gap(px(24.0))
         .child(page_title("App", None, None, bump))
+        .child(anchor_target(session, &at("appearance"), appearance, cx))
         .child(anchor_target(session, &at("layout"), display, cx))
         .child(anchor_target(session, &at("updates"), updates, cx))
         .child(anchor_target(session, &at("advanced"), advanced, cx))
@@ -66,4 +77,79 @@ fn render_layout_card(
         bump,
     );
     rows_card([sidebar, split].map(IntoElement::into_any_element))
+}
+
+/// A selectable theme with a miniature of its own surfaces, whichever theme is active.
+fn theme_card(id: ThemeId, bump: f32, cx: &mut Context<DesktopSession>) -> Stateful<Div> {
+    let selected = theme::active() == id;
+    let colors = id.palette();
+    let bar = |width: f32, color: u32| {
+        div()
+            .w(px(width))
+            .h(px(4.0))
+            .rounded_full()
+            .bg(Token(color))
+    };
+    let preview = div()
+        .flex()
+        .flex_row()
+        .h(px(56.0))
+        .rounded(px(6.0))
+        .overflow_hidden()
+        .bg(Token(colors.bg))
+        .border_1()
+        .border_color(Token(colors.card_edge))
+        .child(div().w(px(30.0)).h_full().bg(Token(colors.nav)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .justify_center()
+                .gap(px(5.0))
+                .m(px(6.0))
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .bg(Token(colors.panel))
+                .child(bar(56.0, theme::BODY.hex()))
+                .child(bar(78.0, colors.surface_active))
+                .child(bar(30.0, colors.primary)),
+        );
+
+    div()
+        .id(SharedString::from(format!("settings-theme-{}", id.key())))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .min_w_0()
+        .p(px(8.0))
+        .rounded(px(10.0))
+        .bg(theme::PANEL)
+        .border_2()
+        .border_color(if selected {
+            theme::ACCENT
+        } else {
+            theme::CARD_EDGE
+        })
+        .when(!selected, |card| {
+            card.hover(|s| s.border_color(theme::HOVER_EDGE))
+        })
+        .cursor_pointer()
+        .child(preview)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::title(theme::size::CHROME + bump, id.label()))
+                .when(selected, |row| {
+                    row.child(components::icon("check", 12.0, theme::ACCENT))
+                }),
+        )
+        .child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            id.description(),
+        ))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.set_theme(id, cx)))
 }

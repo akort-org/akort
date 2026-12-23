@@ -7,6 +7,7 @@ mod cli;
 mod handoff;
 mod storage;
 mod supervisor;
+mod theme_pref;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -299,6 +300,7 @@ fn run_app(
 ) -> ExitCode {
     let exit = Rc::new(Cell::new(0u8));
     let app_exit = exit.clone();
+    let state_dir = args.state_dir.clone();
     gpui_platform::application()
         .with_assets(AkortAssets)
         .run(move |cx: &mut App| {
@@ -309,6 +311,10 @@ fn run_app(
                 return;
             }
             akort_gpui::views::shortcuts::register_keybindings(cx);
+            // Screenshots stay on the reference theme regardless of the saved preference.
+            if args.screenshot.is_none() {
+                theme::set_active(theme_pref::load(&state_dir));
+            }
             if args.screenshot.is_some() {
                 cx.set_reduce_motion(true);
             }
@@ -332,6 +338,17 @@ fn run_app(
                 }
                 session
             });
+            let mut saved_theme = theme::active();
+            cx.observe(&session, move |_, _| {
+                let current = theme::active();
+                if current != saved_theme {
+                    saved_theme = current;
+                    if let Err(error) = theme_pref::save(&state_dir, current) {
+                        eprintln!("cannot save theme preference: {error}");
+                    }
+                }
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

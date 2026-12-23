@@ -269,6 +269,31 @@ fn parse_rust_hex(rhs: &[&str], label: &str) -> Option<u32> {
     Some(u32::from_str_radix(&clean, 16).unwrap())
 }
 
+/// The OLED value behind a `Token::themed(Slot::X)` constant.
+fn oled_hex(slot: &str) -> u32 {
+    let mut field = String::new();
+    for (i, c) in slot.chars().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() {
+            field.push('_');
+        }
+        field.push(c.to_ascii_lowercase());
+    }
+    let src = repo_file("src/theme/palette.rs");
+    let toks = tokenize_rust(&src);
+    let start = toks
+        .windows(2)
+        .position(|w| w == ["static", "OLED"])
+        .expect("OLED palette");
+    let (open, _) = find_top(&toks, start, &["{"], false).expect("OLED body");
+    let body = &toks[open..match_delim(&toks, open, "{", "}")];
+    let value = body
+        .windows(3)
+        .find(|w| w[0] == field && w[1] == ":")
+        .unwrap_or_else(|| panic!("OLED palette lacks `{field}`"))[2];
+    let hex = value.strip_prefix("0x").expect("hex literal");
+    u32::from_str_radix(hex, 16).expect("hex literal")
+}
+
 fn parse_theme_inventory(source: &str) -> ThemeInventory {
     let toks = strip_cfg_test(&tokenize_rust(source));
     let (mut inv, mut i) = (ThemeInventory::default(), 0usize);
@@ -301,7 +326,22 @@ fn parse_theme_inventory(source: &str) -> ThemeInventory {
         }
         let (semi, _) = find_top(&toks, eq + 1, &[";"], false)
             .unwrap_or_else(|| panic!("unterminated `{name}`"));
-        match parse_rust_hex(&toks[eq + 1..semi], name) {
+        let hex = match &toks[eq + 1..semi] {
+            [
+                "Token",
+                ":",
+                ":",
+                "themed",
+                "(",
+                "Slot",
+                ":",
+                ":",
+                slot,
+                ")",
+            ] => Some(oled_hex(slot)),
+            rhs => parse_rust_hex(rhs, name),
+        };
+        match hex {
             Some(hex) => assert!(
                 inv.literals.insert(name.to_owned(), hex).is_none(),
                 "dup `{name}`"

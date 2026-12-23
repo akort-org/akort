@@ -257,7 +257,6 @@ fn what_does_not_work_yet_is_never_found(cx: &mut TestAppContext) {
     let mut shell = Shell::open(cx);
     shell.search("quota");
     for hidden in [
-        "theme",
         "dark mode",
         "sync",
         "own server",
@@ -275,11 +274,11 @@ fn what_does_not_work_yet_is_never_found(cx: &mut TestAppContext) {
     ] {
         assert_eq!(shell.ids(hidden), [""; 0], "{hidden}");
     }
-    shell.search("theme");
-    assert!(shell.has("settings-results-none") && shell.has("No results for “theme”"));
+    shell.search("sync");
+    assert!(shell.has("settings-results-none") && shell.has("No results for “sync”"));
     assert!(!shell.has("settings-results-hints"));
     shell.press("enter");
-    assert_eq!(shell.query(), "theme", "Enter has nothing to open");
+    assert_eq!(shell.query(), "sync", "Enter has nothing to open");
     shell.act(|s, _| s.dev_mode = true);
     assert_eq!(shell.ids("developer"), ["app-developer"]);
 }

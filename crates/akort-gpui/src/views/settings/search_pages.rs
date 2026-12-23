@@ -60,6 +60,14 @@ pub(super) fn app(
         page_entry(SearchGroup::App, "page-app", "App", SettingsPage::App)
             .synonyms("general preferences"),
         row(
+            "app-theme",
+            "Theme",
+            "App / Appearance",
+            section("appearance"),
+        )
+        .value(crate::theme::active().label())
+        .synonyms("appearance color dark oled graphite midnight ember"),
+        row(
             "app-sidebar",
             "Show sidebar labels",
             "App / Layout",
