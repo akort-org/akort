@@ -87,6 +87,19 @@ uniffi = "0.33.0"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 
+# Line tables keep backtraces useful; full DWARF dominates link time and target size.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = 0
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
