@@ -396,6 +396,7 @@ fn a_refused_approval_rule_leaves_the_saved_order_alone(cx: &mut TestAppContext)
     assert_eq!(page.rule(OPUS).min_remaining_quota_pct, Some(50));
     assert!(page.has("models-save-blocked") && page.has("settings-nav-unsaved"));
     page.click("models-save-discard");
+    page.loaded();
     assert_eq!(page.shown_rule(OPUS).values(), values(false, Some(50)));
     assert_eq!(page.row(ROLE).chain, "Claude Opus → GPT-5");
     assert!(!page.has("settings-nav-unsaved"));
