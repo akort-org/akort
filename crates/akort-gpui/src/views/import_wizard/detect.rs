@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -96,7 +98,10 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
     let mut seen_roots = HashSet::new();
     #[cfg(unix)]
     let mut seen_root_inodes: HashMap<(u64, u64), String> = HashMap::new();
+    #[cfg(unix)]
     let mut root_aliases = Vec::new();
+    #[cfg(not(unix))]
+    let root_aliases = Vec::new();
     let mut seen_repos = HashSet::new();
     let mut repos = Vec::new();
     let mut visited = 0usize;
@@ -115,6 +120,7 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
         if !seen_roots.insert(canon_root.clone()) {
             continue;
         }
+        #[cfg(unix)]
         let norm_root = normalize_workspace_key(&canon_root.to_string_lossy())
             .unwrap_or_else(|| canon_root.to_string_lossy().into_owned());
         #[cfg(unix)]
