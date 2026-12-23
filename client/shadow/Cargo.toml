@@ -1,0 +1,11 @@
+[package]
+name = "akort-client-shadow"
+description = "Deterministic in-memory Shadow backend implementing AkortClient."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

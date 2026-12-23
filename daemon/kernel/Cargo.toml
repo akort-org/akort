@@ -1,0 +1,11 @@
+[package]
+name = "akort-daemon-kernel"
+description = "Daemon kernel: errors, clock, state, SQLite storage and migrations, transcripts, telemetry rows and local IPC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

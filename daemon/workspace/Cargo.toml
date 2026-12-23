@@ -1,0 +1,11 @@
+[package]
+name = "akort-daemon-workspace"
+description = "Projects, git worktrees, pull request sync, docs and design sources."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

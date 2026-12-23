@@ -205,6 +205,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-client-core"
+version = "0.1.0"
+
+[[package]]
+name = "akort-client-grpc"
+version = "0.1.0"
+
+[[package]]
+name = "akort-client-shadow"
+version = "0.1.0"
+
+[[package]]
 name = "akort-daemon"
 version = "0.1.0"
 dependencies = [
@@ -260,6 +272,58 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
 ]
+
+[[package]]
+name = "akort-daemon-authz"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-containment"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-import"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-kernel"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-lanes"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-mcp"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-mission"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-plan-engine"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-routing"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-runtime"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-supervisor"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-updater"
+version = "0.1.0"
+
+[[package]]
+name = "akort-daemon-workspace"
+version = "0.1.0"
 
 [[package]]
 name = "akort-desktop"
@@ -394,6 +458,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-provider-antigravity"
+version = "0.1.0"
+
+[[package]]
+name = "akort-provider-claude"
+version = "0.1.0"
+
+[[package]]
+name = "akort-provider-codex"
+version = "0.1.0"
+
+[[package]]
+name = "akort-provider-local-v1"
+version = "0.1.0"
+
+[[package]]
+name = "akort-provider-opencode"
+version = "0.1.0"
+
+[[package]]
+name = "akort-provider-types"
+version = "0.1.0"
+
+[[package]]
+name = "akort-providers"
+version = "0.1.0"
+
+[[package]]
 name = "akort-shim"
 version = "0.1.0"
 dependencies = [
@@ -408,6 +500,42 @@ dependencies = [
 
 [[package]]
 name = "akort-test-alloc"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-chat"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-design"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-docs"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-kit"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-onboarding"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-plan"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-session"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-settings"
+version = "0.1.0"
+
+[[package]]
+name = "akort-ui-work"
 version = "0.1.0"
 
 [[package]]

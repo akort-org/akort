@@ -1,0 +1,11 @@
+[package]
+name = "akort-daemon-lanes"
+description = "Lane bundles, worktree pool and contained lane processes for mesh dispatch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

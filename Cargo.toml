@@ -13,6 +13,38 @@ members = [
     "daemon/evals",
     "apps/browser-host",
     "core/shim",
+    "client/core",
+    "client/shadow",
+    "client/grpc",
+    "providers/types",
+    "providers/core",
+    "providers/claude",
+    "providers/codex",
+    "providers/antigravity",
+    "providers/opencode",
+    "providers/local-v1",
+    "daemon/kernel",
+    "daemon/containment",
+    "daemon/authz",
+    "daemon/routing",
+    "daemon/workspace",
+    "daemon/lanes",
+    "daemon/import",
+    "daemon/updater",
+    "daemon/mission",
+    "daemon/plan-engine",
+    "daemon/runtime",
+    "daemon/mcp",
+    "daemon/supervisor",
+    "ui/kit",
+    "ui/session",
+    "ui/design",
+    "ui/settings",
+    "ui/work",
+    "ui/plan",
+    "ui/chat",
+    "ui/onboarding",
+    "ui/docs",
 ]
 
 [workspace.package]
@@ -32,6 +64,38 @@ akort-daemon = { path = "daemon/daemon" }
 akort-shim = { path = "core/shim" }
 akort-gpui = { path = "ui/gpui" }
 akort-test-alloc = { path = "core/test-alloc" }
+akort-client-core = { path = "client/core" }
+akort-client-shadow = { path = "client/shadow" }
+akort-client-grpc = { path = "client/grpc" }
+akort-provider-types = { path = "providers/types" }
+akort-providers = { path = "providers/core" }
+akort-provider-claude = { path = "providers/claude" }
+akort-provider-codex = { path = "providers/codex" }
+akort-provider-antigravity = { path = "providers/antigravity" }
+akort-provider-opencode = { path = "providers/opencode" }
+akort-provider-local-v1 = { path = "providers/local-v1" }
+akort-daemon-kernel = { path = "daemon/kernel" }
+akort-daemon-containment = { path = "daemon/containment" }
+akort-daemon-authz = { path = "daemon/authz" }
+akort-daemon-routing = { path = "daemon/routing" }
+akort-daemon-workspace = { path = "daemon/workspace" }
+akort-daemon-lanes = { path = "daemon/lanes" }
+akort-daemon-import = { path = "daemon/import" }
+akort-daemon-updater = { path = "daemon/updater" }
+akort-daemon-mission = { path = "daemon/mission" }
+akort-daemon-plan-engine = { path = "daemon/plan-engine" }
+akort-daemon-runtime = { path = "daemon/runtime" }
+akort-daemon-mcp = { path = "daemon/mcp" }
+akort-daemon-supervisor = { path = "daemon/supervisor" }
+akort-ui-kit = { path = "ui/kit" }
+akort-ui-session = { path = "ui/session" }
+akort-ui-design = { path = "ui/design" }
+akort-ui-settings = { path = "ui/settings" }
+akort-ui-work = { path = "ui/work" }
+akort-ui-plan = { path = "ui/plan" }
+akort-ui-chat = { path = "ui/chat" }
+akort-ui-onboarding = { path = "ui/onboarding" }
+akort-ui-docs = { path = "ui/docs" }
 
 tonic = "0.14.10"
 tonic-prost = "0.14.10"
