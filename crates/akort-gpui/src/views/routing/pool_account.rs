@@ -230,12 +230,13 @@ fn render_actions(
         let harness = account.harness_key.clone();
         let pool = account_pool_key(&session.snapshot, &harness);
         let account_id = id.to_owned();
-        named(format!("reconnect-{id}"), |id| danger(id, "Reconnect")).on_click(cx.listener(
-            move |s, _: &ClickEvent, _, cx| {
-                ui_state().lock().expanded_account_actions = None;
-                s.reconnect_account(&harness, &account_id, pool.clone(), cx);
-            },
-        ))
+        named(format!("reconnect-{id}"), |id| {
+            components::secondary_button(id, "Reconnect")
+        })
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            ui_state().lock().expanded_account_actions = None;
+            s.reconnect_account(&harness, &account_id, pool.clone(), cx);
+        }))
     } else {
         let button = named(format!("disconnect-{id}"), |id| danger(id, "Disconnect"));
         status_button(button, id, account, Status::AccountStatusDisconnected, cx)

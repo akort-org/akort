@@ -98,11 +98,7 @@ pub(in crate::views) fn disclosure_row(
                 .truncate(),
         )
         .child(components::icon(
-            if open {
-                "chevron-down"
-            } else {
-                "chevron-right"
-            },
+            if open { "chevron-up" } else { "chevron-down" },
             14.0,
             theme::MUTED,
         ))
