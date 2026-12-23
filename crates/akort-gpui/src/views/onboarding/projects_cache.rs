@@ -186,17 +186,6 @@ pub fn should_offer_create_project(snapshot: &StoreSnapshot, projects: &[v1::Pro
     projects.is_empty() && snapshot.missions.is_empty()
 }
 
-pub fn fresh_state_onboarding_step(
-    snapshot: &StoreSnapshot,
-    projects: &[v1::Project],
-) -> OnboardingStep {
-    if should_offer_create_project(snapshot, projects) {
-        OnboardingStep::Project
-    } else {
-        OnboardingStep::Connect
-    }
-}
-
 pub fn open_create_project_flow(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     session.open_management(
         Some(ManagementView::Onboarding(OnboardingStep::Project)),

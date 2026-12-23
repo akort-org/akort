@@ -36,10 +36,9 @@ pub use catalog_probe::probe_local_providers_in;
 pub use projects_cache::{
     DetectedImportSource, DetectedLocalRepo, RESERVED_WORKSPACE_KIND, apply_create_project_receipt,
     build_create_project_command, cached_projects_for_env, cached_projects_snapshot,
-    discover_local_git_repos_in, discover_local_import_sources_in, fresh_state_onboarding_step,
-    last_created_project_id, last_created_project_id_for_env, merge_projects_page_for_tests,
-    open_create_project_flow, should_offer_create_project, submit_create_project,
-    workspace_kind_label,
+    discover_local_git_repos_in, discover_local_import_sources_in, last_created_project_id,
+    last_created_project_id_for_env, merge_projects_page_for_tests, open_create_project_flow,
+    should_offer_create_project, submit_create_project, workspace_kind_label,
 };
 #[cfg(any(test, debug_assertions))]
 pub use state::reset_onboarding_state_for_tests;

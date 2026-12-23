@@ -21,9 +21,7 @@ use std::collections::HashSet;
 use gpui::{AnyElement, Context, Entity, FocusHandle, Subscription, Task};
 
 use crate::layout::{LayoutRects, compute_layout_full};
-use crate::session::{
-    DesktopSession, ManagementView, OnboardingStep, SettingsAnchor, SettingsPage,
-};
+use crate::session::{DesktopSession, ManagementView, SettingsAnchor, SettingsPage};
 use crate::views::shortcuts::DismissTarget;
 
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
@@ -71,15 +69,14 @@ pub fn open_update_settings(session: &mut DesktopSession, cx: &mut Context<Deskt
     session.refresh_update_status(cx);
 }
 
-pub fn should_auto_enter_create_project(session: &DesktopSession) -> bool {
+/// Whether setup opens by itself: only on a fresh install that never skipped it, and never over an open step.
+pub fn should_start_setup(session: &DesktopSession) -> bool {
     session.projects_loaded
         && session.is_fresh_empty_state()
         && !session.fresh_onboarding_dismissed
+        && session.store.setup_skipped() == Some(false)
         && !session.settings_open
-        && matches!(
-            session.active_management,
-            None | Some(ManagementView::Home | ManagementView::Onboarding(OnboardingStep::Connect))
-        )
+        && matches!(session.active_management, None | Some(ManagementView::Home))
 }
 
 #[derive(Debug, Default)]
@@ -132,7 +129,8 @@ pub struct RootView {
     splitter_hovered: bool,
     focused_region: ShellRegion,
     render_count: u64,
-    fresh_onboarding_evaluated: bool,
+    /// Set once the automatic start was decided, so setup opens by itself at most once.
+    setup_decided: bool,
     _observe_session: Subscription,
     _observe_store: Subscription,
     _observe_activation: Subscription,

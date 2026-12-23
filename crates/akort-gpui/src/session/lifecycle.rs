@@ -209,6 +209,7 @@ impl DesktopSession {
             .coordinator_thread_id()
             .and_then(|thread| session.store.snapshot().drafts.get(&thread).cloned())
             .unwrap_or_default();
+        session.load_setup_choice(cx);
         session
     }
 

@@ -18,7 +18,7 @@ use akort_gpui::theme;
 use akort_gpui::v1;
 use akort_gpui::views::onboarding::reset_onboarding_ui_state;
 use akort_gpui::views::shell::{
-    footer_update_pill, grouped_projects, open_update_settings, should_auto_enter_create_project,
+    footer_update_pill, grouped_projects, open_update_settings, should_start_setup,
 };
 use akort_gpui::views::shortcuts::register_keybindings;
 use gpui::{
@@ -459,17 +459,15 @@ fn open_fresh_empty_root(
 }
 
 #[gpui::test]
-fn fresh_empty_shell_auto_enters_create_project_onboarding_and_surfaces_real_projects(
-    cx: &mut TestAppContext,
-) {
+fn fresh_empty_shell_opens_step_01_and_surfaces_real_projects(cx: &mut TestAppContext) {
     let (session, _root, mut vcx) = open_fresh_empty_root(cx);
 
     session.read_with(&vcx, |s, _| {
         assert!(s.is_fresh_empty_state());
         assert_eq!(
             s.active_management,
-            Some(ManagementView::Onboarding(OnboardingStep::Project)),
-            "F847: fresh empty shell must auto-enter Onboarding(Project) without Atlas seed"
+            Some(ManagementView::Onboarding(OnboardingStep::Connect)),
+            "F847: fresh empty shell must open Step 01 without Atlas seed"
         );
         assert!(grouped_projects(s, false).is_empty());
     });
@@ -480,7 +478,7 @@ fn fresh_empty_shell_auto_enters_create_project_onboarding_and_surfaces_real_pro
     session.read_with(&vcx, |s, _| {
         assert_eq!(s.active_management, None);
         assert!(s.fresh_onboarding_dismissed);
-        assert!(!should_auto_enter_create_project(s));
+        assert!(!should_start_setup(s));
     });
 
     // Real projects appear dynamically in the rail without any Atlas/Beacon hardcoding.
@@ -897,7 +895,7 @@ fn f972_async_projects_load_with_existing_project_never_traps_dense_user_in_onbo
     session.read_with(&vcx, |s, _| {
         assert!(!s.projects_loaded);
         assert_eq!(s.active_management, None);
-        assert!(!should_auto_enter_create_project(s));
+        assert!(!should_start_setup(s));
     });
 
     for _ in 0..16 {
@@ -984,14 +982,14 @@ fn f972_async_projects_load_with_zero_projects_auto_enters_onboarding_once(
         vcx.run_until_parked();
     }
 
-    // Once list_projects resolves empty (0 projects + 0 missions), RootView auto-enters Onboarding(Project).
+    // Once list_projects resolves empty (0 projects + 0 missions), RootView opens Step 01.
     session.read_with(&vcx, |s, _| {
         assert!(s.projects_loaded);
         assert!(s.projects.is_empty());
         assert!(s.snapshot.missions.is_empty());
         assert_eq!(
             s.active_management,
-            Some(ManagementView::Onboarding(OnboardingStep::Project))
+            Some(ManagementView::Onboarding(OnboardingStep::Connect))
         );
     });
 

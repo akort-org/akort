@@ -304,9 +304,8 @@ fn render_top_bar(
                     TEXT_BODY,
                     "Skip setup",
                 ))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.open_management(None, cx);
-                })),
+                .debug_selector(|| "onboard-skip-setup".to_owned())
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.skip_setup(cx))),
         )
 }
 

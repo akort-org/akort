@@ -345,12 +345,23 @@ fn render_no_projects(session: &DesktopSession, cx: &mut Context<DesktopSession>
         "Pick a folder or repository, then start a thread in it.",
     )
     .child(
-        components::primary_button("home-add-project", "Add project")
-            .debug_selector(|| "home-add-project".to_owned())
+        row()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(8.0))
             .mt(px(8.0))
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                onboarding::open_create_project_flow(s, cx);
-            })),
+            .child(
+                components::primary_button("home-add-project", "Add project")
+                    .debug_selector(|| "home-add-project".to_owned())
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        onboarding::open_create_project_flow(s, cx);
+                    })),
+            )
+            .child(
+                components::secondary_button("home-set-up-akort", "Set up Akort")
+                    .debug_selector(|| "home-set-up-akort".to_owned())
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_up_akort(cx))),
+            ),
     )
     .into_any_element()
 }

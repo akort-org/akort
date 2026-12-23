@@ -31,10 +31,9 @@ use akort_gpui::views::import_wizard::{
 };
 use akort_gpui::views::onboarding::{
     RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
-    cached_projects_for_env, cached_projects_snapshot, fresh_state_onboarding_step,
-    last_created_project_id, merge_projects_page_for_tests, open_create_project_flow,
-    render_onboarding, reset_onboarding_ui_state, should_offer_create_project,
-    submit_create_project,
+    cached_projects_for_env, cached_projects_snapshot, last_created_project_id,
+    merge_projects_page_for_tests, open_create_project_flow, render_onboarding,
+    reset_onboarding_ui_state, should_offer_create_project, submit_create_project,
 };
 use akort_gpui::views::plan::{
     PLAN_SUMMARY_STRIP_H, PlanBadgeKind, compute_plan_summary, dag_card_border_color,
@@ -726,12 +725,11 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
     session.read_with(cx, |s, _| {
         assert!(s.snapshot.missions.is_empty());
         assert!(s.snapshot.agents.is_empty());
-        assert!(fresh_state_onboarding_step(&s.snapshot, &[]) == OnboardingStep::Project);
         assert!(should_offer_create_project(&s.snapshot, &[]));
-        assert!(
-            fresh_state_onboarding_step(&s.snapshot, &[v1::Project::default()])
-                == OnboardingStep::Connect
-        );
+        assert!(!should_offer_create_project(
+            &s.snapshot,
+            &[v1::Project::default()]
+        ));
     });
 
     session.update(cx, open_create_project_flow);
@@ -750,6 +748,13 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
     let root_vcx = root_vcx.clone();
     root_vcx.simulate_resize(size(px(1440.0), px(900.0)));
     root_vcx.run_until_parked();
+    session.read_with(cx, |s, _| {
+        assert_eq!(
+            s.active_management,
+            Some(ManagementView::Onboarding(OnboardingStep::Project)),
+            "the automatic start never replaces an open step"
+        );
+    });
 
     // build_create_project_command validation.
     session.read_with(cx, |s, _| {
@@ -851,10 +856,6 @@ fn fresh_state_reaches_create_project_without_demo_seed(cx: &mut TestAppContext)
             "created project persisted in onboarding state: {projects:?}"
         );
         assert!(!should_offer_create_project(&s.snapshot, &projects));
-        assert_eq!(
-            fresh_state_onboarding_step(&s.snapshot, &projects),
-            OnboardingStep::Connect
-        );
         assert!(s.toasts.iter().any(|t| t.title == "Project created"));
     });
 

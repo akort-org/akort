@@ -281,7 +281,10 @@ fn apply_startup_mode(session: &mut DesktopSession, mode: cli::UiMode) {
     session.tree_outline_mode = false;
     session.active_tab = PanelTab::Tree;
     session.active_management = match mode {
-        cli::UiMode::Guided if session.active_mission_id.is_empty() => {
+        cli::UiMode::Guided
+            if session.active_mission_id.is_empty()
+                && session.store.setup_skipped() != Some(true) =>
+        {
             Some(ManagementView::Onboarding(OnboardingStep::Connect))
         }
         cli::UiMode::Guided | cli::UiMode::Dense => None,

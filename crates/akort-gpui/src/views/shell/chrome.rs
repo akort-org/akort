@@ -120,11 +120,18 @@ pub(super) fn render_chrome(
 }
 
 fn render_page_exit(exit: &PageExit, cx: &mut Context<DesktopSession>) -> AnyElement {
-    components::ghost_button(exit.id, exit.label)
+    let PageExit {
+        id, skips_setup, ..
+    } = *exit;
+    components::ghost_button(id, exit.label)
         .flex_row_reverse()
         .child(components::icon(exit.icon, 13.0, theme::MUTED))
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            s.open_management(None, cx);
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            if skips_setup {
+                s.skip_setup(cx);
+            } else {
+                s.open_management(None, cx);
+            }
         }))
         .into_any_element()
 }

@@ -185,12 +185,12 @@ fn cross_thread_tabs_stay_reachable_without_a_thread(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn fresh_install_enters_onboarding_and_skipping_it_reveals_home(cx: &mut TestAppContext) {
+fn fresh_install_opens_step_01_and_closing_it_reveals_home(cx: &mut TestAppContext) {
     let (session, mut vcx) = open_root(cx, false, |_| {});
     session.read_with(&vcx, |s, _| {
         assert_eq!(
             s.visible_management(),
-            Some(ManagementView::Onboarding(OnboardingStep::Project))
+            Some(ManagementView::Onboarding(OnboardingStep::Connect))
         );
     });
     session.update(&mut vcx, |s, cx| s.open_management(None, cx));
@@ -207,7 +207,7 @@ fn onboarding_wins_over_an_explicit_home_on_a_fresh_install(cx: &mut TestAppCont
     session.read_with(&vcx, |s, _| {
         assert_eq!(
             s.active_management,
-            Some(ManagementView::Onboarding(OnboardingStep::Project))
+            Some(ManagementView::Onboarding(OnboardingStep::Connect))
         );
     });
 }

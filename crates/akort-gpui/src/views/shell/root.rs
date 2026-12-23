@@ -8,20 +8,32 @@ use gpui::{
 };
 
 use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
-use crate::session::{DesktopSession, SessionEvent};
+use crate::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use crate::views::settings::search_field;
 use crate::views::shortcuts::ROOT_KEY_CONTEXT;
-use crate::views::{details, onboarding, repaint};
+use crate::views::{details, repaint};
 
 use super::{
     Regions, RootModel, RootView, ShellRegion, ShellUiState, Splitter, arrange, layout_for,
-    should_auto_enter_create_project,
+    should_start_setup,
 };
 
 /// How often relative ages such as "4m ago" are drawn again.
 pub(super) const AGE_TICK: Duration = Duration::from_secs(30);
+
+/// Opens Step 01 if it is due; `false` while the project list or the stored skip is still unknown.
+fn decide_setup(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) -> bool {
+    if !session.projects_loaded || session.store.setup_skipped().is_none() {
+        return false;
+    }
+    if should_start_setup(session) {
+        let connect = ManagementView::Onboarding(OnboardingStep::Connect);
+        session.open_management(Some(connect), cx);
+    }
+    true
+}
 
 impl RootView {
     pub fn new(
@@ -32,13 +44,8 @@ impl RootView {
         let shell_ui = cx.new(|_| ShellUiState::default());
         let coordinator_ui = cx.new(|_| CoordinatorUiState::default());
         let observe_session = cx.observe(&session, |this, session, cx| {
-            if !this.fresh_onboarding_evaluated && session.read(cx).projects_loaded {
-                this.fresh_onboarding_evaluated = true;
-                session.update(cx, |s, cx| {
-                    if should_auto_enter_create_project(s) {
-                        onboarding::open_create_project_flow(s, cx);
-                    }
-                });
+            if !this.setup_decided {
+                this.setup_decided = session.update(cx, decide_setup);
             }
             this.model = RootModel::of(session.read(cx));
             cx.notify();
@@ -64,20 +71,15 @@ impl RootView {
             }
         });
         let main_window_id = window.window_handle().window_id();
-        let fresh_onboarding_evaluated = session.update(cx, |s, cx| {
+        let setup_decided = session.update(cx, |s, cx| {
             s.main_window_id = Some(main_window_id);
             if std::mem::take(&mut s.capture_design_inspector) {
                 details::open_design_inspector(s, None, cx);
             }
             if !s.projects_loaded {
                 s.refresh_projects(cx);
-                false
-            } else {
-                if should_auto_enter_create_project(s) {
-                    onboarding::open_create_project_flow(s, cx);
-                }
-                true
             }
+            decide_setup(s, cx)
         });
         let model = RootModel::of(session.read(cx));
         let focus = cx.focus_handle();
@@ -129,7 +131,7 @@ impl RootView {
             splitter_hovered: false,
             focused_region: ShellRegion::Panel,
             render_count: 0,
-            fresh_onboarding_evaluated,
+            setup_decided,
             _observe_session: observe_session,
             _observe_store: observe_store,
             _observe_activation: observe_activation,

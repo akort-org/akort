@@ -1,9 +1,9 @@
 //! Moving the main window: tabs, sidebar, drawer, settings, management pages, inline agents and mission switches.
 
-use gpui::Context;
+use gpui::{AppContext as _, Context};
 
 use super::{
-    AgentTarget, COORDINATOR_TRANSCRIPT, DesktopSession, ManagementView, PanelTab,
+    AgentTarget, COORDINATOR_TRANSCRIPT, DesktopSession, ManagementView, OnboardingStep, PanelTab,
     close_coordinator_thread_interests, close_inline_interest_pair, drafts::join_drafts,
     interests::COORDINATOR_QUEUE, open_coordinator_thread_interests, open_inline_interest_pair,
     open_mission_tree_interest,
@@ -262,6 +262,56 @@ impl DesktopSession {
             self.drawer_open = false;
         }
         cx.notify();
+    }
+
+    /// Leaves setup for good: it no longer opens by itself on this device.
+    pub fn skip_setup(&mut self, cx: &mut Context<Self>) {
+        self.save_setup_skipped(true, cx);
+        self.open_management(None, cx);
+    }
+
+    /// Opens Step 01 on request and takes an earlier skip back.
+    pub fn set_up_akort(&mut self, cx: &mut Context<Self>) {
+        self.save_setup_skipped(false, cx);
+        self.open_management(
+            Some(ManagementView::Onboarding(OnboardingStep::Connect)),
+            cx,
+        );
+    }
+
+    fn save_setup_skipped(&mut self, skipped: bool, cx: &mut Context<Self>) {
+        let saved = cx.background_spawn(self.store.set_setup_skipped(skipped));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = saved.await {
+                tracing::warn!(%error, skipped, "the setup choice was not saved");
+                this.update(cx, |session, cx| {
+                    session.last_error = Some(format!("Couldn't save your setup choice: {error}"));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the stored choice off the UI thread; until it is known, setup does not open by itself.
+    pub(super) fn load_setup_choice(&self, cx: &mut Context<Self>) {
+        if self.store.setup_skipped().is_some() {
+            return;
+        }
+        let loaded = cx.background_spawn(self.store.load_setup_skipped());
+        cx.spawn(async move |this, cx| {
+            let outcome = loaded.await;
+            this.update(cx, |session, cx| {
+                if let Err(error) = outcome {
+                    tracing::warn!(%error, "the setup choice is unreadable; setup stays closed");
+                    session.last_error = Some(format!("Couldn't read your setup choice: {error}"));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn select_agent(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
