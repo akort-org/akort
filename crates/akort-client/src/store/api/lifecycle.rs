@@ -63,6 +63,7 @@ impl AkortStore {
                 scope,
                 uplink,
                 cursor_write: tokio::sync::Mutex::new(()),
+                setup: Default::default(),
                 flush_cursors_now: Arc::new(Notify::new()),
                 pinned_threads,
             }),

@@ -21,6 +21,7 @@ mod hot_tail;
 mod limits;
 mod listing;
 mod load;
+mod named_login;
 mod page_reads;
 mod prefetch;
 mod publish;
@@ -41,6 +42,7 @@ mod validate;
 
 pub use hot_tail::ThreadPin;
 pub use limits::*;
+pub use named_login::{NamedLoginOutcome, named_login_outcome};
 pub use request_rows::RequestRows;
 pub use row_bytes::*;
 pub use snapshot::account_provider;
@@ -185,6 +187,7 @@ struct Inner {
     uplink: Arc<Uplink>,
     /// Held for the whole of a cursor commit, so there is at most one in flight.
     cursor_write: tokio::sync::Mutex<()>,
+    setup: api::SetupChoice,
     flush_cursors_now: Arc<Notify>,
     pinned_threads: Arc<PinnedThreads>,
 }

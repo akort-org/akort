@@ -33,6 +33,7 @@ pub struct AppliedCursor {
 pub struct LocalState {
     pub cursors: BTreeMap<String, AppliedCursor>,
     pub intents: BTreeMap<String, PendingIntent>,
+    pub setup_skipped: bool,
 }
 
 /// One atomic local write.
@@ -42,6 +43,8 @@ pub struct LocalBatch {
     pub put_cursors: Vec<AppliedCursor>,
     pub put_intents: Vec<PendingIntent>,
     pub remove_intents: Vec<String>,
+    /// `None` leaves the stored choice as it is.
+    pub setup_skipped: Option<bool>,
 }
 
 impl LocalBatch {
@@ -51,6 +54,7 @@ impl LocalBatch {
             put_cursors: Vec::new(),
             put_intents: Vec::new(),
             remove_intents: Vec::new(),
+            setup_skipped: None,
         }
     }
 }
@@ -102,6 +106,9 @@ impl DeviceStorage for MemoryDeviceStorage {
             }
             for id in batch.remove_intents {
                 state.intents.remove(&id);
+            }
+            if let Some(skipped) = batch.setup_skipped {
+                state.setup_skipped = skipped;
             }
             *self.commits.lock() += 1;
         }

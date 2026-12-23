@@ -286,7 +286,11 @@ fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
             changed = true;
         }
     }
-    if entry.cursors.is_empty() && entry.intents.is_empty() {
+    if let Some(skipped) = batch.setup_skipped {
+        changed |= entry.setup_skipped != skipped;
+        entry.setup_skipped = skipped;
+    }
+    if *entry == LocalState::default() {
         scopes.remove(&scope);
     }
     changed
@@ -332,7 +336,11 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
             out.push_str(&escape_string(&encode_hex(&intent.payload)));
             out.push('}');
         }
-        out.push_str("]}");
+        out.push(']');
+        if state.setup_skipped {
+            out.push_str(",\"setup_skipped\":true");
+        }
+        out.push('}');
     }
     out.push_str("]}\n");
     out.into_bytes()
@@ -353,7 +361,10 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
             principal_id: take_string(&mut obj, "principal_id")?,
             device_id: take_string(&mut obj, "device_id")?,
         };
-        let mut state = LocalState::default();
+        let mut state = LocalState {
+            setup_skipped: take_optional_bool(&mut obj, "setup_skipped")?,
+            ..LocalState::default()
+        };
         for cursor_val in take_array(&mut obj, "cursors")? {
             let mut c = take_object(cursor_val, "cursor entry")?;
             let interest_id = take_nonempty_string(&mut c, "interest_id")?;
@@ -436,6 +447,17 @@ fn take_array(fields: &mut Vec<(String, Value)>, key: &str) -> Result<Vec<Value>
     match take_field(fields, key)? {
         Value::Array(items) => Ok(items),
         _ => Err(format!("field `{key}` is not an array")),
+    }
+}
+
+/// Files written before the field existed read as `false`.
+fn take_optional_bool(fields: &mut Vec<(String, Value)>, key: &str) -> Result<bool, String> {
+    if !fields.iter().any(|(k, _)| k == key) {
+        return Ok(false);
+    }
+    match take_field(fields, key)? {
+        Value::Bool(value) => Ok(value),
+        _ => Err(format!("field `{key}` is not a boolean")),
     }
 }
 
@@ -571,6 +593,52 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_that_only_holds_a_skipped_setup_survives_reopen_until_it_is_cleared() {
+        let dir = TempDir::new("storage-setup-skipped");
+        let open = || {
+            let connected = block_on(connect(BackendMode::Shadow)).unwrap();
+            let storage = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
+            AkortStore::with_storage(connected.client, scope("env-local", "desktop-1"), storage)
+        };
+        let read = || std::fs::read_to_string(dir.path().join(DEVICE_STORAGE_FILE)).unwrap();
+
+        let store = open();
+        block_on(store.load_setup_skipped()).unwrap();
+        assert_eq!(store.setup_skipped(), Some(false));
+        block_on(store.set_setup_skipped(true)).unwrap();
+        assert!(read().contains("\"setup_skipped\":true"));
+
+        let reopened = open();
+        block_on(reopened.restore_outbox()).unwrap();
+        assert_eq!(reopened.setup_skipped(), Some(true));
+        block_on(reopened.set_setup_skipped(false)).unwrap();
+        assert!(!read().contains("setup_skipped"));
+
+        let cleared = open();
+        block_on(cleared.load_setup_skipped()).unwrap();
+        assert_eq!(cleared.setup_skipped(), Some(false));
+    }
+
+    #[test]
+    fn a_file_without_the_setup_field_loads_and_keeps_its_rows() {
+        let dir = TempDir::new("storage-before-setup");
+        let old = br#"{"schema_version":1,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":7}],"intents":[]}]}"#;
+        std::fs::write(dir.path().join(DEVICE_STORAGE_FILE), old).unwrap();
+        let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+        let loaded = block_on(storage.load(scope("e", "d"))).unwrap();
+        assert!(!loaded.setup_skipped);
+        assert_eq!(loaded.cursors["env"].cursor, 7);
+
+        let mut skip = LocalBatch::new(scope("e", "d"));
+        skip.setup_skipped = Some(true);
+        block_on(storage.commit(skip)).unwrap();
+        let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+        let loaded = block_on(reopened.load(scope("e", "d"))).unwrap();
+        assert!(loaded.setup_skipped);
+        assert_eq!(loaded.cursors["env"].cursor, 7);
+    }
+
+    #[test]
     fn atomic_write_enforces_0600_perms_and_leaves_no_temp_files() {
         let dir = TempDir::new("storage-perms");
         let nested = dir.path().join("private-state");
@@ -610,6 +678,7 @@ mod tests {
             ("bad_version", b"{\"schema_version\":99,\"scopes\":[]}"),
             ("bad_hex", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"zz\"}]}]}"),
             ("odd_hex", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"abc\"}]}]}"),
+            ("bad_setup_skipped", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"setup_skipped\":1}]}"),
             ("non_utf8", &[0xff, 0xfe, 0x00]),
             ("duplicate_scope", b"{\"schema_version\":1,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]},{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]}]}"),
         ];

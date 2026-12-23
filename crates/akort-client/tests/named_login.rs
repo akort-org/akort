@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, GrpcAuth, InterestSpec,
-    StoreSnapshot, connect_with_auth, v1,
+    NamedLoginOutcome, StoreSnapshot, connect_with_auth, named_login_outcome, v1,
 };
 use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
@@ -137,6 +137,7 @@ async fn observe(client: Arc<dyn AkortClient>, live: Option<&Live>) -> Observed 
             .expect("sign in");
         phases.push((phase(&receipt), issue_code(&receipt)));
         if let Some(live) = live {
+            let request_id = receipt.client_request_id.clone();
             let session = receipt.result.expect("session").id;
             let dir = live.daemon.state_dir();
             let status = accounts::wait_local_login(dir, &session, Duration::from_secs(10)).await;
@@ -144,6 +145,12 @@ async fn observe(client: Arc<dyn AkortClient>, live: Option<&Live>) -> Observed 
                 status.expect("status").outcome,
                 LocalLoginOutcome::Succeeded
             );
+            let account_id = named_account("codex", name).unwrap().account_id;
+            let added = NamedLoginOutcome::Added { account_id };
+            until(&store, move |snapshot| {
+                named_login_outcome(snapshot, &request_id) == added
+            })
+            .await;
         }
         let id = named_account("codex", name).unwrap().account_id;
         until(&store, move |snapshot| snapshot.accounts.contains_key(&id)).await;

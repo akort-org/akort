@@ -276,6 +276,7 @@ fn concurrent_outbox_and_storage_commits_preserve_every_entry_and_cursor() {
                         payload: vec![t as u8, i as u8],
                     }],
                     remove_intents: Vec::new(),
+                    setup_skipped: None,
                 };
                 rt.block_on(storage.commit(batch)).unwrap();
             }

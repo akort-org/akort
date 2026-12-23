@@ -70,6 +70,7 @@ struct ScopedBlob {
 impl ScopedBlob {
     fn to_local_state(&self) -> LocalState {
         LocalState {
+            setup_skipped: false,
             cursors: self
                 .cursors
                 .iter()
@@ -413,6 +414,7 @@ impl MobileDeviceStorage {
     }
 }
 
+// Mobile has no first-run setup, so its blob has no room for `setup_skipped`: it reads false and writes are ignored.
 impl DeviceStorage for MobileDeviceStorage {
     fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
         let result = self

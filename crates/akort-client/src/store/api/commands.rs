@@ -48,6 +48,7 @@ impl AkortStore {
         let store = self.clone();
         Box::pin(async move {
             let local = inner.storage.load(inner.scope.clone()).await?;
+            inner.setup.fill(local.setup_skipped);
             {
                 let mut state = inner.state.lock();
                 for intent in local.intents.values() {
