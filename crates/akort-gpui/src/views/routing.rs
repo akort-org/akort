@@ -36,11 +36,13 @@ mod state;
 pub(in crate::views) mod usage;
 mod usage_detail;
 mod usage_metrics;
+mod usage_subject;
 
 pub use account_rows::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, move_source_by_delta,
     reorder_source_ids, unified_account_rows_for_harness,
 };
+pub(in crate::views) use accounts_model::now_unix_secs;
 pub use add_source::open_add_source_form;
 pub use add_source_draft::{AddSourceDraft, build_new_account_source};
 pub use add_source_submit::{
@@ -98,6 +100,7 @@ use mcp::CachedMcpServers;
 use roi_cards::{ROI_COUNTERFACTUAL_NOTE, RoiCard, RoiDrawer, roi_cards, roi_drawer};
 use roi_usage::{
     RoiFetch, RoiFingerprint, UsageBreakdown, UsageSegment, cached_roi_inputs, ensure_roi_fetched,
+    roi_fetch_failed,
 };
 use role_draft::{
     ChainDraft, PolicyDraft, chain_draft_to_route, chain_edits_ready,
@@ -112,8 +115,8 @@ use state::{GuidelinesScope, MatrixFilter, PoolsSubTab, RoutingUiState, UsageSco
 use usage_metrics::{
     format_cost_micros, format_efficiency_estimated_cost, format_efficiency_recorded_cost,
     format_first_pass_approval, format_spec_decisions_summary, format_tokens,
-    format_verified_lanes_and_locks, resolve_selected_account_key, scoped_delegation_efficiency,
-    scoped_usage_metrics, usage_scope_label,
+    format_verified_lanes_and_locks, scoped_delegation_efficiency, scoped_usage_metrics,
+    usage_scope_label,
 };
 
 use crate::components;

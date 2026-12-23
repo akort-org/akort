@@ -91,7 +91,7 @@ fn act(app: &mut ScaleApp, action: impl FnOnce(&mut DesktopSession)) {
 #[gpui::test]
 fn every_input_changes_the_model(cx: &mut TestAppContext) {
     type Change = fn(&mut ScaleApp);
-    let changes: [(&str, Change); 24] = [
+    let changes: [(&str, Change); 22] = [
         ("project rename", |app| {
             edit_project(app, |p| p.name = "Renamed".to_owned());
         }),
@@ -153,14 +153,6 @@ fn every_input_changes_the_model(cx: &mut TestAppContext) {
             app.publish(|snapshot| {
                 Arc::make_mut(&mut snapshot.truncated_lists).insert("missions".to_owned(), 5_000);
             });
-        }),
-        ("sync error", |app| {
-            act(app, |s| {
-                s.coordination_account.sync_error = Some("offline".to_owned())
-            });
-        }),
-        ("sign-in", |app| {
-            act(app, |s| s.coordination_account.signed_in ^= true);
         }),
         ("active thread", |app| {
             app.act(|session, cx| session.select_mission(mission_id(1), cx));

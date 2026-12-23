@@ -350,7 +350,10 @@ struct DemoClock(HashMap<EntityId, Instant>);
 impl gpui::Global for DemoClock {}
 
 /// Wall clock, or for the demo backend its fixed day plus the time the page has been in use.
-pub(super) fn now_unix_secs(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> i64 {
+pub(in crate::views) fn now_unix_secs(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> i64 {
     if !session.is_shadow() {
         return chrono::Utc::now().timestamp();
     }

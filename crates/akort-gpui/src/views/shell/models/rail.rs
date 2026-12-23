@@ -28,9 +28,6 @@ pub(crate) struct RailModel {
     pub(crate) has_running_schedule: bool,
     pub(crate) account_open: bool,
     pub(crate) settings_active: bool,
-    pub(crate) has_sync_error: bool,
-    /// Shown on the account button; `None` when signed out.
-    pub(crate) initials: Option<String>,
     pub(crate) projects: ProjectsModel,
     /// Replaces New thread, Search and the project list while Settings is open.
     pub(crate) settings: Option<SettingsRailModel>,
@@ -77,11 +74,6 @@ impl RailState {
             });
         let folded = session.sidebar_collapsed && !self.in_drawer;
         let management = session.active_management;
-        let account = &session.coordination_account;
-        let initials = account.signed_in.then(|| {
-            let known = account.user_initials.as_deref();
-            known.filter(|s| !s.is_empty()).unwrap_or("AK").to_owned()
-        });
         let ui = self.shell_ui.as_ref().map(|ui| ui.read(cx));
         RailModel {
             folded,
@@ -97,8 +89,6 @@ impl RailState {
             has_running_schedule,
             account_open: session.account_popover_open,
             settings_active: session.settings_open,
-            has_sync_error: account.sync_error.is_some(),
-            initials,
             projects: ProjectsModel::of(
                 session,
                 ui,

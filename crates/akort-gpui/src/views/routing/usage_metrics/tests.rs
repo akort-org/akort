@@ -123,13 +123,7 @@ fn scoped_delegation_efficiency_routes_all_four_usage_scopes() {
         ..StoreSnapshot::default()
     };
 
-    let thread_eff = scoped_delegation_efficiency(
-        &snap,
-        UsageScope::Thread,
-        Some("a-impl"),
-        Some("acct-claude"),
-        HARNESS_CLAUDE,
-    );
+    let thread_eff = scoped_delegation_efficiency(&snap, UsageScope::Thread, "a-impl");
     assert_eq!(thread_eff.actual_total_tokens, 2_300);
     assert!(!thread_eff.has_cost_data);
     assert_eq!(
@@ -149,13 +143,7 @@ fn scoped_delegation_efficiency_routes_all_four_usage_scopes() {
     );
 
     assert_eq!(
-        scoped_delegation_efficiency(
-            &snap,
-            UsageScope::Tree,
-            Some("a-impl"),
-            Some("acct-claude"),
-            HARNESS_CLAUDE,
-        ),
+        scoped_delegation_efficiency(&snap, UsageScope::Tree, "m1"),
         DelegationEfficiency::default(),
         "Tree renders ROI cards and never scans usage for efficiency"
     );
@@ -180,13 +168,7 @@ fn scoped_delegation_efficiency_routes_all_four_usage_scopes() {
     );
     assert_eq!(format_efficiency_estimated_cost(&tree_eff), "—");
 
-    let account_eff = scoped_delegation_efficiency(
-        &snap,
-        UsageScope::Account,
-        Some("a-impl"),
-        Some("acct-claude"),
-        HARNESS_CODEX,
-    );
+    let account_eff = scoped_delegation_efficiency(&snap, UsageScope::Account, "acct-claude");
     assert_eq!(account_eff.actual_total_tokens, 5_700);
     assert_eq!(account_eff.actual_cost_micros, 1_400_000);
     assert!(account_eff.all_samples_priced);
@@ -195,31 +177,19 @@ fn scoped_delegation_efficiency_routes_all_four_usage_scopes() {
         ("$1.40".to_owned(), "This account".to_owned())
     );
 
-    // Harness with no connected accounts must never substitute another provider's account.
-    assert_eq!(
-        resolve_selected_account_key(&snap, "lab-runner", None),
-        None
-    );
-    assert_eq!(
-        resolve_selected_account_key(&snap, "lab-runner", Some("acct-claude")),
-        None
-    );
-    let empty_acct_eff = scoped_delegation_efficiency(
-        &snap,
+    for scope in [
+        UsageScope::Thread,
         UsageScope::Account,
-        Some("a-impl"),
-        None,
-        "lab-runner",
-    );
-    assert_eq!(empty_acct_eff, DelegationEfficiency::default());
-
-    let provider_eff = scoped_delegation_efficiency(
-        &snap,
         UsageScope::Provider,
-        Some("a-impl"),
-        Some("acct-claude"),
-        HARNESS_CODEX,
-    );
+    ] {
+        assert_eq!(
+            scoped_delegation_efficiency(&snap, scope, ""),
+            DelegationEfficiency::default(),
+            "an empty key never means the whole workspace"
+        );
+    }
+
+    let provider_eff = scoped_delegation_efficiency(&snap, UsageScope::Provider, HARNESS_CODEX);
     assert_eq!(provider_eff.actual_total_tokens, 2_300);
     assert!(!provider_eff.has_cost_data);
 }
@@ -295,4 +265,20 @@ fn non_tree_scopes_keep_existing_four_metrics() {
     assert_eq!(cards[0].sub, ["2 agents"]);
     assert_eq!(cards[1].value, "25% cached");
     assert_eq!(cards[2].value, "—");
+    assert_eq!(cards[2].sub, ["No priced usage yet"]);
+}
+
+#[test]
+fn a_scope_without_usage_shows_unknown_and_never_zero() {
+    let loading = scoped_usage_metrics(&DelegationEfficiency::default(), "This account");
+    assert_eq!(loading.each_ref().map(|c| c.value.as_str()), ["—"; 4]);
+    assert_eq!(loading[0].sub, ["Still loading usage"]);
+    let done = DelegationEfficiency {
+        usage_pages_complete: true,
+        ..Default::default()
+    };
+    let done = scoped_usage_metrics(&done, "This account");
+    assert_eq!(done.each_ref().map(|c| c.value.as_str()), ["—"; 4]);
+    assert_eq!(done[0].sub, ["No usage recorded yet"]);
+    assert_eq!(done[2].sub, ["No priced usage yet"]);
 }

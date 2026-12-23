@@ -288,7 +288,7 @@ pub(super) fn render_bridge_card(
         setting_row(
             "Pairing token",
             Some("Saved in a private file on the host, never shown here.".into()),
-            render_actions(session, &ui, cx),
+            render_actions(&ui, cx),
             bump,
         )
         .into_any_element(),
@@ -315,13 +315,7 @@ pub(super) fn render_bridge_card(
     rows_card(rows)
 }
 
-fn render_actions(
-    session: &DesktopSession,
-    ui: &BridgeUi,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let coord = &session.coordination_account;
-    let sign_in_is_primary = coord.enabled && !coord.signed_in;
+fn render_actions(ui: &BridgeUi, cx: &mut Context<DesktopSession>) -> Div {
     let minted = match &ui.token.confirmed {
         BridgeTokenState::Minted(display) => Some(display.token_id.clone()),
         _ => None,
@@ -357,7 +351,7 @@ fn render_actions(
     let mint = match reason {
         Some(reason) => components::disabled_cta("settings-bridge-mint", mint_label, reason),
         None => {
-            let button = if minted.is_some() || sign_in_is_primary {
+            let button = if minted.is_some() {
                 components::secondary_button("settings-bridge-mint", mint_label)
             } else {
                 components::primary_button("settings-bridge-mint", mint_label)

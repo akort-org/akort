@@ -121,29 +121,6 @@ pub enum ManagementView {
     Schedules,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoordinationAccountState {
-    pub enabled: bool,
-    pub signed_in: bool,
-    pub server_url: String,
-    pub user_initials: Option<String>,
-    pub user_email: Option<String>,
-    pub sync_error: Option<String>,
-}
-
-impl Default for CoordinationAccountState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            signed_in: false,
-            server_url: "https://sync.akort.dev".to_owned(),
-            user_initials: None,
-            user_email: None,
-            sync_error: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToastKind {
     Info,

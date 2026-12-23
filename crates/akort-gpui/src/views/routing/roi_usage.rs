@@ -212,6 +212,14 @@ fn roi_fetch_settled(
     Some(delay)
 }
 
+/// True while the last read of a thread's savings failed and the next one waits.
+pub(super) fn roi_fetch_failed(mission_id: &str) -> bool {
+    let st = ui_state().lock();
+    st.roi_fetch.as_ref().is_some_and(|fetch| {
+        fetch.mission_id == mission_id && matches!(fetch.phase, RoiFetchPhase::Failed { .. })
+    })
+}
+
 pub(super) fn ensure_roi_fetched(
     session: &DesktopSession,
     fingerprint: RoiFingerprint,
@@ -242,7 +250,15 @@ pub(super) fn ensure_roi_fetched(
         .rt
         .spawn(session.store.mission_roi_summary(&mission_id));
     cx.spawn(async move |this, cx| {
-        let ok = matches!(handle.await, Ok(Ok(_)));
+        let error = match handle.await {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(join) => Some(join.to_string()),
+        };
+        if let Some(error) = &error {
+            tracing::warn!(%mission_id, %error, "thread savings unavailable");
+        }
+        let ok = error.is_none();
         let backoff = roi_fetch_settled(
             &mut ui_state().lock().roi_fetch,
             &mission_id,
@@ -251,6 +267,7 @@ pub(super) fn ensure_roi_fetched(
             Instant::now(),
         );
         if let Some(delay) = backoff {
+            let _ = this.update(cx, |_, cx| cx.notify());
             cx.background_executor().timer(delay).await;
         }
         if ok || backoff.is_some() {

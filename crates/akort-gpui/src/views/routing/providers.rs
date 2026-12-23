@@ -59,10 +59,6 @@ pub(super) fn provider_groups(snapshot: &StoreSnapshot) -> ProviderGroups {
     groups
 }
 
-pub(super) fn resolve_provider(snapshot: &StoreSnapshot, selected: &str) -> Option<String> {
-    account_setup::resolve_account_target(snapshot, selected).map(|target| target.harness)
-}
-
 pub(super) fn provider_label(snapshot: &StoreSnapshot, key: &str) -> String {
     snapshot
         .harnesses
@@ -133,14 +129,6 @@ mod tests {
         assert_eq!(groups.connected[0].label, "CLAUDE");
         assert_eq!(groups.available[0].key, "cursor");
         assert_eq!(groups.off[0].key, "pi");
-    }
-
-    #[test]
-    fn unknown_selection_resolves_to_the_first_connected_provider() {
-        let snap = snapshot();
-        assert_eq!(resolve_provider(&snap, "cursor").as_deref(), Some("cursor"));
-        assert_eq!(resolve_provider(&snap, "gone").as_deref(), Some("claude"));
-        assert_eq!(resolve_provider(&StoreSnapshot::default(), "codex"), None);
     }
 
     #[test]

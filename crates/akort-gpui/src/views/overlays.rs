@@ -2620,18 +2620,8 @@ mod tests {
 
     #[gpui::test]
     fn account_popover_renders_and_dismisses_on_outside_click(cx: &mut TestAppContext) {
-        assert_eq!(
-            account_popover::display_server_host("https://sync.akort.dev/"),
-            "sync.akort.dev"
-        );
-        assert_eq!(
-            account_popover::display_server_host("   "),
-            "Not configured"
-        );
-
         let (session, mut vcx) = open_test_session(cx);
         session.update(&mut vcx, |s, cx| {
-            s.coordination_account.sync_error = Some("Relay unreachable".to_owned());
             s.toggle_account_popover(cx);
         });
         vcx.run_until_parked();
@@ -2643,15 +2633,13 @@ mod tests {
 
         session.update(&mut vcx, |s, cx| {
             s.toggle_account_popover(cx);
-            account_popover::open_remote_account_settings(s, cx);
+            s.open_settings(SettingsPage::Machines, cx);
         });
         vcx.run_until_parked();
         session.read_with(&vcx, |s, _| {
             assert!(!s.account_popover_open);
             assert!(s.settings_open);
             assert_eq!(s.settings_page, SettingsPage::Machines);
-            assert!(!s.coordination_account.signed_in);
-            assert_eq!(s.coordination_account.user_email, None);
         });
     }
 

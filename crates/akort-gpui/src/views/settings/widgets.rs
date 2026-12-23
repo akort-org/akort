@@ -307,21 +307,3 @@ pub(in crate::views) fn card_header(
                 })),
         )
 }
-
-/// Selectable list row; append its content.
-pub(in crate::views) fn list_row(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
-    let base = row()
-        .id(id)
-        .flex_none()
-        .gap(px(8.0))
-        .min_h(px(36.0))
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(theme::radius::BTN))
-        .cursor_pointer();
-    if active {
-        base.bg(theme::SURFACE_ACTIVE)
-    } else {
-        base.hover(|s| s.bg(theme::RAISED))
-    }
-}

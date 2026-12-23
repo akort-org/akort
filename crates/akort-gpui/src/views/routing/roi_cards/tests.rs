@@ -97,6 +97,23 @@ fn roi_cards_show_dash_for_missing_empty_and_single_model_data() {
     assert!(drawer.counterfactuals.iter().all(|(_, v)| v == "—"));
 }
 
+#[test]
+fn unmeasured_specs_and_an_unreported_coordinator_are_not_zero() {
+    let only_cost = v1::MissionRoiSummary {
+        observed_cost_micros: 8_420_000,
+        ..Default::default()
+    };
+    let cards = roi_cards(Some(&only_cost), &populated_usage(), false);
+    assert_eq!(cards[1].value, "$8.42");
+    assert_eq!(cards[1].sub, ["Coordinator share not reported"]);
+    assert_eq!(cards[3].value, "—");
+    assert_eq!(cards[3].sub, ["No reviews or specs measured yet"]);
+    let drawer = roi_drawer(Some(&only_cost));
+    for label in ["Problems caught in specs", "Median fix-round cost"] {
+        assert_eq!(lookup_in(&drawer, label), Some("—"), "{label}");
+    }
+}
+
 fn savings_value(summary: &v1::MissionRoiSummary, usage: &UsageBreakdown, partial: bool) -> String {
     roi_cards(Some(summary), usage, partial)[2].value.clone()
 }

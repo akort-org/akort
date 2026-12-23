@@ -1,40 +1,81 @@
 //! Usage: scope switch, metric tiles and the token breakdown.
 
+use super::usage_subject::Subject;
 use super::*;
 use crate::views::settings::page::usage_width;
+use crate::views::settings::parts::page_title;
 
 const FOUR_TILES_MIN: f32 = 880.0;
 const BAR_H: f32 = 10.0;
 
-/// The open agent, else the selected one, else the thread's coordinator, with its title.
-pub(super) fn measured_agent(session: &DesktopSession) -> Option<(String, String)> {
-    let id = session
-        .inline_agent
-        .as_ref()
-        .map(|t| t.agent_id.clone())
-        .or_else(|| session.selected_agent_id.clone())
-        .or_else(|| session.coordinator_agent_id())
-        .filter(|id| !id.is_empty())?;
-    let agent = session.snapshot.agents.get(&id)?;
-    let title = if agent.title.trim().is_empty() {
-        "Untitled agent".to_owned()
-    } else {
-        agent.title.clone()
-    };
-    Some((id, title))
+fn empty_scope(id: &'static str, title: &'static str, body: &'static str) -> Div {
+    components::card()
+        .debug_selector(move || id.to_owned())
+        .child(components::empty_state("activity", title, body))
 }
 
-fn empty_scope(
-    content: Div,
-    id: &'static str,
-    title: &'static str,
-    body: impl Into<SharedString>,
+fn render_thread(
+    session: &DesktopSession,
+    columns: u16,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let empty = components::card()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .child(components::empty_state("user-round", title, body));
-    content.child(empty)
+    let snapshot = &session.snapshot;
+    let mission_id = &session.active_mission_id;
+    let (fingerprint, breakdown) = cached_roi_inputs(snapshot, mission_id);
+    ensure_roi_fetched(session, fingerprint, cx);
+    let summary = snapshot.roi_summaries.get(mission_id);
+    let failed = roi_fetch_failed(mission_id).then(|| {
+        notice(
+            components::Tone::Warn,
+            "Couldn't read this thread's spend and savings. Trying again shortly.",
+            bump,
+        )
+        .debug_selector(|| "usage-roi-failed".to_owned())
+    });
+    let cards = roi_cards(summary, &breakdown, !snapshot.usage_pages_complete);
+    col()
+        .gap(px(16.0))
+        .children(failed)
+        .child(render_tiles(cards, columns, bump))
+        .child(render_breakdown(
+            breakdown.total(),
+            breakdown.segments(),
+            bump,
+        ))
+        .child(usage_detail::render_methodology(
+            roi_drawer(summary),
+            bump,
+            cx,
+        ))
+}
+
+fn render_measured(
+    eff: &DelegationEfficiency,
+    scope: UsageScope,
+    columns: u16,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let label = usage_scope_label(scope);
+    let note = if eff.usage_pages_complete {
+        label.to_owned()
+    } else {
+        format!("{label}, still loading")
+    };
+    col()
+        .gap(px(16.0))
+        .child(render_tiles(
+            scoped_usage_metrics(eff, &note),
+            columns,
+            bump,
+        ))
+        .child(render_breakdown(
+            eff.actual_total_tokens,
+            scoped_segments(eff),
+            bump,
+        ))
+        .child(usage_detail::render_efficiency(eff, bump, cx))
 }
 
 pub(in crate::views) fn render_usage(
@@ -43,134 +84,52 @@ pub(in crate::views) fn render_usage(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let bump = layout.type_bump;
-    let snapshot = &session.snapshot;
-    let (scope, selected_harness, selected_account) = {
-        let st = ui_state().lock();
-        (
-            st.usage_scope,
-            st.selected_harness.clone(),
-            st.selected_account.clone(),
-        )
-    };
-    let selected_harness =
-        providers::resolve_provider(snapshot, &selected_harness).unwrap_or(selected_harness);
-    let account_key =
-        resolve_selected_account_key(snapshot, &selected_harness, selected_account.as_deref());
-    let agent = measured_agent(session);
-    let heading = match scope {
-        UsageScope::Tree => session.active_mission().map(|m| m.title.clone()),
-        UsageScope::Thread => agent.as_ref().map(|(_, title)| title.clone()),
-        UsageScope::Account | UsageScope::Provider => None,
-    };
-    let content = col()
-        .gap(px(16.0))
-        .child(render_scopes(heading, scope, bump, cx));
-
-    if scope == UsageScope::Thread && agent.is_none() {
-        return empty_scope(
-            content,
-            "usage-agent-empty",
-            "No agent selected",
-            "Open an agent to see what it used, or pick another scope above.",
-        );
-    }
-
-    if scope == UsageScope::Account && account_key.is_none() {
-        let label = providers::provider_label(snapshot, &selected_harness);
-        return empty_scope(
-            content,
-            "usage-account-empty",
-            "No accounts for this provider",
-            format!("Connect a {label} account, or pick another scope above."),
-        );
-    }
-
     let columns = if usage_width(layout) >= FOUR_TILES_MIN {
         4
     } else {
         2
     };
-
-    if scope == UsageScope::Tree {
-        let (fingerprint, breakdown) = cached_roi_inputs(snapshot, &session.active_mission_id);
-        ensure_roi_fetched(session, fingerprint, cx);
-        let summary = snapshot.roi_summaries.get(&session.active_mission_id);
-        content
-            .child(render_tiles(
-                roi_cards(summary, &breakdown, !snapshot.usage_pages_complete),
-                columns,
-                bump,
-            ))
-            .child(render_breakdown(
-                breakdown.total(),
-                breakdown.segments(),
-                bump,
-            ))
-            .child(usage_detail::render_methodology(
-                roi_drawer(summary),
-                bump,
-                cx,
-            ))
-    } else {
-        let eff = scoped_delegation_efficiency(
-            snapshot,
-            scope,
-            agent.as_ref().map(|(id, _)| id.as_str()),
-            account_key.as_deref(),
-            &selected_harness,
-        );
-        let spend_note = if eff.usage_pages_complete || eff.actual_total_tokens == 0 {
-            usage_scope_label(scope).to_owned()
-        } else {
-            format!("{}, still loading", usage_scope_label(scope))
-        };
-        content
-            .child(render_tiles(
-                scoped_usage_metrics(&eff, &spend_note),
-                columns,
-                bump,
-            ))
-            .child(render_breakdown(
-                eff.actual_total_tokens,
-                scoped_segments(&eff),
-                bump,
-            ))
-            .child(usage_detail::render_efficiency_card(&eff, bump))
-    }
-}
-
-fn render_scopes(
-    heading: Option<String>,
-    scope: UsageScope,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Div {
-    let segments = components::segmented(
-        [
-            (UsageScope::Tree, "Thread"),
-            (UsageScope::Thread, "Agent"),
-            (UsageScope::Account, "Account"),
-            (UsageScope::Provider, "Provider"),
-        ]
-        .map(|(target, label)| {
-            components::segment(
-                SharedString::from(format!("usage-scope-{label}")),
-                label,
-                scope == target,
-            )
-            .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                ui_state().lock().usage_scope = target;
-                cx.notify();
-            }))
-        }),
-    );
-    let mut line = row().justify_between().gap(px(16.0));
-    line = line.child(row().flex_1().children(heading.map(|title| {
-        components::heading(theme::size::HEADING + bump, title)
-            .min_w_0()
-            .truncate()
-    })));
-    line.child(segments)
+    let subject = Subject::of(session, cx);
+    let scope = subject.scope();
+    let body = match &subject {
+        Subject::Thread(Some(_)) => render_thread(session, columns, bump, cx),
+        Subject::Thread(None) => empty_scope(
+            "usage-thread-empty",
+            "No thread open",
+            "Open a thread to see what it used, or pick another scope above.",
+        ),
+        Subject::Agent(None) => empty_scope(
+            "usage-agent-empty",
+            "No agent selected",
+            "Open an agent to see what it used, or pick another scope above.",
+        ),
+        Subject::Account(None) => empty_scope(
+            "usage-account-empty",
+            "No accounts yet",
+            "Add an account in Settings, or pick another scope above.",
+        ),
+        Subject::Provider(None) => empty_scope(
+            "usage-provider-empty",
+            "No providers yet",
+            "Add an account in Settings, or pick another scope above.",
+        ),
+        Subject::Agent(Some(choice))
+        | Subject::Account(Some(choice))
+        | Subject::Provider(Some(choice)) => {
+            let eff = scoped_delegation_efficiency(&session.snapshot, scope, &choice.key);
+            render_measured(&eff, scope, columns, bump, cx)
+        }
+    };
+    col()
+        .gap(px(20.0))
+        .child(page_title(
+            "Usage",
+            Some("Tokens, spend and savings.".into()),
+            None,
+            bump,
+        ))
+        .child(usage_subject::render_subject(session, &subject, bump, cx))
+        .child(body)
 }
 
 fn render_tiles(cards: [RoiCard; 4], columns: u16, bump: f32) -> Div {
@@ -179,7 +138,9 @@ fn render_tiles(cards: [RoiCard; 4], columns: u16, bump: f32) -> Div {
         .grid_cols(columns)
         .gap(px(12.0))
         .children(cards.map(|card| {
+            let selector = format!("usage-tile:{}:{}", card.label, card.value);
             components::card()
+                .debug_selector(move || selector)
                 .gap(px(6.0))
                 .p(px(16.0))
                 .child(components::metadata(
@@ -218,6 +179,7 @@ fn render_breakdown(total: u64, segments: Vec<UsageSegment>, bump: f32) -> Div {
     let card = components::card()
         .gap(px(14.0))
         .p(px(16.0))
+        .debug_selector(|| "usage-breakdown".to_owned())
         .child(components::title(
             theme::size::NODE_TITLE + bump,
             "Where the tokens went",

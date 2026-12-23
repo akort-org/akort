@@ -198,15 +198,9 @@ pub(super) fn bottom_bar(model: &RailModel, cx: &mut Context<DesktopSession>) ->
         settings_active,
         ..
     } = *model;
-    let usage_tooltip = if model.has_sync_error {
-        "Usage & Accounts · Sync issue"
-    } else {
-        "Usage & Accounts"
-    };
     let schedule_dot = model
         .has_running_schedule
         .then_some(AgentState::Running.color());
-    let usage_dot = model.has_sync_error.then_some(theme::RECONNECT);
 
     div()
         .flex()
@@ -264,8 +258,8 @@ pub(super) fn bottom_bar(model: &RailModel, cx: &mut Context<DesktopSession>) ->
                 })),
         )
         .child(
-            rail_footer_icon_button("rail-usage", "activity", usage_active, usage_dot)
-                .tooltip(components::text_tooltip(usage_tooltip))
+            rail_footer_icon_button("rail-usage", "activity", usage_active, None)
+                .tooltip(components::text_tooltip("Usage & Accounts"))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     if in_drawer {
                         s.set_drawer_open(false, cx);
@@ -445,12 +439,7 @@ pub(super) fn render_account_avatar_button(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let active = model.account_open;
-    let tooltip_label = if model.has_sync_error {
-        "Account · Sync issue"
-    } else {
-        "Account"
-    };
-    let mut avatar = div()
+    div()
         .id(id)
         .relative()
         .flex()
@@ -467,31 +456,10 @@ pub(super) fn render_account_avatar_button(
         })
         .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
         .cursor_pointer()
-        .tooltip(components::text_tooltip(tooltip_label))
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_account_popover(cx)));
-
-    if let Some(initials) = model.initials.clone() {
-        avatar = avatar.child(
-            components::text(theme::size::MONO_COUNTER, theme::INK, initials)
-                .font_weight(FontWeight::SEMIBOLD),
-        );
-    } else {
-        avatar = avatar.child(components::icon("user-round", 14.0, theme::MUTED));
-    }
-
-    if model.has_sync_error {
-        avatar = avatar.child(
-            div()
-                .absolute()
-                .right(px(-1.0))
-                .top(px(-1.0))
-                .size(px(6.0))
-                .rounded_full()
-                .bg(theme::RECONNECT),
-        );
-    }
-
-    avatar.into_any_element()
+        .tooltip(components::text_tooltip("Account"))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_account_popover(cx)))
+        .child(components::icon("user-round", 14.0, theme::MUTED))
+        .into_any_element()
 }
 
 pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> Vec<ProjectGroup> {

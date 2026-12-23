@@ -18,9 +18,12 @@ pub(super) enum GuidelinesScope {
     RootTree,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum UsageScope {
+    /// The open agent.
     Thread,
+    /// The whole thread.
+    #[default]
     Tree,
     Account,
     Provider,
@@ -34,6 +37,10 @@ pub(super) enum PoolsSubTab {
 
 pub(super) struct RoutingUiState {
     pub(super) selected_harness: String,
+    #[allow(
+        dead_code,
+        reason = "the provider page still writes it; Usage has its own picker"
+    )]
     pub(super) selected_account: Option<String>,
     pub(super) handoff_mode: &'static str,
     pub(super) pools_sub_tab: PoolsSubTab,
@@ -54,7 +61,6 @@ pub(super) struct RoutingUiState {
     pub(super) pool_sticky_cache: bool,
     pub(super) pool_keep_brief_rate_limit: bool,
     pub(super) pool_exhaust_tier1: bool,
-    pub(super) usage_scope: UsageScope,
     pub(super) mcp_servers_cache: HashMap<EntityId, CachedMcpServers>,
     pub(super) roi_fetch: Option<RoiFetch>,
     pub(super) roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
@@ -89,7 +95,6 @@ impl Default for RoutingUiState {
             pool_sticky_cache: true,
             pool_keep_brief_rate_limit: true,
             pool_exhaust_tier1: true,
-            usage_scope: UsageScope::Tree,
             mcp_servers_cache: HashMap::new(),
             roi_fetch: None,
             roi_fingerprint_cache: None,
