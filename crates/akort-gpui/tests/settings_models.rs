@@ -370,11 +370,13 @@ fn always_ask_is_in_the_routes_own_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_refused_approval_rule_leaves_the_saved_order_alone(cx: &mut TestAppContext) {
+fn a_refused_approval_rule_holds_back_the_order(cx: &mut TestAppContext) {
     let mut page = Page::open(cx);
     page.open_role(&[GPT5, OPUS]);
     page.click("models-route-down-0");
     page.click("models-ask-route-0");
+    page.click("models-ask-route-1");
+    let writes = page.sent("set_fallback_policy");
     page.write_rule(OPUS, false, Some(50));
     page.h.vcx.run_until_parked();
     assert!(
@@ -388,18 +390,30 @@ fn a_refused_approval_rule_leaves_the_saved_order_alone(cx: &mut TestAppContext)
         "this window has not heard of the change yet"
     );
     page.click("models-save-save");
-    page.until("both parts to be answered", |page| {
-        page.has("models-save-blocked") && page.stored_models(ROLE) == [OPUS, GPT5]
+    page.until("the rules to be answered", |page| {
+        page.has("models-save-blocked")
     });
-    assert!(page.has("approval-save-error") && !page.has("role-save-error"));
+    page.loaded();
+    assert!(page.has("approval-save-error") && page.has("role-save-error"));
+    assert_eq!(page.sent("set_fallback_policy"), writes, "no order is sent");
+    assert_eq!(page.stored_models(ROLE), [GPT5, OPUS]);
+    assert_eq!(page.row(ROLE).chain, "Claude Opus → GPT-5", "it is kept");
+    assert!(page.rule(GPT5).require_owner_approval, "this one was saved");
     assert_eq!(page.shown_rule(OPUS).values(), values(true, None));
     assert_eq!(page.rule(OPUS).min_remaining_quota_pct, Some(50));
     assert!(page.has("models-save-blocked") && page.has("settings-nav-unsaved"));
     page.click("models-save-discard");
     page.loaded();
     assert_eq!(page.shown_rule(OPUS).values(), values(false, Some(50)));
-    assert_eq!(page.row(ROLE).chain, "Claude Opus → GPT-5");
+    assert_eq!(page.row(ROLE).chain, "GPT-5 → Claude Opus");
     assert!(!page.has("settings-nav-unsaved"));
+
+    let rules = page.sent("set_model_approval_policy");
+    page.click("models-route-down-0");
+    page.click("models-ask-route-0");
+    page.save();
+    assert_eq!(page.sent("set_model_approval_policy"), rules + 1);
+    assert_eq!(page.stored_models(ROLE), [OPUS, GPT5]);
 }
 
 #[gpui::test]
@@ -407,7 +421,7 @@ fn a_refused_order_leaves_the_saved_approval_rule_alone(cx: &mut TestAppContext)
     let mut page = Page::open(cx);
     page.open_role(&[GPT5, OPUS]);
     page.click("models-ask-route-1");
-    page.click("trig-model-err");
+    page.click("trig-macro");
     let mut elsewhere = page.h.store.snapshot().policies["policy-role-implementer"].clone();
     elsewhere.failback = Some(v1::FailbackPolicy::FailbackManual as i32);
     let entries = [GPT5, OPUS]
@@ -474,12 +488,12 @@ fn roles_without_rules_are_folded_and_can_be_set_up(cx: &mut TestAppContext) {
     page.store_role(ROLE, &[route(GPT5)]);
     page.show();
     assert!(page.has("models-role-implementer"));
-    assert!(page.has("models-unset") && !page.has("models-role-docs"));
+    assert!(page.has("models-unset") && !page.has("models-role-tester"));
     page.click("models-unset");
-    page.click("models-role-docs");
+    page.click("models-role-tester");
     page.loaded();
     assert_eq!(
-        page.row("docs").chain,
+        page.row("tester").chain,
         "No models set",
         "nothing is made up"
     );
@@ -488,10 +502,10 @@ fn roles_without_rules_are_folded_and_can_be_set_up(cx: &mut TestAppContext) {
     page.click("models-add-option-0");
     assert!(page.has("trig-macro"));
     page.save();
-    assert!(page.row("docs").has_rules);
-    assert_eq!(page.stored_models("docs").len(), 1);
+    assert!(page.row("tester").has_rules);
+    assert_eq!(page.stored_models("tester").len(), 1);
     page.click("models-unset");
-    assert!(page.has("models-role-docs") && !page.has("models-role-security"));
+    assert!(page.has("models-role-tester") && !page.has("models-role-watcher"));
 }
 
 #[gpui::test]
@@ -560,7 +574,7 @@ fn a_narrow_window_clips_nothing(cx: &mut TestAppContext) {
             "models-keep-free-route-0",
             "models-menu-route-0",
             "models-add",
-            "trig-model-err",
+            "trig-macro",
             "trig-outage",
             recover,
             "models-save-save",
@@ -571,5 +585,136 @@ fn a_narrow_window_clips_nothing(cx: &mut TestAppContext) {
                 "{id} at {width}: {bounds:?}"
             );
         }
+    }
+}
+
+#[gpui::test]
+fn the_roles_are_the_ones_the_host_has(cx: &mut TestAppContext) {
+    let mut page = Page::open(cx);
+    page.show();
+    let names = |page: &mut Page| -> Vec<String> {
+        let rows = page
+            .h
+            .session
+            .update(&mut page.h.vcx, |s, cx| models_rows(s, WIDE, cx));
+        rows.into_iter().map(|row| row.name).collect()
+    };
+    let host = [
+        "Coordinator",
+        "Sub-coordinator",
+        "Lead",
+        "Researcher",
+        "Speccer",
+        "Implementer",
+        "High-reasoning implementer",
+        "Fan-out",
+        "Fan-out worker",
+        "Reviewer",
+        "Spec reviewer",
+        "Tester",
+        "Watcher",
+    ];
+    assert_eq!(names(&mut page), host);
+
+    page.store_role("docs", &[route(GPT5)]);
+    page.store_role("Release_Manager", &[route(OPUS)]);
+    page.show();
+    let mut all = host.map(str::to_owned).to_vec();
+    all.extend(["Release Manager".to_owned(), "Docs".to_owned()]);
+    assert_eq!(names(&mut page), all, "stored rules never disappear");
+    assert_eq!(page.row("docs").chain, "GPT-5");
+}
+
+#[gpui::test]
+fn an_approval_rule_alone_brings_up_its_role(cx: &mut TestAppContext) {
+    let mut page = Page::open(cx);
+    for role in ["worker", "tester"] {
+        let rule = v1::ModelApprovalPolicy {
+            role_key: role.to_owned(),
+            model_key: OPUS.to_owned(),
+            require_owner_approval: true,
+            min_remaining_quota_pct: None,
+            policy_revision: 1,
+        };
+        page.h
+            .rt
+            .block_on(page.h.store.set_model_approval_policy(rule))
+            .expect("the rule is stored");
+    }
+    page.show();
+    page.until("the stored rules", |page| {
+        page.has("models-role-worker") && page.has("models-role-tester")
+    });
+    assert_eq!(page.row("worker").asks, "Claude Opus");
+    assert!(page.row("tester").has_rules && !page.row("lead").has_rules);
+    page.click("models-role-worker");
+    page.loaded();
+    assert!(page.has("models-ask-other-0"));
+}
+
+#[gpui::test]
+fn a_rule_is_stored_under_the_key_its_agents_have(cx: &mut TestAppContext) {
+    let mut page = Page::open(cx);
+    let key = page.h.session.read_with(&page.h.vcx, |s, _| {
+        let id = s.coordinator_agent_id().expect("a thread is open");
+        s.snapshot.agents[&id].role_key.clone()
+    });
+    page.link(SettingsAnchor::Role("Coordinator".to_owned()));
+    page.click("models-add");
+    page.click("models-add-option-0");
+    page.loaded();
+    page.click("models-ask-route-0");
+    page.save();
+    let policies = page.h.store.snapshot().policies.clone();
+    let scope = Some(v1::fallback_policy::Scope::RoleKey(key.clone()));
+    let policy = policies.values().find(|policy| policy.scope == scope);
+    let model = &policy
+        .and_then(|policy| policy.primary.as_ref())
+        .expect("the coordinator's own rules")
+        .model_key;
+    let rule = page.h.store.model_approval_policy(&key, model);
+    let rule = page.h.rt.block_on(rule).expect("rule is read");
+    assert!(rule.require_owner_approval);
+}
+
+#[gpui::test]
+fn triggers_the_host_ignores_are_hidden_and_kept(cx: &mut TestAppContext) {
+    let mut page = Page::open(cx);
+    page.open_role(&[GPT5, OPUS]);
+    let stored = |page: &Page| {
+        let policies = page.h.store.snapshot().policies.clone();
+        policies["policy-role-implementer"].clone()
+    };
+    for (errors, offline) in [(true, false), (false, true), (true, true)] {
+        let mut policy = stored(&page);
+        let trigger = policy.trigger.get_or_insert_default();
+        (trigger.on_model_error, trigger.on_offline_use_local) = (errors, offline);
+        let quota = trigger.on_macro_quota;
+        let entries = [GPT5, OPUS]
+            .into_iter()
+            .zip(1u64..)
+            .map(|(model, ordinal)| v1::FallbackEntry {
+                ordinal,
+                route: Some(route(model)),
+                ..Default::default()
+            })
+            .collect();
+        let rt = page.h.rt.clone();
+        rt.block_on(page.h.store.set_fallback_policy(policy, entries))
+            .expect("rules are stored");
+        rt.block_on(page.h.store.refresh_policies())
+            .expect("rules are read");
+        page.show();
+        for hidden in ["trig-model-err", "trig-offline"] {
+            assert!(!page.has(hidden), "{hidden} does nothing");
+        }
+        assert!(page.has("trig-macro") && page.has("trig-outage"));
+        page.click("trig-macro");
+        page.click("models-route-down-0");
+        page.save();
+        let trigger = stored(&page).trigger.expect("triggers are stored");
+        assert_eq!(trigger.on_macro_quota, !quota);
+        assert_eq!(trigger.on_model_error, errors);
+        assert_eq!(trigger.on_offline_use_local, offline);
     }
 }

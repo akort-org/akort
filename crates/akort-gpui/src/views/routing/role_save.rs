@@ -113,7 +113,7 @@ fn blocked(
     (draft.dirty && draft.chain.is_empty()).then(|| "Add a model before saving".to_owned())
 }
 
-/// Sends the unsaved approval rules, then the unsaved order; a part that fails keeps its own changes.
+/// Sends the unsaved approval rules and, once the host has all of them, the unsaved order.
 pub(super) fn save_role(
     session: &DesktopSession,
     role_key: &str,
@@ -133,24 +133,26 @@ pub(super) fn save_role(
         build_fallback_policy_save(&session.snapshot, role_key, &draft)
     });
     let rules = approvals::begin_save(session_id, role_key, cx);
+    let valid = approvals::rules_state(session, role_key, cx)
+        .errors
+        .is_empty();
     let (store, rt) = (session.store.clone(), session.rt.clone());
     let role_key = role_key.to_owned();
     cx.spawn(async move |this, cx| {
+        let mut rules_saved = valid;
         if !rules.is_empty() {
             let sent = rt.spawn(approvals::send_rules(store.clone(), rules)).await;
-            this.update(cx, |_, cx| {
-                match sent {
-                    Ok(results) => approvals::finish_save(session_id, results, cx),
-                    Err(join) => {
-                        tracing::warn!(error = %join, "saving approval rules stopped");
-                        approvals::abandon_save(session_id, &role_key, cx);
-                    }
-                }
+            rules_saved &= approvals::all_saved(&sent);
+            this.update(cx, |s, cx| {
+                approvals::finish_save(s, &role_key, sent, cx);
                 cx.notify();
             })
             .ok();
         }
-        if let Some((policy, entries)) = policy {
+        // The order may put a model into use, so it never goes out before the rules that guard it.
+        if policy.is_some() && !rules_saved {
+            this.update(cx, |s, cx| hold_order(s, &role_key, cx)).ok();
+        } else if let Some((policy, entries)) = policy {
             let outcome = rt
                 .spawn(async move {
                     let outcome = store.set_fallback_policy(policy, entries).await;
@@ -169,6 +171,32 @@ pub(super) fn save_role(
         }
     })
     .detach();
+    cx.notify();
+}
+
+/// Keeps the unsaved order after a rule failed, and says which.
+pub(super) fn hold_order(
+    session: &DesktopSession,
+    role_key: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    let models: Vec<String> = approvals::rules_state(session, role_key, cx)
+        .errors
+        .iter()
+        .map(|(model, _)| models_text::rule_model_label(&session.snapshot, model))
+        .collect();
+    let rules = match models.as_slice() {
+        [] => "an approval rule was".to_owned(),
+        [model] => format!("the approval rule for {model} was"),
+        models => format!("the approval rules for {} were", models.join(", ")),
+    };
+    tracing::warn!(role_key, "the model order was not sent: {rules} not saved");
+    let message = format!(
+        "The model order and switching rules were not saved, because {rules} not saved. Your changes are kept."
+    );
+    if let Some(draft) = models_ui(session.entity_id, cx).drafts.get_mut(role_key) {
+        draft.finish(Err(message), true);
+    }
     cx.notify();
 }
 

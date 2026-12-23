@@ -276,7 +276,7 @@ fn an_edit_made_while_saving_never_lands_on_someone_elses_rule(cx: &mut TestAppC
                 outcome: Ok(receipt),
                 read: Some(policy(theirs == 3, theirs)),
             };
-            finish_save(id, vec![result], cx);
+            settle_sent(id, vec![result], cx);
             let entry = entry_draft(id, cx);
             assert_eq!(entry.base, base);
             assert_eq!(entry.values, newer);

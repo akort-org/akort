@@ -1,6 +1,10 @@
 //! The Models table: one row per role, one role open at a time, roles without rules folded into one row.
 
+mod lookup;
+
 use gpui::prelude::FluentBuilder as _;
+
+pub(super) use lookup::RuleLookup;
 
 use super::models_text::{ROLES, join_fitting, role_chain_text, role_name, route_model_label};
 use super::*;
@@ -56,18 +60,18 @@ pub fn models_rows(session: &DesktopSession, width: f32, cx: &mut App) -> Vec<Mo
         .collect()
 }
 
-/// The workspace roles, then every other role that has rules, unsaved changes or a link to it.
+fn role_scope(policy: &v1::FallbackPolicy) -> Option<&str> {
+    match policy.scope.as_ref() {
+        Some(v1::fallback_policy::Scope::RoleKey(role)) => Some(role),
+        _ => None,
+    }
+}
+
+/// The host's roles, then every other role that has rules, unsaved changes or a link to it.
 fn role_keys(session: &DesktopSession, cx: &App) -> Vec<String> {
-    let mut keys: Vec<String> = ROLES.iter().map(|role| role.to_ascii_lowercase()).collect();
-    let stored =
-        session
-            .snapshot
-            .policies
-            .values()
-            .filter_map(|policy| match policy.scope.as_ref() {
-                Some(v1::fallback_policy::Scope::RoleKey(role)) => Some(role.clone()),
-                _ => None,
-            });
+    let mut keys: Vec<String> = ROLES.iter().map(|(key, _)| (*key).to_owned()).collect();
+    let policies = session.snapshot.policies.values();
+    let stored = policies.filter_map(role_scope).map(str::to_owned);
     let edited = models_state::peek(session.entity_id, cx)
         .into_iter()
         .flat_map(|ui| &ui.drafts)
@@ -169,6 +173,7 @@ fn asks_text(
 pub(super) fn load_rows(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     use crate::views::settings::page::first_time;
     let seq = session.settings_visit_seq();
+    lookup::find_stored_rules(session, cx);
     let open = models_ui(session.entity_id, cx).open_role.clone();
     for role in role_keys(session, cx) {
         if let Some(policy) = find_policy_for_role(&session.snapshot, &role) {

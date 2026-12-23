@@ -26,7 +26,9 @@ pub(super) struct PolicyDraft {
     pub(super) chain: Vec<ChainDraft>,
     pub(super) on_macro_quota: bool,
     pub(super) outage_after_secs: Option<u64>,
+    /// Not shown while no host acts on it; saved as it was stored.
     pub(super) on_model_error: bool,
+    /// As [`Self::on_model_error`].
     pub(super) on_offline_use_local: bool,
     pub(super) failback_policy: v1::FailbackPolicy,
 }
@@ -43,8 +45,8 @@ impl Default for PolicyDraft {
             chain: Vec::new(),
             on_macro_quota: true,
             outage_after_secs: Some(60),
-            on_model_error: true,
-            on_offline_use_local: true,
+            on_model_error: false,
+            on_offline_use_local: false,
             failback_policy: v1::FailbackPolicy::FailbackNewAgentsImmediately,
         }
     }
@@ -237,14 +239,14 @@ pub(super) fn hydrate_policy_draft_with_entries(
         ..PolicyDraft::default()
     };
     if let Some(pol) = find_policy_for_role(snapshot, role_key) {
-        if let Some(trig) = pol.trigger.as_ref() {
-            draft.on_macro_quota = trig.on_macro_quota;
-            draft.outage_after_secs = trig
-                .on_provider_outage_after_secs
-                .map(|s| s.max(MIN_OUTAGE_FAILOVER_SECS));
-            draft.on_model_error = trig.on_model_error;
-            draft.on_offline_use_local = trig.on_offline_use_local;
-        }
+        // The host reads rules without triggers as all of them off.
+        let trig = pol.trigger.unwrap_or_default();
+        draft.on_macro_quota = trig.on_macro_quota;
+        draft.outage_after_secs = trig
+            .on_provider_outage_after_secs
+            .map(|s| s.max(MIN_OUTAGE_FAILOVER_SECS));
+        draft.on_model_error = trig.on_model_error;
+        draft.on_offline_use_local = trig.on_offline_use_local;
         if let Some(fb) = pol
             .failback
             .and_then(|v| v1::FailbackPolicy::try_from(v).ok())
