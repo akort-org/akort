@@ -1,6 +1,6 @@
 # Akort iOS (SwiftUI)
 
-Native SwiftUI mobile command center for Akort, targeting iOS 18+ and consuming the shared Rust client (`crates/akort-mobile-ffi`) via UniFFI (`0.33.0`, Rust `1.100.1`, edition `2024`).
+Native SwiftUI mobile command center for Akort, targeting iOS 18+ and consuming the shared Rust client (`client/mobile-ffi`) via UniFFI (`0.33.0`, Rust `1.100.1`, edition `2024`).
 
 ## Layout
 
@@ -17,7 +17,7 @@ Native SwiftUI mobile command center for Akort, targeting iOS 18+ and consuming 
 
 ## Building the Rust Static Library and Running Xcode
 
-`Project.yml` compiles `crates/akort-mobile-ffi/bindings/swift/AkortMobileFFI.swift` directly through the `AkortMobileFFI` static library target and links `libakort_mobile_ffi.a` from `target/<ios-triple>/{debug,release}`. The Debug configuration searches `target/<ios-triple>/debug` first and then `release`; Release searches `release` only. Build the Rust static library for the simulator or device before running `xcodebuild`:
+`Project.yml` compiles `client/mobile-ffi/bindings/swift/AkortMobileFFI.swift` directly through the `AkortMobileFFI` static library target and links `libakort_mobile_ffi.a` from `target/<ios-triple>/{debug,release}`. The Debug configuration searches `target/<ios-triple>/debug` first and then `release`; Release searches `release` only. Build the Rust static library for the simulator or device before running `xcodebuild`:
 
 ```bash
 RUSTUP_TOOLCHAIN=1.100.1 cargo build -p akort-mobile-ffi --target aarch64-apple-ios-sim

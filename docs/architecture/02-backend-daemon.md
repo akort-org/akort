@@ -4,7 +4,7 @@
 
 ## Composition and ownership
 
-`crates/akort-daemon/src/bin/akortd.rs` opens an explicit state directory, checks migrations and machine identity, recovers durable work, then announces readiness. Bind loopback by default. `src/lib.rs` takes an already bound listener for tests and a shutdown signal. Register the generated tonic servers for MissionService, TreeService, PlanService, PrService, RoutingService, EnvironmentService, SearchService and bidirectional EventStreamService.SyncEvents from [akort.v1](01-proto-contracts.md). Every handler authenticates the actor, scopes the target to its Environment and invokes the same service used by agents and Root watchers. No bypass for local UI, shortcuts or scheduled work.
+`daemon/daemon/src/bin/akortd.rs` opens an explicit state directory, checks migrations and machine identity, recovers durable work, then announces readiness. Bind loopback by default. `src/lib.rs` takes an already bound listener for tests and a shutdown signal. Register the generated tonic servers for MissionService, TreeService, PlanService, PrService, RoutingService, EnvironmentService, SearchService and bidirectional EventStreamService.SyncEvents from [akort.v1](01-proto-contracts.md). Every handler authenticates the actor, scopes the target to its Environment and invokes the same service used by agents and Root watchers. No bypass for local UI, shortcuts or scheduled work.
 
 | Module under `src/` | Boundary |
 | --- | --- |
@@ -27,7 +27,7 @@
 
 ## SQLite durability contract
 
-Create append-only migration `crates/akort-daemon/migrations/0001_initial.sql` and record its version and checksum. Ship later changes as new numbered migrations following the unified workspace sequence: `0001`–`0004` (shipped baseline), `0005_mcp_gateway_and_handoff.sql` ([07](07-agent-tooling-and-mcp.md)), `0006_mesh_dispatch_and_creds.sql` ([08](08-coordination-server-and-mesh.md)) and `0007_usage_and_roi_telemetry.sql` (reserved for empirical ROI telemetry). Never rewrite a shipped migration. Use WAL, synchronous FULL and foreign keys on each applicable connection. Keep one bounded writer mailbox and dedicated blocking writer thread per state database. Run independent read transactions off the Tokio executor. WAL is SQLite's physical journal. The following logical records survive SQLite checkpointing.
+Create append-only migration `daemon/daemon/migrations/0001_initial.sql` and record its version and checksum. Ship later changes as new numbered migrations following the unified workspace sequence: `0001`–`0004` (shipped baseline), `0005_mcp_gateway_and_handoff.sql` ([07](07-agent-tooling-and-mcp.md)), `0006_mesh_dispatch_and_creds.sql` ([08](08-coordination-server-and-mesh.md)) and `0007_usage_and_roi_telemetry.sql` (reserved for empirical ROI telemetry). Never rewrite a shipped migration. Use WAL, synchronous FULL and foreign keys on each applicable connection. Keep one bounded writer mailbox and dedicated blocking writer thread per state database. Run independent read transactions off the Tokio executor. WAL is SQLite's physical journal. The following logical records survive SQLite checkpointing.
 
 | Records | Key and invariant |
 | --- | --- |
@@ -139,7 +139,7 @@ Only explicit `HandoffMission` transfers existing execution authority. DispatchB
 
 ## Acceptance gates
 
-Run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>` for each named target under `crates/akort-daemon/tests/`. Use injected clocks, crash barriers and awaited durable receipts.
+Run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>` for each named target under `daemon/daemon/tests/`. Use injected clocks, crash barriers and awaited durable receipts.
 
 | Name | Proof |
 | --- | --- |

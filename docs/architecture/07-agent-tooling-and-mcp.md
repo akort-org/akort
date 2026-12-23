@@ -2,7 +2,7 @@
 
 **Review target.** In Atlas → Live courier tracking, Coordinator delegates a three-lane Wave 04 across Claude, Codex and Local /v1 (`Qwen4-35B-A3B`) while `PR watch` runs silently on a 30-minute cron. Desktop connects over an authenticated owner socket, every worker connects to one `akortd` MCP gateway with only its role's tool slice and cannot bypass role scope over local gRPC, and Claude hibernates cleanly through a fenced quiescence boundary when host RAM crosses 75% without dropping a committed tool result. A reviewer submits two typed follow-ups that block `MarkDone` and `LandLane` until triaged, and `PlanVerifyLane` streams a 16 MiB diff via `git diff -U0 --no-textconv` in `O(1)` Rust parser memory without truncating or flagging untouched legacy lines.
 
-This specifies model-facing tooling, shared service-layer authorization, harness process residency, orchestration gates and evaluation contracts inside `crates/akort-daemon` (extending [01](01-proto-contracts.md) and [02](02-backend-daemon.md)). Every MCP tool calls the exact authenticated `AkortDaemon` read and `Command` service layer used by tonic handlers. Zero MCP-only policy, shadow state tables or UI-only gates.
+This specifies model-facing tooling, shared service-layer authorization, harness process residency, orchestration gates and evaluation contracts inside `daemon/daemon` (extending [01](01-proto-contracts.md) and [02](02-backend-daemon.md)). Every MCP tool calls the exact authenticated `AkortDaemon` read and `Command` service layer used by tonic handlers. Zero MCP-only policy, shadow state tables or UI-only gates.
 
 ## Shared service-layer authorization and local transport security
 
@@ -87,9 +87,9 @@ Narrow workers never receive coordinator, plan-mutation, landing or watcher-term
 
 ### Shared Streamable-HTTP / Unix-socket MCP gateway inside `akortd`
 
-One Rust gateway inside `crates/akort-daemon/src/mcp/` replaces the `N agents × M stdio Node` process explosion while enforcing strict transport and credential isolation:
+One Rust gateway inside `daemon/daemon/src/mcp/` replaces the `N agents × M stdio Node` process explosion while enforcing strict transport and credential isolation:
 
-| Module under `crates/akort-daemon/src/mcp/` | Responsibility |
+| Module under `daemon/daemon/src/mcp/` | Responsibility |
 | --- | --- |
 | `gateway.rs` | Serves MCP Streamable-HTTP (`POST/GET /mcp`, MCP `2025-11-25` transport spec) on one Unix domain socket (`$STATE_DIR/mcp.sock`, mode `0600`) and an optional loopback HTTP listener (`127.0.0.1:<ephemeral>`). Validates HTTP `Origin` strictly on every HTTP request (rejecting non-loopback or unexpected origins with `403`), binds every `Mcp-Session-Id` SSE stream exclusively to the authenticated agent token that created it, and rejects cross-session reuse. |
 | `auth.rs` | Issues and validates per-agent bearer tokens bound to `(environment_id, mission_id, agent_id, role_key, owner_epoch, pin_generation)` using constant-time HMAC-SHA256 verification against `agent_tokens`. Rejects revoked, stopped-epoch or cross-environment calls before dispatch. |
@@ -100,7 +100,7 @@ Oversized tool responses (> 32 KiB) spill to immutable `Artifact` storage and re
 
 ## Multiplexed harness pool and fenced LRU RAM-watermark hibernation
 
-Extend `crates/akort-daemon/src/harness.rs` (which declares the 9th capability key `low_memory` in `CAPABILITY_KEYS`) with `harness/pool.rs` and `harness/hibernation.rs`:
+Extend `daemon/daemon/src/harness.rs` (which declares the 9th capability key `low_memory` in `CAPABILITY_KEYS`) with `harness/pool.rs` and `harness/hibernation.rs`:
 
 | Runtime class | Adapters (`adapter_key`) | `low_memory` capability | Process model and resident footprint |
 | --- | --- | --- | --- |
@@ -144,7 +144,7 @@ One canonical store owns every agent in the mission: `entities` rows with `kind 
 
 ### Typed `review_submit` and airtight triage gate
 
-Close every live bypass in `crates/akort-daemon/src/plan_engine.rs` (`review_submit`, `triage_finding`, `update_finding`, `untriaged`, `lane_blockers`):
+Close every live bypass in `daemon/daemon/src/plan_engine.rs` (`review_submit`, `triage_finding`, `update_finding`, `untriaged`, `lane_blockers`):
 
 1. **Full reviewer binding, cross-family enforcement & per-node review-round cap (reusing the SAME warm reviewer):** `ReviewSubmit` authorizes the caller as an active `reviewer` or `spec_reviewer` (or Owner) and binds `(reviewer_agent_id, review_slot_id)` to `(lane_id, structural_revision, review_generation, head_sha)`. `request_review` / `request_spec_review` hard-enforces **`reviewer.model_family != author.model_family`** (`family_of(harness, model)`, a static model-first table, not a proto field) — if all cross-family models are on cooldown, pause in `WaitingOnCrossFamilyQuota` or escalate to parent rather than silently falling through to the author's family. **Drop the old 3-use per-reviewer-thread cap:** keep reusing the **same warm reviewer** on a lane/plan so it only reads the delta diff (`~59%` token savings). Instead, track **`PlanNode.review_rounds`** on the node itself (default budget **`2` rounds**: 1 full + 1 re-check; round `3+` requires an open `production` P0/P1 finding plus explicit Lead/Coordinator override — spawning a fresh reviewer **never** resets `node.review_rounds`). Reject mismatched reviewer identity, stale `structural_revision`/`review_generation`, stale `head_sha`, prose-only follow-ups, or `VERDICT_APPROVE` with nonempty `blocking_findings`.
 2. **Proportional blocking by `code_kind` & preserve submitted lane obligation (`source_lane_id`):** Persist `source_lane_id`, `affected_node_id`, and **`code_kind` (`production | test_harness | tooling | local_cache_sidecar`)** on every `Finding` row. Only `production` P0/P1 findings or genuine silent false-pass bugs in `test_harness` may block `MarkDone`/`LandLane`; adversarial self-tampering scenarios or synthetic edge cases on local harnesses/sidecars/tooling log as non-blocking follow-ups and allow `APPROVE`. Even when a follow-up targets another node (`affected_node_id != source_lane_id`), the submitted lane retains its untriaged obligation until explicitly triaged.
@@ -162,7 +162,7 @@ Close every live bypass in `crates/akort-daemon/src/plan_engine.rs` (`review_sub
 
 Separate **`PlanNode.evidence_revision`** (bumped **only** on code `head_sha` change, `GrantFiles` scope change, or verification policy/command change) from `PlanNode.revision` (which `ReviewSubmit` bumps at `plan_engine.rs:344`), so normal review submission never invalidates an existing verification attestation. `PlanService.PlanVerifyLane(meta, baseline_ref, head_sha)` mints a unique UUIDv7 `attempt_id`, binds the immutable attestation tuple **`(attempt_id, repo_id, base_sha, head_sha, evidence_revision, scope_grant_version, policy_hash, commands_hash, owner_epoch, claim_generation)`**, and enqueues outbox intent `verify:<attempt_id>` (never `verify:<lane_id>:<head_sha>` as in live `plan_engine.rs:263`, so same-SHA retries execute cleanly). Settlement is strictly by that UUIDv7 `attempt_id`. The repository is never caller-supplied: it resolves through `NodeMeta.mission_id → Mission.project_id → project_repo_bindings`, which only the Owner sets via `DocsService.SetProjectRepo`.
 
-The verification worker (`crates/akort-daemon/src/plan_engine/verify.rs`) runs outside the SQLite writer:
+The verification worker (`daemon/daemon/src/plan_engine/verify.rs`) runs outside the SQLite writer:
 
 1. **Clean-tree, literal-pathspec & `--raw -z` mode/scope verification:**
    - Check out a **detached snapshot worktree** at exact `head_sha` (`git worktree add --detach`, removed on drop) and require `rev-parse HEAD == head_sha` and an empty `git status --porcelain=v2 -z --untracked-files=all` before and after evaluation; a dirty or moved snapshot fails the attempt.
@@ -226,7 +226,7 @@ Manual switches (`RoutingService.SetAgentRoute`, `HANDOFF_REASON_MANUAL`) and au
 
 ## Built-in model-facing eval harness
 
-House model-facing verification under `evals/` (`evals/cases/*.json` + `crates/akort-evals`, excluded from shipped client binaries):
+House model-facing verification under `evals/` (`evals/cases/*.json` + `daemon/evals`, excluded from shipped client binaries):
 
 1. **Deterministic structural suite (CI-always, zero model tokens):** Validates every role's filtered MCP JSON Schema across all four launch adapters (`claude`, `codex`, `opencode`, `antigravity`) and `local-v1`; enforces `< 4,000` bytes per instruction section, exact 11-role built-in tool counts (`19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7`), schema token caps, `≤ 512`-token delta-preamble cap, zero force-fed doc bodies in Turn-1 headers, zero prose-only `review_submit`, and exact role isolation.
 2. **Behavioral live-model suite (required before shipping prompt/tool changes):** Pins cheapest capable + target models across `delegate_requires_stages`, `review_typed_followups`, `grant_and_lease_discipline`, `delta_handoff_comprehension`, and `nudge_convergence`. Every model-behavior bug fix adds a failing-before-fix case.
@@ -262,9 +262,9 @@ House model-facing verification under `evals/` (`evals/cases/*.json` + `crates/a
 - **H8.** Live eval `ModelDriver`: a scriptable per-model prompt→MCP-call loop in the harness, so `cargo run -p akort-evals --bin live` can run the 8 behavioral cases for real (the stub exits 3 until then).
 - **Surfaces touched:** Daemon (`mcp/`, `harness/{pool,hibernation}.rs`, `plan_engine/{verify,scope}.rs`, `docs/`), Desktop/Mobile capability & **Docs** views (reconciling 9th `low_memory` capability in [04](04-frontend-gpui.md), [05](05-mobile-apps.md), [06](06-landing-site.md)), Details/Plan views (`HandoffNotice.artifact_ref`, `DIFF_UNAVAILABLE`, stage checks/waivers, Lead rotation divider, `Stale` doc pills), and i18n reason codes.
 
-**Acceptance gates** — extend existing proof seams (`crates/akort-daemon/tests/plan_gates.rs:55`, `wal_recovery.rs:134`, `grpc_smoke.rs:1095`) and run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>`:
+**Acceptance gates** — extend existing proof seams (`daemon/daemon/tests/plan_gates.rs:55`, `wal_recovery.rs:134`, `grpc_smoke.rs:1095`) and run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>`:
 
-| Target (`crates/akort-daemon/tests/`) | Proof |
+| Target (`daemon/daemon/tests/`) | Proof |
 | --- | --- |
 | `mcp_gateway` | Reject unauthenticated loopback gRPC calls (desktop UDS + session token required); verify actor-authorized `read` and `submit`; assert exact 11-role typed-tool counts (`19,18,23,10,10,11,7,11,9,10,7`), Root & `sub_coordinator` exclusion of tactical ping-pong tools (`implement`, `fanout`, `request_review`, `run_tests`), zero nested `spawn_coordinator` on `sub_coordinator`/`lead`, `akort.implement` `1..4`-file slice cap enforcement, hidden `delegate_custom` when zero custom roles exist, zero force-fed doc bodies in Turn-1 headers; reject bad HTTP `Origin` and cross-principal SSE reuse; isolate pooled external MCP workers by credential/workspace scope; verify dual-cursor (`critical_cursor_seq`, `normal_cursor_seq`) priority with zero skipped normal events, crash replay and zero-byte clean preambles. |
 | `local_worker_owner_channel_denied` | Spawn a real OS-contained **online** local worker process (`--unshare-net` + Akort's bind-mounted `egress.sock` proxy, zero guest tap/host DNS forwarder) holding valid agent MCP credentials; assert BOTH: (a) an allowed outbound test connection through `egress.sock` succeeds, AND (b) every host-boundary escape fails: direct TCP connect to a listening host loopback port fails **at the network layer before RPC authentication** (`ENETUNREACH`/`ECONNREFUSED`), proxying via `egress.sock` to host loopback (`127.0.0.1`/`::1`), host-loopback DNS (`127.0.0.53:53`), link-local, host-interface IPs, or a **two-step DNS rebinding case** (hostname resolves to an allowed IP on initial validation and flips to `127.0.0.1` immediately after validation / on retry) proves `egress.sock` dials ONLY the validated IP and **zero connection reaches the blocked loopback address**, reading `$STATE_DIR/session.token` (`EACCES`/`ENOENT`), connecting to `$STATE_DIR/akortd.sock` (`EACCES`/`ENOENT`), connecting to a host abstract Unix socket (`@akort-test-abstract`, `ECONNREFUSED`/`ENOENT`), reading an intentionally non-allowlisted parent privileged FD (`EBADF`), inspecting `/proc/<owner_pid>` or sending `ptrace`/signal to the owner PID, and dialing privileged owner IPC/RPCs (`PERMISSION_DENIED`), plus verify fail-closed refusal when containment is unavailable without explicit dev opt-in. |

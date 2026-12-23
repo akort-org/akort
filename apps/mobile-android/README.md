@@ -1,6 +1,6 @@
 # Akort Android (Jetpack Compose Material 3)
 
-Native Jetpack Compose Material 3 mobile command center for Akort, targeting Android API 28–35 and consuming the shared Rust client (`crates/akort-mobile-ffi`) via UniFFI (`0.33.0`, Rust `1.100.1`, edition `2024`).
+Native Jetpack Compose Material 3 mobile command center for Akort, targeting Android API 28–35 and consuming the shared Rust client (`client/mobile-ffi`) via UniFFI (`0.33.0`, Rust `1.100.1`, edition `2024`).
 
 ## Layout
 

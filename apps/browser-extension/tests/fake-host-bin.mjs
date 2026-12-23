@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Frame-faithful fake akort-browser-host used by end-to-end tests; mirrors crates/akort-browser-host/PROTOCOL.md.
+// Frame-faithful fake akort-browser-host used by end-to-end tests; mirrors apps/browser-host/PROTOCOL.md.
 
 import fs from "node:fs";
 import net from "node:net";

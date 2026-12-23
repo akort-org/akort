@@ -8,12 +8,12 @@ Website: [akort.dev](https://akort.dev)
 
 ## Core Architecture
 
-- **Sovereign Rust Daemon (`crates/akort-daemon`)**: Single-writer SQLite WAL event store, durable receipts, outbox reconciliation, streaming `PlanVerifyLane`, airtight cross-family review & triage gates, and an authenticated owner Unix socket (`$STATE_DIR/akortd.sock`).
+- **Sovereign Rust Daemon (`daemon/daemon`)**: Single-writer SQLite WAL event store, durable receipts, outbox reconciliation, streaming `PlanVerifyLane`, airtight cross-family review & triage gates, and an authenticated owner Unix socket (`$STATE_DIR/akortd.sock`).
 - **Role-Scoped Typed MCP Gateway (`akort.*`)**: 11 built-in roles (`root`, `sub_coordinator`, `lead`, `implementer`, `high_reasoning_implementer`, `fanout`, `researcher`, `reviewer`, `spec_reviewer`, `tester`, `watcher`) served over one shared Streamable-HTTP / UDS gateway (`$STATE_DIR/mcp.sock`) with deterministic `next_step` guidance, dual-cursor delta preambles, and zero force-fed documentation bloat.
 - **OS Process & Network Containment**: Local workers run inside Linux `bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-net` + seccomp-bpf + IP-pinned outbound `egress.sock` proxy (blocking host loopback, link-local, DNS rebinding, and host abstract Unix sockets).
 - **Multiplexed Harness Pool & Fenced Hibernation**: Unified `RuntimeAdapter` trait across Claude Code CLI, Codex (`codex app-server`), OpenCode (`opencode serve`), Antigravity (`agy acp`), and in-process `Local /v1` OpenAI-compatible SSE endpoints, with fenced 75% → 65% RAM-watermark LRU hibernation and attempt-bound crash recovery.
 - **Durable Scope & Atomic Project Docs**: SQLite `LeadScope` ledger (`akort.scope_manage`) plus git-tracked atomic Markdown docs under `.akort/docs/` indexed into SQLite FTS5 (`akort.docs`) with path-based commit staleness tracking.
-- **Native 120fps GPUI Desktop (`crates/akort-gpui`, `apps/desktop`)**: OLED dark interface (with Graphite, Midnight and Ember themes), Agent Tree & Plan DAG canvases, mid-thread Context Handoff, empirical ROI Usage cards, and 3-mode remote connection controls (Tailscale default, opt-in Akort Coordination Server, or explicit Direct Public IP).
+- **Native 120fps GPUI Desktop (`ui/gpui`, `apps/desktop`)**: OLED dark interface (with Graphite, Midnight and Ember themes), Agent Tree & Plan DAG canvases, mid-thread Context Handoff, empirical ROI Usage cards, and 3-mode remote connection controls (Tailscale default, opt-in Akort Coordination Server, or explicit Direct Public IP).
 - **Optional Zero-Knowledge Coordination Server (`apps/coordination-server`, `apps/coordination-portal`)**: Standalone self-hostable Rust `actix-web` ciphertext relay & push wakeup broker plus a `Vite + React` operator portal. Never sees plaintext code, prompts, paths, or credentials.
 
 ---
@@ -23,12 +23,12 @@ Website: [akort.dev](https://akort.dev)
 | Path | Role |
 | --- | --- |
 | `proto/akort/v1/` | Canonical Protobuf wire contracts (`Mission`, `Tree`, `Plan`, `Pr`, `Routing`, `Environment`, `Search`, `EventStream`, `PeerMesh`, `Docs`) |
-| `crates/akort-proto` | Generated Rust protobuf types and contract smoke tests |
-| `crates/akort-daemon` | `akortd` daemon, SQLite migrations (`0001`–`0008`), MCP gateway, containment, harness pool, verification engine, docs index |
-| `crates/akort-client` | Shared Rust client SDK, `AkortStore`, reconnect/rebase logic, and `ShadowBackend` parity harness |
-| `crates/akort-gpui` | Native GPUI desktop UI library and views |
-| `crates/akort-mobile-ffi` | UniFFI Rust bridge for iOS and Android thin clients |
-| `crates/akort-evals` | Deterministic structural contract evals across all 11 roles |
+| `core/proto` | Generated Rust protobuf types and contract smoke tests |
+| `daemon/daemon` | `akortd` daemon, SQLite migrations (`0001`–`0008`), MCP gateway, containment, harness pool, verification engine, docs index |
+| `client/client` | Shared Rust client SDK, `AkortStore`, reconnect/rebase logic, and `ShadowBackend` parity harness |
+| `ui/gpui` | Native GPUI desktop UI library and views |
+| `client/mobile-ffi` | UniFFI Rust bridge for iOS and Android thin clients |
+| `daemon/evals` | Deterministic structural contract evals across all 11 roles |
 | `apps/desktop` | Native GPUI desktop binary |
 | `apps/mobile-ios` / `apps/mobile-android` | Thin SwiftUI / Jetpack Compose shells backed by `akort-mobile-ffi` |
 | `apps/coordination-server` | Standalone Rust `actix-web` zero-knowledge relay & push wakeup broker |

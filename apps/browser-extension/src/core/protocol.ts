@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Native Messaging protocol v1 between the extension and akort-browser-host; see crates/akort-browser-host/PROTOCOL.md.
+// Native Messaging protocol v1 between the extension and akort-browser-host; see apps/browser-host/PROTOCOL.md.
 
 export const PROTOCOL_VERSION = 1 as const;
 export const MAX_FRAME_BYTES = 1_048_576;

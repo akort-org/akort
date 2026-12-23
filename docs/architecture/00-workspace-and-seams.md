@@ -11,12 +11,12 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | Path | Public boundary and allowed local dependencies |
 | --- | --- |
 | `proto/akort/v1/` | `common.proto` plus `mission.proto`, `tree.proto`, `plan.proto`, `pr.proto`, `routing.proto`, `environment.proto`, `search.proto`, `events.proto`. One package, `akort.v1`. |
-| `crates/akort-proto` | `build.rs` compiles the nine inputs into OUT_DIR. `src/lib.rs` exports `v1`, descriptors, checked ID/time conversions and generated tonic stubs. No persistence, policy, hand-maintained DTOs or UI. |
-| `crates/akort-daemon` | `src/lib.rs` wires `storage`, `harness`, `scheduler`, `plan_engine`, `process`, `remote` and thin tonic handlers. `src/bin/akortd.rs` owns boot and shutdown. Depends on akort-proto only among workspace crates at runtime. |
-| `crates/akort-client` | `src/lib.rs` exposes `AkortClient`, `AkortStore`, `ShadowBackend`, `GrpcTransport`, `BackendMode`. Depends on akort-proto. No daemon linkage in shipped clients. |
-| `crates/akort-gpui` | GPUI library observes the store, owns views, draft focus and window registry. Depends on client and its re-export of `v1`. |
+| `core/proto` | `build.rs` compiles the nine inputs into OUT_DIR. `src/lib.rs` exports `v1`, descriptors, checked ID/time conversions and generated tonic stubs. No persistence, policy, hand-maintained DTOs or UI. |
+| `daemon/daemon` | `src/lib.rs` wires `storage`, `harness`, `scheduler`, `plan_engine`, `process`, `remote` and thin tonic handlers. `src/bin/akortd.rs` owns boot and shutdown. Depends on akort-proto only among workspace crates at runtime. |
+| `client/client` | `src/lib.rs` exposes `AkortClient`, `AkortStore`, `ShadowBackend`, `GrpcTransport`, `BackendMode`. Depends on akort-proto. No daemon linkage in shipped clients. |
+| `ui/gpui` | GPUI library observes the store, owns views, draft focus and window registry. Depends on client and its re-export of `v1`. |
 | `apps/desktop` | `akort-desktop` composes the store and GPUI library once. Accept `--backend shadow\|grpc://...`, `--mode guided\|dense`, `--size WxH`, `--view <name>` and `--screenshot <path>`. |
-| `crates/akort-mobile-ffi` | UniFFI facade owns a client/store handle, projects bounded records, accepts typed actions and cancels subscriptions on release. No second scheduler or reducer. |
+| `client/mobile-ffi` | UniFFI facade owns a client/store handle, projects bounded records, accepts typed actions and cancels subscriptions on release. No second scheduler or reducer. |
 | `apps/mobile-ios`, `apps/mobile-android` | SwiftUI and Jetpack Compose M3 respectively consume that bridge. Native build roots sit outside Cargo members. |
 | `apps/landing` | Independent Vite + React/TS OLED site for akort.dev. No daemon transport, provider sessions or access to client data. |
 

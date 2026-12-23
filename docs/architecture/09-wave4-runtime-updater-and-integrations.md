@@ -65,7 +65,7 @@ The P2s: unreadable MCP drain rows have an explicit close path (`harness/mod.rs`
 4. **Zero `not_served` RPCs left in `daemon.rs`:**
    - Wire the **Import pipeline** (`PreviewImport`, `StageImport`, `CommitImport`, `CancelImport`, `RemoveImport` at `daemon.rs:343-347`) for importing existing local repos & sessions.
    - Wire **`UnlinkPr`**, **`WithdrawMerge`**, **`GenerateGuide`**, and **PR Forge Sync (`H4`)** (GitHub/forge PR watcher updating `PullRequest.queue_state = MERGED` and settling `landings` intents).
-   - Wire the **live model eval driver (`H8`)** in `crates/akort-evals` alongside the existing CI structural suite.
+   - Wire the **live model eval driver (`H8`)** in `daemon/evals` alongside the existing CI structural suite.
 5. **Append-only SQLite migration (`0012_wave4_v1_completion.sql`):**
    - Strictly after `0008` (Wave 3C) and `0009`–`0011` (Wave 3D-1: `0009_mesh_runtime.sql`, `0010_credential_fences.sql`, `0011_peer_lane.sql`), preserving all applied `0001..=0011` checksums untouched — adding `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, `rotation_attempts`, and `import_sessions`.
 6. **Red-first TDD in the default role guidelines, with `red_before_green` evidence:**
@@ -103,14 +103,14 @@ The P2s: unreadable MCP drain rows have an explicit close path (`harness/mod.rs`
 
 ## Track 4D · 1.0.0 GPUI desktop views, SDK/FFI parity, native iOS/Android & live certification
 
-1. **GPUI Desktop 1.0.0 views (`crates/akort-gpui`):**
+1. **GPUI Desktop 1.0.0 views (`ui/gpui`):**
    - **Docs** view (live subsystem map, `Stale` badges, 1-click **Initialize Project Docs** via `sub_coordinator`, **Refresh Stale Docs**, and **Re-audit Subsystem**).
    - **Coordinator composer addressing (`views/coordinator.rs`):** The left Coordinator pane's composer always addresses `Coordinator`. Opening a sub-agent's inline chat pane on the right, which has its own `Message <Agent>…` composer, never retargets the left composer to `To: <Agent> ×`, so no sub-agent is ever the target of two composers at once.
    - **Rich Chat Media** and the **Design Inspector** are native GPUI views specified under [Track 4F](#track-4f--plan-adoption-the-pure-rust-design-engine--the-daemon-enforced-designgate).
    - **Plan DAG** Wave 3C/4 badges (`review_rounds`, `code_kind`, `LeadScope`, `Stale` docs).
    - **Unified Accounts** view (`Local` + `CLIProxy` live 5h/7d bars & cooldown countdowns + `Custom / Local /v1`, drag-to-rank priority, `+ Add source`).
    - **`Update ready`** 1-click updater pill + progress/rollback status, **`Needs you` scarce-model approval card**, and **Import** flow.
-2. **Client SDK, Mobile FFI & Native Mobile Apps (`crates/akort-client`, `crates/akort-mobile-ffi`, `apps/mobile-ios`, `apps/mobile-android`):**
+2. **Client SDK, Mobile FFI & Native Mobile Apps (`client/client`, `client/mobile-ffi`, `apps/mobile-ios`, `apps/mobile-android`):**
    - Extend `akort-client` and `akort-mobile-ffi` with the 1.0.0 views/actions needed for mobile parity, and deliver thin-client SwiftUI (`apps/mobile-ios`) & Jetpack Compose (`apps/mobile-android`) 1.0.0 parity: 3-mode remote connect & QR pairing, live streaming Transcripts/Tree, `Needs you` & scarce-model approvals, mid-thread Context Handoff, ROI Usage cards, Docs map, and offline host-bound outbox.
 3. **1.0.0 Live Certification & Pre-Publish Gates (required before publishing `v1.0.0`):**
    - Zero `not_served` production RPCs in `daemon.rs` and zero `NotWired` core controls (`Send`, `Steer`, `Stop`, `Restart`, `SetAgentRoute`).
@@ -124,7 +124,7 @@ The P2s: unreadable MCP drain rows have an explicit close path (`harness/mod.rs`
 
 ## Track 4E · Akort Browser Extension & the Native Messaging bridge
 
-1. **Two pieces, one core (`apps/browser-extension`, `crates/akort-browser-host`):**
+1. **Two pieces, one core (`apps/browser-extension`, `apps/browser-host`):**
    - A Manifest V3 extension (Chrome, Brave, Edge, Arc) and a Firefox WebExtension share one TypeScript core, so browser behavior is implemented once.
    - A Rust Native Messaging host, `akort-browser-host`, is the only thing the browser launches. It bridges to `akortd` over the local IPC transport (the `0600` Unix domain socket, or on Windows the user-only-DACL named pipe) and authenticates with the scoped `bridge.token` credential, never the owner `session.token`.
    - `bridge.token` is minted by the owner-only `MintBridgeToken` RPC, which writes it as a `0600` file (a protected current-user DACL on Windows) in the private state dir and revokes any earlier bridge token. It authorizes only the local `BrowserService` RPCs, is refused over TCP, MCP and every other service, expires, and is revocable through `RevokeBridgeToken`.

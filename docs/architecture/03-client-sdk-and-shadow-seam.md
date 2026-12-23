@@ -4,7 +4,7 @@
 
 ## Public Rust contract
 
-Under `crates/akort-client/src/`, `lib.rs` re-exports `akort_proto::v1` and the types below. `client.rs` defines the object-safe asynchronous trait. `grpc.rs` adapts tonic. `store.rs` owns state and subscriptions, `sync.rs` owns transport recovery, `outbox.rs` owns local pending intent, `shadow/mod.rs` and `shadow/atlas.rs` implement the deterministic in-memory peer and fixture. Keep GPUI, UniFFI and daemon runtime dependencies outside the SDK.
+Under `client/client/src/`, `lib.rs` re-exports `akort_proto::v1` and the types below. `client.rs` defines the object-safe asynchronous trait. `grpc.rs` adapts tonic. `store.rs` owns state and subscriptions, `sync.rs` owns transport recovery, `outbox.rs` owns local pending intent, `shadow/mod.rs` and `shadow/atlas.rs` implement the deterministic in-memory peer and fixture. Keep GPUI, UniFFI and daemon runtime dependencies outside the SDK.
 
 | Name | Exact signature or expansion |
 | --- | --- |
@@ -119,7 +119,7 @@ Prerequisites are prebuilt binaries, paired loopback access and an isolated test
 
 ## Executable proof after approval
 
-`crates/akort-client/tests/seam_parity.rs` runs one parameterized scenario twice. Use a dev-only dependency on the daemon library. First construct ShadowBackend. Then bind `127.0.0.1:0`, start the actual akortd tonic service stack on that listener with an isolated SQLite directory, deterministic external adapters and the same seed records, and connect through GrpcTransport. Never use a Shadow-backed tonic handler. Inject identical client IDs, commands, virtual time and external observations. Await SubscribeReady, committed receipts, applied cursors and shutdown acknowledgments. No sleeps or polling.
+`client/client/tests/seam_parity.rs` runs one parameterized scenario twice. Use a dev-only dependency on the daemon library. First construct ShadowBackend. Then bind `127.0.0.1:0`, start the actual akortd tonic service stack on that listener with an isolated SQLite directory, deterministic external adapters and the same seed records, and connect through GrpcTransport. Never use a Shadow-backed tonic handler. Inject identical client IDs, commands, virtual time and external observations. Await SubscribeReady, committed receipts, applied cursors and shutdown acknowledgments. No sleeps or polling.
 
 - Compare ordered IDs across all pages, row revisions, state counts, gate reasons, typed failures, pin generations, receipts, cursor continuity, wake count and final evidence after every operation. Normalize ephemeral addresses and opaque token bytes only. Compare token traversal and cursor relationships within each host. Assert against expected domain outcomes as well as peer equality.
 - Race desktop and mobile answers. Lose the Queue response after commit and reconnect. Deliver duplicate and gapped deltas, force snapshot expiry, remove a stale subscription and page while events arrive. Assert one dispatch, restored draft, preserved anchors, no stale overwrite and unchanged completed children.
