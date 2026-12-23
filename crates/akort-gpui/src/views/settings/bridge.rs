@@ -246,6 +246,49 @@ fn bridge_profile_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
     input
 }
 
+fn pairing_state(token: &BridgeTokenUi) -> (&'static str, Tone) {
+    match (&token.pending, &token.confirmed) {
+        (Some(BridgeOperation::Minting { .. }), _) => ("Creating access", Tone::Info),
+        (Some(BridgeOperation::Revoking), _) => ("Removing access", Tone::Info),
+        (None, _) if token.error.is_some() => ("Failed", Tone::Danger),
+        (None, BridgeTokenState::Minted(_)) => ("Ready to pair", Tone::Positive),
+        (None, BridgeTokenState::Idle) => ("Not paired here", Tone::Neutral),
+        (None, BridgeTokenState::Revoked) => ("Access removed", Tone::Neutral),
+    }
+}
+
+impl BridgeUi {
+    fn expiry_label(&self) -> &'static str {
+        BRIDGE_TTL_PRESETS
+            .into_iter()
+            .find(|(ttl, _)| *ttl == self.ttl_secs)
+            .map_or("Custom", |(_, label)| label)
+    }
+
+    fn profile_label(&self) -> String {
+        match self.profile_draft.trim() {
+            "" => "No profile".to_owned(),
+            profile => format!("Profile: {profile}"),
+        }
+    }
+}
+
+/// The card's values, for Settings search.
+pub(super) struct BridgeFacts {
+    pub(super) pairing: &'static str,
+    pub(super) expires_after: &'static str,
+    pub(super) profile: String,
+}
+
+pub(super) fn bridge_facts(session_id: EntityId, cx: &mut App) -> BridgeFacts {
+    let ui = bridge_ui(session_id, cx);
+    BridgeFacts {
+        pairing: pairing_state(&ui.token).0,
+        expires_after: ui.expiry_label(),
+        profile: ui.profile_label(),
+    }
+}
+
 pub(super) fn render_bridge_card(
     session: &DesktopSession,
     bump: f32,
@@ -258,14 +301,7 @@ pub(super) fn render_bridge_card(
         theme::BODY,
         shared_tabs.to_string(),
     );
-    let (label, tone) = match (&ui.token.pending, &ui.token.confirmed) {
-        (Some(BridgeOperation::Minting { .. }), _) => ("Creating access", Tone::Info),
-        (Some(BridgeOperation::Revoking), _) => ("Removing access", Tone::Info),
-        (None, _) if ui.token.error.is_some() => ("Failed", Tone::Danger),
-        (None, BridgeTokenState::Minted(_)) => ("Ready to pair", Tone::Positive),
-        (None, BridgeTokenState::Idle) => ("Not paired here", Tone::Neutral),
-        (None, BridgeTokenState::Revoked) => ("Access removed", Tone::Neutral),
-    };
+    let (label, tone) = pairing_state(&ui.token);
     let status = setting_row(
         "Browser pairing",
         Some("Lets the Akort extension share browser tabs with your agents.".into()),
@@ -276,10 +312,7 @@ pub(super) fn render_bridge_card(
     let expires = select(
         session,
         "settings-bridge-ttl",
-        BRIDGE_TTL_PRESETS
-            .into_iter()
-            .find(|(ttl, _)| *ttl == ui.ttl_secs)
-            .map_or("Custom", |(_, label)| label),
+        ui.expiry_label(),
         BRIDGE_TTL_PRESETS.map(|(ttl, label)| (label.into(), ttl)),
         |_, ttl, cx| bridge_ui(cx.entity_id(), cx).ttl_secs = ttl,
         bump,
@@ -311,12 +344,7 @@ pub(super) fn render_bridge_card(
 }
 
 fn render_advanced(ui: &BridgeUi, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let profile = ui.profile_draft.trim();
-    let value = if profile.is_empty() {
-        "No profile".to_owned()
-    } else {
-        format!("Profile: {profile}")
-    };
+    let value = ui.profile_label();
     disclosure_row(
         "settings-bridge-advanced",
         "Advanced",

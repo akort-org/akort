@@ -324,6 +324,18 @@ pub(in crate::views) fn machine_name(session: &DesktopSession, env_id: &str) -> 
         .to_owned()
 }
 
+/// Reads the paired devices for Settings search, as their page does.
+pub(in crate::views) fn load_paired_devices(
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) {
+    devices::ensure_loaded(session, cx);
+}
+
+pub(in crate::views) fn paired_devices_count(session: &DesktopSession, cx: &App) -> Option<usize> {
+    devices::count_with_access(session, cx)
+}
+
 pub(in crate::views) fn render_machines(
     session: &DesktopSession,
     layout: &LayoutRects,

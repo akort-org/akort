@@ -29,7 +29,7 @@ fn follow_anchor(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
 }
 
 /// The model and account the open thread's coordinator runs on.
-fn thread_route(session: &DesktopSession) -> String {
+pub(super) fn thread_route(session: &DesktopSession) -> String {
     const UNKNOWN: &str = "No route reported yet";
     let Some(agent_id) = session.coordinator_agent_id() else {
         return UNKNOWN.to_owned();

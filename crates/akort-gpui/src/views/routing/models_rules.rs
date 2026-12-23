@@ -9,7 +9,7 @@ const OUTAGE_CHOICES: [Option<u64>; 4] =
 /// Below this content width the rules stand under each other.
 const TWO_COLUMNS_MIN_W: f32 = 520.0;
 
-fn outage_label(after_secs: Option<u64>) -> SharedString {
+pub(super) fn outage_label(after_secs: Option<u64>) -> SharedString {
     after_secs.map_or_else(|| "Off".into(), |secs| format!("After {secs} s").into())
 }
 
@@ -130,6 +130,32 @@ pub(super) fn render_rules(
         ))
 }
 
+/// The choices of "When the first model recovers", each with what it means.
+const RECOVERY_CHOICES: [(v1::FailbackPolicy, &str, &str); 3] = [
+    (
+        v1::FailbackPolicy::FailbackNewAgentsImmediately,
+        "New agents only",
+        "New agents use the first model again. Running agents stay where they are.",
+    ),
+    (
+        v1::FailbackPolicy::FailbackNextTurn,
+        "Next turn",
+        "Running agents move back after their current turn.",
+    ),
+    (
+        v1::FailbackPolicy::FailbackManual,
+        "When I say so",
+        "Agents stay where they are until you switch them back.",
+    ),
+];
+
+pub(super) fn recovery_label(policy: v1::FailbackPolicy) -> &'static str {
+    RECOVERY_CHOICES
+        .iter()
+        .find(|(choice, ..)| *choice == policy)
+        .map_or("", |(_, label, _)| *label)
+}
+
 fn render_recovery(
     session: &DesktopSession,
     role_key: &str,
@@ -138,29 +164,10 @@ fn render_recovery(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let choices = [
-        (
-            v1::FailbackPolicy::FailbackNewAgentsImmediately,
-            "New agents only",
-            "New agents use the first model again. Running agents stay where they are.",
-        ),
-        (
-            v1::FailbackPolicy::FailbackNextTurn,
-            "Next turn",
-            "Running agents move back after their current turn.",
-        ),
-        (
-            v1::FailbackPolicy::FailbackManual,
-            "When I say so",
-            "Agents stay where they are until you switch them back.",
-        ),
-    ];
+    let choices = RECOVERY_CHOICES;
     let title = "When the first model recovers";
     if width < TWO_COLUMNS_MIN_W {
-        let label = choices
-            .iter()
-            .find(|(policy, ..)| *policy == current)
-            .map_or("", |(_, label, _)| *label);
+        let label = recovery_label(current);
         let role_key = role_key.to_owned();
         let control = select(
             session,

@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, Focusable as _, InteractiveElement,
-    IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    div, px, uniform_list,
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
 
 use crate::components::{self, Tone};
@@ -13,53 +12,15 @@ use crate::favicon_cache::{FaviconCache, FaviconSurface};
 use crate::layout::LayoutRects;
 use crate::project_icon::render_project_icon;
 use crate::session::{DesktopSession, SettingsPage};
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, radius};
 use crate::views::settings::page::{ADVANCED, EVERYDAY, page_name_fixed};
-use crate::views::settings::{needs_subscription, search};
+use crate::views::settings::search_field::{focus_search, render_search, unfold};
 use crate::views::sidebar::{ProjectFace, rail_favicon};
 
 use super::folded_rail::{folded_footer, folded_frame, folded_nav_button, folded_needs};
 use super::models::rail::RailModel;
 use super::models::settings_rail::SettingsRailModel;
 use super::rail::{bottom_bar, brand_row, needs_row, rail_frame, rail_nav_row, rail_row};
-
-const SEARCH_INPUT_KEY: &str = "settings-search-query";
-
-/// The search field; its text follows `settings_query`.
-fn search_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
-    let input = search_field(cx);
-    if needs_subscription(&input, cx) {
-        cx.subscribe(&input, |s, _, event, cx| match event {
-            TextInputEvent::Change(next) => {
-                s.settings_query = next.clone();
-                s.settings_menu = None;
-                cx.notify();
-            }
-            TextInputEvent::Submit => search::open_selected(s, cx),
-            TextInputEvent::Up => search::move_selection(s, -1, cx),
-            TextInputEvent::Down => search::move_selection(s, 1, cx),
-            _ => {}
-        })
-        .detach();
-    }
-    input
-}
-
-fn search_field(cx: &mut App) -> Entity<TextInput> {
-    let mut config = TextInputConfig::single_line("Search settings");
-    config.font_size = theme::size::NODE_TITLE;
-    config.line_height = 20.0;
-    input_for(SEARCH_INPUT_KEY, config, cx)
-}
-
-pub(super) fn focus_search(window: &mut Window, cx: &mut App) {
-    search_field(cx).update(cx, |input, cx| input.focus(window, cx));
-}
-
-pub(super) fn is_search_focused(window: &Window, cx: &mut App) -> bool {
-    search_field(cx).read(cx).is_focused(window)
-}
 
 pub(super) fn render_settings_rail(
     model: &RailModel,
@@ -75,7 +36,7 @@ pub(super) fn render_settings_rail(
         .debug_selector(|| "settings-rail".to_owned())
         .child(brand_row(model, bump, cx))
         .child(render_return(settings, bump, cx))
-        .child(render_search(settings, bump, cx));
+        .child(render_search(&settings.query, cx).mx(px(8.0)).mb(px(12.0)));
     for (page, icon) in EVERYDAY {
         rail = rail.child(page_row(settings, page, icon, bump, cx));
     }
@@ -141,52 +102,6 @@ fn render_return(
             "Esc",
         ))
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.close_settings(cx)))
-}
-
-fn render_search(
-    settings: &SettingsRailModel,
-    _bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> Stateful<Div> {
-    let input = search_input(cx);
-    if input.read(cx).text() != settings.query {
-        input.update(cx, |field, cx| field.sync_external(&settings.query, cx));
-    }
-    let trailing = if settings.query.is_empty() {
-        components::keycap("/").flex_none().into_any_element()
-    } else {
-        components::icon_button("settings-search-clear", "x", false)
-            .debug_selector(|| "settings-search-clear".to_owned())
-            .size(px(22.0))
-            .tooltip(components::tooltip_with_shortcut("Clear search", "Esc"))
-            .on_click(cx.listener(|s, _: &ClickEvent, window, cx| {
-                s.clear_settings_query(cx);
-                focus_search(window, cx);
-            }))
-            .into_any_element()
-    };
-    let shell = components::input_shell();
-    let shell = if settings.query.is_empty() {
-        shell
-            .bg(gpui::transparent_black())
-            .border_color(gpui::transparent_black())
-    } else {
-        shell
-    };
-    shell
-        .id("settings-search")
-        .track_focus(&input.focus_handle(cx))
-        .debug_selector(|| "settings-search".to_owned())
-        .flex_none()
-        .h(px(34.0))
-        .mx(px(8.0))
-        .mb(px(12.0))
-        .px(px(9.0))
-        .cursor_text()
-        .child(components::icon("search", 14.0, theme::MUTED))
-        .child(div().flex_1().min_w_0().child(input))
-        .child(trailing)
-        .on_click(|_, window, cx| focus_search(window, cx))
 }
 
 fn page_id(page: &SettingsPage) -> SharedString {
@@ -321,9 +236,8 @@ fn render_folded(
     let search = folded_nav_button("settings-search", "search", searching)
         .tooltip(components::tooltip_with_shortcut("Search settings", "/"))
         .on_click(cx.listener(|s, _: &ClickEvent, window, cx| {
-            s.sidebar_collapsed = false;
+            unfold(s, cx);
             focus_search(window, cx);
-            cx.notify();
         }));
     let mut rail = folded_frame(cx)
         .debug_selector(|| "settings-rail".to_owned())

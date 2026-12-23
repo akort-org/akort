@@ -402,7 +402,7 @@ fn slash_focuses_search_unless_something_else_is_typed_in(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn escape_clears_the_search_then_the_overlay_then_leaves(cx: &mut TestAppContext) {
+fn escape_closes_the_overlay_then_the_search_then_leaves(cx: &mut TestAppContext) {
     let mut shell = Shell::open(cx);
     shell.act(|s, cx| s.open_settings(codex(), cx));
     shell.press("/");
@@ -411,10 +411,10 @@ fn escape_clears_the_search_then_the_overlay_then_leaves(cx: &mut TestAppContext
     assert!(shell.read(|s| s.account_popover_open));
 
     shell.press("escape");
-    assert_eq!(shell.query(), "");
-    assert!(shell.read(|s| s.account_popover_open));
-    shell.press("escape");
     assert!(!shell.read(|s| s.account_popover_open));
+    assert_eq!(shell.query(), "quota", "it was covered by the popover");
+    shell.press("escape");
+    assert_eq!(shell.query(), "");
     assert_eq!(shell.page(), Some(codex()), "Settings is still open");
 
     shell.act(|s, cx| {
@@ -455,13 +455,20 @@ fn portrait_keeps_the_way_back_and_uses_the_drawer(cx: &mut TestAppContext) {
 
     shell.press("/");
     assert!(shell.has("settings-rail") && shell.typing());
-    shell.vcx.simulate_input("app");
-    assert_eq!(shell.query(), "app");
-    shell.press("escape");
-    assert_eq!(shell.query(), "");
-    assert!(shell.read(|s| s.drawer_open));
     shell.press("escape");
     assert!(!shell.read(|s| s.drawer_open));
+    assert_eq!(shell.page(), Some(SettingsPage::Models));
+    shell.press("/");
+    shell.vcx.simulate_input("app");
+    shell.vcx.run_until_parked();
+    assert_eq!(shell.query(), "app");
+    assert!(shell.has("settings-search") && shell.has("settings-results"));
+    assert!(
+        !shell.has("settings-rail"),
+        "the results have the whole width"
+    );
+    shell.press("escape");
+    assert_eq!(shell.query(), "");
     assert_eq!(shell.page(), Some(SettingsPage::Models));
     shell.click("chrome-settings-return");
     assert_eq!(shell.page(), None);

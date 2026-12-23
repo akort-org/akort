@@ -24,12 +24,30 @@ pub(super) fn render_advanced_card(
     rows_card(rows.into_iter().map(IntoElement::into_any_element))
 }
 
-fn render_wait(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let policy = PolicyView::of(session, cx);
-    let value = policy.current.as_ref().map_or_else(
+pub(super) fn wait_text(policy: Option<&v1::UpdatePolicy>) -> String {
+    policy.map_or_else(
         || "Not loaded".to_owned(),
         |p| format!("{} s", p.drain_grace_secs),
-    );
+    )
+}
+
+/// The revision this build was made from, or why it is not known.
+pub(super) fn source_revision(session: &DesktopSession) -> Result<String, &'static str> {
+    let status = session.update_status().ok_or("Not loaded")?;
+    let revision = status.current_source_sha.trim();
+    if revision.is_empty() {
+        return Err("Not reported by the host");
+    }
+    Ok(revision.to_owned())
+}
+
+pub(super) fn short_revision(revision: &str) -> String {
+    revision.chars().take(SHORT_REVISION).collect()
+}
+
+fn render_wait(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+    let policy = PolicyView::of(session, cx);
+    let value = wait_text(policy.current.as_ref());
     disclosure_row(
         "settings-update-wait",
         "Wait for running agents",
@@ -76,14 +94,11 @@ fn revision_missing(why: &'static str, bump: f32) -> Div {
 }
 
 fn render_revision(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let Some(status) = session.update_status() else {
-        return revision_missing("Not loaded", bump);
+    let revision = match source_revision(session) {
+        Ok(revision) => revision,
+        Err(why) => return revision_missing(why, bump),
     };
-    let revision = status.current_source_sha.trim().to_owned();
-    if revision.is_empty() {
-        return revision_missing("Not reported by the host", bump);
-    }
-    let short: String = revision.chars().take(SHORT_REVISION).collect();
+    let short = short_revision(&revision);
     disclosure_row(
         "settings-update-revision",
         "Source revision",

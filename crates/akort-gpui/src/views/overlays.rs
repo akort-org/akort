@@ -17,6 +17,7 @@ use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::placed;
+use crate::views::settings::{self, SearchTarget};
 use crate::views::shortcuts::{chord, shift_chord};
 
 mod account_popover;
@@ -24,6 +25,7 @@ mod context_menu;
 mod folder_picker;
 mod import_modal;
 mod new_thread;
+mod palette_settings;
 mod palette_view;
 mod recovery_banner;
 mod route_picker;
@@ -507,6 +509,7 @@ pub enum PaletteAction {
     OpenImportModal,
     OpenDesignInspector,
     OpenSettings,
+    OpenSetting(SearchTarget),
     OpenDetailsStages,
     OpenRoutePicker,
     TogglePauseTree,
@@ -642,12 +645,12 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
                     cx.notify();
                 }
                 TextInputEvent::Up => {
-                    let count = count_palette_entries(session);
+                    let count = palette_settings::actions(session, cx).len();
                     move_palette_selection(session_id, -1, count, cx);
                     cx.notify();
                 }
                 TextInputEvent::Down => {
-                    let count = count_palette_entries(session);
+                    let count = palette_settings::actions(session, cx).len();
                     move_palette_selection(session_id, 1, count, cx);
                     cx.notify();
                 }
@@ -660,7 +663,7 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
                     cx.notify();
                 }
                 TextInputEvent::Submit | TextInputEvent::SecondarySubmit => {
-                    let actions = collect_palette_actions(session);
+                    let actions = palette_settings::actions(session, cx);
                     if !actions.is_empty() {
                         let idx = palette_selected_index(session_id, cx).min(actions.len() - 1);
                         let action = actions[idx].clone();
@@ -1453,19 +1456,6 @@ fn palette_entry_from_search_hit(
     })
 }
 
-fn collect_palette_actions(session: &DesktopSession) -> Vec<PaletteAction> {
-    let (sections, _) = build_palette_sections(session);
-    sections
-        .into_iter()
-        .flat_map(|(_, items, _)| items.into_iter().map(|entry| entry.action))
-        .collect()
-}
-
-fn count_palette_entries(session: &DesktopSession) -> usize {
-    let (sections, _) = build_palette_sections(session);
-    sections.iter().map(|(_, items, _)| items.len()).sum()
-}
-
 pub fn activate_palette_action(
     session: &mut DesktopSession,
     action: PaletteAction,
@@ -1556,6 +1546,7 @@ pub fn activate_palette_action(
         PaletteAction::OpenSettings => {
             session.reopen_settings(cx);
         }
+        PaletteAction::OpenSetting(target) => settings::search::activate(session, target, cx),
         PaletteAction::OpenDetailsStages => {
             session.active_details = DetailsSubView::Stages;
             session.set_tab(PanelTab::Details, cx);

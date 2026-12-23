@@ -25,13 +25,19 @@ pub(in crate::views) fn render_app(
         .child(anchor_target(session, &at("advanced"), advanced, cx))
 }
 
+/// "55% panel, 45% chat".
+pub(super) fn split_text(session: &DesktopSession) -> String {
+    let top_pct = (session.portrait_fraction * 100.0).round() as u32;
+    let bottom_pct = 100u32.saturating_sub(top_pct);
+    format!("{top_pct}% panel, {bottom_pct}% chat")
+}
+
 fn render_layout_card(
     session: &DesktopSession,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let top_pct = (session.portrait_fraction * 100.0).round() as u32;
-    let bottom_pct = 100u32.saturating_sub(top_pct);
+    let split = split_text(session);
     let sidebar = setting_row(
         "Show sidebar labels",
         Some("Turn off to shrink the sidebar to icons while a thread is open.".into()),
@@ -42,9 +48,7 @@ fn render_layout_card(
     );
     let split = setting_row(
         "Portrait split",
-        Some(
-            format!("{top_pct}% panel, {bottom_pct}% chat. Drag the divider to change it.").into(),
-        ),
+        Some(format!("{split}. Drag the divider to change it.").into()),
         components::secondary_button("settings-reset-layout", "Reset layout")
             .debug_selector(|| "settings-reset-layout".to_owned())
             .tooltip(components::text_tooltip(

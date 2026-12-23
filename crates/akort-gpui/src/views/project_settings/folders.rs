@@ -164,6 +164,11 @@ fn add_row(
         }))
 }
 
+/// "2 of 128".
+pub(super) fn count_text(draft: &ProjectSettingsDraft) -> String {
+    format!("{} of {MAX_TRACKED_FOLDERS}", draft.tracked_folders.len())
+}
+
 pub(super) fn render_folders(
     draft: &ProjectSettingsDraft,
     narrow: bool,
@@ -199,11 +204,8 @@ pub(super) fn render_folders(
                 .justify_between()
                 .child(components::section_label("FOLDERS"))
                 .child(
-                    components::metadata(
-                        theme::size::CHROME_SMALL + bump,
-                        format!("{} of {MAX_TRACKED_FOLDERS}", draft.tracked_folders.len()),
-                    )
-                    .debug_selector(|| "project-settings-folder-count".to_owned()),
+                    components::metadata(theme::size::CHROME_SMALL + bump, count_text(draft))
+                        .debug_selector(|| "project-settings-folder-count".to_owned()),
                 ),
         )
         .child(rows_card(rows))

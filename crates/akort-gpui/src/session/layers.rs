@@ -36,12 +36,7 @@ impl DesktopSession {
 
     /// The overlay that covers the page and owns the keyboard, if any.
     pub fn top_overlay(&self) -> Option<DismissTarget> {
-        // Escape clears a search first, but the overlay above it still owns the keyboard.
-        let state = DismissState {
-            settings_search_active: false,
-            ..self.dismiss_state(false)
-        };
-        resolve_dismiss_state(&state).filter(|target| target.covers_page())
+        resolve_dismiss_state(&self.dismiss_state(false)).filter(|target| target.covers_page())
     }
 
     /// True when an overlay owned by the main window should suppress main-window primary CTAs.
@@ -52,7 +47,10 @@ impl DesktopSession {
     /// Closes one layer; the shell owns its dropdown and closes that itself.
     pub fn dismiss_layer(&mut self, target: DismissTarget, cx: &mut Context<Self>) {
         match target {
-            DismissTarget::SettingsSearch => self.clear_settings_query(cx),
+            DismissTarget::SettingsSearch => {
+                self.clear_settings_query(cx);
+                crate::views::settings::search_field::fold_back(self, cx);
+            }
             DismissTarget::ContextMenu => self.clear_main_window_context_menu(),
             DismissTarget::AccountPopover => self.close_account_popover(cx),
             DismissTarget::NewThreadPopover => self.close_new_thread_popover(cx),

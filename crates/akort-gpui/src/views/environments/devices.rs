@@ -14,7 +14,7 @@ pub(super) struct PairedDevices {
 }
 
 /// Fetches once per snapshot revision; a failure keeps the last rows and waits for Retry or a new revision.
-fn ensure_loaded(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+pub(super) fn ensure_loaded(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
     let env_id = session.snapshot.environment_id.clone();
     let rev = session.snapshot.revision;
     let entry = ui_state(cx)
@@ -65,6 +65,16 @@ fn ensure_loaded(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
         });
     })
     .detach();
+}
+
+/// Paired devices that still have access; `None` until the list has loaded.
+pub(super) fn count_with_access(session: &DesktopSession, cx: &App) -> Option<usize> {
+    let devices = cx
+        .try_global::<EnvUiState>()?
+        .paired_devices
+        .get(&session.snapshot.environment_id)?;
+    let rows = devices.rows.as_ref()?;
+    Some(rows.iter().filter(|device| !device.revoked).count())
 }
 
 fn retry_button(cx: &mut Context<DesktopSession>) -> impl IntoElement + use<> {

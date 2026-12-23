@@ -6,6 +6,7 @@ use crate::layout::{LayoutMode, mode_for};
 use crate::session::{ManagementView, PanelTab, WindowKey};
 use crate::text_input::{TextInputConfig, input_for};
 use crate::views::coordinator::coordinator_composer_focus_handle;
+use crate::views::settings::{search, search_field};
 use crate::views::shortcuts::{
     NewThread, OpenRoutePicker, OpenSettings, PopOutActive, QuoteSelection, SwitchTab1, SwitchTab2,
     SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, TogglePalette, TogglePanel, ToggleSidebar,
@@ -14,7 +15,6 @@ use crate::views::shortcuts::{
 use crate::views::{agent_chat, details, overlays};
 
 use super::chrome::panel_toggle_available;
-use super::settings_rail::focus_search;
 use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for};
 
 impl RootView {
@@ -338,11 +338,38 @@ impl RootView {
         self.session.update(cx, |session, cx| {
             if portrait {
                 session.set_drawer_open(true, cx);
-            } else if session.sidebar_collapsed {
-                session.toggle_sidebar(cx);
+            } else {
+                search_field::unfold(session, cx);
             }
         });
-        focus_search(window, cx);
+        search_field::focus_search(window, cx);
+    }
+
+    /// The keys that move through results also work after a click beside them took the field's focus.
+    fn handle_results_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        let session = self.session.read(cx);
+        if ks.modifiers.modified()
+            || !session.settings_searching()
+            || session.main_window_overlay_open()
+            || crate::text_input::is_any_text_input_focused(window, cx)
+        {
+            return false;
+        }
+        self.session.update(cx, |s, cx| {
+            match ks.key.as_str() {
+                "up" => search::move_selection(s, -1, cx),
+                "down" => search::move_selection(s, 1, cx),
+                "enter" => search::open_selected(s, cx),
+                _ => return false,
+            }
+            true
+        })
     }
 
     pub(super) fn handle_capture_key_down(
@@ -380,6 +407,10 @@ impl RootView {
         }
         if self.is_settings_search_key(event, window, cx) {
             self.open_settings_search(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.handle_results_key(event, window, cx) {
             cx.stop_propagation();
             return;
         }

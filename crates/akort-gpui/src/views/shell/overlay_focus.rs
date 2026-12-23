@@ -6,7 +6,7 @@ use crate::layout::{LayoutMode, mode_for};
 use crate::views::shortcuts::DismissTarget;
 
 use super::RootView;
-use super::settings_rail::is_search_focused;
+use crate::views::settings::search_field::is_search_focused;
 
 impl RootView {
     /// The overlay covering the page; the sidebar drawer covers it only in portrait.
