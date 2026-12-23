@@ -173,6 +173,7 @@ pub(super) fn detect_local_git_repos_with_aliases_in_roots(roots: &[PathBuf]) ->
     }
 }
 
+#[cfg(test)]
 pub(super) fn detect_local_git_repos_in_roots(roots: &[PathBuf]) -> Vec<DetectedLocalRepo> {
     detect_local_git_repos_with_aliases_in_roots(roots).repos
 }
