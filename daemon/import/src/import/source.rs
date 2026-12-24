@@ -51,7 +51,8 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    pub(crate) fn parse(kind: &str) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn parse(kind: &str) -> Option<Self> {
         match kind {
             "repo" => Some(Self::Repo),
             "dir" | "folder" => Some(Self::Dir),
@@ -89,7 +90,8 @@ impl SourceKind {
         }
     }
 
-    pub(crate) fn is_snapshot(self) -> bool {
+    #[doc(hidden)]
+    pub fn is_snapshot(self) -> bool {
         matches!(self, Self::T3Code | Self::ClaudeCode | Self::Codex)
     }
 
@@ -171,7 +173,8 @@ fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Pat
 }
 
 #[cfg(unix)]
-pub(crate) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+#[doc(hidden)]
+pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
     if kind.is_snapshot() {
         return super::snapshots::scan(kind, raw, state_dir);
     }
@@ -314,7 +317,8 @@ fn tree_digest(mut entries: Vec<(String, char)>) -> String {
 
 /// Portable scan without fd anchoring: links and reparse points are refused outright on open.
 #[cfg(not(unix))]
-pub(crate) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+#[doc(hidden)]
+pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
     if kind.is_snapshot() {
         return super::snapshots::scan(kind, raw, state_dir);
     }
@@ -1494,7 +1498,8 @@ fn scrub_credential_shapes(text: &str) -> String {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod hooks {
+#[doc(hidden)]
+pub mod hooks {
     use std::cell::RefCell;
     use std::path::Path;
     #[cfg(unix)]
@@ -1520,7 +1525,7 @@ pub(crate) mod hooks {
         let _ = path;
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(crate) fn opened_paths() -> Vec<PathBuf> {
         OPENED.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -1532,7 +1537,8 @@ pub(crate) mod hooks {
             .push(raw.to_owned());
     }
 
-    pub(crate) fn scanned(raw: &str) -> bool {
+    #[doc(hidden)]
+    pub fn scanned(raw: &str) -> bool {
         SCANNED
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1541,7 +1547,7 @@ pub(crate) mod hooks {
     }
 
     /// Runs `swap` on this thread once a scan has checked its source and before it opens it.
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(crate) fn on_before_open(swap: impl FnOnce() + 'static) {
         BEFORE_OPEN.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
     }

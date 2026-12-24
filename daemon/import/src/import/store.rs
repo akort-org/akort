@@ -11,7 +11,8 @@ use crate::paging::ReadCut;
 use crate::storage::{log_bounds, with_coherent_snapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
+#[doc(hidden)]
+pub enum State {
     Previewed,
     Staged,
     Committed,
@@ -66,7 +67,8 @@ impl State {
 /// The `preview` blob: manifest, items, staged duplicate policy, the previewed source identity, and every
 /// entity commit created at the revision it created it.
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct ImportRecord {
+#[doc(hidden)]
+pub struct ImportRecord {
     #[prost(message, optional, tag = "1")]
     pub manifest: Option<v1::ImportManifest>,
     #[prost(message, repeated, tag = "2")]
@@ -87,7 +89,8 @@ pub(crate) struct ImportRecord {
 }
 
 impl ImportRecord {
-    pub(crate) fn revision(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn revision(&self) -> u64 {
         self.manifest
             .as_ref()
             .and_then(|m| m.r#ref.as_ref())
@@ -127,7 +130,8 @@ impl ImportRecord {
     }
 }
 
-pub(crate) struct ImportRow {
+#[doc(hidden)]
+pub struct ImportRow {
     pub id: String,
     pub actor: String,
     pub kind: SourceKind,
@@ -136,7 +140,8 @@ pub(crate) struct ImportRow {
     pub record: ImportRecord,
 }
 
-fn storage_failed<E>(_: E) -> Rejection {
+#[doc(hidden)]
+pub fn storage_failed<E>(_: E) -> Rejection {
     issue(IssueCode::Unsupported)
 }
 
@@ -197,7 +202,8 @@ fn query(
 }
 
 /// Another actor's import is indistinguishable from a missing one.
-pub(crate) fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow, Rejection> {
+#[doc(hidden)]
+pub fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow, Rejection> {
     query(sql, "WHERE import_id = ?1 AND actor = ?2", [id, actor])
         .map_err(storage_failed)?
         .pop()
@@ -205,7 +211,8 @@ pub(crate) fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow,
 }
 
 /// Exact kind (flavor included) and path of `actor`'s import; an undecodable row yields "" and fails closed.
-pub(crate) fn source_of(
+#[doc(hidden)]
+pub fn source_of(
     sql: &Connection,
     id: &str,
     actor: &str,
