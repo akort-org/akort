@@ -6201,7 +6201,7 @@ mod tests {
                 .collect()
         }
 
-        /// Returns once the push worker is done with every commit made so far.
+        /// Returns once the worker is done with every commit so far; assumes one wake per commit and a current_thread runtime.
         async fn commits_handled(&self) {
             let events = &self.o.daemon.store.events;
             tokio::time::timeout(Duration::from_secs(10), async {
