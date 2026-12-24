@@ -6,8 +6,8 @@ use gpui::{
 };
 
 use crate::session::DesktopSession;
+use crate::test_support::test_session;
 use crate::views::sidebar::{ContentMemo, ProjectsModel, RailScroll, render_projects_section};
-use crate::views::test_support::test_session;
 
 struct Host(Entity<DesktopSession>);
 

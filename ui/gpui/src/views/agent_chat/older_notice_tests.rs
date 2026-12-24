@@ -9,10 +9,10 @@ use gpui::{
 use super::*;
 use crate::layout::compute_layout;
 use crate::session::{AgentPresentation, AgentTarget, DesktopSession};
+use crate::test_support::test_session;
 use crate::v1;
 use crate::views::agent_chat::render_agent_chat_for_window;
 use crate::views::coordinator::render_coordinator;
-use crate::views::test_support::test_session;
 
 const THREAD: &str = "thread-long";
 

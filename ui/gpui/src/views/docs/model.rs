@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use super::data::{DocsLoadState, active_docs_project_id, cache_key, docs_ui_state};
+use super::data::{DocsLoadState, cache_key, docs_ui_state};
 use super::forge_repo::ForgeRepo;
 use crate::session::DesktopSession;
+use crate::session::active_docs_project_id;
 use crate::v1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

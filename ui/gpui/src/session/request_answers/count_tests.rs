@@ -6,9 +6,9 @@ use gpui::{Entity, TestAppContext};
 
 use super::SentAnswer;
 use crate::session::DesktopSession;
+use crate::test_support::test_session;
 use crate::v1;
 use crate::views::shell::OpenRequests;
-use crate::views::test_support::test_session;
 
 fn request(id: &str, revision: u64, resolved: bool) -> v1::OwnerRequest {
     v1::OwnerRequest {

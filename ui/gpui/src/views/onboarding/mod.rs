@@ -2,7 +2,6 @@
 
 mod accounts;
 mod chrome;
-mod projects_cache;
 mod shell;
 mod state;
 mod step_start;
@@ -17,15 +16,15 @@ use gpui::{AnyElement, Context};
 use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, ManagementView, OnboardingStep};
 
-#[cfg(any(test, debug_assertions))]
-pub use accounts::search_accounts_in_for_tests;
-pub(crate) use accounts::{dismiss_inside_step, seed_capture};
-pub use projects_cache::{
+pub use crate::projects_cache::{
     RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
     cached_projects_for_env, cached_projects_snapshot, last_created_project_id,
     last_created_project_id_for_env, merge_projects_page_for_tests, open_create_project_flow,
     should_offer_create_project, submit_create_project,
 };
+#[cfg(any(test, debug_assertions))]
+pub use accounts::search_accounts_in_for_tests;
+pub(crate) use accounts::{dismiss_inside_step, seed_capture};
 pub use shell::{OnboardingStageGeometry, onboarding_stage_geometry};
 pub use state::{
     WorkflowMode, enabled_workflow_stages, reset_onboarding_ui_state, set_workflow_mode,

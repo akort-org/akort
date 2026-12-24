@@ -1,15 +1,22 @@
-//! Schedule wording, form draft and validation; no rendering.
+//! Schedule wording, the form draft and the text inputs that show it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use chrono::DateTime;
+use gpui::{Context, EntityId};
 
 use crate::components::Tone;
+use crate::session::DesktopSession;
+use crate::text_input::{TextInputConfig, input_for};
+use crate::theme::size;
 use crate::v1::{
     ScheduledTask, ScheduledTaskRunStatus, ScheduledTaskTrigger, scheduled_task_trigger::Kind,
 };
 
-pub(super) const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+pub(crate) type Cx<'a> = Context<'a, DesktopSession>;
+pub(crate) type Labels = HashMap<String, String>;
+
+pub(crate) const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleStatus {
@@ -78,7 +85,7 @@ pub fn format_timestamp_ms(ms: Option<i64>) -> String {
 }
 
 /// The list-row form of [`format_timestamp_ms`].
-pub(super) fn format_short_ms(ms: i64) -> Option<String> {
+pub(crate) fn format_short_ms(ms: i64) -> Option<String> {
     DateTime::from_timestamp_millis(ms).map(|dt| dt.format("%-d %b, %H:%M UTC").to_string())
 }
 
@@ -90,7 +97,7 @@ pub fn format_run_count(run_count: u32, max_iterations: Option<u32>) -> String {
     }
 }
 
-pub(super) fn non_empty<'a>(raw: &'a str, fb: &'a str) -> &'a str {
+pub(crate) fn non_empty<'a>(raw: &'a str, fb: &'a str) -> &'a str {
     let t = raw.trim();
     if t.is_empty() { fb } else { t }
 }
@@ -203,7 +210,7 @@ pub enum TriggerKindChoice {
 }
 
 impl TriggerKindChoice {
-    pub(super) const ALL: [Self; 4] = [Self::Interval, Self::FixedTime, Self::Cron, Self::Once];
+    pub(crate) const ALL: [Self; 4] = [Self::Interval, Self::FixedTime, Self::Cron, Self::Once];
     pub const fn label(self) -> &'static str {
         match self {
             Self::Interval => "Repeat",
@@ -249,6 +256,128 @@ impl Default for ScheduleFormDraft {
             max_iterations: String::new(),
         }
     }
+}
+
+/// Form fields in input order; the index doubles as the text input index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleField {
+    Title,
+    Interval,
+    FixedTime,
+    Timezone,
+    Cron,
+    Once,
+    Prompt,
+    MaxRuns,
+}
+
+impl ScheduleField {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Title,
+        Self::Interval,
+        Self::FixedTime,
+        Self::Timezone,
+        Self::Cron,
+        Self::Once,
+        Self::Prompt,
+        Self::MaxRuns,
+    ];
+
+    pub(crate) fn value(self, d: &ScheduleFormDraft) -> &str {
+        match self {
+            Self::Title => &d.title,
+            Self::Interval => &d.interval_minutes,
+            Self::FixedTime => &d.fixed_time,
+            Self::Timezone => &d.timezone,
+            Self::Cron => &d.cron_expression,
+            Self::Once => &d.once_datetime,
+            Self::Prompt => &d.prompt,
+            Self::MaxRuns => &d.max_iterations,
+        }
+    }
+
+    pub(crate) fn value_mut(self, d: &mut ScheduleFormDraft) -> &mut String {
+        match self {
+            Self::Title => &mut d.title,
+            Self::Interval => &mut d.interval_minutes,
+            Self::FixedTime => &mut d.fixed_time,
+            Self::Timezone => &mut d.timezone,
+            Self::Cron => &mut d.cron_expression,
+            Self::Once => &mut d.once_datetime,
+            Self::Prompt => &mut d.prompt,
+            Self::MaxRuns => &mut d.max_iterations,
+        }
+    }
+}
+
+const FIELD_META: [(&str, &str); 8] = [
+    ("schedules-form-title", "Morning triage"),
+    ("schedules-form-interval", "15"),
+    ("schedules-form-fixed-time", "09:00"),
+    ("schedules-form-timezone", "UTC"),
+    ("schedules-form-cron", "0 9 * * 1-5"),
+    ("schedules-form-once", "2027-01-15 09:00"),
+    (
+        "schedules-form-prompt",
+        "Review new issues and suggest an owner for each",
+    ),
+    ("schedules-form-max-iters", "No limit"),
+];
+
+pub fn schedule_field_key(session_id: EntityId, idx: usize) -> String {
+    format!("schedule:{}:{}", session_id.as_u64(), FIELD_META[idx].0)
+}
+
+pub(crate) fn field_config(idx: usize) -> TextInputConfig {
+    let (field, placeholder) = (ScheduleField::ALL[idx], FIELD_META[idx].1);
+    let mono = matches!(field, ScheduleField::Cron);
+    let mut cfg = if field == ScheduleField::Prompt {
+        TextInputConfig::composer(placeholder)
+    } else {
+        TextInputConfig::single_line(placeholder)
+    };
+    if field == ScheduleField::Prompt {
+        (cfg.min_lines, cfg.max_lines, cfg.submit_on_enter) = (3, 8, false);
+    }
+    cfg.monospace = mono;
+    cfg.font_size = if mono {
+        size::MONO_LOG
+    } else {
+        size::NODE_TITLE
+    };
+    cfg.line_height = if mono { size::MONO_LOG_LINE } else { 18.0 };
+    cfg
+}
+
+pub fn sync_schedule_form_inputs(draft: &ScheduleFormDraft, cx: &mut Cx) {
+    let sid = cx.entity_id();
+    for (idx, field) in ScheduleField::ALL.into_iter().enumerate() {
+        let inp = input_for(&schedule_field_key(sid, idx), field_config(idx), cx);
+        let val = field.value(draft).to_owned();
+        inp.update(cx, |i, cx| i.sync_external(&val, cx));
+    }
+}
+
+pub fn project_catalog(s: &DesktopSession) -> (Vec<(String, String)>, Labels) {
+    let (mut list, mut labels) = (Vec::new(), HashMap::new());
+    let mut add_if_absent = |id: String, name: String| {
+        if !id.is_empty()
+            && let Entry::Vacant(slot) = labels.entry(id.clone())
+        {
+            slot.insert(name.clone());
+            list.push((id, name));
+        }
+    };
+    for p in s.all_projects() {
+        let id = p.r#ref.as_ref().map_or("", |r| r.id.trim()).to_owned();
+        let name = non_empty(&p.name, &id).to_owned();
+        add_if_absent(id, name);
+    }
+    for m in s.snapshot.missions.values() {
+        let id = m.project_id.trim().to_owned();
+        add_if_absent(id.clone(), id);
+    }
+    (list, labels)
 }
 
 #[cfg(test)]

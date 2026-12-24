@@ -3,7 +3,7 @@ use std::path::Path;
 use akort_proto::upstream_identity::IdentityStrength;
 
 use super::*;
-use crate::views::test_support::TestDir;
+use crate::test_support::TestDir;
 
 const CLAUDE: &str = ".claude/.credentials.json";
 const CODEX: &str = ".codex/auth.json";

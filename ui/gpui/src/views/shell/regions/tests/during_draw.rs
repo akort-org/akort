@@ -11,7 +11,7 @@ use gpui::{
 use super::super::{Region, RegionBody};
 use crate::layout::LayoutRects;
 use crate::session::DesktopSession;
-use crate::views::test_support::test_session;
+use crate::test_support::test_session;
 
 #[derive(Clone, Copy, Default)]
 struct Shown(u32);

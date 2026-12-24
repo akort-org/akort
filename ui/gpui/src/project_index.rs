@@ -4,11 +4,123 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{ThreadStatus, project_label_from_id};
 use crate::session::DesktopSession;
+use crate::theme::AgentState;
 use crate::v1;
 
 type Missions = BTreeMap<String, v1::Mission>;
+
+pub(crate) fn project_label_from_id(project_id: &str) -> String {
+    let trimmed = project_id
+        .trim()
+        .strip_prefix("proj-")
+        .or_else(|| project_id.trim().strip_prefix("project-"))
+        .unwrap_or(project_id.trim());
+    if trimmed.is_empty() {
+        return "Workspace".to_owned();
+    }
+    trimmed
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |c| {
+                format!("{}{}", c.to_ascii_uppercase(), chars.as_str())
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn project_display_name(project_id: &str) -> String {
+    let trimmed = project_id
+        .trim()
+        .strip_prefix("proj-")
+        .or_else(|| project_id.trim().strip_prefix("project-"))
+        .unwrap_or(project_id.trim());
+    if trimmed.is_empty() {
+        return "Workspace".to_owned();
+    }
+    trimmed
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a thread's agents are doing, as far as its row shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ThreadStatus {
+    running: u64,
+    waiting: u64,
+    needs_you: u64,
+    queued: u64,
+    /// Zero while the row shows something else instead.
+    done: u64,
+}
+
+impl ThreadStatus {
+    pub(crate) fn of(mission: &v1::Mission) -> Self {
+        let Some(c) = &mission.counts else {
+            return Self::default();
+        };
+        let is_quiet = c.running == 0 && c.waiting == 0 && c.needs_you == 0;
+        Self {
+            running: c.running,
+            waiting: c.waiting,
+            needs_you: c.needs_you,
+            queued: c.queued,
+            done: if is_quiet { c.done } else { 0 },
+        }
+    }
+
+    pub(crate) fn is_busy(self) -> bool {
+        self.running > 0 || self.needs_you > 0
+    }
+
+    /// The one state the thread's dot and header pill show; `None` when it is idle.
+    pub(crate) fn state(self) -> Option<AgentState> {
+        [
+            (self.needs_you, AgentState::NeedsYou),
+            (self.running, AgentState::Running),
+            (self.waiting, AgentState::Waiting),
+            (self.queued, AgentState::Queued),
+        ]
+        .into_iter()
+        .find_map(|(n, state)| (n > 0).then_some(state))
+    }
+
+    pub(crate) fn open_agents(self) -> u64 {
+        self.running + self.waiting + self.needs_you + self.queued
+    }
+
+    pub(crate) fn summary(self, route: Option<&str>) -> String {
+        let counted = [
+            (self.running, "Running"),
+            (self.waiting, "Waiting"),
+            (self.needs_you, "Needs you"),
+            (self.done, "Done"),
+        ];
+        let parts: Vec<String> = counted
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, label)| format!("{n} {label}"))
+            .chain(route.map(str::to_owned))
+            .collect();
+        if parts.is_empty() {
+            "Idle".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
 
 /// How a project looks, whatever its threads do.
 #[derive(Debug, Clone, PartialEq)]

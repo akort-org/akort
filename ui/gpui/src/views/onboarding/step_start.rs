@@ -17,9 +17,9 @@ use super::chrome::{
     BG_ELEVATED, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE, STATE_RUNNING,
     STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
 };
-use super::projects_cache::last_created_project_id_for_env;
 use super::shell::{StepContent, step_head};
 use super::state::{WORKFLOW_STAGES, sync_workflow_to_session, ui_state};
+use crate::projects_cache::last_created_project_id_for_env;
 
 pub const PICK_WORKSPACE_NOTICE: &str =
     "Pick or add a workspace before starting your first thread.";

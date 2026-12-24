@@ -1,7 +1,7 @@
 use gpui::TestAppContext;
 
 use super::*;
-use crate::views::test_support::{TestDir, test_session};
+use crate::test_support::{TestDir, test_session};
 
 fn write_login(dir: &TestDir) {
     std::fs::create_dir_all(dir.path().join(".claude")).unwrap();

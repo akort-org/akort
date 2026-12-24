@@ -7,7 +7,7 @@ use gpui::{Context, Entity, EntityId};
 use parking_lot::Mutex;
 
 use super::model::parse_file_paths;
-use crate::session::DesktopSession;
+use crate::session::{DesktopSession, active_docs_project_id};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
 use crate::v1;
@@ -156,29 +156,6 @@ pub(super) fn cache_key(session: &DesktopSession, project_id: &str) -> (String, 
         session.snapshot.environment_id.clone(),
         project_id.to_owned(),
     )
-}
-
-pub fn active_docs_project_id(session: &DesktopSession) -> Option<String> {
-    if let Some(id) = session
-        .active_mission()
-        .map(|m| m.project_id.trim())
-        .filter(|id| !id.is_empty())
-    {
-        return Some(id.to_owned());
-    }
-    if let Some(id) = session
-        .snapshot
-        .missions
-        .values()
-        .map(|m| m.project_id.trim())
-        .find(|id| !id.is_empty())
-    {
-        return Some(id.to_owned());
-    }
-    crate::views::onboarding::cached_projects_for_env(&session.snapshot.environment_id)
-        .into_iter()
-        .filter_map(|p| p.r#ref.map(|r| r.id))
-        .find(|id| !id.trim().is_empty())
 }
 
 pub(super) fn bump_project_refresh_epoch(session: &DesktopSession, project_id: &str) {

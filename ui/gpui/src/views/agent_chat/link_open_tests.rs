@@ -1,8 +1,8 @@
 use gpui::{App, TestAppContext};
 
 use super::*;
+use crate::test_support::{TestDir, test_session};
 use crate::views::agent_chat::links::FileLinkState;
-use crate::views::test_support::{TestDir, test_session};
 
 fn opened(cx: &App) -> Option<String> {
     cx.try_global::<FileLinkState>()

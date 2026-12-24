@@ -13,8 +13,8 @@ fn render_row(
 ) -> AnyElement {
     let small = size::CHROME_SMALL + bump;
     let run = match (task.next_run_at_ms, task.last_run_at_ms) {
-        (Some(ms), _) if task.enabled => model::format_short_ms(ms).map(|at| format!("Next {at}")),
-        (_, Some(ms)) => model::format_short_ms(ms).map(|at| format!("Last ran {at}")),
+        (Some(ms), _) if task.enabled => format_short_ms(ms).map(|at| format!("Next {at}")),
+        (_, Some(ms)) => format_short_ms(ms).map(|at| format!("Last ran {at}")),
         _ => None,
     };
     let mut meta = project_name(task, labels).to_owned();

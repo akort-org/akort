@@ -6,7 +6,7 @@ use akort_proto::{
 };
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 
-use super::model::{ScheduleFormDraft, TriggerKindChoice, non_empty};
+use crate::schedule_form::{ScheduleField, ScheduleFormDraft, TriggerKindChoice, non_empty};
 use crate::v1::{
     CronTrigger, FixedTimeTrigger, IntervalTrigger, OnceTrigger, ScheduledTaskTrigger,
     UpsertScheduledTaskRequest, scheduled_task_trigger::Kind,
@@ -162,58 +162,6 @@ fn build_once(raw: &str, now: DateTime<Utc>) -> Result<Kind, String> {
         ));
     }
     Ok(Kind::Once(OnceTrigger { run_at_ms }))
-}
-
-/// Form fields in input order; the index doubles as the text input index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScheduleField {
-    Title,
-    Interval,
-    FixedTime,
-    Timezone,
-    Cron,
-    Once,
-    Prompt,
-    MaxRuns,
-}
-
-impl ScheduleField {
-    pub(super) const ALL: [Self; 8] = [
-        Self::Title,
-        Self::Interval,
-        Self::FixedTime,
-        Self::Timezone,
-        Self::Cron,
-        Self::Once,
-        Self::Prompt,
-        Self::MaxRuns,
-    ];
-
-    pub(super) fn value(self, d: &ScheduleFormDraft) -> &str {
-        match self {
-            Self::Title => &d.title,
-            Self::Interval => &d.interval_minutes,
-            Self::FixedTime => &d.fixed_time,
-            Self::Timezone => &d.timezone,
-            Self::Cron => &d.cron_expression,
-            Self::Once => &d.once_datetime,
-            Self::Prompt => &d.prompt,
-            Self::MaxRuns => &d.max_iterations,
-        }
-    }
-
-    pub(super) fn value_mut(self, d: &mut ScheduleFormDraft) -> &mut String {
-        match self {
-            Self::Title => &mut d.title,
-            Self::Interval => &mut d.interval_minutes,
-            Self::FixedTime => &mut d.fixed_time,
-            Self::Timezone => &mut d.timezone,
-            Self::Cron => &mut d.cron_expression,
-            Self::Once => &mut d.once_datetime,
-            Self::Prompt => &mut d.prompt,
-            Self::MaxRuns => &mut d.max_iterations,
-        }
-    }
 }
 
 type FieldResult<T> = Result<T, (ScheduleField, String)>;

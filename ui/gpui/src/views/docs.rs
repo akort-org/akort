@@ -23,7 +23,7 @@ use crate::session::{DesktopSession, GuideLoad};
 use crate::theme::{self, radius, size};
 use crate::v1;
 
-pub use data::active_docs_project_id;
+pub use crate::session::active_docs_project_id;
 use data::*;
 pub use model::{
     DocSubsystemEntry, DocsServiceStatus, DocsViewModel, PrGuideSummaryRow, build_docs_view_model,
@@ -167,7 +167,7 @@ pub fn render_docs_with_meta(
     let project_name = project_id
         .as_ref()
         .map(|pid| {
-            let (_, names) = super::schedules::project_catalog(session);
+            let (_, names) = crate::schedule_form::project_catalog(session);
             names.get(pid).cloned().unwrap_or_else(|| pid.clone())
         })
         .unwrap_or_default();

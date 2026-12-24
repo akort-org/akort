@@ -10,7 +10,6 @@ use crate::session::{DesktopSession, OnboardingCapture};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for, prune_text_inputs};
 use crate::theme;
 
-use super::super::projects_cache::user_home_dir;
 use super::add_form::AddForm;
 use super::capture;
 use super::copy::{Progress, StepView};
@@ -20,6 +19,7 @@ use super::model::{
 };
 use super::provider::Provider;
 use super::rename::{self, Renaming};
+use crate::projects_cache::user_home_dir;
 
 const NAME_INPUT_PREFIX: &str = "accounts-name-";
 

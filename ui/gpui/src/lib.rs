@@ -13,16 +13,24 @@ pub(crate) mod form;
 pub(crate) mod format;
 pub(crate) mod images;
 pub mod layout;
+pub(crate) mod mission_lookup;
 pub mod perf;
 pub mod project_icon;
+pub(crate) mod project_index;
 pub mod project_palette;
+#[doc(hidden)]
+pub mod projects_cache;
 pub mod repaint;
 #[cfg(test)]
 pub(crate) mod scale_counters;
 pub(crate) mod scan_slot;
+#[doc(hidden)]
+pub mod schedule_form;
 pub mod session;
 pub mod shortcuts;
 pub(crate) mod surface;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod text_input;
 pub mod theme;
 pub mod views;

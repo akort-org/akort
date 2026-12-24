@@ -10,7 +10,6 @@ pub mod environments;
 pub mod grid;
 pub mod home;
 pub mod import_wizard;
-pub(crate) mod mission_lookup;
 pub mod needs_you;
 pub mod onboarding;
 pub mod overlays;
@@ -27,8 +26,6 @@ pub mod schedules;
 pub mod settings;
 pub mod shell;
 pub mod sidebar;
-#[cfg(test)]
-pub(crate) mod test_support;
 pub mod tree;
 
 pub use crate::surface::{local, placed, placeholder, toolbar};

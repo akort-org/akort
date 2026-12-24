@@ -5,7 +5,7 @@ use gpui::{Entity, TestAppContext};
 use super::*;
 use crate::composer::inputs::prune_unmounted_composers;
 use crate::session::AgentPresentation;
-use crate::views::test_support::{TestDir, test_session};
+use crate::test_support::{TestDir, test_session};
 
 const SVG: &[u8] =
     br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#;

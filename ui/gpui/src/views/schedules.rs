@@ -3,14 +3,13 @@
 mod detail;
 mod form;
 mod list;
-mod model;
 mod validate;
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, EntityId, Global, InteractiveElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, Div, EntityId, Global, InteractiveElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::components::{
@@ -22,19 +21,14 @@ use crate::session::DesktopSession;
 use crate::theme::{self, radius, size};
 use crate::v1::ScheduledTask;
 
-pub use form::{
-    schedule_field_input, schedule_field_key, submit_schedule_form, sync_schedule_form_inputs,
+use crate::schedule_form::{Cx, Labels, format_short_ms, non_empty};
+pub use crate::schedule_form::{
+    ScheduleField, ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, count_active_schedules,
+    format_run_count, format_timestamp_ms, format_trigger_summary, is_finished, project_catalog,
+    resume_blocked, run_blocked, schedule_field_key, schedule_status, sync_schedule_form_inputs,
 };
-use model::non_empty;
-pub use model::{
-    ScheduleFormDraft, ScheduleStatus, TriggerKindChoice, count_active_schedules, format_run_count,
-    format_timestamp_ms, format_trigger_summary, is_finished, resume_blocked, run_blocked,
-    schedule_status,
-};
-pub use validate::{ScheduleField, build_upsert_request, form_errors};
-
-type Cx<'a> = Context<'a, DesktopSession>;
-type Labels = HashMap<String, String>;
+pub use form::{schedule_field_input, submit_schedule_form};
+pub use validate::{build_upsert_request, form_errors};
 
 const LIST_W: f32 = 340.0;
 const DETAIL_W: f32 = 736.0;
@@ -70,28 +64,6 @@ impl Filter {
 #[derive(Default)]
 struct Filters(HashMap<EntityId, Filter>);
 impl Global for Filters {}
-
-pub fn project_catalog(s: &DesktopSession) -> (Vec<(String, String)>, Labels) {
-    let (mut list, mut labels) = (Vec::new(), HashMap::new());
-    let mut add_if_absent = |id: String, name: String| {
-        if !id.is_empty()
-            && let Entry::Vacant(slot) = labels.entry(id.clone())
-        {
-            slot.insert(name.clone());
-            list.push((id, name));
-        }
-    };
-    for p in s.all_projects() {
-        let id = p.r#ref.as_ref().map_or("", |r| r.id.trim()).to_owned();
-        let name = non_empty(&p.name, &id).to_owned();
-        add_if_absent(id, name);
-    }
-    for m in s.snapshot.missions.values() {
-        let id = m.project_id.trim().to_owned();
-        add_if_absent(id.clone(), id);
-    }
-    (list, labels)
-}
 
 fn project_name<'a>(task: &'a ScheduledTask, labels: &'a Labels) -> &'a str {
     labels

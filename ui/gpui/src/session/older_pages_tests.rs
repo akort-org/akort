@@ -2,8 +2,8 @@ use akort_client::{OlderState, StoreSnapshot};
 use gpui::{Entity, TestAppContext};
 
 use super::*;
+use crate::test_support::test_session;
 use crate::v1;
-use crate::views::test_support::test_session;
 
 const THREAD: &str = "thread-long";
 

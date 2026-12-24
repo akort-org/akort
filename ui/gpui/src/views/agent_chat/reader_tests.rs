@@ -11,10 +11,10 @@ use gpui::{
 use super::selectable_text::active_selection;
 use super::test_chat::{Chat, Screen};
 use super::*;
+use crate::test_support::test_session;
 use crate::views::chat_view::CodeBlock;
 use crate::views::chat_view::registry::{self, Surface};
 use crate::views::scale_support::{row_id, thread_id};
-use crate::views::test_support::test_session;
 
 const ROWS: usize = 120;
 const LONG: &str = "The quoted sentence stands in a message of its own.";

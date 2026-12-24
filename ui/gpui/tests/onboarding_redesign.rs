@@ -398,9 +398,10 @@ fn copy_has_no_banned_terms() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views/onboarding");
     let files = [root.clone(), root.join("accounts")]
         .into_iter()
-        .flat_map(|dir| fs::read_dir(dir).unwrap());
-    for e in files {
-        let p = e.unwrap().path();
+        .flat_map(|dir| fs::read_dir(dir).unwrap())
+        .map(|e| e.unwrap().path())
+        .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("src/projects_cache.rs")]);
+    for p in files {
         if p.is_file() && !p.ends_with("tests.rs") {
             let s = fs::read_to_string(&p).unwrap();
             assert!(

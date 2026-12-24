@@ -2,26 +2,13 @@
 
 use gpui::{Entity, FontWeight};
 
-use super::model::WEEKDAYS;
-use super::validate::{ScheduleField as F, build_trigger};
+use super::validate::build_trigger;
 use super::*;
 use crate::components::{card, disabled_cta, heading, input_shell, pill_chip, title};
+use crate::schedule_form::{ScheduleField as F, WEEKDAYS, field_config};
 use crate::session::SCHEDULE_CREATE_BUSY_KEY;
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use crate::text_input::{TextInput, TextInputEvent, input_for};
 
-const FIELD_META: [(&str, &str); 8] = [
-    ("schedules-form-title", "Morning triage"),
-    ("schedules-form-interval", "15"),
-    ("schedules-form-fixed-time", "09:00"),
-    ("schedules-form-timezone", "UTC"),
-    ("schedules-form-cron", "0 9 * * 1-5"),
-    ("schedules-form-once", "2027-01-15 09:00"),
-    (
-        "schedules-form-prompt",
-        "Review new issues and suggest an owner for each",
-    ),
-    ("schedules-form-max-iters", "No limit"),
-];
 const PRESETS: [(&str, &str); 5] = [
     ("1m", "1"),
     ("5m", "5"),
@@ -33,31 +20,6 @@ const PRESETS: [(&str, &str); 5] = [
 #[derive(Default)]
 struct ScheduleInputSubscriptions(HashSet<(EntityId, EntityId)>);
 impl Global for ScheduleInputSubscriptions {}
-
-pub fn schedule_field_key(session_id: EntityId, idx: usize) -> String {
-    format!("schedule:{}:{}", session_id.as_u64(), FIELD_META[idx].0)
-}
-
-fn field_config(idx: usize) -> TextInputConfig {
-    let (field, placeholder) = (F::ALL[idx], FIELD_META[idx].1);
-    let mono = matches!(field, F::Cron);
-    let mut cfg = if field == F::Prompt {
-        TextInputConfig::composer(placeholder)
-    } else {
-        TextInputConfig::single_line(placeholder)
-    };
-    if field == F::Prompt {
-        (cfg.min_lines, cfg.max_lines, cfg.submit_on_enter) = (3, 8, false);
-    }
-    cfg.monospace = mono;
-    cfg.font_size = if mono {
-        size::MONO_LOG
-    } else {
-        size::NODE_TITLE
-    };
-    cfg.line_height = if mono { size::MONO_LOG_LINE } else { 18.0 };
-    cfg
-}
 
 pub fn schedule_field_input(
     draft: &ScheduleFormDraft,
@@ -82,15 +44,6 @@ pub fn schedule_field_input(
         .detach();
     }
     inp
-}
-
-pub fn sync_schedule_form_inputs(draft: &ScheduleFormDraft, cx: &mut Cx) {
-    let sid = cx.entity_id();
-    for (idx, field) in F::ALL.into_iter().enumerate() {
-        let inp = input_for(&schedule_field_key(sid, idx), field_config(idx), cx);
-        let val = field.value(draft).to_owned();
-        inp.update(cx, |i, cx| i.sync_external(&val, cx));
-    }
 }
 
 fn fallback_project_id<'a>(

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use akort_client::{StoreSnapshot, ThreadWindow};
 
 use super::*;
-use crate::views::mission_lookup::MissionLookup;
+use crate::mission_lookup::MissionLookup;
 
 pub(super) struct PaneModel {
     pub(super) id: String,

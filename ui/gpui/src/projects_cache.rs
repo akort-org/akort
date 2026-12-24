@@ -1,18 +1,21 @@
+//! The projects known per machine before its store has them, and creating a project.
+
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use akort_client::{AkortStore, Command, StoreSnapshot, v1};
 use gpui::Context;
+use parking_lot::Mutex;
 
 use crate::session::{
     DesktopSession, ManagementView, OnboardingStep, ReceiptOutcome, classify_receipt,
 };
 
-use super::state::ui_state;
-
 pub const RESERVED_WORKSPACE_KIND: &str = "repo_binding";
 
 #[derive(Default)]
-pub(super) struct EnvProjectsCache {
+struct EnvProjectsCache {
     pub fetched: bool,
     pub projects: Vec<v1::Project>,
     pub created_project_id: Option<String>,
@@ -20,7 +23,17 @@ pub(super) struct EnvProjectsCache {
     pub create_feedback: Option<(bool, String)>,
 }
 
-pub(super) fn user_home_dir() -> Option<PathBuf> {
+/// Each machine's projects by environment id.
+fn env_projects() -> &'static Mutex<HashMap<String, EnvProjectsCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, EnvProjectsCache>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+pub(crate) fn reset() {
+    *env_projects().lock() = HashMap::new();
+}
+
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
@@ -28,35 +41,32 @@ pub(super) fn user_home_dir() -> Option<PathBuf> {
 }
 
 pub fn cached_projects_for_env(env_id: &str) -> Vec<v1::Project> {
-    ui_state()
+    env_projects()
         .lock()
-        .env_projects
         .get(env_id)
         .map(|cache| cache.projects.clone())
         .unwrap_or_default()
 }
 
 pub fn cached_projects_snapshot() -> Vec<v1::Project> {
-    let st = ui_state().lock();
+    let st = env_projects().lock();
     let mut merged = Vec::new();
-    for cache in st.env_projects.values() {
+    for cache in st.values() {
         merged.extend(cache.projects.iter().cloned());
     }
     merged
 }
 
 pub fn last_created_project_id_for_env(env_id: &str) -> Option<String> {
-    ui_state()
+    env_projects()
         .lock()
-        .env_projects
         .get(env_id)
         .and_then(|cache| cache.created_project_id.clone())
 }
 
 pub fn last_created_project_id() -> Option<String> {
-    ui_state()
+    env_projects()
         .lock()
-        .env_projects
         .values()
         .find_map(|cache| cache.created_project_id.clone())
 }
@@ -108,8 +118,8 @@ pub fn build_create_project_command(
 }
 
 fn upsert_cached_project(env_id: &str, project: v1::Project) {
-    let mut st = ui_state().lock();
-    let cache = st.env_projects.entry(env_id.to_owned()).or_default();
+    let mut st = env_projects().lock();
+    let cache = st.entry(env_id.to_owned()).or_default();
     let project_id = project.r#ref.as_ref().map(|r| r.id.clone());
     if let Some(existing) = cache
         .projects
@@ -123,8 +133,8 @@ fn upsert_cached_project(env_id: &str, project: v1::Project) {
 }
 
 fn merge_projects_page(env_id: &str, rows: Vec<v1::Project>) {
-    let mut st = ui_state().lock();
-    let cache = st.env_projects.entry(env_id.to_owned()).or_default();
+    let mut st = env_projects().lock();
+    let cache = st.entry(env_id.to_owned()).or_default();
     cache.projects = rows;
     cache.fetched = true;
 }
@@ -159,8 +169,8 @@ fn record_create_project_error(
 ) {
     let env_id = session.snapshot.environment_id.clone();
     {
-        let mut st = ui_state().lock();
-        st.env_projects.entry(env_id).or_default().create_feedback = Some((false, message.clone()));
+        let mut st = env_projects().lock();
+        st.entry(env_id).or_default().create_feedback = Some((false, message.clone()));
     }
     session.status_notice = None;
     session.last_error = Some(message.clone());
@@ -200,8 +210,8 @@ pub fn apply_create_project_receipt(
                 upsert_cached_project(&env_id, project);
             }
             {
-                let mut st = ui_state().lock();
-                let cache = st.env_projects.entry(env_id).or_default();
+                let mut st = env_projects().lock();
+                let cache = st.entry(env_id).or_default();
                 cache.created_project_id = (!project_id.is_empty()).then(|| project_id.clone());
                 cache.created_project_name = Some(id);
                 cache.create_feedback = Some((

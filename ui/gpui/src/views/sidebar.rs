@@ -16,7 +16,6 @@ use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::shell::ShellUiState;
 
-mod index;
 mod project_row;
 mod rows;
 mod scroll;
@@ -24,7 +23,10 @@ mod section;
 mod tiles;
 mod truncated_notice;
 
-pub(crate) use index::{ProjectFace, ProjectIndex, ProjectThreads, ThreadOrder, project_index};
+pub(crate) use crate::project_index::{
+    ProjectFace, ProjectIndex, ProjectThreads, ThreadOrder, ThreadStatus, project_index,
+    project_label_from_id,
+};
 pub(crate) use rows::{ContentMemo, RailContent, Shared};
 pub(crate) use scroll::RailScroll;
 pub(crate) use section::render_projects_section;
@@ -80,28 +82,6 @@ fn icon_btn(
         .tooltip(components::text_tooltip(tooltip))
 }
 
-pub(crate) fn project_label_from_id(project_id: &str) -> String {
-    let trimmed = project_id
-        .trim()
-        .strip_prefix("proj-")
-        .or_else(|| project_id.trim().strip_prefix("project-"))
-        .unwrap_or(project_id.trim());
-    if trimmed.is_empty() {
-        return "Workspace".to_owned();
-    }
-    trimmed
-        .split(['-', '_'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            chars.next().map_or_else(String::new, |c| {
-                format!("{}{}", c.to_ascii_uppercase(), chars.as_str())
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn is_local_env(session: &DesktopSession, env_id: &str) -> bool {
     env_id.is_empty() || env_id == session.snapshot.environment_id
 }
@@ -122,73 +102,6 @@ fn route_kind_label(session: &DesktopSession, env_id: &str) -> &'static str {
         Some(Kind::DirectPublic) => "Direct",
         None if is_local_env(session, env_id) => "Local",
         None => "Sync",
-    }
-}
-
-/// What a thread's agents are doing, as far as its row shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct ThreadStatus {
-    running: u64,
-    waiting: u64,
-    needs_you: u64,
-    queued: u64,
-    /// Zero while the row shows something else instead.
-    done: u64,
-}
-
-impl ThreadStatus {
-    pub(crate) fn of(mission: &v1::Mission) -> Self {
-        let Some(c) = &mission.counts else {
-            return Self::default();
-        };
-        let is_quiet = c.running == 0 && c.waiting == 0 && c.needs_you == 0;
-        Self {
-            running: c.running,
-            waiting: c.waiting,
-            needs_you: c.needs_you,
-            queued: c.queued,
-            done: if is_quiet { c.done } else { 0 },
-        }
-    }
-
-    fn is_busy(self) -> bool {
-        self.running > 0 || self.needs_you > 0
-    }
-
-    /// The one state the thread's dot and header pill show; `None` when it is idle.
-    fn state(self) -> Option<AgentState> {
-        [
-            (self.needs_you, AgentState::NeedsYou),
-            (self.running, AgentState::Running),
-            (self.waiting, AgentState::Waiting),
-            (self.queued, AgentState::Queued),
-        ]
-        .into_iter()
-        .find_map(|(n, state)| (n > 0).then_some(state))
-    }
-
-    fn open_agents(self) -> u64 {
-        self.running + self.waiting + self.needs_you + self.queued
-    }
-
-    fn summary(self, route: Option<&str>) -> String {
-        let counted = [
-            (self.running, "Running"),
-            (self.waiting, "Waiting"),
-            (self.needs_you, "Needs you"),
-            (self.done, "Done"),
-        ];
-        let parts: Vec<String> = counted
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, label)| format!("{n} {label}"))
-            .chain(route.map(str::to_owned))
-            .collect();
-        if parts.is_empty() {
-            "Idle".to_owned()
-        } else {
-            parts.join(" · ")
-        }
     }
 }
 

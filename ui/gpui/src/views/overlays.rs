@@ -45,6 +45,7 @@ pub(crate) use new_thread::{
     should_clear_new_thread_prompt,
 };
 
+pub(crate) use crate::project_index::project_display_name;
 use palette_view::footer_hint;
 use thread_recency::{Recency, cached_thread_recency};
 
@@ -124,29 +125,6 @@ pub(super) fn auto_focus_hook(
         |_, _, _, _| {},
     )
     .size(px(0.0))
-}
-
-pub(crate) fn project_display_name(project_id: &str) -> String {
-    let trimmed = project_id
-        .trim()
-        .strip_prefix("proj-")
-        .or_else(|| project_id.trim().strip_prefix("project-"))
-        .unwrap_or(project_id.trim());
-    if trimmed.is_empty() {
-        return "Workspace".to_owned();
-    }
-    trimmed
-        .split(['-', '_'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Palette rect: centered, 18% from the top, max height min(480, 60% of height).

@@ -1,13 +1,11 @@
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use akort_client::v1;
 use gpui::Context;
 use parking_lot::Mutex;
 
+use crate::projects_cache;
 use crate::session::DesktopSession;
-
-use super::projects_cache::EnvProjectsCache;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkflowMode {
@@ -73,7 +71,6 @@ pub(super) const WORKFLOW_STAGES: [StageSpec; 6] = [
 pub(super) struct OnboardingUiState {
     pub workflow_mode: WorkflowMode,
     pub enabled_stages: [bool; 6],
-    pub env_projects: HashMap<String, EnvProjectsCache>,
 }
 
 impl Default for OnboardingUiState {
@@ -81,7 +78,6 @@ impl Default for OnboardingUiState {
         Self {
             workflow_mode: WorkflowMode::OrchestrationFirst,
             enabled_stages: [true; 6],
-            env_projects: HashMap::new(),
         }
     }
 }
@@ -93,6 +89,7 @@ pub(super) fn ui_state() -> &'static Mutex<OnboardingUiState> {
 
 pub fn reset_onboarding_ui_state() {
     *ui_state().lock() = OnboardingUiState::default();
+    projects_cache::reset();
 }
 
 pub fn workflow_mode() -> WorkflowMode {

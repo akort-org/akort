@@ -7,11 +7,11 @@ use gpui::{
     ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::index::ProjectFace;
 use super::section::RailView;
 use super::{hrow, icon_btn};
 use crate::components;
 use crate::project_icon::render_project_icon;
+use crate::project_index::ProjectFace;
 use crate::session::DesktopSession;
 use crate::theme::{self, radius};
 

@@ -9,7 +9,7 @@ use super::super::render_import_wizard;
 use super::super::state::invalidate_discovery_caches;
 use super::*;
 use crate::layout::compute_layout;
-use crate::views::test_support::test_session;
+use crate::test_support::test_session;
 
 struct Host(Entity<DesktopSession>);
 

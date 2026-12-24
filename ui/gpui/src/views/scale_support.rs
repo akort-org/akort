@@ -10,8 +10,8 @@ use crate::RootView;
 use crate::scale_counters::{self, Counts};
 use crate::session::DesktopSession;
 use crate::shortcuts::register_keybindings;
+use crate::test_support::test_session;
 use crate::v1;
-use crate::views::test_support::test_session;
 
 const ENVIRONMENT: &str = "env-local";
 /// The session's own interest ids, live in every generated snapshot.
