@@ -240,7 +240,7 @@ impl NamedHome {
             field: "home_path",
             reason: format!("reading the signed-in home failed: {error}"),
         };
-        let owner_uid = self.pool.owner_uid;
+        let owner_uid = self.pool.owner_uid();
         let (provider, home) = (self.provider.clone(), self.home.clone());
         let read = move || identity::identify_home(&provider, &home, owner_uid);
         let login = tokio::task::spawn_blocking(read).await.map_err(failed)?;
@@ -258,10 +258,7 @@ impl NamedHome {
 
     fn remove(&self) -> Result<(), AccountError> {
         self.pool
-            .dir_chain(&[&self.provider, &self.account.account_id], false)?;
-        std::fs::remove_dir_all(&self.home).map_err(super::io_error)?;
-        self.pool.pins().remove(&self.home);
-        Ok(())
+            .remove_unfinished_home(&self.provider, &self.account.account_id)
     }
 }
 
@@ -308,7 +305,7 @@ fn add_in_tx(
             params![account.provider, u32::MAX],
             |row| row.get(0),
         )?;
-        pool.insert_checked(sql, &account, true, &ProxyReads::new(), now_ms)?;
+        pool.insert_checked(sql, &account, true, &ProxyReads::none(), now_ms)?;
         write_label(sql, &account.account_id, label, false, now_ms)?;
         load(sql, &account.account_id)
     })

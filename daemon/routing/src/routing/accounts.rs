@@ -302,9 +302,23 @@ pub fn home_env(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// CLIProxy reads the pool took itself for one operation, keyed by account_id, each begun at its `now_ms`.
+/// CLIProxy reads the pool took itself for one operation, keyed by account_id, each begun at its `now_ms`. Only this module fills it.
 #[doc(hidden)]
-pub type ProxyReads = HashMap<String, Result<AuthFileSnapshot, &'static str>>;
+pub struct ProxyReads(HashMap<String, Result<AuthFileSnapshot, &'static str>>);
+
+impl ProxyReads {
+    /// Proves nothing: every check that needs a CLIProxy read refuses it.
+    #[doc(hidden)]
+    pub fn none() -> Self {
+        Self(HashMap::new())
+    }
+
+    /// Every read that succeeded.
+    #[doc(hidden)]
+    pub fn snapshots(&self) -> impl Iterator<Item = &AuthFileSnapshot> {
+        self.0.values().filter_map(|read| read.as_ref().ok())
+    }
+}
 
 /// One CLIProxy row to read: `(account_id, base_url, secret_ref)`.
 type ProxyTarget = (String, String, String);
@@ -927,11 +941,9 @@ fn verify_launch_account_home(
 
 /// Owns the filesystem side of the pool (`$STATE_DIR/accounts`, the live homes it must never touch) and its CLIProxy reader.
 pub struct AccountPool {
-    #[doc(hidden)]
-    pub state_dir: PathBuf,
+    state_dir: PathBuf,
     accounts_root: PathBuf,
-    #[doc(hidden)]
-    pub owner_uid: u32,
+    owner_uid: u32,
     live_links: Vec<PathBuf>,
     live_homes: Vec<PathBuf>,
     pins: Mutex<HashMap<PathBuf, (u64, u64)>>,
@@ -992,6 +1004,18 @@ impl AccountPool {
         Ok(pool)
     }
 
+    /// The canonical state dir every home is checked against.
+    #[doc(hidden)]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// The uid that must own every level of a home.
+    #[doc(hidden)]
+    pub fn owner_uid(&self) -> u32 {
+        self.owner_uid
+    }
+
     pub fn local_home(&self, provider: &str, account_id: &str) -> PathBuf {
         self.accounts_root.join(provider).join(account_id)
     }
@@ -1022,19 +1046,27 @@ impl AccountPool {
             .contained_home(provider, account_id, &home)
             .map(|(home, _)| (home, created));
         if checked.is_err() && created {
-            self.remove_created_home(&home);
+            self.remove_created_home(provider, account_id);
         }
         checked
     }
 
+    /// Removes the still empty home `create_local_home` just made for this account.
     #[doc(hidden)]
-    pub fn remove_created_home(&self, home: &Path) {
-        match std::fs::remove_dir(home) {
+    pub fn remove_created_home(&self, provider: &str, account_id: &str) {
+        if let Err(error) = single_component("provider", provider)
+            .and_then(|()| single_component("account_id", account_id))
+        {
+            tracing::warn!(%error, "refused to remove an isolated home outside the accounts folder");
+            return;
+        }
+        let home = self.local_home(provider, account_id);
+        match std::fs::remove_dir(&home) {
             Ok(()) => {
-                self.pins().remove(home);
+                self.pins().remove(&home);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.pins().remove(home);
+                self.pins().remove(&home);
             }
             Err(error) => {
                 tracing::warn!(
@@ -1044,6 +1076,22 @@ impl AccountPool {
                 );
             }
         }
+    }
+
+    /// Removes the home of an unfinished sign-in with all it holds, once its chain still matches the pins.
+    #[doc(hidden)]
+    pub fn remove_unfinished_home(
+        &self,
+        provider: &str,
+        account_id: &str,
+    ) -> Result<(), AccountError> {
+        single_component("provider", provider)?;
+        single_component("account_id", account_id)?;
+        self.dir_chain(&[provider, account_id], false)?;
+        let home = self.local_home(provider, account_id);
+        std::fs::remove_dir_all(&home).map_err(io_error)?;
+        self.pins().remove(&home);
+        Ok(())
     }
 
     /// F506: a Local home that does not exist yet is checked lexically and up to its existing parent, never created.
@@ -1100,7 +1148,7 @@ impl AccountPool {
         } = account.binding
         {
             let read = self.read_proxy(base_url, secret_ref, now_ms).await?;
-            reads.insert(account.account_id.clone(), read);
+            reads.0.insert(account.account_id.clone(), read);
         }
         atomic(sql, || {
             self.insert_checked(sql, account, true, &reads, now_ms)?;
@@ -1645,10 +1693,10 @@ impl AccountPool {
         targets: Vec<ProxyTarget>,
         now_ms: i64,
     ) -> Result<ProxyReads, AccountError> {
-        let mut reads = ProxyReads::new();
+        let mut reads = ProxyReads::none();
         for (account_id, base_url, secret_ref) in targets {
             let read = self.read_proxy(&base_url, &secret_ref, now_ms).await?;
-            reads.insert(account_id, read);
+            reads.0.insert(account_id, read);
         }
         Ok(reads)
     }
@@ -1686,8 +1734,7 @@ impl AccountPool {
         }
     }
 
-    #[doc(hidden)]
-    pub fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (u64, u64)>> {
+    fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (u64, u64)>> {
         self.pins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1789,8 +1836,7 @@ impl AccountPool {
     }
 
     /// Walks `accounts/<components>` through the shared `O_NOFOLLOW` chain (owner uid, 0700), then holds each level to its in-memory pin.
-    #[doc(hidden)]
-    pub fn dir_chain(
+    fn dir_chain(
         &self,
         components: &[&str],
         create: bool,
@@ -2125,6 +2171,7 @@ fn proven_disabled(
     after_ms: i64,
 ) -> Result<bool, &'static str> {
     let snapshot = reads
+        .0
         .get(&account.account_id)
         .ok_or("no CLIProxy read was taken")?
         .as_ref()
@@ -2555,8 +2602,7 @@ pub fn single_component(field: &'static str, value: &str) -> Result<(), AccountE
     }
 }
 
-#[doc(hidden)]
-pub fn io_error(error: std::io::Error) -> AccountError {
+fn io_error(error: std::io::Error) -> AccountError {
     AccountError::Daemon(DaemonError::Invalid(format!("account home: {error}")))
 }
 
@@ -4286,7 +4332,7 @@ mod tests {
         )
         .unwrap();
         let row = pending_moves(&conn).unwrap().remove(0);
-        let inconclusive = ProxyReads::from([("proxied".into(), Err("unreachable"))]);
+        let inconclusive = ProxyReads([("proxied".into(), Err("unreachable"))].into());
         assert_eq!(
             pool.settle_recovered(&conn, &row, &inconclusive, 5)
                 .unwrap(),
@@ -4305,14 +4351,8 @@ mod tests {
                 quota: None,
                 cooldowns: Vec::new(),
             };
-            ProxyReads::from([(
-                "proxied".into(),
-                Ok(AuthFileSnapshot::new(
-                    proxy_origin(PROXY).unwrap(),
-                    6,
-                    vec![file],
-                )),
-            )])
+            let read = AuthFileSnapshot::new(proxy_origin(PROXY).unwrap(), 6, vec![file]);
+            ProxyReads([("proxied".into(), Ok(read))].into())
         };
         assert_eq!(
             pool.settle_recovered(&conn, &row, &snapshot(true), 6)
@@ -4350,7 +4390,7 @@ mod tests {
         pool.prepare_local_home("claude", "native").unwrap();
         let row = pending_moves(&conn).unwrap().remove(0);
         assert_eq!(
-            pool.settle_recovered(&conn, &row, &ProxyReads::new(), 5)
+            pool.settle_recovered(&conn, &row, &ProxyReads::none(), 5)
                 .unwrap(),
             Some(MoveOutcome::AwaitingQuiescence),
             "the replaced target is refused, and the source is not yet proven enabled upstream"
@@ -4411,17 +4451,12 @@ mod tests {
                 cooldowns: Vec::new(),
             })
             .collect();
-        shown
-            .iter()
-            .map(|&(id, _)| {
-                let snapshot = AuthFileSnapshot::new(
-                    proxy_origin(PROXY).unwrap(),
-                    started_at_ms,
-                    files.clone(),
-                );
-                (id.to_owned(), Ok(snapshot))
-            })
-            .collect()
+        let reads = shown.iter().map(|&(id, _)| {
+            let snapshot =
+                AuthFileSnapshot::new(proxy_origin(PROXY).unwrap(), started_at_ms, files.clone());
+            (id.to_owned(), Ok(snapshot))
+        });
+        ProxyReads(reads.collect())
     }
 
     #[cfg(unix)]
@@ -4458,7 +4493,7 @@ mod tests {
                 &conn,
                 &proxied("p1", "org-p1"),
                 false,
-                &ProxyReads::new(),
+                &ProxyReads::none(),
                 1
             ),
             Err(AccountError::RefreshFenced { .. })
@@ -4469,7 +4504,7 @@ mod tests {
             &conn,
             &proxied("p1", "org-p1"),
             false,
-            &ProxyReads::new(),
+            &ProxyReads::none(),
             1,
         )
         .unwrap();
@@ -4508,7 +4543,7 @@ mod tests {
         let dir = Dir::new();
         let conn = dir.db();
         let (pool, row) = switched_target(&dir, &conn, &[]);
-        let unreachable = ProxyReads::from([("proxied".into(), Err("unreachable"))]);
+        let unreachable = ProxyReads([("proxied".into(), Err("unreachable"))].into());
         assert_eq!(
             pool.settle_recovered(&conn, &row, &unreachable, 5).unwrap(),
             Some(MoveOutcome::AwaitingQuiescence)

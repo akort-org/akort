@@ -162,13 +162,12 @@ pub async fn refresh_cliproxy_telemetry(
             crate::internal::clock(daemon).now().timestamp_millis(),
         )
         .await?;
-    let snapshots: Vec<_> = reads.into_values().filter_map(Result::ok).collect();
-    let applied = snapshots.len();
+    let applied = reads.snapshots().count();
     let state_dir = daemon.state_dir().to_path_buf();
     let failed = |reason: String| AccountError::Daemon(DaemonError::Invalid(reason));
     daemon
         .host(move |tx| {
-            for snapshot in &snapshots {
+            for snapshot in reads.snapshots() {
                 record_cliproxy_snapshot_in_tx(tx, &state_dir, snapshot);
             }
             Ok(())

@@ -117,7 +117,7 @@ async fn admit_add(
     }
     let reads = match source.enabled {
         true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
-        false => ProxyReads::new(),
+        false => ProxyReads::none(),
     };
     Ok(Admitted::Add {
         pool,
@@ -149,7 +149,7 @@ pub(crate) fn add_account_source(
     else {
         return Err(crate::error::invalid());
     };
-    if login_pending(&pool.state_dir, &account.account_id) {
+    if login_pending(pool.state_dir(), &account.account_id) {
         return Err(named_login::sign_in_running(&account.account_id));
     }
     if tx
@@ -162,13 +162,12 @@ pub(crate) fn add_account_source(
         }));
     }
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
-    let mut created_home = None;
+    let mut created_home = false;
     let mut written_files = Vec::new();
     let row = atomic(sql, || {
         if pool.wants_new_local_home(&account) {
             ensure_insertable(sql, &account, enabled)?;
-            let (home, created) = pool.create_local_home(&account.provider, &account.account_id)?;
-            created_home = created.then_some(home);
+            (_, created_home) = pool.create_local_home(&account.provider, &account.account_id)?;
         }
         pool.insert_checked(sql, &account, enabled, &reads, now_ms)?;
         if !label.is_empty() {
@@ -177,9 +176,9 @@ pub(crate) fn add_account_source(
         let row = load(sql, &account.account_id)?;
         if let (Some(import), Binding::Local { home_path }) = (&import, &row.binding) {
             crate::routing::local_import::write_staged_credentials(
-                &pool.state_dir,
+                pool.state_dir(),
                 home_path,
-                pool.owner_uid,
+                pool.owner_uid(),
                 &import.credentials,
                 &mut written_files,
             )?;
@@ -188,16 +187,16 @@ pub(crate) fn add_account_source(
     });
     if row.is_err() {
         crate::routing::local_import::cleanup_written_files(&written_files);
-        if let Some(home) = &created_home {
-            pool.remove_created_home(home);
+        if created_home {
+            pool.remove_created_home(&account.provider, &account.account_id);
         }
     }
     let row = row.map_err(rejection)?;
-    if !written_files.is_empty() || created_home.is_some() {
+    if !written_files.is_empty() || created_home {
         tx.on_rollback(move || {
             crate::routing::local_import::cleanup_written_files(&written_files);
-            if let Some(home) = &created_home {
-                pool.remove_created_home(home);
+            if created_home {
+                pool.remove_created_home(&account.provider, &account.account_id);
             }
         });
     }
@@ -229,7 +228,7 @@ async fn admit_update(
     let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
     let reads = match source.enabled && !current.enabled {
         true => admission_reads(daemon, &pool, &current).await?,
-        false => ProxyReads::new(),
+        false => ProxyReads::none(),
     };
     Ok(Admitted::Update {
         pool,
@@ -342,7 +341,7 @@ async fn admission_reads(
 
 /// Every successful CLIProxy read an admission took, recorded with its commit.
 fn record_admission_reads(tx: &mut Tx, state_dir: &Path, reads: &ProxyReads) {
-    for snapshot in reads.values().filter_map(|read| read.as_ref().ok()) {
+    for snapshot in reads.snapshots() {
         record_cliproxy_snapshot_in_tx(tx, state_dir, snapshot);
     }
 }
@@ -568,8 +567,8 @@ pub(crate) async fn admit_import(
         field: "import_source_path",
         reason: format!("credential staging failed: {error}"),
     };
-    let owner_uid = pool.owner_uid;
-    let (state_dir, provider) = (pool.state_dir.clone(), account.provider.clone());
+    let owner_uid = pool.owner_uid();
+    let (state_dir, provider) = (pool.state_dir().to_path_buf(), account.provider.clone());
     let source_home = PathBuf::from(path);
     let (credentials, login) = tokio::task::spawn_blocking(move || {
         let staged = stage_detected_credentials(&state_dir, &provider, &source_home, owner_uid)?;
