@@ -7,11 +7,11 @@ use gpui::{App, Entity, ListState};
 
 use super::settings_rail::{ProjectFaces, SettingsRailModel};
 use super::{ArcMemo, OpenRequests};
-use crate::schedule_form;
-use crate::session::{DesktopSession, ManagementView, PanelTab};
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::views::sidebar::{ContentMemo, ProjectsModel, RailScroll};
+use akort_ui_session::schedule_form;
+use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
 
 /// Everything the sidebar reads. Equal models draw the same picture.
 #[derive(Debug, Clone, PartialEq)]

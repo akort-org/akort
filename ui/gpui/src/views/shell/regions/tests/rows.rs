@@ -3,8 +3,8 @@
 use gpui::{Context, TestAppContext};
 
 use super::super::tests::{assert_fresh, open};
-use crate::session::{DesktopSession, DetailsSubView, PanelTab};
-use crate::test_support::scale::{coordinator_id, put_row};
+use akort_ui_session::session::{DesktopSession, DetailsSubView, PanelTab};
+use akort_ui_session::test_support::scale::{coordinator_id, put_row};
 
 /// The panel shows thread 0 beside its chat, then thread 1; thread 2 is on neither.
 #[gpui::test]

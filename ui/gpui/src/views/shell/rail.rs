@@ -6,13 +6,13 @@ use gpui::{
     Styled, div, px,
 };
 
-use crate::brand;
-use crate::components::{self, Tone};
-use crate::layout::LayoutRects;
-use crate::session::{DesktopSession, ManagementView, PanelTab};
-use crate::shortcuts::{chord, shift_chord};
-use crate::theme::{self, AgentState, radius};
 use crate::views::sidebar;
+use akort_ui_kit::brand;
+use akort_ui_kit::components::{self, Tone};
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::shortcuts::{chord, shift_chord};
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
 
 use super::folded_rail::render_folded_rail;
 use super::models::rail::RailModel;
@@ -27,7 +27,7 @@ pub(super) fn render_rail(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::scale_counters::rendered(crate::scale_counters::Region::Rail);
+    akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Rail);
     if let Some(settings) = &model.settings {
         return render_settings_rail(model, settings, layout, cx);
     }
@@ -144,7 +144,7 @@ pub(super) fn brand_row(model: &RailModel, bump: f32, cx: &mut Context<DesktopSe
         .items_center()
         .justify_between()
         .flex_none()
-        .h(px(crate::layout::CHROME_H))
+        .h(px(akort_ui_kit::layout::CHROME_H))
         .px(px(12.0))
         .mb(px(12.0))
         .border_b_1()

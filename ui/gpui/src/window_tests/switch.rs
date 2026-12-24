@@ -6,10 +6,10 @@ use akort_client::StoreSnapshot;
 use gpui::TestAppContext;
 
 use super::scale::ScaleApp;
-use crate::composer::delivery::TurnState;
-use crate::scale_counters::Region;
-use crate::session::test_support::COORDINATOR_TRANSCRIPT;
-use crate::test_support::scale::{Scale, coordinator_id, mission_id, row_id, thread_id};
+use akort_ui_kit::scale_counters::Region;
+use akort_ui_session::composer::delivery::TurnState;
+use akort_ui_session::session::test_support::COORDINATOR_TRANSCRIPT;
+use akort_ui_session::test_support::scale::{Scale, coordinator_id, mission_id, row_id, thread_id};
 
 const ROWS: usize = 20;
 

@@ -7,8 +7,8 @@ mod status;
 
 use gpui::{AnyElement, App, Context};
 
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_session::session::DesktopSession;
 
 pub(crate) use header::Header;
 pub(crate) use hosts::{Chat, Overlays, Panel};

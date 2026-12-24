@@ -7,14 +7,14 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
-pub use crate::project_icon::project_monogram;
-use crate::project_icon::project_wants_favicon;
-use crate::session::DesktopSession;
-use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::shell::ShellUiState;
+use akort_ui_kit::components;
+pub use akort_ui_kit::project_icon::project_monogram;
+use akort_ui_kit::project_icon::project_wants_favicon;
+use akort_ui_kit::theme::{self, AgentState};
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
+use akort_ui_session::session::DesktopSession;
 
 mod project_row;
 mod rows;
@@ -23,7 +23,7 @@ mod section;
 mod tiles;
 mod truncated_notice;
 
-pub(crate) use crate::project_index::{
+pub(crate) use akort_ui_session::project_index::{
     ProjectFace, ProjectThreads, ThreadOrder, ThreadStatus, project_index,
 };
 pub(crate) use rows::{ContentMemo, RailContent, Shared};
@@ -163,7 +163,7 @@ pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> GroupedP
     };
     let group = |group: &ProjectThreads| {
         #[cfg(test)]
-        crate::scale_counters::project_list_visited();
+        akort_ui_kit::scale_counters::project_list_visited();
         let threads = group.ordered(&index, order);
         if active_only && threads.is_empty() {
             return None;

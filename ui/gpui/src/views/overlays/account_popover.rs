@@ -7,13 +7,13 @@ use gpui::{
     StatefulInteractiveElement, Styled, anchored, deferred, div, point, px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::perf::ease_out_quint;
-use crate::session::{DesktopSession, SettingsPage, sorted_account_sources};
-use crate::theme::{self, AgentState, radius};
 use crate::v1;
-use crate::views::routing::{
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::perf::ease_out_quint;
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::{DesktopSession, SettingsPage, sorted_account_sources};
+use akort_ui_settings::routing::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, ensure_cooldown_ticker,
     rows_have_active_countdown,
 };

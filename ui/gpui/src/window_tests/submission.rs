@@ -5,9 +5,9 @@ use akort_client::shadow::atlas::{
 };
 use gpui::TestAppContext;
 
-use crate::session::{DesktopSession, WindowKey};
-use crate::test_support::{open_transcripts, shadow_session, wait_until};
 use crate::views::popout::PopoutView;
+use akort_ui_session::session::{DesktopSession, WindowKey};
+use akort_ui_session::test_support::{open_transcripts, shadow_session, wait_until};
 
 #[gpui::test]
 fn every_window_closes_exactly_the_transcripts_it_opened(cx: &mut TestAppContext) {

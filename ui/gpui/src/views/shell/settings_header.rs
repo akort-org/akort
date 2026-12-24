@@ -5,11 +5,11 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::layout::{LayoutMode, LayoutRects};
-use crate::session::{DesktopSession, SettingsPage};
-use crate::theme;
-use crate::views::settings::page::page_name;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::{LayoutMode, LayoutRects};
+use akort_ui_kit::theme;
+use akort_ui_session::session::{DesktopSession, SettingsPage};
+use akort_ui_settings::settings::page::page_name;
 
 /// Below this header width the scope shows only what it names.
 const FULL_SCOPE_MIN_W: f32 = 640.0;

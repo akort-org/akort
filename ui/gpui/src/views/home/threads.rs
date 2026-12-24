@@ -7,12 +7,12 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components::{self, Tone};
-use crate::project_icon::render_project_icon;
-use crate::session::DesktopSession;
-use crate::theme::{self, AgentState, Token, radius};
 use crate::v1;
 use crate::views::sidebar::{host_label, resolve_project_favicon};
+use akort_ui_kit::components::{self, Tone};
+use akort_ui_kit::project_icon::render_project_icon;
+use akort_ui_kit::theme::{self, AgentState, Token, radius};
+use akort_ui_session::session::DesktopSession;
 
 use super::cards::ThreadLine;
 use super::rows::Rows;
@@ -152,7 +152,7 @@ fn render_project(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::scale_counters::built(crate::scale_counters::Surface::Home);
+    akort_ui_kit::scale_counters::built(akort_ui_kit::scale_counters::Surface::Home);
     let (cards, bump) = (&rows.cards, rows.bump);
     let project = &cards.project(position).project;
     let favicon = resolve_project_favicon(project, session, cx);
@@ -254,7 +254,7 @@ fn render_thread(
     cx: &mut Context<DesktopSession>,
 ) -> Stateful<Div> {
     #[cfg(test)]
-    crate::scale_counters::built(crate::scale_counters::Surface::Home);
+    akort_ui_kit::scale_counters::built(akort_ui_kit::scale_counters::Surface::Home);
     let ThreadLine { state, id } = line;
     let (state, id) = (*state, id.clone());
     let (fg, fill) = state.colors();

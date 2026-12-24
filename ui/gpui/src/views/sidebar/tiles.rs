@@ -9,12 +9,12 @@ use gpui::{
 
 use super::rows::{ProjectTile, RailContent};
 use super::{ProjectsModel, icon_btn, rail_favicon};
-use crate::components;
-use crate::favicon_cache::{FaviconCache, FaviconSurface};
-use crate::project_icon::render_project_icon;
-use crate::projects_cache;
-use crate::session::DesktopSession;
-use crate::theme::{self, radius};
+use akort_ui_kit::components;
+use akort_ui_kit::project_icon::render_project_icon;
+use akort_ui_kit::theme::{self, radius};
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
+use akort_ui_session::projects_cache;
+use akort_ui_session::session::DesktopSession;
 
 const TILE_GAP: f32 = 4.0;
 
@@ -83,7 +83,7 @@ fn render_tile(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::scale_counters::built(crate::scale_counters::Surface::Sidebar);
+    akort_ui_kit::scale_counters::built(akort_ui_kit::scale_counters::Surface::Sidebar);
     let (group, first_mission) = (&tile.project, tile.first_thread.clone());
     let icon_tile = render_project_icon(&group.name, group.settings.as_ref(), favicon, 24.0);
     let pid = group.id.clone();

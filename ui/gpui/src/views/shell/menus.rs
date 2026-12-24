@@ -5,12 +5,12 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::layout::{LayoutRects, Rect};
-use crate::session::DesktopSession;
-use crate::shortcuts::shift_chord;
-use crate::surface::placed;
-use crate::theme::{self, radius};
+use akort_ui_kit::components;
+use akort_ui_kit::layout::{LayoutRects, Rect};
+use akort_ui_kit::shortcuts::shift_chord;
+use akort_ui_kit::surface::placed;
+use akort_ui_kit::theme::{self, radius};
+use akort_ui_session::session::DesktopSession;
 
 use super::ShellUiState;
 use super::models::header::MenuModel;

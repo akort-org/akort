@@ -5,13 +5,13 @@ use std::time::Duration;
 use gpui::{Bounds, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point};
 
 use super::*;
-use crate::favicon_cache::{FaviconCache, favicon_cache_key};
-use crate::scale_counters::{Counts, Surface};
-use crate::session::{DesktopSession, ManagementView, PanelTab};
-use crate::test_support::scale::{mission_id, put_row};
 use crate::views::shell::ShellUiState;
 use crate::views::shell::models::rail::{RailModel, RailState};
 use crate::views::sidebar::RailContent;
+use akort_ui_kit::scale_counters::{Counts, Surface};
+use akort_ui_session::favicon_cache::{FaviconCache, favicon_cache_key};
+use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::test_support::scale::{mission_id, put_row};
 
 const RAIL: usize = Part::Rail as usize;
 /// Rows of 33 px in a 960 px window, plus 200 px of overdraw on either side.

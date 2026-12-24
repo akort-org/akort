@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::project_index::{ProjectIndex, ProjectThreads, ThreadOrder};
-use crate::session::DesktopSession;
+use akort_ui_session::project_index::{ProjectIndex, ProjectThreads, ThreadOrder};
+use akort_ui_session::session::DesktopSession;
 
 use super::threads::{ThreadState, thread_state};
 
@@ -90,8 +90,9 @@ impl Cards {
             return Rc::clone(lines);
         }
         #[cfg(test)]
-        let _reader =
-            crate::scale_counters::project_list_read_by(crate::scale_counters::Surface::Home);
+        let _reader = akort_ui_kit::scale_counters::project_list_read_by(
+            akort_ui_kit::scale_counters::Surface::Home,
+        );
         let threads = self.project(position).ordered(&self.index, self.order());
         let mut lines: Vec<ThreadLine> = threads
             .into_iter()

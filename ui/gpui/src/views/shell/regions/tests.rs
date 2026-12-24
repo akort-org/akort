@@ -13,11 +13,11 @@ use gpui::{Quad, TestAppContext, px, size};
 
 use super::frame::header_rect;
 use super::{Part, layout_for};
-use crate::layout::{LayoutRects, Rect};
-use crate::test_support::scale::Scale;
 use crate::v1;
-use crate::views::agent_chat::overlays::MediaPreviewItem;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_chat::agent_chat::overlays::MediaPreviewItem;
+use akort_ui_kit::layout::{LayoutRects, Rect};
+use akort_ui_session::test_support::scale::Scale;
 
 pub(super) fn open(cx: &mut TestAppContext) -> ScaleApp {
     let scale = Scale {

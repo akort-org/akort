@@ -2,10 +2,10 @@
 
 use gpui::{Context, Window};
 
-use crate::shortcuts::{DismissTarget, DismissTopLayer};
-use crate::views::onboarding;
 use crate::views::overlays;
-use crate::views::settings::search_field;
+use akort_ui_kit::shortcuts::{DismissTarget, DismissTopLayer};
+use akort_ui_onboarding::onboarding;
+use akort_ui_settings::settings::search_field;
 
 use super::RootView;
 

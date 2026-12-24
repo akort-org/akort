@@ -9,14 +9,14 @@ use gpui::{
     Context, Entity, EntityId, InteractiveElement, ScrollHandle, SharedString, Styled, Subscription,
 };
 
-use crate::layout::{LayoutMode, LayoutRects, Rect};
-use crate::session::{
+use crate::v1;
+use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
+use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use akort_ui_kit::theme::{self, AgentState};
+use akort_ui_session::session::{
     DesktopSession, HandoffContextMode, HandoffTiming, StagedHandoff, default_context_mode,
     resolve_agent_route_view,
 };
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme::{self, AgentState};
-use crate::v1;
 
 use super::{OverlayUiStore, ROUTE_PICKER_H, ROUTE_PICKER_W, route_picker_rect};
 

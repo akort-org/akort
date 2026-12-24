@@ -13,16 +13,16 @@ use gpui::{
 };
 
 use crate::RootView;
-use crate::layout::compute_layout_with_split;
-use crate::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN, layout_tree};
-use crate::repaint;
-use crate::session::{DesktopSession, WindowKey, bootstrap_store};
-use crate::shortcuts::register_keybindings;
 use crate::views::popout::PopoutView;
-use crate::views::tree::test_support::{
+use akort_ui_kit::layout::compute_layout_with_split;
+use akort_ui_kit::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN, layout_tree};
+use akort_ui_kit::repaint;
+use akort_ui_kit::shortcuts::register_keybindings;
+use akort_ui_session::session::{DesktopSession, WindowKey, bootstrap_store};
+use akort_ui_work::tree::test_support::{
     card_facts, handle_surface_hover, main_camera, wave_status_label,
 };
-use crate::views::tree::{
+use akort_ui_work::tree::{
     TreeInteractionTarget, build_topology_with_decks, hover, metrics_for_layout,
 };
 
@@ -247,7 +247,7 @@ fn figma_input_physics_and_reveal_tween_behave_smoothly(cx: &mut gpui::TestAppCo
             900.0,
             s.sidebar_collapsed,
             false,
-            crate::layout::PORTRAIT_TOP_FRACTION,
+            akort_ui_kit::layout::PORTRAIT_TOP_FRACTION,
         );
         let metrics = metrics_for_layout(&layout);
         let topo = build_topology_with_decks(

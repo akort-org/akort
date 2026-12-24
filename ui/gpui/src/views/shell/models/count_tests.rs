@@ -5,9 +5,9 @@ use std::sync::Arc;
 use gpui::{Entity, TestAppContext};
 
 use super::OpenRequests;
-use crate::session::DesktopSession;
-use crate::test_support::test_session;
 use crate::v1;
+use akort_ui_session::session::DesktopSession;
+use akort_ui_session::test_support::test_session;
 
 fn request(id: &str, revision: u64, resolved: bool) -> v1::OwnerRequest {
     v1::OwnerRequest {

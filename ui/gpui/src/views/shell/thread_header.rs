@@ -5,12 +5,12 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components::{self, Tone};
-use crate::layout::LayoutRects;
-use crate::project_icon::render_project_icon;
-use crate::session::{DesktopSession, DetailsSubView, PanelTab};
-use crate::shortcuts::{chord, shift_chord};
-use crate::theme::{self, AgentState, radius};
+use akort_ui_kit::components::{self, Tone};
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::project_icon::render_project_icon;
+use akort_ui_kit::shortcuts::{chord, shift_chord};
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::{DesktopSession, DetailsSubView, PanelTab};
 
 use super::ShellUiState;
 use super::chrome::panel_toggle_shown;

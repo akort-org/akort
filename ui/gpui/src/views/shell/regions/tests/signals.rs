@@ -3,12 +3,12 @@
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
-use crate::session::{DesktopSession, StagedHandoff, WindowKey};
-use crate::test_support::scale::{coordinator_id, mission_id, put_row};
-use crate::views::agent_chat::overlays::open_lightbox_for_window;
 use crate::views::popout::PopoutView;
 use crate::views::shell::root::AGE_TICK;
-use crate::views::tree::hover::TreeWindowRegistry;
+use akort_ui_chat::agent_chat::overlays::open_lightbox_for_window;
+use akort_ui_session::session::{DesktopSession, StagedHandoff, WindowKey};
+use akort_ui_session::test_support::scale::{coordinator_id, mission_id, put_row};
+use akort_ui_work::tree::hover::TreeWindowRegistry;
 
 /// Regions that draw on any notify; the rail, header and status compare what they show.
 const UNCOMPARED: [usize; 6] = [0, 0, 1, 1, 0, 1];

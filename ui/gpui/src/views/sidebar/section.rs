@@ -12,12 +12,12 @@ use super::project_row::{render_empty_project, render_project_header};
 use super::rows::{MissionRow, RailContent, RailRow};
 use super::truncated_notice::render_truncated_notice;
 use super::{ProjectsModel, ThreadStatus, col, hrow, icon_btn, rail_favicon};
-use crate::components;
-use crate::favicon_cache::{FaviconCache, FaviconSurface};
-use crate::projects_cache;
-use crate::session::DesktopSession;
-use crate::theme::{self, AgentState, radius};
 use crate::views::shell::ShellUiState;
+use akort_ui_kit::components;
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
+use akort_ui_session::projects_cache;
+use akort_ui_session::session::DesktopSession;
 
 /// What every row needs besides its own data.
 pub(super) struct RailView<'a> {
@@ -80,7 +80,7 @@ fn render_row(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::scale_counters::built(crate::scale_counters::Surface::Sidebar);
+    akort_ui_kit::scale_counters::built(akort_ui_kit::scale_counters::Surface::Sidebar);
     match row {
         RailRow::Header { filter_active } => render_list_header(view, *filter_active, cx),
         RailRow::NewProject => render_new_project(view, cx),

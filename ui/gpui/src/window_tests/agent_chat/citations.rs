@@ -2,11 +2,11 @@
 
 use gpui::{Modifiers, TestAppContext};
 
-use crate::test_support::scale::{Scale, row_id, text_row, thread_id};
 use crate::v1;
-use crate::views::agent_chat::citations::TranscriptCitationUiState;
-use crate::views::agent_chat::test_support::HIGHLIGHT_DURATION;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_chat::agent_chat::citations::TranscriptCitationUiState;
+use akort_ui_chat::agent_chat::test_support::HIGHLIGHT_DURATION;
+use akort_ui_session::test_support::scale::{Scale, row_id, text_row, thread_id};
 
 #[gpui::test]
 fn the_end_of_a_highlight_repaints_only_the_chat_that_shows_it(cx: &mut TestAppContext) {

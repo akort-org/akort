@@ -4,9 +4,9 @@ use akort_client::AkortStore;
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 
 use super::scale::ScaleApp;
-use crate::session::{PanelTab, WindowKey};
-use crate::test_support::scale::{Scale, mission_id};
 use crate::views::popout::PopoutView;
+use akort_ui_session::session::{PanelTab, WindowKey};
+use akort_ui_session::test_support::scale::{Scale, mission_id};
 
 const WORKER: &str = "worker-0000";
 const WORKER_THREAD: &str = "thread-worker-0000";

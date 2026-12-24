@@ -20,15 +20,15 @@ use gpui::{
     div, px,
 };
 
-use crate::components;
-use crate::favicon_cache::{FaviconCache, FaviconSurface};
-use crate::layout::{LayoutMode, LayoutRects};
-use crate::project_index::{ProjectIndex, project_index};
-use crate::projects_cache;
-use crate::session::DesktopSession;
-use crate::theme;
 use crate::v1;
-use crate::views::needs_you;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::{LayoutMode, LayoutRects};
+use akort_ui_kit::theme;
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
+use akort_ui_session::project_index::{ProjectIndex, project_index};
+use akort_ui_session::projects_cache;
+use akort_ui_session::session::DesktopSession;
+use akort_ui_work::needs_you;
 
 use cards::Cards;
 pub use composer::{composer_error, composer_input, composer_project_id};
@@ -236,7 +236,9 @@ pub fn render_home(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    let _reader = crate::scale_counters::project_list_read_by(crate::scale_counters::Surface::Home);
+    let _reader = akort_ui_kit::scale_counters::project_list_read_by(
+        akort_ui_kit::scale_counters::Surface::Home,
+    );
     cx.default_global::<FaviconCache>()
         .begin_render_pass(FaviconSurface::Page);
     let page = HomePage::of(session, layout, cx);

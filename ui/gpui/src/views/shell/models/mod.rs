@@ -9,8 +9,8 @@ pub(crate) mod status;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::session::DesktopSession;
 use crate::v1;
+use akort_ui_session::session::DesktopSession;
 
 /// A value computed from one published list, kept until the list is replaced. Holding the list keeps its address from being reused.
 pub(crate) struct ArcMemo<T, V>(RefCell<Option<(Arc<T>, V)>>);

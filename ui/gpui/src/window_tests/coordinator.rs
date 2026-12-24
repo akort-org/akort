@@ -7,13 +7,13 @@ use gpui::{
     Bounds, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px,
 };
 
-use crate::composer::delivery::TurnState;
-use crate::test_support::scale::{Scale, put_row, row_id, thread_id};
-use crate::views::agent_chat::citations::TranscriptCitationUiState;
-use crate::views::agent_chat::media::MediaArtifactCache;
-use crate::views::agent_chat::selectable_text::active_selection;
-use crate::views::chat_view::test_support as conversations;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_chat::agent_chat::citations::TranscriptCitationUiState;
+use akort_ui_chat::agent_chat::media::MediaArtifactCache;
+use akort_ui_chat::agent_chat::selectable_text::active_selection;
+use akort_ui_chat::chat_view::test_support as conversations;
+use akort_ui_session::composer::delivery::TurnState;
+use akort_ui_session::test_support::scale::{Scale, put_row, row_id, thread_id};
 
 const ROWS: usize = 60;
 const PILL: &str = "jump-to-latest-message";

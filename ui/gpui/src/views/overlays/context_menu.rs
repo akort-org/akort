@@ -6,11 +6,13 @@ use gpui::{
     div, px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::session::{AgentAction, DesktopSession, OperationalStopKind, operational_stop_kind};
-use crate::surface::placed;
-use crate::theme::{self, radius};
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::surface::placed;
+use akort_ui_kit::theme::{self, radius};
+use akort_ui_session::session::{
+    AgentAction, DesktopSession, OperationalStopKind, operational_stop_kind,
+};
 
 use super::{MENU_H, context_menu_visible_in_window, menu_rect};
 
@@ -252,7 +254,7 @@ fn menu_divider() -> Div {
 pub(super) fn render_context_menu(
     session: &DesktopSession,
     layout: &LayoutRects,
-    menu: &crate::session::ContextMenuState,
+    menu: &akort_ui_session::session::ContextMenuState,
     window_id: Option<WindowId>,
     is_main_window: bool,
     cx: &mut Context<DesktopSession>,

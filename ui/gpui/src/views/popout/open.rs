@@ -5,7 +5,7 @@ use gpui::{
     size,
 };
 
-use crate::session::{DesktopSession, WindowKey, WindowSlot};
+use akort_ui_session::session::{DesktopSession, WindowKey, WindowSlot};
 
 use super::PopoutView;
 

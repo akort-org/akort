@@ -6,10 +6,12 @@ use std::sync::Arc;
 use gpui::SharedString;
 
 use super::{ThreadStatus, host_label, is_local_env, route_kind_label};
-use crate::project_index::{ProjectFace, ProjectIndex, ProjectThreads, ThreadOrder, project_index};
-use crate::session::DesktopSession;
 use crate::v1;
 use crate::views::shell::ShellUiState;
+use akort_ui_session::project_index::{
+    ProjectFace, ProjectIndex, ProjectThreads, ThreadOrder, project_index,
+};
+use akort_ui_session::session::DesktopSession;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MissionRow {

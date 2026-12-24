@@ -3,8 +3,8 @@
 use gpui::{AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 
 use super::hrow;
-use crate::components;
-use crate::theme;
+use akort_ui_kit::components;
+use akort_ui_kit::theme;
 
 const COPY: &str = "Some lists are too long to show in full";
 

@@ -7,15 +7,15 @@ use gpui::{
     MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window, div,
 };
 
-use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
-use crate::repaint;
-use crate::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
-use crate::shortcuts::ROOT_KEY_CONTEXT;
-use crate::theme;
-use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
-use crate::views::design_inspector::open;
 use crate::views::popout;
-use crate::views::settings::search_field;
+use akort_ui_chat::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
+use akort_ui_design::design_inspector::open;
+use akort_ui_kit::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
+use akort_ui_kit::repaint;
+use akort_ui_kit::shortcuts::ROOT_KEY_CONTEXT;
+use akort_ui_kit::theme;
+use akort_ui_session::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
+use akort_ui_settings::settings::search_field;
 
 use super::{
     Regions, RootModel, RootView, ShellRegion, ShellUiState, Splitter, arrange, layout_for,

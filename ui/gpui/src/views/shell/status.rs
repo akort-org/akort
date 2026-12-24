@@ -5,12 +5,14 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::session::{DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsPage};
-use crate::theme::{self, AgentState, radius};
 use crate::v1;
-use crate::views::settings::WAITING_FOR_AGENTS;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::{
+    DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsPage,
+};
+use akort_ui_settings::settings::WAITING_FOR_AGENTS;
 
 use super::models::status::StatusModel;
 use super::open_update_settings;
@@ -137,7 +139,7 @@ pub(super) fn render_status(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::scale_counters::rendered(crate::scale_counters::Region::Status);
+    akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Status);
     let bump = layout.type_bump;
     let (label, dot) = if model.unreachable {
         ("Unreachable", theme::RECONNECT)

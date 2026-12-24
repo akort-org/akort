@@ -6,15 +6,15 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, div, px,
 };
 
-use crate::components;
-use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
-use crate::layout::LayoutRects;
-use crate::perf::ease_out_quint;
-use crate::project_icon::{project_wants_favicon, render_project_icon};
-use crate::session::{DesktopSession, ThreadLaunch};
-use crate::shortcuts::shift_chord;
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme::{self, radius};
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::perf::ease_out_quint;
+use akort_ui_kit::project_icon::{project_wants_favicon, render_project_icon};
+use akort_ui_kit::shortcuts::shift_chord;
+use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use akort_ui_kit::theme::{self, radius};
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
+use akort_ui_session::session::{DesktopSession, ThreadLaunch};
 
 mod choices;
 mod drafts;

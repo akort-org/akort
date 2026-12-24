@@ -8,7 +8,7 @@ use gpui::{
     ParentElement, Pixels, RenderOnce, Styled, Window, canvas, div, list, px,
 };
 
-use crate::session::DesktopSession;
+use akort_ui_session::session::DesktopSession;
 
 use super::cards::Cards;
 use super::{HomePage, col};

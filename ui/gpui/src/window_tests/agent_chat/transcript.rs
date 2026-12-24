@@ -7,12 +7,12 @@ use akort_client::StoreSnapshot;
 use gpui::{App, TestAppContext, px};
 
 use super::test_chat::{Chat, Screen};
-use crate::scale_counters::Surface as Counted;
-use crate::test_support::scale::{coordinator_id, put_row, row_id, thread_id};
 use crate::v1;
-use crate::views::agent_chat::citations;
-use crate::views::agent_chat::test_support::{GROUP_GAP, TURN_GAP, row_gap};
-use crate::views::chat_view::test_support::{self as conversations, Surface, views_of};
+use akort_ui_chat::agent_chat::citations;
+use akort_ui_chat::agent_chat::test_support::{GROUP_GAP, TURN_GAP, row_gap};
+use akort_ui_chat::chat_view::test_support::{self as conversations, Surface, views_of};
+use akort_ui_kit::scale_counters::Surface as Counted;
+use akort_ui_session::test_support::scale::{coordinator_id, put_row, row_id, thread_id};
 
 /// Most one-line rows that fit in the panel and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;

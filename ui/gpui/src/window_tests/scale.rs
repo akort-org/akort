@@ -4,10 +4,10 @@ use akort_client::StoreSnapshot;
 use gpui::{Context, Entity, TestAppContext, VisualTestContext, px, size};
 
 use crate::RootView;
-use crate::scale_counters::{self, Counts};
-use crate::session::DesktopSession;
-use crate::shortcuts::register_keybindings;
-use crate::test_support::scale::{Scale, ScaleSession};
+use akort_ui_kit::scale_counters::{self, Counts};
+use akort_ui_kit::shortcuts::register_keybindings;
+use akort_ui_session::session::DesktopSession;
+use akort_ui_session::test_support::scale::{Scale, ScaleSession};
 
 /// A real `RootView` window on a generated snapshot, with thread 0 open.
 pub(crate) struct ScaleApp {

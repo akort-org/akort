@@ -20,9 +20,9 @@ use std::collections::HashSet;
 
 use gpui::{AnyElement, Context, Entity, FocusHandle, Subscription, Task};
 
-use crate::layout::{LayoutRects, compute_layout_full};
-use crate::session::{DesktopSession, ManagementView, SettingsAnchor, SettingsPage};
-use crate::shortcuts::DismissTarget;
+use akort_ui_kit::layout::{LayoutRects, compute_layout_full};
+use akort_ui_kit::shortcuts::DismissTarget;
+use akort_ui_session::session::{DesktopSession, ManagementView, SettingsAnchor, SettingsPage};
 
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
 

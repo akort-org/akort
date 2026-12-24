@@ -5,11 +5,11 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, WeakEntity, div, px,
 };
 
-use crate::layout::{LayoutMode, LayoutRects, Rect};
-use crate::session::DesktopSession;
-use crate::surface::{local, placed};
-use crate::theme;
 use crate::views::shell::{PORTRAIT_DRAWER_W, RootView};
+use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
+use akort_ui_kit::surface::{local, placed};
+use akort_ui_kit::theme;
+use akort_ui_session::session::DesktopSession;
 
 use super::keys::{Page, RootModel};
 

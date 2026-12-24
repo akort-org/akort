@@ -7,12 +7,12 @@ use gpui::{Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px, size};
 
 use super::cards::listed_projects;
 use super::{MAX_THREADS_PER_PROJECT, composer_input, live_filter, state};
-use crate::project_index::project_index;
-use crate::scale_counters::{Rows, Surface};
-use crate::session::ManagementView;
-use crate::test_support::scale::{Scale, mission_id, put_row};
 use crate::v1;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_kit::scale_counters::{Rows, Surface};
+use akort_ui_session::project_index::project_index;
+use akort_ui_session::session::ManagementView;
+use akort_ui_session::test_support::scale::{Scale, mission_id, put_row};
 
 const PROJECTS: usize = 100;
 const THREADS: usize = 1_000;

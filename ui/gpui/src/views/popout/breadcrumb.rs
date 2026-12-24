@@ -2,7 +2,7 @@
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 
-use crate::session::{DesktopSession, PopoutSurface, WindowKey};
+use akort_ui_session::session::{DesktopSession, PopoutSurface, WindowKey};
 
 pub(super) fn label(session: &DesktopSession, key: &WindowKey) -> String {
     let snapshot = &session.snapshot;

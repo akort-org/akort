@@ -5,11 +5,11 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
-use crate::theme::{self, AgentState, radius};
 use crate::v1;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::DesktopSession;
 
 pub(super) fn outcome_badge(status: Option<i32>) -> (&'static str, theme::Token, theme::Token) {
     match status.and_then(|s| v1::RecoveryOutcomeStatus::try_from(s).ok()) {

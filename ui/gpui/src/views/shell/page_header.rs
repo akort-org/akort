@@ -1,6 +1,6 @@
 //! Title and exit of the full-width pages outside Settings.
 
-use crate::session::{DesktopSession, ManagementView};
+use akort_ui_session::session::{DesktopSession, ManagementView};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageExit {
@@ -61,7 +61,7 @@ fn management_exit_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::OnboardingStep;
+    use akort_ui_session::session::OnboardingStep;
 
     #[test]
     fn management_exit_copy_matches_context() {

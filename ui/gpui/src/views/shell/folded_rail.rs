@@ -5,12 +5,12 @@ use gpui::{
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::brand;
-use crate::components::{self, Tone};
-use crate::session::{DesktopSession, ManagementView, PanelTab};
-use crate::shortcuts::{chord, shift_chord};
-use crate::theme::{self, AgentState, radius};
 use crate::views::sidebar;
+use akort_ui_kit::brand;
+use akort_ui_kit::components::{self, Tone};
+use akort_ui_kit::shortcuts::{chord, shift_chord};
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
 
 use super::models::rail::RailModel;
 use super::rail::{rail_icon_button, render_account_avatar_button};

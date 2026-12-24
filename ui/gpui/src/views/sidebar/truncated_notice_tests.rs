@@ -5,9 +5,9 @@ use gpui::{
     size,
 };
 
-use crate::session::DesktopSession;
-use crate::test_support::test_session;
 use crate::views::sidebar::{ContentMemo, ProjectsModel, RailScroll, render_projects_section};
+use akort_ui_session::session::DesktopSession;
+use akort_ui_session::test_support::test_session;
 
 struct Host(Entity<DesktopSession>);
 

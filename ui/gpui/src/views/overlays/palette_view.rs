@@ -6,13 +6,13 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
-use crate::layout::LayoutRects;
-use crate::project_icon::{project_wants_favicon, render_project_icon};
-use crate::session::{DesktopSession, PanelTab};
-use crate::surface::placed;
-use crate::theme::{self, AgentState, radius};
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::project_icon::{project_wants_favicon, render_project_icon};
+use akort_ui_kit::surface::placed;
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
+use akort_ui_session::session::{DesktopSession, PanelTab};
 
 use super::{
     PaletteAction, SCOPE_CHIPS, activate_palette_action, active_scope, cycle_palette_scope,

@@ -9,12 +9,12 @@ use gpui::TestAppContext;
 use super::header::{Favicon, HeaderContent, HeaderModel, MenuModel, ThreadHeader, ThreadPill};
 use super::status::{StatusModel, UsageTotals};
 use super::{ArcMemo, OpenRequests};
-use crate::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
-use crate::test_support::scale::{Scale, coordinator_id, mission_id, thread_id};
-use crate::theme::AgentState;
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_kit::theme::AgentState;
+use akort_ui_session::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::test_support::scale::{Scale, coordinator_id, mission_id, thread_id};
 
 fn open(cx: &mut TestAppContext) -> ScaleApp {
     let scale = Scale {

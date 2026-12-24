@@ -3,10 +3,10 @@
 use gpui::{Context, SharedString};
 
 use super::{PaletteAction, PaletteEntry, active_scope, build_palette_sections};
-use crate::session::{DesktopSession, SettingsAnchor, SettingsPage};
-use crate::theme;
-use crate::views::settings::search_index::load_values;
-use crate::views::settings::{SearchEntry, SearchTarget, search_settings};
+use akort_ui_kit::theme;
+use akort_ui_session::session::{DesktopSession, SettingsAnchor, SettingsPage};
+use akort_ui_settings::settings::search_index::load_values;
+use akort_ui_settings::settings::{SearchEntry, SearchTarget, search_settings};
 
 const MAX_LISTED: usize = 6;
 

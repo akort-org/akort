@@ -3,8 +3,8 @@
 use gpui::Context;
 
 use super::{NewThreadState, new_thread_input};
-use crate::session::DesktopSession;
 use crate::views::overlays::OverlayUiStore;
+use akort_ui_session::session::DesktopSession;
 
 #[derive(Clone)]
 pub(super) struct ThreadDraft {

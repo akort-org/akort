@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use gpui::App;
 
-use crate::favicon_cache::FaviconCache;
-use crate::project_index::{ProjectFace, ProjectIndex, project_index};
-use crate::session::{DesktopSession, SettingsPage};
-use crate::views::settings::page::{ADVANCED, EVERYDAY, has_unsaved};
+use akort_ui_session::favicon_cache::FaviconCache;
+use akort_ui_session::project_index::{ProjectFace, ProjectIndex, project_index};
+use akort_ui_session::session::{DesktopSession, SettingsPage};
+use akort_ui_settings::settings::page::{ADVANCED, EVERYDAY, has_unsaved};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SettingsRailModel {

@@ -6,11 +6,11 @@ use gpui::{
     px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::perf::ease_out_quint;
-use crate::session::{DesktopSession, ToastItem, ToastKind};
-use crate::theme::{self, AgentState, radius};
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::perf::ease_out_quint;
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::{DesktopSession, ToastItem, ToastKind};
 
 const TOAST_W: f32 = 340.0;
 

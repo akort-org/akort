@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 
 use akort_client::{StoreSnapshot, ThreadSummaries};
 
-use crate::mission_lookup::MissionLookup;
 use crate::v1;
+use akort_ui_session::mission_lookup::MissionLookup;
 
 /// Seconds, nanos and mission revision; later sorts first in the palette.
 pub(super) type Recency = (i64, i32, u64);

@@ -4,7 +4,7 @@ use akort_proto::utc_to_timestamp;
 use chrono::{DateTime, Utc};
 
 use super::*;
-use crate::test_support::scale::summarize_threads;
+use akort_ui_session::test_support::scale::summarize_threads;
 
 /// The per-mission walk this module replaced, kept as the reference for its results.
 fn thread_latest_timestamp(snapshot: &StoreSnapshot, mission_id: &str) -> (i64, i32, u64) {

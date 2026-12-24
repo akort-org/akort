@@ -6,9 +6,9 @@ use akort_client::{
     InterestStatus, RequestRows, StoreSnapshot, ThreadSummaries, ThreadWindow, Transcripts,
 };
 
-use crate::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
-use crate::shortcuts::DismissTarget;
-use crate::views::tree::{ThreadFacts, thread_facts_below};
+use akort_ui_kit::shortcuts::DismissTarget;
+use akort_ui_session::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
+use akort_ui_work::tree::{ThreadFacts, thread_facts_below};
 
 /// Everything in a snapshot but the transcript. Holding the snapshot keeps its addresses from being reused.
 #[derive(Clone)]

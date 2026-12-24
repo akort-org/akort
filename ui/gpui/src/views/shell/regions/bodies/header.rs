@@ -2,13 +2,13 @@ use gpui::{AnyElement, App, Context, Entity};
 
 use super::super::frame::header_rect;
 use super::RegionBody;
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
 use crate::views::shell::ShellUiState;
 use crate::views::shell::chrome::render_chrome;
 use crate::views::shell::models::OpenRequests;
 use crate::views::shell::models::header::{HeaderModel, ThreadProject};
 use crate::views::sidebar::load_favicon;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_session::session::DesktopSession;
 
 pub(crate) struct Header {
     /// Only clicks use it; the menu it opens is drawn by the overlays.

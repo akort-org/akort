@@ -3,8 +3,8 @@
 use gpui::TestAppContext;
 
 use super::test_chat::Chat;
-use crate::scale_counters::{Rows, Surface};
-use crate::test_support::scale::{coordinator_id, put_row};
+use akort_ui_kit::scale_counters::{Rows, Surface};
+use akort_ui_session::test_support::scale::{coordinator_id, put_row};
 
 /// Most one-line rows that fit in the chat and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;

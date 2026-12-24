@@ -2,11 +2,11 @@
 
 use gpui::{Context, FocusHandle, Window};
 
-use crate::layout::{LayoutMode, mode_for};
-use crate::shortcuts::DismissTarget;
+use akort_ui_kit::layout::{LayoutMode, mode_for};
+use akort_ui_kit::shortcuts::DismissTarget;
 
 use super::RootView;
-use crate::views::settings::search_field::is_search_focused;
+use akort_ui_settings::settings::search_field::is_search_focused;
 
 impl RootView {
     /// The overlay covering the page; the sidebar drawer covers it only in portrait.

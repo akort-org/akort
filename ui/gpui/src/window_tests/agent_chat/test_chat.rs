@@ -5,12 +5,14 @@ use gpui::{
     SharedString, TestAppContext, VisualTestContext, point, px, size,
 };
 
-use crate::session::WindowKey;
-use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row, row_id, thread_id};
-use crate::views::agent_chat::test_support::row_gap;
-use crate::views::chat_view::test_support::{self as conversations, ChatView, RowId, Surface};
 use crate::views::popout::PopoutView;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_chat::agent_chat::test_support::row_gap;
+use akort_ui_chat::chat_view::test_support::{self as conversations, ChatView, RowId, Surface};
+use akort_ui_session::session::WindowKey;
+use akort_ui_session::test_support::scale::{
+    Scale, coordinator_id, mission_id, put_row, row_id, thread_id,
+};
 
 /// Less than the list measures ahead of scrolling.
 const STEP: f32 = 300.0;

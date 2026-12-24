@@ -3,7 +3,7 @@
 mod breadcrumb;
 mod open;
 
-pub use crate::popout_state::PopoutLocalState;
+pub use akort_ui_work::popout_state::PopoutLocalState;
 pub use open::open_popout_window;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,24 +15,24 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
-use crate::brand;
-use crate::components;
-use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
-use crate::repaint;
-use crate::session::{
+use crate::v1;
+use crate::views::overlays;
+use akort_ui_chat::agent_chat;
+use akort_ui_chat::chat_view::registry::{self, Surface};
+use akort_ui_kit::brand;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
+use akort_ui_kit::repaint;
+use akort_ui_kit::surface::placed;
+use akort_ui_kit::theme;
+use akort_ui_plan::plan;
+use akort_ui_session::session::{
     AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, SessionEvent,
     WindowKey, close_thread_interest_pair,
 };
-use crate::surface::placed;
-use crate::theme;
-use crate::v1;
-use crate::views::agent_chat;
-use crate::views::chat_view::registry::{self, Surface};
-use crate::views::grid;
-use crate::views::overlays;
-use crate::views::plan;
-use crate::views::prs::{self, PrInteractionTarget};
-use crate::views::tree::{self, TreeCache, TreeInteractionTarget, TreeViewState};
+use akort_ui_work::grid;
+use akort_ui_work::prs::{self, PrInteractionTarget};
+use akort_ui_work::tree::{self, TreeCache, TreeInteractionTarget, TreeViewState};
 
 static NEXT_POPOUT_INTEREST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -473,7 +473,7 @@ mod tests {
     use akort_client::shadow::atlas::{AGENT_MAP_VIEW, MISSION_LIVE, THREAD_MAP_VIEW};
     use akort_client::{BackendMode, DeviceScope, connect};
 
-    use crate::session::{
+    use akort_ui_session::session::{
         PrSubTab, bootstrap_store, open_inline_interest_pair, open_thread_interest_pair,
         thread_interests_live,
     };
@@ -649,8 +649,8 @@ mod tests {
         use akort_client::shadow::atlas::AGENT_PR_WATCH;
         use gpui::{Modifiers, MouseButton, VisualContext as _, point, size};
 
-        use crate::perf::layout_tree;
-        use crate::views::tree::{build_topology, effective_camera, metrics_for_layout};
+        use akort_ui_kit::perf::layout_tree;
+        use akort_ui_work::tree::{build_topology, effective_camera, metrics_for_layout};
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let (store, shadow, mission_id) = rt.block_on(async {
@@ -761,9 +761,9 @@ mod tests {
         use gpui::{Modifiers, MouseButton, VisualContext as _, point, size};
 
         use crate::RootView;
-        use crate::perf::layout_tree;
-        use crate::shortcuts::register_keybindings;
-        use crate::views::tree::{build_topology, effective_camera, metrics_for_layout};
+        use akort_ui_kit::perf::layout_tree;
+        use akort_ui_kit::shortcuts::register_keybindings;
+        use akort_ui_work::tree::{build_topology, effective_camera, metrics_for_layout};
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let (store, shadow, mission_id) = rt.block_on(async {

@@ -4,8 +4,8 @@ use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use gpui::{AppContext as _, TestAppContext};
 
 use super::render_home;
-use crate::layout::compute_layout;
-use crate::session::{DesktopSession, OWNER_REQUEST_READS, bootstrap_store};
+use akort_ui_kit::layout::compute_layout;
+use akort_ui_session::session::{DesktopSession, OWNER_REQUEST_READS, bootstrap_store};
 
 #[gpui::test]
 fn one_render_sorts_the_requests_once(cx: &mut TestAppContext) {

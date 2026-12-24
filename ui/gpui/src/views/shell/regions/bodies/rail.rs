@@ -1,11 +1,11 @@
 use gpui::{AnyElement, App, Context, Entity};
 
 use super::RegionBody;
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
 use crate::views::shell::ShellUiState;
 use crate::views::shell::models::rail::{RailModel, RailState};
 use crate::views::shell::rail::render_rail;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_session::session::DesktopSession;
 
 pub(crate) struct Rail(RailState);
 

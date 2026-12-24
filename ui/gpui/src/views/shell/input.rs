@@ -2,20 +2,20 @@
 
 use gpui::{Context, KeyDownEvent, Window};
 
-use crate::composer::inputs;
-use crate::layout::{LayoutMode, mode_for};
-use crate::session::{ManagementView, PanelTab, WindowKey};
-use crate::shortcuts::{
+use crate::views::overlays;
+use akort_ui_chat::agent_chat;
+use akort_ui_chat::coordinator::coordinator_composer_focus_handle;
+use akort_ui_design::design_inspector::open;
+use akort_ui_kit::layout::{LayoutMode, mode_for};
+use akort_ui_kit::shortcuts::{
     NewThread, OpenRoutePicker, OpenSettings, PopOutActive, QuoteSelection, SwitchTab1, SwitchTab2,
     SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, TogglePalette, TogglePanel, ToggleSidebar,
     ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::text_input::{TextInputConfig, input_for};
-use crate::views::agent_chat;
-use crate::views::coordinator::coordinator_composer_focus_handle;
-use crate::views::design_inspector::open;
-use crate::views::overlays;
-use crate::views::settings::{search, search_field};
+use akort_ui_kit::text_input::{TextInputConfig, input_for};
+use akort_ui_session::composer::inputs;
+use akort_ui_session::session::{ManagementView, PanelTab, WindowKey};
+use akort_ui_settings::settings::{search, search_field};
 
 use super::chrome::panel_toggle_available;
 use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for};
@@ -330,7 +330,7 @@ impl RootView {
             && !ks.modifiers.alt
             && session.settings_open
             && !session.main_window_overlay_open()
-            && !crate::text_input::is_any_text_input_focused(window, cx)
+            && !akort_ui_kit::text_input::is_any_text_input_focused(window, cx)
     }
 
     /// Brings the field on screen first: it lives in the drawer in portrait and is hidden in a folded rail.
@@ -360,7 +360,7 @@ impl RootView {
         if ks.modifiers.modified()
             || !session.settings_searching()
             || session.main_window_overlay_open()
-            || crate::text_input::is_any_text_input_focused(window, cx)
+            || akort_ui_kit::text_input::is_any_text_input_focused(window, cx)
         {
             return false;
         }
@@ -471,7 +471,7 @@ impl RootView {
                 _ => {}
             }
         } else if ks.key.eq_ignore_ascii_case("c")
-            && (!crate::text_input::is_any_text_input_focused(window, cx)
+            && (!akort_ui_kit::text_input::is_any_text_input_focused(window, cx)
                 || (inputs::is_any_composer_focused(window, cx)
                     && !inputs::is_any_composer_selecting(window, cx)))
             && agent_chat::selectable_text::copy_active_selection(cx)

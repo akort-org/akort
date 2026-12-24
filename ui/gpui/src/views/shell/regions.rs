@@ -9,9 +9,9 @@ use gpui::{
     ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
 };
 
-use crate::repaint::Surfaces;
-use crate::session::{DesktopSession, SessionEvent};
-use crate::views::coordinator::CoordinatorUiState;
+use akort_ui_chat::coordinator::CoordinatorUiState;
+use akort_ui_kit::repaint::Surfaces;
+use akort_ui_session::session::{DesktopSession, SessionEvent};
 
 use super::{ShellUiState, layout_for};
 

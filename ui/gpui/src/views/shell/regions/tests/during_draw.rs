@@ -9,9 +9,9 @@ use gpui::{
 };
 
 use super::super::{Region, RegionBody};
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
-use crate::test_support::test_session;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_session::session::DesktopSession;
+use akort_ui_session::test_support::test_session;
 
 #[derive(Clone, Copy, Default)]
 struct Shown(u32);

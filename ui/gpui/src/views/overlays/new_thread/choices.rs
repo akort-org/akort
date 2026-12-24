@@ -1,7 +1,7 @@
 //! Worktree, environment and route choices offered by the new-thread popover.
 
-use crate::session::{DesktopSession, resolve_agent_route_view};
 use crate::v1;
+use akort_ui_session::session::{DesktopSession, resolve_agent_route_view};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorktreeChoice {

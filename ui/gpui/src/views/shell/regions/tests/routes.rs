@@ -3,9 +3,9 @@
 use gpui::{TestAppContext, WindowId};
 
 use super::*;
-use crate::session::{ManagementView, PanelTab, SettingsPage};
-use crate::test_support::scale::{coordinator_id, put_row, thread_id};
-use crate::views::agent_chat::overlays::open_lightbox_for_window;
+use akort_ui_chat::agent_chat::overlays::open_lightbox_for_window;
+use akort_ui_session::session::{ManagementView, PanelTab, SettingsPage};
+use akort_ui_session::test_support::scale::{coordinator_id, put_row, thread_id};
 
 const PAGE_PARTS: [Part; 6] = [
     Part::Rail,

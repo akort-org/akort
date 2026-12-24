@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{TestAppContext, VisualTestContext, px, size};
 
-use crate::session::WindowKey;
-use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
 use crate::v1;
 use crate::views::popout::PopoutView;
-use crate::views::tree::hover;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_session::session::WindowKey;
+use akort_ui_session::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
+use akort_ui_work::tree::hover;
 
 /// Far more frames than a move of the camera that is made to end at once.
 const FRAME_LIMIT: usize = 10;

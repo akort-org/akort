@@ -8,11 +8,11 @@ use gpui::{
 };
 
 use super::*;
-use crate::components;
-use crate::perf::ease_out_quint;
-use crate::session::SettingsPage;
-use crate::surface::placed;
 use crate::views::overlays::{AutoFocusSlot, auto_focus_hook, footer_hint, overlay_keycap};
+use akort_ui_kit::components;
+use akort_ui_kit::perf::ease_out_quint;
+use akort_ui_kit::surface::placed;
+use akort_ui_session::session::SettingsPage;
 
 pub(in crate::views::overlays) fn render_route_picker(
     session: &DesktopSession,

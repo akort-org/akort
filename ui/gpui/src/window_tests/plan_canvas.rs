@@ -10,10 +10,10 @@ use gpui::{
 };
 
 use crate::RootView;
-use crate::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN};
-use crate::session::{DesktopSession, PanelTab, bootstrap_store};
-use crate::shortcuts::register_keybindings;
-use crate::views::plan::test_support::{canvas, check_snapshot_layout};
+use akort_ui_kit::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN};
+use akort_ui_kit::shortcuts::register_keybindings;
+use akort_ui_plan::plan::test_support::{canvas, check_snapshot_layout};
+use akort_ui_session::session::{DesktopSession, PanelTab, bootstrap_store};
 
 #[gpui::test]
 fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(

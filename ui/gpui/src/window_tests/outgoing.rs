@@ -5,13 +5,13 @@ use std::sync::Arc;
 use akort_client::StoreSnapshot;
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 
-use crate::scale_counters::Surface;
-use crate::session::OutgoingPhase;
-use crate::session::test_support::{COORDINATOR_QUEUE, COORDINATOR_TRANSCRIPT};
-use crate::test_support::scale::{Scale, mission_id, put_row, row_id, thread_id};
 use crate::v1;
-use crate::views::coordinator::coordinator_composer_focus_handle;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_chat::coordinator::coordinator_composer_focus_handle;
+use akort_ui_kit::scale_counters::Surface;
+use akort_ui_session::session::OutgoingPhase;
+use akort_ui_session::session::test_support::{COORDINATOR_QUEUE, COORDINATOR_TRANSCRIPT};
+use akort_ui_session::test_support::scale::{Scale, mission_id, put_row, row_id, thread_id};
 
 const TEXT: &str = "Look at the map";
 const ROWS: usize = 40;

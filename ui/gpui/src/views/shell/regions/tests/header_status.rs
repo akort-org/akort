@@ -3,10 +3,10 @@
 use gpui::{Modifiers, TestAppContext};
 
 use super::*;
-use crate::favicon_cache::{FaviconCache, FaviconState, favicon_cache_key};
-use crate::session::PanelTab;
-use crate::test_support::scale::put_row;
-use crate::views::tree::hover::ENTER_DELAY_MS;
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconState, favicon_cache_key};
+use akort_ui_session::session::PanelTab;
+use akort_ui_session::test_support::scale::put_row;
+use akort_ui_work::tree::hover::ENTER_DELAY_MS;
 
 /// Renders of the header and of the status strip since the last call.
 fn drawn(app: &mut ScaleApp) -> (usize, usize) {

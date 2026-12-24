@@ -7,16 +7,16 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
 
-use crate::components::{self, Tone};
-use crate::favicon_cache::{FaviconCache, FaviconSurface};
-use crate::layout::LayoutRects;
-use crate::project_icon::render_project_icon;
-use crate::project_index::ProjectFace;
-use crate::session::{DesktopSession, SettingsPage};
-use crate::theme::{self, radius};
-use crate::views::settings::page::{ADVANCED, EVERYDAY, page_name_fixed};
-use crate::views::settings::search_field::{focus_search, render_search, unfold};
 use crate::views::sidebar::rail_favicon;
+use akort_ui_kit::components::{self, Tone};
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::project_icon::render_project_icon;
+use akort_ui_kit::theme::{self, radius};
+use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
+use akort_ui_session::project_index::ProjectFace;
+use akort_ui_session::session::{DesktopSession, SettingsPage};
+use akort_ui_settings::settings::page::{ADVANCED, EVERYDAY, page_name_fixed};
+use akort_ui_settings::settings::search_field::{focus_search, render_search, unfold};
 
 use super::folded_rail::{folded_footer, folded_frame, folded_nav_button, folded_needs};
 use super::models::rail::RailModel;

@@ -7,19 +7,19 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components::{self, Tone};
-pub use crate::format::relative_age;
-use crate::project_icon::render_project_icon;
-use crate::project_index::ProjectIndex;
-use crate::request_text::request_question;
-use crate::session::{DesktopSession, PanelTab};
-use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::v1::owner_request::Body;
-use crate::views::needs_you::{
+use crate::views::sidebar::resolve_project_favicon;
+use akort_ui_kit::components::{self, Tone};
+pub use akort_ui_kit::format::relative_age;
+use akort_ui_kit::project_icon::render_project_icon;
+use akort_ui_kit::theme::{self, AgentState};
+use akort_ui_session::project_index::ProjectIndex;
+use akort_ui_session::request_text::request_question;
+use akort_ui_session::session::{DesktopSession, PanelTab};
+use akort_ui_work::needs_you::{
     self, InboxFilter, NeedsYouUiState, build_decision_answer, request_id,
 };
-use crate::views::sidebar::resolve_project_favicon;
 
 use super::pulse::now_unix_secs;
 use super::{GAP, col, row};

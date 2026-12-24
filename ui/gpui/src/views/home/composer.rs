@@ -5,13 +5,6 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::project_icon::render_project_icon;
-use crate::project_index::ProjectIndex;
-use crate::session::{DesktopSession, ThreadLaunch};
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme::{self, radius};
 use crate::v1;
 use crate::views::overlays::{
     ProjectChoice, available_environments, available_projects, available_starting_routes,
@@ -19,6 +12,13 @@ use crate::views::overlays::{
     validate_submission_selection,
 };
 use crate::views::sidebar::resolve_project_favicon;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::project_icon::render_project_icon;
+use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use akort_ui_kit::theme::{self, radius};
+use akort_ui_session::project_index::ProjectIndex;
+use akort_ui_session::session::{DesktopSession, ThreadLaunch};
 
 use super::{col, content_width, row, state};
 

@@ -10,11 +10,11 @@ use std::time::Duration;
 use gpui::{Modifiers, TestAppContext};
 
 use super::scale::ScaleApp;
-use crate::scale_counters::{Counts, REGIONS, Rows, Surface};
-use crate::session::{ManagementView, TURN_ITEMS_READ};
-use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
 use crate::views::home;
-use crate::views::tree::hover::ENTER_DELAY_MS;
+use akort_ui_kit::scale_counters::{Counts, REGIONS, Rows, Surface};
+use akort_ui_session::session::{ManagementView, TURN_ITEMS_READ};
+use akort_ui_session::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
+use akort_ui_work::tree::hover::ENTER_DELAY_MS;
 
 const AGENTS: usize = 200;
 const THREADS: usize = 100;

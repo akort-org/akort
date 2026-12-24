@@ -8,17 +8,17 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
 };
 
-use crate::components;
-use crate::layout::{LayoutRects, Rect};
-use crate::session::{
+use crate::v1;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::{LayoutRects, Rect};
+use akort_ui_kit::shortcuts::{chord, shift_chord};
+use akort_ui_kit::surface::placed;
+use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use akort_ui_kit::theme::{self, AgentState};
+use akort_ui_session::session::{
     DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
 };
-use crate::shortcuts::{chord, shift_chord};
-use crate::surface::placed;
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme::{self, AgentState};
-use crate::v1;
-use crate::views::settings::{self, SearchTarget};
+use akort_ui_settings::settings::{self, SearchTarget};
 
 mod account_popover;
 mod context_menu;
@@ -45,7 +45,7 @@ pub(crate) use new_thread::{
     should_clear_new_thread_prompt,
 };
 
-pub(crate) use crate::project_index::project_display_name;
+pub(crate) use akort_ui_session::project_index::project_display_name;
 use palette_view::footer_hint;
 use thread_recency::{Recency, cached_thread_recency};
 
@@ -157,10 +157,10 @@ pub fn is_lightbox_open_for_window(
     is_main_window: bool,
     cx: &gpui::App,
 ) -> bool {
-    crate::views::agent_chat::overlays::is_media_overlay_open_for_window(window_id, cx)
+    akort_ui_chat::agent_chat::overlays::is_media_overlay_open_for_window(window_id, cx)
         || (is_main_window
             && window_id.is_some()
-            && crate::views::agent_chat::overlays::is_media_overlay_open_for_window(None, cx))
+            && akort_ui_chat::agent_chat::overlays::is_media_overlay_open_for_window(None, cx))
 }
 
 pub fn close_lightbox_in_window(
@@ -169,14 +169,14 @@ pub fn close_lightbox_in_window(
     window: &mut Window,
     cx: &mut gpui::App,
 ) {
-    if crate::views::agent_chat::overlays::is_media_overlay_open_for_window(window_id, cx) {
-        crate::views::agent_chat::overlays::close_media_overlays_in_window(window_id, window, cx);
+    if akort_ui_chat::agent_chat::overlays::is_media_overlay_open_for_window(window_id, cx) {
+        akort_ui_chat::agent_chat::overlays::close_media_overlays_in_window(window_id, window, cx);
     }
     if is_main_window
         && window_id.is_some()
-        && crate::views::agent_chat::overlays::is_media_overlay_open_for_window(None, cx)
+        && akort_ui_chat::agent_chat::overlays::is_media_overlay_open_for_window(None, cx)
     {
-        crate::views::agent_chat::overlays::close_media_overlays_in_window(None, window, cx);
+        akort_ui_chat::agent_chat::overlays::close_media_overlays_in_window(None, window, cx);
     }
 }
 
@@ -233,7 +233,7 @@ pub(super) fn overlay_keycap(label: impl Into<SharedString>) -> Div {
 }
 
 fn context_menu_visible_in_window(
-    menu: &crate::session::ContextMenuState,
+    menu: &akort_ui_session::session::ContextMenuState,
     window_id: Option<WindowId>,
     is_main_window: bool,
 ) -> bool {
@@ -269,7 +269,7 @@ pub fn render_overlays_for_window(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::scale_counters::rendered(crate::scale_counters::Region::Overlays);
+    akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
     let mut layers = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
     let mut any = false;
 
@@ -355,7 +355,7 @@ pub fn render_overlays_for_window(
         // Register Lightbox/media overlays whenever Coordinator is not already mounting the same window slot.
         if session.full_page_open()
             && let Some(media) =
-                crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
+                akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window(
                     window_id,
                     layout.type_bump,
                     cx,
@@ -366,7 +366,7 @@ pub fn render_overlays_for_window(
         }
         if (window_id.is_some() || (!session.full_page_open() && session.main_window_id.is_some()))
             && let Some(media) =
-                crate::views::agent_chat::overlays::render_active_media_overlay_for_window(
+                akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window(
                     None,
                     layout.type_bump,
                     cx,
@@ -1059,7 +1059,8 @@ pub fn build_palette_sections(
         sched_tasks.sort_by_key(|t| (!t.enabled, t.title.to_lowercase(), t.id.clone()));
         let mut sched_entries = Vec::new();
         for task in sched_tasks {
-            let summary = crate::schedule_form::format_trigger_summary(task.trigger.as_ref());
+            let summary =
+                akort_ui_session::schedule_form::format_trigger_summary(task.trigger.as_ref());
             if !matches_query(&task.title)
                 && !matches_query(&task.prompt)
                 && !matches_query(&summary)
@@ -1071,7 +1072,9 @@ pub fn build_palette_sections(
                 continue;
             }
             seen_actions.push(action.clone());
-            let status_label = crate::schedule_form::schedule_status(task).spec().0;
+            let status_label = akort_ui_session::schedule_form::schedule_status(task)
+                .spec()
+                .0;
             sched_entries.push(PaletteEntry {
                 id: format!("palette-schedule-{}", task.id),
                 icon: "clock",
@@ -1501,7 +1504,7 @@ pub fn activate_palette_action(
             session.open_project_settings(project_id, cx);
         }
         PaletteAction::OpenCreateProject => {
-            crate::projects_cache::open_create_project_flow(session, cx);
+            akort_ui_session::projects_cache::open_create_project_flow(session, cx);
         }
         PaletteAction::OpenDocs => {
             session.open_management(Some(ManagementView::Docs), cx);
@@ -1519,7 +1522,7 @@ pub fn activate_palette_action(
             session.open_import_modal(cx);
         }
         PaletteAction::OpenDesignInspector => {
-            crate::views::design_inspector::open::open_design_inspector(session, None, cx);
+            akort_ui_design::design_inspector::open::open_design_inspector(session, None, cx);
         }
         PaletteAction::OpenSettings => {
             session.reopen_settings(cx);
@@ -1575,14 +1578,16 @@ mod tests {
     use super::recovery_banner::outcome_badge;
     use super::*;
     use crate::RootView;
-    use crate::layout::compute_layout;
-    use crate::perf::layout_tree;
-    use crate::session::{
+    use akort_ui_kit::layout::compute_layout;
+    use akort_ui_kit::perf::layout_tree;
+    use akort_ui_kit::shortcuts::register_keybindings;
+    use akort_ui_session::session::{
         AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ThreadLaunch,
         ToastUndoAction, bootstrap_store, is_watcher_paused, operational_stop_kind,
     };
-    use crate::shortcuts::register_keybindings;
-    use crate::views::tree::{TreeViewState, build_topology, effective_camera, metrics_for_layout};
+    use akort_ui_work::tree::{
+        TreeViewState, build_topology, effective_camera, metrics_for_layout,
+    };
 
     const UNBOUND_SHORTCUTS: [&str; 7] = ["⇧⌘O", "⇧⌘G", "⇧↵", "Z", "D", "⇧⌘C", "⌘."];
 
@@ -2025,7 +2030,7 @@ mod tests {
 
     #[test]
     fn overlay_lucide_icons_exist_in_bundled_assets() {
-        let assets = crate::AkortAssets;
+        let assets = akort_ui_kit::assets::AkortAssets;
         let mut icons = vec![
             "search",
             "layers",
@@ -2388,7 +2393,7 @@ mod tests {
             assert!(
                 s.toasts
                     .iter()
-                    .any(|t| t.kind == crate::session::ToastKind::Error),
+                    .any(|t| t.kind == akort_ui_session::session::ToastKind::Error),
                 "rejected thread creation must show Error toast"
             );
         });
@@ -2654,8 +2659,8 @@ mod tests {
     fn window_scoped_context_menu_keys_and_palette_index_are_isolated_per_window(
         cx: &mut TestAppContext,
     ) {
-        use crate::session::WindowKey;
         use crate::views::popout::PopoutView;
+        use akort_ui_session::session::WindowKey;
 
         let (session, mut main_vcx) = open_test_session(cx);
         let session_id = session.entity_id();

@@ -9,12 +9,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::session::{DesktopSession, sorted_account_sources};
-use crate::theme;
 use crate::v1;
-use crate::views::agent_chat::header::harness_display;
-use crate::views::routing::build_unified_account_row;
+use akort_ui_chat::agent_chat::header::harness_display;
+use akort_ui_kit::components;
+use akort_ui_kit::theme;
+use akort_ui_session::session::{DesktopSession, sorted_account_sources};
+use akort_ui_settings::routing::build_unified_account_row;
 
 use super::row;
 

@@ -7,11 +7,11 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::session::DesktopSession;
-use crate::theme;
 use crate::v1;
-use crate::views::project_settings::folders::{
+use akort_ui_kit::components;
+use akort_ui_kit::theme;
+use akort_ui_session::session::DesktopSession;
+use akort_ui_settings::project_settings::folders::{
     normalize_folder_path, normalize_tracked_folder_name,
 };
 

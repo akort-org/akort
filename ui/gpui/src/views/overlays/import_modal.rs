@@ -5,11 +5,11 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
-use crate::surface::placed;
-use crate::theme;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::surface::placed;
+use akort_ui_kit::theme;
+use akort_ui_session::session::DesktopSession;
 
 use super::{import_modal_rect, overlay_keycap};
 
@@ -65,7 +65,7 @@ pub(super) fn render_import_modal(
         .shadow_lg()
         .child(header)
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-            crate::views::import_wizard::render_import_wizard(session, layout, cx),
+            akort_ui_onboarding::import_wizard::render_import_wizard(session, layout, cx),
         ));
 
     placed(rect)

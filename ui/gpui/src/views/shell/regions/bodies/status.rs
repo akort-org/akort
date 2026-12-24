@@ -1,10 +1,10 @@
 use gpui::{AnyElement, App, Context};
 
 use super::RegionBody;
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
 use crate::views::shell::models::status::{StatusModel, UsageTotals};
 use crate::views::shell::status::render_status;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_session::session::DesktopSession;
 
 #[derive(Default)]
 pub(crate) struct Status {

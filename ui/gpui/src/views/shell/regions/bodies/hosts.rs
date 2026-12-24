@@ -7,25 +7,25 @@ use gpui::{
 
 use super::super::keys::{ChatKey, OverlayKey, Page, PanelKey};
 use super::RegionBody;
-use crate::layout::{LayoutRects, Rect};
-use crate::session::{AgentPresentation, DesktopSession, ManagementView, PanelTab};
-use crate::views::agent_chat;
-use crate::views::coordinator::{CoordinatorUiState, render_coordinator_with_state};
-use crate::views::details;
-use crate::views::docs;
-use crate::views::grid;
 use crate::views::home;
-use crate::views::needs_you;
-use crate::views::onboarding;
 use crate::views::overlays;
-use crate::views::plan;
-use crate::views::prs;
-use crate::views::schedules;
-use crate::views::settings;
 use crate::views::shell::ShellUiState;
 use crate::views::shell::menus::render_shell_dropdowns;
 use crate::views::shell::models::header::MenuModel;
-use crate::views::tree;
+use akort_ui_chat::agent_chat;
+use akort_ui_chat::coordinator::{CoordinatorUiState, render_coordinator_with_state};
+use akort_ui_docs::docs;
+use akort_ui_kit::layout::{LayoutRects, Rect};
+use akort_ui_onboarding::onboarding;
+use akort_ui_plan::details;
+use akort_ui_plan::plan;
+use akort_ui_session::session::{AgentPresentation, DesktopSession, ManagementView, PanelTab};
+use akort_ui_settings::settings;
+use akort_ui_work::grid;
+use akort_ui_work::needs_you;
+use akort_ui_work::prs;
+use akort_ui_work::schedules;
+use akort_ui_work::tree;
 
 pub(crate) struct Chat {
     pub(crate) coordinator_ui: Option<Entity<CoordinatorUiState>>,
@@ -81,7 +81,7 @@ impl RegionBody for Panel {
             Page::Settings => settings::page::render_settings_page(session, layout, cx),
             Page::Inline(target) => {
                 #[cfg(test)]
-                crate::scale_counters::rendered(crate::scale_counters::Region::Panel);
+                akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Panel);
                 agent_chat::render_agent_chat(
                     session,
                     &target,
@@ -92,7 +92,7 @@ impl RegionBody for Panel {
             }
             Page::Tab(tab) => {
                 #[cfg(test)]
-                crate::scale_counters::rendered(crate::scale_counters::Region::Panel);
+                akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Panel);
                 render_tab(tab, session, layout, cx)
             }
         }

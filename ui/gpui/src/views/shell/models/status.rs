@@ -1,9 +1,9 @@
 //! What the status strip draws.
 
 use super::ArcMemo;
-use crate::session::DesktopSession;
 use crate::v1;
 use crate::views::shell::status::{UpdatePillModel, footer_update_pill};
+use akort_ui_session::session::DesktopSession;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatusModel {
