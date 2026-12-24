@@ -690,5 +690,7 @@ fn agent_workspace<'s>(state: &'s DaemonState, agent_id: &str) -> Option<(&'s st
     Some((project_id, workspace))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;

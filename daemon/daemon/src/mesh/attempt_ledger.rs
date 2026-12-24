@@ -217,3 +217,6 @@ async fn host_write(
         .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?
         .map_err(|_| DaemonError::Invalid("quarantine_attempts write rejected".into()))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

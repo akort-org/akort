@@ -326,3 +326,6 @@ async fn remove_staging_refs(
         .ok("update-ref -d")?;
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

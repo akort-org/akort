@@ -28,6 +28,7 @@ use super::lane_process::{
     self, CgroupRoot, GatePermit, LaneLauncher, Launched, ProcLedger, RunLimits,
 };
 use super::quarantine::{self, AttemptBinding, AttemptKey};
+pub use super::worktree_pool::changed;
 use super::worktree_pool::{Slot, WorktreePool};
 use super::{ConnCtx, LaneLaunch, ProcIdentity, ProcState, QuarantineDirection, RemoteLaneRunner};
 use crate::Io;
@@ -660,11 +661,6 @@ pub struct OutReturn {
 pub enum LaneReturn {
     Out(Box<OutReturn>),
     NoChange(v1::NoChangeReturnManifest),
-}
-
-/// A run changed something when its tree is dirty or its HEAD moved off the dispatched commit.
-pub fn changed(status_porcelain: &[u8], head_sha: &str, dispatched_sha: &str) -> bool {
-    !status_porcelain.is_empty() || head_sha != dispatched_sha
 }
 
 fn artifact_refs(refs: &[v1::Ref]) -> Vec<canon::ArtifactRef<'_>> {

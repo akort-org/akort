@@ -655,6 +655,11 @@ fn staged_record(
     }
 }
 
+/// A run changed something when its tree is dirty or its HEAD moved off the dispatched commit.
+pub fn changed(status_porcelain: &[u8], head_sha: &str, dispatched_sha: &str) -> bool {
+    !status_porcelain.is_empty() || head_sha != dispatched_sha
+}
+
 /// The paths a `status --porcelain=v2 -z` output already names.
 fn porcelain_paths(status: &[u8]) -> std::collections::HashSet<Vec<u8>> {
     let mut paths = std::collections::HashSet::new();
@@ -1614,7 +1619,7 @@ mod tests {
                 String::from_utf8_lossy(&status).contains("dir/a.txt"),
                 "{flag}: the edit must show as dirty, got {status:?}"
             );
-            assert!(super::super::peer_lane::changed(&status, &fx.sha, &fx.sha));
+            assert!(changed(&status, &fx.sha, &fx.sha));
         }
     }
 
@@ -1644,7 +1649,7 @@ mod tests {
             String::from_utf8_lossy(&status).contains("dir/a.txt"),
             "a staged-only edit must show as dirty, got {status:?}"
         );
-        assert!(super::super::peer_lane::changed(&status, &fx.sha, &fx.sha));
+        assert!(changed(&status, &fx.sha, &fx.sha));
     }
 
     #[tokio::test]
@@ -1751,7 +1756,7 @@ mod tests {
             String::from_utf8_lossy(&status).contains("dir/a.txt"),
             "a staged edit behind a stale cache-tree must show as dirty, got {status:?}"
         );
-        assert!(super::super::peer_lane::changed(&status, &fx.sha, &fx.sha));
+        assert!(changed(&status, &fx.sha, &fx.sha));
     }
 
     #[tokio::test]
@@ -1787,7 +1792,7 @@ mod tests {
             String::from_utf8_lossy(&status).contains("dir/empty"),
             "a deletion staged as intent-to-add must show as dirty, got {status:?}"
         );
-        assert!(super::super::peer_lane::changed(&status, &fx.sha, &fx.sha));
+        assert!(changed(&status, &fx.sha, &fx.sha));
     }
 
     #[tokio::test]
