@@ -274,6 +274,7 @@ dependencies = [
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
+ "akort-daemon-lanes",
  "akort-daemon-routing",
  "akort-daemon-workspace",
  "akort-mesh",
@@ -426,6 +427,25 @@ dependencies = [
 [[package]]
 name = "akort-daemon-lanes"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-mesh",
+ "akort-proto",
+ "bytes",
+ "ed25519-dalek",
+ "hex",
+ "keyring",
+ "parking_lot",
+ "rand 0.9.5",
+ "rusqlite",
+ "rustix",
+ "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-daemon-mcp"

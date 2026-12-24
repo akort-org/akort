@@ -1017,7 +1017,8 @@ fn git_run_prefix(prefix: &str) -> String {
 }
 
 /// A contained git run's id: `git-<uuid>`, or `git-<prefix>-<uuid>`, which [`LaneLauncher::reap_prefix`] matches.
-pub(crate) fn git_run_id(prefix: Option<&str>) -> String {
+#[doc(hidden)]
+pub fn git_run_id(prefix: Option<&str>) -> String {
     let id = uuid::Uuid::now_v7().simple();
     match prefix {
         Some(prefix) => format!("{}{id}", git_run_prefix(prefix)),
@@ -1325,7 +1326,8 @@ const PARK_STDOUT: &str = r#"for fd in 9 8 7 6 5 4 3; do if [ ! -e /proc/self/fd
 
 /// Re-enters the calling libtest binary as the shim; `entry` is the path of its test that runs [`test_shim_entry`].
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-pub(crate) fn test_launcher(runtime: &MeshRuntime, entry: &str) -> LaneLauncher {
+#[doc(hidden)]
+pub fn test_launcher(runtime: &MeshRuntime, entry: &str) -> LaneLauncher {
     CgroupRoot::ensure().expect("delegated cgroup v2");
     let exe = std::env::current_exe().expect("test exe");
     LaneLauncher::new(runtime).expect("launcher").with_shim(
@@ -1349,7 +1351,8 @@ pub(crate) fn test_launcher(runtime: &MeshRuntime, entry: &str) -> LaneLauncher 
 
 /// The body of a [`test_launcher`] entry test; returns at once when the argv carries no `__lane-shim`.
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-pub(crate) fn test_shim_entry() {
+#[doc(hidden)]
+pub fn test_shim_entry() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(at) = args.iter().position(|arg| arg == SHIM_ARG) {
         // `test_launcher`'s sh prefix parked the real stdout on a free fd so libtest's banner went to /dev/null.
@@ -1381,6 +1384,12 @@ mod tests {
     #[test]
     fn shim_entry() {
         test_shim_entry();
+    }
+
+    #[test]
+    fn shim_entry_constant_names_the_entry_test() {
+        let (_, module) = module_path!().split_once("::").expect("module path");
+        assert_eq!(crate::SHIM_ENTRY, format!("{module}::shim_entry"));
     }
 
     /// How the test ledger's `release_gate` behaves: refuse, or lock a stand-in G3 and report a lease.

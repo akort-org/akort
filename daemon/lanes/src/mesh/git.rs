@@ -1900,6 +1900,18 @@ mod tests {
         assert!(proof.exited_at_ms.is_some());
     }
 
+    /// The path the test below re-runs itself by; a wrong one would match no test and pass.
+    const LANES_OFF_TEST: &str =
+        "mesh::git::tests::contained_git_without_mesh_lanes_is_refused_naming_the_flag";
+
+    #[test]
+    fn lanes_off_constant_names_the_test_that_re_runs_itself() {
+        let (_, module) = module_path!().split_once("::").expect("module path");
+        let name = stringify!(contained_git_without_mesh_lanes_is_refused_naming_the_flag);
+        let _: fn() = contained_git_without_mesh_lanes_is_refused_naming_the_flag;
+        assert_eq!(LANES_OFF_TEST, format!("{module}::{name}"));
+    }
+
     /// Without `--mesh-lanes` nothing called `CgroupRoot::ensure`, so contained git (and every origin
     /// dispatch step built on it) is refused with the typed error naming the flag, never set up lazily.
     #[test]
@@ -1908,11 +1920,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             // A fresh process: this binary's other tests may already have set up the cgroup root.
             let status = std::process::Command::new(std::env::current_exe().expect("exe"))
-                .args([
-                    "--exact",
-                    "mesh::git::tests::contained_git_without_mesh_lanes_is_refused_naming_the_flag",
-                    "--test-threads=1",
-                ])
+                .args(["--exact", LANES_OFF_TEST, "--test-threads=1"])
                 .env(CHILD, "1")
                 .status()
                 .expect("child");

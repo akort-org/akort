@@ -1,7 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
-pub(crate) fn host_git(repo: &Path, args: &[&str]) -> String {
+#[doc(hidden)]
+pub fn host_git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
             "-c",

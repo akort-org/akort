@@ -8,28 +8,22 @@ pub mod credentials;
 pub mod dialer;
 pub mod dispatch;
 pub mod forward;
-pub mod git;
 pub mod host_keys;
 pub mod interlock;
-pub mod lane_process;
 mod mesh_host;
 pub mod pairing;
 pub mod peer_lane;
 pub mod peer_router;
 pub mod policy;
 pub mod promotion;
-pub mod quarantine;
 pub mod read_auth;
 pub mod refresh;
 pub mod remote_command;
 pub mod service;
 pub mod transport;
-pub mod vault;
-pub mod worktree_pool;
 
 #[cfg(test)]
 use crate::daemon::PeerTransport;
-pub use crate::lane::{LaneLaunch, RemoteLaneRunner};
 pub use crate::mesh::mesh_host::{MeshHost, conn_ctx, connection_actor};
 #[cfg(any(test, feature = "mesh-test-hooks"))]
 pub use akort_daemon_kernel::mesh::failpoint;
@@ -43,3 +37,5 @@ pub use akort_daemon_kernel::mesh::{
     activate_credential_owner, boot_reconcile, clock, evict_device, evict_peer, insert_device_key,
     pin_peer, revocable, revoke_device_key, revoke_peer_pin,
 };
+pub use akort_daemon_lanes::lane::{LaneLaunch, RemoteLaneRunner};
+pub use akort_daemon_lanes::mesh::{git, lane_process, quarantine, vault, worktree_pool};

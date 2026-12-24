@@ -107,7 +107,8 @@ pub struct QuarantineRequest {
 }
 
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-pub(crate) fn test_binding(dispatch_id: &str) -> AttemptBinding {
+#[doc(hidden)]
+pub fn test_binding(dispatch_id: &str) -> AttemptBinding {
     AttemptBinding {
         origin_env_id: "env-origin".into(),
         repo_id: "repo".into(),
@@ -196,11 +197,13 @@ pub trait AttemptLedger: Send + Sync {
     }
 }
 
-pub(crate) fn encode_packs(packs: &[String]) -> String {
+#[doc(hidden)]
+pub fn encode_packs(packs: &[String]) -> String {
     packs.join(",")
 }
 
-pub(crate) fn decode_packs(names: &str) -> Vec<String> {
+#[doc(hidden)]
+pub fn decode_packs(names: &str) -> Vec<String> {
     names
         .split(',')
         .filter(|name| !name.is_empty())
@@ -208,7 +211,8 @@ pub(crate) fn decode_packs(names: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn ttl_ms() -> i64 {
+#[doc(hidden)]
+pub fn ttl_ms() -> i64 {
     i64::try_from(STAGED_ATTEMPT_TTL.as_millis()).unwrap_or(i64::MAX)
 }
 
@@ -293,7 +297,8 @@ pub struct Quarantine {
     pub limits: QuarantineLimits,
 }
 
-pub(crate) fn reject(message: impl Into<String>) -> DaemonError {
+#[doc(hidden)]
+pub fn reject(message: impl Into<String>) -> DaemonError {
     DaemonError::QuarantineRejected(message.into())
 }
 

@@ -9,3 +9,35 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks"]
+# Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
+test-support = []
+
+[dependencies]
+akort-daemon-containment.workspace = true
+akort-daemon-kernel.workspace = true
+akort-mesh.workspace = true
+akort-proto.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring.workspace = true
+
+[dev-dependencies]
+akort-daemon-kernel = { workspace = true, features = ["mesh-test-hooks", "test-support"] }

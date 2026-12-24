@@ -20,7 +20,6 @@ mod host;
 pub mod import;
 mod internal;
 pub mod ipc;
-mod lane;
 pub mod maintenance;
 pub mod mcp;
 pub mod mesh;
@@ -49,6 +48,8 @@ mod schedule_loop;
 pub mod scheduled_tasks;
 pub mod scheduler;
 pub mod server;
+#[cfg(all(test, target_os = "linux"))]
+mod shim_tests;
 mod spawn_admission;
 pub mod staging;
 pub mod storage;
@@ -88,7 +89,7 @@ pub use state::DaemonState;
 
 /// The test [`mesh::lane_process::test_launcher`] re-enters this crate's test binary through.
 #[cfg(all(test, target_os = "linux"))]
-const SHIM_ENTRY: &str = "mesh::lane_process::tests::shim_entry";
+const SHIM_ENTRY: &str = "shim_tests::shim_entry";
 
 pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
     router_with(tonic::transport::Server::builder(), daemon)

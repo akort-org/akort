@@ -171,7 +171,8 @@ impl WorktreePool {
         &slot.claim
     }
 
-    pub(crate) fn git(&self, slot: &Slot) -> ContainedGit {
+    #[doc(hidden)]
+    pub fn git(&self, slot: &Slot) -> ContainedGit {
         let sandbox = self
             .sandbox
             .clone()
