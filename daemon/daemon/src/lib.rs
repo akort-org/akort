@@ -1,5 +1,4 @@
 mod adapter_registry;
-mod adopt_command;
 pub mod artifacts;
 pub mod authz;
 mod bound;
@@ -24,7 +23,6 @@ pub mod mesh;
 pub mod mission;
 mod observers;
 pub mod plan_engine;
-mod pr_links;
 mod pr_poller;
 pub mod pr_sync;
 pub mod process;
@@ -33,7 +31,6 @@ pub mod projects;
 mod providers {
     pub(crate) use {akort_provider_types as types, akort_providers as core};
 }
-mod release_files;
 pub mod remote;
 mod retention;
 mod rotation_sink;
@@ -54,9 +51,7 @@ mod watchers;
 
 use std::sync::Arc;
 
-use akort_daemon_authz::{
-    agent_tokens, mcp_config, mcp_error, review_binding, role_config, selection, waiver,
-};
+use akort_daemon_authz::{agent_tokens, mcp_config, mcp_error, role_config};
 pub use akort_daemon_containment::containment;
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
@@ -64,14 +59,14 @@ use akort_daemon_kernel::test_support;
 use akort_daemon_kernel::transcript_work;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
 pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript};
-use akort_daemon_kernel::{
-    event_scope, fsutil, identity, ledger, outbox, pipelining, session, tokens, usage,
-};
+use akort_daemon_kernel::{event_scope, identity, outbox, session, tokens, usage};
+#[cfg(test)]
+use akort_daemon_kernel::{fsutil, ledger, pipelining};
 use akort_daemon_mission::{
-    dispatch_gate, effects, model_approval, pr_evidence, preset_provenance, restart_keys,
-    spawn_admission, turns, usage_record,
+    dispatch_gate, model_approval, preset_provenance, restart_keys, spawn_admission, turns,
+    usage_record,
 };
-use akort_daemon_routing::families;
+use akort_daemon_plan_engine::{adopt_command, pr_links, release_files};
 pub use akort_proto::v1;
 pub use authz::ActorKind;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};
