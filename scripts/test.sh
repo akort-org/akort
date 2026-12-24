@@ -183,6 +183,8 @@ create_temp_folder() {
     base=/tmp kind=slower
     say "$why, so temp files go to $base, which is slower"
   fi
+  # /tmp is a link on macOS, and a later run looks for this path with links resolved.
+  base=$(canonical "$base") || die 1 "could not open the temp base"
   mkdir -m 700 -- "$base/ak.$$" || die 1 "could not create $base/ak.$$"
   tmp=$base/ak.$$
   echo "$$" >"$tmp/$MARKER"
