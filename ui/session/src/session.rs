@@ -79,7 +79,6 @@ pub use chat_ux::turns::TURN_ITEMS_READ;
 #[doc(hidden)]
 pub use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStatus};
 pub use chat_ux::{OutgoingMessage, OutgoingPhase};
-pub use docs::active_docs_project_id;
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
 #[cfg(any(test, feature = "test-support"))]

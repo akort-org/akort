@@ -23,7 +23,7 @@ use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme::{self, radius, size};
 use akort_ui_session::session::{DesktopSession, GuideLoad};
 
-pub use akort_ui_session::session::active_docs_project_id;
+pub use akort_ui_session::project_index::active_docs_project_id;
 use data::*;
 pub use model::{
     DocSubsystemEntry, DocsServiceStatus, DocsViewModel, PrGuideSummaryRow, build_docs_view_model,

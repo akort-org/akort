@@ -44,7 +44,7 @@ impl DesktopSession {
         self.top_overlay().is_some()
     }
 
-    /// Closes one layer; the shell closes what its views own: the dropdown, a page inside a setup step, the unfolded sidebar.
+    /// Closes one layer of session state. The caller closes what views own: the dropdown, a page inside a setup step, the settings sidebar unfolded for a search.
     pub fn dismiss_layer(&mut self, target: DismissTarget, cx: &mut Context<Self>) {
         match target {
             DismissTarget::SettingsSearch => self.clear_settings_query(cx),

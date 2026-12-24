@@ -10,7 +10,8 @@ use super::model::parse_file_paths;
 use crate::v1;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme;
-use akort_ui_session::session::{DesktopSession, active_docs_project_id};
+use akort_ui_session::project_index::active_docs_project_id;
+use akort_ui_session::session::DesktopSession;
 
 const DOCS_INDEX_PAGE_SIZE: u32 = 100;
 const DOCS_SEARCH_PAGE_SIZE: u32 = 50;

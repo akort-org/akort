@@ -4,11 +4,37 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::projects_cache::cached_projects_for_env;
 use crate::session::DesktopSession;
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
 
 type Missions = BTreeMap<String, v1::Mission>;
+
+/// The project whose docs open: the active thread's, or else the first one known.
+#[doc(hidden)]
+pub fn active_docs_project_id(session: &DesktopSession) -> Option<String> {
+    if let Some(id) = session
+        .active_mission()
+        .map(|m| m.project_id.trim())
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    if let Some(id) = session
+        .snapshot
+        .missions
+        .values()
+        .map(|m| m.project_id.trim())
+        .find(|id| !id.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    cached_projects_for_env(&session.snapshot.environment_id)
+        .into_iter()
+        .filter_map(|p| p.r#ref.map(|r| r.id))
+        .find(|id| !id.trim().is_empty())
+}
 
 #[doc(hidden)]
 pub fn project_label_from_id(project_id: &str) -> String {

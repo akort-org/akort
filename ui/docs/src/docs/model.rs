@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use super::data::{DocsLoadState, cache_key, docs_ui_state};
 use super::forge_repo::ForgeRepo;
 use crate::v1;
+use akort_ui_session::project_index::active_docs_project_id;
 use akort_ui_session::session::DesktopSession;
-use akort_ui_session::session::active_docs_project_id;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocsServiceStatus {

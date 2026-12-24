@@ -76,7 +76,7 @@ impl DesktopSession {
             )
         });
         let docs_rpc = (!doc_needle.is_empty())
-            .then(|| super::active_docs_project_id(self))
+            .then(|| crate::project_index::active_docs_project_id(self))
             .flatten()
             .map(|pid| {
                 self.docs_search(
