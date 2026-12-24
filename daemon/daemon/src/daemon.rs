@@ -19,7 +19,7 @@ mod bridge;
 mod command;
 mod commands;
 mod commit_dag;
-mod config;
+pub(crate) mod config;
 mod draining;
 mod instance;
 mod ledger;

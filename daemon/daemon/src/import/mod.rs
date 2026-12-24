@@ -3,20 +3,18 @@
 //! Source IO runs at admission (`admit_*`, off the writer); decisions only re-fence the scanned identity.
 
 mod snapshots;
-mod source;
-mod store;
+pub(crate) mod source;
+pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use akort_proto::v1::{self, IssueCode};
+use akort_proto::v1::{self};
 
+pub(crate) use crate::bound::import::{admit_commit, admit_preview, admit_stage};
 use crate::clock::ts;
-use crate::daemon::{Actor, AkortDaemon};
 use crate::docs::{REPO_BINDING_KIND, bind_repo, bound_root, project_bound_to, unbind_repo};
-use crate::error::{
-    Rejection, gate_blocked, invalid, issue, not_found, revision_conflict, unsupported,
-};
+use crate::error::{Rejection, gate_blocked, invalid, not_found, revision_conflict, unsupported};
 use crate::harness::session_store::{
     MigratedThreadMeta, delete_migrated_thread_meta, write_migrated_thread_meta,
 };
@@ -62,7 +60,7 @@ pub fn seed_t3_snapshot_db(path: &Path, sql: &str) -> Result<(), String> {
     Ok(())
 }
 
-const MAX_MIGRATED_THREAD_MESSAGES: usize = 500;
+pub(crate) const MAX_MIGRATED_THREAD_MESSAGES: usize = 500;
 const UNSCRUBBED_MIGRATION_REDACTED: &str =
     "[Content redacted during migration due to unparsed sensitive text]";
 const IMPORTED_WORKSPACE_KIND: &str = "imported_workspace";
@@ -73,7 +71,7 @@ pub fn encode_imported_author(scope: &ImportedThreadScope) -> String {
     format!("{IMPORT_AUTHOR_PREFIX}{json}")
 }
 
-const MANIFESTS: &str = "imports";
+pub(crate) const MANIFESTS: &str = "imports";
 const ITEMS: &str = "import_items";
 const PROJECTS: &str = "projects";
 const MISSIONS: &str = "missions";
@@ -84,7 +82,7 @@ const TRANSCRIPT: &str = "transcript";
 const MCP_SERVERS: &str = "mcp_servers";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum WorkspaceClassification {
+pub(crate) enum WorkspaceClassification {
     Repo(String),
     Dir(String),
     Imported,
@@ -92,13 +90,13 @@ enum WorkspaceClassification {
 
 /// Source scan and preloaded snapshot data taken at admission off the writer lock.
 pub struct Admitted {
-    scan: Result<Scan, Rejection>,
-    thread_turns: BTreeMap<String, source::LoadedThreadTurns>,
-    workspace_kinds: BTreeMap<String, WorkspaceClassification>,
+    pub(crate) scan: Result<Scan, Rejection>,
+    pub(crate) thread_turns: BTreeMap<String, source::LoadedThreadTurns>,
+    pub(crate) workspace_kinds: BTreeMap<String, WorkspaceClassification>,
 }
 
 impl Admitted {
-    fn err(rejection: Rejection) -> Self {
+    pub(crate) fn err(rejection: Rejection) -> Self {
         Self {
             scan: Err(rejection),
             thread_turns: BTreeMap::new(),
@@ -106,7 +104,7 @@ impl Admitted {
         }
     }
 
-    fn from_scan(scan: Result<Scan, Rejection>) -> Self {
+    pub(crate) fn from_scan(scan: Result<Scan, Rejection>) -> Self {
         Self {
             scan,
             thread_turns: BTreeMap::new(),
@@ -115,114 +113,7 @@ impl Admitted {
     }
 }
 
-pub(crate) async fn admit_preview(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    request: &v1::PreviewImportRequest,
-) -> Admitted {
-    let source = request.source_ref.clone();
-    let Some(kind) = source.as_ref().and_then(|s| SourceKind::parse(&s.kind)) else {
-        return Admitted::err(invalid());
-    };
-    let raw = source.map(|s| s.id).unwrap_or_default();
-    scan_off_writer(daemon, actor, kind, raw).await
-}
-
-pub(crate) async fn admit_stage(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    request: &v1::StageImportRequest,
-) -> Admitted {
-    rescan(daemon, actor, request.manifest_ref.as_ref()).await
-}
-
-pub(crate) async fn admit_commit(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    request: &v1::CommitImportRequest,
-) -> Admitted {
-    let Some(id) = request
-        .manifest_ref
-        .as_ref()
-        .filter(|r| r.kind == MANIFESTS && !r.id.is_empty())
-        .map(|r| r.id.clone())
-    else {
-        return Admitted::err(invalid());
-    };
-    if matches!(actor.kind, crate::authz::ActorKind::Agent { .. }) {
-        return Admitted::err(issue(IssueCode::PermissionDenied));
-    }
-    let principal = actor.principal.clone();
-    let loaded = daemon
-        .store
-        .read_sql(move |sql| Ok(store::load(sql, &id, &principal).ok()))
-        .await;
-    let row = match loaded {
-        Ok(Some(row)) => row,
-        Ok(None) => return Admitted::err(not_found()),
-        Err(_) => return Admitted::err(unsupported()),
-    };
-    if row.state != State::Staged {
-        return Admitted::err(revision_conflict(row.record.revision()));
-    }
-    if !row.kind.is_snapshot() {
-        return scan_off_writer(daemon, actor, row.kind, row.path).await;
-    }
-    let selected_thread_paths: Vec<String> = row
-        .record
-        .items
-        .iter()
-        .filter(|item| {
-            item.item_kind.as_deref() == Some("thread")
-                && item.selected != Some(false)
-                && item.disposition != Some(v1::ImportItemDisposition::Skipped as i32)
-        })
-        .map(|item| item.source_path.clone())
-        .collect();
-    let kind = row.kind;
-    let path = row.path;
-    let state_dir = daemon.state_dir().to_path_buf();
-    let admitted = tokio::task::spawn_blocking(move || {
-        let scan = source::scan(kind, &path, &state_dir)?;
-        let thread_turns = source::load_snapshot_threads_turns(
-            kind,
-            Path::new(&scan.path),
-            &state_dir,
-            &selected_thread_paths,
-            MAX_MIGRATED_THREAD_MESSAGES,
-        )?;
-        let mut workspace_kinds = BTreeMap::new();
-        if let Some(plan) = &scan.migration {
-            for project in &plan.projects {
-                if let Some(root) = &project.workspace_root {
-                    workspace_kinds
-                        .entry(root.clone())
-                        .or_insert_with(|| classify_workspace(root, &state_dir));
-                }
-            }
-            for thread in &plan.threads {
-                if let Some(root) = &thread.workspace_root {
-                    workspace_kinds
-                        .entry(root.clone())
-                        .or_insert_with(|| classify_workspace(root, &state_dir));
-                }
-            }
-        }
-        Ok((scan, thread_turns, workspace_kinds))
-    })
-    .await;
-    match admitted {
-        Ok(Ok((scan, thread_turns, workspace_kinds))) => Admitted {
-            scan: Ok(scan),
-            thread_turns,
-            workspace_kinds,
-        },
-        Ok(Err(rejection)) => Admitted::err(rejection),
-        Err(_) => Admitted::err(unsupported()),
-    }
-}
-
-fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassification {
+pub(crate) fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassification {
     let path = Path::new(root);
     if let Ok(canonical) = contained_repo(path, state_dir)
         && let Some(canonical_str) = canonical.to_str()
@@ -236,42 +127,6 @@ fn classify_workspace(root: &str, state_dir: &Path) -> WorkspaceClassification {
         return WorkspaceClassification::Dir(canonical_str.to_owned());
     }
     WorkspaceClassification::Imported
-}
-
-async fn rescan(daemon: &AkortDaemon, actor: &Actor, manifest: Option<&v1::Ref>) -> Admitted {
-    let Some(id) = manifest
-        .filter(|r| r.kind == MANIFESTS)
-        .map(|r| r.id.clone())
-    else {
-        return Admitted::err(invalid());
-    };
-    let principal = actor.principal.clone();
-    let source = daemon
-        .store
-        .read_sql(move |sql| store::source_of(sql, &id, &principal))
-        .await;
-    match source {
-        Ok(Some((kind, path))) => match SourceKind::parse(&kind) {
-            Some(kind) => scan_off_writer(daemon, actor, kind, path).await,
-            None => Admitted::err(invalid()),
-        },
-        Ok(None) => Admitted::err(not_found()),
-        Err(_) => Admitted::err(unsupported()),
-    }
-}
-
-async fn scan_off_writer(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    kind: SourceKind,
-    raw: String,
-) -> Admitted {
-    if matches!(actor.kind, crate::authz::ActorKind::Agent { .. }) {
-        return Admitted::err(issue(IssueCode::PermissionDenied));
-    }
-    let state_dir = daemon.state_dir().to_path_buf();
-    let scanned = tokio::task::spawn_blocking(move || source::scan(kind, &raw, &state_dir)).await;
-    Admitted::from_scan(scanned.unwrap_or_else(|_| Err(unsupported())))
 }
 
 fn mtime_ns_to_timestamp(mtime_ns: i64) -> Option<prost_types::Timestamp> {
@@ -1817,9 +1672,11 @@ mod removal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::Actor;
     use crate::daemon::Command;
     use crate::harness::session_store::test_support::TempDir;
     use crate::{AkortDaemon, DaemonConfig, v1};
+    use akort_proto::v1::IssueCode;
 
     #[tokio::test]
     async fn the_writer_entry_never_scans_a_preview_source() {

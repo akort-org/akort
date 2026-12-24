@@ -10,6 +10,7 @@ use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
 use crate::state::{SystemWake, WaveMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
+pub use crate::watchers::rearm_released_wakes;
 
 const RESULTS_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -490,7 +491,7 @@ fn outbox_state(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> 
 }
 
 /// Gives an idle agent with a non-empty inbox one ordinary Send; a queued or running turn drains it instead.
-fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+pub(crate) fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(());
     };
@@ -651,35 +652,4 @@ const RETRY_CAP_MS: i64 = 10 * 60 * 1000;
 
 fn retry_backoff_ms(attempt: u32) -> i64 {
     (RETRY_BASE_MS << attempt.saturating_sub(1).min(16)).min(RETRY_CAP_MS)
-}
-
-/// Maintenance: re-arms a released wake whose backoff has elapsed; pushes, boundaries and resume re-arm sooner.
-pub async fn rearm_released_wakes(
-    daemon: &crate::daemon::AkortDaemon,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<(), tonic::Status> {
-    let now_ms = now.timestamp_millis();
-    let due: Vec<String> = daemon.read(|s| {
-        s.internal
-            .agents
-            .iter()
-            .filter(|(_, meta)| {
-                !meta.system_inbox.is_empty()
-                    && meta.wake_retry_at_ms.is_some_and(|at| at <= now_ms)
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
-    });
-    if due.is_empty() {
-        return Ok(());
-    }
-    daemon
-        .host(move |tx| {
-            for agent_id in &due {
-                wake_if_idle(tx, agent_id)?;
-            }
-            Ok(())
-        })
-        .await?
-        .map_err(crate::error::issue_status)
 }

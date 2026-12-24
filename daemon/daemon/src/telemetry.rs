@@ -2,18 +2,16 @@
 // Review and guardrail producers land with the Track A/B decisions.
 #![allow(dead_code)]
 
-use std::sync::Arc;
-
 use akort_proto::v1;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
-use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection, issue};
 use crate::storage::Tx;
 
 pub use crate::error::{GuardrailEvent, GuardrailKind};
+pub use crate::observers::UsageCallWriter;
 pub(crate) use crate::usage_record::usage_call_for;
 
 /// A stratum or paired comparison is reported only from this many samples.
@@ -95,57 +93,6 @@ pub struct UsageCall {
 /// Receives per-call usage from the harness (hook H1).
 pub trait UsageCallSink: Send + Sync {
     fn record_usage_call(&self, call: &UsageCall);
-}
-
-/// Daemon-backed `UsageCallSink` writing `usage_calls`.
-pub struct UsageCallWriter {
-    daemon: Arc<AkortDaemon>,
-    completion: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-}
-
-impl UsageCallWriter {
-    pub fn new(daemon: Arc<AkortDaemon>) -> Self {
-        Self {
-            daemon,
-            completion: None,
-        }
-    }
-
-    /// Sends each call's `event_id` once its write committed (a duplicate no-op included), for callers that must
-    /// observe the write landing.
-    pub fn with_completion(
-        mut self,
-        completion: tokio::sync::mpsc::UnboundedSender<String>,
-    ) -> Self {
-        self.completion = Some(completion);
-        self
-    }
-
-    /// Queues the write on the daemon writer; `None` when no runtime is available.
-    fn dispatch(&self, call: &UsageCall) -> Option<tokio::task::JoinHandle<()>> {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(event_id = %call.event_id, "usage call dropped: no async runtime");
-            return None;
-        };
-        let daemon = Arc::clone(&self.daemon);
-        let completion = self.completion.clone();
-        let call = call.clone();
-        Some(runtime.spawn(async move {
-            let event_id = call.event_id.clone();
-            let outcome = daemon.host(move |tx| record_usage_call(tx, &call)).await;
-            if !matches!(outcome, Ok(Ok(()))) {
-                tracing::warn!(%event_id, ?outcome, "usage call not recorded");
-            } else if let Some(completion) = completion {
-                let _ = completion.send(event_id);
-            }
-        }))
-    }
-}
-
-impl UsageCallSink for UsageCallWriter {
-    fn record_usage_call(&self, call: &UsageCall) {
-        self.dispatch(call);
-    }
 }
 
 /// The receipt identity a command is deduplicated on (`receipts` uniqueness).
@@ -512,8 +459,10 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    use crate::daemon::AkortDaemon;
     use crate::daemon::DaemonConfig;
     use crate::storage::{Accepted, CommandEnvelope, OpenOptions, Store};
+    use std::sync::Arc;
 
     fn telemetry_db() -> Connection {
         let sql = Connection::open_in_memory().expect("open");

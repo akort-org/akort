@@ -7,11 +7,10 @@ use chrono::{DateTime, Utc};
 use tonic::Status;
 
 use crate::daemon::AkortDaemon;
+pub use crate::daemon::config::DEFAULT_MAINTENANCE_INTERVAL;
 use crate::plan_engine::verify::VerifyConfig;
 use crate::retention::Retention;
-
-/// Default `DaemonConfig.maintenance_interval`.
-pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(600);
+use crate::staging::sweep_staged;
 
 /// Floor for the tick period; `tokio::time::interval` panics on zero.
 pub const MIN_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
@@ -80,6 +79,17 @@ pub(crate) fn spawn_with_retention(
             next_pass = retention.next_pass(&pruned);
         }
     })
+}
+
+/// Maintenance GC of idle unsealed chunks and aged sealed/consumed batches, skipping live references; returns rows removed.
+pub async fn gc_staged(
+    daemon: &crate::daemon::AkortDaemon,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, tonic::Status> {
+    daemon
+        .host(move |tx| sweep_staged(tx, now.timestamp_millis()))
+        .await?
+        .map_err(|rejection| tonic::Status::internal(format!("staged gc rejected: {rejection:?}")))
 }
 
 #[cfg(test)]

@@ -3,19 +3,16 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tonic::Status;
 
 use super::pipelining::{ReconcileBaseline, gate, hooks};
 use super::pr_order::PrUnknown;
 use super::{contracts, live_node, node_target, review_gates};
-use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
 use crate::state::{Attestation, DaemonState, FailedEntry};
 use crate::storage::{Accepted, Decision, Tx};
@@ -24,6 +21,7 @@ mod git;
 mod parser;
 mod worker;
 
+pub use crate::plan_engine::verify::worker::{spawn_verify_worker, sweep_orphans};
 pub use crate::state::DiffCounts;
 pub(crate) use git::{TempHome, pinned_git};
 use tokio::sync::Notify;
@@ -645,23 +643,6 @@ pub fn read_manifest_counts(config: &VerifyConfig, digest: &str) -> io::Result<D
         .next()
         .unwrap_or_default();
     serde_json::from_slice(last).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-/// Starts the `verify:*` outbox consumer; it exits on daemon shutdown.
-pub fn spawn_verify_worker(
-    daemon: Arc<AkortDaemon>,
-    config: VerifyConfig,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(worker::run(daemon, config))
-}
-
-/// Boot/maintenance recovery: re-attach spooled manifests, drop stale orphans and snapshot worktrees.
-pub async fn sweep_orphans(
-    daemon: &AkortDaemon,
-    config: &VerifyConfig,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<(), Status> {
-    worker::recover(daemon, config, now).await
 }
 
 /// Wakes the worker after a decide enqueues; the claim runs on the writer, so it always sees the commit.

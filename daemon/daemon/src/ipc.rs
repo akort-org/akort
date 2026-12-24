@@ -5,7 +5,6 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 
-use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, invalid, not_found, unsupported};
 use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
 
@@ -15,7 +14,7 @@ pub const BRIDGE_TOKEN_FILE: &str = "bridge.token";
 pub const DEFAULT_BRIDGE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const MAX_BRIDGE_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 pub const BRIDGE_TOKEN_META_PREFIX: &str = "bridge.token.";
-const BRIDGE_PENDING_PREFIX: &str = ".bridge.token.pending.";
+pub(crate) const BRIDGE_PENDING_PREFIX: &str = ".bridge.token.pending.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalEndpoint {
@@ -818,6 +817,7 @@ pub(crate) use self::win::create_pipe_instance;
 pub use self::win::current_user_sid;
 #[cfg(windows)]
 pub(crate) use self::win::{final_path_by_handle, move_replace};
+pub(crate) use crate::bound::bridge_token::admit_mint_bridge_token;
 
 /// Minimal Win32 FFI wrappers; each `unsafe` is scoped to one call with its own SAFETY note.
 #[cfg(windows)]
@@ -1459,52 +1459,6 @@ pub(crate) enum AdmittedBridgeMint {
     Skipped,
 }
 
-/// `commands!` admit hook: for a fresh valid request only, mints the secret off the writer into a 0600 pending file.
-pub(crate) async fn admit_mint_bridge_token(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    req: &v1::MintBridgeTokenRequest,
-) -> Result<AdmittedBridgeMint, DaemonError> {
-    use rand::TryRngCore;
-    if validate_mint_bridge_token(req).is_err() {
-        return Ok(AdmittedBridgeMint::Skipped);
-    }
-    let Some(client_request_id) = req
-        .meta
-        .as_ref()
-        .map(|meta| meta.client_request_id.as_str())
-        .filter(|id| !id.is_empty())
-    else {
-        return Ok(AdmittedBridgeMint::Skipped);
-    };
-    if daemon
-        .has_receipt_for_request(actor, client_request_id)
-        .await?
-    {
-        return Ok(AdmittedBridgeMint::Skipped);
-    }
-    let token_id = uuid::Uuid::now_v7().to_string();
-    let mut secret = zeroize::Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng
-        .try_fill_bytes(secret.as_mut())
-        .map_err(|error| DaemonError::Invalid(format!("os csprng failed: {error}")))?;
-    let bearer = zeroize::Zeroizing::new(format!(
-        "{}{token_id}:{}",
-        crate::authz::BRIDGE_TOKEN_PREFIX,
-        hex::encode(*secret)
-    ));
-    let digest_hex = crate::authz::token_digest_hex(&bearer);
-    write_private_file(
-        daemon.state_dir(),
-        &format!("{BRIDGE_PENDING_PREFIX}{token_id}"),
-        bearer.as_bytes(),
-    )?;
-    Ok(AdmittedBridgeMint::Staged {
-        token_id,
-        digest_hex,
-    })
-}
-
 /// `commands!` decide hook: revokes every earlier bridge token and records the admitted one.
 pub(crate) fn mint_bridge_token_tx(
     tx: &mut Tx,
@@ -1672,6 +1626,8 @@ pub async fn bind_uds(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::Actor;
+    use crate::daemon::AkortDaemon;
 
     struct TempDir(PathBuf);
 

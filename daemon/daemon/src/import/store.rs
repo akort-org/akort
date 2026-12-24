@@ -11,7 +11,7 @@ use crate::paging::ReadCut;
 use crate::storage::{log_bounds, with_coherent_snapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum State {
+pub(crate) enum State {
     Previewed,
     Staged,
     Committed,
@@ -66,7 +66,7 @@ impl State {
 /// The `preview` blob: manifest, items, staged duplicate policy, the previewed source identity, and every
 /// entity commit created at the revision it created it.
 #[derive(Clone, PartialEq, Message)]
-pub(super) struct ImportRecord {
+pub(crate) struct ImportRecord {
     #[prost(message, optional, tag = "1")]
     pub manifest: Option<v1::ImportManifest>,
     #[prost(message, repeated, tag = "2")]
@@ -87,7 +87,7 @@ pub(super) struct ImportRecord {
 }
 
 impl ImportRecord {
-    pub(super) fn revision(&self) -> u64 {
+    pub(crate) fn revision(&self) -> u64 {
         self.manifest
             .as_ref()
             .and_then(|m| m.r#ref.as_ref())
@@ -127,7 +127,7 @@ impl ImportRecord {
     }
 }
 
-pub(super) struct ImportRow {
+pub(crate) struct ImportRow {
     pub id: String,
     pub actor: String,
     pub kind: SourceKind,
@@ -197,7 +197,7 @@ fn query(
 }
 
 /// Another actor's import is indistinguishable from a missing one.
-pub(super) fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow, Rejection> {
+pub(crate) fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow, Rejection> {
     query(sql, "WHERE import_id = ?1 AND actor = ?2", [id, actor])
         .map_err(storage_failed)?
         .pop()
@@ -205,7 +205,7 @@ pub(super) fn load(sql: &Connection, id: &str, actor: &str) -> Result<ImportRow,
 }
 
 /// Exact kind (flavor included) and path of `actor`'s import; an undecodable row yields "" and fails closed.
-pub(super) fn source_of(
+pub(crate) fn source_of(
     sql: &Connection,
     id: &str,
     actor: &str,

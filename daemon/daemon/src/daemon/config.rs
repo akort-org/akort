@@ -8,6 +8,7 @@ use super::{
 use crate::clock::{Clock, SystemClock};
 pub use crate::identity::PeerTransport;
 use crate::{fixture, maintenance, mesh, mission, plan_engine};
+use std::time::Duration;
 
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
@@ -166,3 +167,6 @@ impl DaemonConfig {
         self
     }
 }
+
+/// Default `DaemonConfig.maintenance_interval`.
+pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(600);

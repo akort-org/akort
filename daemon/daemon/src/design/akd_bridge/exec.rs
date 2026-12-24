@@ -6,15 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use akort_proto::v1;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tonic::Status;
 
 use super::{AkortDesignBridgeConfig, PreviewScope};
-use crate::authz::ActorKind;
-use crate::daemon::{Actor, AkortDaemon};
+pub(crate) use crate::bound::design::register_preview_artifact_row;
 
 const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -35,7 +33,7 @@ pub(super) async fn blob_exists(state_dir: PathBuf, sha256: String) -> bool {
     .unwrap_or(false)
 }
 
-pub(super) fn scoped_artifact_id(scope: &PreviewScope, png_sha256: &str) -> String {
+pub(crate) fn scoped_artifact_id(scope: &PreviewScope, png_sha256: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"akd-prev-scope-v1\0");
     h.update(scope.mission_id.as_deref().unwrap_or("").as_bytes());
@@ -46,44 +44,7 @@ pub(super) fn scoped_artifact_id(scope: &PreviewScope, png_sha256: &str) -> Stri
     format!("akd-prev-{}-{png_prefix}", &scope_hex[..8])
 }
 
-pub(super) async fn register_preview_artifact_row(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    scope: &PreviewScope,
-    png_sha256: &str,
-    size_bytes: u64,
-) -> Result<String, Status> {
-    let id = scoped_artifact_id(scope, png_sha256);
-    let author_id = match (&actor.kind, scope.mission_id.as_deref()) {
-        (ActorKind::Agent { mission_id, .. }, _) => format!("mission:{mission_id}"),
-        (_, Some(mid)) if !mid.is_empty() => format!("mission:{mid}"),
-        _ => actor.principal.clone(),
-    };
-    let (row_id, digest, rev) = (
-        id.clone(),
-        format!("sha256:{png_sha256}"),
-        format!("akd-preview:{id}"),
-    );
-    daemon
-        .host(move |tx| {
-            if tx.get::<v1::Artifact>(&row_id).is_none() {
-                tx.put(v1::Artifact {
-                    r#ref: Some(tx.make_ref("artifacts", &row_id, 1)),
-                    source_revision: rev,
-                    digest,
-                    media_type: "image/png".to_owned(),
-                    size_bytes,
-                    author_id,
-                });
-            }
-            Ok(())
-        })
-        .await?
-        .map_err(crate::error::issue_status)?;
-    Ok(id)
-}
-
-pub(super) struct PrivateTempDir(PathBuf);
+pub(crate) struct PrivateTempDir(PathBuf);
 
 impl PrivateTempDir {
     pub(super) fn new(label: &str) -> Result<Self, Status> {

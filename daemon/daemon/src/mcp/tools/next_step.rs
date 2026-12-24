@@ -687,6 +687,16 @@ pub(crate) fn with_invariant_docs(step: NextStep, hints: &[DocHint]) -> NextStep
     }
 }
 
+/// Seam for the `next_step` lane: compute the deterministic rail attached to every `akort.*` response.
+pub async fn compute_next_step(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    tool: McpTool,
+    outcome: Result<&serde_json::Value, &McpError>,
+) -> Result<NextStep, McpError> {
+    crate::mcp::tools::next_step::next_step_for(daemon, actor, Some(tool), outcome).await
+}
+
 #[cfg(test)]
 mod tests {
     mod pipelining;

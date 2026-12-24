@@ -14,13 +14,13 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 use crate::file_lock::HeldFileLock;
 use crate::storage::{self, DATABASE_FILE};
 use crate::updater::control::{self, DaemonActivationOutcome};
 use crate::updater::stage::{fsync_dir, read_file_bounded_nofollow_sync};
 
+pub use crate::bound::update_status::begin_daemon_activation;
 pub use crate::storage::UpdateResumeEntry as ResumeHandoffEntry;
 
 /// Durable activation state; its presence without a live holder means an interrupted update.
@@ -658,12 +658,12 @@ pub async fn spawn_candidate_preflight(
 
 type HookRegistry = Mutex<HashMap<PathBuf, Arc<dyn ActivationRuntimeHooks>>>;
 
-fn hook_registry() -> &'static HookRegistry {
+pub(crate) fn hook_registry() -> &'static HookRegistry {
     static REGISTRY: OnceLock<HookRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn registry_key(state_dir: &Path) -> PathBuf {
+pub(crate) fn registry_key(state_dir: &Path) -> PathBuf {
     std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf())
 }
 
@@ -686,26 +686,6 @@ pub fn install_activation_runtime(
     let key = registry_key(state_dir);
     hook_registry().lock().insert(key.clone(), hooks);
     ActivationRuntimeGuard { key }
-}
-
-/// Runs a committed activation with the hooks installed for the daemon's state directory.
-pub async fn begin_daemon_activation(
-    daemon: &AkortDaemon,
-    plan: ActivationPlan,
-) -> Result<(), DaemonError> {
-    if registry_key(daemon.state_dir()) != registry_key(&plan.state_dir) {
-        return Err(DaemonError::Invalid(
-            "activation plan names another state directory".into(),
-        ));
-    }
-    let hooks = hook_registry()
-        .lock()
-        .get(&registry_key(&plan.state_dir))
-        .cloned()
-        .ok_or_else(|| {
-            DaemonError::Unsupported("no daemon activation runtime is installed".into())
-        })?;
-    run_activation(&plan, hooks.as_ref()).await
 }
 
 enum StepError {

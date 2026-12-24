@@ -45,12 +45,12 @@ pub(crate) fn admit_named_login(tx: &Tx, provider: &str, name: &str) -> Result<(
     Ok(())
 }
 
-pub(super) fn sign_in_running(account_id: &str) -> Rejection {
+pub(crate) fn sign_in_running(account_id: &str) -> Rejection {
     gate_blocked(source_ref(account_id), 1)
 }
 
 /// Whether a login that is still running owns `account_id`. `state_dir` is canonical.
-pub(super) fn login_pending(state_dir: &Path, account_id: &str) -> bool {
+pub(crate) fn login_pending(state_dir: &Path, account_id: &str) -> bool {
     let logins = local_logins().0.lock();
     logins.statuses.iter().any(|((dir, _), status)| {
         dir == state_dir
@@ -81,14 +81,14 @@ fn ensure_id_free(tx: &Tx, account_id: &str) -> Result<(), Rejection> {
 }
 
 /// The account a login adds, and the daemon that will add it.
-pub(super) struct NamedLogin {
+pub(crate) struct NamedLogin {
     account: NamedAccount,
     daemon: Weak<AkortDaemon>,
 }
 
 impl NamedLogin {
     /// `None` runs no login at all, never an unnamed one.
-    pub(super) fn new(daemon: &AkortDaemon, provider: &str, name: &str) -> Option<Self> {
+    pub(crate) fn new(daemon: &AkortDaemon, provider: &str, name: &str) -> Option<Self> {
         let account = named_account(provider, name)
             .inspect_err(|reason| tracing::warn!(%reason, "named sign-in not started"))
             .ok()?;
@@ -99,16 +99,16 @@ impl NamedLogin {
         Some(Self { account, daemon })
     }
 
-    pub(super) fn account_id(&self) -> &str {
+    pub(crate) fn account_id(&self) -> &str {
         &self.account.account_id
     }
 
-    pub(super) fn daemon(&self) -> Weak<AkortDaemon> {
+    pub(crate) fn daemon(&self) -> Weak<AkortDaemon> {
         self.daemon.clone()
     }
 
     /// Blocking: checks the id again, as a replayed request can outlive the account it added, then makes the home.
-    pub(super) fn prepare_home(
+    pub(crate) fn prepare_home(
         &self,
         pool: AccountPool,
         database: &Path,
@@ -150,7 +150,7 @@ impl NamedLogin {
 }
 
 /// The home of a running named login. Dropping it before the account was added removes a home this login created.
-pub(super) struct NamedHome {
+pub(crate) struct NamedHome {
     pool: Arc<AccountPool>,
     account: NamedAccount,
     daemon: Weak<AkortDaemon>,
@@ -160,12 +160,12 @@ pub(super) struct NamedHome {
 }
 
 impl NamedHome {
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.home
     }
 
     /// Adds the account once its login succeeded; on any other end the home is gone before the outcome shows.
-    pub(super) async fn settle(
+    pub(crate) async fn settle(
         mut self,
         outcome: LocalLoginOutcome,
         receipt: LoginReceipt,

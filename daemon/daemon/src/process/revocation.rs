@@ -12,25 +12,26 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
-use tonic::Status;
 
-use super::cgroup::{self, KIND_LEASE_SCOPE, Removal, ScopeFence, ScopeFs, Undelegated};
+use super::cgroup::{self, Removal, ScopeFence, ScopeFs};
 use super::{
-    Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_processes,
-    is_revoking, ownership_revision,
+    ProcessHost, SignalOutcome, drop_lease, fenced_lease, holder_processes, is_revoking,
+    ownership_revision,
 };
-use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
 pub use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION, is_process_effect_kind};
+pub use crate::process_effects::{
+    drain_effects, drain_process_effects, spawn_process_effects_worker, spawn_revocation_worker,
+    spawn_scoped_effects_worker,
+};
 use crate::state::{DaemonState, LeaseScopeState, ref_id};
 use crate::storage::{Tx, blob_payload};
 
 /// Tags an Owner confirm of a fence rearmed beside unreadable rows, on its receipt and its ledger outcome.
 pub const DEGRADED_UNREADABLE_ROSTER: &str = "degraded:unreadable_roster";
 
-const RETRY_BASE: Duration = Duration::from_millis(250);
-const RETRY_CAP: Duration = Duration::from_secs(30);
+pub(crate) const RETRY_BASE: Duration = Duration::from_millis(250);
+pub(crate) const RETRY_CAP: Duration = Duration::from_secs(30);
 /// New identities one roster may take; a fence that could not bind one stays unproven.
 pub const MAX_ROSTER: usize = 1024;
 
@@ -111,7 +112,7 @@ impl Roster {
         true
     }
 
-    fn bind_registered(&mut self, processes: &[v1::OwnedProcess]) -> bool {
+    pub(crate) fn bind_registered(&mut self, processes: &[v1::OwnedProcess]) -> bool {
         let mut bound = true;
         for process in processes {
             bound &= self.bind(Identity::registered(process));
@@ -205,7 +206,7 @@ impl Fence {
         }
     }
 
-    fn is_lease(&self) -> bool {
+    pub(crate) fn is_lease(&self) -> bool {
         self.kind == Kind::Revocation
     }
 
@@ -416,79 +417,6 @@ impl ProcessSignaler for PidfdKill {
     }
 }
 
-/// Starts the process-effects worker; it exits on daemon shutdown.
-pub fn spawn_revocation_worker(daemon: Arc<AkortDaemon>) -> tokio::task::JoinHandle<()> {
-    spawn_process_effects_worker(daemon, Arc::new(ProcfsHost), Arc::new(PidfdKill))
-}
-
-/// `spawn_revocation_worker` over an injected process host and signaler, without a delegated cgroup subtree.
-pub fn spawn_process_effects_worker(
-    daemon: Arc<AkortDaemon>,
-    host: Arc<dyn ProcessHost>,
-    signaler: Arc<dyn ProcessSignaler>,
-) -> tokio::task::JoinHandle<()> {
-    spawn_scoped_effects_worker(daemon, host, signaler, Arc::new(Undelegated))
-}
-
-/// The process-effects worker over an injected host, signaler and delegated scope subtree.
-pub fn spawn_scoped_effects_worker(
-    daemon: Arc<AkortDaemon>,
-    host: Arc<dyn ProcessHost>,
-    signaler: Arc<dyn ProcessSignaler>,
-    scopes: Arc<dyn ScopeFs>,
-) -> tokio::task::JoinHandle<()> {
-    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
-    tokio::spawn(async move {
-        let notify = daemon.process_effects_notify().clone();
-        let mut include_retries = true;
-        let mut delay: Option<Duration> = None;
-        // Absolute: a notification-driven pass never pushes a due retry back.
-        let mut retry_at: Option<Instant> = None;
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let effects = Effects {
-                host: host.as_ref(),
-                signaler: signaler.as_ref(),
-                scopes: &scopes,
-            };
-            let drained = drain_effects(&daemon, effects, include_retries).await;
-            let retry = match drained {
-                Ok(report) => report.retries_pending > 0,
-                Err(status) => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                    tracing::warn!(%status, "process-effects drain failed; retrying");
-                    true
-                }
-            };
-            if include_retries || retry_at.is_none() {
-                delay = retry.then(|| delay.map_or(RETRY_BASE, |delay| (delay * 2).min(RETRY_CAP)));
-                retry_at = delay.map(|delay| Instant::now() + delay);
-            }
-            include_retries = false;
-            let deadline = retry_at.unwrap_or_else(Instant::now);
-            if retry_at.is_none() && !notified.as_mut().enable() {
-                host.worker_idle();
-            }
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                _ = tokio::time::sleep_until(deadline), if retry_at.is_some() => {
-                    include_retries = true;
-                    retry_at = None;
-                }
-                _ = &mut notified => {}
-            }
-        }
-    })
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DrainReport {
     pub processed: usize,
@@ -496,11 +424,11 @@ pub struct DrainReport {
     pub retries_pending: usize,
 }
 
-struct PendingEffect {
-    key: String,
-    kind: String,
-    target_id: String,
-    payload: Option<Vec<u8>>,
+pub(crate) struct PendingEffect {
+    pub(crate) key: String,
+    pub(crate) kind: String,
+    pub(crate) target_id: String,
+    pub(crate) payload: Option<Vec<u8>>,
 }
 
 /// The host seams one drain pass acts through.
@@ -511,115 +439,9 @@ pub struct Effects<'a> {
     pub scopes: &'a Arc<dyn ScopeFs>,
 }
 
-/// One pass over pending process effects without a delegated subtree; `include_retries` also runs retry attempts.
-pub async fn drain_process_effects(
-    daemon: &AkortDaemon,
-    host: &dyn ProcessHost,
-    signaler: &dyn ProcessSignaler,
-    include_retries: bool,
-) -> Result<DrainReport, Status> {
-    let effects = Effects {
-        host,
-        signaler,
-        scopes: &(Arc::new(Undelegated) as Arc<dyn ScopeFs>),
-    };
-    drain_effects(daemon, effects, include_retries).await
-}
-
-/// One pass over pending process effects; `include_retries` also runs retry attempts.
-pub async fn drain_effects(
-    daemon: &AkortDaemon,
-    effects: Effects<'_>,
-    include_retries: bool,
-) -> Result<DrainReport, Status> {
-    let pending = daemon
-        .query_ledger(|sql| {
-            let mut stmt = sql.prepare(
-                "SELECT intent_key, kind, target_id, payload FROM outbox
-                 WHERE kind IN (?1, ?2, ?3) AND state IN ('pending', 'claimed')
-                 ORDER BY created_cursor, intent_key",
-            )?;
-            let rows = stmt
-                .query_map(
-                    params![KIND_LEASE_REVOCATION, KIND_KILL_PROCESS, KIND_LEASE_SCOPE],
-                    |row| {
-                        Ok(PendingEffect {
-                            key: row.get(0)?,
-                            kind: row.get(1)?,
-                            target_id: row.get(2)?,
-                            payload: blob_payload(row, 3)?,
-                        })
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .await?;
-    let env = daemon.environment_id().to_owned();
-    let mut report = DrainReport::default();
-    for effect in pending {
-        if effect.kind == KIND_LEASE_SCOPE {
-            make_scope(daemon, effects.scopes, &effect.key, &effect.target_id).await?;
-            report.processed += 1;
-            continue;
-        }
-        let target_kind = if effect.kind == KIND_KILL_PROCESS {
-            "processes"
-        } else {
-            "leases"
-        };
-        let (kind, key, target) = (&effect.kind, &effect.key, &effect.target_id);
-        let listed =
-            (effect.payload.as_deref()).and_then(|body| decode(kind, key, target, &env, body));
-        if listed.is_some_and(|fence| fence.backoff) && !include_retries {
-            report.retries_pending += 1;
-            continue;
-        }
-        // Decoded from the payload read under the claim: the listing's copy may predate a rewrite.
-        let Some(payload) = claim_effect(daemon, key, target_kind, target).await? else {
-            continue;
-        };
-        let Some(fence) = payload.and_then(|body| decode(kind, key, target, &env, &body)) else {
-            let (key, target) = (key.clone(), target.clone());
-            host_tx(daemon, move |tx| {
-                settle_effect(tx, &key, target_kind, &target, "undecodable")
-            })
-            .await?;
-            continue;
-        };
-        let retry = run(daemon, effects, effect.key, fence, &env).await?;
-        report.processed += 1;
-        if retry {
-            report.retries_pending += 1;
-        }
-    }
-    Ok(report)
-}
-
-/// The post-commit `mkdir` of a granted scope, made inside its settling tx (see `cgroup::make_in_tx`).
-async fn make_scope(
-    daemon: &AkortDaemon,
-    scopes: &Arc<dyn ScopeFs>,
-    key: &str,
-    lease_id: &str,
-) -> Result<(), Status> {
-    let Some(payload) = claim_effect(daemon, key, "leases", lease_id).await? else {
-        return Ok(());
-    };
-    let scope_id = payload
-        .and_then(|body| String::from_utf8(body).ok())
-        .unwrap_or_default();
-    let (fs, key, lease) = (scopes.clone(), key.to_owned(), lease_id.to_owned());
-    host_tx(daemon, move |tx| {
-        let outcome = cgroup::make_in_tx(tx, fs.as_ref(), &lease, &scope_id);
-        settle_effect(tx, &key, "leases", &lease, outcome)
-    })
-    .await
-}
-
 /// Claims the intent and its `effect_ledger` row and returns its current payload (`Some(None)` when it is not a
 /// BLOB); `None` if it was settled meanwhile. A crashed claim is reclaimed.
-fn claim(
+pub(crate) fn claim(
     tx: &mut Tx,
     key: &str,
     target_kind: &str,
@@ -656,7 +478,7 @@ fn claim(
 }
 
 /// Settles the ledger row with its observation (the durable ack) and retires the outbox intent.
-fn settle_effect(
+pub(crate) fn settle_effect(
     tx: &mut Tx,
     key: &str,
     target_kind: &str,
@@ -696,7 +518,7 @@ fn set_state(tx: &mut Tx, key: &str, state: &str) -> Result<(), Rejection> {
 }
 
 /// Rewrites the claimed intent's payload with `fence`: the durable roster a reclaim resumes from.
-fn persist(tx: &mut Tx, key: &str, fence: &Fence) -> Result<(), Rejection> {
+pub(crate) fn persist(tx: &mut Tx, key: &str, fence: &Fence) -> Result<(), Rejection> {
     let body = serde_json::to_vec(fence).map_err(|_| issue(IssueCode::Unsupported))?;
     tx.sql
         .execute(
@@ -717,26 +539,6 @@ fn requeue(tx: &mut Tx, key: &str, mut fence: Fence, backoff: bool) -> Result<bo
     Ok(true)
 }
 
-async fn host_tx<R: Send + 'static>(
-    daemon: &AkortDaemon,
-    decide: impl FnOnce(&mut Tx) -> Result<R, Rejection> + Send + 'static,
-) -> Result<R, Status> {
-    daemon
-        .host(decide)
-        .await?
-        .map_err(|rejection| Status::internal(format!("{:?}", rejection.issue())))
-}
-
-async fn claim_effect(
-    daemon: &AkortDaemon,
-    key: &str,
-    target_kind: &'static str,
-    target_id: &str,
-) -> Result<Option<Option<Vec<u8>>>, Status> {
-    let (key, target) = (key.to_owned(), target_id.to_owned());
-    host_tx(daemon, move |tx| claim(tx, &key, target_kind, &target)).await
-}
-
 fn still_revoking(tx: &Tx, fence: &Fence) -> bool {
     revoking_at(tx.state(), fence)
 }
@@ -748,7 +550,10 @@ fn revoking_at(state: &DaemonState, fence: &Fence) -> bool {
 }
 
 /// The recorded parent of the fence's still-present scope, while the lease is REVOKING at this fence.
-fn removable_scope(state: &DaemonState, fence: &Fence) -> Option<crate::state::ScopeParent> {
+pub(crate) fn removable_scope(
+    state: &DaemonState,
+    fence: &Fence,
+) -> Option<crate::state::ScopeParent> {
     let pin = fence.scope.as_ref()?;
     let scope = state.internal.lease_scopes.get(&fence.lease_id)?;
     let live = scope.scope_id == pin.scope_id && scope.state == LeaseScopeState::Withdrawn;
@@ -758,7 +563,7 @@ fn removable_scope(state: &DaemonState, fence: &Fence) -> Option<crate::state::S
 }
 
 /// Settles `key` as superseded when its lease fence moved on; `true` if it did.
-fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejection> {
+pub(crate) fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejection> {
     if !fence.guarded() || still_revoking(tx, fence) {
         return Ok(false);
     }
@@ -767,96 +572,10 @@ fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejection> 
     Ok(true)
 }
 
-/// One attempt over a claimed intent: observe every local identity, best-effort kill the live ones, conclude.
-/// `true` when the intent is pending again for a retry.
-async fn run(
-    daemon: &AkortDaemon,
-    effects: Effects<'_>,
-    key: String,
-    mut fence: Fence,
-    env: &str,
-) -> Result<bool, Status> {
-    let (host, signaler) = (effects.host, effects.signaler);
-    let mut removal = None;
-    if let Some(parent) = daemon.read(|state| removable_scope(state, &fence)) {
-        let scope_id = fence
-            .scope
-            .as_ref()
-            .map(|pin| pin.scope_id.clone())
-            .unwrap_or_default();
-        removal = Some(effects.scopes.remove(&parent, &scope_id).await);
-    }
-    let mut revision = 0;
-    if fence.is_lease() {
-        let holder = fence.holder_id.clone();
-        let (current, observed_revision) = daemon.read(|state| {
-            (
-                holder_processes(state, &holder),
-                ownership_revision(state, &holder),
-            )
-        });
-        fence.overflow |= !fence.roster.bind_registered(&current);
-        revision = observed_revision;
-    }
-    let attempt = fence.attempt;
-    let stamp = Observed {
-        ownership_revision: revision,
-        fence: fence.fence,
-        attempt,
-    };
-    // Per identity, what this attempt did; a direct kill retires with it.
-    let mut outcomes = Vec::with_capacity(fence.roster.0.len());
-    let mut alive = Vec::new();
-    for (index, member) in fence.roster.0.iter_mut().enumerate() {
-        let id = &member.identity;
-        if id.environment_id != env {
-            outcomes.push("unknown");
-            continue;
-        }
-        let (phase, outcome) = match host.inspect(id.pid, &id.start_identity) {
-            Liveness::Alive => {
-                alive.push((index, id.pid, id.start_identity.clone()));
-                (Phase::Alive(attempt), "failed")
-            }
-            Liveness::Exited | Liveness::Reused => (Phase::Exited(attempt), "not_running"),
-            Liveness::Unknown => (Phase::Unknown(attempt), "unknown"),
-        };
-        member.phase = phase;
-        member.observed = Some(stamp.clone());
-        outcomes.push(outcome);
-    }
-    if !alive.is_empty() {
-        let (ahead, ahead_key) = (fence.clone(), key.clone());
-        let proceed = host_tx(daemon, move |tx| {
-            if superseded(tx, &ahead_key, &ahead)? {
-                return Ok(false);
-            }
-            persist(tx, &ahead_key, &ahead)?;
-            Ok(true)
-        })
-        .await?;
-        if !proceed {
-            return Ok(false);
-        }
-        for (index, pid, start) in &alive {
-            outcomes[*index] = match signaler.kill(*pid, start) {
-                SignalOutcome::Signaled => "signalled",
-                SignalOutcome::NotRunning => "not_running",
-                SignalOutcome::Failed(_) => "failed",
-            };
-        }
-    }
-    let (env, outcome) = (env.to_owned(), outcomes.join(","));
-    host_tx(daemon, move |tx| {
-        conclude(tx, &key, fence, revision, &env, &outcome, removal)
-    })
-    .await
-}
-
 /// Records the attempt. A direct kill retires after this one attempt with `kill_outcome`; a lease fence records a
 /// proven scope removal, retries while unproven, auto-releases when [`auto_releasable`], and otherwise parks for the
 /// Owner.
-fn conclude(
+pub(crate) fn conclude(
     tx: &mut Tx,
     key: &str,
     mut fence: Fence,

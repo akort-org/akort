@@ -16,8 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::OwnedMutexGuard;
 
 use super::cliproxy::{
-    AuthFile, AuthFileSnapshot, CliProxyEndpoint, CliProxyError, CliProxyLimits, ProxyReader,
-    VaultProxyReader, cache_dir_key,
+    AuthFile, AuthFileSnapshot, CliProxyEndpoint, CliProxyError, ProxyReader, cache_dir_key,
 };
 use crate::clock::ts;
 use crate::containment::{DirChainError, DirChainMode, walk_private_dir_chain};
@@ -35,17 +34,22 @@ use crate::v1;
 
 #[cfg(target_os = "linux")]
 mod browser_launcher;
-mod identity;
-mod login_process;
-mod login_receipt;
-mod named_login;
+pub(crate) mod identity;
+pub(crate) mod login_process;
+pub(crate) mod login_receipt;
+pub(crate) mod named_login;
+pub(crate) use crate::bound::accounts::{
+    add_account_source, admit_add_account_source, admit_remove_account_source,
+    admit_update_account_source, local_login_settled, update_account_source, writer_read,
+};
+pub use crate::cliproxy_refresh::{
+    record_cliproxy_snapshot, record_quota_windows, recover_moves_async, recover_moves_with_reader,
+    refresh_cliproxy_telemetry, spawn_cliproxy_refresh_loop,
+};
 #[cfg(any(windows, test))]
 pub(crate) use crate::fsutil::is_unique_file_id;
-use login_process::{LoginEnv, login_env, make_login_dirs, spawn_login};
 pub(crate) use login_receipt::LOGIN_SESSION_KIND;
-use login_receipt::{LoginEnd, LoginReceipt};
 pub(crate) use named_login::admit_named_login;
-use named_login::{NamedHome, NamedLogin, login_pending};
 
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";
@@ -309,14 +313,14 @@ pub fn home_env(provider: &str) -> Option<&'static str> {
 }
 
 /// CLIProxy reads the pool took itself for one operation, keyed by account_id, each begun at its `now_ms`.
-type ProxyReads = HashMap<String, Result<AuthFileSnapshot, &'static str>>;
+pub(crate) type ProxyReads = HashMap<String, Result<AuthFileSnapshot, &'static str>>;
 
 /// One CLIProxy row to read: `(account_id, base_url, secret_ref)`.
 type ProxyTarget = (String, String, String);
 
 /// F292: a Local home's `(st_dev, st_ino)` and the chain from the state dir down to it, as `account_sources` stores them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HomePin {
+pub(crate) struct HomePin {
     dev: i64,
     ino: i64,
     chain: Vec<(i64, i64)>,
@@ -601,7 +605,7 @@ fn file_identity(_path: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 /// `$HOME`, falling back to `%USERPROFILE%` on Windows.
-fn env_user_home() -> Option<PathBuf> {
+pub(crate) fn env_user_home() -> Option<PathBuf> {
     let home = std::env::var_os("HOME");
     #[cfg(windows)]
     let home = home.or_else(|| std::env::var_os("USERPROFILE"));
@@ -930,9 +934,9 @@ fn verify_launch_account_home(
 
 /// Owns the filesystem side of the pool (`$STATE_DIR/accounts`, the live homes it must never touch) and its CLIProxy reader.
 pub struct AccountPool {
-    state_dir: PathBuf,
+    pub(crate) state_dir: PathBuf,
     accounts_root: PathBuf,
-    owner_uid: u32,
+    pub(crate) owner_uid: u32,
     live_links: Vec<PathBuf>,
     live_homes: Vec<PathBuf>,
     pins: Mutex<HashMap<PathBuf, (u64, u64)>>,
@@ -949,7 +953,7 @@ impl AccountPool {
     }
 
     /// `new`, but with `create_root` false it neither creates nor tightens `$STATE_DIR/accounts` (F506 admission).
-    fn open(
+    pub(crate) fn open(
         state_dir: &Path,
         user_home: Option<&Path>,
         reader: Arc<dyn ProxyReader>,
@@ -1007,7 +1011,7 @@ impl AccountPool {
     }
 
     /// `prepare_local_home`, also saying whether this call created the leaf so a failed insert can remove it again.
-    fn create_local_home(
+    pub(crate) fn create_local_home(
         &self,
         provider: &str,
         account_id: &str,
@@ -1026,7 +1030,7 @@ impl AccountPool {
         checked
     }
 
-    fn remove_created_home(&self, home: &Path) {
+    pub(crate) fn remove_created_home(&self, home: &Path) {
         match std::fs::remove_dir(home) {
             Ok(()) => {
                 self.pins().remove(home);
@@ -1045,7 +1049,7 @@ impl AccountPool {
     }
 
     /// F506: a Local home that does not exist yet is checked lexically and up to its existing parent, never created.
-    fn check_new_local_home(&self, account: &NewAccount) -> Result<(), AccountError> {
+    pub(crate) fn check_new_local_home(&self, account: &NewAccount) -> Result<(), AccountError> {
         single_component("account_id", &account.account_id)?;
         single_component("provider", &account.provider)?;
         let home = self.local_home(&account.provider, &account.account_id);
@@ -1073,7 +1077,7 @@ impl AccountPool {
     }
 
     /// Whether `account` names its own expected Local home and that home does not exist yet.
-    fn wants_new_local_home(&self, account: &NewAccount) -> bool {
+    pub(crate) fn wants_new_local_home(&self, account: &NewAccount) -> bool {
         matches!(&account.binding, Binding::Local { home_path }
             if *home_path == self.local_home(&account.provider, &account.account_id)
                 && std::fs::symlink_metadata(home_path).is_err())
@@ -1105,7 +1109,7 @@ impl AccountPool {
     }
 
     /// Inserts a new row with its F292 pin; an enabled one first passes every activation check.
-    fn insert_checked(
+    pub(crate) fn insert_checked(
         &self,
         sql: &Connection,
         account: &NewAccount,
@@ -1265,7 +1269,7 @@ impl AccountPool {
     }
 
     /// The transactional half of `enable`, on CLIProxy reads already taken.
-    fn enable_with_reads(
+    pub(crate) fn enable_with_reads(
         &self,
         sql: &Connection,
         account_id: &str,
@@ -1445,7 +1449,7 @@ impl AccountPool {
 
     /// Settles one recovered move from `reads`: switch onto a target that alone is enabled and still valid, else roll back once
     /// it is quiesced; an inconclusive CLIProxy read keeps the move pending. `None` when another writer already finished it.
-    fn settle_recovered(
+    pub(crate) fn settle_recovered(
         &self,
         sql: &Connection,
         pending: &PendingRow,
@@ -1632,7 +1636,7 @@ impl AccountPool {
     }
 
     /// The network half of `read_proxies`, run outside any SQLite transaction.
-    async fn read_targets(
+    pub(crate) async fn read_targets(
         &self,
         targets: Vec<ProxyTarget>,
         now_ms: i64,
@@ -1703,7 +1707,7 @@ impl AccountPool {
     }
 
     /// Validates a binding; a Local one comes back canonical with the live pin of its home.
-    fn checked_binding(
+    pub(crate) fn checked_binding(
         &self,
         account: &NewAccount,
     ) -> Result<(Binding, Option<HomePin>), AccountError> {
@@ -1830,14 +1834,14 @@ pub struct FreshFailoverLaunch {
 
 /// A pending owner move as `rotation_attempts` records it.
 #[derive(Debug, Clone)]
-struct PendingRow {
-    attempt_id: String,
-    from: String,
+pub(crate) struct PendingRow {
+    pub(crate) attempt_id: String,
+    pub(crate) from: String,
     to: String,
     started_at_ms: i64,
 }
 
-fn pending_moves(sql: &Connection) -> Result<Vec<PendingRow>, AccountError> {
+pub(crate) fn pending_moves(sql: &Connection) -> Result<Vec<PendingRow>, AccountError> {
     let mut stmt = sql.prepare(
         "SELECT attempt_id, from_account_id, to_account_id, started_at_ms FROM rotation_attempts
          WHERE agent_id = ?1 AND outcome = 'pending' ORDER BY started_at_ms, attempt_id",
@@ -1865,7 +1869,7 @@ fn still_pending(sql: &Connection, attempt_id: &str) -> Result<bool, AccountErro
 }
 
 /// Every CLIProxy alias of one provider account, as rows to read upstream.
-fn proxy_targets(
+pub(crate) fn proxy_targets(
     sql: &Connection,
     provider: &str,
     provider_account_id: &str,
@@ -1919,7 +1923,7 @@ const COLUMNS: &str = "account_id, provider, provider_account_id, source_kind, p
 /// Mirrors the 0015 `account_sources.label` CHECK.
 const MAX_LABEL_BYTES: usize = 256;
 
-fn validate_label(label: &str) -> Result<(), AccountError> {
+pub(crate) fn validate_label(label: &str) -> Result<(), AccountError> {
     if label.len() > MAX_LABEL_BYTES || label.chars().any(char::is_control) {
         return Err(AccountError::Invalid {
             field: "label",
@@ -1946,7 +1950,7 @@ pub fn set_label(
     })
 }
 
-fn write_label(
+pub(crate) fn write_label(
     sql: &Connection,
     account_id: &str,
     label: &str,
@@ -2303,7 +2307,7 @@ fn ensure_can_activate(sql: &Connection, account: &AccountSource) -> Result<(), 
 }
 
 /// The SQLite half of inserting `account`, checked before any CLIProxy probe and again in the write transaction.
-fn ensure_insertable(
+pub(crate) fn ensure_insertable(
     sql: &Connection,
     account: &NewAccount,
     enabled: bool,
@@ -2452,11 +2456,11 @@ fn set_enabled(
     Ok(())
 }
 
-fn load(sql: &Connection, account_id: &str) -> Result<AccountSource, AccountError> {
+pub(crate) fn load(sql: &Connection, account_id: &str) -> Result<AccountSource, AccountError> {
     get(sql, account_id)?.ok_or_else(|| AccountError::NotFound(account_id.to_owned()))
 }
 
-fn as_source(account: &NewAccount, binding: &Binding) -> AccountSource {
+pub(crate) fn as_source(account: &NewAccount, binding: &Binding) -> AccountSource {
     AccountSource {
         account_id: account.account_id.clone(),
         provider: account.provider.clone(),
@@ -2634,111 +2638,15 @@ pub(crate) fn recover_moves_at_boot(_tx: &mut Tx) -> Result<usize, Rejection> {
     Ok(0)
 }
 
-/// Boot, before Mode 2, outbox workers and live refreshes: probes CLIProxy upstream, then settles each pending move.
-/// Returns how many now have exactly one validated owner; a move that failed stays pending and is only logged.
-pub async fn recover_moves_async(daemon: &crate::daemon::AkortDaemon) -> Result<usize, String> {
-    let settled = recover_moves_with_reader(daemon, daemon_reader(daemon)).await?;
-    let failed: Vec<_> = settled
-        .iter()
-        .filter_map(|(attempt_id, outcome)| Some((attempt_id, outcome.as_ref().err()?)))
-        .collect();
-    if !failed.is_empty() {
-        tracing::warn!(
-            ?failed,
-            "account source moves left pending after boot recovery"
-        );
-    }
-    Ok(settled
-        .iter()
-        .filter(|(_, outcome)| {
-            matches!(outcome, Ok(MoveOutcome::Switched | MoveOutcome::RolledBack))
-        })
-        .count())
-}
-
-/// `recover_moves_async` with an explicit CLIProxy reader: reads run outside the write transaction, each settlement inside `daemon.host`.
-/// Only a daemon-wide store or pool failure is an outer `Err`; one move's failure is its entry's `Err`, and recovery moves on.
-pub async fn recover_moves_with_reader(
-    daemon: &crate::daemon::AkortDaemon,
-    reader: Arc<dyn ProxyReader>,
-) -> Result<Vec<(String, Result<MoveOutcome, String>)>, String> {
-    let pending = read(daemon, pending_moves)
-        .await
-        .map_err(|error| error.to_string())?;
-    if pending.is_empty() {
-        return Ok(Vec::new());
-    }
-    let pool = Arc::new(
-        daemon_pool(daemon, reader, true)
-            .map_err(|error| format!("account pool unavailable: {error}"))?,
-    );
-    let mut settled = Vec::new();
-    for row in pending {
-        let attempt_id = row.attempt_id.clone();
-        match recover_one(daemon, &pool, row).await {
-            Ok(Some(outcome)) => settled.push((attempt_id, Ok(outcome))),
-            Ok(None) => {}
-            Err(RecoverError::Fatal(error)) => return Err(error),
-            Err(RecoverError::Move(error)) => {
-                tracing::warn!(%attempt_id, %error, "account source move recovery failed; it stays pending");
-                settled.push((attempt_id, Err(error)));
-            }
-        }
-    }
-    Ok(settled)
-}
-
-enum RecoverError {
+pub(crate) enum RecoverError {
     /// The store itself failed; recovery cannot go on.
     Fatal(String),
     /// This move alone could not be settled.
     Move(String),
 }
 
-async fn recover_one(
-    daemon: &crate::daemon::AkortDaemon,
-    pool: &Arc<AccountPool>,
-    row: PendingRow,
-) -> Result<Option<MoveOutcome>, RecoverError> {
-    let per_move = |error: AccountError| RecoverError::Move(error.to_string());
-    let from = row.from.clone();
-    let moved = read(daemon, move |sql| load(sql, &from))
-        .await
-        .map_err(per_move)?;
-    let _fence = match daemon.mesh().credentials() {
-        Some(store) => Some(
-            MoveFence::acquire(store.locks(), &moved.provider, &moved.provider_account_id).await,
-        ),
-        None => None,
-    };
-    let targets = read(daemon, move |sql| {
-        proxy_targets(sql, &moved.provider, &moved.provider_account_id)
-    })
-    .await
-    .map_err(per_move)?;
-    let reads = pool
-        .read_targets(
-            targets,
-            crate::internal::clock(daemon).now().timestamp_millis(),
-        )
-        .await
-        .map_err(per_move)?;
-    let pool = pool.clone();
-    daemon
-        .host(move |tx| {
-            let now_ms = tx.now.timestamp_millis();
-            Ok(pool
-                .settle_recovered(tx.sql, &row, &reads, now_ms)
-                .map_err(|error| error.to_string()))
-        })
-        .await
-        .map_err(|status| RecoverError::Fatal(status.to_string()))?
-        .map_err(|rejection| RecoverError::Fatal(format!("{:?}", rejection.issue())))?
-        .map_err(RecoverError::Move)
-}
-
 /// Stands in for CLIProxy when the host has no vault: every read fails, so nothing is ever proven enabled or quiesced upstream.
-struct NoVaultProxyReader;
+pub(crate) struct NoVaultProxyReader;
 
 impl ProxyReader for NoVaultProxyReader {
     fn auth_files<'a>(
@@ -2750,66 +2658,16 @@ impl ProxyReader for NoVaultProxyReader {
     }
 }
 
-fn daemon_reader(daemon: &crate::daemon::AkortDaemon) -> Arc<dyn ProxyReader> {
-    match daemon
-        .mesh()
-        .credentials()
-        .and_then(|store| store.vault().ok().cloned())
-    {
-        Some(vault) => Arc::new(VaultProxyReader::new(vault, CliProxyLimits::default())),
-        None => Arc::new(NoVaultProxyReader),
-    }
-}
-
-fn daemon_pool(
-    daemon: &crate::daemon::AkortDaemon,
-    reader: Arc<dyn ProxyReader>,
-    create_root: bool,
-) -> Result<AccountPool, AccountError> {
-    let user_home = env_user_home();
-    AccountPool::open(
-        daemon.state_dir(),
-        user_home.as_deref(),
-        reader,
-        create_root,
-    )
-}
-
-/// A read run on the single writer thread, so it starts only after every earlier command's commit (unlike `read`).
-async fn writer_read<R: Send + 'static>(
-    daemon: &crate::daemon::AkortDaemon,
-    body: impl FnOnce(&Connection) -> Result<R, AccountError> + Send + 'static,
-) -> Result<R, AccountError> {
-    let failed = |reason: String| AccountError::Daemon(DaemonError::Invalid(reason));
-    daemon
-        .host(move |tx| Ok(body(tx.sql)))
-        .await
-        .map_err(|status| failed(status.to_string()))?
-        .map_err(|rejection| failed(format!("{:?}", rejection.issue())))?
-}
-
-/// One read on the daemon's reader connection, keeping a `NotFound` distinguishable from other failures.
-async fn read<R: Send + 'static>(
-    daemon: &crate::daemon::AkortDaemon,
-    body: impl FnOnce(&Connection) -> Result<R, AccountError> + Send + 'static,
-) -> Result<R, AccountError> {
-    let result = daemon
-        .store
-        .read_sql(move |sql| Ok(body(sql).map_err(|error| error.to_string())))
-        .await?;
-    result.map_err(|reason| AccountError::Daemon(DaemonError::Invalid(reason)))
-}
-
 /// What a command's async admission proved, handed to its transactional half.
-pub(crate) struct AdmittedAccountOp(Result<Admitted, Rejection>);
+pub(crate) struct AdmittedAccountOp(pub(crate) Result<Admitted, Rejection>);
 
 /// Serializes add/update admission per `account_id` from its pre-probe checks through the writer's commit.
-fn account_admission_locks() -> &'static AccountLocks {
+pub(crate) fn account_admission_locks() -> &'static AccountLocks {
     static LOCKS: std::sync::OnceLock<AccountLocks> = std::sync::OnceLock::new();
     LOCKS.get_or_init(AccountLocks::new)
 }
 
-enum Admitted {
+pub(crate) enum Admitted {
     Add {
         pool: AccountPool,
         account: NewAccount,
@@ -2831,232 +2689,9 @@ enum Admitted {
 }
 
 impl AdmittedAccountOp {
-    fn admitted(self) -> Result<Admitted, Rejection> {
+    pub(crate) fn admitted(self) -> Result<Admitted, Rejection> {
         self.0
     }
-}
-
-pub(crate) async fn admit_add_account_source(
-    daemon: &crate::daemon::AkortDaemon,
-    _actor: &crate::daemon::Actor,
-    request: &v1::AddAccountSourceRequest,
-) -> AdmittedAccountOp {
-    AdmittedAccountOp(admit_add(daemon, request).await.map_err(rejection))
-}
-
-async fn admit_add(
-    daemon: &crate::daemon::AkortDaemon,
-    request: &v1::AddAccountSourceRequest,
-) -> Result<Admitted, AccountError> {
-    let source = wire_source(request.source.as_ref())?;
-    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
-    let mut account = new_account_from_wire_with_pool(source, true, Some(&pool))?;
-    validate_label(&source.label)?;
-    let admission = account_admission_locks().lock(&account.account_id).await;
-    let import_path = request
-        .import_source_path
-        .as_deref()
-        .filter(|path| !path.is_empty());
-    // Staged first: the insert checks below need the identity the login itself proves.
-    let import = match import_path {
-        Some(path) => {
-            Some(identity::admit_import(daemon, &pool, &mut account, path, source.enabled).await?)
-        }
-        None => None,
-    };
-    let (checked, enabled) = (account.clone(), source.enabled);
-    writer_read(daemon, move |sql| ensure_insertable(sql, &checked, enabled)).await?;
-    if pool.wants_new_local_home(&account) {
-        pool.check_new_local_home(&account)?;
-    } else {
-        pool.checked_binding(&account)?;
-    }
-    let reads = match source.enabled {
-        true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
-        false => ProxyReads::new(),
-    };
-    Ok(Admitted::Add {
-        pool,
-        account,
-        label: source.label.clone(),
-        enabled: source.enabled,
-        reads,
-        import,
-        state_dir: daemon.state_dir().to_path_buf(),
-        _admission: admission,
-    })
-}
-
-pub(crate) fn add_account_source(
-    tx: &mut Tx,
-    _request: &v1::AddAccountSourceRequest,
-    admitted: AdmittedAccountOp,
-) -> Decision {
-    let Admitted::Add {
-        pool,
-        account,
-        label,
-        enabled,
-        reads,
-        import,
-        state_dir,
-        _admission,
-    } = admitted.admitted()?
-    else {
-        return Err(crate::error::invalid());
-    };
-    if login_pending(&pool.state_dir, &account.account_id) {
-        return Err(named_login::sign_in_running(&account.account_id));
-    }
-    if tx
-        .get::<v1::Account>(&account.account_id)
-        .is_some_and(|existing| existing.harness_key != harness_for_provider(&account.provider))
-    {
-        return Err(rejection(AccountError::Invalid {
-            field: "account_id",
-            reason: "account_id belongs to another harness".into(),
-        }));
-    }
-    let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
-    let mut created_home = None;
-    let mut written_files = Vec::new();
-    let row = atomic(sql, || {
-        if pool.wants_new_local_home(&account) {
-            ensure_insertable(sql, &account, enabled)?;
-            let (home, created) = pool.create_local_home(&account.provider, &account.account_id)?;
-            created_home = created.then_some(home);
-        }
-        pool.insert_checked(sql, &account, enabled, &reads, now_ms)?;
-        if !label.is_empty() {
-            write_label(sql, &account.account_id, &label, false, now_ms)?;
-        }
-        let row = load(sql, &account.account_id)?;
-        if let (Some(import), Binding::Local { home_path }) = (&import, &row.binding) {
-            super::local_import::write_staged_credentials(
-                &pool.state_dir,
-                home_path,
-                pool.owner_uid,
-                &import.credentials,
-                &mut written_files,
-            )?;
-        }
-        Ok(row)
-    });
-    if row.is_err() {
-        super::local_import::cleanup_written_files(&written_files);
-        if let Some(home) = &created_home {
-            pool.remove_created_home(home);
-        }
-    }
-    let row = row.map_err(rejection)?;
-    if !written_files.is_empty() || created_home.is_some() {
-        tx.on_rollback(move || {
-            super::local_import::cleanup_written_files(&written_files);
-            if let Some(home) = &created_home {
-                pool.remove_created_home(home);
-            }
-        });
-    }
-    sync_routable_account_in_tx(tx, &row);
-    record_admission_reads(tx, &state_dir, &reads);
-    Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
-}
-
-pub(crate) async fn admit_update_account_source(
-    daemon: &crate::daemon::AkortDaemon,
-    _actor: &crate::daemon::Actor,
-    request: &v1::UpdateAccountSourceRequest,
-) -> AdmittedAccountOp {
-    AdmittedAccountOp(admit_update(daemon, request).await.map_err(rejection))
-}
-
-async fn admit_update(
-    daemon: &crate::daemon::AkortDaemon,
-    request: &v1::UpdateAccountSourceRequest,
-) -> Result<Admitted, AccountError> {
-    let source = wire_source(request.source.as_ref())?;
-    let wanted = new_account_from_wire(source, false)?;
-    validate_label(&source.label)?;
-    let admission = account_admission_locks().lock(&wanted.account_id).await;
-    let account_id = wanted.account_id.clone();
-    let current = writer_read(daemon, move |sql| get(sql, &account_id))
-        .await?
-        .ok_or_else(|| AccountError::NotFound(wanted.account_id.clone()))?;
-    let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
-    let reads = match source.enabled && !current.enabled {
-        true => admission_reads(daemon, &pool, &current).await?,
-        false => ProxyReads::new(),
-    };
-    Ok(Admitted::Update {
-        pool,
-        reads,
-        state_dir: daemon.state_dir().to_path_buf(),
-        _admission: admission,
-    })
-}
-
-pub(crate) fn update_account_source(
-    tx: &mut Tx,
-    request: &v1::UpdateAccountSourceRequest,
-    admitted: AdmittedAccountOp,
-) -> Decision {
-    let Admitted::Update {
-        pool,
-        reads,
-        state_dir,
-        _admission,
-    } = admitted.admitted()?
-    else {
-        return Err(crate::error::invalid());
-    };
-    let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
-    let row = atomic(sql, || {
-        let source = wire_source(request.source.as_ref())?;
-        let wanted = new_account_from_wire(source, false)?;
-        let current = load(sql, &wanted.account_id)?;
-        if source.generation != current.generation {
-            return Err(AccountError::MoveTokenMismatch("stale account generation"));
-        }
-        if wanted.provider != current.provider {
-            return Err(AccountError::Invalid {
-                field: "harness_key",
-                reason: "an account source keeps its provider".into(),
-            });
-        }
-        if wanted.provider_account_id != current.provider_account_id {
-            return Err(AccountError::Invalid {
-                field: "upstream_identity",
-                reason: "an account source keeps its upstream identity".into(),
-            });
-        }
-        pool.update(sql, &wanted.account_id, wanted.binding.clone(), now_ms)?;
-        if wanted.priority != current.priority {
-            set_priority(sql, &wanted.account_id, wanted.priority, now_ms)?;
-        }
-        let row = match (current.enabled, source.enabled) {
-            (false, true) => pool.enable_with_reads(sql, &wanted.account_id, &reads, now_ms)?,
-            (true, false) => disable(sql, &wanted.account_id, now_ms)?,
-            _ => load(sql, &wanted.account_id)?,
-        };
-        if source.label == row.label {
-            return Ok(row);
-        }
-        let bump = row.generation == current.generation;
-        write_label(sql, &wanted.account_id, &source.label, bump, now_ms)?;
-        load(sql, &wanted.account_id)
-    })
-    .map_err(rejection)?;
-    sync_routable_account_in_tx(tx, &row);
-    record_admission_reads(tx, &state_dir, &reads);
-    Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
-}
-
-pub(crate) async fn admit_remove_account_source(
-    _daemon: &crate::daemon::AkortDaemon,
-    _actor: &crate::daemon::Actor,
-    _request: &v1::RemoveAccountSourceRequest,
-) -> AdmittedAccountOp {
-    AdmittedAccountOp(Ok(Admitted::Remove))
 }
 
 /// Removing a source disables it; `account_sources_never_deleted` keeps the row for history.
@@ -3281,7 +2916,7 @@ fn to_wire(account: &AccountSource) -> v1::AccountSource {
     }
 }
 
-fn source_ref(account: &AccountSource) -> v1::Ref {
+pub(crate) fn source_ref(account: &AccountSource) -> v1::Ref {
     v1::Ref {
         kind: "account_sources".into(),
         id: account.account_id.clone(),
@@ -3290,7 +2925,9 @@ fn source_ref(account: &AccountSource) -> v1::Ref {
     }
 }
 
-fn wire_source(source: Option<&v1::AccountSource>) -> Result<&v1::AccountSource, AccountError> {
+pub(crate) fn wire_source(
+    source: Option<&v1::AccountSource>,
+) -> Result<&v1::AccountSource, AccountError> {
     source.ok_or(AccountError::Invalid {
         field: "source",
         reason: "missing".into(),
@@ -3298,14 +2935,14 @@ fn wire_source(source: Option<&v1::AccountSource>) -> Result<&v1::AccountSource,
 }
 
 /// A wire source as a pool account; with `mint_id`, an empty `ref.id` gets a fresh UUIDv7.
-fn new_account_from_wire(
+pub(crate) fn new_account_from_wire(
     source: &v1::AccountSource,
     mint_id: bool,
 ) -> Result<NewAccount, AccountError> {
     new_account_from_wire_with_pool(source, mint_id, None)
 }
 
-fn new_account_from_wire_with_pool(
+pub(crate) fn new_account_from_wire_with_pool(
     source: &v1::AccountSource,
     mint_id: bool,
     pool: Option<&AccountPool>,
@@ -3365,44 +3002,7 @@ fn new_account_from_wire_with_pool(
     })
 }
 
-/// Admission's CLIProxy reads for `account`'s provider account, its own row included even before it exists.
-/// Runs under the account's admission lock and reads on the writer thread, so it sees every earlier admitted command's commit
-/// and an uncommitted binding is probed only for an `account_id` no row holds otherwise.
-async fn admission_reads(
-    daemon: &crate::daemon::AkortDaemon,
-    pool: &AccountPool,
-    account: &AccountSource,
-) -> Result<ProxyReads, AccountError> {
-    let checked = account.clone();
-    let (mut targets, stored) = writer_read(daemon, move |sql| {
-        let targets = proxy_targets(sql, &checked.provider, &checked.provider_account_id)?;
-        Ok((targets, get(sql, &checked.account_id)?))
-    })
-    .await?;
-    if let Binding::Cliproxy {
-        base_url,
-        secret_ref,
-    } = &account.binding
-        && !targets.iter().any(|(id, ..)| *id == account.account_id)
-    {
-        if stored.is_some_and(|row| {
-            row.provider != account.provider
-                || row.provider_account_id != account.provider_account_id
-                || row.binding != account.binding
-        }) {
-            return Err(AccountError::Duplicate(account.account_id.clone()));
-        }
-        targets.push((
-            account.account_id.clone(),
-            base_url.clone(),
-            secret_ref.clone(),
-        ));
-    }
-    pool.read_targets(targets, daemon.clock.now().timestamp_millis())
-        .await
-}
-
-fn rejection(error: AccountError) -> Rejection {
+pub(crate) fn rejection(error: AccountError) -> Rejection {
     use crate::error::{invalid, issue, not_found};
     use v1::IssueCode;
     tracing::debug!(%error, "account source command refused");
@@ -3439,7 +3039,7 @@ fn rejection(error: AccountError) -> Rejection {
 }
 
 /// Nests in the caller's transaction (or opens one), so a rejection rolls back every write it made.
-fn atomic<T>(
+pub(crate) fn atomic<T>(
     sql: &Connection,
     body: impl FnOnce() -> Result<T, AccountError>,
 ) -> Result<T, AccountError> {
@@ -3618,27 +3218,6 @@ pub fn record_quota_windows_in_tx(tx: &mut Tx, account_key: &str, windows: &[Quo
     tx.put(account);
 }
 
-/// Records quota telemetry on the writer, so a later `daemon.host` call observes it committed.
-pub async fn record_quota_windows(
-    daemon: &crate::daemon::AkortDaemon,
-    account_key: &str,
-    windows: Vec<QuotaWindowSample>,
-) {
-    if windows.is_empty() {
-        return;
-    }
-    let key = account_key.to_owned();
-    if let Err(status) = daemon
-        .host(move |tx| {
-            record_quota_windows_in_tx(tx, &key, &windows);
-            Ok(())
-        })
-        .await
-    {
-        tracing::debug!(%status, "quota window telemetry was not recorded");
-    }
-}
-
 /// Caches a CLIProxy auth-files snapshot for cooldown routing and records the quota windows of every source it names.
 pub fn record_cliproxy_snapshot_in_tx(tx: &mut Tx, state_dir: &Path, snapshot: &AuthFileSnapshot) {
     super::cliproxy::snapshot_cache().record(state_dir, snapshot.clone());
@@ -3659,84 +3238,8 @@ pub fn record_cliproxy_snapshot_in_tx(tx: &mut Tx, state_dir: &Path, snapshot: &
     }
 }
 
-/// Every successful CLIProxy read an admission took, recorded with its commit.
-fn record_admission_reads(tx: &mut Tx, state_dir: &Path, reads: &ProxyReads) {
-    for snapshot in reads.values().filter_map(|read| read.as_ref().ok()) {
-        record_cliproxy_snapshot_in_tx(tx, state_dir, snapshot);
-    }
-}
-
-/// [`record_cliproxy_snapshot_in_tx`] for a snapshot fetched outside the writer.
-pub async fn record_cliproxy_snapshot(
-    daemon: &crate::daemon::AkortDaemon,
-    snapshot: AuthFileSnapshot,
-) {
-    let state_dir = daemon.state_dir().to_path_buf();
-    if let Err(status) = daemon
-        .host(move |tx| {
-            record_cliproxy_snapshot_in_tx(tx, &state_dir, &snapshot);
-            Ok(())
-        })
-        .await
-    {
-        tracing::debug!(%status, "CLIProxy snapshot was not recorded");
-    }
-}
-
-/// Reads every enabled CLIProxy endpoint once and records each snapshot; returns how many were applied.
-pub async fn refresh_cliproxy_telemetry(
-    daemon: &crate::daemon::AkortDaemon,
-    reader: Option<Arc<dyn ProxyReader>>,
-) -> Result<usize, AccountError> {
-    let targets = read(daemon, enabled_cliproxy_targets).await?;
-    if targets.is_empty() {
-        return Ok(0);
-    }
-    let reader = reader.unwrap_or_else(|| daemon_reader(daemon));
-    let pool = daemon_pool(daemon, reader, false)?;
-    let reads = pool
-        .read_targets(
-            targets,
-            crate::internal::clock(daemon).now().timestamp_millis(),
-        )
-        .await?;
-    let snapshots: Vec<_> = reads.into_values().filter_map(Result::ok).collect();
-    let applied = snapshots.len();
-    let state_dir = daemon.state_dir().to_path_buf();
-    let failed = |reason: String| AccountError::Daemon(DaemonError::Invalid(reason));
-    daemon
-        .host(move |tx| {
-            for snapshot in &snapshots {
-                record_cliproxy_snapshot_in_tx(tx, &state_dir, snapshot);
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|status| failed(status.to_string()))?
-        .map_err(|rejection| failed(format!("{:?}", rejection.issue())))?;
-    Ok(applied)
-}
-
-/// Periodically refreshes enabled CLIProxy origins into the cooldown cache and `QuotaWindow` rows.
-pub fn spawn_cliproxy_refresh_loop(
-    daemon: Arc<crate::daemon::AkortDaemon>,
-    reader: Option<Arc<dyn ProxyReader>>,
-    interval: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            if let Err(error) = refresh_cliproxy_telemetry(&daemon, reader.clone()).await {
-                tracing::debug!(%error, "CLIProxy telemetry refresh failed");
-            }
-        }
-    })
-}
-
 /// One read target per distinct enabled `(base_url, secret_ref)`.
-fn enabled_cliproxy_targets(sql: &Connection) -> Result<Vec<ProxyTarget>, AccountError> {
+pub(crate) fn enabled_cliproxy_targets(sql: &Connection) -> Result<Vec<ProxyTarget>, AccountError> {
     let mut stmt = sql.prepare(&format!(
         "SELECT {COLUMNS} FROM account_sources
          WHERE source_kind = 'cliproxy' AND enabled = 1 ORDER BY provider, priority, account_id"
@@ -3922,9 +3425,9 @@ const MAX_LOCAL_LOGIN_ENTRIES: usize = 256;
 type LoginKey = (PathBuf, String);
 
 #[derive(Default)]
-struct LocalLogins {
+pub(crate) struct LocalLogins {
     configs: HashMap<PathBuf, LocalLoginConfig>,
-    statuses: HashMap<LoginKey, LocalLoginStatus>,
+    pub(crate) statuses: HashMap<LoginKey, LocalLoginStatus>,
     order: VecDeque<LoginKey>,
 }
 
@@ -3953,7 +3456,7 @@ impl LocalLogins {
     }
 }
 
-fn local_logins() -> &'static (parking_lot::Mutex<LocalLogins>, tokio::sync::Notify) {
+pub(crate) fn local_logins() -> &'static (parking_lot::Mutex<LocalLogins>, tokio::sync::Notify) {
     static LOGINS: std::sync::OnceLock<(parking_lot::Mutex<LocalLogins>, tokio::sync::Notify)> =
         std::sync::OnceLock::new();
     LOGINS.get_or_init(Default::default)
@@ -3970,7 +3473,7 @@ pub fn clear_local_login_config(state_dir: &Path) {
     local_logins().0.lock().configs.remove(&key);
 }
 
-fn login_config(dir_key: &Path) -> LocalLoginConfig {
+pub(crate) fn login_config(dir_key: &Path) -> LocalLoginConfig {
     local_logins()
         .0
         .lock()
@@ -4012,7 +3515,7 @@ pub async fn wait_local_login(
 }
 
 /// Pure in-memory, so the writer thread may call it.
-fn claim_login(dir_key: PathBuf, status: LocalLoginStatus) -> bool {
+pub(crate) fn claim_login(dir_key: PathBuf, status: LocalLoginStatus) -> bool {
     let (logins, notify) = local_logins();
     let key = (dir_key, status.session_id.clone());
     let claimed = logins.lock().claim(key, status);
@@ -4023,7 +3526,7 @@ fn claim_login(dir_key: PathBuf, status: LocalLoginStatus) -> bool {
 }
 
 /// Ends a claimed session, keeping what it already recorded.
-fn end_login(dir_key: &Path, session_id: &str, outcome: LocalLoginOutcome) {
+pub(crate) fn end_login(dir_key: &Path, session_id: &str, outcome: LocalLoginOutcome) {
     let (logins, notify) = local_logins();
     let key = (dir_key.to_path_buf(), session_id.to_owned());
     if let Some(slot) = logins.lock().statuses.get_mut(&key) {
@@ -4033,216 +3536,13 @@ fn end_login(dir_key: &Path, session_id: &str, outcome: LocalLoginOutcome) {
 }
 
 /// Advances a claimed session; an unclaimed one is ignored.
-fn update_login(dir_key: &Path, status: LocalLoginStatus) {
+pub(crate) fn update_login(dir_key: &Path, status: LocalLoginStatus) {
     let (logins, notify) = local_logins();
     let key = (dir_key.to_path_buf(), status.session_id.clone());
     if let Some(slot) = logins.lock().statuses.get_mut(&key) {
         *slot = status;
     }
     notify.notify_waiters();
-}
-
-/// What a login needs to prepare its isolated home off the writer thread.
-struct LoginTarget {
-    state_dir: PathBuf,
-    database: PathBuf,
-    source_id: String,
-    provider: String,
-    named: Option<NamedLogin>,
-}
-
-struct PreparedLogin {
-    provider: String,
-    home: PathBuf,
-    command: LocalLoginCommand,
-    env: LoginEnv,
-    named: Option<NamedHome>,
-}
-
-/// P1-6: once a `LaunchLocalAccountLogin` commits, runs the provider's official login CLI in an isolated home.
-/// The writer-thread hook only claims the session; every filesystem and SQLite read runs on a blocking task.
-pub(crate) fn local_login_settled(
-    request: &v1::LaunchLocalAccountLoginRequest,
-    daemon: &crate::daemon::AkortDaemon,
-    actor: &crate::daemon::Actor,
-) -> Option<crate::daemon::SettledHook> {
-    let runtime = tokio::runtime::Handle::try_current()
-        .inspect_err(|error| tracing::warn!(%error, "sign-in not started: no runtime"))
-        .ok()?;
-    let dir_key = cache_dir_key(daemon.state_dir());
-    let named = match request.account_name.as_deref() {
-        Some(name) => Some(NamedLogin::new(daemon, &request.provider_key, name)?),
-        None => None,
-    };
-    let target = LoginTarget {
-        state_dir: daemon.state_dir().to_path_buf(),
-        database: daemon.database_path().to_path_buf(),
-        source_id: request.source_id.clone(),
-        provider: request.provider_key.clone(),
-        named,
-    };
-    let actor = actor.clone();
-    Some(Box::new(move |receipt| {
-        // A named sign-in that already ended replays its settled receipt, which names no session to run.
-        let Some(session_id) = login_receipt::open_session(receipt) else {
-            return;
-        };
-        let pending = target
-            .named
-            .as_ref()
-            .map(|named| LoginReceipt::new(named.daemon(), &actor, receipt));
-        let status = LocalLoginStatus {
-            source_id: match (&target.named, target.source_id.is_empty()) {
-                (Some(named), _) => named.account_id().to_owned(),
-                (None, true) => session_id.clone(),
-                (None, false) => target.source_id.clone(),
-            },
-            session_id,
-            provider: target.provider.clone(),
-            isolated_home: PathBuf::new(),
-            outcome: LocalLoginOutcome::Running,
-        };
-        let session_id = status.session_id.clone();
-        if claim_login(dir_key.clone(), status.clone()) {
-            runtime.spawn(run_local_login(dir_key, target, status, pending));
-        } else if local_logins()
-            .0
-            .lock()
-            .statuses
-            .contains_key(&(dir_key, session_id.clone()))
-        {
-            tracing::debug!(%session_id, "local login already claimed; not relaunched");
-        } else {
-            tracing::warn!(%session_id, "too many sign-ins are running; not started");
-            if let Some(pending) = pending {
-                runtime.spawn(async move { pending.settle(LoginEnd::failed()).await });
-            }
-        }
-    }))
-}
-
-async fn run_local_login(
-    dir_key: PathBuf,
-    target: LoginTarget,
-    status: LocalLoginStatus,
-    pending: Option<LoginReceipt>,
-) {
-    let session_id = status.session_id.clone();
-    // Its own task, so a panic anywhere in it still ends the session and settles the receipt.
-    let login = tokio::spawn(finish_local_login(
-        dir_key.clone(),
-        target,
-        status,
-        pending.clone(),
-    ));
-    let (outcome, end) = login.await.unwrap_or_else(|error| {
-        tracing::warn!(%session_id, panicked = error.is_panic(), "sign-in stopped unexpectedly");
-        let reason = "sign-in stopped unexpectedly".into();
-        (LocalLoginOutcome::Refused { reason }, LoginEnd::failed())
-    });
-    // The session ends first: a client that retries on the receipt must find the name free.
-    end_login(&dir_key, &session_id, outcome);
-    if let Some(pending) = pending {
-        pending.settle(end).await;
-    }
-}
-
-async fn finish_local_login(
-    dir_key: PathBuf,
-    target: LoginTarget,
-    mut status: LocalLoginStatus,
-    pending: Option<LoginReceipt>,
-) -> (LocalLoginOutcome, LoginEnd) {
-    let config = login_config(&dir_key);
-    let timeout = config.timeout;
-    let session_id = status.session_id.clone();
-    let prepared =
-        tokio::task::spawn_blocking(move || prepare_login(&target, &session_id, &config))
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "sign-in preparation did not finish");
-                Err(LocalLoginOutcome::SpawnFailed)
-            });
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(outcome) => return (outcome, LoginEnd::failed()),
-    };
-    status.provider = prepared.provider;
-    status.isolated_home = prepared.home;
-    update_login(&dir_key, status.clone());
-    let outcome = spawn_login(
-        &prepared.command,
-        prepared.env,
-        &status.isolated_home,
-        timeout,
-    )
-    .await;
-    match (prepared.named, pending) {
-        (Some(named), Some(pending)) => named.settle(outcome, pending).await,
-        _ => (outcome, LoginEnd::failed()),
-    }
-}
-
-/// Blocking: resolves the login CLI and its isolated home; a fresh login creates the home, a relogin never does.
-fn prepare_login(
-    target: &LoginTarget,
-    session_id: &str,
-    config: &LocalLoginConfig,
-) -> Result<PreparedLogin, LocalLoginOutcome> {
-    let refused = |reason: &'static str| LocalLoginOutcome::Refused {
-        reason: reason.into(),
-    };
-    let relogin = match target.source_id.is_empty() {
-        true => None,
-        false => Some(relogin_source(&target.database, &target.source_id)?),
-    };
-    let provider = relogin
-        .as_ref()
-        .map_or(&target.provider, |(row, _)| &row.provider)
-        .clone();
-    let command = config
-        .commands
-        .get(&provider)
-        .cloned()
-        .ok_or(refused("provider has no interactive CLI login"))?;
-    let user_home = env_user_home();
-    let pool = AccountPool::open(
-        &target.state_dir,
-        user_home.as_deref(),
-        Arc::new(NoVaultProxyReader),
-        relogin.is_none(),
-    )
-    .map_err(|_| refused("account pool unavailable"))?;
-    let mut named = None;
-    let home = match (&relogin, &target.named) {
-        (Some((row, sql)), _) => relogin_home(&pool, sql, row)?,
-        (None, Some(login)) => named
-            .insert(login.prepare_home(pool, &target.database, &provider)?)
-            .path()
-            .to_path_buf(),
-        (None, None) => {
-            let home = pool
-                .prepare_local_home(&provider, session_id)
-                .map_err(|_| refused("isolated home unavailable"))?;
-            verify_isolated_cli_home(&home, &[])
-                .map_err(|_| refused("isolated home overlaps a live CLI home"))?;
-            home
-        }
-    };
-    make_login_dirs(&home).map_err(|_| LocalLoginOutcome::SpawnFailed)?;
-    let env = login_env(
-        &|key| std::env::var_os(key),
-        &provider,
-        &home,
-        &cache_dir_key(&target.state_dir),
-    );
-    Ok(PreparedLogin {
-        provider,
-        home,
-        command,
-        env,
-        named,
-    })
 }
 
 fn open_login_database(database: &Path) -> rusqlite::Result<Connection> {
@@ -4254,7 +3554,7 @@ fn open_login_database(database: &Path) -> rusqlite::Result<Connection> {
 }
 
 /// The relogin's Local source, read on its own read-only connection; a source under a pending move is refused.
-fn relogin_source(
+pub(crate) fn relogin_source(
     database: &Path,
     source_id: &str,
 ) -> Result<(AccountSource, Connection), LocalLoginOutcome> {
@@ -4286,7 +3586,7 @@ fn relogin_source(
 }
 
 /// A relogin reuses only the source's own managed home, still the one its F292 pin recorded.
-fn relogin_home(
+pub(crate) fn relogin_home(
     pool: &AccountPool,
     sql: &Connection,
     row: &AccountSource,
@@ -4319,6 +3619,9 @@ pub(crate) fn accounts_root(state_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bound::accounts::LoginTarget;
+    use crate::bound::accounts::PreparedLogin;
+    use crate::bound::accounts::prepare_login;
     #[cfg(unix)]
     use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::SecretVault;

@@ -8,6 +8,7 @@ use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::{Rejection, invalid, issue, not_found};
+pub use crate::maintenance::gc_staged;
 use crate::mission::{enum_field, target};
 use crate::state::StagedBinding;
 use crate::storage::{Accepted, Decision, Tx};
@@ -243,22 +244,11 @@ pub(crate) fn read_rows<M: Message + Default>(
     Ok(rows)
 }
 
-/// Maintenance GC of idle unsealed chunks and aged sealed/consumed batches, skipping live references; returns rows removed.
-pub async fn gc_staged(
-    daemon: &crate::daemon::AkortDaemon,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<u64, tonic::Status> {
-    daemon
-        .host(move |tx| sweep_staged(tx, now.timestamp_millis()))
-        .await?
-        .map_err(|rejection| tonic::Status::internal(format!("staged gc rejected: {rejection:?}")))
-}
-
 const UNSEALED_IDLE_MS: i64 = 60 * 60 * 1000;
 const SEALED_UNCONSUMED_MS: i64 = 24 * 60 * 60 * 1000;
 const CONSUMED_GRACE_MS: i64 = 60 * 60 * 1000;
 
-fn sweep_staged(tx: &mut Tx, now_ms: i64) -> Result<u64, Rejection> {
+pub(crate) fn sweep_staged(tx: &mut Tx, now_ms: i64) -> Result<u64, Rejection> {
     tx.sql
         .execute(
             "UPDATE staged_chunks SET staged_at_ms = ?1 WHERE staged_at_ms IS NULL",

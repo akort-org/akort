@@ -1,9 +1,6 @@
 //! Durable `session_handles` rows: fenced CAS state transitions and the admission gate.
 
-use std::sync::Arc;
-
 use akort_proto::v1;
-use parking_lot::Mutex;
 use rusqlite::types::Value;
 use rusqlite::{Connection, params, params_from_iter};
 
@@ -11,7 +8,7 @@ use super::pool::{
     HandoffReplay, ReplayMessage, ReplayRole, SessionBinding, SessionKey, SessionLaunch,
     TurnAttempt, new_bind_token,
 };
-use crate::daemon::AkortDaemon;
+pub use crate::bound::harness::write;
 use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
 use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
 pub use crate::session::{
@@ -58,31 +55,6 @@ fn check_turn_fence(tx: &Tx, agent_id: &str, expected: TurnFence) -> Result<(), 
         Ok(())
     } else {
         Err(StoreError::TurnMoved { expected, found })
-    }
-}
-
-/// Runs `decide` under the daemon's SQLite writer; any `Err` rolls the whole transaction back.
-pub async fn write<R: Send + 'static>(
-    daemon: &AkortDaemon,
-    decide: impl FnOnce(&mut Tx) -> Result<R, StoreError> + Send + 'static,
-) -> Result<R, StoreError> {
-    let failure = Arc::new(Mutex::new(None));
-    let slot = failure.clone();
-    let outcome = daemon
-        .host(move |tx| {
-            decide(tx).map_err(|error| {
-                *slot.lock() = Some(error);
-                crate::error::issue(v1::IssueCode::RevisionConflict)
-            })
-        })
-        .await
-        .map_err(|status| StoreError::Writer(status.to_string()))?;
-    match outcome {
-        Ok(value) => Ok(value),
-        Err(rejection) => Err(failure
-            .lock()
-            .take()
-            .unwrap_or_else(|| StoreError::Writer(format!("{rejection:?}")))),
     }
 }
 
@@ -3018,7 +2990,7 @@ pub(crate) mod test_support {
 
     use super::*;
     use crate::clock::ManualClock;
-    use crate::daemon::DaemonConfig;
+    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::error::issue;
     pub use crate::test_support::{TempDir, key};
 
@@ -3137,6 +3109,8 @@ mod tests {
 
     use super::test_support::*;
     use super::*;
+    use crate::daemon::AkortDaemon;
+    use std::sync::Arc;
 
     async fn apply<R: Send + 'static>(
         daemon: &AkortDaemon,

@@ -1,12 +1,8 @@
 //! Lead context rotation: threshold observation, durable fenced intents and their application.
 
-use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use akort_proto::v1;
-use parking_lot::Mutex;
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -14,8 +10,7 @@ use tonic::Status;
 
 use crate::authz::CanonicalRole;
 use crate::clock::ts;
-use crate::daemon::AkortDaemon;
-use crate::error::{Rejection, issue, issue_status, not_found};
+use crate::error::{Rejection, issue, not_found};
 use crate::harness::session_store::{HandleState, resume_fence};
 use crate::mcp::advisories::{
     ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge, SampleSession, UsageSample,
@@ -44,6 +39,7 @@ pub trait ContextSink: Send + Sync {
 
 /// The existing lead direct-work telemetry seam; `RotationSink` writes `lead_direct_work_counters`.
 pub use crate::mcp::advisories::DirectWorkTelemetry as DirectWorkSink;
+pub use crate::rotation_sink::{RotationSink, recover_pending};
 
 pub const ROTATION_ADVISORY_TOKENS: u64 = 160_000;
 pub const ROTATION_CAP_TOKENS: u64 = 220_000;
@@ -66,7 +62,7 @@ fn rotates(role: CanonicalRole) -> bool {
     matches!(role, CanonicalRole::Lead | CanonicalRole::SubCoordinator)
 }
 
-fn band(tokens: u64) -> usize {
+pub(crate) fn band(tokens: u64) -> usize {
     BAND_EDGES.iter().filter(|edge| tokens >= **edge).count()
 }
 
@@ -185,154 +181,25 @@ fn upcoming_gen(intent: Option<&RotationIntent>, live_pending: bool) -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Sample {
-    tokens: u64,
-    session: Option<SampleSession>,
-    seq: u64,
+pub(crate) struct Sample {
+    pub(crate) tokens: u64,
+    pub(crate) session: Option<SampleSession>,
+    pub(crate) seq: u64,
 }
 
 #[derive(Debug, Clone, Default)]
-struct Observation {
+pub(crate) struct Observation {
     /// Newest sample; a lower seq never replaces it.
-    latest: Option<Sample>,
-    written: Option<(u64, Option<SampleSession>)>,
-    in_flight: bool,
-    dirty: bool,
-}
-
-/// Daemon-backed `ContextSink` and `DirectWorkSink`.
-pub struct RotationSink {
-    inner: Arc<SinkInner>,
-}
-
-struct SinkInner {
-    daemon: Arc<AkortDaemon>,
-    seq: AtomicU64,
-    observed: Mutex<HashMap<String, Observation>>,
-}
-
-impl RotationSink {
-    pub fn new(daemon: Arc<AkortDaemon>) -> Self {
-        Self {
-            inner: Arc::new(SinkInner {
-                daemon,
-                seq: AtomicU64::new(0),
-                observed: Mutex::new(HashMap::new()),
-            }),
-        }
-    }
-}
-
-impl SinkInner {
-    /// In-memory gate, never touching the projection; true when the caller must start the agent's single drain.
-    /// A session change, an 8k token move or a threshold-band crossing makes a sample due.
-    fn admit(&self, agent_id: &str, sample: Sample) -> bool {
-        let mut observed = self.observed.lock();
-        let obs = observed.entry(agent_id.to_owned()).or_default();
-        if obs
-            .latest
-            .as_ref()
-            .is_some_and(|newest| newest.seq > sample.seq)
-        {
-            return false;
-        }
-        let due = match &obs.written {
-            None => true,
-            Some((tokens, session)) => {
-                *session != sample.session
-                    || tokens.abs_diff(sample.tokens) >= PERSIST_COALESCE_TOKENS
-                    || band(*tokens) != band(sample.tokens)
-            }
-        };
-        if due {
-            obs.written = Some((sample.tokens, sample.session.clone()));
-        }
-        obs.latest = Some(sample);
-        if !due {
-            return false;
-        }
-        if obs.in_flight {
-            obs.dirty = true;
-            return false;
-        }
-        obs.in_flight = true;
-        true
-    }
-
-    /// The agent's only in-flight writer: evaluates the newest sample under the writer until none is queued.
-    async fn drain(self: Arc<Self>, mut slot: DrainSlot) {
-        let agent_id = slot.agent_id.clone();
-        let mut next = self.take_latest(&agent_id);
-        while let Some(sample) = next {
-            let agent = agent_id.clone();
-            let result = self
-                .daemon
-                .host(move |tx| observe_in_tx(tx, &agent, sample.tokens, sample.session.as_ref()))
-                .await
-                .and_then(|r| r.map_err(issue_status));
-            if let Err(status) = &result {
-                tracing::warn!(%agent_id, %status, "rotation observation failed");
-            }
-            let mut observed = self.observed.lock();
-            let Some(obs) = observed.get_mut(&agent_id) else {
-                return;
-            };
-            if result.is_err() {
-                obs.written = None;
-            }
-            // Released under the same lock as the dirty check, so no admitted sample is orphaned.
-            if !obs.dirty {
-                obs.in_flight = false;
-                slot.released = true;
-                return;
-            }
-            obs.dirty = false;
-            next = obs.latest.clone();
-        }
-    }
-
-    fn take_latest(&self, agent_id: &str) -> Option<Sample> {
-        let mut observed = self.observed.lock();
-        let obs = observed.get_mut(agent_id)?;
-        obs.dirty = false;
-        obs.latest.clone()
-    }
-
-    async fn record_direct_work(
-        &self,
-        nudge: LeadDelegationNudge,
-        counts: DirectWorkCounts,
-    ) -> Result<(), Status> {
-        self.daemon
-            .host(move |tx| record_direct_work_in_tx(tx, &nudge, counts))
-            .await
-            .and_then(|r| r.map_err(issue_status))
-    }
-}
-
-/// Owns an agent's drain slot from admission on; dropping it unreleased (a future that never ran or was
-/// cancelled) frees the slot and re-arms the next sample, so the agent is never wedged.
-struct DrainSlot {
-    inner: Arc<SinkInner>,
-    agent_id: String,
-    released: bool,
-}
-
-impl Drop for DrainSlot {
-    fn drop(&mut self) {
-        if !self.released
-            && let Some(obs) = self.inner.observed.lock().get_mut(&self.agent_id)
-        {
-            obs.in_flight = false;
-            obs.written = None;
-        }
-    }
+    pub(crate) latest: Option<Sample>,
+    pub(crate) written: Option<(u64, Option<SampleSession>)>,
+    pub(crate) in_flight: bool,
+    pub(crate) dirty: bool,
 }
 
 /// Runs a sink write off the caller's thread; the sinks are called synchronously from the tracker.
 /// Outside a runtime the write is dropped rather than run inline: the callback must never block on I/O,
 /// and a dropped context sample is re-armed (its slot guard resets `written`) so the next sample retries.
-fn spawn_write<T>(
+pub(crate) fn spawn_write<T>(
     what: &'static str,
     write: impl Future<Output = Result<T, Status>> + Send + 'static,
 ) {
@@ -348,45 +215,6 @@ fn spawn_write<T>(
             tracing::warn!(what, %status, "rotation sink write failed");
         }
     });
-}
-
-impl ContextSink for RotationSink {
-    fn observe(
-        &self,
-        agent_id: &str,
-        _role: CanonicalRole,
-        context_tokens: u64,
-        session: Option<&SampleSession>,
-    ) {
-        let sample = Sample {
-            tokens: context_tokens,
-            session: session.cloned(),
-            seq: self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1,
-        };
-        if !self.inner.admit(agent_id, sample) {
-            return;
-        }
-        let slot = DrainSlot {
-            inner: Arc::clone(&self.inner),
-            agent_id: agent_id.to_owned(),
-            released: false,
-        };
-        let inner = Arc::clone(&self.inner);
-        spawn_write("context_tokens", async move {
-            inner.drain(slot).await;
-            Ok(())
-        });
-    }
-}
-
-impl DirectWorkSink for RotationSink {
-    fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts) {
-        let inner = Arc::clone(&self.inner);
-        let nudge = nudge.clone();
-        spawn_write("lead_direct_work", async move {
-            inner.record_direct_work(nudge, counts).await
-        });
-    }
 }
 
 /// What one persisted observation decided, for callers and tests.
@@ -409,7 +237,7 @@ pub fn live_session(tx: &Tx, agent_id: &str) -> Option<SampleSession> {
 
 /// The turn and pin generations an armed intent is fenced on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Fence {
+pub(crate) struct Fence {
     turn_generation: u64,
     pin_generation: u64,
 }
@@ -451,7 +279,7 @@ pub fn arm_rotation_in_tx(
 /// For leads and sub-coordinators, evaluates the thresholds only for a sample whose full session identity is the
 /// live session, so a queued sample of any other session never advises or arms. Every gate is checked before the
 /// first write, so a refused arm never fails the caller's transaction.
-fn observe(
+pub(crate) fn observe(
     tx: &mut Tx,
     agent_id: &str,
     tokens: u64,
@@ -945,40 +773,13 @@ pub fn abandon_in_tx(tx: &mut Tx, agent_id: &str, rotation_gen: u64) -> bool {
     true
 }
 
-/// Maintenance: applies every Pending intent whose pre-check now passes (for example after a reopen or once a
-/// paused mission resumes); one transaction per agent, so one failure never blocks the others.
-pub async fn recover_pending(daemon: &AkortDaemon) -> Result<(), Status> {
-    let pending: Vec<(String, u64)> = daemon.read(|state| {
-        state
-            .internal
-            .agents
-            .iter()
-            .filter_map(|(id, meta)| {
-                let intent = meta.rotation.as_ref()?;
-                (intent.state == RotationState::Pending).then(|| (id.clone(), intent.rotation_gen))
-            })
-            .collect()
-    });
-    for (agent_id, rotation_gen) in pending {
-        let agent = agent_id.clone();
-        let result = daemon
-            .host(move |tx| try_apply_in_tx(tx, &agent, rotation_gen))
-            .await?
-            .map_err(issue_status);
-        if let Err(status) = result {
-            tracing::warn!(%agent_id, rotation_gen, %status, "pending rotation recovery failed");
-        }
-    }
-    Ok(())
-}
-
 fn sql_failed(err: rusqlite::Error) -> Rejection {
     tracing::error!(%err, "rotation sql failed");
     issue(IssueCode::Unsupported)
 }
 
 /// Upserts one `lead_direct_work_counters` crossing.
-fn record_direct_work_in_tx(
+pub(crate) fn record_direct_work_in_tx(
     tx: &mut Tx,
     nudge: &LeadDelegationNudge,
     counts: DirectWorkCounts,
@@ -1011,26 +812,18 @@ fn record_direct_work_in_tx(
     Ok(())
 }
 
-impl AkortDaemon {
-    /// Applies a Pending rotation intent once the turn settled (harness hook H3).
-    pub async fn apply_rotation(&self, agent_id: &str, rotation_gen: u64) -> Result<(), Status> {
-        let agent = agent_id.to_owned();
-        self.host(move |tx| apply_rotation_in_tx(tx, &agent, rotation_gen))
-            .await?
-            .map(|_| ())
-            .map_err(issue_status)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clock::ManualClock;
+    use crate::daemon::AkortDaemon;
     use crate::daemon::DaemonConfig;
     use crate::fixture::at;
     use crate::harness::session_store::test_support::TempDir;
     use crate::mcp::advisories::DirectWorkThreshold;
+    use crate::rotation_sink::DrainSlot;
     use crate::state::AgentMeta;
+    use std::sync::Arc;
 
     const LEAD: &str = "agent-rot-lead";
     const CHILD: &str = "agent-rot-child";

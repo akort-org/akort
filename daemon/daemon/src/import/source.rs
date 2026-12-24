@@ -49,7 +49,7 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    pub(super) fn parse(kind: &str) -> Option<Self> {
+    pub(crate) fn parse(kind: &str) -> Option<Self> {
         match kind {
             "repo" => Some(Self::Repo),
             "dir" | "folder" => Some(Self::Dir),
@@ -87,7 +87,7 @@ impl SourceKind {
         }
     }
 
-    pub(super) fn is_snapshot(self) -> bool {
+    pub(crate) fn is_snapshot(self) -> bool {
         matches!(self, Self::T3Code | Self::ClaudeCode | Self::Codex)
     }
 
@@ -169,7 +169,7 @@ fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Pat
 }
 
 #[cfg(unix)]
-pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+pub(crate) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
     if kind.is_snapshot() {
         return super::snapshots::scan(kind, raw, state_dir);
     }

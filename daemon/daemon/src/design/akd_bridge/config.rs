@@ -148,6 +148,6 @@ pub(crate) fn build_render_args(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreviewScope {
-    pub(super) mission_id: Option<String>,
-    pub(super) project_id: Option<String>,
+    pub(crate) mission_id: Option<String>,
+    pub(crate) project_id: Option<String>,
 }

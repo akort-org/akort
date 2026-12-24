@@ -10,20 +10,18 @@ use akort_proto::upstream_identity::{
 use rusqlite::Connection;
 use tokio::sync::OwnedMutexGuard;
 
-use super::{AccountError, AccountLocks, AccountPool, Binding, NewAccount, list, writer_read};
-use crate::daemon::AkortDaemon;
-use crate::routing::local_import::{
-    StagedCredentials, read_account_file, read_home_credentials, stage_detected_credentials,
-};
+use super::{AccountError, AccountLocks, Binding, NewAccount, list};
+pub(crate) use crate::bound::accounts::admit_import;
+use crate::routing::local_import::{StagedCredentials, read_account_file, read_home_credentials};
 
 /// One add per provider runs from its duplicate check through the writer's commit.
-pub(super) async fn lock_provider(provider: &str) -> OwnedMutexGuard<()> {
+pub(crate) async fn lock_provider(provider: &str) -> OwnedMutexGuard<()> {
     static LOCKS: std::sync::OnceLock<AccountLocks> = std::sync::OnceLock::new();
     LOCKS.get_or_init(AccountLocks::new).lock(provider).await
 }
 
 /// The login found in a CLI home: every key it yields, strongest first and never empty.
-pub(super) struct LoginIdentity(Vec<UpstreamIdentity>);
+pub(crate) struct LoginIdentity(Vec<UpstreamIdentity>);
 
 impl LoginIdentity {
     fn has_key(&self, key: &str) -> bool {
@@ -35,7 +33,7 @@ impl LoginIdentity {
     }
 
     /// The key `account` is stored under: a token changes over time, so it only ever replaces a placeholder.
-    pub(super) fn apply(found: Option<&Self>, account: &mut NewAccount) {
+    pub(crate) fn apply(found: Option<&Self>, account: &mut NewAccount) {
         let best = found.and_then(|login| login.0.first());
         let strength = best.map(|best| best.strength);
         if let Some(best) = best
@@ -56,7 +54,7 @@ impl LoginIdentity {
 }
 
 /// `None` when `credentials` name no login. An account file that is missing or unreadable only yields fewer keys.
-fn identify(
+pub(crate) fn identify(
     provider: &str,
     credentials: &[u8],
     home: &Path,
@@ -99,7 +97,7 @@ pub(super) fn identify_home(provider: &str, home: &Path, owner_uid: u32) -> Opti
 }
 
 /// An enabled Local account, as a new login is compared with it.
-pub(super) struct ActiveAccount {
+pub(crate) struct ActiveAccount {
     account_id: String,
     stored_key: String,
     home: PathBuf,
@@ -124,7 +122,7 @@ impl ActiveAccount {
     }
 }
 
-pub(super) fn active_accounts(
+pub(crate) fn active_accounts(
     sql: &Connection,
     provider: &str,
 ) -> Result<Vec<ActiveAccount>, AccountError> {
@@ -142,7 +140,7 @@ pub(super) fn active_accounts(
 }
 
 /// Blocking: the first of `accounts` that holds the same login.
-pub(super) fn find_same_login(
+pub(crate) fn find_same_login(
     provider: &str,
     login: &LoginIdentity,
     accounts: Vec<ActiveAccount>,
@@ -154,7 +152,7 @@ pub(super) fn find_same_login(
         .map(|account| account.account_id)
 }
 
-pub(super) fn already_active(account: &NewAccount, active_account_id: String) -> AccountError {
+pub(crate) fn already_active(account: &NewAccount, active_account_id: String) -> AccountError {
     AccountError::AliasConflict {
         provider: account.provider.clone(),
         provider_account_id: account.provider_account_id.clone(),
@@ -163,57 +161,7 @@ pub(super) fn already_active(account: &NewAccount, active_account_id: String) ->
 }
 
 /// Credentials ready to copy; `_provider` keeps a second copy of the login out until this one is stored.
-pub(super) struct AdmittedImport {
-    pub(super) credentials: StagedCredentials,
-    _provider: OwnedMutexGuard<()>,
-}
-
-/// Stages the credentials at `path`, gives `account` the identity they prove and refuses a login another enabled account holds.
-pub(super) async fn admit_import(
-    daemon: &AkortDaemon,
-    pool: &AccountPool,
-    account: &mut NewAccount,
-    path: &str,
-    enabled: bool,
-) -> Result<AdmittedImport, AccountError> {
-    if !matches!(account.binding, Binding::Local { .. }) {
-        return Err(AccountError::Invalid {
-            field: "import_source_path",
-            reason: "only supported for Local account sources".into(),
-        });
-    }
-    let failed = |error: tokio::task::JoinError| AccountError::Invalid {
-        field: "import_source_path",
-        reason: format!("credential staging failed: {error}"),
-    };
-    let owner_uid = pool.owner_uid;
-    let (state_dir, provider) = (pool.state_dir.clone(), account.provider.clone());
-    let source_home = PathBuf::from(path);
-    let (credentials, login) = tokio::task::spawn_blocking(move || {
-        let staged = stage_detected_credentials(&state_dir, &provider, &source_home, owner_uid)?;
-        let login = staged
-            .credentials()
-            .and_then(|bytes| identify(&provider, bytes, &source_home, owner_uid));
-        Ok::<_, AccountError>((staged, login))
-    })
-    .await
-    .map_err(failed)??;
-    LoginIdentity::apply(login.as_ref(), account);
-
-    let provider = account.provider.clone();
-    let lock = lock_provider(&provider).await;
-    if let Some(login) = login.filter(|_| enabled) {
-        let of = provider.clone();
-        let accounts = writer_read(daemon, move |sql| active_accounts(sql, &of)).await?;
-        let same = tokio::task::spawn_blocking(move || {
-            find_same_login(&provider, &login, accounts, owner_uid)
-        });
-        if let Some(active) = same.await.map_err(failed)? {
-            return Err(already_active(account, active));
-        }
-    }
-    Ok(AdmittedImport {
-        credentials,
-        _provider: lock,
-    })
+pub(crate) struct AdmittedImport {
+    pub(crate) credentials: StagedCredentials,
+    pub(crate) _provider: OwnedMutexGuard<()>,
 }

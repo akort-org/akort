@@ -1,29 +1,25 @@
 //! The one code path that moves a lane's worktree: claim, plan, journal, fast-forward, settle.
 
-mod claim;
+pub(crate) mod claim;
 mod moves;
 mod plan;
 mod settle;
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension as _, params};
-use tokio::sync::Notify;
 use tonic::Status;
 
-use super::RECONCILE_KIND;
 use super::git::RepoGit;
+pub use crate::bound::reconcile_wait::intent_note;
+pub(crate) use crate::bound::reconcile_wait::{SETTLED, unfinished, wait_intent};
 use crate::daemon::AkortDaemon;
-use crate::error::{DaemonError, Rejection, issue_status};
+use crate::error::{Rejection, issue_status};
 pub(crate) use crate::plan_engine::pipelining::wake::{WAKE, wake};
-use crate::storage::{Tx, blob_payload};
+use crate::storage::Tx;
 use claim::Claim;
 use plan::Next;
 
-/// Tells `wait_intent` that some run ended.
-static SETTLED: Notify = Notify::const_new();
 /// Held from claim to settle, so two runs never touch refs together and a claimed row seen under it is stranded.
 static ENGINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Fallback tick: the wake permit is process-wide.
@@ -166,69 +162,6 @@ async fn report_unusable_git() {
     if let Err(error) = RepoGit::open(&std::env::temp_dir()).await {
         tracing::error!(op = error.op, detail = %error.stderr, "git cannot reconcile speculative lanes");
     }
-}
-
-/// Whether the intent was finished within `limit`; it runs no work, so a dropped caller strands nothing.
-pub(crate) async fn wait_intent(
-    daemon: &AkortDaemon,
-    intent_key: &str,
-    limit: Duration,
-) -> Result<bool, Status> {
-    let deadline = tokio::time::Instant::now() + limit;
-    loop {
-        let settled = SETTLED.notified();
-        tokio::pin!(settled);
-        settled.as_mut().enable();
-        if is_finished(daemon, intent_key).await? {
-            return Ok(true);
-        }
-        if tokio::time::timeout_at(deadline, settled).await.is_err() {
-            return is_finished(daemon, intent_key).await;
-        }
-    }
-}
-
-/// What a finished explicit call has to be told besides the lane's state: that its tip was overtaken.
-pub async fn intent_note(daemon: &AkortDaemon, intent_key: &str) -> Result<Option<String>, Status> {
-    let key = intent_key.to_owned();
-    let query = "SELECT payload FROM outbox WHERE intent_key = ?1 AND kind = ?2";
-    let payload = daemon
-        .query_ledger(move |sql| {
-            Ok(sql
-                .query_row(query, params![key, RECONCILE_KIND], |row| {
-                    blob_payload(row, 0)
-                })
-                .optional()?)
-        })
-        .await?
-        .ok_or_else(|| Status::not_found(format!("no reconcile intent {intent_key}")))?;
-    Ok(claim::read_note(intent_key, payload.as_deref()))
-}
-
-/// The nodes with a reconcile intent that is queued or running.
-pub(crate) fn unfinished(sql: &Connection) -> Result<BTreeSet<String>, DaemonError> {
-    let mut rows = sql.prepare_cached(
-        "SELECT target_id FROM outbox WHERE kind = ?1 AND state IN ('pending', 'claimed')",
-    )?;
-    let nodes = rows.query_map([RECONCILE_KIND], |row| row.get(0))?;
-    Ok(nodes.collect::<Result<_, _>>()?)
-}
-
-async fn is_finished(daemon: &AkortDaemon, intent_key: &str) -> Result<bool, Status> {
-    let key = intent_key.to_owned();
-    let state = daemon
-        .query_ledger(move |sql| {
-            Ok(sql
-                .query_row(
-                    "SELECT state FROM outbox WHERE intent_key = ?1 AND kind = ?2",
-                    params![key, RECONCILE_KIND],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?)
-        })
-        .await?
-        .ok_or_else(|| Status::not_found(format!("no reconcile intent {intent_key}")))?;
-    Ok(state == "done")
 }
 
 #[cfg(test)]

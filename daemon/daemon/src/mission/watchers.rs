@@ -5,15 +5,14 @@ use akort_proto::v1::{AgentState, IssueCode};
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
-use tonic::Status;
 
 use super::waves::{enqueue_system_wake, inbox_holds, withdraw_system_wake};
 use super::{bump, mission_of_agent};
 use crate::clock::ts;
-use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, not_found};
 use crate::state::{DaemonState, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
+pub use crate::watchers::{recover_stranded, run_due};
 
 const DEFAULT_INTERVAL_MS: i64 = 30 * 60 * 1000;
 const WATCHER_TIMEOUT_MS: i64 = 30 * 60 * 1000;
@@ -231,7 +230,7 @@ pub fn on_set_watcher(
 }
 
 /// Creates a watcher's cursor at `generation` (at least 1) unless one exists.
-fn insert_cursor(
+pub(crate) fn insert_cursor(
     tx: &Tx,
     watcher_id: &str,
     rule_id: &str,
@@ -248,54 +247,15 @@ fn insert_cursor(
     Ok(())
 }
 
-/// Cursors for watchers enabled before 0005 cursors existed, so `run_due` sees every enabled watcher.
-async fn bootstrap_cursors(daemon: &AkortDaemon) -> Result<(), Status> {
-    let enabled: Vec<(String, String, u64)> = daemon.read(|s| {
-        s.rows::<v1::Watcher>()
-            .iter()
-            .filter(|(_, w)| w.enabled)
-            .map(|(id, w)| (id.clone(), ref_id(&w.rule_ref), w.generation))
-            .collect()
-    });
-    if enabled.is_empty() {
-        return Ok(());
-    }
-    let known: std::collections::HashSet<String> = daemon
-        .query_ledger(|conn| {
-            let mut stmt = conn.prepare("SELECT watcher_id FROM watcher_cursors")?;
-            let ids = stmt
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            Ok(ids)
-        })
-        .await?;
-    let missing: Vec<_> = enabled
-        .into_iter()
-        .filter(|(id, _, _)| !known.contains(id))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    daemon
-        .host(move |tx| {
-            for (id, rule_id, generation) in &missing {
-                insert_cursor(tx, id, rule_id, *generation)?;
-            }
-            Ok(())
-        })
-        .await?
-        .map_err(crate::error::issue_status)
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct DueCursor {
-    watcher_id: String,
-    spec: String,
-    policy: String,
-    generation: u64,
-    last_fingerprint: Option<String>,
-    next_run_ms: Option<i64>,
-    consecutive_quiet: i64,
+    pub(crate) watcher_id: String,
+    pub(crate) spec: String,
+    pub(crate) policy: String,
+    pub(crate) generation: u64,
+    pub(crate) last_fingerprint: Option<String>,
+    pub(crate) next_run_ms: Option<i64>,
+    pub(crate) consecutive_quiet: i64,
 }
 
 /// The slot a due cursor runs now (if any) and its next due time, per catch-up policy.
@@ -322,7 +282,7 @@ fn plan_trigger(
 }
 
 /// Activity fingerprint of the watcher's mission: plan nodes and their findings, never agents.
-fn fingerprint(state: &DaemonState, watcher_id: &str, spec: &str) -> Option<String> {
+pub(crate) fn fingerprint(state: &DaemonState, watcher_id: &str, spec: &str) -> Option<String> {
     let watcher = state.get::<v1::Watcher>(watcher_id).filter(|w| w.enabled)?;
     let mission_id = mission_of_agent(state, &watcher.root_id)?;
     let mut hasher = sha2::Sha256::new();
@@ -357,12 +317,6 @@ fn interval_of(spec: &str) -> i64 {
         .unwrap_or(DEFAULT_INTERVAL_MS)
 }
 
-/// Expires `woken` runs whose wake settled or whose agent stopped without a notify.
-pub async fn recover_stranded(daemon: &AkortDaemon, now: DateTime<Utc>) -> Result<(), Status> {
-    let recovered = daemon.host(move |tx| expire_stranded(tx, now)).await?;
-    recovered.map_err(crate::error::issue_status)
-}
-
 /// The wake key persisted on a `woken` claim; runs claimed before it was stored fall back to the derived key.
 fn claim_wake_key(run_id: &str, outcome: Option<&str>) -> String {
     match outcome {
@@ -371,7 +325,7 @@ fn claim_wake_key(run_id: &str, outcome: Option<&str>) -> String {
     }
 }
 
-fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
+pub(crate) fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
     type Row = (String, String, i64, String, String, Option<String>);
     let rows: Vec<Row> = {
         let mut stmt = tx
@@ -484,84 +438,6 @@ fn expire_superseded_runs(tx: &mut Tx, watcher_id: &str, generation: u64) -> Res
     for (run_id, run_generation, outcome) in rows {
         let key = claim_wake_key(&run_id, outcome.as_deref());
         expire_run(tx, &run_id, watcher_id, run_generation, &root, &key, now)?;
-    }
-    Ok(())
-}
-
-async fn due_cursors(
-    daemon: &AkortDaemon,
-    now_ms: i64,
-    only: Option<String>,
-) -> Result<Vec<DueCursor>, Status> {
-    daemon
-        .query_ledger(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT watcher_id, trigger_spec_json, catchup_policy, generation, last_fingerprint,
-                        next_run_ms, consecutive_quiet
-                 FROM watcher_cursors
-                 WHERE (next_run_ms IS NULL OR next_run_ms <= ?1) AND (?2 IS NULL OR watcher_id = ?2)",
-            )?;
-            let rows = stmt
-                .query_map(params![now_ms, only], |row| {
-                    Ok(DueCursor {
-                        watcher_id: row.get(0)?,
-                        spec: row.get(1)?,
-                        policy: row.get(2)?,
-                        generation: row.get::<_, i64>(3)? as u64,
-                        last_fingerprint: row.get(4)?,
-                        next_run_ms: row.get(5)?,
-                        consecutive_quiet: row.get(6)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .await
-}
-
-/// Claims due watcher runs and enqueues their wakes, one writer tx per trigger.
-/// A lost cursor CAS is retried once from a fresh read; other rejections are logged and surfaced.
-pub async fn run_due(daemon: &AkortDaemon, now: DateTime<Utc>) -> Result<(), Status> {
-    bootstrap_cursors(daemon).await?;
-    let now_ms = now.timestamp_millis();
-    let mut rejected = 0usize;
-    for first in due_cursors(daemon, now_ms, None).await? {
-        let mut cursor = first;
-        for attempt in 0..2 {
-            let watcher_id = cursor.watcher_id.clone();
-            let Some(fp) = daemon.read(|s| fingerprint(s, &watcher_id, &cursor.spec)) else {
-                break;
-            };
-            let claim = cursor.clone();
-            let outcome = daemon
-                .host(move |tx| run_trigger(tx, &claim, &fp, now))
-                .await?;
-            let Err(rejection) = outcome else {
-                break;
-            };
-            match rejection.code() {
-                Some(IssueCode::RevisionConflict) if attempt == 0 => {
-                    match due_cursors(daemon, now_ms, Some(watcher_id)).await?.pop() {
-                        Some(fresh) => cursor = fresh,
-                        None => break,
-                    }
-                }
-                Some(IssueCode::RevisionConflict | IssueCode::StaleTurn) => {
-                    tracing::debug!(%watcher_id, code = ?rejection.code(), "watcher trigger superseded");
-                    break;
-                }
-                code => {
-                    tracing::warn!(%watcher_id, ?code, "watcher trigger rejected");
-                    rejected += 1;
-                    break;
-                }
-            }
-        }
-    }
-    if rejected > 0 {
-        return Err(Status::internal(format!(
-            "{rejected} watcher trigger(s) rejected"
-        )));
     }
     Ok(())
 }
@@ -694,8 +570,11 @@ mod tests {
 
     use super::*;
     use crate::clock::ManualClock;
+    use crate::daemon::AkortDaemon;
     use crate::daemon::DaemonConfig;
     use crate::fixture::{at, ids};
+    use crate::watchers::bootstrap_cursors;
+    use crate::watchers::due_cursors;
 
     fn seeded(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));

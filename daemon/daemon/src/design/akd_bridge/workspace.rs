@@ -1,24 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #[cfg(unix)]
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 #[cfg(unix)]
 use std::fs::{DirBuilder, File, OpenOptions};
 #[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use akort_proto::v1::{self, render_design_preview_request::Source};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use super::exec::PrivateTempDir;
-use super::scope::PreviewScope;
-use crate::authz::{ActorKind, ReadScope};
-use crate::daemon::{Actor, AkortDaemon};
+pub(crate) use crate::bound::design::prepare_source;
 
-const MAX_INLINE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_INLINE_BYTES: usize = 512 * 1024;
 #[cfg(unix)]
 const MAX_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(unix)]
@@ -28,7 +24,7 @@ const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_DEP_DEPTH: usize = 16;
 
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(super) enum SourceKind {
+pub(crate) enum SourceKind {
     Inline,
     WorkspaceAkDesign {
         canon_root: PathBuf,
@@ -44,19 +40,19 @@ pub(super) enum SourceKind {
     },
 }
 
-pub(super) struct PreparedSource {
-    pub(super) kind: SourceKind,
-    pub(super) bytes: Vec<u8>,
-    pub(super) title: String,
-    pub(super) cacheable: bool,
-    pub(super) unavailable_reason: Option<String>,
+pub(crate) struct PreparedSource {
+    pub(crate) kind: SourceKind,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) title: String,
+    pub(crate) cacheable: bool,
+    pub(crate) unavailable_reason: Option<String>,
 }
 
-fn inv(msg: impl Into<String>) -> Status {
+pub(crate) fn inv(msg: impl Into<String>) -> Status {
     Status::invalid_argument(msg)
 }
 
-fn non_empty(raw: &str, fallback: &str) -> String {
+pub(crate) fn non_empty(raw: &str, fallback: &str) -> String {
     if raw.trim().is_empty() {
         fallback.to_owned()
     } else {
@@ -152,96 +148,7 @@ fn write_snapshot_file(snapshot_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(
         .map_err(|e| Status::internal(format!("snapshot write: {e}")))
 }
 
-pub(super) async fn prepare_source(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    scope: &PreviewScope,
-    req: &v1::RenderDesignPreviewRequest,
-    max_snapshot_files: usize,
-    max_snapshot_bytes: usize,
-) -> Result<PreparedSource, Status> {
-    let source = req
-        .source
-        .as_ref()
-        .ok_or_else(|| inv("source is required"))?;
-    match source {
-        Source::InlineSource(src) => {
-            if src.is_empty() || src.len() > MAX_INLINE_BYTES || src.as_bytes().contains(&0) {
-                return Err(inv("inline_source must be 1..=524288 bytes without NUL"));
-            }
-            Ok(PreparedSource {
-                kind: SourceKind::Inline,
-                bytes: src.as_bytes().to_vec(),
-                title: non_empty(&req.title, "Inline Design"),
-                cacheable: true,
-                unavailable_reason: None,
-            })
-        }
-        Source::WorkspacePath(rel) => {
-            let (segs, is_fig) = validate_rel_path(rel)?;
-            let pid = match scope
-                .project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(pid) => pid,
-                None if matches!(actor.kind, ActorKind::Agent { .. }) => {
-                    return Err(Status::permission_denied("mission has no bound project"));
-                }
-                None => return Err(inv("project_id is required")),
-            };
-            let pid_owned = pid.to_owned();
-            let mid_owned = scope.mission_id.clone();
-            let workspaces = daemon.workspaces().cloned();
-            let state_dir = daemon.state_dir().to_path_buf();
-            let read_scope = ReadScope::Artifacts {
-                artifact_id: None,
-                mission_id: mid_owned.clone(),
-            };
-            let root = daemon
-                .read_state_and_sql_authorized(actor, read_scope, move |state, sql| {
-                    Ok(
-                        crate::harness::workspace::resolve_mission_or_project_workspace(
-                            state,
-                            Some(sql),
-                            workspaces.as_deref(),
-                            Some(state_dir.as_path()),
-                            &pid_owned,
-                            mid_owned.as_deref(),
-                        ),
-                    )
-                })
-                .await?
-                .map_err(|err| Status::failed_precondition(err.to_string()))?
-                .cwd;
-            let segs: Vec<String> = segs.into_iter().map(str::to_owned).collect();
-            let rel_owned = rel.clone();
-            let title = non_empty(
-                &req.title,
-                Path::new(rel)
-                    .file_stem()
-                    .and_then(OsStr::to_str)
-                    .unwrap_or("Design Preview"),
-            );
-            tokio::task::spawn_blocking(move || {
-                read_jailed_workspace_source(
-                    &root,
-                    &segs,
-                    rel_owned,
-                    is_fig,
-                    title,
-                    max_snapshot_files,
-                    max_snapshot_bytes,
-                )
-            })
-            .await
-            .map_err(|_| Status::internal("workspace read worker aborted"))?
-        }
-    }
-}
-
-fn validate_rel_path(rel: &str) -> Result<(Vec<&str>, bool), Status> {
+pub(crate) fn validate_rel_path(rel: &str) -> Result<(Vec<&str>, bool), Status> {
     if rel.is_empty()
         || rel.len() > 1024
         || rel.contains(['\0', '\\'])
@@ -337,7 +244,7 @@ fn finalize_dep_digest(hashes: BTreeMap<String, [u8; 32]>) -> String {
 }
 
 #[cfg(unix)]
-fn read_jailed_workspace_source(
+pub(crate) fn read_jailed_workspace_source(
     root: &Path,
     segs: &[String],
     rel_path: String,

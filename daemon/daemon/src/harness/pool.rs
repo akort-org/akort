@@ -1,27 +1,25 @@
 //! Multiplexed harness session pool: runtime classes, adapters and warm sessions.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use akort_proto::v1::CapabilitySupport;
 use parking_lot::Mutex;
 
-use akort_proto::v1;
-
 use super::ProviderSignal;
-use super::adapters::Observed;
 pub use super::adapters::{
     AcpConfig, AntigravityAcp, ClaudeCli, ClaudeConfig, CodexAppServer, CodexConfig, LocalOpenAiV1,
     LocalV1Config, OpenCodeConfig, OpenCodeServe,
 };
 use super::descriptor;
 use crate::Io;
+pub use crate::adapter_registry::{AdapterConfigs, AdapterRegistry, adapter_for};
 use crate::authz::CanonicalRole;
-use crate::daemon::AkortDaemon;
 pub use crate::harness::adapters::claude::{claude_disallowed_tools, claude_disallowed_tools_arg};
 pub use crate::harness::adapters::codex::codex_disabled_features;
 pub use crate::harness::adapters::opencode::opencode_disabled_tools;
-use crate::mcp::advisories::{AdvisoryTracker, CommandSample, UsageSample};
+use crate::mcp::advisories::{CommandSample, UsageSample};
+pub use crate::observers::{AdvisoryBridge, UsageRecorder};
 use crate::process::{ProcessHost, ProcfsHost};
 pub use crate::providers::types::launch::{
     ENV_AGENT_ROLE, HandoffReplay, LaunchSpec, ReplayMessage, ReplayRole, TurnAttempt,
@@ -32,7 +30,6 @@ pub use crate::session::{
     PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
     SessionLaunch, new_bind_token, process_group_token,
 };
-use crate::telemetry::{UsageCall, UsageCallSink};
 pub use crate::usage_record::usage_event_id;
 
 pub const LOW_MEMORY_CAPABILITY: usize = 8;
@@ -195,124 +192,6 @@ pub enum CancelOutcome {
     AlreadyTerminal,
     /// Not provable either way; never treated as done.
     Unknown,
-}
-
-/// Forwards adapter turn events to the gateway's advisory tracker and delivers the advisories it fires.
-pub struct AdvisoryBridge {
-    daemon: Arc<AkortDaemon>,
-    tracker: Arc<AdvisoryTracker>,
-}
-
-impl AdvisoryBridge {
-    pub fn new(daemon: Arc<AkortDaemon>, tracker: Arc<AdvisoryTracker>) -> Self {
-        Self { daemon, tracker }
-    }
-
-    fn role_of(&self, agent_id: &str) -> Option<CanonicalRole> {
-        self.daemon.read(|state| {
-            let agent = state.get::<v1::Agent>(agent_id)?;
-            CanonicalRole::parse(&agent.role_key)
-        })
-    }
-}
-
-impl TurnObserver for AdvisoryBridge {
-    fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
-        Box::pin(async move {
-            let Some(role) = self.role_of(agent_id) else {
-                return;
-            };
-            for trigger in self.tracker.record_usage(agent_id, role, sample) {
-                if let Err(err) = self.tracker.deliver(&self.daemon, &trigger).await {
-                    tracing::warn!(agent_id, %err, "advisory delivery failed");
-                }
-            }
-        })
-    }
-
-    fn on_file_edit<'a>(
-        &'a self,
-        agent_id: &'a str,
-        path: &'a str,
-        changed_loc: u64,
-    ) -> Io<'a, ()> {
-        Box::pin(async move {
-            if let Some(role) = self.role_of(agent_id) {
-                self.tracker
-                    .record_file_edit(agent_id, role, path, changed_loc);
-            }
-        })
-    }
-
-    fn on_command<'a>(&'a self, agent_id: &'a str, sample: CommandSample) -> Io<'a, ()> {
-        Box::pin(async move {
-            if let Some(role) = self.role_of(agent_id) {
-                self.tracker.record_command(agent_id, role, &sample);
-            }
-        })
-    }
-}
-
-/// Records one `usage_calls` row per runtime-reported call (hook H1); the write is queued, never awaited.
-pub struct UsageRecorder {
-    daemon: Arc<AkortDaemon>,
-    sink: Arc<dyn UsageCallSink>,
-}
-
-impl UsageRecorder {
-    pub fn new(daemon: Arc<AkortDaemon>, sink: Arc<dyn UsageCallSink>) -> Self {
-        Self { daemon, sink }
-    }
-
-    fn usage_call(&self, agent_id: &str, sample: &UsageSample) -> Option<UsageCall> {
-        self.daemon.read(|state| {
-            crate::telemetry::usage_call_for(state, agent_id, sample, chrono::Utc::now())
-        })
-    }
-}
-
-impl TurnObserver for UsageRecorder {
-    fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
-        Box::pin(async move {
-            if let Some(call) = self.usage_call(agent_id, &sample) {
-                self.sink.record_usage_call(&call);
-            }
-        })
-    }
-
-    // The turn ledger owns attempt-keyed usage: written in the settle tx, or kept in the SettleFailed hold.
-    fn on_attempt_usage<'a>(
-        &'a self,
-        _agent_id: &'a str,
-        _attempt: &'a TurnAttempt,
-        _sample: UsageSample,
-    ) -> Io<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn on_quota_telemetry<'a>(
-        &'a self,
-        account_key: &'a str,
-        windows: Vec<QuotaWindowSample>,
-    ) -> Io<'a, ()> {
-        Box::pin(async move {
-            crate::routing::accounts::record_quota_windows(&self.daemon, account_key, windows)
-                .await;
-        })
-    }
-
-    fn on_file_edit<'a>(
-        &'a self,
-        _agent_id: &'a str,
-        _path: &'a str,
-        _changed_loc: u64,
-    ) -> Io<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn on_command<'a>(&'a self, _agent_id: &'a str, _sample: CommandSample) -> Io<'a, ()> {
-        Box::pin(async {})
-    }
 }
 
 /// What a launch can promise about its process tree and the lease scope it was authorized against.
@@ -584,94 +463,11 @@ fn signal_leader(
     ))
 }
 
-pub struct AdapterRegistry {
-    adapters: BTreeMap<&'static str, Arc<dyn RuntimeAdapter>>,
-}
-
-impl AdapterRegistry {
-    pub fn empty() -> Self {
-        Self {
-            adapters: BTreeMap::new(),
-        }
-    }
-
-    pub fn production(host: Arc<dyn ProcessHost>) -> Self {
-        Self::production_with(host, None, AdapterConfigs::default())
-    }
-
-    /// `production` with `observer` attached to every adapter that reports turn events.
-    pub fn production_observed(
-        host: Arc<dyn ProcessHost>,
-        observer: Arc<dyn TurnObserver>,
-    ) -> Self {
-        Self::production_with(host, Some(observer), AdapterConfigs::default())
-    }
-
-    /// Every production adapter on `configs`; one missing its required config stays registered and refuses launches.
-    pub fn production_with(
-        host: Arc<dyn ProcessHost>,
-        observer: Option<Arc<dyn TurnObserver>>,
-        configs: AdapterConfigs,
-    ) -> Self {
-        let observer = observer.as_ref();
-        let AdapterConfigs {
-            claude,
-            codex,
-            opencode,
-            acp,
-            local_v1,
-        } = configs;
-        Self::empty()
-            .with(Arc::new(
-                ClaudeCli::new(host.clone(), claude).observed(observer),
-            ))
-            .with(Arc::new(
-                CodexAppServer::new(host.clone(), codex).observed(observer),
-            ))
-            .with(Arc::new(
-                OpenCodeServe::new(host.clone(), opencode).observed(observer),
-            ))
-            .with(Arc::new(AntigravityAcp::new(host, acp).observed(observer)))
-            .with(Arc::new(LocalOpenAiV1::new(local_v1).observed(observer)))
-    }
-
-    pub fn with(mut self, adapter: Arc<dyn RuntimeAdapter>) -> Self {
-        self.adapters.insert(adapter.adapter_key(), adapter);
-        self
-    }
-
-    pub fn get(&self, adapter_key: &str) -> Option<Arc<dyn RuntimeAdapter>> {
-        self.adapters.get(adapter_key).cloned()
-    }
-
-    pub fn adapter_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.adapters.keys().copied()
-    }
-}
-
-/// Production adapter backed by `/proc` identity; `None` for adapters without a runtime (e.g. `acp`).
-pub fn adapter_for(adapter_key: &str) -> Option<Arc<dyn RuntimeAdapter>> {
-    static REGISTRY: OnceLock<AdapterRegistry> = OnceLock::new();
-    REGISTRY
-        .get_or_init(|| AdapterRegistry::production(Arc::new(ProcfsHost)))
-        .get(adapter_key)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarmSession {
     pub adapter_key: String,
     pub launch: SessionLaunch,
     pub last_activity_ms: i64,
-}
-
-/// Launch settings for each production adapter; `Default` has no daemon paths, so Claude and Antigravity refuse to launch.
-#[derive(Debug, Clone, Default)]
-pub struct AdapterConfigs {
-    pub claude: ClaudeConfig,
-    pub codex: CodexConfig,
-    pub opencode: OpenCodeConfig,
-    pub acp: AcpConfig,
-    pub local_v1: LocalV1Config,
 }
 
 /// In-memory warm sessions keyed by the full account-scoped [`SessionKey`].
@@ -1240,12 +1036,15 @@ impl RuntimeAdapter for FakeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::AkortDaemon;
     use crate::harness::CAPABILITY_KEYS;
     use crate::harness::adapters::claude::CLAUDE_COMPETING_ORCHESTRATION_TOOLS;
     use crate::harness::adapters::claude::CLAUDE_WRITE_TOOLS;
     use crate::harness::adapters::opencode::OPENCODE_COMPETING_ORCHESTRATION_TOOLS;
     use crate::harness::adapters::opencode::OPENCODE_WRITE_TOOLS;
+    use crate::mcp::advisories::AdvisoryTracker;
     use CapabilitySupport::{Supported, Unavailable};
+    use akort_proto::v1;
 
     const BEARER: &str = "akort-agent:0198b1c0-7c2e-7a40-9d11-2a3b4c5d6e7f:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const BRIDGE: &str = "akort-bridge:0198b1c0-8d3f-7b51-ae22-3b4c5d6e7f80:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";

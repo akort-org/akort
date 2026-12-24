@@ -5,6 +5,7 @@ use crate::error::DaemonError;
 use crate::state::{DaemonState, ref_id};
 use crate::storage::run_detached;
 use crate::transcript::test_support::{Rng, row};
+use akort_proto::v1::IssueCode;
 
 type Model = BTreeMap<String, v1::TranscriptItem>;
 

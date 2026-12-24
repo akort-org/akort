@@ -2,13 +2,13 @@
 
 use akort_proto::v1;
 use rusqlite::{OptionalExtension as _, params};
-use serde::{Deserialize, Serialize};
 
 use super::super::reconcile::{DepFacts, Facts};
 use super::super::{
     ExplicitRequest, Intent, IntentClaim, RECONCILE_KIND, RepoBinding, gate, locate,
 };
 use super::settle;
+pub(crate) use crate::bound::reconcile_wait::{Answered, read_note};
 use crate::error::{Rejection, issue};
 use crate::mesh::interlock;
 use crate::plan_engine::{current_adoption, has_live_adoption_with_stamp, live_node};
@@ -214,14 +214,6 @@ pub(super) fn finish(tx: &Tx, claim: &Claim) -> Result<(), Rejection> {
     end_held(tx, claim, "done")
 }
 
-/// The answer of a finished explicit call, kept in its row beside the request.
-#[derive(Serialize, Deserialize)]
-struct Answered {
-    explicit: Option<ExplicitRequest>,
-    #[serde(default)]
-    note: Option<String>,
-}
-
 /// Leaves `note` for whoever waits for the claimed call.
 pub(super) fn leave_note(tx: &Tx, claim: &Claim, note: String) -> Result<(), Rejection> {
     let answered = Answered {
@@ -236,17 +228,6 @@ pub(super) fn leave_note(tx: &Tx, claim: &Claim, note: String) -> Result<(), Rej
         )
         .map(drop)
         .map_err(sql_error)
-}
-
-pub(super) fn read_note(key: &str, payload: Option<&[u8]>) -> Option<String> {
-    let decoded = serde_json::from_slice::<Answered>(payload.unwrap_or_default());
-    decoded.map_or_else(
-        |error| {
-            tracing::warn!(%key, %error, "undecodable reconcile intent; it has no note");
-            None
-        },
-        |answered| answered.note,
-    )
 }
 
 /// Puts the row back for a run on fresh facts; the last allowed claim records the failure instead.

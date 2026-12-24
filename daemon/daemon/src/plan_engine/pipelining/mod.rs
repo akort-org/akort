@@ -15,7 +15,7 @@ pub(crate) mod store;
 mod tip;
 pub(crate) mod view;
 mod wake;
-mod worker;
+pub(crate) mod worker;
 
 pub use crate::pipelining::{
     BaselineChange, Basis, BumpObservation, CodeReady, ContractBump, DepUpdate, IntentClaim, Move,

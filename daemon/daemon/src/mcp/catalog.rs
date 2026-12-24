@@ -4,8 +4,6 @@ use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 
 use crate::authz::{BuiltInTool, CanonicalRole, capability_allowed};
-use crate::daemon::{Actor, AkortDaemon};
-use crate::mcp::McpError;
 
 pub const SLICE_CAP_MAX_FILES: usize = 4;
 pub const DELEGATE_CUSTOM_TOOL_NAME: &str = "akort.delegate_custom";
@@ -197,6 +195,7 @@ pub enum Access {
     ReadOnlyGrantable,
 }
 
+pub use crate::mcp::tools::next_step::compute_next_step;
 use Access::{
     DirectDescendants as D2, Full as F, OwnWave as W1, ReadOnly as R3, ReadOnlyGrantable as G9,
     SeamPublish as S4, Subtree as T5, TestOffload as O7, UpdateOnly as U8,
@@ -581,16 +580,6 @@ pub struct NextStep {
     pub recommended_tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_args: Option<serde_json::Value>,
-}
-
-/// Seam for the `next_step` lane: compute the deterministic rail attached to every `akort.*` response.
-pub async fn compute_next_step(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    tool: McpTool,
-    outcome: Result<&serde_json::Value, &McpError>,
-) -> Result<NextStep, McpError> {
-    crate::mcp::tools::next_step::next_step_for(daemon, actor, Some(tool), outcome).await
 }
 
 pub const MCP_TOOL_PREFIX: &str = "akort.";

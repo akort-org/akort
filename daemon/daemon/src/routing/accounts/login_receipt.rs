@@ -13,7 +13,7 @@ use crate::v1;
 pub(crate) const LOGIN_SESSION_KIND: &str = "local_account_login";
 
 /// The session a committed receipt asks to run; a refused or already settled one asks for none.
-pub(super) fn open_session(receipt: &v1::Receipt) -> Option<String> {
+pub(crate) fn open_session(receipt: &v1::Receipt) -> Option<String> {
     let session = receipt.result.as_ref()?;
     (is_open(receipt) && session.kind == LOGIN_SESSION_KIND).then(|| session.id.clone())
 }
@@ -23,7 +23,7 @@ fn is_open(receipt: &v1::Receipt) -> bool {
 }
 
 /// What is left to tell the client about a login that ended.
-pub(super) enum LoginEnd {
+pub(crate) enum LoginEnd {
     /// The transaction that added the account settled the receipt too.
     Settled,
     Refused(Rejection),
@@ -31,13 +31,13 @@ pub(super) enum LoginEnd {
 }
 
 impl LoginEnd {
-    pub(super) fn failed() -> Self {
+    pub(crate) fn failed() -> Self {
         Self::Failed(issue(v1::IssueCode::ProviderFailure))
     }
 }
 
 #[derive(Clone)]
-pub(super) struct LoginReceipt {
+pub(crate) struct LoginReceipt {
     daemon: Weak<AkortDaemon>,
     actor: String,
     device: String,
@@ -46,7 +46,7 @@ pub(super) struct LoginReceipt {
 
 impl LoginReceipt {
     /// `actor` is the one `accepted` is stored under.
-    pub(super) fn new(daemon: Weak<AkortDaemon>, actor: &Actor, accepted: &v1::Receipt) -> Self {
+    pub(crate) fn new(daemon: Weak<AkortDaemon>, actor: &Actor, accepted: &v1::Receipt) -> Self {
         Self {
             daemon,
             actor: actor.principal.clone(),
@@ -66,7 +66,7 @@ impl LoginReceipt {
     }
 
     /// Tells the client why no account was added; a daemon that is gone settles nothing.
-    pub(super) async fn settle(self, end: LoginEnd) {
+    pub(crate) async fn settle(self, end: LoginEnd) {
         let (phase, rejection) = match end {
             LoginEnd::Settled => return,
             LoginEnd::Refused(rejection) => (v1::ReceiptPhase::Rejected, rejection),

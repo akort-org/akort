@@ -1,7 +1,9 @@
 use super::*;
 use crate::clock::ManualClock;
-use crate::daemon::DaemonConfig;
-use chrono::TimeZone as _;
+use crate::daemon::{AkortDaemon, DaemonConfig};
+use chrono::{DateTime, TimeZone as _, Utc};
+use std::sync::Arc;
+use tokio::sync::watch;
 use v1::scheduled_task_trigger::Kind;
 
 struct TestEnv {

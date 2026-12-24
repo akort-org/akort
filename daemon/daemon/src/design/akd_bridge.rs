@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 mod compat;
 pub(crate) mod config;
-mod exec;
+pub(crate) mod exec;
 mod metadata;
 mod project;
-mod scope;
-mod workspace;
+pub(crate) mod scope;
+pub(crate) mod workspace;
 mod xml;
 
 use std::ffi::OsStr;

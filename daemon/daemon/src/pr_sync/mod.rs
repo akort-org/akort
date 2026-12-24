@@ -6,25 +6,28 @@ pub mod repo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use akort_proto::v1::{self, CheckStatus, IssueCode};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
-use rand::Rng;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use tonic::Status;
 use zeroize::Zeroizing;
 
 use crate::Io;
+pub use crate::bound::forge_outbox::{
+    drain_default_github_outbox, drain_forge_outbox, has_active_poller, host_vault,
+};
 use crate::clock::ts;
-use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, not_found};
 use crate::mesh::SecretVault;
 use crate::mission::bump;
 use crate::plan_engine::pipelining::{gate, hooks};
 use crate::plan_engine::review_gates::{is_merged, lane_blockers, lane_pr};
+pub use crate::pr_poller::{
+    PrSync, forge_credential_status, observe, observe_with_files, provision_forge_tokens, spawn,
+    spawn_github,
+};
 use crate::state::ref_id;
 use crate::storage::Tx;
 
@@ -148,7 +151,7 @@ fn parse_vault_record(bytes: &[u8]) -> Option<(ForgeToken, ForgeCredentialSource
     Some((ForgeToken::new(token), ForgeCredentialSource::Vault))
 }
 
-async fn credential_status_in_vault(
+pub(crate) async fn credential_status_in_vault(
     vault: &dyn SecretVault,
     forge_key: &str,
 ) -> ForgeCredentialStatus {
@@ -164,17 +167,6 @@ async fn credential_status_in_vault(
             None => ForgeCredentialStatus::NotProvisioned,
         },
         Err(_) => ForgeCredentialStatus::VaultError("credential vault read failed".into()),
-    }
-}
-
-/// The provisioning state of `forge_key` in the daemon's credential vault.
-pub async fn forge_credential_status(
-    daemon: &AkortDaemon,
-    forge_key: &str,
-) -> ForgeCredentialStatus {
-    match host_vault(daemon) {
-        Some(vault) => credential_status_in_vault(vault.as_ref(), forge_key).await,
-        None => ForgeCredentialStatus::VaultUnavailable,
     }
 }
 
@@ -373,64 +365,6 @@ pub enum Observed {
     Merged {
         newly: bool,
     },
-}
-
-/// Applies one observation against the PR row as it stands now; `run_once` instead fences against the row and repo root it polled for.
-pub async fn observe(daemon: &AkortDaemon, pr_id: &str, pr: &ForgePr) -> Result<Observed, Status> {
-    observe_with_files(daemon, pr_id, pr, None).await
-}
-
-/// [`observe`] that also replaces the PR's changed-file projection with `files` in the same transaction.
-pub async fn observe_with_files(
-    daemon: &AkortDaemon,
-    pr_id: &str,
-    pr: &ForgePr,
-    files: Option<&[ForgeChangedFile]>,
-) -> Result<Observed, Status> {
-    let id = pr_id.to_owned();
-    let target = daemon
-        .host(move |tx| {
-            let Some(pr) = tx.get::<v1::PullRequest>(&id) else {
-                return Ok(None);
-            };
-            Ok(Some(Target {
-                cursor: write_cursor(tx.sql, &id)?,
-                pr_id: id,
-                pr: pr.clone(),
-                project_id: None,
-                root: None,
-            }))
-        })
-        .await?
-        .map_err(crate::error::issue_status)?;
-    match target {
-        Some(target) => observe_target(daemon, target, pr, files.map(<[_]>::to_vec)).await,
-        None => Ok(Observed::Gone),
-    }
-}
-
-async fn observe_target(
-    daemon: &AkortDaemon,
-    target: Target,
-    pr: &ForgePr,
-    files: Option<Vec<ForgeChangedFile>>,
-) -> Result<Observed, Status> {
-    let pr = pr.clone();
-    daemon
-        .host(move |tx| {
-            let observed = apply(tx, &target, &pr)?;
-            if let (Some(files), false) = (files, observed == Observed::Gone) {
-                let head = if pr.head_sha.is_empty() {
-                    target.pr.head_sha.as_str()
-                } else {
-                    pr.head_sha.as_str()
-                };
-                sync_pr_files(tx, &target.pr_id, head, &files)?;
-            }
-            Ok(observed)
-        })
-        .await?
-        .map_err(crate::error::issue_status)
 }
 
 /// `pr_changes` key: a bounded prefix of `pr_id` plus a digest of the full `(pr_id, path)`, so it fits 256 bytes for any path.
@@ -745,7 +679,10 @@ pub(crate) fn sync_pr_files(
 }
 
 /// The ledger cursor of the PR row's last write; every put, including an unlink then relink that restores an identical row, advances it.
-fn write_cursor(sql: &rusqlite::Connection, pr_id: &str) -> Result<Option<i64>, Rejection> {
+pub(crate) fn write_cursor(
+    sql: &rusqlite::Connection,
+    pr_id: &str,
+) -> Result<Option<i64>, Rejection> {
     sql.query_row(
         "SELECT updated_cursor FROM entities WHERE kind = ?1 AND id = ?2",
         params![<v1::PullRequest as crate::state::Entity>::KIND, pr_id],
@@ -849,28 +786,11 @@ pub(crate) fn observe_check_with(
     Ok(())
 }
 
-/// Provisions configured forge credentials into the host vault; every forge key is checked before any is written.
-pub async fn provision_forge_tokens(
-    daemon: &AkortDaemon,
-    tokens: &BTreeMap<String, crate::state::SecretRef>,
-) -> Result<(), String> {
-    let unsupported = tokens
-        .keys()
-        .filter(|forge| forge.as_str() != GITHUB)
-        .count();
-    if unsupported > 0 {
-        return Err(format!(
-            "{unsupported} forge token entr{} name an unsupported forge (supported: {GITHUB})",
-            if unsupported == 1 { "y" } else { "ies" }
-        ));
-    }
-    for secret_ref in tokens.values() {
-        github::provision_token(daemon, secret_ref).await?;
-    }
-    Ok(())
-}
-
-fn apply(tx: &mut Tx, target: &Target, observed: &ForgePr) -> Result<Observed, Rejection> {
+pub(crate) fn apply(
+    tx: &mut Tx,
+    target: &Target,
+    observed: &ForgePr,
+) -> Result<Observed, Rejection> {
     if !still_current(tx, target)? {
         return Ok(Observed::Gone);
     }
@@ -1118,13 +1038,13 @@ fn settle_merge_stage(tx: &mut Tx, landing_key: &str) -> Result<(), Rejection> {
 
 /// What a failure backs off: one PR (a 404), one repo (transport or 5xx), or the whole token.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Scope {
+pub(crate) enum Scope {
     Credential,
     Repo(String),
     Pr(String),
 }
 
-fn scope_of(error: &ForgeError, repo: &str, pr_id: &str) -> Scope {
+pub(crate) fn scope_of(error: &ForgeError, repo: &str, pr_id: &str) -> Scope {
     match error {
         ForgeError::NotFound | ForgeError::Conflict(_) => Scope::Pr(pr_id.to_owned()),
         ForgeError::RateLimited { .. } | ForgeError::Unauthorized => Scope::Credential,
@@ -1133,283 +1053,19 @@ fn scope_of(error: &ForgeError, repo: &str, pr_id: &str) -> Scope {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Backoff {
-    failures: u32,
-    not_before: DateTime<Utc>,
+pub(crate) struct Backoff {
+    pub(crate) failures: u32,
+    pub(crate) not_before: DateTime<Utc>,
 }
 
 /// One poll and its fence: the PR row and its write cursor it was issued for and, when the slug came from a remote, the repo root it was read from.
 #[derive(Debug)]
-struct Target {
-    pr_id: String,
-    pr: v1::PullRequest,
-    cursor: Option<i64>,
-    project_id: Option<String>,
-    root: Option<PathBuf>,
-}
-
-/// Polls every watched, unmerged GitHub PR; backs off per repo and never polls a repo before its deadline.
-pub struct PrSync {
-    client: Arc<dyn ForgeClient>,
-    vault: Arc<dyn SecretVault>,
-    backoff: Mutex<BTreeMap<Scope, Backoff>>,
-}
-
-impl std::fmt::Debug for PrSync {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PrSync")
-            .field("backoff", &*self.backoff.lock())
-            .finish_non_exhaustive()
-    }
-}
-
-impl PrSync {
-    pub fn new(client: Arc<dyn ForgeClient>, vault: Arc<dyn SecretVault>) -> Self {
-        Self {
-            client,
-            vault,
-            backoff: Mutex::default(),
-        }
-    }
-
-    fn deadline(&self, scope: &Scope) -> Option<DateTime<Utc>> {
-        self.backoff.lock().get(scope).map(|b| b.not_before)
-    }
-
-    /// When `repo_id` may next be polled: the later of its own and its credential's backoff.
-    pub fn not_before(&self, forge_key: &str, repo_id: &str) -> Option<DateTime<Utc>> {
-        if forge_key != GITHUB {
-            return None;
-        }
-        self.deadline(&Scope::Credential)
-            .max(self.deadline(&Scope::Repo(repo_id.to_owned())))
-    }
-
-    pub fn pr_not_before(&self, pr_id: &str) -> Option<DateTime<Utc>> {
-        self.deadline(&Scope::Pr(pr_id.to_owned()))
-    }
-
-    fn succeeded(&self, repo_id: &str, pr_id: &str) {
-        let mut map = self.backoff.lock();
-        map.remove(&Scope::Credential);
-        map.remove(&Scope::Repo(repo_id.to_owned()));
-        map.remove(&Scope::Pr(pr_id.to_owned()));
-    }
-
-    /// At response time `now`, a rate limit waits for its latest hint; everything else waits an exponential, jittered, capped delay.
-    fn failed(&self, scope: Scope, now: DateTime<Utc>, error: &ForgeError) {
-        let mut map = self.backoff.lock();
-        let entry = map.entry(scope).or_insert(Backoff {
-            failures: 0,
-            not_before: now,
-        });
-        let exponent = entry.failures.min(16);
-        entry.failures = entry.failures.saturating_add(1);
-        let base = (BASE_BACKOFF * 2i32.pow(exponent)).min(MAX_BACKOFF);
-        let jitter_ms = rand::rng().random_range(0..=base.num_milliseconds() / 2);
-        let delay = base + Duration::milliseconds(jitter_ms);
-        entry.not_before = match error {
-            ForgeError::RateLimited { after, until } => after
-                .map(|after| now + after)
-                .max(*until)
-                .map_or(now + delay.max(SECONDARY_LIMIT_FLOOR), |at| at.max(now)),
-            _ => now + delay,
-        };
-    }
-
-    pub async fn credential_status(&self) -> ForgeCredentialStatus {
-        credential_status_in_vault(self.vault.as_ref(), GITHUB).await
-    }
-
-    async fn token(&self) -> Option<ForgeToken> {
-        load_token(self.vault.as_ref()).await
-    }
-
-    /// Executes queued forge writes and landings through this sync's client and vault.
-    pub async fn drain_outbox(&self, daemon: &AkortDaemon) -> Result<ForgeOutboxReport, Status> {
-        drain_forge_outbox(daemon, self.client.as_ref(), self.vault.as_ref()).await
-    }
-
-    /// One poll round over every due repo at the daemon clock's `now`.
-    pub async fn run_once(&self, daemon: &AkortDaemon) -> Result<RunReport, Status> {
-        let now = daemon.now();
-        let targets: Vec<Target> = daemon
-            .host(|tx| {
-                let s = tx.state();
-                s.tables
-                    .prs
-                    .values()
-                    .filter(|pr| {
-                        pr.watched
-                            && pr.forge_key == GITHUB
-                            && pr.queue_state != Some(v1::MergeQueueState::Merged as i32)
-                    })
-                    .map(|pr| {
-                        let pr_id = crate::state::ref_id(&pr.r#ref);
-                        Ok(Target {
-                            cursor: write_cursor(tx.sql, &pr_id)?,
-                            pr_id,
-                            pr: pr.clone(),
-                            root: None,
-                            project_id: s
-                                .internal
-                                .nodes
-                                .get(&pr.lane_id)
-                                .and_then(|meta| s.get::<v1::Mission>(&meta.mission_id))
-                                .map(|mission| mission.project_id.clone())
-                                .filter(|id| !id.is_empty()),
-                        })
-                    })
-                    .collect()
-            })
-            .await?
-            .map_err(crate::error::issue_status)?;
-        let (repos, unresolved) = resolve_slugs(daemon, targets).await?;
-        let mut report = RunReport {
-            unresolved,
-            ..RunReport::default()
-        };
-        if unresolved > 0 {
-            tracing::debug!(
-                unresolved,
-                "watched PRs without a GitHub remote are not polled"
-            );
-        }
-        let mut due = Vec::new();
-        for (repo, targets) in repos {
-            if self.not_before(GITHUB, &repo).is_some_and(|at| at > now) {
-                report.deferred += targets.len();
-            } else {
-                due.push((repo, targets));
-            }
-        }
-        if due.is_empty() {
-            return Ok(report);
-        }
-        let Some(token) = self.token().await else {
-            tracing::warn!(forge = GITHUB, "no forge credential; PR sync backs off");
-            self.failed(Scope::Credential, now, &ForgeError::Unauthorized);
-            report.deferred += due.iter().map(|(_, t)| t.len()).sum::<usize>();
-            return Ok(report);
-        };
-        let total: usize = due.iter().map(|(_, t)| t.len()).sum();
-        let mut attempted = 0;
-        'round: for (repo, targets) in due {
-            for target in targets {
-                if self.pr_not_before(&target.pr_id).is_some_and(|at| at > now) {
-                    continue;
-                }
-                attempted += 1;
-                let answer = self
-                    .client
-                    .pull_request(&token, &repo, target.pr.number)
-                    .await;
-                let answered = daemon.now();
-                let pr_id = target.pr_id.clone();
-                let failure = match &answer {
-                    Ok(observed) => observed.checks.as_ref().err().cloned(),
-                    Err(error) => Some(error.clone()),
-                };
-                if let Ok(observed) = answer {
-                    self.succeeded(&repo, &pr_id);
-                    report.polled += 1;
-                    let mut credential_limit = None;
-                    let files = match self
-                        .client
-                        .pull_request_files(&token, &repo, target.pr.number)
-                        .await
-                    {
-                        Ok(files) => files,
-                        Err(
-                            error @ (ForgeError::RateLimited { .. } | ForgeError::Unauthorized),
-                        ) => {
-                            credential_limit = Some((daemon.now(), error));
-                            None
-                        }
-                        Err(error) => {
-                            tracing::warn!(forge = GITHUB, %repo, pr = %pr_id, %error, "forge file listing failed; keeping the stored changes");
-                            None
-                        }
-                    };
-                    let outcome = observe_target(daemon, target, &observed, files).await?;
-                    if outcome == (Observed::Merged { newly: true }) {
-                        report.merged.push(pr_id.clone());
-                    }
-                    if let Some((at, error)) = credential_limit {
-                        tracing::warn!(forge = GITHUB, %repo, pr = %pr_id, %error, "forge file listing hit a credential limit; backing off");
-                        self.failed(Scope::Credential, at, &error);
-                        break 'round;
-                    }
-                } else {
-                    report.failed += 1;
-                }
-                let Some(error) = failure else { continue };
-                tracing::warn!(forge = GITHUB, %repo, pr = %pr_id, %error, "forge poll failed; backing off");
-                let scope = scope_of(&error, &repo, &pr_id);
-                let (credential, shared) =
-                    (scope == Scope::Credential, !matches!(scope, Scope::Pr(_)));
-                self.failed(scope, answered, &error);
-                if credential {
-                    break 'round;
-                }
-                if shared {
-                    break;
-                }
-            }
-        }
-        report.deferred += total - attempted;
-        Ok(report)
-    }
-}
-
-/// Groups targets by GitHub `owner/name`: a slug `repo_id` passes through, others read their project repo's remotes.
-async fn resolve_slugs(
-    daemon: &AkortDaemon,
-    targets: Vec<Target>,
-) -> Result<(BTreeMap<String, Vec<Target>>, usize), Status> {
-    let projects: BTreeSet<String> = targets
-        .iter()
-        .filter(|t| !repo::valid_repo(&t.pr.repo_id))
-        .filter_map(|t| t.project_id.clone())
-        .collect();
-    let roots: BTreeMap<String, PathBuf> = if projects.is_empty() {
-        BTreeMap::new()
-    } else {
-        daemon
-            .query_ledger(move |sql| {
-                let mut roots = BTreeMap::new();
-                for project in projects {
-                    if let Some(root) = crate::docs::bound_root(sql, &project)? {
-                        roots.insert(project, root);
-                    }
-                }
-                Ok(roots)
-            })
-            .await?
-    };
-    tokio::task::spawn_blocking(move || {
-        let mut repos: BTreeMap<String, Vec<Target>> = BTreeMap::new();
-        let mut unresolved = 0;
-        for mut target in targets {
-            let slug = if repo::valid_repo(&target.pr.repo_id) {
-                Some(target.pr.repo_id.clone())
-            } else {
-                let root = target
-                    .project_id
-                    .as_ref()
-                    .and_then(|project| roots.get(project));
-                target.root = root.cloned();
-                root.and_then(|root| repo::remote_slug(root, &target.pr.repo_id))
-            };
-            match slug {
-                Some(slug) => repos.entry(slug).or_default().push(target),
-                None => unresolved += 1,
-            }
-        }
-        (repos, unresolved)
-    })
-    .await
-    .map_err(|_| Status::internal("PR repo resolution task failed"))
+pub(crate) struct Target {
+    pub(crate) pr_id: String,
+    pub(crate) pr: v1::PullRequest,
+    pub(crate) cursor: Option<i64>,
+    pub(crate) project_id: Option<String>,
+    pub(crate) root: Option<PathBuf>,
 }
 
 pub const OUTBOX_KIND_LAND_LANE: &str = "land_lane";
@@ -1459,54 +1115,15 @@ pub struct ForgeOutboxReport {
 }
 
 /// Process-wide so it needs no daemon field; `notify_waiters` wakes every daemon's drain loop and never leaves a stray permit.
-static FORGE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub(crate) static FORGE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 type DrainLocks = BTreeMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// Per-daemon drain locks keyed by state dir, so one outbox row is never sent twice while other daemons drain freely.
-static DRAINS: Mutex<DrainLocks> = Mutex::new(BTreeMap::new());
+pub(crate) static DRAINS: Mutex<DrainLocks> = Mutex::new(BTreeMap::new());
 
 /// Live [`spawn`] pollers per daemon state dir.
-static POLLERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
-
-fn drain_lock(daemon: &AkortDaemon) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = DRAINS.lock();
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    let key = daemon.state_dir().to_path_buf();
-    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    lock
-}
-
-struct PollerGuard(PathBuf);
-
-impl PollerGuard {
-    fn new(daemon: &AkortDaemon) -> Self {
-        let key = daemon.state_dir().to_path_buf();
-        *POLLERS.lock().entry(key.clone()).or_default() += 1;
-        Self(key)
-    }
-}
-
-impl Drop for PollerGuard {
-    fn drop(&mut self) {
-        let mut pollers = POLLERS.lock();
-        if let Some(count) = pollers.get_mut(&self.0) {
-            *count -= 1;
-            if *count == 0 {
-                pollers.remove(&self.0);
-            }
-        }
-    }
-}
-
-/// Whether a [`spawn`] poller is running for `daemon`, so other workers wake it instead of draining themselves.
-pub fn has_active_poller(daemon: &AkortDaemon) -> bool {
-    POLLERS.lock().contains_key(daemon.state_dir())
-}
+pub(crate) static POLLERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// Wakes forge outbox drains now; call after committing a forge or landing intent.
 pub fn wake_forge_outbox() {
@@ -1514,7 +1131,7 @@ pub fn wake_forge_outbox() {
 }
 
 /// The GitHub token stored in `vault`; read failures and malformed records log without detail.
-async fn load_token(vault: &dyn SecretVault) -> Option<ForgeToken> {
+pub(crate) async fn load_token(vault: &dyn SecretVault) -> Option<ForgeToken> {
     match vault.get(&token_key(GITHUB)).await {
         Ok(Some(bytes)) => {
             let token = parse_vault_record(&bytes).map(|(token, _)| token);
@@ -1538,15 +1155,15 @@ async fn load_token(vault: &dyn SecretVault) -> Option<ForgeToken> {
 }
 
 #[derive(Debug)]
-struct OutboxRow {
+pub(crate) struct OutboxRow {
     intent_key: String,
-    kind: String,
+    pub(crate) kind: String,
     target_id: String,
     payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     Completed,
     Failed,
     Retryable,
@@ -1554,7 +1171,7 @@ enum Step {
 }
 
 impl ForgeOutboxReport {
-    fn count(&mut self, step: Step) {
+    pub(crate) fn count(&mut self, step: Step) {
         match step {
             Step::Completed => self.completed += 1,
             Step::Failed => self.failed += 1,
@@ -1564,12 +1181,14 @@ impl ForgeOutboxReport {
     }
 }
 
-enum Prep<T> {
+pub(crate) enum Prep<T> {
     Done(Step),
     Run(T),
 }
 
-fn open_forge_rows(sql: &rusqlite::Connection) -> Result<Vec<OutboxRow>, rusqlite::Error> {
+pub(crate) fn open_forge_rows(
+    sql: &rusqlite::Connection,
+) -> Result<Vec<OutboxRow>, rusqlite::Error> {
     let mut stmt = sql.prepare(
         "SELECT intent_key, kind, target_id, payload FROM outbox
          WHERE kind IN (?1, ?2, ?3, ?4, ?5) AND state IN ('pending', 'claimed')
@@ -1689,8 +1308,8 @@ fn retryable(error: &ForgeError) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct Landing {
-    key: String,
+pub(crate) struct Landing {
+    pub(crate) key: String,
     lane_id: String,
     head: String,
 }
@@ -1901,10 +1520,10 @@ enum ForgeCall {
 }
 
 #[derive(Debug)]
-struct MergeJob {
+pub(crate) struct MergeJob {
     intent_key: String,
     generation: i64,
-    landing: Landing,
+    pub(crate) landing: Landing,
     pr_id: String,
     repo_id: String,
     number: u64,
@@ -1918,7 +1537,7 @@ fn landing_blocked(tx: &Tx, landing: &Landing, pr: &v1::PullRequest) -> Result<b
 }
 
 /// Claims a landing row and advances it as far as it can go without the forge: verify, idempotent merge, cleanup.
-fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejection> {
+pub(crate) fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejection> {
     use v1::LandingStageState as S;
     let Some(generation) = claim(tx, &row.intent_key)? else {
         return Ok(Prep::Done(Step::Skipped));
@@ -2016,7 +1635,7 @@ fn prepare_landing(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<MergeJob>, Rejec
     Ok(Prep::Done(step))
 }
 
-async fn run_merge(
+pub(crate) async fn run_merge(
     client: &dyn ForgeClient,
     token: &ForgeToken,
     job: &MergeJob,
@@ -2045,7 +1664,7 @@ async fn run_merge(
     }
 }
 
-fn settle_merge(
+pub(crate) fn settle_merge(
     tx: &mut Tx,
     job: &MergeJob,
     outcome: Result<ForgeMergeOutcome, ForgeError>,
@@ -2125,8 +1744,8 @@ impl ForgeWrite {
 }
 
 #[derive(Debug)]
-struct WriteJob {
-    intent_key: String,
+pub(crate) struct WriteJob {
+    pub(crate) intent_key: String,
     generation: i64,
     write: ForgeWrite,
     repo_id: String,
@@ -2134,7 +1753,7 @@ struct WriteJob {
     root: Option<PathBuf>,
 }
 
-fn prepare_write(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<WriteJob>, Rejection> {
+pub(crate) fn prepare_write(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<WriteJob>, Rejection> {
     let Some(generation) = claim(tx, &row.intent_key)? else {
         return Ok(Prep::Done(Step::Skipped));
     };
@@ -2161,7 +1780,7 @@ fn prepare_write(tx: &mut Tx, row: &OutboxRow) -> Result<Prep<WriteJob>, Rejecti
     }))
 }
 
-async fn run_write(
+pub(crate) async fn run_write(
     client: &dyn ForgeClient,
     token: &ForgeToken,
     job: &WriteJob,
@@ -2188,7 +1807,7 @@ async fn run_write(
     }
 }
 
-fn settle_write(
+pub(crate) fn settle_write(
     tx: &mut Tx,
     job: &WriteJob,
     outcome: Result<(), ForgeError>,
@@ -2205,151 +1824,6 @@ fn settle_write(
     Ok(step)
 }
 
-async fn drive_row(
-    daemon: &AkortDaemon,
-    client: &dyn ForgeClient,
-    token: &ForgeToken,
-    row: OutboxRow,
-) -> Result<Step, Status> {
-    let row = Arc::new(row);
-    let landing = matches!(
-        row.kind.as_str(),
-        OUTBOX_KIND_LAND_LANE | OUTBOX_KIND_RETRY_LANDING
-    );
-    if landing {
-        let prep_row = row.clone();
-        let prep = daemon
-            .host(move |tx| prepare_landing(tx, &prep_row))
-            .await?
-            .map_err(crate::error::issue_status)?;
-        let job = match prep {
-            Prep::Done(step) => return Ok(step),
-            Prep::Run(job) => job,
-        };
-        let outcome = run_merge(client, token, &job).await;
-        if let Err(error) = &outcome {
-            tracing::warn!(forge = GITHUB, landing = %job.landing.key, %error, "forge merge did not complete");
-        }
-        return daemon
-            .host(move |tx| settle_merge(tx, &job, outcome))
-            .await?
-            .map_err(crate::error::issue_status);
-    }
-    let prep_row = row.clone();
-    let prep = daemon
-        .host(move |tx| prepare_write(tx, &prep_row))
-        .await?
-        .map_err(crate::error::issue_status)?;
-    let job = match prep {
-        Prep::Done(step) => return Ok(step),
-        Prep::Run(job) => job,
-    };
-    let outcome = run_write(client, token, &job).await;
-    if let Err(error) = &outcome {
-        tracing::warn!(forge = GITHUB, intent = %job.intent_key, %error, "forge write did not complete");
-    }
-    daemon
-        .host(move |tx| settle_write(tx, &job, outcome))
-        .await?
-        .map_err(crate::error::issue_status)
-}
-
-/// Executes every open landing and forge-write intent in outbox order; each row is fenced by its claim generation so a restart or retry never double-applies.
-pub async fn drain_forge_outbox(
-    daemon: &AkortDaemon,
-    client: &dyn ForgeClient,
-    vault: &dyn SecretVault,
-) -> Result<ForgeOutboxReport, Status> {
-    let lock = drain_lock(daemon);
-    let _serial = lock.lock().await;
-    let rows = daemon
-        .query_ledger(|sql| open_forge_rows(sql).map_err(Into::into))
-        .await?;
-    let mut report = ForgeOutboxReport::default();
-    if rows.is_empty() {
-        return Ok(report);
-    }
-    let Some(token) = load_token(vault).await else {
-        report.retryable = rows.len();
-        return Ok(report);
-    };
-    for row in rows {
-        report.count(drive_row(daemon, client, &token, row).await?);
-    }
-    Ok(report)
-}
-
-/// Drains through GitHub with the daemon's vault; without a vault or a provisioned token it makes no call.
-pub async fn drain_default_github_outbox(
-    daemon: &AkortDaemon,
-) -> Result<ForgeOutboxReport, Status> {
-    static CLIENT: std::sync::OnceLock<github::GithubClient> = std::sync::OnceLock::new();
-    let Some(vault) = host_vault(daemon) else {
-        return Ok(ForgeOutboxReport::default());
-    };
-    if load_token(vault.as_ref()).await.is_none() {
-        return Ok(ForgeOutboxReport::default());
-    }
-    let client = CLIENT.get_or_init(github::GithubClient::new);
-    drain_forge_outbox(daemon, client, vault.as_ref()).await
-}
-
-/// The daemon's credential vault, when the host configured one.
-pub fn host_vault(daemon: &AkortDaemon) -> Option<Arc<dyn SecretVault>> {
-    daemon.mesh().credentials()?.vault().ok().cloned()
-}
-
-/// GitHub sync over the daemon's credential vault; without a vault the task ends at once.
-pub fn spawn_github(
-    daemon: Arc<AkortDaemon>,
-    interval: std::time::Duration,
-) -> tokio::task::JoinHandle<()> {
-    match host_vault(&daemon) {
-        Some(vault) => {
-            let sync = PrSync::new(Arc::new(github::GithubClient::new()), vault);
-            spawn(daemon, Arc::new(sync), interval)
-        }
-        None => {
-            tracing::info!("no credential vault; PR forge sync disabled");
-            tokio::spawn(async {})
-        }
-    }
-}
-
-/// Polls with [`PrSync::run_once`] then drains the forge outbox every `interval` (floored to [`MIN_POLL_INTERVAL`]), and drains alone on [`wake_forge_outbox`], until daemon shutdown.
-pub fn spawn(
-    daemon: Arc<AkortDaemon>,
-    sync: Arc<PrSync>,
-    interval: std::time::Duration,
-) -> tokio::task::JoinHandle<()> {
-    let interval = interval.max(MIN_POLL_INTERVAL);
-    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
-    let poller = PollerGuard::new(&daemon);
-    tokio::spawn(async move {
-        let _poller = poller;
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut woken = Box::pin(FORGE_WAKE.notified());
-        woken.as_mut().enable();
-        loop {
-            let poll = tokio::select! {
-                _ = shutdown.wait_for(|stopped| *stopped) => return,
-                _ = ticker.tick() => true,
-                _ = woken.as_mut() => false,
-            };
-            // Re-arm before working so a wake committed mid-round is never lost.
-            woken = Box::pin(FORGE_WAKE.notified());
-            woken.as_mut().enable();
-            if poll && let Err(status) = sync.run_once(&daemon).await {
-                tracing::warn!(%status, "PR forge sync round failed; retrying next tick");
-            }
-            if let Err(status) = sync.drain_outbox(&daemon).await {
-                tracing::warn!(%status, "forge outbox drain failed; retrying next tick");
-            }
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     mod follow_up;
@@ -2357,10 +1831,12 @@ mod tests {
 
     use super::*;
     use crate::DaemonConfig;
+    use crate::daemon::AkortDaemon;
     use crate::error::DaemonError;
     use crate::mesh::credentials::{CredentialConfig, LeaseStore};
     use crate::mesh::vault::MemoryVault;
     use crate::state::SecretRef;
+    use std::sync::Arc;
 
     const TOKEN: &str = "ghp_UNITprovisioned0123456789";
 

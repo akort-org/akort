@@ -26,6 +26,7 @@ use super::{
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
+use crate::plan_engine::verify::worker;
 pub(crate) use crate::plan_engine::verify::{DIR_SYNCS, WAKE, wake};
 use crate::plan_engine::{canonical_path, canonical_scope};
 use crate::state::{DaemonState, FailedEntry};
@@ -1205,6 +1206,23 @@ fn dir_entries(dir: &Path) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Starts the `verify:*` outbox consumer; it exits on daemon shutdown.
+pub fn spawn_verify_worker(
+    daemon: Arc<AkortDaemon>,
+    config: VerifyConfig,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(worker::run(daemon, config))
+}
+
+/// Boot/maintenance recovery: re-attach spooled manifests, drop stale orphans and snapshot worktrees.
+pub async fn sweep_orphans(
+    daemon: &AkortDaemon,
+    config: &VerifyConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Status> {
+    worker::recover(daemon, config, now).await
 }
 
 #[cfg(test)]
