@@ -32,7 +32,7 @@ impl ScaleApp {
             session.composer_draft.clear();
             session.projects_loaded = true;
             session.assume_transcript_interest(COORDINATOR_TRANSCRIPT, &thread_id(0));
-            session.receive_store_snapshot(Arc::new(scale.snapshot()), cx);
+            session.publish_for_test(Arc::new(scale.snapshot()), cx);
         });
         cx.run_until_parked();
         scale_counters::take();
@@ -57,7 +57,7 @@ impl ScaleApp {
             let mut next = (*session.snapshot).clone();
             next.revision += 1;
             edit(&mut next);
-            session.receive_store_snapshot(Arc::new(next), cx);
+            session.publish_for_test(Arc::new(next), cx);
         });
     }
 

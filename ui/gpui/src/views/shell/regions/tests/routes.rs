@@ -144,11 +144,11 @@ fn both_signals_in_one_update_reach_every_region(cx: &mut TestAppContext) {
                 change_store(part, &mut next);
             }
             if store_first {
-                session.receive_store_snapshot(Arc::new(next), cx);
+                session.publish_for_test(Arc::new(next), cx);
                 session.set_dev_mode(true, cx);
             } else {
                 session.set_dev_mode(true, cx);
-                session.receive_store_snapshot(Arc::new(next), cx);
+                session.publish_for_test(Arc::new(next), cx);
             }
         });
         let after = picture(&mut app);

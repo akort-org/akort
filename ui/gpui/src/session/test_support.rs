@@ -1,6 +1,40 @@
 //! What tests outside the session need of its private state.
 
-use super::interests;
+use std::sync::Arc;
+
+use akort_client::StoreSnapshot;
+use gpui::Context;
+
+use super::request_answers::SentAnswer;
+use super::{DesktopSession, interests};
+use crate::v1;
 
 pub(crate) const COORDINATOR_QUEUE: &str = interests::COORDINATOR_QUEUE;
 pub(crate) const COORDINATOR_TRANSCRIPT: &str = interests::COORDINATOR_TRANSCRIPT;
+
+impl DesktopSession {
+    /// Takes `next` in as the store listener does.
+    pub(crate) fn publish_for_test(&mut self, next: Arc<StoreSnapshot>, cx: &mut Context<Self>) {
+        self.receive_store_snapshot(next, cx);
+    }
+
+    /// Interests that follow the transcript of `thread_id`.
+    pub(crate) fn covering_for_test(&self, thread_id: &str) -> Vec<String> {
+        self.turns.covering(thread_id)
+    }
+
+    pub(crate) fn fail_outgoing_for_test(
+        &mut self,
+        request_id: &str,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.fail_outgoing(request_id, reason, cx);
+    }
+
+    /// The host accepts that `request_id`, a model approval, was denied.
+    pub(crate) fn accept_model_denial_for_test(&mut self, request_id: &str) {
+        let receipt = v1::Receipt::default();
+        self.record_accepted(request_id, &SentAnswer::DenyModel, &receipt);
+    }
+}

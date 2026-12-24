@@ -54,4 +54,6 @@ impl OpenRequests {
 }
 
 #[cfg(test)]
+mod count_tests;
+#[cfg(test)]
 mod tests;

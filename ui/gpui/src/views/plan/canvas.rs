@@ -63,6 +63,3 @@ pub(super) fn render_canvas(
         .child(footer)
         .into_any_element()
 }
-
-#[cfg(test)]
-mod tests;

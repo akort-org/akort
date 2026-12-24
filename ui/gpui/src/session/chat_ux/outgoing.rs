@@ -242,7 +242,12 @@ impl DesktopSession {
     }
 
     /// Gives an unsent message back: to an empty composer, else to its row in the conversation.
-    pub(super) fn fail_outgoing(&mut self, request_id: &str, reason: &str, cx: &mut Context<Self>) {
+    pub(in crate::session) fn fail_outgoing(
+        &mut self,
+        request_id: &str,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(position) = self.outgoing.position(request_id) else {
             return;
         };

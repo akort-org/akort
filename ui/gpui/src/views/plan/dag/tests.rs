@@ -10,52 +10,8 @@ use akort_client::shadow::atlas::{
 use crate::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN};
 use crate::v1;
 use crate::views::plan::camera::plan_fit_camera;
-use crate::views::plan::dag::{PlanDagLayout, layout_plan_dag_from_snapshot};
-
-fn eval_cubic(curve: [(f32, f32); 4], t: f32) -> (f32, f32) {
-    let u = 1.0 - t;
-    let x = u * u * u * curve[0].0
-        + 3.0 * u * u * t * curve[1].0
-        + 3.0 * u * t * t * curve[2].0
-        + t * t * t * curve[3].0;
-    let y = u * u * u * curve[0].1
-        + 3.0 * u * u * t * curve[1].1
-        + 3.0 * u * t * t * curve[2].1
-        + t * t * t * curve[3].1;
-    (x, y)
-}
-
-pub(in crate::views::plan) fn assert_dag_edges_clear_intervening_cards(dag: &PlanDagLayout) {
-    for edge in &dag.edges {
-        assert!(!edge.segments.is_empty(), "edge has no segments");
-        for &seg in &edge.segments {
-            assert!(
-                seg[3].0 >= seg[0].0,
-                "edge {} -> {} must flow left-to-right without U-loops: {seg:?}",
-                edge.prerequisite_id,
-                edge.dependent_id
-            );
-            for step in 1..40 {
-                let t = step as f32 / 40.0;
-                let (px_x, px_y) = eval_cubic(seg, t);
-                for card in &dag.nodes {
-                    if card.id == edge.prerequisite_id || card.id == edge.dependent_id {
-                        continue;
-                    }
-                    let hits = px_x >= card.rect.x - 2.0
-                        && px_x <= card.rect.right() + 2.0
-                        && px_y >= card.rect.y - 2.0
-                        && px_y <= card.rect.bottom() + 2.0;
-                    assert!(
-                        !hits,
-                        "edge {} -> {} at t={t:.2} ({px_x:.1},{px_y:.1}) intersects {} ({:?})",
-                        edge.prerequisite_id, edge.dependent_id, card.id, card.rect
-                    );
-                }
-            }
-        }
-    }
-}
+use crate::views::plan::dag::layout_plan_dag_from_snapshot;
+use crate::views::plan::test_support::assert_dag_edges_clear_intervening_cards;
 
 #[test]
 fn dag_edges_never_pass_behind_intervening_cards() {

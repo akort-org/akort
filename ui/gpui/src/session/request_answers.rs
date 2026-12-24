@@ -1,7 +1,5 @@
 //! Answers to owner requests: one in flight per request, settled only by a receipt or the host's own row.
 
-#[cfg(test)]
-mod count_tests;
 mod host;
 
 use std::collections::HashMap;
@@ -19,7 +17,7 @@ type OnAccepted = Box<dyn FnOnce(&mut DesktopSession, &mut Context<DesktopSessio
 type Reply = Result<Result<v1::Receipt, ClientError>, tokio::task::JoinError>;
 
 #[derive(Clone)]
-enum SentAnswer {
+pub(super) enum SentAnswer {
     Answer(v1::RequestAnswer),
     ApproveModel(v1::ModelApprovalBinding),
     DenyModel,
@@ -174,7 +172,12 @@ impl DesktopSession {
     }
 
     /// An accepted receipt settles the request even before, or without, a newer row.
-    fn record_accepted(&mut self, request_id: &str, sent: &SentAnswer, receipt: &v1::Receipt) {
+    pub(super) fn record_accepted(
+        &mut self,
+        request_id: &str,
+        sent: &SentAnswer,
+        receipt: &v1::Receipt,
+    ) {
         let Some(mut row) = self.known_request(request_id).cloned() else {
             return;
         };

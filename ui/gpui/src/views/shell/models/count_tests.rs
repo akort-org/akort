@@ -4,11 +4,10 @@ use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext};
 
-use super::SentAnswer;
+use super::OpenRequests;
 use crate::session::DesktopSession;
 use crate::test_support::test_session;
 use crate::v1;
-use crate::views::shell::OpenRequests;
 
 fn request(id: &str, revision: u64, resolved: bool) -> v1::OwnerRequest {
     v1::OwnerRequest {
@@ -36,7 +35,7 @@ impl Harness<'_> {
             next.revision += 1_000_000;
             let rows = rows.map(|row| (row.r#ref.clone().unwrap_or_default().id, row));
             next.requests = Arc::new(rows.into_iter().collect());
-            session.receive_store_snapshot(Arc::new(next), cx);
+            session.publish_for_test(Arc::new(next), cx);
         });
     }
 
@@ -61,8 +60,7 @@ fn the_count_matches_the_open_requests_at_every_step(cx: &mut TestAppContext) {
     h.assert_open(2, "both open");
 
     h.session.update(h.cx, |session, _| {
-        let receipt = v1::Receipt::default();
-        session.record_accepted("one", &SentAnswer::DenyModel, &receipt);
+        session.accept_model_denial_for_test("one");
     });
     h.assert_open(1, "one accepted, the store still has it open");
 

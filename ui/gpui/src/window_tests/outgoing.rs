@@ -5,9 +5,9 @@ use std::sync::Arc;
 use akort_client::StoreSnapshot;
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 
-use super::OutgoingPhase;
 use crate::scale_counters::Surface;
-use crate::session::interests::{COORDINATOR_QUEUE, COORDINATOR_TRANSCRIPT};
+use crate::session::OutgoingPhase;
+use crate::session::test_support::{COORDINATOR_QUEUE, COORDINATOR_TRANSCRIPT};
 use crate::test_support::scale::{Scale, mission_id, put_row, row_id, thread_id};
 use crate::v1;
 use crate::views::coordinator::coordinator_composer_focus_handle;
@@ -364,7 +364,7 @@ fn a_send_that_fails_after_a_thread_switch_returns_to_its_own_draft(cx: &mut Tes
     let request_id = sent.request_id.clone();
     sent.app.act(|s, cx| {
         s.active_mission_id = mission_id(1);
-        s.fail_outgoing(&request_id, "refused", cx);
+        s.fail_outgoing_for_test(&request_id, "refused", cx);
         assert_eq!(
             s.composer_draft, "",
             "the open thread's composer is left alone"

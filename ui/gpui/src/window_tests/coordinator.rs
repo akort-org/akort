@@ -1,15 +1,18 @@
 //! What a reader of the live conversation sees in the main window: refreshes, jumps, selection and late images.
 
+use std::sync::Arc;
+
+use akort_client::StoreSnapshot;
 use gpui::{
-    Bounds, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point,
+    Bounds, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px,
 };
 
-use super::*;
+use crate::composer::delivery::TurnState;
 use crate::test_support::scale::{Scale, put_row, row_id, thread_id};
 use crate::views::agent_chat::citations::TranscriptCitationUiState;
-use crate::views::agent_chat::delivery::TurnState;
 use crate::views::agent_chat::media::MediaArtifactCache;
 use crate::views::agent_chat::selectable_text::active_selection;
+use crate::views::chat_view::test_support as conversations;
 use crate::window_tests::scale::ScaleApp;
 
 const ROWS: usize = 60;
@@ -184,8 +187,8 @@ fn a_selection_belongs_to_the_conversation_and_outlives_its_row(cx: &mut TestApp
     assert_eq!(selected(&mut reader), Some(quoted));
     let vcx = &mut reader.0.vcx;
     let (holder, own) = vcx.update(|_, cx| {
-        let holder = registry::active_selection(cx).map(|(view, _)| view);
-        (holder, registry::views_of(&thread_id(0), cx))
+        let holder = conversations::active_selection(cx).map(|(view, _)| view);
+        (holder, conversations::views_of(&thread_id(0), cx))
     });
     assert_eq!(own, [holder.expect("a conversation holds it")]);
 }

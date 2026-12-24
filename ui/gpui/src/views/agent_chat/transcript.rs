@@ -308,7 +308,3 @@ pub(crate) fn format_timestamp(ts: Option<(i64, i32)>) -> String {
         .map(|dt| dt.format("%H:%M").to_string())
         .unwrap_or_default()
 }
-
-#[cfg(test)]
-#[path = "transcript_tests.rs"]
-mod tests;

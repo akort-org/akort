@@ -1,70 +1,16 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use akort_client::shadow::atlas::{
-    AGENT_COORDINATOR, AGENT_MAP_VIEW, ENV_LOCAL, MISSION_LIVE, THREAD_COORDINATOR, THREAD_MAP_VIEW,
+    AGENT_MAP_VIEW, MISSION_LIVE, THREAD_COORDINATOR, THREAD_MAP_VIEW,
 };
-use akort_client::{AkortStore, BackendMode, DeviceScope, SendOptions, connect};
-use gpui::{AppContext as _, Entity, TestAppContext};
+use akort_client::{AkortStore, SendOptions};
+use gpui::{Entity, TestAppContext};
 
 use super::submission::{SubmissionGuard, is_submitting};
-use crate::session::{DesktopSession, PanelTab, WindowKey, bootstrap_store};
+use crate::session::{DesktopSession, PanelTab};
+use crate::test_support::{open_transcripts, shadow_session, wait_until};
 use crate::v1::SendDeliveryMode as Mode;
 use crate::views::agent_chat::delivery::{TURN_LOADING, TurnState};
-use crate::views::popout::PopoutView;
-
-fn shadow_session(
-    cx: &mut TestAppContext,
-) -> (
-    Arc<tokio::runtime::Runtime>,
-    AkortStore,
-    Entity<DesktopSession>,
-) {
-    // Single-threaded: GPUI's test scheduler rejects wakes from other threads.
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
-    let (store, shadow, mission_id) = rt.block_on(async {
-        let connected = connect(BackendMode::Shadow).await.unwrap();
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner-test".to_owned(),
-            device_id: "desktop-local".to_owned(),
-        };
-        let store = AkortStore::new(connected.client.clone(), scope);
-        let mission_id = bootstrap_store(&store).await.unwrap();
-        (store, connected.shadow, mission_id)
-    });
-    let session = cx.new(|cx| {
-        DesktopSession::new(
-            rt.clone(),
-            store.clone(),
-            shadow,
-            "shadow",
-            mission_id,
-            false,
-            cx,
-        )
-    });
-    (rt, store, session)
-}
-
-fn wait_until(
-    cx: &mut TestAppContext,
-    rt: &tokio::runtime::Runtime,
-    session: &Entity<DesktopSession>,
-    pred: impl Fn(&DesktopSession) -> bool,
-) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !session.read_with(cx, |s, _| pred(s)) {
-        assert!(std::time::Instant::now() < deadline, "condition not met");
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
-        cx.run_until_parked();
-    }
-}
 
 #[gpui::test]
 fn guard_is_per_thread_and_released_by_drop(cx: &mut gpui::TestAppContext) {
@@ -149,55 +95,6 @@ fn restart_coordinator(rt: &tokio::runtime::Runtime, store: &AkortStore, text: &
 
 fn covering(cx: &TestAppContext, session: &Entity<DesktopSession>) -> usize {
     session.read_with(cx, |s, _| s.turns.covering(THREAD_MAP_VIEW).len())
-}
-
-/// Transcript interests the store really has open.
-fn open_transcripts(store: &AkortStore) -> usize {
-    let snapshot = store.snapshot();
-    let ids = snapshot.interests.iter().map(|status| &status.interest_id);
-    ids.filter(|id| id.contains("transcript")).count()
-}
-
-#[gpui::test]
-fn every_window_closes_exactly_the_transcripts_it_opened(cx: &mut TestAppContext) {
-    let (rt, store, session) = shadow_session(cx);
-    let known = |s: &DesktopSession| s.known_turn(THREAD_MAP_VIEW).is_some();
-    let before = open_transcripts(&store);
-    assert!(!session.read_with(cx, |s, _| known(s)));
-    session.update(cx, |s, cx| {
-        assert!(s.open_agent_inline_by_id(AGENT_MAP_VIEW, cx));
-    });
-    wait_until(cx, &rt, &session, known);
-
-    let popout = |cx: &mut TestAppContext, key: WindowKey| {
-        let session = session.clone();
-        cx.add_window(|window, cx| PopoutView::new(session, key, window, cx))
-    };
-    let chat = popout(cx, WindowKey::agent(MISSION_LIVE, AGENT_MAP_VIEW));
-    let other = popout(cx, WindowKey::agent(MISSION_LIVE, AGENT_COORDINATOR));
-    cx.run_until_parked();
-    assert_eq!(covering(cx, &session), 2, "the inline chat and its pop-out");
-    assert_eq!(open_transcripts(&store), before + 3);
-
-    session.update(cx, |s, cx| s.back_to_tree(cx));
-    wait_until(cx, &rt, &session, known);
-    assert_eq!(
-        open_transcripts(&store),
-        before + 2,
-        "the pop-out keeps its own"
-    );
-
-    other
-        .update(cx, |_, window, _| window.remove_window())
-        .unwrap();
-    cx.run_until_parked();
-    assert_eq!(covering(cx, &session), 1);
-    chat.update(cx, |_, window, _| window.remove_window())
-        .unwrap();
-    cx.run_until_parked();
-    assert_eq!(covering(cx, &session), 0);
-    assert_eq!(open_transcripts(&store), before);
-    assert!(!session.read_with(cx, |s, _| known(s)));
 }
 
 #[gpui::test]

@@ -21,7 +21,7 @@ pub use crate::composer::citations::{
     snapshot_proto_citations_for_thread, take_proto_citations_for_thread,
 };
 
-const HIGHLIGHT_DURATION: Duration = Duration::from_secs(2);
+pub(super) const HIGHLIGHT_DURATION: Duration = Duration::from_secs(2);
 const CHIP_SNIPPET_CHARS: usize = 72;
 const CARD_SNIPPET_CHARS: usize = 110;
 

@@ -23,6 +23,8 @@ mod state;
 mod test_host;
 #[cfg(test)]
 pub(in crate::views) mod test_rows;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 mod view;
 
 pub(crate) use model::{ChatModel, ChatStyle, CoordinatorModel, RouteSwitch};

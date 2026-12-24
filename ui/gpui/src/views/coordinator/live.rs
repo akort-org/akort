@@ -304,9 +304,6 @@ pub(super) fn follow_reader(
 }
 
 #[cfg(test)]
-#[path = "reader_tests.rs"]
-mod reader_tests;
-#[cfg(test)]
 #[path = "live_rows_tests.rs"]
 mod rows_tests;
 #[cfg(test)]

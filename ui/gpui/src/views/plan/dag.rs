@@ -382,4 +382,4 @@ pub(super) fn layout_plan_dag_from_snapshot(
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;

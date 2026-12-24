@@ -21,6 +21,8 @@ pub mod rich_text;
 mod row_height;
 pub(crate) mod rows;
 pub mod selectable_text;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 mod transcript;
 mod verification;
 
@@ -262,10 +264,6 @@ pub fn render_agent_chat_for_window(
 }
 
 #[cfg(test)]
-mod budget_tests;
-#[cfg(test)]
 mod reader_tests;
-#[cfg(test)]
-mod test_chat;
 #[cfg(test)]
 mod tests;

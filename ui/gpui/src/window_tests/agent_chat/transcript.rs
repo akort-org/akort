@@ -1,11 +1,18 @@
+//! The messages of one agent chat: their order, their place and which conversations stay open.
+
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use gpui::{TestAppContext, px};
+use akort_client::StoreSnapshot;
+use gpui::{App, TestAppContext, px};
 
-use super::super::test_chat::{Chat, Screen};
-use super::*;
+use super::test_chat::{Chat, Screen};
 use crate::scale_counters::Surface as Counted;
 use crate::test_support::scale::{coordinator_id, put_row, row_id, thread_id};
+use crate::v1;
+use crate::views::agent_chat::citations;
+use crate::views::agent_chat::test_support::{GROUP_GAP, TURN_GAP, row_gap};
+use crate::views::chat_view::test_support::{self as conversations, Surface, views_of};
 
 /// Most one-line rows that fit in the panel and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;
@@ -123,7 +130,7 @@ fn visit_others(chat: &mut Chat) {
     chat.app.vcx.update(|window, cx| {
         let window_id = window.window_handle().window_id();
         for ix in 0..20 {
-            registry::open(
+            conversations::open(
                 Surface::Popout,
                 window_id,
                 &format!("other-{ix}"),
@@ -136,7 +143,7 @@ fn visit_others(chat: &mut Chat) {
 
 fn views_of_inline(chat: &mut Chat) -> usize {
     let thread = thread_id(0);
-    let views = |cx: &mut App| registry::views_of(&thread, cx).len();
+    let views = |cx: &mut App| views_of(&thread, cx).len();
     chat.app.vcx.update(|_, cx| views(cx))
 }
 

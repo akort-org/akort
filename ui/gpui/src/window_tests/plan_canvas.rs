@@ -4,26 +4,21 @@ use std::sync::Arc;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
-use gpui::{KeyDownEvent, KeyUpEvent, MouseButton, point, px};
+use gpui::{
+    AppContext as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, PinchEvent,
+    ScrollDelta, ScrollEvent, VisualContext as _, point, px, size,
+};
 
+use crate::RootView;
 use crate::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN};
 use crate::session::{DesktopSession, PanelTab, bootstrap_store};
-use crate::views::plan::camera::PlanCanvasRegistry;
-use crate::views::plan::dag::layout_plan_dag_from_snapshot;
-use crate::views::plan::dag::tests::assert_dag_edges_clear_intervening_cards;
+use crate::shortcuts::register_keybindings;
+use crate::views::plan::test_support::{canvas, check_snapshot_layout};
 
 #[gpui::test]
 fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
     cx: &mut gpui::TestAppContext,
 ) {
-    use gpui::{
-        AppContext as _, Keystroke, Modifiers, PinchEvent, ScrollDelta, ScrollEvent,
-        VisualContext as _, size,
-    };
-
-    use crate::RootView;
-    use crate::shortcuts::register_keybindings;
-
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -61,10 +56,9 @@ fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
             !s.snapshot.plan_edges.is_empty(),
             "Seam A must project real snapshot.plan_edges"
         );
-        let dag = layout_plan_dag_from_snapshot(&s.snapshot.plan_nodes, &s.snapshot.plan_edges);
-        assert_eq!(dag.nodes.len(), s.snapshot.plan_nodes.len());
-        assert_eq!(dag.edges.len(), s.snapshot.plan_edges.len());
-        assert_dag_edges_clear_intervening_cards(&dag);
+        let (nodes, edges) = check_snapshot_layout(&s.snapshot);
+        assert_eq!(nodes, s.snapshot.plan_nodes.len());
+        assert_eq!(edges, s.snapshot.plan_edges.len());
         for node in s.snapshot.plan_nodes.values() {
             assert!(
                 node.title.as_deref().is_some_and(|t| !t.is_empty()),
@@ -84,9 +78,7 @@ fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
     });
     main_vcx.run_until_parked();
     let cam_after_pan = main_vcx.update(|_, cx| {
-        let slot = cx
-            .default_global::<PlanCanvasRegistry>()
-            .slot_mut(main_win_id);
+        let slot = canvas(main_win_id, cx);
         assert!(slot.camera_custom);
         slot.camera
     });
@@ -99,11 +91,7 @@ fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
         ..Default::default()
     });
     main_vcx.run_until_parked();
-    let cam_after_ctrl = main_vcx.update(|_, cx| {
-        cx.default_global::<PlanCanvasRegistry>()
-            .slot_mut(main_win_id)
-            .camera
-    });
+    let cam_after_ctrl = main_vcx.update(|_, cx| canvas(main_win_id, cx).camera);
     assert!(cam_after_ctrl.zoom > cam_after_pan.zoom && cam_after_ctrl.zoom <= CAMERA_ZOOM_MAX);
 
     // Trackpad pinch zooms around cursor within 0.15..=1.5.
@@ -113,21 +101,12 @@ fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
         ..Default::default()
     });
     main_vcx.run_until_parked();
-    let cam_after_pinch = main_vcx.update(|_, cx| {
-        cx.default_global::<PlanCanvasRegistry>()
-            .slot_mut(main_win_id)
-            .camera
-    });
+    let cam_after_pinch = main_vcx.update(|_, cx| canvas(main_win_id, cx).camera);
     assert!(cam_after_pinch.zoom < cam_after_ctrl.zoom && cam_after_pinch.zoom >= CAMERA_ZOOM_MIN);
 
     // Space+drag over canvas pans without opening an inline agent, and blur clears space_held.
     main_vcx.update(|window, cx| {
-        let handle = cx
-            .default_global::<PlanCanvasRegistry>()
-            .slot_mut(main_win_id)
-            .focus_handle
-            .clone()
-            .expect("plan focus handle");
+        let handle = canvas(main_win_id, cx).focus.expect("plan focus handle");
         handle.focus(window, cx);
     });
     main_vcx.simulate_event(KeyDownEvent {
@@ -151,9 +130,7 @@ fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
     });
     main_vcx.run_until_parked();
     let cam_after_drag = main_vcx.update(|_, cx| {
-        let slot = cx
-            .default_global::<PlanCanvasRegistry>()
-            .slot_mut(main_win_id);
+        let slot = canvas(main_win_id, cx);
         assert!(!slot.space_held);
         slot.camera
     });
@@ -172,11 +149,7 @@ fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
         Modifiers::none(),
     );
     main_vcx.run_until_parked();
-    let cam_after_mid = main_vcx.update(|_, cx| {
-        cx.default_global::<PlanCanvasRegistry>()
-            .slot_mut(main_win_id)
-            .camera
-    });
+    let cam_after_mid = main_vcx.update(|_, cx| canvas(main_win_id, cx).camera);
     assert_ne!(cam_after_mid.pan, cam_after_drag.pan);
 
     // Run ready wired to session.run_ready_lanes produces toast feedback on receipts/errors.

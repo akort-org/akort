@@ -18,6 +18,8 @@ mod page;
 mod pipelining;
 mod readiness;
 mod summary;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 mod toolbar;
 mod ui_state;
 

@@ -145,7 +145,3 @@ impl Reveal {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "settle_tests.rs"]
-mod tests;

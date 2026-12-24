@@ -1,9 +1,15 @@
-use gpui::{TestAppContext, VisualTestContext};
+//! A reveal moves the tree's camera and then leaves the window idle.
 
-use super::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{TestAppContext, VisualTestContext, px, size};
+
 use crate::session::WindowKey;
 use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
+use crate::v1;
 use crate::views::popout::PopoutView;
+use crate::views::tree::hover;
 use crate::window_tests::scale::ScaleApp;
 
 /// Far more frames than a move of the camera that is made to end at once.

@@ -26,8 +26,6 @@ use crate::shortcuts::DismissTarget;
 
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
 
-#[cfg(test)]
-pub(crate) use models::OpenRequests;
 pub use rail::grouped_projects;
 pub use status::{UpdatePillModel, footer_update_pill};
 

@@ -1,8 +1,6 @@
 mod follow;
 pub(in crate::session) mod grid_turns;
 pub(in crate::session) mod outgoing;
-#[cfg(test)]
-mod outgoing_tests;
 mod request;
 mod settlement;
 mod submission;

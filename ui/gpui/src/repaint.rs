@@ -64,6 +64,13 @@ fn repaint(
     }
 }
 
-#[cfg(test)]
-#[path = "views/repaint_tests.rs"]
-mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn registered_windows(cx: &App) -> usize {
+    cx.try_global::<WindowSurfaces>()
+        .map_or(0, |windows| windows.0.len())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn forget_windows(cx: &mut App) {
+    cx.default_global::<WindowSurfaces>().0.clear();
+}

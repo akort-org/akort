@@ -230,7 +230,7 @@ impl ThreadTurns {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn covering(&self, thread_id: &str) -> Vec<String> {
+    pub(in crate::session) fn covering(&self, thread_id: &str) -> Vec<String> {
         self.interests.with(|interests| {
             let mut ids: Vec<String> = interests
                 .iter()

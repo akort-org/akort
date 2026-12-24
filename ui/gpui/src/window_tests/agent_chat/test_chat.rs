@@ -5,11 +5,10 @@ use gpui::{
     SharedString, TestAppContext, VisualTestContext, point, px, size,
 };
 
-use super::transcript::row_gap;
 use crate::session::WindowKey;
 use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row, row_id, thread_id};
-use crate::views::chat_view::registry::{self, Surface};
-use crate::views::chat_view::{ChatView, RowId};
+use crate::views::agent_chat::test_support::row_gap;
+use crate::views::chat_view::test_support::{self as conversations, ChatView, RowId, Surface};
 use crate::views::popout::PopoutView;
 use crate::window_tests::scale::ScaleApp;
 
@@ -96,7 +95,7 @@ impl Screen {
         let surface = self.surface;
         self.vcx.update(|window, cx| {
             let window_id = window.window_handle().window_id();
-            registry::open(surface, window_id, &thread_id(thread), row_gap, cx)
+            conversations::open(surface, window_id, &thread_id(thread), row_gap, cx)
         })
     }
 

@@ -1,6 +1,8 @@
+//! A surface repaints alone, and every window is known by what draws it.
+
 use gpui::{TestAppContext, VisualTestContext, px, size};
 
-use super::*;
+use crate::repaint::{chat, forget_windows, panel, registered_windows};
 use crate::session::WindowKey;
 use crate::test_support::scale::{Scale, mission_id, thread_id};
 use crate::views::agent_chat::quote_active_assistant_selection;
@@ -23,10 +25,7 @@ fn open(cx: &mut TestAppContext) -> ScaleApp {
 }
 
 fn registered(cx: &TestAppContext) -> usize {
-    cx.read(|cx| {
-        cx.try_global::<WindowSurfaces>()
-            .map_or(0, |windows| windows.0.len())
-    })
+    cx.read(registered_windows)
 }
 
 #[gpui::test]
@@ -41,9 +40,7 @@ fn only_the_named_surface_is_drawn_again(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_window_without_surfaces_is_drawn_whole(cx: &mut TestAppContext) {
     let mut app = open(cx);
-    app.vcx.update(|_, cx| {
-        cx.default_global::<WindowSurfaces>().0.clear();
-    });
+    app.vcx.update(|_, cx| forget_windows(cx));
     app.vcx.update(panel);
     assert_eq!(app.take_counts().renders, [1; 6]);
 }
