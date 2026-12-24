@@ -6201,6 +6201,20 @@ mod tests {
                 .collect()
         }
 
+        /// Returns once the push worker is done with every commit made so far.
+        async fn commits_handled(&self) {
+            let events = &self.o.daemon.store.events;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !events.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                // The worker locks this in the poll that receives a commit and holds it through the token check.
+                drop(self.tunnel.as_ref().unwrap().core.synced_push.lock().await);
+            })
+            .await
+            .expect("the worker handles the commits within the bound");
+        }
+
         async fn next_wake_kind(&mut self) -> String {
             assert_eq!(self.next_route().await, "POST /v1/wakeups");
             self.wake_kinds().pop().unwrap()
@@ -6503,7 +6517,8 @@ mod tests {
         )
         .await;
         commit(&daemon, vec![agent_row("a", v1::AgentState::Done)], vec![]).await;
-        // The register arrives after both commits on the same stream, so earlier wakes would show first.
+        rig.commits_handled().await;
+        // Both commits were checked against an empty token table, so earlier wakes would show first.
         push_token(&daemon, "phone", "ios", "tok", false).await;
         rig.expect_routes(&["PUT /v1/push/registrations"]).await;
         assert!(rig.wake_kinds().is_empty());
