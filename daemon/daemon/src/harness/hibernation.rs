@@ -1280,7 +1280,7 @@ impl Hibernator {
 
     /// Spawns `run` with the production cadence, stopping when the daemon shuts down.
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let shutdown = crate::internal::shutdown_tx(&self.daemon).subscribe();
+        let shutdown = self.daemon.shutdown_receiver();
         tokio::spawn(async move {
             self.run(shutdown, SAMPLE_INTERVAL).await;
             let now = tokio::time::Instant::now();
@@ -1293,7 +1293,7 @@ impl Hibernator {
         self: Arc<Self>,
         mut shutdown: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
-        let mut daemon_shutdown = crate::internal::shutdown_tx(&self.daemon).subscribe();
+        let mut daemon_shutdown = self.daemon.shutdown_receiver();
         let (stop, stopped) = watch::channel(false);
         tokio::spawn(async move {
             let either = async {

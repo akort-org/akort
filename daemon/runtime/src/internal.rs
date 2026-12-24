@@ -3,19 +3,22 @@
 use std::sync::Arc;
 
 use rusqlite::Connection;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, broadcast};
 use tonic::Status;
 
 use crate::authz::{ReadScope, UnknownBridge, Viewer};
 use crate::clock::Clock;
 use crate::daemon::{Actor, AkortDaemon};
-#[cfg(any(test, feature = "test-support"))]
 use crate::error::DaemonError;
 #[cfg(any(test, feature = "test-support"))]
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
+use crate::storage::CommitBatch;
+#[cfg(any(test, feature = "test-support"))]
 use crate::storage::Store;
 
+/// The whole store with its writer, which authorizes nobody, so only tests of higher crates get it.
+#[cfg(any(test, feature = "test-support"))]
 pub fn store(daemon: &AkortDaemon) -> &Store {
     &daemon.store
 }
@@ -28,8 +31,17 @@ pub fn outbox_notify(daemon: &AkortDaemon) -> &Arc<Notify> {
     &daemon.outbox_notify
 }
 
-pub fn shutdown_tx(daemon: &AkortDaemon) -> &watch::Sender<bool> {
-    &daemon.shutdown_tx
+/// See [`Store::read_sql`](crate::storage::Store::read_sql).
+pub async fn read_sql<R: Send + 'static>(
+    daemon: &AkortDaemon,
+    read: impl FnOnce(&Connection) -> Result<R, DaemonError> + Send + 'static,
+) -> Result<R, DaemonError> {
+    daemon.store.read_sql(read).await
+}
+
+/// Every batch committed from now on.
+pub fn commits(daemon: &AkortDaemon) -> broadcast::Receiver<Arc<CommitBatch>> {
+    daemon.store.events.subscribe()
 }
 
 /// See [`AkortDaemon::read_pinned`].

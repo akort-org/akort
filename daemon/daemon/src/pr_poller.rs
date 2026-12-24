@@ -483,7 +483,7 @@ pub fn spawn(
     interval: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
     let interval = interval.max(MIN_POLL_INTERVAL);
-    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
+    let mut shutdown = daemon.shutdown_receiver();
     let poller = PollerGuard::new(&daemon);
     tokio::spawn(async move {
         let _poller = poller;

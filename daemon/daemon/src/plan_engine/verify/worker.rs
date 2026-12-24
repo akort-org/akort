@@ -136,7 +136,7 @@ pub(crate) async fn run(daemon: Arc<AkortDaemon>, config: VerifyConfig) {
         tracing::warn!("verify worker disabled: no state dir and no verify roots configured");
         return;
     };
-    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
+    let mut shutdown = daemon.shutdown_receiver();
     loop {
         if *shutdown.borrow() {
             break;
@@ -1009,29 +1009,27 @@ pub(crate) async fn recover(
             .map(|artifact| artifact.digest.clone())
             .collect()
     });
-    let repos: Vec<String> = crate::internal::store(daemon)
-        .read_sql(|sql| {
-            let mut statement = sql.prepare("SELECT repo_root FROM project_repo_bindings")?;
-            let roots = statement
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()?;
-            Ok(roots)
-        })
-        .await?;
-    let claimed: BTreeSet<String> = crate::internal::store(daemon)
-        .read_sql(|sql| {
-            let mut statement =
-                sql.prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'claimed'")?;
-            let keys = statement
-                .query_map(params![VERIFY_KIND], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(keys
-                .iter()
-                .filter_map(|key| attempt_of(key))
-                .map(str::to_owned)
-                .collect())
-        })
-        .await?;
+    let repos: Vec<String> = crate::internal::read_sql(daemon, |sql| {
+        let mut statement = sql.prepare("SELECT repo_root FROM project_repo_bindings")?;
+        let roots = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(roots)
+    })
+    .await?;
+    let claimed: BTreeSet<String> = crate::internal::read_sql(daemon, |sql| {
+        let mut statement =
+            sql.prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'claimed'")?;
+        let keys = statement
+            .query_map(params![VERIFY_KIND], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(keys
+            .iter()
+            .filter_map(|key| attempt_of(key))
+            .map(str::to_owned)
+            .collect())
+    })
+    .await?;
     tokio::task::spawn_blocking(move || {
         sweep_files(&config, &referenced, &claimed, &repos, now, &mut || {})
     })
