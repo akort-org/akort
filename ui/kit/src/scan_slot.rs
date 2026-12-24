@@ -3,13 +3,15 @@
 use std::sync::{Arc, Weak};
 
 /// Handed to a running scan; dropping it without settling frees the slot again.
-pub(crate) struct ScanTicket {
+#[doc(hidden)]
+pub struct ScanTicket {
     epoch: u64,
     alive: Arc<()>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ScanSlot {
+#[doc(hidden)]
+pub struct ScanSlot {
     epoch: u64,
     settled: Option<u64>,
     in_flight: Weak<()>,
@@ -17,7 +19,8 @@ pub(crate) struct ScanSlot {
 
 impl ScanSlot {
     /// `None` while a scan runs or when the last result is still current.
-    pub(crate) fn begin(&mut self) -> Option<ScanTicket> {
+    #[doc(hidden)]
+    pub fn begin(&mut self) -> Option<ScanTicket> {
         if !self.is_pending() || self.in_flight.strong_count() > 0 {
             return None;
         }
@@ -30,7 +33,8 @@ impl ScanSlot {
     }
 
     /// Whether the result of `ticket` may be stored; a refused scan has to run again.
-    pub(crate) fn settle(&mut self, ticket: ScanTicket) -> bool {
+    #[doc(hidden)]
+    pub fn settle(&mut self, ticket: ScanTicket) -> bool {
         let own = std::ptr::eq(self.in_flight.as_ptr(), Arc::as_ptr(&ticket.alive));
         let current = own && ticket.epoch == self.epoch;
         if current {
@@ -39,11 +43,13 @@ impl ScanSlot {
         current
     }
 
-    pub(crate) fn invalidate(&mut self) {
+    #[doc(hidden)]
+    pub fn invalidate(&mut self) {
         self.epoch += 1;
     }
 
-    pub(crate) fn is_pending(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_pending(&self) -> bool {
         self.settled != Some(self.epoch)
     }
 }

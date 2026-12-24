@@ -6,9 +6,12 @@ use gpui::{App, EntityId, Global, Window, WindowId};
 
 /// The views that draw a window's surfaces; a pop-out draws both with one view.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Surfaces {
-    pub(crate) panel: EntityId,
-    pub(crate) chat: EntityId,
+#[doc(hidden)]
+pub struct Surfaces {
+    #[doc(hidden)]
+    pub panel: EntityId,
+    #[doc(hidden)]
+    pub chat: EntityId,
 }
 
 #[derive(Default)]
@@ -16,14 +19,16 @@ struct WindowSurfaces(HashMap<WindowId, Surfaces>);
 
 impl Global for WindowSurfaces {}
 
-pub(crate) fn register(window_id: WindowId, surfaces: Surfaces, cx: &mut App) {
+#[doc(hidden)]
+pub fn register(window_id: WindowId, surfaces: Surfaces, cx: &mut App) {
     cx.default_global::<WindowSurfaces>()
         .0
         .insert(window_id, surfaces);
 }
 
 /// Forgets `surfaces`, unless another root has taken the window over since.
-pub(crate) fn unregister(window_id: WindowId, surfaces: Surfaces, cx: &mut App) {
+#[doc(hidden)]
+pub fn unregister(window_id: WindowId, surfaces: Surfaces, cx: &mut App) {
     let windows = &mut cx.default_global::<WindowSurfaces>().0;
     if windows.get(&window_id) == Some(&surfaces) {
         windows.remove(&window_id);
@@ -65,12 +70,14 @@ fn repaint(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn registered_windows(cx: &App) -> usize {
+#[doc(hidden)]
+pub fn registered_windows(cx: &App) -> usize {
     cx.try_global::<WindowSurfaces>()
         .map_or(0, |windows| windows.0.len())
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn forget_windows(cx: &mut App) {
+#[doc(hidden)]
+pub fn forget_windows(cx: &mut App) {
     cx.default_global::<WindowSurfaces>().0.clear();
 }

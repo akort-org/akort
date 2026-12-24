@@ -8,7 +8,8 @@
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Region {
+#[doc(hidden)]
+pub enum Region {
     Rail,
     Header,
     Chat,
@@ -17,10 +18,12 @@ pub(crate) enum Region {
     Overlays,
 }
 
-pub(crate) const REGIONS: usize = 6;
+#[doc(hidden)]
+pub const REGIONS: usize = 6;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Surface {
+#[doc(hidden)]
+pub enum Surface {
     Coordinator,
     AgentChat,
     Sidebar,
@@ -32,20 +35,26 @@ pub(crate) enum Surface {
 const SURFACES: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Rows {
-    pub(crate) built: usize,
-    pub(crate) visited: usize,
+#[doc(hidden)]
+pub struct Rows {
+    #[doc(hidden)]
+    pub built: usize,
+    #[doc(hidden)]
+    pub visited: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Counts {
+#[doc(hidden)]
+pub struct Counts {
     /// Indexed by [`Region`].
-    pub(crate) renders: [usize; REGIONS],
+    #[doc(hidden)]
+    pub renders: [usize; REGIONS],
     surfaces: [Rows; SURFACES],
 }
 
 impl Counts {
-    pub(crate) fn rows(&self, surface: Surface) -> Rows {
+    #[doc(hidden)]
+    pub fn rows(&self, surface: Surface) -> Rows {
         self.surfaces[surface as usize]
     }
 }
@@ -55,34 +64,41 @@ thread_local! {
     static PROJECT_LIST_READER: Cell<Surface> = const { Cell::new(Surface::Sidebar) };
 }
 
-pub(crate) fn rendered(region: Region) {
+#[doc(hidden)]
+pub fn rendered(region: Region) {
     COUNTS.with_borrow_mut(|counts| counts.renders[region as usize] += 1);
 }
 
-pub(crate) fn built(surface: Surface) {
+#[doc(hidden)]
+pub fn built(surface: Surface) {
     COUNTS.with_borrow_mut(|counts| counts.surfaces[surface as usize].built += 1);
 }
 
-pub(crate) fn visited(surface: Surface, rows: usize) {
+#[doc(hidden)]
+pub fn visited(surface: Surface, rows: usize) {
     COUNTS.with_borrow_mut(|counts| counts.surfaces[surface as usize].visited += rows);
 }
 
 /// Counts since the last call.
-pub(crate) fn take() -> Counts {
+#[doc(hidden)]
+pub fn take() -> Counts {
     COUNTS.take()
 }
 
 /// One project or thread read by the grouping that the sidebar and Home share.
-pub(crate) fn project_list_visited() {
+#[doc(hidden)]
+pub fn project_list_visited() {
     visited(PROJECT_LIST_READER.get(), 1);
 }
 
 /// Charges project grouping to `surface` until dropped; otherwise it counts for the sidebar.
-pub(crate) fn project_list_read_by(surface: Surface) -> ProjectListReader {
+#[doc(hidden)]
+pub fn project_list_read_by(surface: Surface) -> ProjectListReader {
     ProjectListReader(PROJECT_LIST_READER.replace(surface))
 }
 
-pub(crate) struct ProjectListReader(Surface);
+#[doc(hidden)]
+pub struct ProjectListReader(Surface);
 
 impl Drop for ProjectListReader {
     fn drop(&mut self) {

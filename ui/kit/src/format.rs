@@ -14,7 +14,8 @@ pub fn relative_age(created_at_secs: Option<i64>, now_secs: i64) -> Option<Strin
     })
 }
 
-pub(crate) fn canonical_home_dir(home: &Path) -> PathBuf {
+#[doc(hidden)]
+pub fn canonical_home_dir(home: &Path) -> PathBuf {
     std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
 }
 

@@ -11,11 +11,12 @@ workspace = true
 
 [features]
 # Fixtures, work counters and probes for other crates' tests; not part of the public API.
-test-support = ["akort-client/test-support", "gpui/test-support"]
+test-support = ["akort-client/test-support", "akort-ui-kit/test-support", "gpui/test-support"]
 
 [dependencies]
 akort-client.workspace = true
 akort-proto.workspace = true
+akort-ui-kit.workspace = true
 chrono.workspace = true
 gpui.workspace = true
 icu_normalizer.workspace = true
@@ -33,4 +34,5 @@ rustix.workspace = true
 
 [dev-dependencies]
 akort-client = { workspace = true, features = ["test-support"] }
+akort-ui-kit = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

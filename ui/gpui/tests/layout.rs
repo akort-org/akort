@@ -372,7 +372,7 @@ fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let views = src.join("views");
     let mut dirs = vec![views.join("shell"), views.join("home")];
-    let mut files = vec![src.join("format.rs")];
+    let mut files = vec![src.join("../../kit/src/format.rs")];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).expect("read view module") {
             let path = entry.expect("dir entry").path();

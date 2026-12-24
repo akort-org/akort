@@ -9,16 +9,16 @@ use crate::components::{self, Tone};
 use crate::text_input::TextInput;
 use crate::theme;
 
-pub(crate) fn row() -> Div {
+pub fn row() -> Div {
     div().flex().flex_row().items_center().min_w_0()
 }
 
-pub(crate) fn col() -> Div {
+pub fn col() -> Div {
     div().flex().flex_col().min_w_0()
 }
 
 /// A caps label above its card.
-pub(crate) fn section(label: impl Into<SharedString>, body: impl IntoElement) -> Div {
+pub fn section(label: impl Into<SharedString>, body: impl IntoElement) -> Div {
     col()
         .gap(px(10.0))
         .child(components::section_label(label))
@@ -26,7 +26,7 @@ pub(crate) fn section(label: impl Into<SharedString>, body: impl IntoElement) ->
 }
 
 /// Rows split by hairlines, for a card that also has a header.
-pub(crate) fn divided(rows: impl IntoIterator<Item = AnyElement>) -> Div {
+pub fn divided(rows: impl IntoIterator<Item = AnyElement>) -> Div {
     let mut list = col();
     for (idx, item) in rows.into_iter().enumerate() {
         if idx > 0 {
@@ -59,11 +59,7 @@ pub fn setting_row(
         .child(row().flex_none().gap(px(8.0)).child(control))
 }
 
-pub(crate) fn title_block(
-    title: impl Into<SharedString>,
-    detail: Option<SharedString>,
-    bump: f32,
-) -> Div {
+pub fn title_block(title: impl Into<SharedString>, detail: Option<SharedString>, bump: f32) -> Div {
     col()
         .flex_1()
         .gap(px(3.0))
@@ -74,11 +70,7 @@ pub(crate) fn title_block(
 }
 
 /// A label and its value, for ids, paths and SHAs.
-pub(crate) fn code_row(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    bump: f32,
-) -> Div {
+pub fn code_row(label: impl Into<SharedString>, value: impl Into<SharedString>, bump: f32) -> Div {
     row()
         .justify_between()
         .gap(px(16.0))
@@ -93,9 +85,9 @@ pub(crate) fn code_row(
 
 /// A framed input as wide as its place; a click anywhere in the frame focuses it.
 #[derive(IntoElement)]
-pub(crate) struct InputFrame(Entity<TextInput>);
+pub struct InputFrame(Entity<TextInput>);
 
-pub(crate) fn input_frame(input: Entity<TextInput>) -> InputFrame {
+pub fn input_frame(input: Entity<TextInput>) -> InputFrame {
     InputFrame(input)
 }
 
@@ -112,7 +104,7 @@ impl RenderOnce for InputFrame {
     }
 }
 
-pub(crate) fn field(label: impl Into<SharedString>, input: Entity<TextInput>, bump: f32) -> Div {
+pub fn field(label: impl Into<SharedString>, input: Entity<TextInput>, bump: f32) -> Div {
     col()
         .flex_1()
         .gap(px(6.0))
@@ -124,7 +116,7 @@ pub(crate) fn field(label: impl Into<SharedString>, input: Entity<TextInput>, bu
 }
 
 /// One-line outcome strip; append at most one action.
-pub(crate) fn notice(tone: Tone, text: impl Into<SharedString>, bump: f32) -> Div {
+pub fn notice(tone: Tone, text: impl Into<SharedString>, bump: f32) -> Div {
     let icon_name = match tone {
         Tone::Danger => "circle-x",
         Tone::Positive => "circle-check",

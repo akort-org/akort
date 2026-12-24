@@ -415,6 +415,7 @@ version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-proto",
+ "akort-ui-kit",
  "chrono",
  "gpui",
  "icu_normalizer",
@@ -567,6 +568,11 @@ version = "0.1.0"
 [[package]]
 name = "akort-ui-kit"
 version = "0.1.0"
+dependencies = [
+ "akort-proto",
+ "gpui",
+ "tracing",
+]
 
 [[package]]
 name = "akort-ui-onboarding"

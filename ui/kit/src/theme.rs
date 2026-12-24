@@ -517,7 +517,7 @@ mod tests {
     fn all_state_and_role_icons_exist_in_assets() {
         use gpui::AssetSource;
 
-        let assets = crate::AkortAssets;
+        let assets = crate::assets::AkortAssets;
         for state in AgentState::ALL {
             let path = crate::components::icon_path(state.icon_name());
             assert!(

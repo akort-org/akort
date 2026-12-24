@@ -172,7 +172,7 @@ mod tests {
     use gpui::AssetSource;
 
     use super::*;
-    use crate::AkortAssets;
+    use crate::assets::AkortAssets;
 
     #[test]
     fn curated_project_icons_exist_and_are_unique() {

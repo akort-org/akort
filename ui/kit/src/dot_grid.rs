@@ -7,7 +7,8 @@ use crate::theme;
 
 pub const DOT_PITCH: f32 = 20.0;
 
-pub(crate) fn paint_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Window) {
+#[doc(hidden)]
+pub fn paint_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Window) {
     let step = (DOT_PITCH * camera.zoom).max(DOT_PITCH);
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);

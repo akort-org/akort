@@ -278,7 +278,7 @@ fn oled_hex(slot: &str) -> u32 {
         }
         field.push(c.to_ascii_lowercase());
     }
-    let src = repo_file("src/theme/palette.rs");
+    let src = repo_file("../kit/src/theme/palette.rs");
     let toks = tokenize_rust(&src);
     let start = toks
         .windows(2)
@@ -577,7 +577,7 @@ fn akdesign_manifest_is_present_and_valid() {
 #[test]
 fn akdesign_oled_tokens_match_theme_colors_bidirectionally() {
     let mode = validate_manifest(&repo_file("../../design/akdesign.toml"));
-    let inv = parse_theme_inventory(&repo_file("src/theme.rs"));
+    let inv = parse_theme_inventory(&repo_file("../kit/src/theme.rs"));
     check_inventory(&inv, CANONICAL_CONST_ENTRIES, VERIFIED_ALIASES)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(inv.state_colors.len(), AgentState::ALL.len());
@@ -651,7 +651,7 @@ fn theme_aliases_and_composites_match_canonical_tokens() {
 
 #[test]
 fn self_test_detects_unmirrored_canonical_color_in_theme_source() {
-    let mut src = repo_file("src/theme.rs");
+    let mut src = repo_file("../kit/src/theme.rs");
     src.push_str("\npub const NEW_UNMIRRORED: Token = Token(0x123456);\n");
     let err = check_inventory(
         &parse_theme_inventory(&src),
