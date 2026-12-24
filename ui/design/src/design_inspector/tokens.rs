@@ -122,7 +122,7 @@ pub fn format_layer_css(layer: &FlatLayerRow, tokens: &Tokens) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::views::design_inspector::model::Bounds;
+    use crate::design_inspector::model::Bounds;
 
     fn row(kind: LayerKind) -> FlatLayerRow {
         FlatLayerRow {

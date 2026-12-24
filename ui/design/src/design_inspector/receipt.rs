@@ -1,8 +1,8 @@
 //! What the inspector offers while the host has not answered: a retry of the same request.
 
 use super::*;
-use crate::composer::delivery::RETRY_HINT;
-use crate::session::Retry;
+use akort_ui_session::composer::delivery::RETRY_HINT;
+use akort_ui_session::session::Retry;
 
 /// Takes the place of the button that sent the request; it can never send a second one.
 pub(super) fn retry_button(

@@ -1,8 +1,8 @@
 //! Pin mode: place a pin on the design and send a note about it to the agent.
 
 use super::*;
-use crate::composer::delivery::AWAITING_REPLY;
-use crate::session::Retry;
+use akort_ui_session::composer::delivery::AWAITING_REPLY;
+use akort_ui_session::session::Retry;
 
 pub(super) const SENDING: &str = "Sending your note";
 

@@ -5,8 +5,8 @@ use gpui::{App, Context};
 use tokio_stream::StreamExt;
 
 use super::model::{Bounds, LayerKind};
-use crate::session::{AgentTarget, DesktopSession, Followed, Retry};
 use crate::v1;
+use akort_ui_session::session::{AgentTarget, DesktopSession, Followed, Retry};
 
 const DEFAULT_PIN_NOTE: &str = "Inspect pinned area";
 
@@ -210,7 +210,7 @@ mod tests {
     use gpui::{AppContext as _, TestAppContext};
 
     use super::*;
-    use crate::session::{DesktopSession, bootstrap_store};
+    use akort_ui_session::session::{DesktopSession, bootstrap_store};
 
     fn sample_pin() -> DesignPin {
         DesignPin {

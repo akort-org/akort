@@ -3,7 +3,6 @@
 pub mod agent_chat;
 pub(crate) mod chat_view;
 pub mod coordinator;
-pub mod design_inspector;
 pub mod details;
 pub mod docs;
 pub mod environments;
@@ -26,3 +25,4 @@ pub mod tree;
 
 pub use crate::surface::{local, placed, placeholder, toolbar};
 pub use crate::{repaint, shortcuts};
+pub use akort_ui_design::design_inspector;

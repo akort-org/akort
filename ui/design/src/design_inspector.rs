@@ -8,12 +8,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, list, prelude::FluentBuilder as _, px,
 };
 
-use crate::components;
-use crate::layout::LayoutRects;
-use crate::session::DesktopSession;
-use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
-use crate::theme::{self, AgentState, radius};
 use crate::v1;
+use akort_ui_kit::components;
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
+use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::session::DesktopSession;
 
 pub mod akdesign;
 pub mod canvas;
@@ -83,7 +83,7 @@ pub fn render_design_inspector(
                 .flex_row()
                 .items_center()
                 .flex_none()
-                .h(px(crate::layout::PANEL_TOOLBAR_H))
+                .h(px(akort_ui_kit::layout::PANEL_TOOLBAR_H))
                 .px(px(14.0))
                 .gap(px(8.0))
                 .border_b_1()
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn design_inspector_icons_exist_in_assets() {
-        let assets = crate::AkortAssets;
+        let assets = akort_ui_kit::assets::AkortAssets;
         for name in [
             "drafting-compass",
             "pin",

@@ -21,6 +21,7 @@ test-support = [
 [dependencies]
 akort-client.workspace = true
 akort-proto.workspace = true
+akort-ui-design.workspace = true
 akort-ui-kit.workspace = true
 akort-ui-session.workspace = true
 chrono.workspace = true

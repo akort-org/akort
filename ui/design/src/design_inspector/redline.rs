@@ -249,9 +249,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::views::design_inspector::model::{
-        LayerKind, flatten_layer_tree, parse_design_document,
-    };
+    use crate::design_inspector::model::{LayerKind, flatten_layer_tree, parse_design_document};
 
     fn b(x: f64, y: f64, width: f64, height: f64) -> Bounds {
         Bounds {

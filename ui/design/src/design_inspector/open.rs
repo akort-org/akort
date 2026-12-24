@@ -2,8 +2,8 @@
 
 use gpui::{Context, Global};
 
-use crate::session::{DesktopSession, DetailsSubView, PanelTab};
 use crate::v1;
+use akort_ui_session::session::{DesktopSession, DetailsSubView, PanelTab};
 
 use super::{akdesign, state};
 

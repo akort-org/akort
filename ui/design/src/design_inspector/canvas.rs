@@ -13,11 +13,11 @@ use gpui::{
 use super::model::{Bounds, DesignDocument, FlatLayerRow, LayerKind, parse_hex_color};
 use super::redline::{compute_redlines, hit_test_layer};
 use super::state::{ArtifactCacheKey, DesignInspectorUiState, cached_canvas_layers, select_layer};
-use crate::components;
-use crate::dot_grid;
-use crate::perf::Camera;
-use crate::session::DesktopSession;
-use crate::theme;
+use akort_ui_kit::components;
+use akort_ui_kit::dot_grid;
+use akort_ui_kit::perf::Camera;
+use akort_ui_kit::theme;
+use akort_ui_session::session::DesktopSession;
 
 const PREVIEW_PAD: f32 = 16.0;
 const ZOOM_MIN: f64 = 0.1;

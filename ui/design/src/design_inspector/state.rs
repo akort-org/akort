@@ -15,9 +15,9 @@ use super::model::{
 use super::pin::SendingPin;
 use super::review::{DisplayedDesign, is_loaded};
 use super::steer::collect_artifact_bytes;
-use crate::session::DesktopSession;
-use crate::text_input;
 use crate::v1;
+use akort_ui_kit::text_input;
+use akort_ui_session::session::DesktopSession;
 
 const DESIGN_INPUT_PREFIX: &str = "design-inspector-";
 
@@ -548,7 +548,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::session::bootstrap_store;
+    use akort_ui_session::session::bootstrap_store;
 
     fn external_artifact(node_id: &str) -> v1::DesignArtifact {
         v1::DesignArtifact {

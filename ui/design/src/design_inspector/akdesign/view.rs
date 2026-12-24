@@ -12,8 +12,10 @@ use super::super::{
     row, section_card_with,
 };
 use super::*;
-use crate::components::{self, Tone, count_pill, empty_state, mono, state_pill, text, title};
-use crate::theme::{self, radius, size};
+use akort_ui_kit::components::{
+    self, Tone, count_pill, empty_state, mono, state_pill, text, title,
+};
+use akort_ui_kit::theme::{self, radius, size};
 
 const MAX_DIAG: usize = 50;
 

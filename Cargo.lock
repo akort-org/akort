@@ -415,6 +415,7 @@ version = "0.1.0"
 dependencies = [
  "akort-client",
  "akort-proto",
+ "akort-ui-design",
  "akort-ui-kit",
  "akort-ui-session",
  "chrono",
@@ -561,6 +562,16 @@ version = "0.1.0"
 [[package]]
 name = "akort-ui-design"
 version = "0.1.0"
+dependencies = [
+ "akort-client",
+ "akort-ui-kit",
+ "akort-ui-session",
+ "gpui",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+]
 
 [[package]]
 name = "akort-ui-docs"

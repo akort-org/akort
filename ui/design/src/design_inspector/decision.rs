@@ -3,8 +3,8 @@
 use akort_client::{ClientError, Command};
 
 use super::*;
-use crate::composer::delivery::AWAITING_REPLY;
-use crate::session::{Followed, Retry};
+use akort_ui_session::composer::delivery::AWAITING_REPLY;
+use akort_ui_session::session::{Followed, Retry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {

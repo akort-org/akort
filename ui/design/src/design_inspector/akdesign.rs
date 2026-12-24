@@ -8,9 +8,11 @@ use gpui::{App, Context, RenderImage};
 use super::model::{self, DesignDocument};
 use super::state::{ArtifactFetchState, DesignInspectorUiState, canonical_expected_sha256};
 use super::steer::collect_artifact_bytes;
-use crate::images::decode::{MAX_IMAGE_BYTES, SupportedImageFormat, decode_image_off_thread};
-use crate::session::DesktopSession;
 use crate::v1::{self, RenderDesignPreviewRequest, RenderDesignPreviewResponse};
+use akort_ui_kit::images::decode::{
+    MAX_IMAGE_BYTES, SupportedImageFormat, decode_image_off_thread,
+};
+use akort_ui_session::session::DesktopSession;
 
 mod view;
 
