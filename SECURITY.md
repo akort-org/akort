@@ -7,7 +7,7 @@ Please **do not** open public GitHub issues for security vulnerabilities.
 Instead, report vulnerabilities privately via **GitHub Security Advisories** ("Report a vulnerability" under the repository's **Security** tab at `https://github.com/akort-org/akort/security/advisories/new`).
 
 Please include:
-- A clear description of the vulnerability and affected component (`akort-daemon`, `containment`, `mcp`, `mesh`, `coordination-server`, `akort-client`, or `akort-gpui`).
+- A clear description of the vulnerability and affected component (`akort-daemon`, `containment`, `mcp`, `mesh`, `coordination-server`, `akort-client`, `akort-gpui`, or another `akort-client-*` or `akort-ui-*` crate).
 - Exact reproduction steps or a minimal proof of concept.
 - The security boundary violated and expected impact.
 

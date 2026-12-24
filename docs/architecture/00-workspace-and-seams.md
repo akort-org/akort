@@ -13,8 +13,14 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | `proto/akort/v1/` | `common.proto` plus `mission.proto`, `tree.proto`, `plan.proto`, `pr.proto`, `routing.proto`, `environment.proto`, `search.proto`, `events.proto`. One package, `akort.v1`. |
 | `core/proto` | `build.rs` compiles the nine inputs into OUT_DIR. `src/lib.rs` exports `v1`, descriptors, checked ID/time conversions and generated tonic stubs. No persistence, policy, hand-maintained DTOs or UI. |
 | `daemon/daemon` | `src/lib.rs` wires `storage`, `harness`, `scheduler`, `plan_engine`, `process`, `remote` and thin tonic handlers. `src/bin/akortd.rs` owns boot and shutdown. Depends on akort-proto only among workspace crates at runtime. |
-| `client/client` | `src/lib.rs` exposes `AkortClient`, `AkortStore`, `ShadowBackend`, `GrpcTransport`, `BackendMode`. Depends on akort-proto. No daemon linkage in shipped clients. |
-| `ui/gpui` | GPUI library observes the store, owns views, draft focus and window registry. Depends on client and its re-export of `v1`. |
+| `client/core` | The `AkortClient` trait, `Command`, the `AkortStore` reducer, sync, outbox, device identity and pure pairing. Depends on akort-proto and akort-mesh. No transport. |
+| `client/shadow` | `ShadowBackend`, the deterministic in-memory backend and its Atlas fixture. Depends on client/core, akort-proto and akort-mesh. |
+| `client/grpc` | `GrpcTransport`, mesh and relay dialing, `connect` and `BackendMode`. Depends on client/core, client/shadow, akort-proto and akort-mesh. |
+| `client/client` | Facade: `src/lib.rs` re-exports the public API of the three crates above and `v1`, and holds the backend parity tests. Consumers depend on this crate alone. No daemon linkage in shipped clients. |
+| `ui/kit` | Theme, assets, layout, text input, shortcuts and primitive components. Depends on akort-proto. No session or store. |
+| `ui/session` | `DesktopSession` observes the store and owns drafts, navigation and the window registry. Depends on client/client and ui/kit. |
+| `ui/design`, `ui/settings`, `ui/work`, `ui/plan`, `ui/chat`, `ui/onboarding`, `ui/docs` | One view crate per surface, above client/client, ui/kit and ui/session. Plan and chat also use design, onboarding uses settings, docs uses chat. No other edges between them. |
+| `ui/gpui` | Shell, sidebar, home, overlays and pop-out windows, and the facade that re-exports the crates above. Depends on all of them. `apps/desktop` uses this crate alone. |
 | `apps/desktop` | `akort-desktop` composes the store and GPUI library once. Accept `--backend shadow\|grpc://...`, `--mode guided\|dense`, `--size WxH`, `--view <name>` and `--screenshot <path>`. |
 | `client/mobile-ffi` | UniFFI facade owns a client/store handle, projects bounded records, accepts typed actions and cancels subscriptions on release. No second scheduler or reducer. |
 | `apps/mobile-ios`, `apps/mobile-android` | SwiftUI and Jetpack Compose M3 respectively consume that bridge. Native build roots sit outside Cargo members. |

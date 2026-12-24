@@ -13,7 +13,7 @@ Website: [akort.dev](https://akort.dev)
 - **OS Process & Network Containment**: Local workers run inside Linux `bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-net` + seccomp-bpf + IP-pinned outbound `egress.sock` proxy (blocking host loopback, link-local, DNS rebinding, and host abstract Unix sockets).
 - **Multiplexed Harness Pool & Fenced Hibernation**: Unified `RuntimeAdapter` trait across Claude Code CLI, Codex (`codex app-server`), OpenCode (`opencode serve`), Antigravity (`agy acp`), and in-process `Local /v1` OpenAI-compatible SSE endpoints, with fenced 75% → 65% RAM-watermark LRU hibernation and attempt-bound crash recovery.
 - **Durable Scope & Atomic Project Docs**: SQLite `LeadScope` ledger (`akort.scope_manage`) plus git-tracked atomic Markdown docs under `.akort/docs/` indexed into SQLite FTS5 (`akort.docs`) with path-based commit staleness tracking.
-- **Native 120fps GPUI Desktop (`ui/gpui`, `apps/desktop`)**: OLED dark interface (with Graphite, Midnight and Ember themes), Agent Tree & Plan DAG canvases, mid-thread Context Handoff, empirical ROI Usage cards, and 3-mode remote connection controls (Tailscale default, opt-in Akort Coordination Server, or explicit Direct Public IP).
+- **Native 120fps GPUI Desktop (`ui/`, `apps/desktop`)**: OLED dark interface (with Graphite, Midnight and Ember themes), Agent Tree & Plan DAG canvases, mid-thread Context Handoff, empirical ROI Usage cards, and 3-mode remote connection controls (Tailscale default, opt-in Akort Coordination Server, or explicit Direct Public IP).
 - **Optional Zero-Knowledge Coordination Server (`apps/coordination-server`, `apps/coordination-portal`)**: Standalone self-hostable Rust `actix-web` ciphertext relay & push wakeup broker plus a `Vite + React` operator portal. Never sees plaintext code, prompts, paths, or credentials.
 
 ---
@@ -29,7 +29,9 @@ Website: [akort.dev](https://akort.dev)
 | `client/core` | `AkortClient` trait, `AkortStore`, reconnect/rebase logic, device identity and pairing |
 | `client/shadow` | `ShadowBackend`, the deterministic in-memory backend |
 | `client/grpc` | gRPC, mesh and relay transports |
-| `ui/gpui` | Native GPUI desktop UI library and views |
+| `ui/kit` / `ui/session` | GPUI theme, layout and primitive components / the shared `DesktopSession` state |
+| `ui/{design,settings,work,plan,chat,onboarding,docs}` | One GPUI view crate per desktop surface |
+| `ui/gpui` | Native GPUI desktop shell and the facade over the other `ui/` crates |
 | `client/mobile-ffi` | UniFFI Rust bridge for iOS and Android thin clients |
 | `daemon/evals` | Deterministic structural contract evals across all 11 roles |
 | `apps/desktop` | Native GPUI desktop binary |
