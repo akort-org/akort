@@ -32,12 +32,12 @@ use tokio_stream::StreamExt as _;
 
 use crate::components;
 use crate::layout::{self, LayoutRects};
+use crate::popout_state::PopoutLocalState;
 use crate::pr_summary::quote_location;
 use crate::session::{DesktopSession, PrSubTab, ReceiptOutcome, ToastKind, classify_receipt};
 use crate::text_input::{self, TextInput, TextInputConfig};
 use crate::theme::{self, Token};
 use crate::v1;
-use crate::views::popout::PopoutLocalState;
 
 /// Window-local PR view state for detached PR pop-outs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

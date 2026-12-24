@@ -999,7 +999,7 @@ fn activate_paragraph_link(
         entity.update(cx, |session, cx| {
             let (scoped_target, project_id) =
                 session.build_preview_target_for_agent(target_for_click.as_ref());
-            crate::views::details::open_design_inspector_akdesign_with_target(
+            crate::views::design_inspector::open::open_design_inspector_akdesign_with_target(
                 session,
                 AkDesignSource::WorkspaceFile {
                     project_id,

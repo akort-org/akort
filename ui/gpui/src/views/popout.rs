@@ -3,6 +3,7 @@
 mod breadcrumb;
 mod open;
 
+pub use crate::popout_state::PopoutLocalState;
 pub use open::open_popout_window;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,8 +19,8 @@ use crate::brand;
 use crate::components;
 use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
 use crate::session::{
-    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, PrSubTab,
-    SessionEvent, WindowKey, close_thread_interest_pair,
+    AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, SessionEvent,
+    WindowKey, close_thread_interest_pair,
 };
 use crate::theme;
 use crate::v1;
@@ -29,30 +30,6 @@ use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
 use crate::views::{agent_chat, grid, overlays, placed, plan, prs, repaint, tree};
 
 static NEXT_POPOUT_INTEREST_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Window-local view state; only this pop-out's handlers mutate it.
-#[derive(Debug, Default)]
-pub struct PopoutLocalState {
-    pub mission_id: String,
-    pub tree: TreeViewState,
-    pub cache: TreeCache,
-    pub selected_pr_id: String,
-    pub pr_sub_tab: PrSubTab,
-    pub pr_diff_open: bool,
-}
-
-impl PopoutLocalState {
-    pub fn dismiss_local_layer(&mut self) -> bool {
-        if self.pr_diff_open {
-            self.pr_diff_open = false;
-            if self.pr_sub_tab == PrSubTab::Changes {
-                self.pr_sub_tab = PrSubTab::Overview;
-            }
-            return true;
-        }
-        self.tree.selected_agent_id.take().is_some()
-    }
-}
 
 pub struct PopoutView {
     session: Entity<DesktopSession>,
@@ -492,7 +469,7 @@ mod tests {
     use akort_client::{BackendMode, DeviceScope, connect};
 
     use crate::session::{
-        bootstrap_store, open_inline_interest_pair, open_thread_interest_pair,
+        PrSubTab, bootstrap_store, open_inline_interest_pair, open_thread_interest_pair,
         thread_interests_live,
     };
 

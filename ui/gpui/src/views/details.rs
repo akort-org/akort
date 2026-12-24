@@ -43,7 +43,12 @@ use crate::session::{
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::design_inspector;
+use crate::views::design_inspector::{self, open::DetailsTabs};
+
+pub use crate::views::design_inspector::open::{
+    open_design_inspector, open_design_inspector_akdesign,
+    open_design_inspector_akdesign_with_target,
+};
 
 const SUB_VIEWS: [(DetailsSubView, &str); 6] = [
     (DetailsSubView::Resources, "Resources"),
@@ -61,9 +66,6 @@ struct DetailsUiState {
     compile_released: bool,
     files_granted: bool,
     escalation_acknowledged: bool,
-    route_tab_active: bool,
-    design_tab_active: bool,
-    last_details_sub_view: DetailsSubView,
     lease_armed: Option<leases::Armed>,
     log_find_open: bool,
     log_follow: bool,
@@ -80,9 +82,6 @@ impl Default for DetailsUiState {
             compile_released: false,
             files_granted: false,
             escalation_acknowledged: false,
-            route_tab_active: false,
-            design_tab_active: false,
-            last_details_sub_view: DetailsSubView::Resources,
             lease_armed: None,
             log_find_open: false,
             log_follow: true,
@@ -116,52 +115,6 @@ fn ensure_log_find_input(cx: &mut Context<DesktopSession>) -> Entity<TextInput> 
     input
 }
 
-/// Opens Design Inspector inside Details, optionally targeting a specific plan node.
-pub fn open_design_inspector(
-    session: &mut DesktopSession,
-    node_id: Option<String>,
-    cx: &mut Context<DesktopSession>,
-) {
-    if node_id.is_some() {
-        design_inspector::state::select_node(node_id, cx);
-    }
-    {
-        let ui = cx.default_global::<DetailsUiState>();
-        ui.last_details_sub_view = session.active_details;
-        ui.design_tab_active = true;
-        ui.route_tab_active = false;
-    }
-    session.set_tab(PanelTab::Details, cx);
-    cx.notify();
-}
-
-/// Opens Design Inspector inside Details for a standalone `.akdesign` or `.fig` source with an optional target scope.
-pub fn open_design_inspector_akdesign_with_target(
-    session: &mut DesktopSession,
-    source: design_inspector::akdesign::AkDesignSource,
-    target: Option<v1::Target>,
-    cx: &mut Context<DesktopSession>,
-) {
-    design_inspector::akdesign::open_akdesign_source_with_target(session, source, target, cx);
-    {
-        let ui = cx.default_global::<DetailsUiState>();
-        ui.last_details_sub_view = session.active_details;
-        ui.design_tab_active = true;
-        ui.route_tab_active = false;
-    }
-    session.set_tab(PanelTab::Details, cx);
-    cx.notify();
-}
-
-/// Opens Design Inspector inside Details for a standalone `.akdesign` or `.fig` source.
-pub fn open_design_inspector_akdesign(
-    session: &mut DesktopSession,
-    source: design_inspector::akdesign::AkDesignSource,
-    cx: &mut Context<DesktopSession>,
-) {
-    open_design_inspector_akdesign_with_target(session, source, None, cx);
-}
-
 /// Fills `layout.panel` (36px switcher toolbar + selected-agent scope strip + active Details sub-view).
 pub fn render_details(
     session: &DesktopSession,
@@ -172,13 +125,13 @@ pub fn render_details(
     let active = session.active_details;
 
     let (route_tab_active, design_tab_active) = {
-        let ui = cx.default_global::<DetailsUiState>();
-        if ui.last_details_sub_view != active {
-            ui.last_details_sub_view = active;
-            ui.route_tab_active = false;
-            ui.design_tab_active = false;
+        let tabs = cx.default_global::<DetailsTabs>();
+        if tabs.last_sub_view != active {
+            tabs.last_sub_view = active;
+            tabs.route_active = false;
+            tabs.design_active = false;
         }
-        (ui.route_tab_active, ui.design_tab_active)
+        (tabs.route_active, tabs.design_active)
     };
 
     let selected_agent_id = session.composer_target_agent_id();

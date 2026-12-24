@@ -201,10 +201,10 @@ pub(super) fn render_tabs(
             let is_active = !route_active && !design_active && active == sub;
             tab(format!("details-tab-{label}").into(), label, is_active).on_click(cx.listener(
                 move |s, _: &ClickEvent, _, cx| {
-                    let ui = cx.default_global::<DetailsUiState>();
-                    ui.route_tab_active = false;
-                    ui.design_tab_active = false;
-                    ui.last_details_sub_view = sub;
+                    let tabs = cx.default_global::<DetailsTabs>();
+                    tabs.route_active = false;
+                    tabs.design_active = false;
+                    tabs.last_sub_view = sub;
                     s.active_details = sub;
                     cx.notify();
                 },
@@ -213,9 +213,9 @@ pub(super) fn render_tabs(
         .child(
             tab("details-tab-Route".into(), "Route", route_active).on_click(cx.listener(
                 |_, _: &ClickEvent, _, cx| {
-                    let ui = cx.default_global::<DetailsUiState>();
-                    ui.route_tab_active = true;
-                    ui.design_tab_active = false;
+                    let tabs = cx.default_global::<DetailsTabs>();
+                    tabs.route_active = true;
+                    tabs.design_active = false;
                     cx.notify();
                 },
             )),
@@ -224,9 +224,9 @@ pub(super) fn render_tabs(
             tab("details-tab-Design".into(), design_label, design_active)
                 .debug_selector(|| "design-tab-Design".to_owned())
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    let ui = cx.default_global::<DetailsUiState>();
-                    ui.design_tab_active = true;
-                    ui.route_tab_active = false;
+                    let tabs = cx.default_global::<DetailsTabs>();
+                    tabs.design_active = true;
+                    tabs.route_active = false;
                     cx.notify();
                 })),
         );

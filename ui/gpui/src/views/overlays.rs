@@ -1519,7 +1519,7 @@ pub fn activate_palette_action(
             session.open_import_modal(cx);
         }
         PaletteAction::OpenDesignInspector => {
-            crate::views::details::open_design_inspector(session, None, cx);
+            crate::views::design_inspector::open::open_design_inspector(session, None, cx);
         }
         PaletteAction::OpenSettings => {
             session.reopen_settings(cx);

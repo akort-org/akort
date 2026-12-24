@@ -15,7 +15,7 @@ use crate::theme::{self, radius};
 use crate::v1::{self, Attachment, TranscriptItem};
 use crate::views::chat_view::late;
 use crate::views::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSource};
-use crate::views::details;
+use crate::views::design_inspector::open::open_design_inspector_akdesign_with_target;
 
 use super::super::row_height::RowRef;
 use super::{
@@ -278,7 +278,7 @@ fn render_card_shell(
                 let src = open_source.clone();
                 let tgt = open_target_scope.clone();
                 ent.update(cx, |s, cx| {
-                    details::open_design_inspector_akdesign_with_target(s, src, Some(tgt), cx)
+                    open_design_inspector_akdesign_with_target(s, src, Some(tgt), cx)
                 });
             },
         ));

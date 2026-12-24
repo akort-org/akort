@@ -21,6 +21,8 @@ pub mod decision;
 mod gate;
 mod layers;
 pub mod model;
+#[doc(hidden)]
+pub mod open;
 mod pin;
 mod receipt;
 pub mod redline;
@@ -420,6 +422,7 @@ mod tests {
             include_str!("design_inspector/decision.rs"),
             include_str!("design_inspector/gate.rs"),
             include_str!("design_inspector/layers.rs"),
+            include_str!("design_inspector/open.rs"),
             include_str!("design_inspector/pin.rs"),
             include_str!("design_inspector/receipt.rs"),
             include_str!("design_inspector/review.rs"),

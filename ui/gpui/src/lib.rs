@@ -18,6 +18,7 @@ pub mod mcp_servers;
 pub(crate) mod mission_lookup;
 pub(crate) mod open_chats;
 pub mod perf;
+pub(crate) mod popout_state;
 #[doc(hidden)]
 pub mod pr_summary;
 pub mod project_icon;

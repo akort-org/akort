@@ -55,6 +55,7 @@ use crate::perf::{
     TreeLayout, TreeMetrics, TreeNodeInput, VisibleSet, apply_damped_zoom, apply_pan_delta,
     apply_pinch_zoom, cull, edge_curve, fit_camera_rect, layout_tree, lod_for_zoom, rect_outline,
 };
+use crate::popout_state::PopoutLocalState;
 use crate::session::{
     AgentAction, AgentTarget, DesktopSession, MenuAnchor, OperationalStopKind, is_watcher_paused,
     operational_stop_kind,
@@ -62,7 +63,6 @@ use crate::session::{
 use crate::shortcuts::{self, ZoomIn, ZoomOut, ZoomReset};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
-use crate::views::popout::PopoutLocalState;
 use crate::views::{local, placed, repaint};
 
 pub const TRAY_H: f32 = hover::TRAY_HEIGHT_PX;
