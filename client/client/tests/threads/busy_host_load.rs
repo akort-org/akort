@@ -1,12 +1,11 @@
 //! The first load of a host that keeps changing: it finishes, once, and the view ends up equal to the host's rows.
 
-mod common;
 #[path = "busy_host_load/host.rs"]
 mod host;
 
+use crate::common::{live_env, scope, until, within};
 use akort_client::v1::event::Change;
 use akort_client::{AkortStore, InterestPhase, MemoryDeviceStorage};
-use common::{live_env, scope, until, within};
 use host::{EPOCH, Host, INTEREST, deleted, mission, project, status, task};
 
 const OVERSIZED: usize = 5 * 1024 * 1024;

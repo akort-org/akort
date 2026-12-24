@@ -1,9 +1,5 @@
 //! Paging a thread back to its first message, through failures, dropped calls and windows without a token.
 
-mod common;
-#[path = "history/host.rs"]
-mod host;
-
 use akort_client::v1::event::Change;
 use akort_client::{ClientError, Collection, InterestSpec, LoadOlder, v1};
 

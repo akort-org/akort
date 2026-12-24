@@ -5,7 +5,7 @@ use std::sync::Arc;
 use akort_client::shadow::atlas::*;
 use akort_client::{AkortClient, Command, v1};
 
-use super::common::{issue_code, meta, phase, shadow, store, target};
+use crate::common::{issue_code, meta, phase, shadow, store, target};
 
 fn on(node_id: &str) -> v1::Target {
     v1::Target {

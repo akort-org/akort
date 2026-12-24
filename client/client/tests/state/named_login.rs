@@ -1,12 +1,12 @@
 //! Shadow and live gRPC agree on a named sign-in: same id, label, home, refusals and reported accounts folder.
 #![cfg(unix)]
 
-mod common;
-
+use crate::common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::{issue_code, meta, phase, scope, target, until, within};
 use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, GrpcAuth, InterestSpec,
     NamedLoginOutcome, StoreSnapshot, connect_with_auth, named_login_outcome, v1,
@@ -16,7 +16,6 @@ use akort_daemon::routing::accounts::{
 };
 use akort_daemon::{AkortDaemon, DaemonConfig};
 use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path, named_account};
-use common::{issue_code, meta, phase, scope, target, until, within};
 use tokio::sync::oneshot;
 
 struct Live {

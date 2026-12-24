@@ -1,9 +1,5 @@
 //! A thread that only the environment follows, across a reconnect that has no cursor to resume from.
 
-#[path = "publishing/client.rs"]
-mod client;
-mod common;
-
 use akort_client::shadow::atlas::STREAM_EPOCH;
 use akort_client::v1::client_frame::Frame as Sent;
 use akort_client::v1::event::Change;

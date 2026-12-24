@@ -1,7 +1,5 @@
 //! Round-2 regression tests for project sync ordering, hydration, scoped wildcards, and Windows verbatim paths.
 
-mod common;
-
 use std::path::{Path, PathBuf};
 
 use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_USAGE, PROJECT_ATLAS, PROJECT_BEACON};
@@ -12,7 +10,7 @@ use akort_client::{
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
-use common::{
+use crate::common::{
     DEVICE, HookedClient, LiveDaemon, ProjectListMode, live_env, meta, phase, project_id as pid,
     project_row, scope, shadow, strip_windows_verbatim, target, until, within,
 };

@@ -1,9 +1,5 @@
 //! Pages the host answers after the store closed, lost its connection or followed a new stream epoch.
 
-mod common;
-#[path = "history/host.rs"]
-mod host;
-
 use akort_client::{LoadOlder, v1};
 
 use crate::common::within;

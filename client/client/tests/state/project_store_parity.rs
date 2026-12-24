@@ -1,19 +1,18 @@
 //! Project store sync, replay-gap reconciliation, and Shadow <-> live loopback gRPC parity.
 
-mod common;
-
+use crate::common;
+use crate::common::project_parity::{run_scope_parity_scenario, run_security_parity_scenario};
+use crate::common::{
+    LiveDaemon, TempDir, issue_code, live_env, meta, phase, project_icon as icon,
+    project_id as pid, project_rev as prev, project_row, scope, shadow, target,
+    tracked_folder as folder, until, within,
+};
 use akort_client::shadow::atlas::{MISSION_USAGE, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{
     AkortStore, BackendMode, ClientError, GrpcAuth, InterestPhase, StoreSnapshot,
     connect_with_auth, v1,
 };
 use akort_proto::{MAX_FAVICON_BYTES, PROJECT_COLORS};
-use common::project_parity::{run_scope_parity_scenario, run_security_parity_scenario};
-use common::{
-    LiveDaemon, TempDir, issue_code, live_env, meta, phase, project_icon as icon,
-    project_id as pid, project_rev as prev, project_row, scope, shadow, target,
-    tracked_folder as folder, until, within,
-};
 use v1::IssueCode::{InvalidArgument, RevisionConflict};
 use v1::ReceiptPhase::{Completed, Rejected};
 

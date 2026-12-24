@@ -1,9 +1,5 @@
 //! Windows of a thread whose host never counts its messages: `total_count_hint` is `None` on every page.
 
-mod common;
-#[path = "history/host.rs"]
-mod host;
-
 use akort_client::v1::event::Change;
 use akort_client::{LoadOlder, StoreSnapshot, v1};
 

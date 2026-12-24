@@ -1,9 +1,5 @@
 //! Pages of a thread that arrive in the wrong moment: one test per race of the window rules.
 
-mod common;
-#[path = "history/host.rs"]
-mod host;
-
 use std::sync::Arc;
 
 use akort_client::v1::event::Change;

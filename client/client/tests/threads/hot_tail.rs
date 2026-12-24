@@ -1,11 +1,5 @@
 //! Going back to a thread, and what it shows after the environment's changes were lost, against a scripted host.
 
-mod common;
-#[path = "hot_tail/events.rs"]
-mod events;
-#[path = "history/host.rs"]
-mod host;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -1,14 +1,12 @@
-mod common;
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::common::*;
 use akort_client::shadow::atlas::*;
 use akort_client::{
     AkortStore, BackendMode, Collection, ConnectionState, GrpcAuth, InterestPhase, InterestSpec,
     MemoryDeviceStorage, QueueEdit, ScenarioInput, StoreSnapshot, connect, connect_with_auth, v1,
 };
-use common::*;
 
 fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {
     snapshot

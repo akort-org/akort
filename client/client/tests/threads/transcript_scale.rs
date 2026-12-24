@@ -1,16 +1,14 @@
 //! Scale counters: what one transcript delta copies, and how many revisions a burst of ready frames publishes.
 
-mod common;
-
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use crate::common::{interest_live, scope, until};
 use akort_client::v1::event::Change;
 use akort_client::v1::server_frame::Frame;
 use akort_client::{
     AkortClient, AkortStore, ClientError, Collection, Inbound, InterestSpec, Rpc, StoreSnapshot, v1,
 };
-use common::{interest_live, scope, until};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 

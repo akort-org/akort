@@ -1,12 +1,11 @@
-mod common;
 #[path = "shadow/pipelining.rs"]
 mod pipelining;
 
 use std::collections::BTreeSet;
 
+use crate::common::*;
 use akort_client::shadow::atlas::*;
 use akort_client::{AkortClient, ClientError, ScenarioInput, v1};
-use common::*;
 
 macro_rules! walk {
     ($client:expr, $method:ident, $request:expr, |$row:ident| $id:expr) => {{

@@ -1,7 +1,6 @@
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::*;
 use akort_client::mesh::{ForwardOptions, sign_forwarded_command};
 use akort_client::shadow::atlas::*;
 use akort_client::{
@@ -9,7 +8,6 @@ use akort_client::{
     InterestPhase, InterestSpec, PairingInput, ScenarioInput, SendOptions, ShadowBackend,
     ShadowControls, StoreSnapshot, connect_with_auth, v1,
 };
-use common::*;
 
 fn live(s: &StoreSnapshot, interest: &str) -> bool {
     s.interest(interest)

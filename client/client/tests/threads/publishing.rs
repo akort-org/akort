@@ -1,9 +1,6 @@
 //! How many snapshots a store publishes for the frames it reads, and calls made while it reads them.
 
-#[path = "publishing/client.rs"]
-mod client;
-mod common;
-
+use crate::common;
 use std::sync::Arc;
 
 use akort_client::v1::client_frame::Frame as Sent;

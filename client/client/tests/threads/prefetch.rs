@@ -1,11 +1,5 @@
 //! Which threads the store loads ahead of time, in which order, and when it stops.
 
-mod common;
-#[path = "hot_tail/events.rs"]
-mod events;
-#[path = "history/host.rs"]
-mod host;
-
 use akort_client::v1::event::Change;
 use akort_client::{ClientError, Collection, InterestSpec, LoadOlder, v1};
 
