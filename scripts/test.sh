@@ -4,6 +4,7 @@ set -euo pipefail
 
 readonly NEXTEST_VERSION=0.9.146
 readonly MIN_FREE_KB=$((2 * 1024 * 1024))
+readonly MAX_DEFAULT_CAP_MB=16384
 readonly EXIT_TMP_LIMIT=3
 readonly EXIT_MEMORY_LIMIT=4
 readonly EXIT_NO_CAP=5
@@ -20,7 +21,8 @@ Builds the helper programs once, runs the workspace tests with cargo-nextest, th
 The tests get their own temp folder, in memory where that is possible. It is deleted afterwards.
   AKORT_TEST_TMP_BASE    where to create it (default: /dev/shm, else /tmp)
   AKORT_TEST_TMP_LIMIT   stop the run when it holds more than this many MB (default: 4096)
-  AKORT_TEST_MEMORY_MAX  Linux with systemd: memory cap of the whole run in MB, or `none` (default: half of the machine)
+  AKORT_TEST_MEMORY_MAX  Linux with systemd: memory cap of the whole run in MB, or `none`
+                         (default: half of the machine, at most 16384)
 
 Exit codes: that of the tests; 2 wrong use, 3 temp folder over its limit, 4 memory cap reached,
 5 a test program was found outside the memory cap.
@@ -146,7 +148,7 @@ create_temp_folder() {
 }
 
 choose_memory_cap() {
-  local total cap_mb seen
+  local total default_mb cap_mb seen
   if [ "$(uname -s)" != Linux ]; then
     say 'no memory cap: it needs Linux with systemd'
     return
@@ -156,7 +158,9 @@ choose_memory_cap() {
     return
   fi
   total=$(awk '/^MemTotal:/{ print $2 }' /proc/meminfo)
-  cap_mb=$(megabytes_from AKORT_TEST_MEMORY_MAX $((total / 2048)))
+  default_mb=$((total / 2048))
+  if [ "$default_mb" -gt "$MAX_DEFAULT_CAP_MB" ]; then default_mb=$MAX_DEFAULT_CAP_MB; fi
+  cap_mb=$(megabytes_from AKORT_TEST_MEMORY_MAX "$default_mb")
   scope=(systemd-run --user --scope --quiet -p "MemoryMax=${cap_mb}M" -p MemorySwapMax=0 -p Delegate=yes)
   # Reads the limit back, because systemd accepts it even where the memory controller is missing.
   # shellcheck disable=SC2016
