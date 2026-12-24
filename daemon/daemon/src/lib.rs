@@ -14,6 +14,8 @@ pub mod design;
 mod dispatch_gate;
 pub mod docs;
 mod docs_watch;
+#[cfg(test)]
+mod domain_tests;
 mod effects;
 pub mod error;
 mod event_scope;

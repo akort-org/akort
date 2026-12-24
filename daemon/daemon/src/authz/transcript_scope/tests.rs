@@ -7,7 +7,7 @@ use crate::authz::{
     authorize_command_with_sql, authorize_read,
 };
 use crate::daemon::Actor;
-use crate::import::encode_imported_author;
+use crate::import_scope::encode_imported_author;
 use crate::state::{AgentMeta, MissionMeta};
 use crate::transcript::test_support::{broken_ledger, ledger, seed};
 

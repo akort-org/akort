@@ -5168,13 +5168,14 @@ mod tests {
             );
         };
 
-        let scoped_author =
-            crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
+        let scoped_author = crate::import_scope::encode_imported_author(
+            &crate::import_scope::ImportedThreadScope {
                 import_id: "imp-1".into(),
                 creator: "principal-a".into(),
                 mission_id: Some("m1".into()),
                 scrubbed: true,
-            });
+            },
+        );
         put_item("tx-1", "import-imp-1", scoped_author);
 
         // Legacy unscrubbed import row must fail closed for every caller.

@@ -1623,34 +1623,12 @@ pub async fn bind_uds(
     crate::ipc::bind_local_uds(socket_path).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
+    use super::test_support::{TempDir, meta_conn, pending_files};
     use super::*;
-    use crate::daemon::Actor;
-    use crate::daemon::AkortDaemon;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            // Socket paths must fit SUN_LEN (~108 bytes), so stay off a possibly deep $TMPDIR.
-            let root = if cfg!(unix) {
-                PathBuf::from("/tmp")
-            } else {
-                std::env::temp_dir()
-            };
-            let unique = uuid::Uuid::now_v7().simple().to_string();
-            let path = root.join(format!("akipc-{label}-{}", &unique[20..]));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
@@ -1668,23 +1646,6 @@ mod tests {
             profile_id: profile_id.into(),
             ttl_secs,
         }
-    }
-
-    fn pending_files(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .expect("read dir")
-            .filter_map(|entry| entry.expect("entry").file_name().into_string().ok())
-            .filter(|name| name.starts_with(BRIDGE_PENDING_PREFIX))
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn meta_conn() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
-            .unwrap();
-        conn
     }
 
     #[test]
@@ -2108,77 +2069,6 @@ mod tests {
     }
 
     #[test]
-    fn bridge_token_record_round_trips_through_meta() {
-        let conn = meta_conn();
-        let record = BridgeTokenRecord {
-            token_id: "tok-1".into(),
-            digest_hex: "ab".repeat(32),
-            profile_id: "default".into(),
-            expires_at_ms: 1_000,
-            revoked: false,
-        };
-        assert_eq!(lookup_bridge_token(&conn, "tok-1").unwrap(), None);
-        write_bridge_token(&conn, &record).unwrap();
-        assert_eq!(bridge_token_meta_key("tok-1"), "bridge.token.tok-1");
-        assert_eq!(
-            lookup_bridge_token(&conn, "tok-1").unwrap(),
-            Some(record.clone())
-        );
-        assert!(crate::authz::check_bridge_token_live(&record, 999).is_ok());
-        assert_eq!(
-            crate::authz::check_bridge_token_live(&record, 1_000)
-                .unwrap_err()
-                .code(),
-            tonic::Code::Unauthenticated
-        );
-        assert!(record.is_live(999));
-        assert!(!record.is_live(1_000));
-        let revoked = BridgeTokenRecord {
-            revoked: true,
-            ..record.clone()
-        };
-        assert_eq!(
-            crate::authz::check_bridge_token_live(&revoked, 999)
-                .unwrap_err()
-                .code(),
-            tonic::Code::PermissionDenied
-        );
-        write_bridge_token(&conn, &revoked).unwrap();
-        let bridge = |token_id: &str| Actor {
-            principal: "owner".into(),
-            device: crate::authz::bridge_device_id(token_id),
-            kind: crate::authz::ActorKind::Bridge {
-                token_id: token_id.into(),
-                profile_id: "default".into(),
-            },
-        };
-        let state = crate::state::DaemonState::default();
-        write_bridge_token(
-            &conn,
-            &BridgeTokenRecord {
-                token_id: "tok-2".into(),
-                ..record
-            },
-        )
-        .unwrap();
-        let verify = |token_id: &str, now_ms: i64| {
-            crate::authz::verify_actor_active_in_tx_at(&conn, &state, &bridge(token_id), now_ms)
-        };
-        assert!(verify("tok-2", 999).is_ok());
-        assert_eq!(
-            verify("tok-2", 1_000).unwrap_err().code(),
-            tonic::Code::Unauthenticated,
-            "expired bridge token"
-        );
-        for gone in ["tok-1", "missing"] {
-            assert_eq!(
-                verify(gone, 999).expect_err(gone).code(),
-                tonic::Code::PermissionDenied
-            );
-        }
-    }
-
-    #[test]
     fn current_active_bridge_token_is_the_newest_unrevoked_record() {
         let conn = meta_conn();
         assert_eq!(current_active_bridge_token_id(&conn).unwrap(), None);
@@ -2242,70 +2132,6 @@ mod tests {
             b"akort-bridge:a:1"
         );
         assert!(reconcile_bridge_token_files(dir, Some("../x")).is_err());
-    }
-
-    #[tokio::test]
-    async fn admission_stages_secrets_only_for_fresh_valid_mints() {
-        let root = TempDir::new("admit");
-        let daemon = AkortDaemon::open(crate::daemon::DaemonConfig::new(&root.0).with_atlas_seed())
-            .expect("open");
-        let owner = Actor::owner();
-        let request = |profile_id: &str| v1::MintBridgeTokenRequest {
-            meta: Some(v1::CommandMeta {
-                client_request_id: akort_proto::new_request_id(),
-                target: Some(v1::Target {
-                    environment_id: crate::fixture::ids::ENV_LOCAL.into(),
-                    ..Default::default()
-                }),
-                expected_revision: 0,
-                device_id: owner.device.clone(),
-            }),
-            profile_id: profile_id.into(),
-            ttl_secs: Some(60),
-        };
-        let skipped = |admitted| matches!(admitted, Ok(AdmittedBridgeMint::Skipped));
-
-        assert!(skipped(
-            admit_mint_bridge_token(&daemon, &owner, &request("bad:profile")).await
-        ));
-        let unidentified = v1::MintBridgeTokenRequest {
-            meta: None,
-            ..request("default")
-        };
-        assert!(skipped(
-            admit_mint_bridge_token(&daemon, &owner, &unidentified).await
-        ));
-        assert!(
-            pending_files(&root.0).is_empty(),
-            "nothing staged for rejected requests"
-        );
-
-        let minted = request("default");
-        daemon
-            .mint_bridge_token(&owner, minted.clone())
-            .await
-            .expect("mint");
-        assert!(skipped(
-            admit_mint_bridge_token(&daemon, &owner, &minted).await
-        ));
-        let conflicting = v1::MintBridgeTokenRequest {
-            profile_id: "other".into(),
-            ..minted
-        };
-        assert!(skipped(
-            admit_mint_bridge_token(&daemon, &owner, &conflicting).await
-        ));
-        assert!(pending_files(&root.0).is_empty(), "replays stage no secret");
-
-        let fresh = admit_mint_bridge_token(&daemon, &owner, &request("default")).await;
-        let Ok(AdmittedBridgeMint::Staged { token_id, .. }) = fresh else {
-            panic!("fresh mint must stage: {fresh:?}");
-        };
-        assert_eq!(
-            pending_files(&root.0),
-            [format!("{BRIDGE_PENDING_PREFIX}{token_id}")]
-        );
-        daemon.shutdown();
     }
 
     #[cfg(windows)]

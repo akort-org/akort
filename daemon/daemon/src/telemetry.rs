@@ -451,6 +451,8 @@ fn first_pass_strata(
         .collect())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -458,9 +460,8 @@ mod tests {
     use prost::Message;
     use tokio::sync::Notify;
 
+    use super::test_support::call;
     use super::*;
-    use crate::daemon::AkortDaemon;
-    use crate::daemon::DaemonConfig;
     use crate::storage::{Accepted, CommandEnvelope, OpenOptions, Store};
     use std::sync::Arc;
 
@@ -484,27 +485,6 @@ mod tests {
     fn count(sql: &Connection, table: &str) -> i64 {
         sql.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .expect("count")
-    }
-
-    fn call(n: u64, mission: &str, coordinator: bool, cost: u64, root: Option<u64>) -> UsageCall {
-        UsageCall {
-            event_id: format!("{mission}-call-{n}"),
-            mission_id: mission.into(),
-            agent_id: "agent".into(),
-            role_key: "implementer".into(),
-            is_coordinator: coordinator,
-            account_key: "acct".into(),
-            harness_key: "claude".into(),
-            model_key: "sonnet".into(),
-            uncached_in_tokens: 10,
-            cached_read_tokens: 90,
-            output_tokens: 5,
-            context_window_tokens: 100,
-            cost_micros: Some(cost),
-            root_model_cost_micros: root,
-            occurred_at: Utc::now(),
-            ..Default::default()
-        }
     }
 
     fn review(
@@ -751,80 +731,6 @@ mod tests {
             1,
             "rolled back with the decision"
         );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn usage_writer_inserts_idempotently_and_never_panics() {
-        let dir =
-            std::env::temp_dir().join(format!("akort-telemetry-usage-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
-        let head = daemon.head();
-        let writer = UsageCallWriter::new(Arc::clone(&daemon));
-        let one = call(1, "m1", false, 100, Some(150));
-        for _ in 0..2 {
-            writer.dispatch(&one).expect("runtime").await.expect("join");
-        }
-        writer
-            .dispatch(&call(2, "m1", true, 50, None))
-            .expect("runtime")
-            .await
-            .expect("join");
-        let ordinals = daemon
-            .query_ledger(|sql| {
-                let mut stmt = sql.prepare(
-                    "SELECT event_id, call_ordinal FROM usage_calls ORDER BY call_ordinal",
-                )?;
-                let rows = stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })?;
-                Ok(rows.collect::<Result<Vec<_>, _>>()?)
-            })
-            .await
-            .expect("query");
-        assert_eq!(
-            ordinals,
-            [("m1-call-1".to_owned(), 1), ("m1-call-2".to_owned(), 2)],
-            "same event_id is recorded once and never consumes an ordinal"
-        );
-        let projected = daemon.read(|state| {
-            state
-                .rows::<v1::UsageSample>()
-                .values()
-                .map(|sample| {
-                    (
-                        sample.event_id.clone(),
-                        sample.input_tokens,
-                        sample.cached_tokens,
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(
-            projected,
-            [
-                ("m1-call-1".to_owned(), 10, 90),
-                ("m1-call-2".to_owned(), 10, 90)
-            ],
-            "each new call is projected once for the Usage card"
-        );
-        assert_eq!(
-            daemon.head(),
-            head + 2,
-            "only new calls advance the event log"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn usage_write_without_runtime_is_dropped_not_panicked() {
-        let dir = std::env::temp_dir().join(format!("akort-telemetry-rt-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
-        let writer = UsageCallWriter::new(daemon);
-        writer.record_usage_call(&call(1, "m1", false, 1, None));
-        assert!(writer.dispatch(&call(2, "m1", false, 1, None)).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -73,5 +73,7 @@ fn visited(agents: usize) {
     VISITED.set(VISITED.get() + agents);
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;

@@ -15,6 +15,8 @@ mod agents;
 mod secondary;
 
 pub use agents::IndexedAgentTable;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use agents::test_support;
 use secondary::{insert_secondary, remove_secondary};
 
 /// Capability matrix row: one effective capability for a (harness, model) pair.

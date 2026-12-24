@@ -3,21 +3,13 @@ use std::collections::BTreeMap;
 use akort_proto::v1;
 use akort_proto::v1::transcript_item::Body;
 
-use crate::error::{DaemonError, Rejection, issue};
-use crate::harness::pool::SessionKey;
+use crate::error::{DaemonError, issue};
 use crate::staging::STAGED_BATCH_KIND;
-use crate::state::{AgentMeta, DaemonState, ref_id};
-use crate::storage::{Tx, run_detached};
-use crate::transcript::test_support::{Rng, recounted, row};
+use crate::state::{DaemonState, ref_id};
+use crate::storage::Tx;
+use crate::transcript::test_support::{Rng, detached, put_next, recounted, row};
 
 type Model = BTreeMap<String, v1::TranscriptItem>;
-
-fn detached(
-    state: &mut DaemonState,
-    decide: impl FnOnce(&mut Tx) -> Result<(), Rejection>,
-) -> Result<Result<(), Rejection>, DaemonError> {
-    run_detached(state, "env", chrono::Utc::now(), decide)
-}
 
 /// A row whose thread, ordinal, body kind and references all vary, so a rewrite changes each column.
 fn random_row(rng: &mut Rng) -> v1::TranscriptItem {
@@ -125,12 +117,6 @@ fn random_edits_and_nested_rollbacks_match_a_full_recount() {
     }
 }
 
-fn put_next(tx: &mut Tx, id: &str) -> u64 {
-    let ordinal = tx.transcripts().max_ordinal("t").expect("newest") + 1;
-    tx.put(row(id, "t", ordinal));
-    ordinal
-}
-
 #[test]
 fn rows_put_in_one_transaction_take_different_ordinals() {
     detached(&mut DaemonState::default(), |tx| {
@@ -146,42 +132,6 @@ fn rows_put_in_one_transaction_take_different_ordinals() {
         assert_eq!(kept.expect("usable").expect("kept"), 5);
         let ids = tx.transcripts().thread_item_ids("t").expect("ids");
         assert_eq!(ids, ["one", "two", "five", "six", "seven"]);
-        Ok(())
-    })
-    .expect("run")
-    .expect("accepted");
-}
-
-#[test]
-fn a_cold_recovery_report_gives_its_two_rows_different_ordinals() {
-    let mut state = DaemonState::default();
-    let agent = v1::Agent {
-        r#ref: Some(v1::Ref {
-            kind: "agents".into(),
-            id: "a1".into(),
-            ..Default::default()
-        }),
-        thread_id: "t".into(),
-        ..Default::default()
-    };
-    state.tables.agents.insert("a1".into(), agent);
-    let meta = AgentMeta::default();
-    state.internal.agents.insert("a1".into(), meta);
-    let key = SessionKey {
-        agent_id: "a1".into(),
-        harness_key: "claude".into(),
-        provider_key: "claude".into(),
-        account_key: "acct".into(),
-    };
-    detached(&mut state, |tx| {
-        put_next(tx, "earlier");
-        crate::mission::report_cold_recovery(tx, &key)?;
-        let rows = tx.transcripts().thread_range("t", 0..=u64::MAX);
-        let rows = rows.expect("rows");
-        let ordinals: Vec<u64> = rows.iter().map(|row| row.ordinal).collect();
-        assert_eq!(ordinals, [1, 2, 3], "{rows:?}");
-        assert!(matches!(rows[1].body, Some(Body::Text(_))));
-        assert!(matches!(rows[2].body, Some(Body::Marker(_))));
         Ok(())
     })
     .expect("run")

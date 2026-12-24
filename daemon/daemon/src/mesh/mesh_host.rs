@@ -164,3 +164,6 @@ pub fn connection_actor(runtime: &MeshRuntime, ctx: &ConnCtx) -> Option<Result<A
         _ => Err(denied()),
     })
 }
+
+#[cfg(test)]
+mod tests;

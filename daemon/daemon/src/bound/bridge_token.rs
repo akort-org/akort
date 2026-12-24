@@ -51,3 +51,6 @@ pub(crate) async fn admit_mint_bridge_token(
         digest_hex,
     })
 }
+
+#[cfg(test)]
+mod tests;

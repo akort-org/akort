@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use super::test_support::{Rng, broken_ledger, ledger, row, seed};
 use super::{ImportScope, Listed, Order, ThreadKey, Transcripts};
 use crate::error::DaemonError;
-use crate::import::{ImportedThreadScope, encode_imported_author};
+use crate::import_scope::{ImportedThreadScope, encode_imported_author};
 use crate::staging::STAGED_BATCH_KIND;
 use crate::state::ref_id;
 

@@ -2,7 +2,12 @@ use super::super::event_usage::LOGGED_BYTES;
 use super::savepoints::agent;
 use super::*;
 use crate::clock::ManualClock;
-use crate::fixture::at;
+
+fn at(hour: u32, minute: u32) -> chrono::DateTime<chrono::Utc> {
+    let time = chrono::NaiveDate::from_ymd_opt(2026, 12, 5)
+        .and_then(|day| day.and_hms_opt(hour, minute, 0));
+    time.expect("valid time").and_utc()
+}
 
 /// `(running total, sum over the stored events, their distinct commit times)`.
 fn usage(store: &Store) -> (i64, i64, Vec<i64>) {

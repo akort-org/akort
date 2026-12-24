@@ -115,90 +115,20 @@ pub fn check_writes(tx: &Tx) -> Result<(), Rejection> {
     acquiring.iter().try_for_each(|lane| lane_settled(tx, lane))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
     use crate::v1;
-    use chrono::{TimeZone, Utc};
 
     use std::sync::Arc;
 
-    use rusqlite::params;
     use tokio::sync::Notify;
 
+    use super::test_support::{LANE, MISSION, code, dispatch, lock, run, state_with_lock};
     use super::*;
-    use crate::state::{DaemonState, NodeMeta};
-    use crate::storage::{Accepted, CommandEnvelope, OpenOptions, Store, run_detached};
-
-    const MISSION: &str = "mission-1";
-    const LANE: &str = "lane-a";
-
-    fn lock(path: &str, lane: &str, version: u64) -> v1::FileLock {
-        let key = format!("repo:{path}");
-        v1::FileLock {
-            r#ref: Some(v1::Ref {
-                kind: "file_locks".into(),
-                id: key,
-                revision: 1,
-                environment_id: "env".into(),
-            }),
-            repo_id: "repo".into(),
-            canonical_path: path.into(),
-            holder_lane_id: lane.into(),
-            ownership_version: version,
-            grant_ref: Some(v1::Ref {
-                kind: "grants".into(),
-                id: "grant-1".into(),
-                revision: 1,
-                environment_id: "env".into(),
-            }),
-            acquired_at: None,
-        }
-    }
-
-    fn dispatch(tx: &Tx, state: DispatchState, promotion: PromotionState) {
-        tx.sql()
-            .execute(
-                "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id,
-                   owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state,
-                   promotion_state, updated_cursor)
-                 VALUES ('d1', ?1, ?2, 'agent', 'peer', 1, 1, 'b', 'd', 0, ?3, ?4, 0)",
-                params![MISSION, LANE, state.as_str(), promotion.as_str()],
-            )
-            .expect("insert dispatch");
-    }
-
-    fn state_with_lock() -> DaemonState {
-        let mut state = DaemonState::default();
-        state.internal.nodes.insert(
-            LANE.into(),
-            NodeMeta {
-                mission_id: MISSION.into(),
-                ..Default::default()
-            },
-        );
-        run_detached(&mut state, "env", Utc.timestamp_opt(0, 0).unwrap(), |tx| {
-            tx.put(v1::PlanNode {
-                id: LANE.into(),
-                ..Default::default()
-            });
-            tx.put(lock("src/held.rs", LANE, 1));
-            Ok(())
-        })
-        .expect("ledger")
-        .expect("seed");
-        state
-    }
-
-    fn run(
-        state: &mut DaemonState,
-        decide: impl FnOnce(&mut Tx) -> Result<(), Rejection>,
-    ) -> Result<(), Rejection> {
-        run_detached(state, "env", Utc.timestamp_opt(0, 0).unwrap(), decide).expect("ledger")
-    }
-
-    fn code(result: Result<(), Rejection>) -> Option<IssueCode> {
-        result.err().and_then(|rejection| rejection.code())
-    }
+    use crate::state::DaemonState;
+    use crate::storage::{Accepted, CommandEnvelope, OpenOptions, Store};
 
     #[test]
     fn same_lane_new_path_is_rejected_while_dispatch_active() {
@@ -269,24 +199,6 @@ mod tests {
             promotion_reserved(tx, MISSION, None)
         });
         assert_eq!(code(reserved), Some(IssueCode::OwnershipUncertain));
-    }
-
-    #[test]
-    fn guarded_release_files_blocks_while_promotion_reserved() {
-        let mut state = state_with_lock();
-        let request = v1::ReleaseFilesRequest {
-            grant_ref: lock("src/held.rs", LANE, 1).grant_ref,
-            ..Default::default()
-        };
-        let blocked = run(&mut state, |tx| {
-            dispatch(tx, DispatchState::Completed, PromotionState::Reserved);
-            guarded_release_files(tx, &request).map(|_| ())
-        });
-        assert_eq!(code(blocked), Some(IssueCode::OwnershipUncertain));
-        let released = run(&mut state, |tx| {
-            guarded_release_files(tx, &request).map(|_| ())
-        });
-        assert_eq!(released, Ok(()));
     }
 
     #[test]

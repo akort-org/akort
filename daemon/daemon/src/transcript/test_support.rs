@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 use rusqlite::Connection;
 
-use crate::state::ref_id;
+use crate::error::{DaemonError, Rejection};
+use crate::state::{DaemonState, ref_id};
+use crate::storage::{Tx, run_detached};
 
 /// Deterministic xorshift generator.
 pub(crate) struct Rng(pub u64);
@@ -106,4 +108,17 @@ pub(crate) fn recounted(sql: &Connection) -> Stored {
         .expect("refs");
     assert_eq!(refs, expected_refs);
     (rows, refs)
+}
+
+pub(crate) fn detached(
+    state: &mut DaemonState,
+    decide: impl FnOnce(&mut Tx) -> Result<(), Rejection>,
+) -> Result<Result<(), Rejection>, DaemonError> {
+    run_detached(state, "env", chrono::Utc::now(), decide)
+}
+
+pub(crate) fn put_next(tx: &mut Tx, id: &str) -> u64 {
+    let ordinal = tx.transcripts().max_ordinal("t").expect("newest") + 1;
+    tx.put(row(id, "t", ordinal));
+    ordinal
 }

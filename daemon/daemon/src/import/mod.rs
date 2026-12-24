@@ -23,8 +23,9 @@ use crate::harness::{
     MCP_SERVER_GENERATION_META_PREFIX, McpServerDrainAction, McpServerDrainEvent,
     OUTBOX_KIND_MCP_SERVER_DRAIN,
 };
-pub(crate) use crate::import_scope::IMPORT_AUTHOR_PREFIX;
-pub use crate::import_scope::{IMPORT_THREAD_PREFIX, ImportedThreadScope, parse_imported_author};
+pub use crate::import_scope::{
+    IMPORT_THREAD_PREFIX, ImportedThreadScope, encode_imported_author, parse_imported_author,
+};
 use crate::mcp::pool::{
     ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX,
     validate_external_segment, validate_transport,
@@ -65,11 +66,6 @@ const UNSCRUBBED_MIGRATION_REDACTED: &str =
     "[Content redacted during migration due to unparsed sensitive text]";
 const IMPORTED_WORKSPACE_KIND: &str = "imported_workspace";
 const IMPORT_PREFERENCES_META_KEY: &str = "import.preferences";
-
-pub fn encode_imported_author(scope: &ImportedThreadScope) -> String {
-    let json = serde_json::to_string(scope).unwrap_or_default();
-    format!("{IMPORT_AUTHOR_PREFIX}{json}")
-}
 
 pub(crate) const MANIFESTS: &str = "imports";
 const ITEMS: &str = "import_items";

@@ -11,6 +11,11 @@ pub struct ImportedThreadScope {
     pub scrubbed: bool,
 }
 
+pub fn encode_imported_author(scope: &ImportedThreadScope) -> String {
+    let json = serde_json::to_string(scope).unwrap_or_default();
+    format!("{IMPORT_AUTHOR_PREFIX}{json}")
+}
+
 pub fn parse_imported_author(author_id: &str) -> Option<ImportedThreadScope> {
     let raw = author_id.strip_prefix(IMPORT_AUTHOR_PREFIX)?;
     let scope: ImportedThreadScope = serde_json::from_str(raw).ok()?;

@@ -1316,10 +1316,12 @@ fn list_thread_read_grants_with_stats(
     ))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
+    use super::test_support::{import_author, imported_item};
     use super::*;
-    use crate::daemon::AkortDaemon;
 
     #[test]
     fn read_transcript_min_budget_fits_every_fully_shrunk_kind() {
@@ -2020,35 +2022,6 @@ mod tests {
         .expect("ok");
     }
 
-    fn imported_item(id: &str, thread: &str, ordinal: u64, author: String) -> v1::TranscriptItem {
-        v1::TranscriptItem {
-            r#ref: Some(v1::Ref {
-                kind: "transcript".into(),
-                id: id.to_owned(),
-                revision: 1,
-                environment_id: "env".into(),
-            }),
-            thread_id: thread.to_owned(),
-            turn_id: "turn-import".into(),
-            ordinal,
-            body: Some(Body::Text(v1::TextSegment {
-                author_id: author,
-                text: format!("imported row {ordinal}"),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-    }
-
-    fn import_author(import_id: &str, creator: &str, mission: &str, scrubbed: bool) -> String {
-        crate::import::encode_imported_author(&crate::import::ImportedThreadScope {
-            import_id: import_id.into(),
-            creator: creator.into(),
-            mission_id: Some(mission.into()),
-            scrubbed,
-        })
-    }
-
     #[test]
     fn imported_thread_targets_authorize_by_scrubbed_import_scope() {
         let mut state = DaemonState::default();
@@ -2199,63 +2172,6 @@ mod tests {
         })
         .expect("detached")
         .expect("ok");
-    }
-
-    #[tokio::test]
-    async fn read_transcript_page_serves_imported_thread_rows() {
-        let dir = std::env::temp_dir().join(format!(
-            "akort-cross-read-import-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        let daemon = AkortDaemon::open(crate::DaemonConfig::new(&dir)).expect("open daemon");
-        daemon
-            .host(|tx| {
-                for ordinal in 1..=3 {
-                    let id = format!("ti-i1-{ordinal}");
-                    let mut item = imported_item(
-                        &id,
-                        "import-i1",
-                        ordinal,
-                        import_author("i1", "dev-p", "mission-a", true),
-                    );
-                    item.r#ref = Some(tx.make_ref("transcript", &id, 1));
-                    tx.put(item);
-                }
-                Ok(())
-            })
-            .await
-            .expect("host")
-            .expect("seed");
-        let page = |actor: Actor| {
-            let daemon = daemon.clone();
-            async move {
-                read_transcript_page(
-                    &daemon,
-                    &actor,
-                    TranscriptTarget::Thread("import-i1".into()),
-                    v1::TranscriptReadBounds::default(),
-                )
-                .await
-            }
-        };
-        for actor in [Actor::owner(), Actor::device("dev-p", "device-p")] {
-            let got = page(actor).await.expect("imported page");
-            assert_eq!(got.thread_id, "import-i1");
-            assert_eq!(
-                got.rows.iter().map(|row| row.ordinal).collect::<Vec<_>>(),
-                [1, 2, 3]
-            );
-            assert_eq!(body_text(&got.rows[0]), "imported row 1");
-        }
-        assert_eq!(
-            page(Actor::device("dev-q", "device-q"))
-                .await
-                .expect_err("stranger denied")
-                .code(),
-            tonic::Code::PermissionDenied
-        );
-        drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
