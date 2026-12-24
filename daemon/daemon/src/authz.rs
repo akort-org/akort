@@ -12,9 +12,13 @@ pub use akort_daemon_authz::authz::{
     authorize_command_with_replay, authorize_command_with_sql, authorize_read, bridge_device_id,
     canonical_agent_mission, canonical_node_mission, canonical_thread_agent, capability_allowed,
     check_agent_token_unrevoked_sql, check_bridge_token_live, chunk_readable, constant_time_str_eq,
-    contract_in_mission, coordinator_scopes_node, custom_roles, effective_role_class,
-    is_direct_child, is_direct_scope_role, is_same_or_descendant, is_self_or_direct_child,
-    node_in_subtree, parse_agent_bearer, parse_bridge_bearer, review_slot_holder, role_allowlist,
-    spawn_children, spawn_placement_allowed, token_digest_hex, verify_actor_active_in_tx,
+    contract_in_mission, coordinator_scopes_node, effective_role_class, is_direct_child,
+    is_direct_scope_role, is_same_or_descendant, is_self_or_direct_child, node_in_subtree,
+    parse_agent_bearer, parse_bridge_bearer, review_slot_holder, role_allowlist, spawn_children,
+    spawn_placement_allowed, token_digest_hex, verify_actor_active_in_tx,
     verify_actor_active_in_tx_at, verify_agent_state_fences,
 };
+
+pub mod custom_roles {
+    pub use akort_daemon_authz::authz::custom_roles::{base_class, permitted_base};
+}

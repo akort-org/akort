@@ -17,6 +17,10 @@ pub use akort_daemon_plan_engine::pr_sync::{
     GITHUB, MAX_BACKOFF, MIN_POLL_INTERVAL, OUTBOX_KIND_FORGE_APPROVE, OUTBOX_KIND_FORGE_REPLY,
     OUTBOX_KIND_FORGE_RESOLVE, OUTBOX_KIND_LAND_LANE, OUTBOX_KIND_RETRY_LANDING, Observed,
     RunReport, SECONDARY_LIMIT_FLOOR, check_id, clear_pr_files, is_forge_outbox_kind,
-    is_valid_env_name, is_valid_secret_path, legacy_check_id, rate_limited, repo, token_key,
+    is_valid_env_name, is_valid_secret_path, legacy_check_id, rate_limited, token_key,
     validate_token, wake_forge_outbox,
 };
+
+pub mod repo {
+    pub use akort_daemon_plan_engine::pr_sync::repo::github_slug;
+}

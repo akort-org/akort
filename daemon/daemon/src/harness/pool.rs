@@ -15,8 +15,10 @@ pub use super::adapters::{
     LocalV1Config, OpenCodeConfig, OpenCodeServe,
 };
 pub use crate::adapter_registry::{AdapterConfigs, AdapterRegistry, adapter_for};
-pub use crate::harness::adapters::claude::{claude_disallowed_tools, claude_disallowed_tools_arg};
-pub use crate::harness::adapters::codex::codex_disabled_features;
-pub use crate::harness::adapters::opencode::opencode_disabled_tools;
 pub use crate::observers::{AdvisoryBridge, UsageRecorder};
 pub use crate::usage_record::usage_event_id;
+pub use akort_daemon_supervisor::harness::adapters::claude::{
+    claude_disallowed_tools, claude_disallowed_tools_arg,
+};
+pub use akort_daemon_supervisor::harness::adapters::codex::codex_disabled_features;
+pub use akort_daemon_supervisor::harness::adapters::opencode::opencode_disabled_tools;

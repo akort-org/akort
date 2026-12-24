@@ -1,14 +1,18 @@
 pub mod artifacts;
 pub mod authz;
 pub mod browser;
+pub mod containment;
 pub mod daemon;
 pub mod design;
 pub mod docs;
+pub mod error;
 pub mod fixture;
 pub mod handoff;
 pub mod harness;
 pub mod import;
 pub mod ipc;
+pub mod maintenance;
+pub mod mcp;
 pub mod mesh;
 pub mod mission;
 pub mod plan_engine;
@@ -21,19 +25,16 @@ pub mod scheduled_tasks;
 pub mod scheduler;
 pub mod server;
 pub mod staging;
+pub mod state;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
 pub mod updater;
 
-pub use akort_daemon_containment::containment;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
-pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript};
-pub use akort_daemon_mcp::mcp;
 use akort_daemon_mission::usage_record;
 use akort_daemon_runtime::bound;
 pub use akort_daemon_runtime::{mesh_router, router, router_with};
-pub use akort_daemon_supervisor::maintenance;
 use akort_daemon_supervisor::{
     adapter_registry, cliproxy_refresh, docs_watch, observers, pr_poller, process_effects,
     rotation_sink, schedule_loop, update_check, watchers,
@@ -47,3 +48,23 @@ pub use mission::{AgentRunner, DispatchAck, ReconcileOutcome};
 pub use server::serve_uds_with_shutdown;
 pub use server::{serve, serve_with_shutdown};
 pub use state::DaemonState;
+
+pub mod clock {
+    pub use akort_daemon_kernel::clock::{
+        Clock, ManualClock, SystemClock, digest_hex, fnv64, from_ts, ts,
+    };
+}
+
+pub mod file_lock {
+    pub use akort_daemon_kernel::file_lock::HeldFileLock;
+}
+
+pub mod paging {
+    pub use akort_daemon_kernel::paging::{
+        DEFAULT_PAGE_SIZE, MAX_PAGE_BYTES, MAX_PAGE_SIZE, ReadCut, page, page_plain,
+    };
+}
+
+pub mod transcript {
+    pub use akort_daemon_kernel::transcript::{ImportScope, Listed, Order, ThreadKey, Transcripts};
+}
