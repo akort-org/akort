@@ -198,3 +198,6 @@ fn boottime_ms(daemon: &AkortDaemon) -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;

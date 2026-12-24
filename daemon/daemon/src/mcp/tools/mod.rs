@@ -22,6 +22,8 @@ pub(crate) mod next_step;
 mod pipelining;
 mod schedule;
 mod schema;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod wave3c;

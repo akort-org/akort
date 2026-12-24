@@ -1390,7 +1390,7 @@ mod tests {
                             .mission_id = ids::MISSION_LIVE.into();
                         tx.put(row);
                     }
-                    super::super::tests::install_pin(tx, &id);
+                    super::super::test_support::install_pin(tx, &id);
                     let lane_id = format!("lane-rt-{}", role.as_str());
                     tx.internal()
                         .nodes
@@ -1409,7 +1409,7 @@ mod tests {
                     .or_default()
                     .mission_id = ids::MISSION_LIVE.into();
                 tx.put(row);
-                super::super::tests::install_pin(tx, idle);
+                super::super::test_support::install_pin(tx, idle);
                 tx.internal()
                     .nodes
                     .insert("lane-rt-idle".into(), meta(false, false, None));

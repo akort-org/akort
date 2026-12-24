@@ -430,39 +430,7 @@ pub(in crate::mcp::tools) mod tests {
     use super::super::super::*;
     use crate::fixture::ids;
     use crate::mcp::catalog::{Access, McpTool};
-
-    /// A seeded agent with a minted token and its live pin, so `submit` and reads pass the actor fences.
-    pub(in crate::mcp::tools) async fn live_agent(
-        daemon: &AkortDaemon,
-        agent_id: &str,
-        role_key: &str,
-    ) -> Actor {
-        let pin = daemon
-            .read(|state| state.get::<v1::Pin>(agent_id).map(|pin| pin.generation))
-            .expect("seeded agent has a live pin");
-        let minted = crate::mcp::McpTokenAuthority::new()
-            .expect("authority")
-            .mint_agent_token(
-                daemon,
-                crate::mcp::MintTokenSpec {
-                    agent_id: agent_id.into(),
-                    role_key: role_key.into(),
-                    mission_id: ids::MISSION_LIVE.into(),
-                    owner_epoch: 1,
-                    pin_generation: pin,
-                },
-            )
-            .await
-            .expect("mint");
-        Actor::agent(
-            minted.token_id,
-            agent_id,
-            role_key,
-            ids::MISSION_LIVE,
-            1,
-            pin,
-        )
-    }
+    use crate::mcp::tools::test_support::live_agent;
 
     async fn scope_call(
         daemon: &AkortDaemon,
@@ -478,7 +446,7 @@ pub(in crate::mcp::tools) mod tests {
         let (daemon, dir) = open_daemon("scope-agent-id");
         let coordinator = live_agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
         let parent = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
-        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
         let sibling = live_agent(&daemon, ids::AGENT_CLIENT, "lead").await;
         let child = ids::AGENT_EVENTS;
 
@@ -557,7 +525,7 @@ pub(in crate::mcp::tools) mod tests {
     async fn scope_read_allows_descendant_reading_its_ancestor_line_over_grpc_path() {
         let (daemon, dir) = open_daemon("scope-ancestor-read");
         let coordinator = live_agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
-        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_ROUTE_REPLAY).await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, ids::AGENT_ROUTE_REPLAY).await;
         let reviewer = live_agent(&daemon, ids::AGENT_ROUTE_REPLAY, "reviewer").await;
         let sibling = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
         let parent = ids::AGENT_MAP_VIEW;

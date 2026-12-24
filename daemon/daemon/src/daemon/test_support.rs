@@ -1,5 +1,7 @@
 //! Seeding and whole-daemon reads for tests that open an [`AkortDaemon`].
 
+pub(crate) mod revoked_reads;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -9,6 +11,7 @@ use crate::bound::harness::write;
 use crate::clock::ManualClock;
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::issue;
+use crate::fixture::{at, ids};
 use crate::harness::pool::SessionKey;
 pub use crate::harness::session_store::test_support::handle;
 use crate::harness::session_store::{put_handle, put_live_pin};
@@ -103,4 +106,21 @@ pub(crate) fn agent_rows(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
         .iter()
         .flat_map(|thread| daemon.transcript_rows(thread).expect("transcript rows"))
         .collect()
+}
+
+pub(crate) fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
+    AkortDaemon::open(
+        DaemonConfig::new(&dir.0)
+            .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+            .with_atlas_seed(),
+    )
+    .expect("open seeded daemon")
+}
+
+pub(crate) fn live_target() -> v1::Target {
+    v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        ..Default::default()
+    }
 }

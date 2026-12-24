@@ -324,7 +324,8 @@ mod tests {
     use crate::server::read_docs_scoped;
 
     async fn lead(daemon: &AkortDaemon) -> Actor {
-        super::super::scope::tests::live_agent(daemon, ids::AGENT_LOCATION_STREAM, "lead").await
+        super::super::super::test_support::live_agent(daemon, ids::AGENT_LOCATION_STREAM, "lead")
+            .await
     }
 
     async fn bind_repo(daemon: &AkortDaemon, dir: &Path) -> PathBuf {

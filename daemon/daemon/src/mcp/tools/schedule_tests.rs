@@ -4,7 +4,8 @@ use crate::fixture::{at, ids};
 use crate::mcp::auth::McpTokenAuthority;
 use crate::mcp::catalog::{Access, McpTool};
 use crate::mcp::tools::handlers;
-use crate::mcp::tools::tests::{TempDir, agent_actor, open_seeded};
+use crate::mcp::tools::test_support::{TempDir, open_seeded};
+use crate::mcp::tools::tests::agent_actor;
 use crate::mcp::tools::{dispatch_builtin_tool, list_tools_for_role};
 
 #[tokio::test]

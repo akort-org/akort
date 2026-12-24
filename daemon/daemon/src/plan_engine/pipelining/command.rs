@@ -412,6 +412,8 @@ pub(crate) async fn admit_mark_done(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 #[path = "command_tests.rs"]
 mod tests;

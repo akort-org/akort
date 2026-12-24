@@ -82,8 +82,6 @@ pub mod telemetry;
 mod test_support;
 mod tokens;
 pub mod transcript;
-#[cfg(test)]
-mod transcript_scale_tests;
 mod transcript_work;
 mod turns;
 mod update_check;

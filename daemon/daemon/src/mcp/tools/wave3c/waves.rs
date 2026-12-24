@@ -399,15 +399,15 @@ pub(in crate::mcp::tools) async fn dispatch_watcher_notify(
 mod tests {
     use super::super::super::handlers::dispatch_tests::open_daemon;
     use super::super::super::*;
-    use super::super::scope::tests::live_agent;
     use crate::fixture::ids;
     use crate::mcp::catalog::{Access, McpTool};
+    use crate::mcp::tools::test_support::live_agent;
 
     #[tokio::test]
     async fn wave_seal_defaults_expected_generation_and_preserves_cas_and_validation() {
         let (daemon, dir) = open_daemon("wave-seal-opt-gen");
         let lead = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
-        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
         let sibling = live_agent(&daemon, ids::AGENT_CLIENT, "lead").await;
 
         let opened = dispatch_mcp_tool(

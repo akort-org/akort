@@ -8,6 +8,7 @@ use super::command::receipt_accepted;
 use super::draining::DRAIN_REFUSED_LAUNCHES;
 use super::ledger::ledger_scrub;
 use super::reads::canonical_browser_read_scope;
+use super::test_support::{TempDir, live_target, open_seeded};
 use super::*;
 use crate::authz::{self, ActorKind, ReadScope};
 use crate::clock::ManualClock;
@@ -31,32 +32,6 @@ mod update_drain;
 #[cfg(unix)]
 mod update_lock_release;
 mod watcher_replay;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("akort-daemon-{label}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
-    AkortDaemon::open(
-        DaemonConfig::new(&dir.0)
-            .with_clock(Arc::new(ManualClock::new(at(10, 50))))
-            .with_atlas_seed(),
-    )
-    .expect("open seeded daemon")
-}
 
 async fn insert_agent_token(
     daemon: &AkortDaemon,
@@ -203,14 +178,6 @@ fn cmd_meta(actor: &Actor, target: v1::Target, expected_revision: u64) -> Option
         expected_revision,
         device_id: actor.device.clone(),
     })
-}
-
-fn live_target() -> v1::Target {
-    v1::Target {
-        environment_id: ids::ENV_LOCAL.into(),
-        mission_id: Some(ids::MISSION_LIVE.into()),
-        ..Default::default()
-    }
 }
 
 async fn stage_for_actor(

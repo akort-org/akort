@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::super::tests::{TempDir, open_seeded};
-use super::super::wave3c::scope::tests::live_agent;
+use super::super::test_support::{TempDir, live_agent, open_seeded};
 use super::*;
 use crate::fixture::ids;
 use crate::plan_engine::pipelining::store;

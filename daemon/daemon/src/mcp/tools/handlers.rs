@@ -2196,7 +2196,7 @@ pub(super) mod dispatch_tests {
             .expect("host")
             .expect("put wave");
         for agent_id in [ids::AGENT_LOCATION_STREAM, ids::AGENT_CLIENT] {
-            crate::mcp::tools::tests::install_live_pin(&daemon, agent_id).await;
+            crate::mcp::tools::test_support::install_live_pin(&daemon, agent_id).await;
             let minted = authority
                 .mint_agent_token(
                     &daemon,
@@ -2288,7 +2288,7 @@ pub(super) mod dispatch_tests {
     async fn footnote2_ancestors_omit_agents_above_the_caller() {
         use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
         let (daemon, dir) = open_daemon("ancestors");
-        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_EVENTS).await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, ids::AGENT_EVENTS).await;
         let authority = McpTokenAuthority::new().expect("authority");
         let minted = authority
             .mint_agent_token(
@@ -2469,7 +2469,7 @@ pub(super) mod dispatch_tests {
             |agent_id: &'static str, role_key: &'static str, mission_id: &'static str| {
                 let (daemon, authority) = (daemon.clone(), authority.clone());
                 async move {
-                    crate::mcp::tools::tests::install_live_pin(&daemon, agent_id).await;
+                    crate::mcp::tools::test_support::install_live_pin(&daemon, agent_id).await;
                     let pin = daemon
                         .read(|state| state.get::<v1::Pin>(agent_id).map(|pin| pin.generation))
                         .expect("live pin");
@@ -2858,7 +2858,7 @@ pub(super) mod dispatch_tests {
             .as_str()
             .expect("child agent ref id")
             .to_owned();
-        crate::mcp::tools::tests::install_live_pin(&daemon, &child_id).await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, &child_id).await;
         let child = mint(child_id.clone(), "auditor")
             .await
             .expect("custom child mints and verifies a token");
@@ -2925,7 +2925,7 @@ pub(super) mod dispatch_tests {
         use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
         let (daemon, dir) = open_daemon("real-spawn");
         let authority = McpTokenAuthority::new().expect("authority");
-        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
         let minted = authority
             .mint_agent_token(
                 &daemon,
@@ -2970,7 +2970,7 @@ pub(super) mod dispatch_tests {
         use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
         let (daemon, dir) = open_daemon("retry");
         let authority = McpTokenAuthority::new().expect("authority");
-        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
         let minted = authority
             .mint_agent_token(
                 &daemon,
@@ -3356,7 +3356,8 @@ pub(super) mod dispatch_tests {
     async fn finding_triage_fix_now_defaults_assignee_to_self_and_denies_foreign_assignee() {
         let (daemon, dir) = open_daemon("triage-default-assignee");
         let lead =
-            wave3c::scope::tests::live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+            super::super::test_support::live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead")
+                .await;
         daemon
             .host(|tx| {
                 tx.put(v1::Finding {
@@ -3422,10 +3423,11 @@ pub(super) mod dispatch_tests {
     async fn lane_verify_defaults_baseline_and_head_without_bypassing_validation_or_authz() {
         let (daemon, dir) = open_daemon("lane-verify-defaults");
         let lead =
-            wave3c::scope::tests::live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
-        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+            super::super::test_support::live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead")
+                .await;
+        crate::mcp::tools::test_support::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
         let reviewer =
-            wave3c::scope::tests::live_agent(&daemon, ids::AGENT_CLIENT, "reviewer").await;
+            super::super::test_support::live_agent(&daemon, ids::AGENT_CLIENT, "reviewer").await;
         let adopted_sha = "a".repeat(40);
         let sha_for_seed = adopted_sha.clone();
         daemon
