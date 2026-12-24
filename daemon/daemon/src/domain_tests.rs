@@ -13,6 +13,7 @@ mod mesh_interlock;
 mod mission;
 mod pipelining;
 mod plan_engine;
+mod pr_sync;
 mod projects;
 mod rotation;
 #[cfg(unix)]
