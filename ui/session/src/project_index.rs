@@ -12,7 +12,6 @@ use akort_ui_kit::theme::AgentState;
 type Missions = BTreeMap<String, v1::Mission>;
 
 /// The project whose docs open: the active thread's, or else the first one known.
-#[doc(hidden)]
 pub fn active_docs_project_id(session: &DesktopSession) -> Option<String> {
     if let Some(id) = session
         .active_mission()
