@@ -13,6 +13,7 @@ workspace = true
 # Fixtures, work counters and probes for other crates' tests; not part of the public API.
 test-support = [
     "akort-client/test-support",
+    "akort-ui-chat/test-support",
     "akort-ui-kit/test-support",
     "akort-ui-plan/test-support",
     "akort-ui-session/test-support",
@@ -23,6 +24,7 @@ test-support = [
 [dependencies]
 akort-client.workspace = true
 akort-proto.workspace = true
+akort-ui-chat.workspace = true
 akort-ui-design.workspace = true
 akort-ui-kit.workspace = true
 akort-ui-plan.workspace = true
@@ -46,6 +48,7 @@ rustix.workspace = true
 
 [dev-dependencies]
 akort-client = { workspace = true, features = ["test-support"] }
+akort-ui-chat = { workspace = true, features = ["test-support"] }
 akort-ui-kit = { workspace = true, features = ["test-support"] }
 akort-ui-plan = { workspace = true, features = ["test-support"] }
 akort-ui-session = { workspace = true, features = ["test-support"] }

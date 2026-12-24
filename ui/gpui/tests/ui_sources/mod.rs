@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 /// Folders of `ui/` whose crate holds more than its `lib.rs`; each crate cut from this one adds its own.
-const CRATES_WITH_CODE: [&str; 7] = [
-    "design", "gpui", "kit", "plan", "session", "settings", "work",
+const CRATES_WITH_CODE: [&str; 8] = [
+    "chat", "design", "gpui", "kit", "plan", "session", "settings", "work",
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

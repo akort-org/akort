@@ -471,19 +471,19 @@ fn composer_never_targets_a_fixture_agent(cx: &mut TestAppContext) {
 fn demo_copy_lives_only_in_the_demo_module() {
     let sources = [
         include_str!("../../session/src/composer/inputs.rs"),
-        include_str!("../src/views/coordinator.rs"),
-        include_str!("../src/views/coordinator/batches.rs"),
-        include_str!("../src/views/coordinator/composer.rs"),
-        include_str!("../src/views/coordinator/jump_strip.rs"),
-        include_str!("../src/views/coordinator/live.rs"),
-        include_str!("../src/views/coordinator/phase.rs"),
-        include_str!("../src/views/coordinator/queue.rs"),
-        include_str!("../src/views/coordinator/timeline.rs"),
-        include_str!("../src/views/coordinator/transcript_row.rs"),
-        include_str!("../src/views/coordinator/workers.rs"),
+        include_str!("../../chat/src/coordinator.rs"),
+        include_str!("../../chat/src/coordinator/batches.rs"),
+        include_str!("../../chat/src/coordinator/composer.rs"),
+        include_str!("../../chat/src/coordinator/jump_strip.rs"),
+        include_str!("../../chat/src/coordinator/live.rs"),
+        include_str!("../../chat/src/coordinator/phase.rs"),
+        include_str!("../../chat/src/coordinator/queue.rs"),
+        include_str!("../../chat/src/coordinator/timeline.rs"),
+        include_str!("../../chat/src/coordinator/transcript_row.rs"),
+        include_str!("../../chat/src/coordinator/workers.rs"),
         include_str!("../../work/src/tree/display.rs"),
     ];
-    let demo = include_str!("../src/views/coordinator/demo.rs");
+    let demo = include_str!("../../chat/src/coordinator/demo.rs");
     for needle in [
         "Location events",
         "Map prototype",
