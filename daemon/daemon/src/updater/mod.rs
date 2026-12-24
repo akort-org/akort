@@ -1,8 +1,6 @@
-//! 1-click zero-disruption updater stubs; filled by `w4c-updater-download` and follow-on lanes.
+//! Updater of the updater crate, plus the update commands that need a daemon.
 
 pub mod activate;
 pub mod control;
-pub mod manifest;
-pub mod stage;
 
-pub use control::PENDING_RPCS;
+pub use akort_daemon_updater::updater::{PENDING_RPCS, manifest, stage};

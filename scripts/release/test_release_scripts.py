@@ -595,7 +595,7 @@ class WorkflowTests(unittest.TestCase):
             "release-manifest.json",
             "attest-build-provenance",
             "AKORT_RELEASE_SIGNING_KEY",
-            "daemon/daemon/src/updater/manifest.rs",
+            "daemon/updater/src/updater/manifest.rs",
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, serialized)
@@ -682,7 +682,7 @@ class WorkflowTests(unittest.TestCase):
             "sha256sum -c ../artifacts.sha256",
             "one-to-one",
             "scripts/release/manifest.py verify",
-            "--pubkey-from-rust daemon/daemon/src/updater/manifest.rs",
+            "--pubkey-from-rust daemon/updater/src/updater/manifest.rs",
             "--verify-files candidate/artifacts",
             '--expect-source-sha "$CERTIFIED_SOURCE_SHA"',
             '--min-schema-version "$MIN_SCHEMA"',

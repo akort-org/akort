@@ -113,7 +113,8 @@ pub(crate) fn build_http_client(
 
 /// Fetches a small response body (such as `release-manifest.json`) with redirect validation,
 /// timeout, and a hard byte cap.
-pub(crate) async fn fetch_bytes_capped(
+#[doc(hidden)]
+pub async fn fetch_bytes_capped(
     url: &str,
     max_bytes: usize,
     allow_http_loopback: bool,
@@ -746,7 +747,8 @@ pub(crate) fn verify_staged_update_sync(
     Ok(staged)
 }
 
-pub(crate) async fn read_file_bounded_nofollow(
+#[doc(hidden)]
+pub async fn read_file_bounded_nofollow(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Vec<u8>, DaemonError> {

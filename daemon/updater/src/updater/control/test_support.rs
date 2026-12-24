@@ -11,12 +11,15 @@ use super::{
 use crate::error::DaemonError;
 use crate::updater::manifest::RELEASE_SIGNING_PUBLIC_KEY_B64URL;
 
-pub(crate) const UPDATER_STATE_META_KEY: &str = super::UPDATER_STATE_META_KEY;
+#[doc(hidden)]
+pub const UPDATER_STATE_META_KEY: &str = super::UPDATER_STATE_META_KEY;
 
-pub(crate) struct TempDir(pub PathBuf);
+#[doc(hidden)]
+pub struct TempDir(pub PathBuf);
 
 impl TempDir {
-    pub(crate) fn new(label: &str) -> Self {
+    #[doc(hidden)]
+    pub fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
             "akort-updater-control-{label}-{}",
             uuid::Uuid::now_v7()
@@ -32,7 +35,8 @@ impl Drop for TempDir {
     }
 }
 
-pub(crate) fn draining_state(update_id: &str) -> PersistedUpdateState {
+#[doc(hidden)]
+pub fn draining_state(update_id: &str) -> PersistedUpdateState {
     PersistedUpdateState {
         revision: 3,
         phase: v1::UpdatePhase::Draining as i32,
@@ -55,7 +59,8 @@ pub(crate) fn draining_state(update_id: &str) -> PersistedUpdateState {
     }
 }
 
-pub(crate) fn handoff_record(update_id: &str) -> DesktopHandoffRecord {
+#[doc(hidden)]
+pub fn handoff_record(update_id: &str) -> DesktopHandoffRecord {
     DesktopHandoffRecord {
         schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
         update_id: update_id.into(),
@@ -72,7 +77,8 @@ pub(crate) fn handoff_record(update_id: &str) -> DesktopHandoffRecord {
     }
 }
 
-pub(crate) fn test_verify_options() -> DesktopHandoffVerifyOptions<'static> {
+#[doc(hidden)]
+pub fn test_verify_options() -> DesktopHandoffVerifyOptions<'static> {
     DesktopHandoffVerifyOptions {
         public_key_b64url: RELEASE_SIGNING_PUBLIC_KEY_B64URL,
         current_desktop_version: "1.0.0",
@@ -82,7 +88,8 @@ pub(crate) fn test_verify_options() -> DesktopHandoffVerifyOptions<'static> {
     }
 }
 
-pub(crate) fn plant_handoff(state_dir: &Path, update_id: &str) -> PathBuf {
+#[doc(hidden)]
+pub fn plant_handoff(state_dir: &Path, update_id: &str) -> PathBuf {
     let path = super::desktop_handoff_path(state_dir);
     std::fs::create_dir_all(path.parent().expect("updates")).expect("updates");
     std::fs::write(
@@ -93,18 +100,19 @@ pub(crate) fn plant_handoff(state_dir: &Path, update_id: &str) -> PathBuf {
     path
 }
 
-pub(crate) fn desktop_handoff_path(state_dir: &Path) -> PathBuf {
+#[doc(hidden)]
+pub fn desktop_handoff_path(state_dir: &Path) -> PathBuf {
     super::desktop_handoff_path(state_dir)
 }
 
-pub(crate) fn read_consumed_handoff_ids_locked(
-    state_dir: &Path,
-) -> Result<Vec<String>, DaemonError> {
+#[doc(hidden)]
+pub fn read_consumed_handoff_ids_locked(state_dir: &Path) -> Result<Vec<String>, DaemonError> {
     super::read_consumed_handoff_ids_locked(state_dir)
 }
 
 /// The failure marker a desktop leaves for `update_id`.
-pub(crate) fn failure_marker(update_id: &str, error: &str) -> Vec<u8> {
+#[doc(hidden)]
+pub fn failure_marker(update_id: &str, error: &str) -> Vec<u8> {
     serde_json::to_vec(&DesktopHandoffFailure {
         update_id: update_id.into(),
         error: error.into(),
@@ -112,7 +120,8 @@ pub(crate) fn failure_marker(update_id: &str, error: &str) -> Vec<u8> {
     .expect("json")
 }
 
-pub(crate) fn candidate(version: &str) -> PersistedCandidate {
+#[doc(hidden)]
+pub fn candidate(version: &str) -> PersistedCandidate {
     PersistedCandidate {
         version: version.into(),
         source_sha: "abc".into(),
