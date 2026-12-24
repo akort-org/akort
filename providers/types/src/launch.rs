@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::authz::CanonicalRole;
+use akort_daemon_authz::authz::CanonicalRole;
 
 pub const ENV_AGENT_ROLE: &str = "AKORT_AGENT_ROLE";
 
@@ -61,7 +61,7 @@ pub struct LaunchSpec {
     pub model: Option<String>,
     pub env: BTreeMap<String, String>,
     /// The lease scope a contained launch joins before bubblewrap forks; its outcome is the join acknowledgement.
-    pub scope_join: Option<crate::containment::ScopeJoin>,
+    pub scope_join: Option<akort_daemon_containment::containment::ScopeJoin>,
 }
 
 impl LaunchSpec {

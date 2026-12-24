@@ -1,7 +1,8 @@
-use crate::harness::{ProviderSignal, QuotaWindowKind};
+use akort_daemon_kernel::session::{ProviderSignal, QuotaWindowKind};
 
 /// What a provider's error said, read by each adapter from its own wire shape.
-pub(crate) struct Failure<'a> {
+#[doc(hidden)]
+pub struct Failure<'a> {
     pub source: &'static str,
     pub status: Option<u16>,
     /// The provider's own error type or status name, such as `RESOURCE_EXHAUSTED`.
@@ -15,7 +16,8 @@ const MACRO_MIN_WAIT_MS: u64 = 5 * 60_000;
 const FIVE_HOURS_MS: u64 = 5 * 3_600_000;
 
 /// The one classification of a provider failure into [`ProviderSignal`]; `None` when it is not provider evidence, such as a 400.
-pub(crate) fn provider_signal(
+#[doc(hidden)]
+pub fn provider_signal(
     failure: &Failure<'_>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<ProviderSignal> {
@@ -109,7 +111,8 @@ pub(crate) fn provider_signal(
 }
 
 /// The wait a message names after "in" or "after", such as "retry in 2 hours 5 minutes" or "after 1.5s", in milliseconds.
-pub(crate) fn wait_ms(text: &str) -> Option<u64> {
+#[doc(hidden)]
+pub fn wait_ms(text: &str) -> Option<u64> {
     let lower = text.to_ascii_lowercase();
     let mut words = lower
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))

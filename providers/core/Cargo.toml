@@ -9,3 +9,25 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+akort-daemon-authz.workspace = true
+akort-daemon-containment.workspace = true
+akort-daemon-kernel.workspace = true
+akort-proto.workspace = true
+akort-provider-types.workspace = true
+akort-shim.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+http-body-util.workspace = true
+http.workspace = true
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring"] }
+hyper-util.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true

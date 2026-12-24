@@ -5,27 +5,11 @@ pub mod claude;
 pub mod codex;
 pub mod local_v1;
 pub mod opencode;
-pub(crate) mod replay;
-pub mod shared_host;
-
-use std::sync::Arc;
 
 pub use acp::{AcpConfig, AntigravityAcp};
+pub use akort_providers::shared_host;
+pub(crate) use akort_providers::{Observed, replay};
 pub use claude::{ClaudeCli, ClaudeConfig};
 pub use codex::{CodexAppServer, CodexConfig};
 pub use local_v1::{LocalOpenAiV1, LocalV1Config};
 pub use opencode::{OpenCodeConfig, OpenCodeServe};
-
-use super::pool::TurnObserver;
-
-/// Lets the registry attach an optional observer to any adapter.
-pub(crate) trait Observed: Sized {
-    fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self;
-
-    fn observed(self, observer: Option<&Arc<dyn TurnObserver>>) -> Self {
-        match observer {
-            Some(observer) => self.with_observer(observer.clone()),
-            None => self,
-        }
-    }
-}

@@ -9,7 +9,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
-use crate::harness::pool::{ProbeOutcome, ProbeTarget};
+use crate::pool::{ProbeOutcome, ProbeTarget};
 
 /// Each reachability probe answers within this or counts as unreachable.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,7 +21,7 @@ pub fn proves_path(status: u16) -> bool {
 
 /// `{base}/v1/models` under the Local /v1 route policy: no query, fragment or userinfo, cleartext only on loopback.
 pub fn models_uri(base: &str) -> Option<Uri> {
-    crate::net::route_uri(base, "models").ok()
+    akort_daemon_kernel::net::route_uri(base, "models").ok()
 }
 
 type ProbeClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
@@ -29,7 +29,7 @@ type ProbeClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 fn probe_client() -> &'static ProbeClient {
     static CLIENT: OnceLock<ProbeClient> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        let (tls, _) = crate::net::tls_client_config(&[]);
+        let (tls, _) = akort_daemon_kernel::net::tls_client_config(&[]);
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_or_http()

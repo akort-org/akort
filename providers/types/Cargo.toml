@@ -9,3 +9,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+akort-daemon-authz.workspace = true
+akort-daemon-containment.workspace = true
+akort-daemon-kernel.workspace = true
+akort-proto.workspace = true

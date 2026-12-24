@@ -277,6 +277,8 @@ dependencies = [
  "akort-daemon-routing",
  "akort-mesh",
  "akort-proto",
+ "akort-provider-types",
+ "akort-providers",
  "akort-shim",
  "akort-test-alloc",
  "axum",
@@ -619,30 +621,149 @@ dependencies = [
 [[package]]
 name = "akort-provider-antigravity"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-proto",
+ "akort-providers",
+ "chrono",
+ "hex",
+ "parking_lot",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "akort-provider-claude"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-daemon-routing",
+ "akort-providers",
+ "akort-shim",
+ "chrono",
+ "parking_lot",
+ "rusqlite",
+ "rustix",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "akort-provider-codex"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-daemon-routing",
+ "akort-proto",
+ "akort-providers",
+ "akort-shim",
+ "base64 0.22.1",
+ "chrono",
+ "parking_lot",
+ "rand 0.9.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-provider-local-v1"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-providers",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "parking_lot",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-provider-opencode"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-providers",
+ "akort-shim",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "akort-provider-types"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-proto",
+]
 
 [[package]]
 name = "akort-providers"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-proto",
+ "akort-provider-types",
+ "akort-shim",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper-rustls",
+ "hyper-util",
+ "parking_lot",
+ "rustix",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "akort-shim"

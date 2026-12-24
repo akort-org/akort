@@ -1,9 +1,10 @@
 //! Renders a [`HandoffReplay`] as the leading context block of a replacement session's first turn.
 
-use crate::harness::pool::HandoffReplay;
+use crate::pool::HandoffReplay;
 
 /// Plain-text replay that says it is not a native resume; adapters prepend it to the turn text.
-pub(crate) fn render_replay(replay: &HandoffReplay) -> String {
+#[doc(hidden)]
+pub fn render_replay(replay: &HandoffReplay) -> String {
     let mut text = format!(
         "<akort-handoff packet=\"{}\" covered=\"{}..={}\">\nThis is a replacement session. The previous session's transcript was not resumed natively; it is replayed below.\n",
         replay.packet_id, replay.covered_from, replay.covered_to
@@ -24,7 +25,7 @@ pub(crate) fn render_replay(replay: &HandoffReplay) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::pool::{ReplayMessage, ReplayRole};
+    use crate::pool::{ReplayMessage, ReplayRole};
 
     #[test]
     fn renders_summary_and_messages_in_ordinal_order() {

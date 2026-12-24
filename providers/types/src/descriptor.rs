@@ -1,7 +1,7 @@
 use CapabilitySupport::{Partial as P, Supported as S, Unavailable as U, Unknown as Q};
 use akort_proto::v1::{CapabilitySupport, ErrorClass};
 
-use crate::session::{ProviderSignal, QuotaWindowKind};
+use akort_daemon_kernel::session::{ProviderSignal, QuotaWindowKind};
 
 pub const CAPABILITY_KEYS: [&str; 9] = [
     "tools",
@@ -86,7 +86,8 @@ pub fn descriptor(adapter_key: &str) -> AdapterDescriptor {
         })
 }
 
-pub(crate) fn low_memory_reason(adapter_key: &str) -> &'static str {
+#[doc(hidden)]
+pub fn low_memory_reason(adapter_key: &str) -> &'static str {
     match adapter_key {
         "claude" => {
             "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process."

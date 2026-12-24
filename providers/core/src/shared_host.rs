@@ -6,11 +6,9 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use crate::Io;
-use crate::harness::pool::{
-    PoolError, ReattachRefused, SessionBinding, SessionLaunch, TerminateOutcome,
-};
-use crate::process::{Liveness, ProcessHost};
+use crate::pool::{PoolError, ReattachRefused, SessionBinding, SessionLaunch, TerminateOutcome};
+use akort_daemon_containment::process::{Liveness, ProcessHost};
+use akort_daemon_kernel::Io;
 
 /// A freshly started host process and the reconnectable endpoint that names it.
 pub struct StartedHost<H> {
@@ -466,7 +464,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::harness::pool::{Prepared, new_bind_token};
+    use crate::pool::{Prepared, new_bind_token};
 
     /// Hosts that outlive any one supervisor, as detached UDS hosts outlive akortd.
     #[derive(Default)]

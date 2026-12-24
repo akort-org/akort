@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use crate::harness::pool::PoolError;
+use crate::pool::PoolError;
 
 pub const EGRESS_SOCKET_FILE: &str = "egress.sock";
 
@@ -14,7 +14,8 @@ pub struct McpBridge {
 }
 
 #[cfg(unix)]
-pub(crate) fn ensure_shims_dir(state_dir: &Path, adapter: &str) -> Result<PathBuf, PoolError> {
+#[doc(hidden)]
+pub fn ensure_shims_dir(state_dir: &Path, adapter: &str) -> Result<PathBuf, PoolError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let shims_dir = state_dir.join(akort_shim::SHIMS_DIR);
     match std::fs::symlink_metadata(&shims_dir) {
@@ -47,7 +48,8 @@ pub(crate) fn ensure_shims_dir(state_dir: &Path, adapter: &str) -> Result<PathBu
 }
 
 #[cfg(unix)]
-pub(crate) fn resolve_shim_binary(program: &Path, adapter: &str) -> Result<PathBuf, PoolError> {
+#[doc(hidden)]
+pub fn resolve_shim_binary(program: &Path, adapter: &str) -> Result<PathBuf, PoolError> {
     let bare = program.components().count() == 1 && !program.is_absolute();
     let found = match bare {
         false => program.to_path_buf(),
@@ -71,7 +73,8 @@ pub(crate) fn resolve_shim_binary(program: &Path, adapter: &str) -> Result<PathB
 }
 
 #[cfg(unix)]
-pub(crate) fn inherit_shim_supervisor(
+#[doc(hidden)]
+pub fn inherit_shim_supervisor(
     shim_binary: &Path,
     state_dir: &Path,
     adapter: &str,
@@ -85,7 +88,7 @@ pub(crate) fn inherit_shim_supervisor(
     Ok(akort_shim::ShimCommand {
         binary,
         socket,
-        bind_token: crate::harness::pool::new_bind_token(),
+        bind_token: crate::pool::new_bind_token(),
         label,
         stdio: akort_shim::StdioMode::Inherit,
         orphan_timeout: None,

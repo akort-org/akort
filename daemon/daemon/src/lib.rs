@@ -36,7 +36,9 @@ mod preset_provenance;
 pub mod process;
 mod process_effects;
 pub mod projects;
-mod providers;
+mod providers {
+    pub(crate) use {akort_provider_types as types, akort_providers as core};
+}
 mod release_files;
 pub mod remote;
 mod restart_keys;
@@ -72,8 +74,8 @@ use akort_daemon_kernel::transcript_work;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
 pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript};
 use akort_daemon_kernel::{
-    event_scope, fsutil, identity, import_scope, ledger, net, outbox, pipelining, redact,
-    secret_ref, session, tokens, usage,
+    event_scope, fsutil, identity, import_scope, ledger, net, outbox, pipelining, secret_ref,
+    session, tokens, usage,
 };
 use akort_daemon_routing::{capacity, families};
 pub use akort_proto::v1;
