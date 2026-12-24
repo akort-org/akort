@@ -3,8 +3,8 @@
 use gpui::App;
 
 use super::{ProjectSettingsDraft, draft, folders, icon_picker};
+use crate::project_index::ProjectFace;
 use crate::session::DesktopSession;
-use crate::views::sidebar::ProjectFace;
 
 pub(in crate::views) struct ProjectFacts {
     pub(in crate::views) icon: &'static str,

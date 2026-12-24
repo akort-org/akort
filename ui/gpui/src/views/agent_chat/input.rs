@@ -3,13 +3,11 @@
 pub(super) mod staged;
 mod view;
 
-pub(crate) use crate::composer::attachments::restore_staged_attachments;
 pub use crate::composer::attachments::{
     IncomingAttachment, MAX_STAGED_ATTACHMENTS, ReadingAttachment, StagedComposerAttachment,
     clear_staged_attachments, reading_attachments, remove_reading_attachment,
     remove_staged_attachment, stage_in_background, stage_pasted_image, staged_attachments,
 };
-pub(crate) use crate::composer::inputs::clear_composer_inputs;
 pub use crate::composer::inputs::{
     focus_composer_for_thread, is_any_composer_focused, is_any_composer_selecting,
     prune_unmounted_composers,

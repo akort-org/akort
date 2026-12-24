@@ -5,10 +5,11 @@ use std::sync::Arc;
 use gpui::{Bounds, Pixels, SharedString, TestAppContext, point, px};
 
 use super::test_chat::{Chat, Screen};
+use crate::composer::citations;
 use crate::test_support::scale::{row_id, thread_id};
 use crate::v1;
+use crate::views::agent_chat::quote_active_assistant_selection;
 use crate::views::agent_chat::selectable_text::active_selection;
-use crate::views::agent_chat::{citations, quote_active_assistant_selection};
 use crate::views::chat_view::test_support::CodeBlock;
 
 const ROWS: usize = 120;

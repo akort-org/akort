@@ -12,9 +12,9 @@ use super::{ProjectsModel, icon_btn, rail_favicon};
 use crate::components;
 use crate::favicon_cache::{FaviconCache, FaviconSurface};
 use crate::project_icon::render_project_icon;
+use crate::projects_cache;
 use crate::session::DesktopSession;
 use crate::theme::{self, radius};
-use crate::views::onboarding;
 
 const TILE_GAP: f32 = 4.0;
 
@@ -71,7 +71,7 @@ fn render_new_project_tile(cx: &mut Context<DesktopSession>) -> AnyElement {
     .border_color(theme::CARD_EDGE)
     .hover(|s| s.border_color(theme::HOVER_EDGE))
     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-        onboarding::open_create_project_flow(s, cx);
+        projects_cache::open_create_project_flow(s, cx);
     }))
     .into_any_element()
 }

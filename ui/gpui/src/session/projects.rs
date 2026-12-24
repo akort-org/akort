@@ -41,7 +41,7 @@ impl DesktopSession {
         self.project_by_id(project_id)
             .map(|project| project.name.trim().to_owned())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| crate::views::overlays::project_display_name(project_id))
+            .unwrap_or_else(|| crate::project_index::project_display_name(project_id))
     }
 
     pub fn open_project_settings(&mut self, project_id: String, cx: &mut Context<Self>) {

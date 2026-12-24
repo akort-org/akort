@@ -31,7 +31,6 @@ use crate::v1;
 pub use crate::request_text::{
     ModelApprovalLabels, active_browser_tab_bindings, format_model_approval_labels,
 };
-pub(crate) use crate::request_text::{outcome_label, request_question};
 pub use model::{
     BrowserOriginCardView, format_browser_origin_card, request_matches_approvals_filter,
     resolved_model_approvals,

@@ -4,8 +4,8 @@ use super::add_account_sign_in::open_provider_button;
 use super::add_source::{Field, Way, clear_way, submit_way, text_input, with_form};
 use super::*;
 use crate::components::Tone;
+use crate::form::{field, section};
 use crate::views::settings::parts::disclosure_row;
-use crate::views::settings::widgets::{field, section};
 use account_setup::ProviderBinding;
 
 const FIELD_MIN_W: f32 = 220.0;

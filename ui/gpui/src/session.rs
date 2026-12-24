@@ -129,7 +129,7 @@ pub struct DesktopSession {
     pub default_workflow_stages: Vec<String>,
     pub selected_schedule_id: Option<String>,
     pub schedule_form_open: bool,
-    pub schedule_form_draft: crate::views::schedules::ScheduleFormDraft,
+    pub schedule_form_draft: crate::schedule_form::ScheduleFormDraft,
     pub schedule_form_draft_gen: u64,
     pub schedule_form_error: Option<String>,
     pub schedule_busy_ids: HashSet<String>,

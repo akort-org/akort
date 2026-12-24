@@ -17,8 +17,8 @@ pub(super) use slot::Load;
 use slot::{Due, Slot};
 
 use crate::components::{self, Tone};
+use crate::form::notice;
 use crate::session::{DesktopSession, ReceiptOutcome, classify_receipt};
-use crate::views::settings::widgets::notice;
 
 /// One tab's data: what to fetch and where it is kept.
 pub(super) trait Feed: Sized + Send + Sync + 'static {

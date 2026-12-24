@@ -11,11 +11,12 @@ use crate::components::{self, Tone};
 use crate::favicon_cache::{FaviconCache, FaviconSurface};
 use crate::layout::LayoutRects;
 use crate::project_icon::render_project_icon;
+use crate::project_index::ProjectFace;
 use crate::session::{DesktopSession, SettingsPage};
 use crate::theme::{self, radius};
 use crate::views::settings::page::{ADVANCED, EVERYDAY, page_name_fixed};
 use crate::views::settings::search_field::{focus_search, render_search, unfold};
-use crate::views::sidebar::{ProjectFace, rail_favicon};
+use crate::views::sidebar::rail_favicon;
 
 use super::folded_rail::{folded_footer, folded_frame, folded_nav_button, folded_needs};
 use super::models::rail::RailModel;

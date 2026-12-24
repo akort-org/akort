@@ -7,9 +7,10 @@ use gpui::{
 
 use super::summary::{PLAN_SUMMARY_STRIP_H, PlanSummaryStrip, plan_revision};
 use super::ui_state::cached_milestones_for_session;
+use crate::components;
+use crate::layout;
 use crate::session::{DesktopSession, PlanSubView};
-use crate::theme::AgentState;
-use crate::{components, layout, theme};
+use crate::theme::{self, AgentState};
 
 pub(super) fn render_plan_summary_strip(
     summary: &PlanSummaryStrip,

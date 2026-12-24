@@ -7,10 +7,9 @@ use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use gpui::{AppContext as _, ClipboardItem, px, size};
 
 use crate::RootView;
-use crate::composer::inputs::focus_handle_for_test;
+use crate::composer::inputs::{focus_handle_for_test, is_any_composer_focused};
 use crate::session::{AgentPresentation, DesktopSession, bootstrap_store};
 use crate::shortcuts::register_keybindings;
-use crate::views::agent_chat::is_any_composer_focused;
 
 #[gpui::test]
 fn inline_composer_live_editing_caret_and_clipboard_paste(cx: &mut gpui::TestAppContext) {

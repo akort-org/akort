@@ -7,9 +7,9 @@ use gpui::{App, Entity, ListState};
 
 use super::settings_rail::{ProjectFaces, SettingsRailModel};
 use super::{ArcMemo, OpenRequests};
+use crate::schedule_form;
 use crate::session::{DesktopSession, ManagementView, PanelTab};
 use crate::v1;
-use crate::views::schedules;
 use crate::views::shell::ShellUiState;
 use crate::views::sidebar::{ContentMemo, ProjectsModel, RailScroll};
 
@@ -70,7 +70,7 @@ impl RailState {
         let has_running_schedule = self
             .has_running_schedule
             .get(&session.snapshot.scheduled_tasks, |tasks| {
-                schedules::count_active_schedules(tasks) > 0
+                schedule_form::count_active_schedules(tasks) > 0
             });
         let folded = session.sidebar_collapsed && !self.in_drawer;
         let management = session.active_management;

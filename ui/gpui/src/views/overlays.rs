@@ -1059,7 +1059,7 @@ pub fn build_palette_sections(
         sched_tasks.sort_by_key(|t| (!t.enabled, t.title.to_lowercase(), t.id.clone()));
         let mut sched_entries = Vec::new();
         for task in sched_tasks {
-            let summary = crate::views::schedules::format_trigger_summary(task.trigger.as_ref());
+            let summary = crate::schedule_form::format_trigger_summary(task.trigger.as_ref());
             if !matches_query(&task.title)
                 && !matches_query(&task.prompt)
                 && !matches_query(&summary)
@@ -1071,7 +1071,7 @@ pub fn build_palette_sections(
                 continue;
             }
             seen_actions.push(action.clone());
-            let status_label = crate::views::schedules::schedule_status(task).spec().0;
+            let status_label = crate::schedule_form::schedule_status(task).spec().0;
             sched_entries.push(PaletteEntry {
                 id: format!("palette-schedule-{}", task.id),
                 icon: "clock",
@@ -1501,7 +1501,7 @@ pub fn activate_palette_action(
             session.open_project_settings(project_id, cx);
         }
         PaletteAction::OpenCreateProject => {
-            crate::views::onboarding::open_create_project_flow(session, cx);
+            crate::projects_cache::open_create_project_flow(session, cx);
         }
         PaletteAction::OpenDocs => {
             session.open_management(Some(ManagementView::Docs), cx);

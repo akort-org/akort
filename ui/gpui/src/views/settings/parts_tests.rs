@@ -4,9 +4,9 @@ use gpui::{Entity, Render, TestAppContext};
 
 use super::super::test_support::Harness;
 use super::*;
+use crate::form::field;
 use crate::session::SettingsPage;
 use crate::text_input::{TextInputConfig, input_for};
-use crate::views::settings::widgets::field;
 
 /// One page body made of the parts under test, inside the real session.
 struct Page(Entity<DesktopSession>);

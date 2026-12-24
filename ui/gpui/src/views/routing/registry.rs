@@ -3,8 +3,8 @@
 use super::accounts_model::{ProviderRows, now_unix_secs, table_rows};
 use super::*;
 use crate::components::Tone;
+use crate::form::section;
 use crate::views::settings::parts::page_title;
-use crate::views::settings::widgets::section;
 
 fn verified_pill(harness: &v1::Harness) -> Div {
     let (label, tone) = if harness.handshake_verified {

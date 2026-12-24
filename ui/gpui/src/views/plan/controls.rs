@@ -10,11 +10,12 @@ use super::camera::{
     PlanCanvasRegistry, move_plan_camera, plan_effective_camera, plan_fit_camera, plan_zoom_at,
     start_plan_camera_tween,
 };
+use crate::components;
 use crate::layout::Rect;
 use crate::perf::Camera;
 use crate::session::DesktopSession;
 use crate::shortcuts;
-use crate::{components, theme};
+use crate::theme;
 
 pub(super) fn render_plan_camera_controls(
     world: Rect,

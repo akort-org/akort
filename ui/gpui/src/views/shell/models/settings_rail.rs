@@ -6,9 +6,9 @@ use std::sync::Arc;
 use gpui::App;
 
 use crate::favicon_cache::FaviconCache;
+use crate::project_index::{ProjectFace, ProjectIndex, project_index};
 use crate::session::{DesktopSession, SettingsPage};
 use crate::views::settings::page::{ADVANCED, EVERYDAY, has_unsaved};
-use crate::views::sidebar::{ProjectFace, ProjectIndex, project_index};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SettingsRailModel {

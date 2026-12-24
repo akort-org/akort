@@ -255,7 +255,8 @@ fn rank(entries: Vec<SearchEntry>, query: &Query) -> Vec<(SearchGroup, Vec<Searc
 
 /// Asks the host once for the values that only their pages load; safe to call on every draw.
 pub(in crate::views) fn load_values(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    use crate::views::{environments, routing};
+    use crate::views::environments;
+    use crate::views::routing;
     routing::search_facts::load_roles(session, cx);
     routing::mcp::ensure_mcp_servers_fetched(session, false, cx);
     let seq = session.settings_visit_seq();

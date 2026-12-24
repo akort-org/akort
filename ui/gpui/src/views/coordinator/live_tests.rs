@@ -3,11 +3,10 @@ use akort_client::{AkortStore, BackendMode, DeviceScope, InterestPhase, Interest
 use gpui::{AppContext as _, Render, TestAppContext, VisualTestContext, Window, size};
 
 use super::*;
+use crate::composer::delivery::{ActiveTurn, TurnState};
 use crate::layout::compute_layout;
 use crate::scale_counters;
-use crate::session::TURN_ITEMS_READ;
-use crate::session::bootstrap_store;
-use crate::views::agent_chat::delivery::{ActiveTurn, TurnState};
+use crate::session::{TURN_ITEMS_READ, bootstrap_store};
 
 const ITEMS: usize = 30_000;
 const WAVES: usize = 200;

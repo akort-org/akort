@@ -7,7 +7,7 @@ use super::tools_rows::{copy_row, disclosure_body};
 use super::widgets::{col, field, notice, row, rows_card, setting_row};
 use super::*;
 use crate::components::Tone;
-use crate::views::needs_you::active_browser_tab_bindings;
+use crate::request_text::active_browser_tab_bindings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeTokenDisplay {

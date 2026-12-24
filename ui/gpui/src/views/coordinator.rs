@@ -25,14 +25,13 @@ use crate::components;
 use crate::composer::inputs::CoordinatorInputs;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
 use crate::session::{AgentTarget, DesktopSession, PanelTab, resolve_agent_route_view};
+use crate::surface::{local, placed};
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::agent_chat::message::{AuthorIdentity, GROUP_GAP, TURN_GAP, TurnScope};
 use crate::views::agent_chat::{self, message, rows};
-use crate::views::{local, placed};
 
-pub(crate) use crate::composer::inputs::clear_coordinator_inputs;
 pub(crate) use batches::batch_progress_label;
 use batches::{render_batch_divider, render_folded_wave, render_needs_you_strip};
 use composer::render_composer;

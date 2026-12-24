@@ -8,7 +8,7 @@ use akort_client::v1::AgentState;
 use akort_client::{AkortStore, StoreSnapshot, ThreadPin};
 
 use super::super::interest_live_at_least;
-use crate::views::agent_chat::delivery::ActiveTurn;
+use crate::composer::delivery::ActiveTurn;
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {

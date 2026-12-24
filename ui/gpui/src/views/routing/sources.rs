@@ -3,9 +3,8 @@
 use super::frame::quota_color;
 use super::provider::named;
 use super::*;
-use crate::components::Tone;
-use crate::views::import_wizard::shorten_home_path;
-use crate::views::settings::widgets::switch;
+use crate::components::{Tone, switch};
+use crate::format::shorten_home_path;
 
 /// Outcome of the last CLI sign-in, shown until dismissed.
 pub(super) fn render_login_state(bump: f32, cx: &mut Context<DesktopSession>) -> Option<Div> {

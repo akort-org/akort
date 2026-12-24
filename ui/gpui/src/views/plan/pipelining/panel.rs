@@ -12,10 +12,10 @@ use super::super::{PLAN_FIT_BOTTOM, PLAN_FOOTER_H};
 use super::drawer::render_drawer;
 use super::{Load, node, state};
 use crate::components::{self, Tone};
+use crate::form::notice;
 use crate::layout::LayoutRects;
 use crate::session::DesktopSession;
 use crate::theme;
-use crate::views::settings::widgets::notice;
 
 const DRAWER_W: f32 = 320.0;
 const INSET: f32 = 12.0;

@@ -1,8 +1,8 @@
 //! Message box at the foot of a pane.
 
 use super::*;
+use crate::composer::delivery;
 use crate::session::SubmissionStatus;
-use crate::views::agent_chat::delivery;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_composer(

@@ -8,12 +8,12 @@ use gpui::{
 };
 
 use crate::components;
+use crate::form::input_frame;
 use crate::session::{DesktopSession, NamedSignInPhase, RefusedAt};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
 use crate::views::routing::add_account::{name_taken_text, provider_card, provider_refusal, step};
 use crate::views::routing::id_taken;
-use crate::views::settings::widgets::input_frame;
 
 use super::super::chrome::{BG_SIDEBAR, STATE_ROSE, TEXT_MUTED, footer_bar};
 use super::super::shell::{StepContent, step_head};

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::components::Tone;
-use crate::views::settings::widgets::{notice, setting_row};
+use crate::form::{notice, setting_row};
 
 /// Last known devices of one machine; `rows` is `None` until a list has loaded.
 #[derive(Default)]

@@ -5,8 +5,8 @@ use gpui::Div;
 use super::message::inset;
 use super::*;
 use crate::components::Tone;
+use crate::pr_summary::{self, PrChecksSummary, PrDiffstat};
 use crate::session::PrSubTab;
-use crate::views::prs::{self, PrChecksSummary, PrDiffstat};
 
 /// The plan lane `agent_id` owns and its PR; lanes with a PR win over lanes without one.
 pub(super) fn owned_lane<'a>(
@@ -59,13 +59,13 @@ fn summarize(snapshot: &StoreSnapshot, agent_id: &str) -> Option<Verification> {
     let (node, pr) = owned_lane(snapshot, agent_id)?;
     let pr = pr?;
     let pr_id = pr.r#ref.as_ref().map(|r| r.id.clone())?;
-    let diff = prs::compute_pr_diffstat(&snapshot.pr_changes(&pr_id));
+    let diff = pr_summary::compute_pr_diffstat(&snapshot.pr_changes(&pr_id));
     let head_checks: Vec<_> = snapshot
         .pr_checks(&pr_id)
         .into_iter()
         .filter(|check| check.head_sha == pr.head_sha)
         .collect();
-    let checks = prs::summarize_pr_checks(&head_checks);
+    let checks = pr_summary::summarize_pr_checks(&head_checks);
     let verdict = verdict_pill(node, &pr.head_sha);
     if diff.file_count == 0 && checks.total == 0 && verdict.is_none() {
         return None;
@@ -75,7 +75,7 @@ fn summarize(snapshot: &StoreSnapshot, agent_id: &str) -> Option<Verification> {
         .get(&node.id)
         .filter(|gate| gate.head_sha == pr.head_sha)
         .map_or(0, |gate| gate.blocker_count);
-    let test_command = prs::project_pr_review_narrative(snapshot, Some(pr), &pr_id, None)
+    let test_command = pr_summary::project_pr_review_narrative(snapshot, Some(pr), &pr_id, None)
         .witnesses
         .into_iter()
         .find(|w| w.verified && w.matches_pr_head)

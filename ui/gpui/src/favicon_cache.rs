@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Global, Image, ImageFormat, RenderImage};
 
-use crate::session::{DesktopSession, ManagementView, SettingsPage};
-use crate::views::agent_chat::decode::{
+use crate::images::decode::{
     self, MAX_FAVICON_DIMENSION, MAX_FAVICON_PIXELS, SupportedImageFormat, ValidatedImage,
     decode_validated_image_with_limits, validate_image_bytes_with_limits,
 };
-use crate::views::agent_chat::sanitize;
+use crate::images::sanitize;
+use crate::session::{DesktopSession, ManagementView, SettingsPage};
 
 pub const MAX_CACHED_FAVICONS: usize = 128;
 pub const MAX_CACHED_FAVICON_DIM: u32 = 128;

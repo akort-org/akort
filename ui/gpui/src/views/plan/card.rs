@@ -13,10 +13,11 @@ use super::locks::node_has_file_conflict;
 use super::pipelining;
 use super::readiness::lane_untriaged_count;
 use super::ui_state::plan_ui_state;
+use crate::components;
 use crate::perf::Lod;
 use crate::session::DesktopSession;
-use crate::theme::{AgentState, Token};
-use crate::{components, theme, v1};
+use crate::theme::{self, AgentState, Token};
+use crate::v1;
 
 /// Edges stay neutral unless the node is waiting for the owner.
 pub fn dag_card_border_color(

@@ -13,15 +13,15 @@ use gpui::{
 };
 
 use crate::components;
+use crate::form::{col, row, rows_card, section};
+use crate::format::relative_age;
 use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, SettingsAnchor, SettingsPage};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
 use crate::v1;
-use crate::views::home::relative_age;
 use crate::views::routing::now_unix_secs;
 use crate::views::settings::parts::{anchor_target, page_title};
-use crate::views::settings::widgets::{col, row, rows_card, section};
 
 const SEARCH_INPUT_KEY: &str = "env-machine-search";
 

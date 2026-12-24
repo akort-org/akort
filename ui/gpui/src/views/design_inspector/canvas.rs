@@ -14,10 +14,10 @@ use super::model::{Bounds, DesignDocument, FlatLayerRow, LayerKind, parse_hex_co
 use super::redline::{compute_redlines, hit_test_layer};
 use super::state::{ArtifactCacheKey, DesignInspectorUiState, cached_canvas_layers, select_layer};
 use crate::components;
+use crate::dot_grid;
 use crate::perf::Camera;
 use crate::session::DesktopSession;
 use crate::theme;
-use crate::views::tree;
 
 const PREVIEW_PAD: f32 = 16.0;
 const ZOOM_MIN: f64 = 0.1;
@@ -314,7 +314,7 @@ fn render_stage(
             fit
         },
         move |bounds, fit, window, cx| {
-            tree::paint_dot_grid(bounds, Camera::default(), window);
+            dot_grid::paint_dot_grid(bounds, Camera::default(), window);
             let origin = (f64::from(bounds.origin.x), f64::from(bounds.origin.y));
             paint(window, cx, &fit, origin);
         },

@@ -14,9 +14,9 @@ use gpui::{App, Context};
 use super::DesktopSession;
 #[cfg(any(test, feature = "test-support"))]
 use super::interests::COORDINATOR_QUEUE;
+use crate::composer::delivery::{self, ActiveTurn, TurnState};
 use crate::theme::AgentState;
 use crate::v1;
-use crate::views::agent_chat::delivery::{self, ActiveTurn, TurnState};
 pub(crate) use follow::{Followed, Retry};
 pub(crate) use outgoing::OutgoingExtras;
 pub use outgoing::{OutgoingMessage, OutgoingPhase};

@@ -1,9 +1,8 @@
 //! MCP servers of the connected machine.
 
 use super::*;
-use crate::components::Tone;
+use crate::components::{Tone, switch};
 use crate::mcp_servers::{edit_cache, invalidate_mcp_cache, read_cache};
-use crate::views::settings::widgets::switch;
 
 /// What the host last answered for this window, ready to draw.
 struct McpView {

@@ -18,16 +18,21 @@ use gpui::{
 use crate::brand;
 use crate::components;
 use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
+use crate::repaint;
 use crate::session::{
     AgentPresentation, AgentTarget, DesktopSession, PanelTab, PopoutSurface, SessionEvent,
     WindowKey, close_thread_interest_pair,
 };
+use crate::surface::placed;
 use crate::theme;
 use crate::v1;
+use crate::views::agent_chat;
 use crate::views::chat_view::registry::{self, Surface};
-use crate::views::prs::PrInteractionTarget;
-use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
-use crate::views::{agent_chat, grid, overlays, placed, plan, prs, repaint, tree};
+use crate::views::grid;
+use crate::views::overlays;
+use crate::views::plan;
+use crate::views::prs::{self, PrInteractionTarget};
+use crate::views::tree::{self, TreeCache, TreeInteractionTarget, TreeViewState};
 
 static NEXT_POPOUT_INTEREST_ID: AtomicU64 = AtomicU64::new(1);
 

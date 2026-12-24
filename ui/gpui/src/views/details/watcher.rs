@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::views::settings::widgets::notice;
+use crate::form::notice;
 
 mod records;
 

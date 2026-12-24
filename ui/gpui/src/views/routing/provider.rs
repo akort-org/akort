@@ -1,10 +1,10 @@
 //! One provider: its accounts, the agents on them, the sign-in order and what it supports.
 
 use super::*;
+use crate::form::section;
 use crate::session::{CaptureSettings, SettingsAnchor};
 use crate::views::settings::page::{content_width, first_time};
 use crate::views::settings::parts::{anchor_target, disclosure_row, open_at_anchor, page_title};
-use crate::views::settings::widgets::section;
 use pools::PoolAccount;
 
 const ORDER_KEY: &str = "provider-sign-in-order";

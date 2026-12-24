@@ -12,10 +12,10 @@ use super::inputs::{self, InputSlot, field};
 use super::patch::plain_error;
 use super::{ProjectSettingsDraft, draft_for_session, editable, mutate_draft};
 use crate::components;
+use crate::form::{col, row, rows_card};
 use crate::session::DesktopSession;
 use crate::theme;
 use crate::v1;
-use crate::views::settings::widgets::{col, row, rows_card};
 
 const NAME_W: f32 = 140.0;
 

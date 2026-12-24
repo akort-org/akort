@@ -7,10 +7,10 @@ use akort_client::{AkortStore, SendOptions};
 use gpui::{Entity, TestAppContext};
 
 use super::submission::{SubmissionGuard, is_submitting};
+use crate::composer::delivery::{TURN_LOADING, TurnState};
 use crate::session::{DesktopSession, PanelTab};
 use crate::test_support::{open_transcripts, shadow_session, wait_until};
 use crate::v1::SendDeliveryMode as Mode;
-use crate::views::agent_chat::delivery::{TURN_LOADING, TurnState};
 
 #[gpui::test]
 fn guard_is_per_thread_and_released_by_drop(cx: &mut gpui::TestAppContext) {

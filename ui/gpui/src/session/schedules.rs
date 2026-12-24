@@ -87,7 +87,7 @@ impl DesktopSession {
 
     pub fn mutate_schedule_draft(
         &mut self,
-        f: impl FnOnce(&mut crate::views::schedules::ScheduleFormDraft),
+        f: impl FnOnce(&mut crate::schedule_form::ScheduleFormDraft),
         cx: &mut Context<Self>,
     ) {
         f(&mut self.schedule_form_draft);
@@ -96,10 +96,10 @@ impl DesktopSession {
     }
 
     pub fn reset_schedule_form_draft(&mut self, cx: &mut Context<Self>) {
-        self.schedule_form_draft = crate::views::schedules::ScheduleFormDraft::default();
+        self.schedule_form_draft = crate::schedule_form::ScheduleFormDraft::default();
         self.schedule_form_draft_gen = self.schedule_form_draft_gen.wrapping_add(1);
         self.clear_schedule_form_errors();
-        crate::views::schedules::sync_schedule_form_inputs(&self.schedule_form_draft, cx);
+        crate::schedule_form::sync_schedule_form_inputs(&self.schedule_form_draft, cx);
         cx.notify();
     }
 

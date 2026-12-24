@@ -7,9 +7,9 @@ use gpui::{
 
 use super::locks::{collect_ownership_locks, collect_worktree_rows};
 use super::page::{page_body, page_scroll, section};
+use crate::components;
 use crate::session::DesktopSession;
-use crate::theme::{AgentState, Token};
-use crate::{components, theme};
+use crate::theme::{self, AgentState, Token};
 
 pub(super) fn render_ownership_view(
     session: &DesktopSession,

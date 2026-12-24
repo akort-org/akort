@@ -7,9 +7,9 @@ use gpui::{
 
 use crate::layout::{LayoutMode, LayoutRects, Rect};
 use crate::session::DesktopSession;
+use crate::surface::{local, placed};
 use crate::theme;
 use crate::views::shell::{PORTRAIT_DRAWER_W, RootView};
-use crate::views::{local, placed};
 
 use super::keys::{Page, RootModel};
 

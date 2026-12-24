@@ -8,9 +8,9 @@ use akort_client::{ClientError, Command};
 use gpui::{Context, Task};
 
 use super::{DesktopSession, ReceiptOutcome, ToastKind, classify_receipt};
+use crate::request_text::{outcome_label, request_question};
 use crate::v1;
 use crate::v1::request_answer::Answer;
-use crate::views::needs_you::{outcome_label, request_question};
 use host::{HostReading, HostReceipt, read_answer};
 
 type OnAccepted = Box<dyn FnOnce(&mut DesktopSession, &mut Context<DesktopSession>)>;

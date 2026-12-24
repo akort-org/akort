@@ -10,14 +10,16 @@ use gpui::{
 use crate::components::{self, Tone};
 pub use crate::format::relative_age;
 use crate::project_icon::render_project_icon;
+use crate::project_index::ProjectIndex;
+use crate::request_text::request_question;
 use crate::session::{DesktopSession, PanelTab};
 use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::v1::owner_request::Body;
 use crate::views::needs_you::{
-    self, InboxFilter, NeedsYouUiState, build_decision_answer, request_id, request_question,
+    self, InboxFilter, NeedsYouUiState, build_decision_answer, request_id,
 };
-use crate::views::sidebar::{ProjectIndex, resolve_project_favicon};
+use crate::views::sidebar::resolve_project_favicon;
 
 use super::pulse::now_unix_secs;
 use super::{GAP, col, row};

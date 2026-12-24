@@ -12,7 +12,9 @@ use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, SettingsPage};
 use crate::theme;
-use crate::views::{environments, project_settings, routing};
+use crate::views::environments;
+use crate::views::project_settings;
+use crate::views::routing;
 
 /// Width of a page's content column.
 pub(in crate::views) const PAGE_W: f32 = 880.0;

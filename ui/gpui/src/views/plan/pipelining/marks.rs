@@ -9,10 +9,11 @@ use gpui::{
 use super::super::badges::{PlanBadgeKind, PlanNodeBadge};
 use super::super::ui_state::plan_ui_state;
 use super::{NodeState, node, reconcile};
-use crate::components::Tone;
+use crate::components::{self, Tone};
 use crate::perf::Lod;
 use crate::session::DesktopSession;
-use crate::{components, theme, v1};
+use crate::theme;
+use crate::v1;
 
 const BUTTON_H: f32 = 20.0;
 const BADGE_H: f32 = 18.0;

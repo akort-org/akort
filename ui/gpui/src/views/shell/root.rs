@@ -8,12 +8,14 @@ use gpui::{
 };
 
 use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
+use crate::repaint;
 use crate::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
 use crate::shortcuts::ROOT_KEY_CONTEXT;
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
+use crate::views::design_inspector::open;
+use crate::views::popout;
 use crate::views::settings::search_field;
-use crate::views::{details, popout, repaint};
 
 use super::{
     Regions, RootModel, RootView, ShellRegion, ShellUiState, Splitter, arrange, layout_for,
@@ -75,7 +77,7 @@ impl RootView {
             s.main_window_id = Some(main_window_id);
             s.set_popout_opener(popout::open_popout_window);
             if std::mem::take(&mut s.capture_design_inspector) {
-                details::open_design_inspector(s, None, cx);
+                open::open_design_inspector(s, None, cx);
             }
             if !s.projects_loaded {
                 s.refresh_projects(cx);

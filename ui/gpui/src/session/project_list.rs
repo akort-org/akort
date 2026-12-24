@@ -16,8 +16,7 @@ impl DesktopSession {
         }
         let mut seen = HashSet::new();
         let mut merged = Vec::new();
-        let cached =
-            crate::views::onboarding::cached_projects_for_env(&self.snapshot.environment_id);
+        let cached = crate::projects_cache::cached_projects_for_env(&self.snapshot.environment_id);
         for project in self
             .snapshot
             .projects

@@ -3,9 +3,9 @@
 use super::accounts_model::{ProviderRows, counts_down, now_unix_secs, summary, table_rows};
 use super::accounts_table::{Columns, render_table};
 use super::*;
+use crate::form::section;
 use crate::views::settings::page::content_width;
 use crate::views::settings::parts::{link_row, page_title};
-use crate::views::settings::widgets::section;
 
 /// First-time setup: the user picks a provider, so nothing is preselected for them.
 pub(super) fn render_provider_choice(

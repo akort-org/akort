@@ -16,9 +16,10 @@ use super::readiness::{
     resolve_lane_head_sha,
 };
 use super::ui_state::{ensure_plan_lane_gate_fetched, ensure_pr_checks_fetched, plan_ui_state};
+use crate::components;
 use crate::session::{DesktopSession, PanelTab, PrSubTab, ReceiptOutcome, classify_receipt};
-use crate::theme::AgentState;
-use crate::{components, theme, v1};
+use crate::theme::{self, AgentState};
+use crate::v1;
 
 pub(super) fn render_land_lane_view(
     session: &DesktopSession,

@@ -3,12 +3,13 @@
 use gpui::{Context, Div, ParentElement, Stateful, Styled, div, px};
 
 use super::frame::{CanvasFrame, StageGeometry};
+use crate::components;
 use crate::perf::{Camera, lod_for_zoom};
 use crate::session::DesktopSession;
+use crate::theme;
 use crate::views::plan::card::render_dag_card;
 use crate::views::plan::dag::{PlacedPlanNode, PlanDagLayout};
 use crate::views::plan::summary::PlanSummaryStrip;
-use crate::{components, theme};
 
 pub(super) fn with_phase_labels(
     mut graph_layer: Stateful<Div>,

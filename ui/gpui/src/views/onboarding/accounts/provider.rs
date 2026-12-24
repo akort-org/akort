@@ -1,7 +1,7 @@
 //! How a provider looks and reads in Step 01, in the fixed order of its rows.
 
+use crate::providers::provider_title;
 use crate::theme::Token;
-use crate::views::routing::provider_title;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Provider {

@@ -9,9 +9,10 @@ use super::labels::{disposition_label, follow_up_kind_label, plan_node_title_by_
 use super::land::render_land_lane_bar;
 use super::page::{page_body, page_scroll, section};
 use super::ui_state::plan_ui_state;
+use crate::components;
 use crate::session::DesktopSession;
-use crate::theme::AgentState;
-use crate::{components, theme, v1};
+use crate::theme::{self, AgentState};
+use crate::v1;
 
 pub(super) fn render_findings_view(
     session: &DesktopSession,

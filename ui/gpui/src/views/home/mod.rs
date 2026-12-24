@@ -23,12 +23,12 @@ use gpui::{
 use crate::components;
 use crate::favicon_cache::{FaviconCache, FaviconSurface};
 use crate::layout::{LayoutMode, LayoutRects};
+use crate::project_index::{ProjectIndex, project_index};
+use crate::projects_cache;
 use crate::session::DesktopSession;
 use crate::theme;
 use crate::v1;
 use crate::views::needs_you;
-use crate::views::onboarding;
-use crate::views::sidebar::{ProjectIndex, project_index};
 
 use cards::Cards;
 pub use composer::{composer_error, composer_input, composer_project_id};
@@ -352,7 +352,7 @@ fn render_no_projects(session: &DesktopSession, cx: &mut Context<DesktopSession>
                 components::primary_button("home-add-project", "Add project")
                     .debug_selector(|| "home-add-project".to_owned())
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        onboarding::open_create_project_flow(s, cx);
+                        projects_cache::open_create_project_flow(s, cx);
                     })),
             )
             .child(

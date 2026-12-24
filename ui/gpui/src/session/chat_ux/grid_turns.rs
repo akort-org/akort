@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use akort_client::{Collection, InterestSpec};
 
 use super::super::DesktopSession;
+use crate::composer::delivery;
 use crate::theme::AgentState;
 use crate::v1;
-use crate::views::agent_chat::delivery;
 
 /// A pane shows its latest lines only.
 const PANE_TRANSCRIPT_ROWS: u32 = 50;

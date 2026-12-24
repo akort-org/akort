@@ -2,6 +2,7 @@
 
 use gpui::{Context, KeyDownEvent, Window};
 
+use crate::composer::inputs;
 use crate::layout::{LayoutMode, mode_for};
 use crate::session::{ManagementView, PanelTab, WindowKey};
 use crate::shortcuts::{
@@ -10,9 +11,11 @@ use crate::shortcuts::{
     ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::text_input::{TextInputConfig, input_for};
+use crate::views::agent_chat;
 use crate::views::coordinator::coordinator_composer_focus_handle;
+use crate::views::design_inspector::open;
+use crate::views::overlays;
 use crate::views::settings::{search, search_field};
-use crate::views::{agent_chat, details, overlays};
 
 use super::chrome::panel_toggle_available;
 use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for};
@@ -462,15 +465,15 @@ impl RootView {
                 }
                 "e" => {
                     self.session
-                        .update(cx, |s, cx| details::open_design_inspector(s, None, cx));
+                        .update(cx, |s, cx| open::open_design_inspector(s, None, cx));
                     cx.stop_propagation();
                 }
                 _ => {}
             }
         } else if ks.key.eq_ignore_ascii_case("c")
             && (!crate::text_input::is_any_text_input_focused(window, cx)
-                || (agent_chat::is_any_composer_focused(window, cx)
-                    && !agent_chat::is_any_composer_selecting(window, cx)))
+                || (inputs::is_any_composer_focused(window, cx)
+                    && !inputs::is_any_composer_selecting(window, cx)))
             && agent_chat::selectable_text::copy_active_selection(cx)
         {
             cx.stop_propagation();

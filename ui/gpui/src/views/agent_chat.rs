@@ -30,15 +30,13 @@ pub use crate::composer::delivery;
 pub use crate::images::{decode, sanitize};
 pub(crate) use handoff::{render_handoff_divider, render_handoff_divider_concise};
 pub(crate) use header::{StopButtonSpec, stop_spec_for_session};
+pub(crate) use input::render_staged_handoff_pill;
 pub use input::{
     IncomingAttachment, MAX_STAGED_ATTACHMENTS, ReadingAttachment, StagedComposerAttachment,
     clear_staged_attachments, focus_composer_for_thread, is_any_composer_focused,
     is_any_composer_selecting, prune_unmounted_composers, reading_attachments,
     remove_reading_attachment, remove_staged_attachment, stage_in_background, stage_pasted_image,
     staged_attachments,
-};
-pub(crate) use input::{
-    clear_composer_inputs, render_staged_handoff_pill, restore_staged_attachments,
 };
 pub(crate) use new_messages_pill::render_new_messages_pill;
 pub(crate) use outgoing_row::show_latest;
@@ -58,13 +56,14 @@ use gpui::{
 
 use crate::components;
 use crate::layout::LayoutRects;
+use crate::repaint;
 use crate::session::{
     AgentAction, AgentPresentation, AgentTarget, DesktopSession, OperationalStopKind, PanelTab,
     operational_stop_kind, resolve_agent_route_view,
 };
+use crate::shortcuts;
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::{repaint, shortcuts};
 
 use header::{agent_route_pill_in_snapshot, render_header};
 use message::{GROUP_GAP, TURN_GAP, TurnScope};

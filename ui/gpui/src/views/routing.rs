@@ -48,7 +48,6 @@ mod usage_metrics;
 mod usage_subject;
 
 pub use crate::mcp_servers::invalidate_mcp_cache;
-pub(crate) use crate::providers::provider_title;
 pub use account_rows::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, move_source_by_delta,
     reorder_source_ids, unified_account_rows_for_harness,
@@ -133,6 +132,7 @@ use usage_metrics::{
 };
 
 use crate::components;
+use crate::form::{col, divided, notice, row, rows_card, setting_row, title_block};
 use crate::layout::LayoutRects;
 use crate::providers::normalize_account_harness;
 use crate::session::{
@@ -142,9 +142,6 @@ use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, Token};
 use crate::v1;
 use crate::views::settings::approvals;
-use crate::views::settings::widgets::{
-    col, divided, notice, row, rows_card, setting_row, title_block,
-};
 
 // Matches `akort_proto::MIN_OUTAGE_FAILOVER_SECS`.
 const MIN_OUTAGE_FAILOVER_SECS: u64 = 45;

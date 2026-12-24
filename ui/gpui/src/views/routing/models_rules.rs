@@ -1,8 +1,8 @@
 //! "Move to the next model when" and "When the first model recovers" of an open role.
 
 use super::*;
+use crate::components::switch;
 use crate::views::settings::parts::select;
-use crate::views::settings::widgets::switch;
 
 const OUTAGE_CHOICES: [Option<u64>; 4] =
     [None, Some(MIN_OUTAGE_FAILOVER_SECS), Some(60), Some(120)];

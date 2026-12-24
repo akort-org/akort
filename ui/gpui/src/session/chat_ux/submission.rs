@@ -13,8 +13,8 @@ use super::follow::Retry;
 use super::outgoing::OutgoingExtras;
 use super::request::{Delivery, MessageRequest, RouteSwitch};
 use super::settlement::{self, Delivered, Outcome};
+use crate::composer::delivery::{self, TurnState};
 use crate::v1;
-use crate::views::agent_chat::delivery::{self, TurnState};
 
 struct InFlightRequest {
     message_id: String,

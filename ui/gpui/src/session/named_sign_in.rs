@@ -5,8 +5,8 @@ use akort_proto::account_name::{NamedAccount, named_account};
 use gpui::Context;
 
 use super::{DesktopSession, ReceiptOutcome, classify_receipt};
+use crate::providers::provider_title;
 use crate::v1;
-use crate::views::routing::provider_title;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamedSignInPhase {

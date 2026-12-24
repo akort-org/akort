@@ -16,8 +16,10 @@ use super::ui_state::{
     cached_milestones_for_session, ensure_milestones_fetched, next_compaction_milestone_id,
     plan_ui_state,
 };
+use crate::components;
 use crate::session::{DesktopSession, ReceiptOutcome, classify_receipt};
-use crate::{components, theme, v1};
+use crate::theme;
+use crate::v1;
 
 pub(super) fn render_list(
     session: &DesktopSession,

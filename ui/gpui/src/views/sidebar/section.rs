@@ -14,9 +14,9 @@ use super::truncated_notice::render_truncated_notice;
 use super::{ProjectsModel, ThreadStatus, col, hrow, icon_btn, rail_favicon};
 use crate::components;
 use crate::favicon_cache::{FaviconCache, FaviconSurface};
+use crate::projects_cache;
 use crate::session::DesktopSession;
 use crate::theme::{self, AgentState, radius};
-use crate::views::onboarding;
 use crate::views::shell::ShellUiState;
 
 /// What every row needs besides its own data.
@@ -211,7 +211,7 @@ fn render_list_header(
         if in_drawer {
             s.set_drawer_open(false, cx);
         }
-        onboarding::open_create_project_flow(s, cx);
+        projects_cache::open_create_project_flow(s, cx);
     }));
     let (f_color, f_tip) = if filter_active {
         (theme::ACCENT, "Show all threads")
@@ -277,7 +277,7 @@ fn render_new_project(view: &RailView, cx: &mut Context<DesktopSession>) -> AnyE
             if in_drawer {
                 s.set_drawer_open(false, cx);
             }
-            onboarding::open_create_project_flow(s, cx);
+            projects_cache::open_create_project_flow(s, cx);
         }))
         .into_any_element()
 }

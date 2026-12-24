@@ -24,8 +24,7 @@ mod tiles;
 mod truncated_notice;
 
 pub(crate) use crate::project_index::{
-    ProjectFace, ProjectIndex, ProjectThreads, ThreadOrder, ThreadStatus, project_index,
-    project_label_from_id,
+    ProjectFace, ProjectThreads, ThreadOrder, ThreadStatus, project_index,
 };
 pub(crate) use rows::{ContentMemo, RailContent, Shared};
 pub(crate) use scroll::RailScroll;

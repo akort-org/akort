@@ -7,10 +7,10 @@ use super::super::{DesktopSession, drafts::join_drafts};
 use super::settlement::is_accepted;
 use super::submission::{ComposerSubmission, is_awaiting_reply};
 use super::turns::{LiveInterest, ThreadTurns, is_stale};
+use crate::composer::attachments::{self, StagedComposerAttachment};
+use crate::composer::{citations, inputs};
 use crate::open_chats;
 use crate::v1;
-use crate::views::agent_chat::{self, StagedComposerAttachment, citations};
-use crate::views::coordinator;
 
 /// What the conversation says about a sent message that has no host row yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,8 +187,8 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         if self.clear_thread_draft_if_unchanged(thread_id, draft, cx) {
-            agent_chat::clear_composer_inputs(thread_id, draft, cx);
-            coordinator::clear_coordinator_inputs(thread_id, draft, cx);
+            inputs::clear_composer_inputs(thread_id, draft, cx);
+            inputs::clear_coordinator_inputs(thread_id, draft, cx);
         }
     }
 
@@ -268,9 +268,9 @@ impl DesktopSession {
         let message = &self.outgoing.0[position];
         let thread_id = &message.thread_id;
         let quotes = citations::snapshot_proto_citations_for_thread(thread_id, cx).len();
-        let staged = agent_chat::staged_attachments(thread_id, cx).len()
-            + agent_chat::reading_attachments(thread_id, cx).len();
-        let blocked = if staged + message.attachments.len() > agent_chat::MAX_STAGED_ATTACHMENTS {
+        let staged = attachments::staged_attachments(thread_id, cx).len()
+            + attachments::reading_attachments(thread_id, cx).len();
+        let blocked = if staged + message.attachments.len() > attachments::MAX_STAGED_ATTACHMENTS {
             Some("Too many attachments to put this message back")
         } else if quotes + message.citations.len() > akort_proto::MAX_CITATIONS_PER_MESSAGE {
             Some("Too many quotes to put this message back")
@@ -303,8 +303,8 @@ impl DesktopSession {
     fn is_composer_empty(&self, thread_id: &str, cx: &App) -> bool {
         self.thread_draft(thread_id).trim().is_empty()
             && citations::snapshot_proto_citations_for_thread(thread_id, cx).is_empty()
-            && agent_chat::staged_attachments(thread_id, cx).is_empty()
-            && agent_chat::reading_attachments(thread_id, cx).is_empty()
+            && attachments::staged_attachments(thread_id, cx).is_empty()
+            && attachments::reading_attachments(thread_id, cx).is_empty()
     }
 
     fn fill_composer(&mut self, message: OutgoingMessage, cx: &mut Context<Self>) {
@@ -317,7 +317,7 @@ impl DesktopSession {
         };
         self.set_thread_draft(thread_id, text, cx);
         restore_citations(thread_id, message.citations, cx);
-        agent_chat::restore_staged_attachments(thread_id, message.attachments, cx);
+        attachments::restore_staged_attachments(thread_id, message.attachments, cx);
     }
 }
 

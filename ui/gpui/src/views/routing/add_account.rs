@@ -8,10 +8,10 @@ use super::add_account_sign_in::render_sign_in;
 use super::add_source::{Field, Way, text_input, with_form};
 use super::*;
 use crate::components::Tone;
+use crate::form::input_frame;
 use crate::session::{CaptureSettings, NamedSignIn, NamedSignInPhase, RefusedAt};
 use crate::views::settings::page::{content_width, first_time};
 use crate::views::settings::parts::page_title;
-use crate::views::settings::widgets::input_frame;
 use account_setup::ProviderBinding;
 
 const STEP_INSET: f32 = 40.0;
@@ -296,7 +296,7 @@ impl NameCheck {
 
 /// The host's path with its user's home as `~`; the host may be another machine than this one.
 pub(in crate::views) fn shorten_host_home(path: &str) -> String {
-    let short = crate::views::import_wizard::shorten_home_path(path);
+    let short = crate::format::shorten_home_path(path);
     if short != path {
         return short;
     }

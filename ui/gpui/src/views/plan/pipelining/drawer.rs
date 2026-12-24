@@ -10,9 +10,10 @@ use super::super::ui_state::plan_ui_state;
 use super::marks::reconcile_button;
 use super::{node, state};
 use crate::components::{self, Tone};
+use crate::form::notice;
 use crate::session::DesktopSession;
-use crate::views::settings::widgets::notice;
-use crate::{theme, v1};
+use crate::theme;
+use crate::v1;
 
 fn short(sha: &str) -> String {
     sha.chars().take(7).collect()

@@ -5,13 +5,13 @@ use gpui::{
     px,
 };
 
+use crate::components;
 use crate::session::{DesktopSession, PlanSubView};
-use crate::theme::AgentState;
+use crate::theme::{self, AgentState};
 use crate::views::plan::PLAN_FOOTER_H;
 use crate::views::plan::labels::plan_node_title_by_id;
 use crate::views::plan::locks::file_lock_conflicts;
 use crate::views::plan::summary::PlanSummaryStrip;
-use crate::{components, theme};
 
 pub(super) fn render_canvas_footer(
     session: &DesktopSession,

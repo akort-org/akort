@@ -9,14 +9,23 @@ use super::super::keys::{ChatKey, OverlayKey, Page, PanelKey};
 use super::RegionBody;
 use crate::layout::{LayoutRects, Rect};
 use crate::session::{AgentPresentation, DesktopSession, ManagementView, PanelTab};
+use crate::views::agent_chat;
 use crate::views::coordinator::{CoordinatorUiState, render_coordinator_with_state};
+use crate::views::details;
+use crate::views::docs;
+use crate::views::grid;
+use crate::views::home;
+use crate::views::needs_you;
+use crate::views::onboarding;
+use crate::views::overlays;
+use crate::views::plan;
+use crate::views::prs;
+use crate::views::schedules;
+use crate::views::settings;
 use crate::views::shell::ShellUiState;
 use crate::views::shell::menus::render_shell_dropdowns;
 use crate::views::shell::models::header::MenuModel;
-use crate::views::{
-    agent_chat, details, docs, grid, home, needs_you, onboarding, overlays, plan, prs, schedules,
-    settings, tree,
-};
+use crate::views::tree;
 
 pub(crate) struct Chat {
     pub(crate) coordinator_ui: Option<Entity<CoordinatorUiState>>,

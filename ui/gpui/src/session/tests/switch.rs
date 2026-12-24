@@ -5,8 +5,8 @@ use std::sync::Arc;
 use akort_client::transcripts::measure;
 use gpui::TestAppContext;
 
+use crate::composer::delivery::TurnState;
 use crate::test_support::scale::{Scale, ScaleSession, coordinator_id, mission_id, thread_id};
-use crate::views::agent_chat::delivery::TurnState;
 
 const ROWS: usize = 20;
 

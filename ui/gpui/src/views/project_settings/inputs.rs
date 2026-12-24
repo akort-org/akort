@@ -9,10 +9,10 @@ use akort_proto::MAX_ICON_MONOGRAM_CHARS;
 
 use super::draft::{self, ProjectSettingsDraft, draft_for_session, mutate_draft};
 use super::folders;
+use crate::form::row;
 use crate::session::DesktopSession;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme;
-use crate::views::settings::widgets::row;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum InputSlot {

@@ -111,7 +111,7 @@ impl DesktopSession {
             default_workflow_stages: Vec::new(),
             selected_schedule_id: None,
             schedule_form_open: false,
-            schedule_form_draft: crate::views::schedules::ScheduleFormDraft::default(),
+            schedule_form_draft: crate::schedule_form::ScheduleFormDraft::default(),
             schedule_form_draft_gen: 0,
             schedule_form_error: None,
             schedule_busy_ids: HashSet::new(),

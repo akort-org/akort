@@ -3,8 +3,8 @@
 use akort_client::{ClientError, Command};
 
 use super::*;
+use crate::composer::delivery::AWAITING_REPLY;
 use crate::session::{Followed, Retry};
-use crate::views::agent_chat::delivery::AWAITING_REPLY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {

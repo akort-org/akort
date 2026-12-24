@@ -8,6 +8,7 @@ use gpui::{
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::project_icon::render_project_icon;
+use crate::project_index::ProjectIndex;
 use crate::session::{DesktopSession, ThreadLaunch};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, radius};
@@ -17,7 +18,7 @@ use crate::views::overlays::{
     available_worktrees, next_project_id, resolve_selected_project, should_clear_new_thread_prompt,
     validate_submission_selection,
 };
-use crate::views::sidebar::{ProjectIndex, resolve_project_favicon};
+use crate::views::sidebar::resolve_project_favicon;
 
 use super::{col, content_width, row, state};
 

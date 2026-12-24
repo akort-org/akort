@@ -7,13 +7,14 @@ use gpui::{App, RenderImage};
 use super::OpenRequests;
 use crate::favicon_cache::{FaviconCache, FaviconState, favicon_cache_key};
 use crate::project_icon::project_wants_favicon;
+use crate::project_index::project_label_from_id;
 use crate::session::{DesktopSession, PanelTab};
 use crate::theme::AgentState;
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::views::shell::page_header::PageHeader;
 use crate::views::shell::settings_header::SettingsHeader;
-use crate::views::sidebar::{project_label_from_id, thread_state};
+use crate::views::sidebar::thread_state;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct HeaderModel {

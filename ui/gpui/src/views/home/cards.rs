@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::project_index::{ProjectIndex, ProjectThreads, ThreadOrder};
 use crate::session::DesktopSession;
-use crate::views::sidebar::{ProjectIndex, ProjectThreads, ThreadOrder};
 
 use super::threads::{ThreadState, thread_state};
 

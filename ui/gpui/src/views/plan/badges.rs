@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use akort_client::StoreSnapshot;
 
-use crate::theme::{AgentState, Token};
-use crate::{theme, v1};
+use crate::theme::{self, AgentState, Token};
+use crate::v1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanBadgeKind {

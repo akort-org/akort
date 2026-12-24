@@ -87,7 +87,7 @@ impl DesktopSession {
             }
             if matches!(label, "commit import" | "remove import") {
                 s.refresh_projects(cx);
-                crate::views::routing::invalidate_mcp_cache(cx.entity_id());
+                crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
             }
         });
     }
@@ -250,7 +250,7 @@ impl DesktopSession {
                 }
                 session.apply_store_snapshot(session.store.snapshot(), cx);
                 session.refresh_projects(cx);
-                crate::views::routing::invalidate_mcp_cache(cx.entity_id());
+                crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
                 let ok = session.onboarding_workspaces_batch.failed == 0;
                 session.onboarding_workspaces_batch.phase = if ok {
                     OnboardingBatchPhase::Succeeded
@@ -279,7 +279,7 @@ impl DesktopSession {
             self.refresh_import_items(manifest_ref, cx);
         }
         self.refresh_projects(cx);
-        crate::views::routing::invalidate_mcp_cache(cx.entity_id());
+        crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
     }
 
     fn run_workspace_import_step(

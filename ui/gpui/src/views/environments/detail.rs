@@ -3,7 +3,7 @@
 use super::running::RunningThreads;
 use super::*;
 use crate::components::Tone;
-use crate::views::settings::widgets::{code_row, setting_row, title_block};
+use crate::form::{code_row, setting_row, title_block};
 
 fn state_pill(label: &'static str, tone: Tone) -> Div {
     components::state_pill(label, tone.fg(), tone.fill())

@@ -10,6 +10,7 @@ use super::inputs::{InputSlot, field};
 use super::{ProjectIconMode, ProjectSettingsDraft, editable, setting};
 use crate::components;
 use crate::favicon_cache::{FaviconCache, FaviconState, FaviconSurface, favicon_cache_key};
+use crate::form::{row, rows_card, section};
 use crate::project_icon::{
     PROJECT_ICON_NAMES, icon_path_safe, project_monogram, render_project_icon,
 };
@@ -17,7 +18,6 @@ use crate::project_palette::ProjectColor;
 use crate::session::DesktopSession;
 use crate::theme;
 use crate::v1;
-use crate::views::settings::widgets::{row, rows_card, section};
 
 pub const QUICK_EMOJI_PRESETS: [&str; 8] = ["🚀", "⚡", "🔥", "📦", "🛠️", "🌐", "🧪", "🎯"];
 const FAVICON_HELP: &str = "Leave this empty to look for favicon.svg, favicon.png, favicon.ico, brand/app-icon.svg, public/favicon.* and app/icon.*";

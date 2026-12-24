@@ -6,14 +6,14 @@ use gpui::{
 };
 
 use super::frame::{CanvasFrame, sync_canvas_window};
+use crate::components;
 use crate::perf::Camera;
 use crate::session::DesktopSession;
-use crate::theme::Token;
+use crate::theme::{self, Token};
 use crate::views::plan::PLAN_DOT_PITCH;
 use crate::views::plan::camera::PlanSurfaceId;
 use crate::views::plan::dag::PlanDagLayout;
 use crate::views::plan::edge_status::{EdgeStatus, derive_edge_status};
-use crate::{components, theme};
 
 type EdgeCurve = ([(f32, f32); 4], Token);
 

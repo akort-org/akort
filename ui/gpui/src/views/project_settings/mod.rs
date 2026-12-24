@@ -6,15 +6,13 @@ use gpui::{
 };
 
 use crate::components::{self, Tone};
+use crate::form::{col, notice, row, rows_card, section, setting_row, title_block};
 use crate::layout::LayoutRects;
+use crate::project_index::project_index;
 use crate::session::{CaptureSettings, DesktopSession, SettingsAnchor, SettingsPage};
 use crate::theme;
 use crate::views::settings::page::{content_width, first_time};
 use crate::views::settings::parts::{SaveState, anchor_target, page_title, save_bar};
-use crate::views::settings::widgets::{
-    col, notice, row, rows_card, section, setting_row, title_block,
-};
-use crate::views::sidebar::project_index;
 
 mod draft;
 pub mod folders;
