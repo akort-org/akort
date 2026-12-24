@@ -3,14 +3,13 @@
 use akort_client::AkortStore;
 use gpui::TestAppContext;
 
-use crate::test_support::scale::{Scale, coordinator_id, mission_id, thread_id};
+use crate::test_support::scale::{Scale, ScaleSession, coordinator_id, mission_id, thread_id};
 use crate::test_support::test_session;
-use crate::window_tests::scale::ScaleApp;
 
 const WORKER: &str = "worker-0000";
 const WORKER_THREAD: &str = "thread-worker-0000";
 
-fn open(cx: &mut TestAppContext) -> (ScaleApp, AkortStore) {
+fn open(cx: &mut TestAppContext) -> (ScaleSession, AkortStore) {
     let scale = Scale {
         visible_rows: 20,
         other_rows: 60,
@@ -18,7 +17,7 @@ fn open(cx: &mut TestAppContext) -> (ScaleApp, AkortStore) {
         threads: 4,
         projects: 1,
     };
-    let app = ScaleApp::open(scale, cx);
+    let app = ScaleSession::open(scale, cx);
     let store = app
         .session
         .read_with(cx, |session, _| session.store.clone());
@@ -59,7 +58,7 @@ fn the_coordinator_pin_follows_every_switch(cx: &mut TestAppContext) {
 fn the_inline_agent_pins_its_thread_until_it_is_left(cx: &mut TestAppContext) {
     let (mut app, store) = open(cx);
     let pins = || client_pins(&store, WORKER_THREAD);
-    let open_agent = |app: &mut ScaleApp, id: &str| {
+    let open_agent = |app: &mut ScaleSession, id: &str| {
         app.act(|session, cx| assert!(session.open_agent_inline_by_id(id, cx)));
     };
     open_agent(&mut app, WORKER);

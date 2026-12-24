@@ -18,6 +18,18 @@ impl DesktopSession {
         self.receive_store_snapshot(next, cx);
     }
 
+    /// Publishes the revision after the one shown, changed by `edit`.
+    pub(crate) fn publish_edit_for_test(
+        &mut self,
+        edit: impl FnOnce(&mut StoreSnapshot),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = (*self.snapshot).clone();
+        next.revision += 1;
+        edit(&mut next);
+        self.publish_for_test(Arc::new(next), cx);
+    }
+
     /// Interests that follow the transcript of `thread_id`.
     pub(crate) fn covering_for_test(&self, thread_id: &str) -> Vec<String> {
         self.turns.covering(thread_id)

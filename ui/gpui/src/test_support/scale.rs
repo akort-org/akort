@@ -1,11 +1,14 @@
-//! Snapshots of any size, with predictable ids.
+//! Snapshots of any size, with predictable ids, and a session that shows one without a window.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use akort_client::{ConnectionState, InterestPhase, InterestStatus, StoreSnapshot, ThreadSummary};
+use gpui::{Context, Entity, TestAppContext};
 
+use crate::session::DesktopSession;
 use crate::session::test_support::{COORDINATOR_QUEUE, COORDINATOR_TRANSCRIPT};
+use crate::test_support::test_session;
 use crate::v1;
 
 const ENVIRONMENT: &str = "env-local";
@@ -187,5 +190,44 @@ impl Scale {
         snapshot.agents = Arc::new(coordinators.chain(workers).collect());
         self.fill_transcript(&mut snapshot);
         snapshot
+    }
+}
+
+/// A session on a generated snapshot, with thread 0 open and no window.
+pub(crate) struct ScaleSession {
+    pub(crate) session: Entity<DesktopSession>,
+    pub(crate) vcx: TestAppContext,
+}
+
+impl ScaleSession {
+    pub(crate) fn open(scale: Scale, cx: &mut TestAppContext) -> Self {
+        let session = test_session(cx, true);
+        session.update(cx, |session, cx| {
+            session.detach_store_feed();
+            session.active_mission_id = mission_id(0);
+            session.composer_draft.clear();
+            session.projects_loaded = true;
+            session.assume_transcript_interest(COORDINATOR_TRANSCRIPT, &thread_id(0));
+            session.publish_for_test(Arc::new(scale.snapshot()), cx);
+        });
+        cx.run_until_parked();
+        Self {
+            session,
+            vcx: cx.clone(),
+        }
+    }
+
+    /// Publishes the next revision after `edit`, as the store listener does.
+    pub(crate) fn publish(&mut self, edit: impl FnOnce(&mut StoreSnapshot)) {
+        self.act(|session, cx| session.publish_edit_for_test(edit, cx));
+    }
+
+    /// Runs a session action and everything it starts.
+    pub(crate) fn act(
+        &mut self,
+        action: impl FnOnce(&mut DesktopSession, &mut Context<DesktopSession>),
+    ) {
+        self.session.update(&mut self.vcx, action);
+        self.vcx.run_until_parked();
     }
 }

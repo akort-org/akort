@@ -8,14 +8,15 @@ use gpui::TestAppContext;
 
 use super::*;
 use crate::session::DesktopSession;
-use crate::test_support::scale::{Scale, coordinator_id, put_row, text_row, thread_id};
+use crate::test_support::scale::{
+    Scale, ScaleSession, coordinator_id, put_row, text_row, thread_id,
+};
 use crate::v1::SendDeliveryMode as Mode;
 use crate::views::agent_chat::delivery::{TurnState, select_delivery_mode};
-use crate::window_tests::scale::ScaleApp;
 
 const ROWS: usize = 25;
 
-fn open(cx: &mut TestAppContext) -> ScaleApp {
+fn open(cx: &mut TestAppContext) -> ScaleSession {
     let scale = Scale {
         visible_rows: ROWS,
         other_rows: 500,
@@ -23,7 +24,7 @@ fn open(cx: &mut TestAppContext) -> ScaleApp {
         threads: 4,
         projects: 1,
     };
-    ScaleApp::open(scale, cx)
+    ScaleSession::open(scale, cx)
 }
 
 fn turn(name: &str) -> ActiveTurn {
@@ -33,12 +34,12 @@ fn turn(name: &str) -> ActiveTurn {
     }
 }
 
-fn restart_turn(app: &ScaleApp) -> TurnState {
+fn restart_turn(app: &ScaleSession) -> TurnState {
     let read = |session: &DesktopSession| session.restart_turn(&thread_id(0));
     app.session.read_with(&app.vcx, |session, _| read(session))
 }
 
-fn turn_state(app: &ScaleApp) -> TurnState {
+fn turn_state(app: &ScaleSession) -> TurnState {
     app.session
         .read_with(&app.vcx, |session, _| session.turn_state(&thread_id(0)))
 }
@@ -90,11 +91,11 @@ fn a_dropped_delivery_mode_notifies_and_an_unconfirmed_one_stays(cx: &mut TestAp
         select_delivery_mode(&thread_id(0), turn("turn-0000-2"), Mode::Restart, cx);
     });
     let notified = Rc::new(Cell::new(0));
-    let _observer = app.vcx.update(|_, cx| {
+    let _observer = app.vcx.update(|cx| {
         let notified = notified.clone();
         cx.observe(&app.session, move |_, _| notified.set(notified.get() + 1))
     });
-    let mode = |app: &ScaleApp| {
+    let mode = |app: &ScaleSession| {
         app.session
             .read_with(&app.vcx, |s, cx| s.delivery_mode(&thread_id(0), cx))
     };

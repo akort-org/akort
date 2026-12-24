@@ -5,9 +5,8 @@ use std::sync::Arc;
 use akort_client::transcripts::measure;
 use gpui::TestAppContext;
 
-use crate::test_support::scale::{Scale, coordinator_id, mission_id, thread_id};
+use crate::test_support::scale::{Scale, ScaleSession, coordinator_id, mission_id, thread_id};
 use crate::views::agent_chat::delivery::TurnState;
-use crate::window_tests::scale::ScaleApp;
 
 const ROWS: usize = 20;
 
@@ -21,19 +20,19 @@ fn scale(rows: usize) -> Scale {
     }
 }
 
-fn turn_state(app: &ScaleApp, thread: usize) -> TurnState {
+fn turn_state(app: &ScaleSession, thread: usize) -> TurnState {
     app.session
         .read_with(&app.vcx, |s, _| s.turn_state(&thread_id(thread)))
 }
 
-fn select(app: &mut ScaleApp, thread: usize) {
+fn select(app: &mut ScaleSession, thread: usize) {
     app.act(|session, cx| session.select_mission(mission_id(thread), cx));
 }
 
 /// The published snapshot never hears of the draft here, as when its listener has not run yet.
 #[gpui::test]
 fn a_draft_survives_a_quick_switch_away_and_back(cx: &mut TestAppContext) {
-    let mut app = ScaleApp::open(scale(ROWS), cx);
+    let mut app = ScaleSession::open(scale(ROWS), cx);
     app.act(|session, cx| {
         session.set_composer_draft("Half a thought".to_owned(), cx);
         session.select_mission(mission_id(1), cx);
@@ -46,7 +45,7 @@ fn a_draft_survives_a_quick_switch_away_and_back(cx: &mut TestAppContext) {
 
 /// Types into thread 1 before its agent is loaded; returns the composer and the stored draft afterwards.
 fn type_before_the_agent_loads(saved: &str, cx: &mut TestAppContext) -> [String; 2] {
-    let mut app = ScaleApp::open(scale(ROWS), cx);
+    let mut app = ScaleSession::open(scale(ROWS), cx);
     let full = app.session.read_with(&app.vcx, |s, _| s.snapshot.clone());
     app.publish(|snapshot| {
         Arc::make_mut(&mut snapshot.agents).remove(&coordinator_id(1));
@@ -83,7 +82,7 @@ fn text_typed_before_the_agent_loads_goes_below_the_saved_draft(cx: &mut TestApp
 
 #[gpui::test]
 fn a_switch_left_before_it_finished_opens_nothing_later(cx: &mut TestAppContext) {
-    let mut app = ScaleApp::open(scale(ROWS), cx);
+    let mut app = ScaleSession::open(scale(ROWS), cx);
     let full = app.session.read_with(&app.vcx, |s, _| s.snapshot.clone());
     app.publish(|snapshot| {
         Arc::make_mut(&mut snapshot.agents).remove(&coordinator_id(1));
@@ -102,7 +101,7 @@ fn a_switch_left_before_it_finished_opens_nothing_later(cx: &mut TestAppContext)
 #[gpui::test]
 fn a_switch_reads_no_rows_whatever_the_history(cx: &mut TestAppContext) {
     let costs = [1_000, 100_000].map(|rows| {
-        let app = ScaleApp::open(scale(rows), cx);
+        let app = ScaleSession::open(scale(rows), cx);
         let mut vcx = app.vcx.clone();
         app.session.update(&mut vcx, |session, cx| {
             measure(|| session.select_mission(mission_id(1), cx)).1
