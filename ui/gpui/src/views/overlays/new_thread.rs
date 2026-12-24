@@ -12,9 +12,9 @@ use crate::layout::LayoutRects;
 use crate::perf::ease_out_quint;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
 use crate::session::{DesktopSession, ThreadLaunch};
+use crate::shortcuts::shift_chord;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, radius};
-use crate::views::shortcuts::shift_chord;
 
 mod choices;
 mod drafts;

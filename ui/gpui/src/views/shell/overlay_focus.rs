@@ -3,7 +3,7 @@
 use gpui::{Context, FocusHandle, Window};
 
 use crate::layout::{LayoutMode, mode_for};
-use crate::views::shortcuts::DismissTarget;
+use crate::shortcuts::DismissTarget;
 
 use super::RootView;
 use crate::views::settings::search_field::is_search_focused;

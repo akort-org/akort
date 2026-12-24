@@ -8,9 +8,9 @@ use gpui::{
 use crate::components;
 use crate::layout::{LayoutRects, Rect};
 use crate::session::DesktopSession;
+use crate::shortcuts::shift_chord;
+use crate::surface::placed;
 use crate::theme::{self, radius};
-use crate::views::placed;
-use crate::views::shortcuts::shift_chord;
 
 use super::ShellUiState;
 use super::models::header::MenuModel;

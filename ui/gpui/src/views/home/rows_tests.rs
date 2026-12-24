@@ -7,9 +7,9 @@ use gpui::{Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px, size};
 
 use super::cards::listed_projects;
 use super::{MAX_THREADS_PER_PROJECT, composer_input, live_filter, state};
+use crate::scale_counters::{Rows, Surface};
 use crate::session::ManagementView;
 use crate::v1;
-use crate::views::scale_counters::{Rows, Surface};
 use crate::views::scale_support::{Scale, ScaleApp, mission_id, put_row};
 use crate::views::sidebar::project_index;
 

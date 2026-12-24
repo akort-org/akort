@@ -3,7 +3,7 @@
 use gpui::Context;
 
 use super::{AgentTarget, DesktopSession, ManagementView, PanelTab, ToastKind, ToastUndoAction};
-use crate::views::shortcuts::DismissTarget;
+use crate::shortcuts::DismissTarget;
 
 /// What became of a thread launch, for the form that submitted it.
 #[derive(Debug, Clone, PartialEq, Eq)]

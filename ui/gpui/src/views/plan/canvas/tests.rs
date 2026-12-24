@@ -22,7 +22,7 @@ fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
     };
 
     use crate::RootView;
-    use crate::views::shortcuts::register_keybindings;
+    use crate::shortcuts::register_keybindings;
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()

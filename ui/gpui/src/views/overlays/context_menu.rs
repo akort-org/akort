@@ -9,8 +9,8 @@ use gpui::{
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{AgentAction, DesktopSession, OperationalStopKind, operational_stop_kind};
+use crate::surface::placed;
 use crate::theme::{self, radius};
-use crate::views::placed;
 
 use super::{MENU_H, context_menu_visible_in_window, menu_rect};
 

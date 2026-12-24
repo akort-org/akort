@@ -5,7 +5,7 @@ use super::super::registry::Surface;
 use super::super::test_host::{Screen, older, sized};
 use super::super::test_rows::TestThread;
 use super::*;
-use crate::views::scale_counters;
+use crate::scale_counters;
 
 const ROW: usize = 40;
 /// A row and the gap above it.

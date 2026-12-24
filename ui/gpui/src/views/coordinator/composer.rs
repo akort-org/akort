@@ -1,9 +1,9 @@
 //! Coordinator composer input binding and footer.
 
 use super::*;
+use crate::repaint;
 use crate::session::AgentAction;
 use crate::views::agent_chat::composer as chrome;
-use crate::views::repaint;
 
 pub(super) fn coordinator_queue_is_primary_for(
     active_tab: PanelTab,

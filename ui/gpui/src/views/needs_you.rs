@@ -23,10 +23,10 @@ use gpui::{
 use crate::components;
 use crate::layout::{LayoutRects, PANEL_TOOLBAR_H};
 use crate::session::{DesktopSession, resolve_agent_route_view};
+use crate::shortcuts;
 use crate::text_input::{self, TextInputConfig, TextInputEvent};
 use crate::theme;
 use crate::v1;
-use crate::views::shortcuts;
 
 pub use model::{
     BrowserOriginCardView, ModelApprovalLabels, active_browser_tab_bindings,

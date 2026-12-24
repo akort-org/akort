@@ -209,7 +209,7 @@ fn inline_composer_live_editing_caret_and_clipboard_paste(cx: &mut gpui::TestApp
 
     use crate::RootView;
     use crate::session::bootstrap_store;
-    use crate::views::shortcuts::register_keybindings;
+    use crate::shortcuts::register_keybindings;
 
     let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let (store, shadow, mission_id) = rt.block_on(async {

@@ -137,7 +137,7 @@ pub(super) fn render_status(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Status);
+    crate::scale_counters::rendered(crate::scale_counters::Region::Status);
     let bump = layout.type_bump;
     let (label, dot) = if model.unreachable {
         ("Unreachable", theme::RECONNECT)

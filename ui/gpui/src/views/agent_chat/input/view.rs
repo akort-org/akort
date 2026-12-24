@@ -1,8 +1,8 @@
 //! Agent composer layout.
 
 use super::*;
+use crate::repaint;
 use crate::views::agent_chat::composer;
-use crate::views::repaint;
 
 /// Narrower panels keep the footer to route, mode and Send.
 pub(in crate::views::agent_chat) const ROOMY_PANEL_W: f32 = 640.0;

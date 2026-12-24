@@ -6,8 +6,8 @@ use gpui::{
 };
 
 use crate::perf::{Camera, CameraTween};
+use crate::repaint;
 use crate::session::{DesktopSession, PanelTab, WindowSlot};
-use crate::views::repaint;
 use crate::views::tree::TreeInteractionTarget;
 
 pub const TRAY_HEIGHT_PX: f32 = 30.0;

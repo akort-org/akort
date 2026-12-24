@@ -9,12 +9,12 @@ use super::drag::with_drag_handlers;
 use super::frame::{CanvasFrame, StageGeometry};
 use crate::perf::{apply_damped_zoom, apply_pan_delta, apply_pinch_zoom};
 use crate::session::DesktopSession;
+use crate::shortcuts::{ZoomIn, ZoomOut, ZoomReset};
 use crate::theme;
 use crate::views::plan::PLAN_ZOOM_STEP;
 use crate::views::plan::camera::{
     PlanCanvasRegistry, move_plan_camera, plan_fit_camera, plan_zoom_at, start_plan_camera_tween,
 };
-use crate::views::shortcuts::{ZoomIn, ZoomOut, ZoomReset};
 
 pub(super) fn render_canvas_stage(
     frame: &CanvasFrame,

@@ -72,7 +72,7 @@ impl RegionBody for Panel {
             Page::Settings => settings::page::render_settings_page(session, layout, cx),
             Page::Inline(target) => {
                 #[cfg(test)]
-                crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Panel);
+                crate::scale_counters::rendered(crate::scale_counters::Region::Panel);
                 agent_chat::render_agent_chat(
                     session,
                     &target,
@@ -83,7 +83,7 @@ impl RegionBody for Panel {
             }
             Page::Tab(tab) => {
                 #[cfg(test)]
-                crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Panel);
+                crate::scale_counters::rendered(crate::scale_counters::Region::Panel);
                 render_tab(tab, session, layout, cx)
             }
         }

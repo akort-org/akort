@@ -9,9 +9,9 @@ use gpui::{
     ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
 };
 
+use crate::repaint::Surfaces;
 use crate::session::{DesktopSession, SessionEvent};
 use crate::views::coordinator::CoordinatorUiState;
-use crate::views::repaint::Surfaces;
 
 use super::{ShellUiState, layout_for};
 

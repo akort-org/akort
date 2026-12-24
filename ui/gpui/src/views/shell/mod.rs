@@ -22,7 +22,7 @@ use gpui::{AnyElement, Context, Entity, FocusHandle, Subscription, Task};
 
 use crate::layout::{LayoutRects, compute_layout_full};
 use crate::session::{DesktopSession, ManagementView, SettingsAnchor, SettingsPage};
-use crate::views::shortcuts::DismissTarget;
+use crate::shortcuts::DismissTarget;
 
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
 

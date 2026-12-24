@@ -441,7 +441,7 @@ fn a_row_is_above_on_or_below_the_screen(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn reads_count_for_the_surface_that_makes_them(cx: &mut TestAppContext) {
-    use crate::views::scale_counters::{self, Surface as Counted};
+    use crate::scale_counters::{self, Surface as Counted};
     let mut screen = Screen::new(50, Surface::InlineAgent, cx);
     scale_counters::take();
     screen.thread.remove(20);

@@ -12,8 +12,8 @@ use gpui::{
 
 use crate::components;
 use crate::session::DesktopSession;
+use crate::shortcuts::DismissTopLayer;
 use crate::theme;
-use crate::views::shortcuts::DismissTopLayer;
 
 pub const LIGHTBOX_MIN_ZOOM: f32 = 0.25;
 pub const LIGHTBOX_MAX_ZOOM: f32 = 8.0;

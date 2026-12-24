@@ -83,7 +83,7 @@ fn render_tile(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Sidebar);
+    crate::scale_counters::built(crate::scale_counters::Surface::Sidebar);
     let (group, first_mission) = (&tile.project, tile.first_thread.clone());
     let icon_tile = render_project_icon(&group.name, group.settings.as_ref(), favicon, 24.0);
     let pid = group.id.clone();

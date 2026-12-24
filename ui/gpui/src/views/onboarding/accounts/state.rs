@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use gpui::{App, BackgroundExecutor, Context, Entity, EntityId, FocusHandle, Global, ScrollHandle};
 
+use crate::scan_slot::ScanSlot;
 use crate::session::{DesktopSession, OnboardingCapture};
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for, prune_text_inputs};
 use crate::theme;
-use crate::views::scan_slot::ScanSlot;
 
 use super::super::projects_cache::user_home_dir;
 use super::add_form::AddForm;

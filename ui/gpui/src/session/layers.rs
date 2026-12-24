@@ -3,7 +3,7 @@
 use gpui::Context;
 
 use super::DesktopSession;
-use crate::views::shortcuts::{DismissState, DismissTarget, resolve_dismiss_state};
+use crate::shortcuts::{DismissState, DismissTarget, resolve_dismiss_state};
 
 impl DesktopSession {
     /// The layer Escape unwinds next; thread state counts only while the thread is on screen.

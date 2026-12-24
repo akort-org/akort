@@ -251,7 +251,7 @@ pub fn grouped_projects(session: &DesktopSession, active_only: bool) -> GroupedP
     };
     let group = |group: &ProjectThreads| {
         #[cfg(test)]
-        crate::views::scale_counters::project_list_visited();
+        crate::scale_counters::project_list_visited();
         let threads = group.ordered(&index, order);
         if active_only && threads.is_empty() {
             return None;

@@ -4,14 +4,14 @@ use gpui::{Context, KeyDownEvent, Window};
 
 use crate::layout::{LayoutMode, mode_for};
 use crate::session::{ManagementView, PanelTab, WindowKey};
-use crate::text_input::{TextInputConfig, input_for};
-use crate::views::coordinator::coordinator_composer_focus_handle;
-use crate::views::settings::{search, search_field};
-use crate::views::shortcuts::{
+use crate::shortcuts::{
     NewThread, OpenRoutePicker, OpenSettings, PopOutActive, QuoteSelection, SwitchTab1, SwitchTab2,
     SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, TogglePalette, TogglePanel, ToggleSidebar,
     ZoomIn, ZoomOut, ZoomReset,
 };
+use crate::text_input::{TextInputConfig, input_for};
+use crate::views::coordinator::coordinator_composer_focus_handle;
+use crate::views::settings::{search, search_field};
 use crate::views::{agent_chat, details, overlays};
 
 use super::chrome::panel_toggle_available;

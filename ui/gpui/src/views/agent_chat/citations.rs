@@ -9,12 +9,12 @@ use gpui::{
 
 use super::row_height::RowRef;
 use crate::components;
+use crate::repaint;
 use crate::text_input::{TextInput, TextInputConfig, clamp_utf8_boundary};
 use crate::theme::{self, Token, radius};
 use crate::v1;
 use crate::views::chat_view::registry;
 use crate::views::chat_view::{ChatView, cancel_searches};
-use crate::views::repaint;
 
 const HIGHLIGHT_DURATION: Duration = Duration::from_secs(2);
 const CHIP_SNIPPET_CHARS: usize = 72;

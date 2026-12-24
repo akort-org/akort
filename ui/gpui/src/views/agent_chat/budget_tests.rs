@@ -3,7 +3,7 @@
 use gpui::TestAppContext;
 
 use super::test_chat::Chat;
-use crate::views::scale_counters::{Rows, Surface};
+use crate::scale_counters::{Rows, Surface};
 use crate::views::scale_support::{coordinator_id, put_row};
 
 /// Most one-line rows that fit in the chat and the list's overdraw.

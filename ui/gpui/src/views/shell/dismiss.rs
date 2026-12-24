@@ -2,8 +2,8 @@
 
 use gpui::{Context, Window};
 
+use crate::shortcuts::{DismissTarget, DismissTopLayer};
 use crate::views::overlays;
-use crate::views::shortcuts::{DismissTarget, DismissTopLayer};
 
 use super::RootView;
 

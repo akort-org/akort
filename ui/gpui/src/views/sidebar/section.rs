@@ -80,7 +80,7 @@ fn render_row(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Sidebar);
+    crate::scale_counters::built(crate::scale_counters::Surface::Sidebar);
     match row {
         RailRow::Header { filter_active } => render_list_header(view, *filter_active, cx),
         RailRow::NewProject => render_new_project(view, cx),

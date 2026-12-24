@@ -31,10 +31,10 @@ use crate::session::{
     AgentPresentation, AgentTarget, DesktopSession, HandoffContextMode, HandoffTiming,
     StagedHandoff, resolve_agent_route_view,
 };
+use crate::shortcuts::is_primary_mod;
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme;
 use crate::v1;
-use crate::views::shortcuts::is_primary_mod;
 
 use super::decode::{
     self, DecodeError, MAX_IMAGE_BYTES, SupportedImageFormat, max_bytes_for_format,

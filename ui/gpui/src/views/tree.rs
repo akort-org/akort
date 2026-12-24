@@ -47,6 +47,8 @@ use toolbar::render_toolbar;
 use tray::render_attached_tray;
 
 use crate::components;
+pub use crate::dot_grid::DOT_PITCH;
+pub(crate) use crate::dot_grid::paint_dot_grid;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
 use crate::perf::{
     CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN, Camera, CameraTween, Lod, MINIMAP_BUCKETS_MAX, MinimapCache,
@@ -57,13 +59,12 @@ use crate::session::{
     AgentAction, AgentTarget, DesktopSession, MenuAnchor, OperationalStopKind, is_watcher_paused,
     operational_stop_kind,
 };
+use crate::shortcuts::{self, ZoomIn, ZoomOut, ZoomReset};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
 use crate::views::popout::PopoutLocalState;
-use crate::views::shortcuts::{self, ZoomIn, ZoomOut, ZoomReset};
 use crate::views::{local, placed, repaint};
 
-pub const DOT_PITCH: f32 = 20.0;
 pub const TRAY_H: f32 = hover::TRAY_HEIGHT_PX;
 pub const MORE_BUTTON_W: f32 = 22.0;
 pub const TRAY_MIN_ZOOM: f32 = 0.6;
@@ -2204,33 +2205,6 @@ fn render_canvas(
     stage.into_any_element()
 }
 
-pub(crate) fn paint_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Window) {
-    let step = (DOT_PITCH * camera.zoom).max(DOT_PITCH);
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let ox = (-camera.pan.0 * camera.zoom).rem_euclid(step);
-    let oy = (-camera.pan.1 * camera.zoom).rem_euclid(step);
-    let dot_size = size(px(1.5), px(1.5));
-    let mut y = oy;
-    while y < h {
-        let mut x = ox;
-        while x < w {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
-                    dot_size,
-                ),
-                theme::DOTS,
-            ));
-            x += step;
-        }
-        y += step;
-    }
-}
-
 fn paint_edges(
     bounds: Bounds<Pixels>,
     edges: &[([(f32, f32); 4], EdgeStyle)],
@@ -2421,8 +2395,8 @@ mod tests {
 
         use crate::RootView;
         use crate::session::{WindowKey, bootstrap_store};
+        use crate::shortcuts::register_keybindings;
         use crate::views::popout::PopoutView;
-        use crate::views::shortcuts::register_keybindings;
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let (store, shadow, mission_id) = rt.block_on(async {
@@ -2699,7 +2673,7 @@ mod tests {
 
         use crate::RootView;
         use crate::session::bootstrap_store;
-        use crate::views::shortcuts::register_keybindings;
+        use crate::shortcuts::register_keybindings;
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let (store, shadow, mission_id) = rt.block_on(async {

@@ -2,7 +2,6 @@
 
 pub mod citations;
 pub(crate) mod composer;
-pub mod decode;
 pub mod delivery;
 pub mod design_card;
 pub(crate) mod draft_quotes;
@@ -22,11 +21,11 @@ pub(crate) mod queue;
 pub mod rich_text;
 mod row_height;
 pub(crate) mod rows;
-pub mod sanitize;
 pub mod selectable_text;
 mod transcript;
 mod verification;
 
+pub use crate::images::{decode, sanitize};
 pub(crate) use handoff::{render_handoff_divider, render_handoff_divider_concise};
 pub(crate) use header::{StopButtonSpec, stop_spec_for_session};
 pub use input::{

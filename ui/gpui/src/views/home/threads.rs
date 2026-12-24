@@ -152,7 +152,7 @@ fn render_project(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Home);
+    crate::scale_counters::built(crate::scale_counters::Surface::Home);
     let (cards, bump) = (&rows.cards, rows.bump);
     let project = &cards.project(position).project;
     let favicon = resolve_project_favicon(project, session, cx);
@@ -254,7 +254,7 @@ fn render_thread(
     cx: &mut Context<DesktopSession>,
 ) -> Stateful<Div> {
     #[cfg(test)]
-    crate::views::scale_counters::built(crate::views::scale_counters::Surface::Home);
+    crate::scale_counters::built(crate::scale_counters::Surface::Home);
     let ThreadLine { state, id } = line;
     let (state, id) = (*state, id.clone());
     let (fg, fill) = state.colors();

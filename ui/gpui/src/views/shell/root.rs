@@ -9,10 +9,10 @@ use gpui::{
 
 use crate::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
 use crate::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
+use crate::shortcuts::ROOT_KEY_CONTEXT;
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use crate::views::settings::search_field;
-use crate::views::shortcuts::ROOT_KEY_CONTEXT;
 use crate::views::{details, repaint};
 
 use super::{

@@ -10,6 +10,7 @@ use super::{
     update_banner_summary,
 };
 use crate::session::{DesktopSession, SettingsPage};
+use crate::shortcuts::{NewThread, OpenRoutePicker, root_keybindings, shift_chord};
 use crate::v1;
 use crate::views::environments;
 use crate::views::needs_you::active_browser_tab_bindings;
@@ -18,7 +19,6 @@ use crate::views::routing::{
     McpServerRow, UsageBy, cached_mcp_servers_for_session, mcp_pending_toggles_for_session,
     search_facts,
 };
-use crate::views::shortcuts::{NewThread, OpenRoutePicker, root_keybindings, shift_chord};
 use crate::views::sidebar::project_index;
 
 const NOT_LOADED: &str = "Not loaded";

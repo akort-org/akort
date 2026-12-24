@@ -13,12 +13,12 @@ use crate::layout::{LayoutRects, Rect};
 use crate::session::{
     DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
 };
+use crate::shortcuts::{chord, shift_chord};
+use crate::surface::placed;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::placed;
 use crate::views::settings::{self, SearchTarget};
-use crate::views::shortcuts::{chord, shift_chord};
 
 mod account_popover;
 mod context_menu;
@@ -291,7 +291,7 @@ pub fn render_overlays_for_window(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Overlays);
+    crate::scale_counters::rendered(crate::scale_counters::Region::Overlays);
     let mut layers = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
     let mut any = false;
 
@@ -1603,7 +1603,7 @@ mod tests {
         AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ThreadLaunch,
         ToastUndoAction, bootstrap_store, is_watcher_paused, operational_stop_kind,
     };
-    use crate::views::shortcuts::register_keybindings;
+    use crate::shortcuts::register_keybindings;
     use crate::views::tree::{TreeViewState, build_topology, effective_camera, metrics_for_layout};
 
     const UNBOUND_SHORTCUTS: [&str; 7] = ["⇧⌘O", "⇧⌘G", "⇧↵", "Z", "D", "⇧⌘C", "⌘."];

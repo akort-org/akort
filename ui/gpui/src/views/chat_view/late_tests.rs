@@ -9,13 +9,13 @@ use gpui::{
 };
 
 use super::{ended, waits_for, waits_for_slot};
+use crate::scale_counters;
 use crate::views::chat_view::model::{ChatModel, ChatStyle};
 use crate::views::chat_view::registry::{Surface, open};
 use crate::views::chat_view::rows::RowId;
 use crate::views::chat_view::test_host::Screen;
 use crate::views::chat_view::test_rows::{THREAD, TestThread, id, text};
 use crate::views::chat_view::view::{ChatView, RowScope};
-use crate::views::scale_counters;
 
 const ROW_H: f32 = 40.0;
 const LOADED_H: f32 = 140.0;

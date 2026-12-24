@@ -1,8 +1,8 @@
 //! Rows of a live conversation, in order, as `ChatView` shows what `chat_model` gives it.
 
 use super::*;
+use crate::scale_counters;
 use crate::views::chat_view::{ChatView, Row};
-use crate::views::scale_counters;
 
 const ROOT: &str = "agent-billing";
 const THREAD: &str = "thread-billing";

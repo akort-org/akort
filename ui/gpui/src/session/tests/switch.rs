@@ -6,9 +6,9 @@ use akort_client::StoreSnapshot;
 use akort_client::transcripts::measure;
 use gpui::TestAppContext;
 
+use crate::scale_counters::Region;
 use crate::session::interests::COORDINATOR_TRANSCRIPT;
 use crate::views::agent_chat::delivery::TurnState;
-use crate::views::scale_counters::Region;
 use crate::views::scale_support::{Scale, ScaleApp, coordinator_id, mission_id, row_id, thread_id};
 
 const ROWS: usize = 20;

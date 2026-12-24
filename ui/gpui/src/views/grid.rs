@@ -19,10 +19,10 @@ use pane::render_pane;
 use crate::components;
 use crate::layout::{LayoutRects, PANEL_TOOLBAR_H};
 use crate::session::{DesktopSession, MAX_GRID_PINS, PopoutSurface, ToastKind, WindowKey};
+use crate::shortcuts;
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::shortcuts;
 
 #[derive(Default)]
 struct GridUiState {

@@ -9,8 +9,8 @@ use crate::brand;
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
 use crate::session::DesktopSession;
+use crate::shortcuts::chord;
 use crate::theme;
-use crate::views::shortcuts::chord;
 
 use super::ShellUiState;
 use super::models::header::{HeaderContent, HeaderModel};
@@ -35,7 +35,7 @@ pub(super) fn render_chrome(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Header);
+    crate::scale_counters::rendered(crate::scale_counters::Region::Header);
     let bump = layout.type_bump;
     let mut left = div()
         .debug_selector(|| "chrome-left".to_owned())

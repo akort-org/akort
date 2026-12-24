@@ -7,10 +7,10 @@ use akort_client::{ConnectionState, InterestPhase, InterestStatus, StoreSnapshot
 use gpui::{Context, Entity, TestAppContext, VisualTestContext, px, size};
 
 use crate::RootView;
+use crate::scale_counters::{self, Counts};
 use crate::session::DesktopSession;
+use crate::shortcuts::register_keybindings;
 use crate::v1;
-use crate::views::scale_counters::{self, Counts};
-use crate::views::shortcuts::register_keybindings;
 use crate::views::test_support::test_session;
 
 const ENVIRONMENT: &str = "env-local";

@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use crate::components::{self, Tone};
+pub use crate::format::relative_age;
 use crate::project_icon::render_project_icon;
 use crate::session::{DesktopSession, PanelTab};
 use crate::theme::{self, AgentState};
@@ -59,18 +60,6 @@ pub fn requests_for_project<'a>(
     project_id: Option<&str>,
 ) -> Vec<&'a v1::OwnerRequest> {
     HomeRequests::project(session, project_id).requests
-}
-
-/// `None` when the time is missing or in the future, so the card omits it.
-pub fn relative_age(created_at_secs: Option<i64>, now_secs: i64) -> Option<String> {
-    let age = now_secs - created_at_secs.filter(|secs| *secs > 0)?;
-    Some(match age {
-        ..0 => return None,
-        0..60 => "just now".to_owned(),
-        60..3_600 => format!("{}m ago", age / 60),
-        3_600..86_400 => format!("{}h ago", age / 3_600),
-        _ => format!("{}d ago", age / 86_400),
-    })
 }
 
 fn kind(req: &v1::OwnerRequest) -> (&'static str, Tone) {

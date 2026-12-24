@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use gpui::{Modifiers, TestAppContext};
 
-use super::scale_counters::{Counts, REGIONS, Rows, Surface};
 use super::scale_support::{Scale, ScaleApp, coordinator_id, mission_id, put_row};
 use super::tree::hover::ENTER_DELAY_MS;
+use crate::scale_counters::{Counts, REGIONS, Rows, Surface};
 use crate::session::{ManagementView, TURN_ITEMS_READ};
 
 const AGENTS: usize = 200;

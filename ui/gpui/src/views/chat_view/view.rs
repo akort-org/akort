@@ -152,7 +152,7 @@ impl ChatView {
                 return div().into_any_element();
             };
             #[cfg(test)]
-            crate::views::scale_counters::built(counted_as(surface));
+            crate::scale_counters::built(counted_as(surface));
             let id = row.id.clone();
             let scope = RowScope {
                 rows: rows.clone(),
@@ -311,7 +311,7 @@ impl ChatView {
         };
         let alignment = Alignment::of(&old.window, &rows.window, &diff);
         #[cfg(test)]
-        crate::views::scale_counters::visited(counted_as(self.surface), alignment.compared);
+        crate::scale_counters::visited(counted_as(self.surface), alignment.compared);
         // A list of errors shares no run of rows with the full conversation.
         let has_runs = self.model.shows_tail() == model.shows_tail();
         let runs = if has_runs { &*alignment.runs } else { &[] };
@@ -446,10 +446,10 @@ impl ChatView {
 }
 
 #[cfg(test)]
-fn counted_as(surface: Surface) -> crate::views::scale_counters::Surface {
+fn counted_as(surface: Surface) -> crate::scale_counters::Surface {
     match surface {
-        Surface::Coordinator => crate::views::scale_counters::Surface::Coordinator,
-        Surface::InlineAgent | Surface::Popout => crate::views::scale_counters::Surface::AgentChat,
+        Surface::Coordinator => crate::scale_counters::Surface::Coordinator,
+        Surface::InlineAgent | Surface::Popout => crate::scale_counters::Surface::AgentChat,
     }
 }
 

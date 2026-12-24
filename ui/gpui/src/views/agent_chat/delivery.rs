@@ -7,9 +7,9 @@ use gpui::{
 };
 
 use crate::components;
+use crate::shortcuts;
 use crate::theme;
 use crate::v1;
-use crate::views::shortcuts;
 
 /// Shown while Steer and Restart have no turn to name.
 pub const TURN_LOADING: &str = "Loading this turn…";

@@ -8,8 +8,8 @@ use gpui::{
 use crate::brand;
 use crate::components::{self, Tone};
 use crate::session::{DesktopSession, ManagementView, PanelTab};
+use crate::shortcuts::{chord, shift_chord};
 use crate::theme::{self, AgentState, radius};
-use crate::views::shortcuts::{chord, shift_chord};
 use crate::views::sidebar;
 
 use super::models::rail::RailModel;

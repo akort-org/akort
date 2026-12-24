@@ -7,7 +7,7 @@ use akort_client::{
 };
 
 use crate::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
-use crate::views::shortcuts::DismissTarget;
+use crate::shortcuts::DismissTarget;
 use crate::views::tree::{ThreadFacts, thread_facts_below};
 
 /// Everything in a snapshot but the transcript. Holding the snapshot keeps its addresses from being reused.

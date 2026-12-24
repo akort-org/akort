@@ -164,7 +164,7 @@ fn thread_activity(session: &DesktopSession, thread_id: &str) -> (Option<i64>, O
     };
     #[cfg(test)]
     {
-        use crate::views::scale_counters::{Surface, visited};
+        use crate::scale_counters::{Surface, visited};
         let (activity, cost) = akort_client::transcripts::measure(read);
         visited(Surface::Tree, cost.rows_visited);
         activity

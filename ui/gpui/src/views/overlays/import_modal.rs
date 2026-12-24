@@ -8,8 +8,8 @@ use gpui::{
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::DesktopSession;
+use crate::surface::placed;
 use crate::theme;
-use crate::views::placed;
 
 use super::{import_modal_rect, overlay_keycap};
 

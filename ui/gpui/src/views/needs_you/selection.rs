@@ -190,7 +190,7 @@ fn track_chosen_card(card: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     } else {
         selection.release();
     }
-    window.defer(cx, crate::views::repaint::panel);
+    window.defer(cx, crate::repaint::panel);
 }
 
 fn mostly_visible(view: Bounds<Pixels>, card: Bounds<Pixels>) -> bool {

@@ -236,9 +236,7 @@ pub fn render_home(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    let _reader = crate::views::scale_counters::project_list_read_by(
-        crate::views::scale_counters::Surface::Home,
-    );
+    let _reader = crate::scale_counters::project_list_read_by(crate::scale_counters::Surface::Home);
     cx.default_global::<FaviconCache>()
         .begin_render_pass(FaviconSurface::Page);
     let page = HomePage::of(session, layout, cx);

@@ -4,10 +4,10 @@ use gpui::{AppContext as _, Render, TestAppContext, VisualTestContext, Window, s
 
 use super::*;
 use crate::layout::compute_layout;
+use crate::scale_counters;
 use crate::session::TURN_ITEMS_READ;
 use crate::session::bootstrap_store;
 use crate::views::agent_chat::delivery::{ActiveTurn, TurnState};
-use crate::views::scale_counters;
 
 const ITEMS: usize = 30_000;
 const WAVES: usize = 200;

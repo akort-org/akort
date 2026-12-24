@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use akort_proto::onboarding::normalize_workspace_key;
 
 use super::model::ImportSourceKind;
+pub(super) use crate::format::canonical_home_dir;
+pub use crate::format::shorten_home_path;
 
 const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_LOCAL_REPOS: usize = 512;
@@ -23,10 +25,6 @@ pub struct DetectedLocalRepo {
     pub canonical_path: String,
     pub display_name: String,
     pub modified_at_ms: Option<i64>,
-}
-
-pub(super) fn canonical_home_dir(home: &Path) -> PathBuf {
-    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
 }
 
 pub(super) fn detect_local_sources_under(home: &Path) -> Vec<DetectedImportSource> {
@@ -198,31 +196,6 @@ pub(super) fn detect_local_git_repos_with_aliases() -> LocalRepoScan {
 
 pub fn detect_local_git_repos() -> Vec<DetectedLocalRepo> {
     detect_local_git_repos_with_aliases().repos
-}
-
-pub fn shorten_home_path(path: &str) -> String {
-    let Some(home) = std::env::var_os("HOME") else {
-        return path.to_owned();
-    };
-    let raw_home = PathBuf::from(&home).to_string_lossy().into_owned();
-    let canon_home = canonical_home_dir(Path::new(&home))
-        .to_string_lossy()
-        .into_owned();
-    for prefix in [canon_home, raw_home] {
-        let trimmed = prefix.trim_end_matches(['/', '\\']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if path == trimmed {
-            return "~".to_owned();
-        }
-        if let Some(rest) = path.strip_prefix(trimmed)
-            && (rest.starts_with('/') || rest.starts_with('\\'))
-        {
-            return format!("~{rest}");
-        }
-    }
-    path.to_owned()
 }
 
 pub(super) fn looks_like_folder_path(raw: &str) -> bool {

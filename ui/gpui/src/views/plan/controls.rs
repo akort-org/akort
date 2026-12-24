@@ -13,7 +13,7 @@ use super::camera::{
 use crate::layout::Rect;
 use crate::perf::Camera;
 use crate::session::DesktopSession;
-use crate::views::shortcuts;
+use crate::shortcuts;
 use crate::{components, theme};
 
 pub(super) fn render_plan_camera_controls(

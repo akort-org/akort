@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use akort_proto::onboarding::{DiscoveredWorkspace, RecencyBucket};
 use gpui::{App, Context, Entity, EntityId, Global};
 
+use crate::scan_slot::ScanSlot;
 use crate::session::DesktopSession;
 use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use crate::v1;
-use crate::views::scan_slot::ScanSlot;
 
 use super::detect::DetectedImportSource;
 use super::model::ImportSourceKind;

@@ -10,8 +10,8 @@ use crate::brand;
 use crate::components::{self, Tone};
 use crate::layout::LayoutRects;
 use crate::session::{DesktopSession, ManagementView, PanelTab};
+use crate::shortcuts::{chord, shift_chord};
 use crate::theme::{self, AgentState, radius};
-use crate::views::shortcuts::{chord, shift_chord};
 use crate::views::sidebar;
 
 use super::folded_rail::render_folded_rail;
@@ -27,7 +27,7 @@ pub(super) fn render_rail(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
-    crate::views::scale_counters::rendered(crate::views::scale_counters::Region::Rail);
+    crate::scale_counters::rendered(crate::scale_counters::Region::Rail);
     if let Some(settings) = &model.settings {
         return render_settings_rail(model, settings, layout, cx);
     }

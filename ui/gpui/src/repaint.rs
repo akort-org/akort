@@ -65,5 +65,5 @@ fn repaint(
 }
 
 #[cfg(test)]
-#[path = "repaint_tests.rs"]
+#[path = "views/repaint_tests.rs"]
 mod tests;

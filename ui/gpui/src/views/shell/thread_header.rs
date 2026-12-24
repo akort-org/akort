@@ -9,8 +9,8 @@ use crate::components::{self, Tone};
 use crate::layout::LayoutRects;
 use crate::project_icon::render_project_icon;
 use crate::session::{DesktopSession, DetailsSubView, PanelTab};
+use crate::shortcuts::{chord, shift_chord};
 use crate::theme::{self, AgentState, radius};
-use crate::views::shortcuts::{chord, shift_chord};
 
 use super::ShellUiState;
 use super::chrome::panel_toggle_shown;

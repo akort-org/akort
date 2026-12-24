@@ -5,7 +5,7 @@ use gpui::{Action, KeyBinding};
 use super::parts::{anchor_target, page_title};
 use super::widgets::{col, row, rows_card, section, title_block};
 use super::*;
-use crate::views::shortcuts::{
+use crate::shortcuts::{
     self, DismissTopLayer, NewThread, OpenRoutePicker, OpenSettings, PopOutActive, QuoteSelection,
     SwitchTab1, SwitchTab6, TogglePalette, TogglePanel, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };

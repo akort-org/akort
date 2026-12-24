@@ -90,9 +90,8 @@ impl Cards {
             return Rc::clone(lines);
         }
         #[cfg(test)]
-        let _reader = crate::views::scale_counters::project_list_read_by(
-            crate::views::scale_counters::Surface::Home,
-        );
+        let _reader =
+            crate::scale_counters::project_list_read_by(crate::scale_counters::Surface::Home);
         let threads = self.project(position).ordered(&self.index, self.order());
         let mut lines: Vec<ThreadLine> = threads
             .into_iter()

@@ -13,8 +13,8 @@ use gpui::{
     Window, WrappedLine, div, fill, font, point, px, relative, size,
 };
 
+use crate::shortcuts::is_primary_mod;
 use crate::theme;
-use crate::views::shortcuts::is_primary_mod;
 
 const MAX_UNDO_STEPS: usize = 64;
 

@@ -11,8 +11,8 @@ use crate::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
 use crate::layout::LayoutRects;
 use crate::project_icon::{project_wants_favicon, render_project_icon};
 use crate::session::{DesktopSession, PanelTab};
+use crate::surface::placed;
 use crate::theme::{self, AgentState, radius};
-use crate::views::placed;
 
 use super::{
     PaletteAction, SCOPE_CHIPS, activate_palette_action, active_scope, cycle_palette_scope,

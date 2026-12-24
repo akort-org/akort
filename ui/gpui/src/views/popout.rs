@@ -776,7 +776,7 @@ mod tests {
 
         use crate::RootView;
         use crate::perf::layout_tree;
-        use crate::views::shortcuts::register_keybindings;
+        use crate::shortcuts::register_keybindings;
         use crate::views::tree::{build_topology, effective_camera, metrics_for_layout};
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));

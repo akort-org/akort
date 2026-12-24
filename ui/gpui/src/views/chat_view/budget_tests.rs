@@ -12,9 +12,9 @@ use super::registry::Surface;
 use super::test_host::{Screen, sized, style};
 use super::test_rows::{TestThread, text};
 use super::view::ChatView;
+use crate::scale_counters;
 use crate::v1::{self, transcript_item::Body};
 use crate::views::coordinator::JumpFilter;
-use crate::views::scale_counters;
 
 const SIZES: [usize; 2] = [1_000, 100_000];
 const SPAWNS: usize = 20;
