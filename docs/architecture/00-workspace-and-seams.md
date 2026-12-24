@@ -40,7 +40,7 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | `ui/kit` | Theme, assets, layout, text input, shortcuts and primitive components. Depends on akort-proto. No session or store. |
 | `ui/session` | `DesktopSession` observes the store and owns drafts, navigation and the window registry. Depends on client/client and ui/kit. |
 | `ui/design`, `ui/settings`, `ui/work`, `ui/plan`, `ui/chat`, `ui/onboarding`, `ui/docs` | One view crate per surface, above client/client, ui/kit and ui/session. Plan and chat also use design, onboarding uses settings, docs uses chat. No other edges between them. |
-| `ui/gpui` | Shell, sidebar, home, overlays and pop-out windows, and the facade that re-exports the crates above. Depends on all of them. `apps/desktop` uses this crate alone. |
+| `ui/gpui` | Shell, sidebar, home, overlays and pop-out windows, and the facade that re-exports the crates above. Depends on all of them. `apps/desktop` uses this crate and client/client. |
 | `apps/desktop` | `akort-desktop` composes the store and GPUI library once. Accept `--backend shadow\|grpc://...`, `--mode guided\|dense`, `--size WxH`, `--view <name>` and `--screenshot <path>`. |
 | `client/mobile-ffi` | UniFFI facade owns a client/store handle, projects bounded records, accepts typed actions and cancels subscriptions on release. No second scheduler or reducer. |
 | `apps/mobile-ios`, `apps/mobile-android` | SwiftUI and Jetpack Compose M3 respectively consume that bridge. Native build roots sit outside Cargo members. |
