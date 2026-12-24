@@ -5,7 +5,6 @@ pub use crate::bound::update_status::{
     settle_desktop_handoff_failed,
 };
 pub use crate::update_check::{run_auto_check_once, spawn_auto_check};
-pub(crate) use akort_daemon_updater::updater::control::*;
 pub use akort_daemon_updater::updater::control::{
     ActivationHook, DEFAULT_BETA_MANIFEST_URL, DEFAULT_DRAIN_GRACE_SECS,
     DEFAULT_STABLE_MANIFEST_URL, DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE,

@@ -4,7 +4,6 @@ pub mod pipelining;
 pub mod verify;
 
 pub use crate::bound::adopt_evidence::collect_adopt_evidence;
-pub(crate) use akort_daemon_plan_engine::plan_engine::*;
 pub use akort_daemon_plan_engine::plan_engine::{
     AdoptEvidence, AdoptRequest, AdoptWorkspaceFenceGuard, Adoption, MAX_ADOPT_DIRTY_PATHS,
     MAX_ADOPT_TREE_ENTRIES, MAX_COMPACT_SELECTION, MAX_GRANT_PATHS, SettleOutcome,

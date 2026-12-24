@@ -2,16 +2,14 @@
 
 pub mod command {
     pub use akort_daemon_runtime::plan_engine::pipelining::command::MarkCodeReadyRequest;
-    #[cfg(test)]
-    pub(crate) use akort_daemon_runtime::plan_engine::pipelining::command::*;
 }
-pub(crate) mod worker;
 
-pub(crate) use akort_daemon_plan_engine::plan_engine::pipelining::*;
 pub use akort_daemon_plan_engine::plan_engine::pipelining::{
     BaselineChange, Basis, BumpObservation, CodeReady, ContractBump, DepUpdate, ExplicitRequest,
     Intent, IntentClaim, MAX_DETAIL_BYTES, MAX_PATHS, Move, NeedsReconcile, PipeliningState, Plan,
     Proof, ReconcileBaseline, ReconcileReason, ReconcileState, SpeculativeDep, UnlockOn, Upstream,
     gate,
 };
-pub use worker::{StopAt, intent_note, recover, run_one, spawn_reconcile_worker};
+pub use akort_daemon_supervisor::plan_engine::pipelining::worker::{
+    StopAt, intent_note, recover, run_one, spawn_reconcile_worker,
+};

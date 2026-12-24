@@ -36,6 +36,7 @@ akort-daemon-mission.workspace = true
 akort-daemon-plan-engine.workspace = true
 akort-daemon-routing.workspace = true
 akort-daemon-runtime.workspace = true
+akort-daemon-supervisor.workspace = true
 akort-daemon-updater.workspace = true
 akort-daemon-workspace.workspace = true
 akort-proto.workspace = true

@@ -1,7 +1,5 @@
 //! Local IPC of the kernel.
 
-#[cfg(any(test, windows))]
-pub(crate) use akort_daemon_kernel::ipc::*;
 #[cfg(windows)]
 pub use akort_daemon_kernel::ipc::{
     AcceptFuture, AcceptStream, NamedPipeIncoming, NamedPipeIo, NamedPipeListener, current_user_sid,

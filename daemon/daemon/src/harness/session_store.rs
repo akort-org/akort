@@ -1,9 +1,6 @@
 //! Session handles of the mission crate, plus the write that needs a daemon.
 
 pub use crate::bound::harness::write;
-#[cfg(test)]
-pub(crate) use crate::session::require;
-pub(crate) use akort_daemon_mission::harness::session_store::*;
 pub use akort_daemon_mission::harness::session_store::{
     Admission, Busy, CheckpointRef, DispatchAuthorization, DispatchBlock, DispatchCheck, Fence,
     HANDOFF_CHECKPOINT_PREFIX, HandleState, HoldReason, INTERRUPTED_EFFECT_OUTCOME, LaunchMarker,

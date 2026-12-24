@@ -1,6 +1,5 @@
 //! SQLite storage of the kernel; the store itself stays crate-internal.
 
-pub(crate) use akort_daemon_kernel::storage::*;
 pub use akort_daemon_kernel::storage::{
     Accepted, CREDENTIAL_SCRUB_PENDING_KEY, CREDENTIAL_VERIFIER_VERSION, CommandEnvelope,
     CommitBatch, DATABASE_FILE, Decision, EventPage, IMPLICIT_MODEL_POLICY_REVISION,

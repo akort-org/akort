@@ -495,7 +495,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     const FAKE_CLAUDE: &str =
-        include_str!("../../tests/provider_adapters_e2e/fixtures/claude/fake-claude.sh");
+        include_str!("../../../daemon/tests/provider_adapters_e2e/fixtures/claude/fake-claude.sh");
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

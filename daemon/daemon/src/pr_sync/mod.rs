@@ -10,7 +10,6 @@ pub use crate::pr_poller::{
     PrSync, forge_credential_status, observe, observe_with_files, provision_forge_tokens, spawn,
     spawn_github,
 };
-pub(crate) use akort_daemon_plan_engine::pr_sync::*;
 pub use akort_daemon_plan_engine::pr_sync::{
     BASE_BACKOFF, ForgeApprovePayload, ForgeChangedFile, ForgeCheck, ForgeClient,
     ForgeCredentialSource, ForgeCredentialStatus, ForgeError, ForgeHunk, ForgeMergeOutcome,

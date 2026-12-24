@@ -1,7 +1,6 @@
 //! Lead rotation of the mission crate, plus the sink that applies it.
 
 pub use crate::rotation_sink::{RotationSink, recover_pending};
-pub(crate) use akort_daemon_mission::mission::rotation::*;
 pub use akort_daemon_mission::mission::rotation::{
     ApplyOutcome, ContextSink, DirectWorkSink, ObserveOutcome, PERSIST_COALESCE_TOKENS,
     ROTATION_ADVISORY_TOKENS, ROTATION_CAP_SMALL_WINDOW_TOKENS, ROTATION_CAP_TOKENS, abandon_in_tx,
