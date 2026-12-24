@@ -1,6 +1,7 @@
+mod ui_sources;
+
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -251,17 +252,6 @@ async fn account_lifecycle_graceful_drain_keeps_active_pins_intact() {
     store.close();
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("read src dir") {
-        let path = entry.expect("dir entry").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
 #[test]
 fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
     let banned = [
@@ -274,17 +264,8 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
         "Launch 4 + ACP",
         "Origin WAL",
     ];
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_dir, &mut files);
-    assert!(
-        files.len() >= 10,
-        "expected to scan all akort-gpui source files, found {}",
-        files.len()
-    );
-
     let mut violations = Vec::new();
-    for path in files {
+    for path in ui_sources::ui_sources() {
         let content = fs::read_to_string(&path).expect("read source file");
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim_start();

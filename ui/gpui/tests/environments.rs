@@ -1,6 +1,7 @@
 //! Machines and paired devices only offer what the host can really do.
 
 mod environments_support;
+mod ui_sources;
 
 use akort_client::shadow::atlas::ENV_STUDIO;
 use akort_client::v1;
@@ -54,28 +55,15 @@ fn no_machine_page_can_move_or_pause_a_thread(cx: &mut TestAppContext) {
 
 #[test]
 fn no_view_reaches_the_unfinished_handoff_command() {
-    let mut dirs = vec![std::path::PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src"
-    ))];
     let mut callers = Vec::new();
     let mut definitions = 0;
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).expect("source dir") {
-            let path = entry.expect("entry").path();
-            if path.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            definitions += text.matches("fn handoff_thread_to_environment(").count();
-            let uses = text.matches("handoff_thread_to_environment").count()
-                + text.matches(".handoff_mission(").count();
-            if uses > 0 && !path.ends_with("src/session.rs") {
-                callers.push(path);
-            }
+    for path in ui_sources::ui_sources() {
+        let text = std::fs::read_to_string(&path).expect("read source file");
+        definitions += text.matches("fn handoff_thread_to_environment(").count();
+        let uses = text.matches("handoff_thread_to_environment").count()
+            + text.matches(".handoff_mission(").count();
+        if uses > 0 && !path.ends_with("src/session.rs") {
+            callers.push(path);
         }
     }
     assert_eq!(definitions, 1, "the scan must see the command it guards");
