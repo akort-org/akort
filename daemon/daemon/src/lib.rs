@@ -7,12 +7,10 @@ pub mod browser;
 mod cliproxy_refresh;
 pub mod daemon;
 pub mod design;
-mod dispatch_gate;
 pub mod docs;
 mod docs_watch;
 #[cfg(test)]
 mod domain_tests;
-mod effects;
 pub mod fixture;
 pub mod handoff;
 pub mod harness;
@@ -24,14 +22,11 @@ pub mod maintenance;
 pub mod mcp;
 pub mod mesh;
 pub mod mission;
-mod model_approval;
 mod observers;
 pub mod plan_engine;
-mod pr_evidence;
 mod pr_links;
 mod pr_poller;
 pub mod pr_sync;
-mod preset_provenance;
 pub mod process;
 mod process_effects;
 pub mod projects;
@@ -40,7 +35,6 @@ mod providers {
 }
 mod release_files;
 pub mod remote;
-mod restart_keys;
 mod retention;
 mod rotation_sink;
 pub mod routing;
@@ -50,15 +44,12 @@ pub mod scheduler;
 pub mod server;
 #[cfg(all(test, target_os = "linux"))]
 mod shim_tests;
-mod spawn_admission;
 pub mod staging;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
-mod turns;
 mod update_check;
 pub mod updater;
-mod usage_record;
 mod watchers;
 
 use std::sync::Arc;
@@ -76,7 +67,11 @@ pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript
 use akort_daemon_kernel::{
     event_scope, fsutil, identity, ledger, outbox, pipelining, session, tokens, usage,
 };
-use akort_daemon_routing::{capacity, families};
+use akort_daemon_mission::{
+    dispatch_gate, effects, model_approval, pr_evidence, preset_provenance, restart_keys,
+    spawn_admission, turns, usage_record,
+};
+use akort_daemon_routing::families;
 pub use akort_proto::v1;
 pub use authz::ActorKind;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};

@@ -12,7 +12,8 @@ use crate::state::DaemonState;
 
 /// Pools a spawn may name via `route_ref`: agents get none when a role/mission chain is configured,
 /// else only their parent's pinned pool; owner/device callers get every pool.
-pub(crate) fn advertised_pools_for_spawn(
+#[doc(hidden)]
+pub fn advertised_pools_for_spawn(
     state: &DaemonState,
     is_agent: bool,
     mission_id: &str,
@@ -43,7 +44,8 @@ pub(crate) fn advertised_pools_for_spawn(
 }
 
 /// Raw-args guard before decode: override keys at any depth and any `route_ref` shape not exactly understood.
-pub(crate) fn admit_spawn_args(
+#[doc(hidden)]
+pub fn admit_spawn_args(
     args: &Map<String, Value>,
     advertised_pools: &BTreeSet<String>,
 ) -> Result<(), Rejection> {
@@ -51,7 +53,8 @@ pub(crate) fn admit_spawn_args(
 }
 
 /// Typed guard after `opt_ref` decodes `route_ref`, so positional and other wire forms are authorized too.
-pub(crate) fn admit_route_ref(
+#[doc(hidden)]
+pub fn admit_route_ref(
     route_ref: Option<&v1::Ref>,
     advertised_pools: &BTreeSet<String>,
 ) -> Result<(), Rejection> {

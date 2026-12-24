@@ -4,11 +4,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_proto::v1::CapabilitySupport;
 use tokio::sync::watch;
 #[cfg(any(unix, windows))]
 use tokio::task::JoinHandle;
 
-use super::CapabilitySupport;
 #[cfg(unix)]
 use super::adapters::claude::EGRESS_SOCKET_FILE;
 use super::pool::{

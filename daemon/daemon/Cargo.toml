@@ -15,7 +15,7 @@ default = []
 dev-insecure-plaintext = []
 mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-lanes/mesh-test-hooks"]
 # Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
-test-support = ["akort-daemon-authz/test-support", "akort-daemon-import/test-support", "akort-daemon-kernel/test-support", "akort-daemon-lanes/test-support", "akort-daemon-routing/test-support", "akort-daemon-updater/test-support", "akort-daemon-workspace/test-support", "akort-provider-claude/test-support", "akort-provider-codex/test-support", "akort-provider-opencode/test-support"]
+test-support = ["akort-daemon-authz/test-support", "akort-daemon-import/test-support", "akort-daemon-kernel/test-support", "akort-daemon-lanes/test-support", "akort-daemon-mission/test-support", "akort-daemon-routing/test-support", "akort-daemon-updater/test-support", "akort-daemon-workspace/test-support", "akort-provider-claude/test-support", "akort-provider-codex/test-support", "akort-provider-opencode/test-support"]
 
 [lib]
 name = "akort_daemon"
@@ -31,6 +31,7 @@ akort-daemon-containment.workspace = true
 akort-daemon-import.workspace = true
 akort-daemon-kernel.workspace = true
 akort-daemon-lanes.workspace = true
+akort-daemon-mission.workspace = true
 akort-daemon-routing.workspace = true
 akort-daemon-updater.workspace = true
 akort-daemon-workspace.workspace = true
@@ -100,6 +101,7 @@ akort-daemon-authz = { workspace = true, features = ["test-support"] }
 akort-daemon-import = { workspace = true, features = ["test-support"] }
 akort-daemon-kernel = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-daemon-lanes = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
+akort-daemon-mission = { workspace = true, features = ["test-support"] }
 akort-daemon-routing = { workspace = true, features = ["test-support"] }
 akort-daemon-updater = { workspace = true, features = ["test-support"] }
 akort-daemon-workspace = { workspace = true, features = ["test-support"] }

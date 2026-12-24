@@ -1,7 +1,8 @@
 use crate::storage::Tx;
 
 /// The ids of a new mission and its root agent.
-pub(crate) fn create_mission_in_tx(
+#[doc(hidden)]
+pub fn create_mission_in_tx(
     tx: &mut Tx<'_>,
     project_id: &str,
     title: &str,

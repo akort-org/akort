@@ -97,7 +97,8 @@ pub(crate) fn apply_fresh_context_in_tx(
     Ok(marker_ref)
 }
 
-pub(crate) fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision {
+#[doc(hidden)]
+pub fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision {
     akort_proto::validate_clear_context_request(request).map_err(|_| invalid())?;
     let (agent, _) = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
@@ -122,7 +123,8 @@ pub(crate) fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> D
     ))
 }
 
-pub(crate) fn send_with_attachments(
+#[doc(hidden)]
+pub fn send_with_attachments(
     tx: &mut Tx,
     request: &v1::SendRequest,
     attachments: Vec<v1::Attachment>,

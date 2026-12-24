@@ -12,7 +12,6 @@ use crate::harness::MCP_SERVER_GENERATION_META_PREFIX;
 use crate::mcp::pool::{
     ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX,
 };
-pub(crate) use crate::preset_provenance::record_builtin_preset_owner_action;
 pub use crate::preset_provenance::{
     AKORT_DESIGN_SERVER_KEY, MCP_BUILTIN_PRESET_META_PREFIX, PRESET_PROVENANCE_OWNER_MANAGED,
     PRESET_PROVENANCE_OWNER_REMOVED,

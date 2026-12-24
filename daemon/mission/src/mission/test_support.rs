@@ -4,13 +4,16 @@ use super::RestartRotation;
 use crate::error::Rejection;
 use crate::storage::{Decision, Tx};
 
-pub(crate) const ENVELOPE_ORIGIN: &str = super::ENVELOPE_ORIGIN;
+#[doc(hidden)]
+pub const ENVELOPE_ORIGIN: &str = super::ENVELOPE_ORIGIN;
 
-pub(crate) fn envelope<T: serde::de::DeserializeOwned>(payload: &[u8], field: &str) -> Option<T> {
+#[doc(hidden)]
+pub fn envelope<T: serde::de::DeserializeOwned>(payload: &[u8], field: &str) -> Option<T> {
     super::envelope(payload, field)
 }
 
-pub(crate) fn restart_in_tx(
+#[doc(hidden)]
+pub fn restart_in_tx(
     tx: &mut Tx,
     agent_id: String,
     policy: v1::ContextPolicy,
@@ -20,7 +23,8 @@ pub(crate) fn restart_in_tx(
     super::restart_in_tx(tx, agent_id, policy, rotation, meta)
 }
 
-pub(crate) fn try_pin_migrated_route(
+#[doc(hidden)]
+pub fn try_pin_migrated_route(
     tx: &mut Tx<'_>,
     agent_id: &str,
     preferred_provider: Option<&str>,
@@ -29,7 +33,8 @@ pub(crate) fn try_pin_migrated_route(
     super::try_pin_migrated_route(tx, agent_id, preferred_provider, preferred_model)
 }
 
-pub(crate) fn bind_evidence(
+#[doc(hidden)]
+pub fn bind_evidence(
     tx: &Tx,
     check: &v1::StageCheck,
     stage: &v1::Stage,

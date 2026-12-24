@@ -9,3 +9,36 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+# Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
+test-support = ["akort-daemon-kernel/test-support"]
+
+[dependencies]
+akort-daemon-authz.workspace = true
+akort-daemon-containment.workspace = true
+akort-daemon-kernel.workspace = true
+akort-daemon-routing.workspace = true
+akort-daemon-workspace.workspace = true
+akort-mesh.workspace = true
+akort-proto.workspace = true
+akort-provider-types.workspace = true
+chrono.workspace = true
+hex.workspace = true
+jiff.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+akort-daemon-kernel = { workspace = true, features = ["test-support"] }

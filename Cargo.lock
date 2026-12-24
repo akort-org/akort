@@ -276,6 +276,7 @@ dependencies = [
  "akort-daemon-import",
  "akort-daemon-kernel",
  "akort-daemon-lanes",
+ "akort-daemon-mission",
  "akort-daemon-routing",
  "akort-daemon-updater",
  "akort-daemon-workspace",
@@ -473,6 +474,31 @@ version = "0.1.0"
 [[package]]
 name = "akort-daemon-mission"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-daemon-routing",
+ "akort-daemon-workspace",
+ "akort-mesh",
+ "akort-proto",
+ "akort-provider-types",
+ "chrono",
+ "hex",
+ "jiff",
+ "parking_lot",
+ "prost",
+ "prost-types",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "akort-daemon-plan-engine"

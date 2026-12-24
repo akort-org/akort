@@ -24,7 +24,8 @@ pub fn usage_event_id(agent_id: &str, session: &SampleSession, call_key: &str) -
 }
 
 /// The `usage_calls` row for `agent_id`'s `sample`: mission, role and parent from `state`, harness, account and model from the producing session.
-pub(crate) fn usage_call_for(
+#[doc(hidden)]
+pub fn usage_call_for(
     state: &crate::DaemonState,
     agent_id: &str,
     sample: &crate::mcp::advisories::UsageSample,

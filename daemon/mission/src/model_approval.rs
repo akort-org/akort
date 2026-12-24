@@ -62,7 +62,8 @@ fn resolve_model_owner_request(
     Ok(())
 }
 
-pub(crate) fn approve_model(
+#[doc(hidden)]
+pub fn approve_model(
     tx: &mut crate::storage::Tx,
     request: &akort_proto::v1::ApproveModelRequest,
 ) -> crate::storage::Decision {
@@ -91,7 +92,8 @@ pub(crate) fn approve_model(
     ))
 }
 
-pub(crate) fn deny_model(
+#[doc(hidden)]
+pub fn deny_model(
     tx: &mut crate::storage::Tx,
     request: &akort_proto::v1::DenyModelRequest,
 ) -> crate::storage::Decision {

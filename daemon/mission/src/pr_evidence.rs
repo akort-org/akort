@@ -9,7 +9,8 @@ use crate::state::DaemonState;
 use crate::storage::Tx;
 
 /// Incoming edges whose prerequisite still exists, with their storage keys; a compacted one owes nothing.
-pub(crate) fn live_incoming<'a>(
+#[doc(hidden)]
+pub fn live_incoming<'a>(
     state: &'a DaemonState,
     node_id: &'a str,
 ) -> impl Iterator<Item = (&'a str, &'a v1::Edge)> {
@@ -24,10 +25,8 @@ pub(crate) fn live_incoming<'a>(
 }
 
 /// Prerequisites behind a `code_ready` edge that have no recorded disposition.
-pub(crate) fn unrecorded<'a>(
-    state: &'a DaemonState,
-    node_id: &'a str,
-) -> impl Iterator<Item = &'a str> {
+#[doc(hidden)]
+pub fn unrecorded<'a>(state: &'a DaemonState, node_id: &'a str) -> impl Iterator<Item = &'a str> {
     let pipelining = &state.internal.pipelining;
     live_incoming(state, node_id)
         .filter(move |(key, edge)| {
@@ -39,26 +38,31 @@ pub(crate) fn unrecorded<'a>(
         .map(|(_, edge)| edge.prerequisite_id.as_str())
 }
 
-pub(super) fn has_deps(state: &DaemonState, node_id: &str) -> bool {
+#[doc(hidden)]
+pub fn has_deps(state: &DaemonState, node_id: &str) -> bool {
     state.internal.pipelining.deps_of(node_id).next().is_some()
 }
 
-pub(crate) fn has_obligations(state: &DaemonState, node_id: &str) -> bool {
+#[doc(hidden)]
+pub fn has_obligations(state: &DaemonState, node_id: &str) -> bool {
     !state.internal.pipelining.is_empty()
         && (has_deps(state, node_id) || unrecorded(state, node_id).next().is_some())
 }
 
 /// Counts an unrecorded obligation too: `mark_done` records it only after admission.
-pub(crate) fn needs_local_tip(state: &DaemonState, node: &v1::PlanNode) -> bool {
+#[doc(hidden)]
+pub fn needs_local_tip(state: &DaemonState, node: &v1::PlanNode) -> bool {
     !requires_pr(node)
         && (state.internal.pipelining.mark(&node.id).is_some() || has_obligations(state, &node.id))
 }
 
 /// The lane has several PRs and no record of which was linked last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PrUnknown;
+#[doc(hidden)]
+pub struct PrUnknown;
 
-pub(crate) fn linked<'a>(
+#[doc(hidden)]
+pub fn linked<'a>(
     state: &'a DaemonState,
     lane_id: &str,
 ) -> impl Iterator<Item = &'a v1::PullRequest> {
@@ -69,7 +73,8 @@ pub(crate) fn linked<'a>(
         .filter(move |pr| pr.lane_id == lane_id)
 }
 
-pub(super) fn current<'a>(
+#[doc(hidden)]
+pub fn current<'a>(
     state: &'a DaemonState,
     lane_id: &str,
 ) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
@@ -98,7 +103,8 @@ pub fn requires_pr(node: &v1::PlanNode) -> bool {
 }
 
 /// The lane's current PR: with speculative obligations the last one linked, else the first by storage key.
-pub(crate) fn current_pr<'a>(
+#[doc(hidden)]
+pub fn current_pr<'a>(
     state: &'a DaemonState,
     lane_id: &str,
 ) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
@@ -109,7 +115,8 @@ pub(crate) fn current_pr<'a>(
 }
 
 /// The linked PR whose head the node's evidence must name; `Ok(None)` for a node judged at its local tip or without a PR.
-pub(crate) fn bound_pr<'a>(
+#[doc(hidden)]
+pub fn bound_pr<'a>(
     state: &'a DaemonState,
     node_id: &str,
 ) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
@@ -123,6 +130,7 @@ pub(crate) fn bound_pr<'a>(
     }
 }
 
-pub(crate) fn current_pr_unknown(tx: &Tx, node_id: &str) -> Rejection {
+#[doc(hidden)]
+pub fn current_pr_unknown(tx: &Tx, node_id: &str) -> Rejection {
     gate_blocked(tx.make_ref(CURRENT_PR_UNKNOWN, node_id, 0), 1)
 }

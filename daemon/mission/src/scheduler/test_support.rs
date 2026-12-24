@@ -5,7 +5,8 @@ use crate::state::{DaemonState, PendingRouteSwitch};
 use crate::storage::Tx;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_manual_route_switch(
+#[doc(hidden)]
+pub fn apply_manual_route_switch(
     tx: &mut Tx,
     agent_id: &str,
     target_route: v1::RouteTarget,
@@ -27,7 +28,8 @@ pub(crate) fn apply_manual_route_switch(
     )
 }
 
-pub(crate) fn pin_initial_route(
+#[doc(hidden)]
+pub fn pin_initial_route(
     tx: &mut Tx,
     agent_id: &str,
     route: &v1::RouteTarget,
@@ -35,7 +37,8 @@ pub(crate) fn pin_initial_route(
     super::pin_initial_route(tx, agent_id, route)
 }
 
-pub(crate) fn release_pin(
+#[doc(hidden)]
+pub fn release_pin(
     tx: &mut Tx,
     agent_id: &str,
     kind: RouteEventKind,
@@ -44,11 +47,13 @@ pub(crate) fn release_pin(
     super::release_pin(tx, agent_id, kind, reason)
 }
 
-pub(crate) fn mission_active_agent_count(state: &DaemonState, mission_id: &str) -> u64 {
+#[doc(hidden)]
+pub fn mission_active_agent_count(state: &DaemonState, mission_id: &str) -> u64 {
     super::mission_active_agent_count(state, mission_id)
 }
 
-pub(crate) fn parked_route_for_approval(
+#[doc(hidden)]
+pub fn parked_route_for_approval(
     tx: &Tx,
     agent_id: &str,
     approval_id: &str,

@@ -14,7 +14,8 @@ pub struct OutageClose<'a> {
 }
 
 /// Writes attempt-keyed usage rows, deduped by `event_id`; never touches the watermark.
-pub(crate) fn record_usage_in_tx(
+#[doc(hidden)]
+pub fn record_usage_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     usage: &[UsageSample],
@@ -32,7 +33,8 @@ pub(crate) fn record_usage_in_tx(
 }
 
 /// Clears `agent_id`'s active attempt when `owns` claims it, returning it; a newer attempt is never touched.
-pub(crate) fn clear_attempt_in_tx(
+#[doc(hidden)]
+pub fn clear_attempt_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     owns: impl FnOnce(&ActiveAttempt) -> bool,
@@ -45,7 +47,8 @@ pub(crate) fn clear_attempt_in_tx(
 }
 
 /// Stamps a runtime's acceptance on the reservation it answers; any other attempt, or none, is left as is.
-pub(crate) fn accept_attempt_in_tx(tx: &mut Tx, agent_id: &str, accepted: &ActiveAttempt) {
+#[doc(hidden)]
+pub fn accept_attempt_in_tx(tx: &mut Tx, agent_id: &str, accepted: &ActiveAttempt) {
     let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
         return;
     };

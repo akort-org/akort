@@ -31,7 +31,8 @@ fn is_archived(
 }
 
 /// Settles by effect key and original node ID before any live-node validation.
-pub(crate) fn settle_effect(
+#[doc(hidden)]
+pub fn settle_effect(
     tx: &mut Tx,
     effect_key: &str,
     observation_id: &str,
