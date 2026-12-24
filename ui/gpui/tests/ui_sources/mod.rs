@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 
 /// Folders of `ui/` whose crate holds more than its `lib.rs`; each crate cut from this one adds its own.
-const CRATES_WITH_CODE: [&str; 6] = ["design", "gpui", "kit", "session", "settings", "work"];
+const CRATES_WITH_CODE: [&str; 7] = [
+    "design", "gpui", "kit", "plan", "session", "settings", "work",
+];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read source dir") {

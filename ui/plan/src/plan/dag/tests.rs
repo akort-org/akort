@@ -1,0 +1,91 @@
+//! Edge routing stays clear of cards.
+
+use std::collections::BTreeMap;
+
+use akort_client::shadow::atlas::{
+    ENV_LOCAL, NODE_FALLBACK_MARKER, NODE_LOCATION_STREAM, NODE_MAP_VIEW, NODE_MOBILE_BUNDLE,
+    NODE_POSITION_EVENT, NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY,
+};
+
+use crate::plan::camera::plan_fit_camera;
+use crate::plan::dag::layout_plan_dag_from_snapshot;
+use crate::plan::test_support::assert_dag_edges_clear_intervening_cards;
+use crate::v1;
+use akort_ui_kit::perf::{CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN};
+
+#[test]
+fn dag_edges_never_pass_behind_intervening_cards() {
+    // Verify both the real 6-edge Atlas graph and a skip-layer graph spanning col 0 -> col 2.
+    let mut nodes = BTreeMap::new();
+    for (id, title) in [
+        (NODE_POSITION_EVENT, "Position event"),
+        (NODE_REFRESH_INTERVAL, "Refresh interval"),
+        (NODE_MAP_VIEW, "Map view"),
+        (NODE_LOCATION_STREAM, "Location stream"),
+        (NODE_FALLBACK_MARKER, "Fallback marker"),
+        (NODE_MOBILE_BUNDLE, "Mobile bundle"),
+        (NODE_ROUTE_REPLAY, "Route replay"),
+    ] {
+        nodes.insert(
+            id.to_owned(),
+            v1::PlanNode {
+                id: id.to_owned(),
+                title: Some(title.to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    let mut edges = BTreeMap::new();
+    for (idx, (from, to)) in [
+        (NODE_POSITION_EVENT, NODE_MAP_VIEW),
+        (NODE_POSITION_EVENT, NODE_LOCATION_STREAM),
+        (NODE_REFRESH_INTERVAL, NODE_LOCATION_STREAM),
+        (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER),
+        (NODE_MAP_VIEW, NODE_ROUTE_REPLAY),
+        (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE),
+        (NODE_REFRESH_INTERVAL, NODE_FALLBACK_MARKER),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let eid = format!("edge-{idx:02}");
+        edges.insert(
+            eid.clone(),
+            v1::Edge {
+                r#ref: Some(v1::Ref {
+                    kind: "edge".to_owned(),
+                    id: eid,
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                prerequisite_id: from.to_owned(),
+                dependent_id: to.to_owned(),
+                required_output: String::new(),
+            },
+        );
+    }
+
+    let dag = layout_plan_dag_from_snapshot(&nodes, &edges);
+    assert_eq!(dag.nodes.len(), 7);
+    assert_eq!(dag.edges.len(), 7);
+    assert_dag_edges_clear_intervening_cards(&dag);
+
+    // Spreading rows into a tall viewport keeps every routed edge clear and the world tight.
+    let mut tall = dag.clone();
+    tall.spread_rows(784.0, 760.0);
+    assert!(tall.world.h > dag.world.h && tall.world.w == dag.world.w);
+    assert_dag_edges_clear_intervening_cards(&tall);
+    for node in &tall.nodes {
+        assert!(node.rect.y >= tall.world.y - 0.5);
+        assert!(node.rect.bottom() <= tall.world.bottom() + 0.5);
+    }
+
+    // Fitting the world rect cleanly handles narrow viewports without 820px horizontal clipping.
+    let narrow_cam = plan_fit_camera(dag.world, 520.0, 420.0);
+    assert!(narrow_cam.zoom >= CAMERA_ZOOM_MIN && narrow_cam.zoom <= CAMERA_ZOOM_MAX);
+    for card in &dag.nodes {
+        let (sx, sy) = narrow_cam.world_to_screen((card.rect.x, card.rect.y));
+        assert!(sx >= 0.0 && sx + card.rect.w * narrow_cam.zoom <= 520.5);
+        assert!(sy >= 0.0 && sy + card.rect.h * narrow_cam.zoom <= 420.5);
+    }
+}
