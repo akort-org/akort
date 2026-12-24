@@ -92,4 +92,13 @@ The shared [fixture and parity test](03-client-sdk-and-shadow-seam.md) must incl
 | 3. Relaunch the same binary with `--backend grpc://127.0.0.1:50051` | Only the constructor changes. No state migration, edit, rebuild or silent switch on failure. |
 | 4. Run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-client --test seam_parity` | Same reducer, real loopback tonic server, equivalent observations and receipts. Restore `--backend shadow` to reverse. |
 
+Most integration tests of a package share a few programs, because each program is linked on its own. A program is a folder `tests/<suite>/` whose `main.rs` names each file as a module; a file that `main.rs` does not name never runs. Run one file with `cargo test -p <package> --test <suite> <file>::`. A test that needs a process of its own stays a file directly in `tests/`.
+
+| Package | Suites | Programs of their own |
+| --- | --- | --- |
+| `akort-gpui` | `settings`, `chat`, `shell`, `work` | `design_token_parity` |
+| `akort-client` | `state`, `threads` | `seam_parity`, `request_residency` |
+| `akort-proto` | `contracts` | |
+| `akort-mobile-ffi` | `ffi` | |
+
 Review the wire and store signatures together before implementation. Check generated descriptors first, then independently exercise daemon durability, store replay, transport mapping and Shadow behavior before joining at parity. Reject any UI-only gate, provider enum, unbounded collection, duplicate effect or client-specific policy.

@@ -144,15 +144,15 @@ Consume the generated `ResumeAllResponse { recovery_id, outcomes: [RecoveryLeadO
 
 ## Verification after review
 
-First freeze `DesktopSession`, `PanelRoute`, geometry and semantic tokens against [00](00-workspace-and-seams.md). Then work independently by file ownership above. These are future checks. Use `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-gpui --test <target>` for each named integration target.
+First freeze `DesktopSession`, `PanelRoute`, geometry and semantic tokens against [00](00-workspace-and-seams.md). Then work independently by file ownership above. These are future checks. Use `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-gpui --test <suite> <file>::` for each named integration target, such as `--test shell layout::`.
 
 | Target | Required evidence |
 | --- | --- |
-| `tests/layout.rs` | Assert rectangles at 1279, 1280, 1440, 1680, 2400, 2560 and portrait, tab and density reversals, overlay CTA count, focus and zero extra columns. |
-| `tests/tree.rs` | At 0.44, 0.45, 0.74, 0.75 and 1.0 verify LOD, clipping, crossing edges, deck, zoom anchor, zero hover reflow and keyboard parity. Count ≤256 buckets, zero camera-only cache rebuilds and exactly one viewport rectangle per camera update. Check state and fold invalidation. |
+| `tests/shell/layout.rs` | Assert rectangles at 1279, 1280, 1440, 1680, 2400, 2560 and portrait, tab and density reversals, overlay CTA count, focus and zero extra columns. |
+| `tests/work/tree.rs` | At 0.44, 0.45, 0.74, 0.75 and 1.0 verify LOD, clipping, crossing edges, deck, zoom anchor, zero hover reflow and keyboard parity. Count ≤256 buckets, zero camera-only cache rebuilds and exactly one viewport rectangle per camera update. Check state and fold invalidation. |
 | `tests/windows.rs` | Race repeated opens, failed creation, monitor removal, editor takeover and close. Assert one handle and draft per target and one subscription per distinct interest. Delay a pop-out snapshot while main-window deltas advance. Reopen and inject stale-generation frames. Verify isolated cursors, restored canvas and no cancel. |
 | `tests/paging.rs` | Exercise 10,000+ turns, 400 harnesses, jumps, duplicates and stale pages. Resident rows plateau. Focus and scroll stay stable as data arrives. |
-| `tests/actions.rs` | Check stale steer, held queue, one receipt, manual pauses, all three failback modes, triage gate, one wake across recovery and reconnection without focus theft. Verify mixed recovery outcomes across pages, zero-count `RecoveryBatch` arriving before a delayed attempt page with positive `remaining_unresolved` (banner stays cleared), lost response versus explicit retry keys, graceful drain and cancellation before force migration. |
+| `tests/shell/actions.rs` | Check stale steer, held queue, one receipt, manual pauses, all three failback modes, triage gate, one wake across recovery and reconnection without focus theft. Verify mixed recovery outcomes across pages, zero-count `RecoveryBatch` arriving before a delayed attempt page with positive `remaining_unresolved` (banner stays cleared), lost response versus explicit retry keys, graceful drain and cancellation before force migration. |
 
 **120fps budget.** Run `RUSTUP_TOOLCHAIN=1.100.1 cargo bench -p akort-gpui --bench tree` from `benches/tree.rs`. Include the main canvas and minimap in both tiers. Use deep and broad trees, 712px and 1490px panels and all three LODs. After warmup sample 1,000 frames per case. Record CPU, build, visible primitives, bucket and rebuild counts, p95 and p99.
 
