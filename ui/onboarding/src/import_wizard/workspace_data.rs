@@ -1,0 +1,393 @@
+use std::collections::HashMap;
+
+use akort_proto::onboarding::{
+    DiscoveredWorkspace, RecencyBucket, WorkspaceCandidate, WorkspaceSourceKind,
+    merge_and_deduplicate_workspaces, normalize_workspace_key,
+};
+use gpui::{App, Context};
+
+use crate::v1;
+use akort_ui_session::session::{DesktopSession, OnboardingBatchPhase};
+
+use super::detect::{DetectedLocalRepo, looks_like_folder_path};
+use super::items::{
+    ImportItemGroup, classify_import_item_group, item_id, parse_skipped_cap_summary,
+};
+use super::model::{ImportSourceKind, expand_leading_tilde};
+use super::scan::{cached_local_git_repos, cached_root_aliases, first_scan_pending};
+use super::state::{ensure_session_selection, ui_state};
+
+#[derive(Debug, Clone)]
+pub struct WorkspacePickerOptions {
+    pub show_primary_action: bool,
+    pub max_grid_height_px: f32,
+    pub compact: bool,
+}
+
+impl Default for WorkspacePickerOptions {
+    fn default() -> Self {
+        Self {
+            show_primary_action: false,
+            max_grid_height_px: 340.0,
+            compact: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspacePickerSummary {
+    pub total_discovered: usize,
+    pub selected_count: usize,
+    pub selected_threads: u32,
+    pub active_count: usize,
+    pub older_count: usize,
+    pub stale_count: usize,
+    pub keep_older_history_background: bool,
+    pub import_in_progress: bool,
+    /// Local repos are not known yet, so the counts are incomplete.
+    pub scanning: bool,
+}
+
+fn source_kind_to_workspace_source(kind: ImportSourceKind) -> WorkspaceSourceKind {
+    match kind {
+        ImportSourceKind::T3Code => WorkspaceSourceKind::T3Code,
+        ImportSourceKind::ClaudeCode => WorkspaceSourceKind::ClaudeCode,
+        ImportSourceKind::Codex => WorkspaceSourceKind::Codex,
+        ImportSourceKind::Repo | ImportSourceKind::Session => WorkspaceSourceKind::LocalRepo,
+    }
+}
+
+fn item_updated_at_ms(item: &v1::ImportItem) -> Option<i64> {
+    let ts = item.updated_at.as_ref()?;
+    Some(
+        ts.seconds
+            .saturating_mul(1000)
+            .saturating_add(i64::from(ts.nanos / 1_000_000)),
+    )
+}
+
+pub(super) fn canonical_source_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_leading_tilde(trimmed).ok()?;
+    normalize_workspace_key(&expanded)
+}
+
+pub(super) fn is_active_import_status(status: Option<i32>) -> bool {
+    matches!(
+        status.and_then(|raw| v1::ImportStatus::try_from(raw).ok()),
+        Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged | v1::ImportStatus::Committed)
+    )
+}
+
+pub(super) fn manifest_covers_local_source(
+    manifest: &v1::ImportManifest,
+    items: &[&v1::ImportItem],
+) -> bool {
+    match manifest
+        .status
+        .and_then(|raw| v1::ImportStatus::try_from(raw).ok())
+    {
+        Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged) => true,
+        Some(v1::ImportStatus::Committed) => !items.iter().any(|item| {
+            item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                && parse_skipped_cap_summary(&item.source_path).is_none()
+        }),
+        _ => false,
+    }
+}
+
+fn extract_item_workspace_path(
+    manifest: &v1::ImportManifest,
+    item: &v1::ImportItem,
+    source_kind: ImportSourceKind,
+) -> Option<String> {
+    let raw = item
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (classify_import_item_group(item) == ImportItemGroup::Projects)
+                .then(|| item.detail.as_deref().map(str::trim))
+                .flatten()
+                .filter(|s| looks_like_folder_path(s))
+        })
+        .or_else(|| {
+            (source_kind == ImportSourceKind::Repo)
+                .then(|| manifest.source_ref.as_ref().map(|r| r.id.trim()))
+                .flatten()
+                .filter(|s| !s.is_empty())
+        })?;
+    canonical_source_path(raw)
+}
+
+pub(super) fn reference_now_ms(session: &DesktopSession) -> i64 {
+    if session.is_shadow() {
+        // Shadow fixtures anchor recency to `atlas::epoch_time()`, not wall-clock time.
+        let mut max_ms = akort_client::shadow::atlas::epoch_time().timestamp_millis();
+        for item in session.snapshot.import_items.values() {
+            if let Some(ms) = item_updated_at_ms(item) {
+                max_ms = max_ms.max(ms);
+            }
+        }
+        max_ms
+    } else {
+        chrono::Utc::now().timestamp_millis()
+    }
+}
+
+pub(super) fn apply_root_aliases(path: &str, aliases: &[(String, String)]) -> String {
+    for (alias, primary) in aliases {
+        let alias = alias.trim_end_matches('/');
+        let primary = primary.trim_end_matches('/');
+        if alias.is_empty() || alias == primary {
+            continue;
+        }
+        if path == alias {
+            return primary.to_owned();
+        }
+        if let Some(rest) = path.strip_prefix(alias)
+            && rest.starts_with('/')
+        {
+            return format!("{primary}{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+#[cfg(test)]
+pub(super) fn discover_workspaces_from_parts<'a>(
+    manifests: &[&'a v1::ImportManifest],
+    items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
+    local_repos: &[DetectedLocalRepo],
+    manual_folders: &[String],
+    now_ms: i64,
+) -> Vec<DiscoveredWorkspace> {
+    discover_workspaces_from_parts_with_aliases(
+        manifests,
+        items_for,
+        local_repos,
+        manual_folders,
+        &[],
+        now_ms,
+    )
+}
+
+pub(super) fn discover_workspaces_from_parts_with_aliases<'a>(
+    manifests: &[&'a v1::ImportManifest],
+    items_for: impl Fn(&str) -> Vec<&'a v1::ImportItem>,
+    local_repos: &[DetectedLocalRepo],
+    manual_folders: &[String],
+    root_aliases: &[(String, String)],
+    now_ms: i64,
+) -> Vec<DiscoveredWorkspace> {
+    let mut candidates = Vec::new();
+    for manifest in manifests {
+        if !is_active_import_status(manifest.status) {
+            continue;
+        }
+        let Some(manifest_id) = manifest.r#ref.as_ref().map(|r| r.id.as_str()) else {
+            continue;
+        };
+        let source_kind = manifest
+            .source_ref
+            .as_ref()
+            .and_then(|r| ImportSourceKind::from_ref_kind(&r.kind))
+            .unwrap_or(ImportSourceKind::Repo);
+        let ws_source = source_kind_to_workspace_source(source_kind);
+        let items = items_for(manifest_id);
+
+        // Join legacy thread rows lacking `workspace_root` onto their manifest project's root.
+        let mut project_roots: HashMap<&str, String> = HashMap::new();
+        for item in &items {
+            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                || parse_skipped_cap_summary(&item.source_path).is_some()
+                || classify_import_item_group(item) != ImportItemGroup::Projects
+            {
+                continue;
+            }
+            if let Some(project_key) = item
+                .project_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(root) = extract_item_workspace_path(manifest, item, source_kind)
+            {
+                project_roots.entry(project_key).or_insert(root);
+            }
+        }
+
+        for item in items {
+            if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+                || parse_skipped_cap_summary(&item.source_path).is_some()
+            {
+                continue;
+            }
+            let group = classify_import_item_group(item);
+            let canonical_path =
+                extract_item_workspace_path(manifest, item, source_kind).or_else(|| {
+                    (group == ImportItemGroup::Threads)
+                        .then(|| {
+                            item.project_key
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(|pk| project_roots.get(pk).cloned())
+                        })
+                        .flatten()
+                });
+            let Some(canonical_path) = canonical_path else {
+                continue;
+            };
+            let canonical_path = apply_root_aliases(&canonical_path, root_aliases);
+            let display_name = if group == ImportItemGroup::Projects {
+                item.title.clone().or_else(|| item.project_key.clone())
+            } else {
+                item.project_key.clone()
+            };
+            let id = item_id(item);
+            candidates.push(WorkspaceCandidate {
+                canonical_path,
+                display_name,
+                source: ws_source,
+                thread_count: u32::from(group == ImportItemGroup::Threads),
+                latest_activity_ms: item_updated_at_ms(item),
+                archived: false,
+                manifest_id: Some(manifest_id.to_owned()),
+                item_ids: (!id.is_empty())
+                    .then(|| id.to_owned())
+                    .into_iter()
+                    .collect(),
+            });
+        }
+    }
+    for repo in local_repos {
+        candidates.push(WorkspaceCandidate {
+            canonical_path: apply_root_aliases(&repo.canonical_path, root_aliases),
+            display_name: Some(repo.display_name.clone()),
+            source: WorkspaceSourceKind::LocalRepo,
+            thread_count: 0,
+            latest_activity_ms: repo.modified_at_ms,
+            archived: false,
+            manifest_id: None,
+            item_ids: Vec::new(),
+        });
+    }
+    for folder in manual_folders {
+        candidates.push(WorkspaceCandidate {
+            canonical_path: apply_root_aliases(folder, root_aliases),
+            display_name: None,
+            source: WorkspaceSourceKind::LocalRepo,
+            thread_count: 0,
+            latest_activity_ms: Some(now_ms),
+            archived: false,
+            manifest_id: None,
+            item_ids: Vec::new(),
+        });
+    }
+    merge_and_deduplicate_workspaces(candidates, now_ms)
+}
+
+pub fn discover_workspaces_from_session(
+    session: &DesktopSession,
+    cx: &mut App,
+) -> Vec<DiscoveredWorkspace> {
+    let manifests = session.import_manifests();
+    let (local_repos, root_aliases) = if session.is_shadow() {
+        (Vec::new(), Vec::new())
+    } else {
+        (cached_local_git_repos(cx), cached_root_aliases(cx))
+    };
+    let manual_folders = ui_state(cx).manual_folders.clone();
+    let now_ms = reference_now_ms(session);
+    discover_workspaces_from_parts_with_aliases(
+        &manifests,
+        |id| session.import_items(id),
+        &local_repos,
+        &manual_folders,
+        &root_aliases,
+        now_ms,
+    )
+}
+
+pub(super) fn summarize_workspaces(
+    session: &DesktopSession,
+    workspaces: &[DiscoveredWorkspace],
+    cx: &mut App,
+) -> WorkspacePickerSummary {
+    let scanning = first_scan_pending(session, cx);
+    let st = ui_state(cx);
+    let mut summary = WorkspacePickerSummary {
+        total_discovered: workspaces.len(),
+        keep_older_history_background: st.keep_older_history_background,
+        import_in_progress: session.onboarding_workspaces_batch.phase
+            == OnboardingBatchPhase::Running,
+        scanning,
+        ..WorkspacePickerSummary::default()
+    };
+    for ws in workspaces {
+        match ws.bucket {
+            RecencyBucket::Active14d => summary.active_count += 1,
+            RecencyBucket::Older15To90d => summary.older_count += 1,
+            RecencyBucket::ArchivedStale => summary.stale_count += 1,
+        }
+        if st.selected_paths.contains(&ws.canonical_path) {
+            summary.selected_count += 1;
+            summary.selected_threads = summary.selected_threads.saturating_add(ws.thread_count);
+        }
+    }
+    summary
+}
+
+pub fn workspace_picker_summary(session: &DesktopSession, cx: &mut App) -> WorkspacePickerSummary {
+    let workspaces = discover_workspaces_from_session(session, cx);
+    ensure_session_selection(session, &workspaces, cx);
+    summarize_workspaces(session, &workspaces, cx)
+}
+
+pub fn add_manual_folder_path(
+    session: &mut DesktopSession,
+    raw: &str,
+    cx: &mut Context<DesktopSession>,
+) -> bool {
+    try_add_folder_path(session, raw, cx)
+}
+
+pub(super) fn try_add_folder_path(
+    session: &mut DesktopSession,
+    raw: &str,
+    cx: &mut Context<DesktopSession>,
+) -> bool {
+    let trimmed = raw.trim();
+    if !looks_like_folder_path(trimmed) {
+        return false;
+    }
+    let expanded = match expand_leading_tilde(trimmed) {
+        Ok(p) => p,
+        Err(msg) => {
+            session.last_error = Some(msg);
+            cx.notify();
+            return false;
+        }
+    };
+    let Some(canonical) = normalize_workspace_key(&expanded) else {
+        session.last_error =
+            Some("Enter a valid absolute folder path without `.` or `..` segments.".to_owned());
+        cx.notify();
+        return false;
+    };
+    let canonical = apply_root_aliases(&canonical, &cached_root_aliases(cx));
+    let st = ui_state(cx);
+    if !st.manual_folders.contains(&canonical) {
+        st.manual_folders.push(canonical.clone());
+    }
+    st.selected_paths.insert(canonical);
+    st.selection_initialized = true;
+    st.user_edited_selection = true;
+    st.active_bucket = RecencyBucket::Active14d;
+    session.last_error = None;
+    true
+}

@@ -395,7 +395,7 @@ fn copy_has_no_banned_terms() {
         .join(" ")
         .to_ascii_lowercase();
     assert!(!"mission|shift+enter|snooze|settled|unsettle|barrier armed|hand-up|launch 4 + acp|origin wal".split('|').any(|t| copy.contains(t)));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views/onboarding");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../onboarding/src/onboarding");
     let files = [root.clone(), root.join("accounts")]
         .into_iter()
         .flat_map(|dir| fs::read_dir(dir).unwrap())

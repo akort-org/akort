@@ -27,6 +27,7 @@ akort-proto.workspace = true
 akort-ui-chat.workspace = true
 akort-ui-design.workspace = true
 akort-ui-kit.workspace = true
+akort-ui-onboarding.workspace = true
 akort-ui-plan.workspace = true
 akort-ui-session.workspace = true
 akort-ui-settings.workspace = true

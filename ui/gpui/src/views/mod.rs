@@ -2,8 +2,6 @@
 
 pub mod docs;
 pub mod home;
-pub mod import_wizard;
-pub mod onboarding;
 pub mod overlays;
 pub mod popout;
 pub mod shell;
@@ -14,6 +12,7 @@ pub use crate::{repaint, shortcuts};
 pub(crate) use akort_ui_chat::chat_view;
 pub use akort_ui_chat::{agent_chat, coordinator};
 pub use akort_ui_design::design_inspector;
+pub use akort_ui_onboarding::{import_wizard, onboarding};
 pub use akort_ui_plan::{details, plan};
 pub use akort_ui_settings::{environments, project_settings, routing, settings};
 pub use akort_ui_work::{grid, needs_you, prs, schedules, tree};
