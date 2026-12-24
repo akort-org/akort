@@ -2,7 +2,7 @@
 
 **Review target.** In Atlas → Live courier tracking, Coordinator delegates a three-lane Wave 04 across Claude, Codex and Local /v1 (`Qwen4-35B-A3B`) while `PR watch` runs silently on a 30-minute cron. Desktop connects over an authenticated owner socket, every worker connects to one `akortd` MCP gateway with only its role's tool slice and cannot bypass role scope over local gRPC, and Claude hibernates cleanly through a fenced quiescence boundary when host RAM crosses 75% without dropping a committed tool result. A reviewer submits two typed follow-ups that block `MarkDone` and `LandLane` until triaged, and `PlanVerifyLane` streams a 16 MiB diff via `git diff -U0 --no-textconv` in `O(1)` Rust parser memory without truncating or flagging untouched legacy lines.
 
-This specifies model-facing tooling, shared service-layer authorization, harness process residency, orchestration gates and evaluation contracts inside `daemon/daemon` (extending [01](01-proto-contracts.md) and [02](02-backend-daemon.md)). Every MCP tool calls the exact authenticated `AkortDaemon` read and `Command` service layer used by tonic handlers. Zero MCP-only policy, shadow state tables or UI-only gates.
+This specifies model-facing tooling, shared service-layer authorization, harness process residency, orchestration gates and evaluation contracts inside the `daemon/` crates (extending [01](01-proto-contracts.md) and [02](02-backend-daemon.md)). Every MCP tool calls the exact authenticated `AkortDaemon` read and `Command` service layer used by tonic handlers. Zero MCP-only policy, shadow state tables or UI-only gates.
 
 ## Shared service-layer authorization and local transport security
 
@@ -87,20 +87,20 @@ Narrow workers never receive coordinator, plan-mutation, landing or watcher-term
 
 ### Shared Streamable-HTTP / Unix-socket MCP gateway inside `akortd`
 
-One Rust gateway inside `daemon/daemon/src/mcp/` replaces the `N agents × M stdio Node` process explosion while enforcing strict transport and credential isolation:
+One Rust gateway inside `daemon/mcp/src/mcp/` replaces the `N agents × M stdio Node` process explosion while enforcing strict transport and credential isolation:
 
-| Module under `daemon/daemon/src/mcp/` | Responsibility |
+| Module under `daemon/mcp/src/mcp/` | Responsibility |
 | --- | --- |
 | `gateway.rs` | Serves MCP Streamable-HTTP (`POST/GET /mcp`, MCP `2025-11-25` transport spec) on one Unix domain socket (`$STATE_DIR/mcp.sock`, mode `0600`) and an optional loopback HTTP listener (`127.0.0.1:<ephemeral>`). Validates HTTP `Origin` strictly on every HTTP request (rejecting non-loopback or unexpected origins with `403`), binds every `Mcp-Session-Id` SSE stream exclusively to the authenticated agent token that created it, and rejects cross-session reuse. |
 | `auth.rs` | Issues and validates per-agent bearer tokens bound to `(environment_id, mission_id, agent_id, role_key, owner_epoch, pin_generation)` using constant-time HMAC-SHA256 verification against `agent_tokens`. Rejects revoked, stopped-epoch or cross-environment calls before dispatch. |
-| `tools.rs` | Projects the role-filtered `tools/list` schema and invokes the exact authenticated `AkortDaemon::submit` / `AkortDaemon::read` layer with a deterministic UUIDv7 `client_request_id` recorded per `(turn_id, call_id)`. |
+| `tools/` | Projects the role-filtered `tools/list` schema and invokes the exact authenticated `AkortDaemon::submit` / `AkortDaemon::read` layer with a deterministic UUIDv7 `client_request_id` recorded per `(turn_id, call_id)`. |
 | `pool.rs` | Supervises external MCP servers registered via `RoutingService.SetMcpServer` (`stdio` and remote `streamable-http`). Keys pooled workers by **`(server_key, credential_scope_digest, workspace_scope)`** — sharing one process across agents **only** when credential scope and workspace/project boundary match (never sharing a worker across distinct principals, OAuth/API credentials or isolated projects). Namespaces tools as `ext__<server_key>__<tool>`, enforces per-role allowlists and `RuntimeMode` tool-approval gates (`APPROVAL_KIND_TOOL`), and records outcomes in `tool_results` + `effect_ledger`. |
 
 Oversized tool responses (> 32 KiB) spill to immutable `Artifact` storage and return a bounded preview plus `Ref` (`ListChunks`). `SetMcpServer(DISABLE | REMOVE)` drains in-flight calls and terminates pooled stdio processes strictly via verified `OwnedProcess.start_identity` (`process.rs`).
 
 ## Multiplexed harness pool and fenced LRU RAM-watermark hibernation
 
-Extend `daemon/daemon/src/harness.rs` (which declares the 9th capability key `low_memory` in `CAPABILITY_KEYS`) with `harness/pool.rs` and `harness/hibernation.rs`:
+Extend `providers/types/src/descriptor.rs` (which declares the 9th capability key `low_memory` in `CAPABILITY_KEYS`) with `providers/core/src/pool.rs` and `daemon/supervisor/src/harness/hibernation.rs`:
 
 | Runtime class | Adapters (`adapter_key`) | `low_memory` capability | Process model and resident footprint |
 | --- | --- | --- | --- |
@@ -144,7 +144,7 @@ One canonical store owns every agent in the mission: `entities` rows with `kind 
 
 ### Typed `review_submit` and airtight triage gate
 
-Close every live bypass in `daemon/daemon/src/plan_engine.rs` (`review_submit`, `triage_finding`, `update_finding`, `untriaged`, `lane_blockers`):
+Close every live bypass in `daemon/plan-engine/src/plan_engine/review_gates.rs` (`review_submit`, `triage_finding`, `update_finding`, `untriaged`, `lane_blockers`):
 
 1. **Full reviewer binding, cross-family enforcement & per-node review-round cap (reusing the SAME warm reviewer):** `ReviewSubmit` authorizes the caller as an active `reviewer` or `spec_reviewer` (or Owner) and binds `(reviewer_agent_id, review_slot_id)` to `(lane_id, structural_revision, review_generation, head_sha)`. `request_review` / `request_spec_review` hard-enforces **`reviewer.model_family != author.model_family`** (`family_of(harness, model)`, a static model-first table, not a proto field) — if all cross-family models are on cooldown, pause in `WaitingOnCrossFamilyQuota` or escalate to parent rather than silently falling through to the author's family. **Drop the old 3-use per-reviewer-thread cap:** keep reusing the **same warm reviewer** on a lane/plan so it only reads the delta diff (`~59%` token savings). Instead, track **`PlanNode.review_rounds`** on the node itself (default budget **`2` rounds**: 1 full + 1 re-check; round `3+` requires an open `production` P0/P1 finding plus explicit Lead/Coordinator override — spawning a fresh reviewer **never** resets `node.review_rounds`). Reject mismatched reviewer identity, stale `structural_revision`/`review_generation`, stale `head_sha`, prose-only follow-ups, or `VERDICT_APPROVE` with nonempty `blocking_findings`.
 2. **Proportional blocking by `code_kind` & preserve submitted lane obligation (`source_lane_id`):** Persist `source_lane_id`, `affected_node_id`, and **`code_kind` (`production | test_harness | tooling | local_cache_sidecar`)** on every `Finding` row. Only `production` P0/P1 findings or genuine silent false-pass bugs in `test_harness` may block `MarkDone`/`LandLane`; adversarial self-tampering scenarios or synthetic edge cases on local harnesses/sidecars/tooling log as non-blocking follow-ups and allow `APPROVE`. Even when a follow-up targets another node (`affected_node_id != source_lane_id`), the submitted lane retains its untriaged obligation until explicitly triaged.
@@ -162,7 +162,7 @@ Close every live bypass in `daemon/daemon/src/plan_engine.rs` (`review_submit`, 
 
 Separate **`PlanNode.evidence_revision`** (bumped **only** on code `head_sha` change, `GrantFiles` scope change, or verification policy/command change) from `PlanNode.revision` (which `ReviewSubmit` bumps at `plan_engine.rs:344`), so normal review submission never invalidates an existing verification attestation. `PlanService.PlanVerifyLane(meta, baseline_ref, head_sha)` mints a unique UUIDv7 `attempt_id`, binds the immutable attestation tuple **`(attempt_id, repo_id, base_sha, head_sha, evidence_revision, scope_grant_version, policy_hash, commands_hash, owner_epoch, claim_generation)`**, and enqueues outbox intent `verify:<attempt_id>` (never `verify:<lane_id>:<head_sha>` as in live `plan_engine.rs:263`, so same-SHA retries execute cleanly). Settlement is strictly by that UUIDv7 `attempt_id`. The repository is never caller-supplied: it resolves through `NodeMeta.mission_id → Mission.project_id → project_repo_bindings`, which only the Owner sets via `DocsService.SetProjectRepo`.
 
-The verification worker (`daemon/daemon/src/plan_engine/verify.rs`) runs outside the SQLite writer:
+The verification worker (`daemon/supervisor/src/plan_engine/verify/worker.rs`) runs outside the SQLite writer:
 
 1. **Clean-tree, literal-pathspec & `--raw -z` mode/scope verification:**
    - Check out a **detached snapshot worktree** at exact `head_sha` (`git worktree add --detach`, removed on drop) and require `rev-parse HEAD == head_sha` and an empty `git status --porcelain=v2 -z --untracked-files=all` before and after evaluation; a dirty or moved snapshot fails the attempt.
@@ -260,7 +260,7 @@ House model-facing verification under `evals/` (`evals/cases/*.json` + `daemon/e
 - **H6.** Harness launch admission calls `process::admission_fenced(state, holder_id)` and refuses to relaunch/reuse a session process ref while the holder's lease is `REVOKING`.
 - **H7.** cgroup v2 group quiescence (delivered behind `--cgroup-delegated`): the harness launches each covered lease holder in its own cgroup v2 scope; revocation = `cgroup.kill` + wait `populated=0`, then automatic release. Without the flag, every lease stays Owner-confirmed.
 - **H8.** Live eval `ModelDriver`: a scriptable per-model prompt→MCP-call loop in the harness, so `cargo run -p akort-evals --bin live` can run the 8 behavioral cases for real (the stub exits 3 until then).
-- **Surfaces touched:** Daemon (`mcp/`, `harness/{pool,hibernation}.rs`, `plan_engine/{verify,scope}.rs`, `docs/`), Desktop/Mobile capability & **Docs** views (reconciling 9th `low_memory` capability in [04](04-frontend-gpui.md), [05](05-mobile-apps.md), [06](06-landing-site.md)), Details/Plan views (`HandoffNotice.artifact_ref`, `DIFF_UNAVAILABLE`, stage checks/waivers, Lead rotation divider, `Stale` doc pills), and i18n reason codes.
+- **Surfaces touched:** Daemon (`mcp/`, `providers/core/src/pool.rs`, `harness/hibernation.rs`, `plan_engine/{verify/,scope.rs}`, `docs/`), Desktop/Mobile capability & **Docs** views (reconciling 9th `low_memory` capability in [04](04-frontend-gpui.md), [05](05-mobile-apps.md), [06](06-landing-site.md)), Details/Plan views (`HandoffNotice.artifact_ref`, `DIFF_UNAVAILABLE`, stage checks/waivers, Lead rotation divider, `Stale` doc pills), and i18n reason codes.
 
 **Acceptance gates** — extend existing proof seams (`daemon/daemon/tests/plan_gates.rs:55`, `wal_recovery.rs:134`, `grpc_smoke.rs:1095`) and run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>`:
 

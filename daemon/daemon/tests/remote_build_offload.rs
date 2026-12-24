@@ -6,9 +6,11 @@
 //! `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='systemd-run --user --scope --quiet -p Delegate=yes
 //! -p MemoryMax=4G -p MemorySwapMax=0 -p OOMPolicy=continue --' RUSTUP_TOOLCHAIN=1.100.1 timeout 600
 //! cargo test -p akort-daemon --features mesh-test-hooks --test remote_build_offload -- --test-threads=1`
-//! and the same runner with `--lib -- --test-threads=1 --include-ignored mesh::lane_process mesh::git
+//! and the same runner with `-p akort-daemon-lanes -p akort-daemon-runtime -p akort-daemon-plan-engine
+//! --features mesh-test-hooks --lib -- --test-threads=1 --include-ignored mesh::lane_process mesh::git
 //! mesh::worktree_pool mesh::quarantine mesh::bundle mesh::dispatch mesh::promotion mesh::peer_lane
-//! mesh::remote_command mesh::policy` (scoped: other tracks' ignored tests need hardware such as a keyring).
+//! mesh::remote_command mesh::policy adopt_evidence_tests`
+//! (scoped: other tracks' ignored tests need hardware such as a keyring).
 //!
 //! §(d) `remote_build_offload` bullets proven here:
 //! - Lease + fence tuple + exec with captured output: `a_dropped_ack_retry_never_reexecs_and_output_is_logged`.

@@ -1,4 +1,4 @@
-//! Desktop side of `akortd`'s desktop-only update handoff (`daemon/daemon/src/updater/control.rs`):
+//! Desktop side of `akortd`'s desktop-only update handoff (`daemon/updater/src/updater/control.rs`):
 //! claim the verified record, swap the UI binary with zero daemon disruption, then report consumed or failed.
 
 pub mod extract;

@@ -12,7 +12,27 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | --- | --- |
 | `proto/akort/v1/` | `common.proto` plus `mission.proto`, `tree.proto`, `plan.proto`, `pr.proto`, `routing.proto`, `environment.proto`, `search.proto`, `events.proto`. One package, `akort.v1`. |
 | `core/proto` | `build.rs` compiles the nine inputs into OUT_DIR. `src/lib.rs` exports `v1`, descriptors, checked ID/time conversions and generated tonic stubs. No persistence, policy, hand-maintained DTOs or UI. |
-| `daemon/daemon` | `src/lib.rs` wires `storage`, `harness`, `scheduler`, `plan_engine`, `process`, `remote` and thin tonic handlers. `src/bin/akortd.rs` owns boot and shutdown. Depends on akort-proto only among workspace crates at runtime. |
+| `daemon/kernel` | SQLite store, writer and `migrations/`, projected state, local IPC, clock, transcripts and telemetry rows, and the mesh connection registry. Depends on akort-proto. |
+| `daemon/containment` | Worker sandbox, egress proxy, process identity, leases and cgroup scopes. Depends on akort-proto and daemon/kernel. |
+| `daemon/authz` | Service-layer authorization, read scopes, agent tokens and the MCP server config types. Depends on akort-proto and daemon/kernel. |
+| `daemon/updater` | Signed update manifest, staging, activation and rollback. Depends on akort-proto and daemon/kernel. |
+| `daemon/routing` | Account pool, model governance and credential import. Depends on akort-proto and daemon/{kernel,containment,authz}. |
+| `daemon/lanes` | Lane processes, contained git, bundles, quarantine, worktree pool and the credential vault. Depends on akort-proto, akort-mesh and daemon/{kernel,containment}. |
+| `providers/types` | Plain adapter data: descriptors, launch specs and launch environment. Depends on akort-proto and daemon/{kernel,containment,authz}. |
+| `providers/core` | `akort-providers`: the `RuntimeAdapter` trait, session pool, shared host and shim launch. Depends on providers/types, akort-proto, akort-shim and daemon/{kernel,containment,authz}. |
+| `providers/claude` | Claude Code adapter. Depends on providers/core, akort-shim and daemon/{kernel,containment,authz,routing}. |
+| `providers/codex` | Codex adapter. Depends on providers/core and daemon/{kernel,containment,authz,routing}. |
+| `providers/antigravity`, `providers/local-v1` | Antigravity ACP and Local /v1 adapters. Each depends on providers/core and daemon/{kernel,containment}. |
+| `providers/opencode` | OpenCode adapter. Depends on providers/core and daemon/{kernel,containment,authz}. |
+| `daemon/workspace` | Projects, project docs index, artifacts and the design engine. Depends on akort-proto, providers/types and daemon/{kernel,containment,authz}. |
+| `daemon/import` | Import of existing repos and sessions. Depends on akort-proto and daemon/{kernel,authz,workspace}. |
+| `daemon/mission` | Mission, scheduler, handoff, session-handle and scheduled-task decisions. Depends on akort-proto, akort-mesh, providers/types and daemon/{kernel,containment,authz,routing,workspace}. |
+| `daemon/plan-engine` | Plan gates, scope, commit DAG, lane verification and PR sync decisions. Depends on akort-proto and daemon/{kernel,containment,authz,routing,lanes,workspace,mission}. |
+| `daemon/runtime` | `AkortDaemon`, its command table and reads, the tonic server, event streams, the mesh host and the Atlas fixture. Depends on akort-proto, akort-mesh and every daemon crate above. |
+| `daemon/mcp` | MCP gateway, tool catalog, preamble and external server pool. Depends on akort-proto, providers/types and daemon/{kernel,containment,authz,workspace,mission,plan-engine,runtime}. |
+| `daemon/supervisor` | Adapter registry, dispatch runner, hibernation, outage recovery and the background workers. Depends on akort-proto, all `providers/` crates and every daemon crate above except daemon/lanes and daemon/import. |
+| `daemon/daemon` | Facade: `src/lib.rs` re-exports the public API of the crates above item by item. `src/bin/akortd.rs` owns boot and shutdown. Holds the integration tests. Depends on akort-proto, akort-mesh, akort-shim, providers/core and every daemon crate above. Adapter logs use the targets `akort_provider*`, so `RUST_LOG=akort_daemon=debug,akort_provider=debug` covers the daemon and its adapters. |
+| `daemon/evals` | Model-facing evals. Depends on daemon/daemon alone. |
 | `client/core` | The `AkortClient` trait, `Command`, the `AkortStore` reducer, sync, outbox, device identity and pure pairing. Depends on akort-proto and akort-mesh. No transport. |
 | `client/shadow` | `ShadowBackend`, the deterministic in-memory backend and its Atlas fixture. Depends on client/core, akort-proto and akort-mesh. |
 | `client/grpc` | `GrpcTransport`, mesh and relay dialing, `connect` and `BackendMode`. Depends on client/core, client/shadow, akort-proto and akort-mesh. |

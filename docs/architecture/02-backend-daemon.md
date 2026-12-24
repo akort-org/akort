@@ -4,16 +4,16 @@
 
 ## Composition and ownership
 
-`daemon/daemon/src/bin/akortd.rs` opens an explicit state directory, checks migrations and machine identity, recovers durable work, then announces readiness. Bind loopback by default. `src/lib.rs` takes an already bound listener for tests and a shutdown signal. Register the generated tonic servers for MissionService, TreeService, PlanService, PrService, RoutingService, EnvironmentService, SearchService and bidirectional EventStreamService.SyncEvents from [akort.v1](01-proto-contracts.md). Every handler authenticates the actor, scopes the target to its Environment and invokes the same service used by agents and Root watchers. No bypass for local UI, shortcuts or scheduled work.
+`daemon/daemon/src/bin/akortd.rs` opens an explicit state directory, checks migrations and machine identity, recovers durable work, then announces readiness. Bind loopback by default. `daemon/runtime/src/server.rs` takes an already bound listener for tests and a shutdown signal. Register the generated tonic servers for MissionService, TreeService, PlanService, PrService, RoutingService, EnvironmentService, SearchService and bidirectional EventStreamService.SyncEvents from [akort.v1](01-proto-contracts.md). Every handler authenticates the actor, scopes the target to its Environment and invokes the same service used by agents and Root watchers. No bypass for local UI, shortcuts or scheduled work.
 
-| Module under `src/` | Boundary |
+| Module under `daemon/` | Boundary |
 | --- | --- |
-| `storage/mod.rs` | SQLite writer actor, short read transactions, ordered event replay, snapshot windows, receipts, checkpoints, inbox and outbox. |
-| `harness/mod.rs` | Registry keyed by open strings, adapter discovery, explicit effective capabilities, error classification and provider session I/O. |
-| `scheduler/mod.rs` | Pure decisions about stages, queues, waits, recovery, route selection and slot reservations. `scheduler/supervisor.rs` owns clocks, network notifications and lightweight probes. |
-| `plan_engine/mod.rs` | Structural review, ownership, DAG edits, verification evidence, triage, compaction and landing decisions. Forge operations run through an effect adapter. |
-| `process/mod.rs` | Captured process identity, liveness, resource leases, checkpoints, owned worktree and container operations. |
-| `remote/mod.rs` | Paired devices, machine identity, peer receipts, branch dispatch, owner fencing and transfer. |
+| `kernel/src/storage.rs` | SQLite writer actor, short read transactions, ordered event replay, snapshot windows, receipts, checkpoints, inbox and outbox. |
+| `supervisor/src/harness/`, `mission/src/harness/` | Registry keyed by open strings, adapter discovery, explicit effective capabilities, error classification and provider session I/O. The adapters live in `providers/`. |
+| `mission/src/scheduler.rs` | Pure decisions about stages, queues, waits, recovery, route selection and slot reservations. `supervisor/src/harness/outage.rs` owns clocks, network notifications and lightweight probes. |
+| `plan-engine/src/plan_engine.rs` | Structural review, ownership, DAG edits, verification evidence, triage, compaction and landing decisions. Forge operations run through an effect adapter. |
+| `containment/src/process.rs` | Captured process identity, liveness, resource leases, checkpoints, owned worktree and container operations. |
+| `mission/src/remote.rs`, `runtime/src/mesh/` | Paired devices, machine identity, peer receipts, branch dispatch, owner fencing and transfer. |
 
 **Rust boundary signatures.** `Io<'a, T>` denotes `Pin<Box<dyn Future<Output = T> + Send + 'a>>`. All adapter traits are `Send + Sync`. Inputs are owned. Return values cross tasks without holding borrowed locks. Internal types below encapsulate validated generated values and host-only handles.
 
@@ -27,7 +27,7 @@
 
 ## SQLite durability contract
 
-Create append-only migration `daemon/daemon/migrations/0001_initial.sql` and record its version and checksum. Ship later changes as new numbered migrations following the unified workspace sequence: `0001`–`0004` (shipped baseline), `0005_mcp_gateway_and_handoff.sql` ([07](07-agent-tooling-and-mcp.md)), `0006_mesh_dispatch_and_creds.sql` ([08](08-coordination-server-and-mesh.md)) and `0007_usage_and_roi_telemetry.sql` (reserved for empirical ROI telemetry). Never rewrite a shipped migration. Use WAL, synchronous FULL and foreign keys on each applicable connection. Keep one bounded writer mailbox and dedicated blocking writer thread per state database. Run independent read transactions off the Tokio executor. WAL is SQLite's physical journal. The following logical records survive SQLite checkpointing.
+Create append-only migration `daemon/kernel/migrations/0001_initial.sql` and record its version and checksum. Ship later changes as new numbered migrations following the unified workspace sequence: `0001`–`0004` (shipped baseline), `0005_mcp_gateway_and_handoff.sql` ([07](07-agent-tooling-and-mcp.md)), `0006_mesh_dispatch_and_creds.sql` ([08](08-coordination-server-and-mesh.md)) and `0007_usage_and_roi_telemetry.sql` (reserved for empirical ROI telemetry). Never rewrite a shipped migration. Use WAL, synchronous FULL and foreign keys on each applicable connection. Keep one bounded writer mailbox and dedicated blocking writer thread per state database. Run independent read transactions off the Tokio executor. WAL is SQLite's physical journal. The following logical records survive SQLite checkpointing.
 
 | Records | Key and invariant |
 | --- | --- |

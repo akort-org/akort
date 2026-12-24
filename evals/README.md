@@ -4,7 +4,7 @@ Evals check the model-facing surface of `akortd`: the MCP tool catalog, the role
 
 ## Structural suite (deterministic, runs in CI)
 
-No network and no models. It drives the real `akort-daemon` catalog and preamble code.
+No network and no models. It drives the real catalog and preamble code of `daemon/mcp` through the `akort-daemon` facade.
 
 ```sh
 RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-evals

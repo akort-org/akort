@@ -8,7 +8,7 @@ Website: [akort.dev](https://akort.dev)
 
 ## Core Architecture
 
-- **Sovereign Rust Daemon (`daemon/daemon`)**: Single-writer SQLite WAL event store, durable receipts, outbox reconciliation, streaming `PlanVerifyLane`, airtight cross-family review & triage gates, and an authenticated owner Unix socket (`$STATE_DIR/akortd.sock`).
+- **Sovereign Rust Daemon (`daemon/`)**: Single-writer SQLite WAL event store, durable receipts, outbox reconciliation, streaming `PlanVerifyLane`, airtight cross-family review & triage gates, and an authenticated owner Unix socket (`$STATE_DIR/akortd.sock`).
 - **Role-Scoped Typed MCP Gateway (`akort.*`)**: 11 built-in roles (`root`, `sub_coordinator`, `lead`, `implementer`, `high_reasoning_implementer`, `fanout`, `researcher`, `reviewer`, `spec_reviewer`, `tester`, `watcher`) served over one shared Streamable-HTTP / UDS gateway (`$STATE_DIR/mcp.sock`) with deterministic `next_step` guidance, dual-cursor delta preambles, and zero force-fed documentation bloat.
 - **OS Process & Network Containment**: Local workers run inside Linux `bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-net` + seccomp-bpf + IP-pinned outbound `egress.sock` proxy (blocking host loopback, link-local, DNS rebinding, and host abstract Unix sockets).
 - **Multiplexed Harness Pool & Fenced Hibernation**: Unified `RuntimeAdapter` trait across Claude Code CLI, Codex (`codex app-server`), OpenCode (`opencode serve`), Antigravity (`agy acp`), and in-process `Local /v1` OpenAI-compatible SSE endpoints, with fenced 75% → 65% RAM-watermark LRU hibernation and attempt-bound crash recovery.
@@ -24,7 +24,12 @@ Website: [akort.dev](https://akort.dev)
 | --- | --- |
 | `proto/akort/v1/` | Canonical Protobuf wire contracts (`Mission`, `Tree`, `Plan`, `Pr`, `Routing`, `Environment`, `Search`, `EventStream`, `PeerMesh`, `Docs`) |
 | `core/proto` | Generated Rust protobuf types and contract smoke tests |
-| `daemon/daemon` | `akortd` daemon, SQLite migrations (`0001`–`0008`), MCP gateway, containment, harness pool, verification engine, docs index |
+| `daemon/daemon` | `akortd` binary and the facade over the other `daemon/` and `providers/` crates, plus the daemon integration tests |
+| `daemon/kernel` / `daemon/containment` / `daemon/authz` | SQLite store and migrations, state and IPC / worker sandbox, processes and leases / service-layer authorization |
+| `daemon/{routing,workspace,lanes,import,updater}` | Accounts and model policy, projects and docs index, git lanes and quarantine, session import, signed updates |
+| `daemon/{mission,plan-engine,runtime,mcp,supervisor}` | Mission rules, plan gates and lane verification, the running daemon with gRPC and mesh, the MCP gateway, session supervision |
+| `providers/{types,core}` | Shared adapter data / the `RuntimeAdapter` trait and session pool |
+| `providers/{claude,codex,antigravity,opencode,local-v1}` | One adapter crate per provider |
 | `client/client` | Client SDK facade over the three crates below, plus the backend parity tests |
 | `client/core` | `AkortClient` trait, `AkortStore`, reconnect/rebase logic, device identity and pairing |
 | `client/shadow` | `ShadowBackend`, the deterministic in-memory backend |
