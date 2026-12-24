@@ -1,15 +1,16 @@
 use crate::plan_engine::pipelining::UnlockOn;
-use std::path::PathBuf;
-
 use akort_proto::v1::IssueCode;
 
 use super::*;
 
-#[path = "gate_tip_tests.rs"]
 mod tip;
+use crate::error::Rejection;
+use crate::plan_engine::pipelining::command::TipAdmission;
+use crate::plan_engine::pipelining::test_support::completion_head;
 use crate::plan_engine::review_gates::{
-    CURRENT_PR_UNKNOWN, land_lane, mark_done, mark_done_admitted, mark_done_blockers,
+    CURRENT_PR_UNKNOWN, land_lane, lane_pr, mark_done, mark_done_admitted, mark_done_blockers,
 };
+use crate::plan_engine::test_support::link_pr;
 
 #[tokio::test]
 async fn node_without_deps_or_mark_is_untouched_by_speculation_elsewhere() {
@@ -67,7 +68,7 @@ fn link(tx: &mut Tx, number: u64) -> String {
         repo_id: "repo".to_owned(),
         number,
     };
-    crate::plan_engine::link_pr(tx, &request).expect("linked");
+    link_pr(tx, &request).expect("linked");
     format!("pr-repo-{number}")
 }
 
@@ -102,7 +103,7 @@ async fn an_unknown_current_pr_refuses_every_judgement_until_a_relink() {
         };
         let evidence = tx.make_ref("attestations", "attempt", 0);
         let stage_check =
-            |tx: &Tx| crate::mission::control::bind_evidence(tx, &check, &stage, &evidence);
+            |tx: &Tx| crate::mission::test_support::bind_evidence(tx, &check, &stage, &evidence);
         stage_check(tx).expect("248 binds the evidence");
 
         tx.internal().lane_pr_order.clear();
@@ -167,21 +168,6 @@ async fn an_older_merged_pr_never_judges_the_lane_again() {
     }
 }
 
-fn repo() -> RepoBinding {
-    RepoBinding {
-        project_id: "project".to_owned(),
-        repo_root: PathBuf::from("/repo"),
-    }
-}
-
-fn admitted(tip: &str) -> TipAdmission {
-    TipAdmission::Tip {
-        repo: repo(),
-        locator: Locator::Branch("lane".to_owned()),
-        tip: tip.to_owned(),
-    }
-}
-
 /// `link_pr` leaves the head empty until the forge sync first observes the PR.
 #[tokio::test]
 async fn a_pr_not_observed_yet_has_no_head_to_judge_or_finish_on() {
@@ -210,65 +196,6 @@ async fn a_pr_not_observed_yet_has_no_head_to_judge_or_finish_on() {
         assert!(tx.rows::<v1::LandingStage>().is_empty() && !is_done(tx, LANE));
     })
     .await;
-}
-
-/// A read that failed after it was given `repo` and `locator`.
-fn failed_read(repo: Option<RepoBinding>, locator: Option<Locator>) -> TipAdmission {
-    TipAdmission::Unresolved {
-        repo,
-        locator,
-        needs: needs(),
-    }
-}
-
-#[test]
-fn admitted_tip_binds_only_where_the_lane_lives_and_at_the_evidence() {
-    let (current, locator) = (repo(), Locator::Branch("lane".to_owned()));
-    let (tip, evidence) = (admitted(&head()), head());
-    let bind = |tip, repo, locator, head| bind_tip(tip, repo, locator, head);
-    assert_eq!(
-        bind(&tip, Some(&current), Some(&locator), Some(&evidence)),
-        Ok(evidence.as_str())
-    );
-    assert_eq!(
-        bind(
-            &TipAdmission::NotNeeded,
-            Some(&current),
-            Some(&locator),
-            Some(&evidence)
-        ),
-        Err(Unbound::Stale)
-    );
-    let rebound = [
-        RepoBinding {
-            repo_root: PathBuf::from("/clone"),
-            ..repo()
-        },
-        RepoBinding {
-            project_id: "elsewhere".to_owned(),
-            ..repo()
-        },
-    ];
-    for repo in rebound.iter().map(Some).chain([None]) {
-        assert_eq!(
-            bind(&tip, repo, Some(&locator), Some(&evidence)),
-            Err(Unbound::Stale)
-        );
-    }
-    let moved = Locator::Worktree(PathBuf::from("/lane"));
-    for locator in [Some(&moved), None] {
-        assert_eq!(
-            bind(&tip, Some(&current), locator, Some(&evidence)),
-            Err(Unbound::Stale)
-        );
-    }
-    let later = admitted(&other());
-    for (tip, head) in [(&later, Some(evidence.as_str())), (&tip, None)] {
-        assert_eq!(
-            bind(tip, Some(&current), Some(&locator), head),
-            Err(Unbound::Blocked(LOCAL_TIP_MOVED))
-        );
-    }
 }
 
 fn meta(node_id: &str) -> Option<v1::CommandMeta> {

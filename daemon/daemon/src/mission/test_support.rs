@@ -1,6 +1,7 @@
 use akort_proto::v1;
 
 use super::RestartRotation;
+use crate::error::Rejection;
 use crate::storage::{Decision, Tx};
 
 pub(crate) const ENVELOPE_ORIGIN: &str = super::ENVELOPE_ORIGIN;
@@ -26,4 +27,13 @@ pub(crate) fn try_pin_migrated_route(
     preferred_model: Option<&str>,
 ) -> bool {
     super::try_pin_migrated_route(tx, agent_id, preferred_provider, preferred_model)
+}
+
+pub(crate) fn bind_evidence(
+    tx: &Tx,
+    check: &v1::StageCheck,
+    stage: &v1::Stage,
+    evidence: &v1::Ref,
+) -> Result<(), Rejection> {
+    super::control::bind_evidence(tx, check, stage, evidence)
 }

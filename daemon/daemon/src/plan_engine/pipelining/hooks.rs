@@ -266,6 +266,5 @@ pub(crate) fn drop_stale_evidence(
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "hooks_tests.rs"]
-mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;

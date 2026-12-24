@@ -28,6 +28,8 @@ pub(crate) mod pr_order;
 pub mod review_gates;
 pub mod scope;
 pub mod shape;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 pub mod verify;
 
 pub use crate::bound::adopt_evidence::collect_adopt_evidence;

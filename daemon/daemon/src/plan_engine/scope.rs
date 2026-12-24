@@ -489,9 +489,9 @@ fn live_plan_adoption(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::at;
     use crate::state::{Attestation, DiffCounts, NodeMeta};
     use crate::storage::run_detached;
+    use crate::test_support::at;
 
     const ENV: &str = "env-test";
 

@@ -1,27 +1,30 @@
 use crate::plan_engine::pipelining::UnlockOn;
 use std::collections::BTreeMap;
 
-use akort_proto::v1::{MergeQueueState, PlanNodeKind, Verdict};
+use akort_proto::v1::{self, MergeQueueState, PlanNodeKind, Verdict};
 
-use super::super::store::{open_move, put_edge_policy, put_mark, put_upstream};
-use super::super::{CodeReady, Move, NeedsReconcile, Plan, Proof, ReconcileReason, Upstream};
-use super::*;
 use crate::AkortDaemon;
 use crate::daemon::DaemonConfig;
-use crate::plan_engine::review_gates::lane_blockers;
+use crate::plan_engine::pipelining::gate::test_support::*;
+use crate::plan_engine::pipelining::gate::*;
+use crate::plan_engine::pipelining::store::{open_move, put_mark, put_upstream};
+use crate::plan_engine::pipelining::test_support::put_edge_policy;
+use crate::plan_engine::pipelining::{
+    CodeReady, ContractBump, Move, Plan, Proof, ReconcileState, SpeculativeDep, Upstream,
+};
+use crate::plan_engine::review_gates::{
+    REVIEW_MISSING_OR_STALE, VERIFICATION_MISSING, lane_blockers,
+};
+use crate::plan_engine::test_support::contract_id;
 use crate::state::{Attestation, NodeMeta};
+use crate::storage::Tx;
 
-#[path = "gate_completion_tests.rs"]
 mod completion;
 
 const MISSION: &str = "m";
 const LANE: &str = "n";
 const UPSTREAM: &str = "p";
 const REVISION: u64 = 3;
-
-fn sha(digit: char) -> String {
-    digit.to_string().repeat(40)
-}
 
 /// C1, F1 and H of the landable lane, and a commit nothing covers.
 fn c1() -> String {
@@ -30,13 +33,6 @@ fn c1() -> String {
 fn f1() -> String {
     sha('f')
 }
-fn head() -> String {
-    sha('2')
-}
-fn other() -> String {
-    sha('9')
-}
-
 /// Runs `body` in one host transaction of a fresh daemon.
 async fn in_tx<R: Send + 'static>(body: impl FnOnce(&mut Tx) -> R + Send + 'static) -> R {
     in_txs(|_| {}, body).await
@@ -193,16 +189,6 @@ fn edit_dep(tx: &mut Tx, edit: impl FnOnce(&mut SpeculativeDep)) {
     let mut dep = settled_dep();
     edit(&mut dep);
     put_upstream(tx, LANE, UPSTREAM, Upstream::Speculative(dep)).expect("upstream");
-}
-
-fn needs() -> NeedsReconcile {
-    NeedsReconcile {
-        reason: ReconcileReason::Conflict,
-        detail: "both edited".to_owned(),
-        paths: Vec::new(),
-        paths_total: 0,
-        bumped_contracts: Vec::new(),
-    }
 }
 
 /// Lane `n` with one settled dep on the done `p`: everything the gate asks for holds. Rebuilds the same state each call.

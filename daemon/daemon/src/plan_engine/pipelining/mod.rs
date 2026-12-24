@@ -12,6 +12,8 @@ pub(crate) mod launch;
 mod locate;
 mod reconcile;
 pub(crate) mod store;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 mod tip;
 pub(crate) mod view;
 mod wake;

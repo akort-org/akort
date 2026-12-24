@@ -3,6 +3,7 @@
 use rusqlite::params;
 
 use super::*;
+use crate::plan_engine::verify;
 use crate::state::ReviewBinding;
 
 /// Widens N's scope as the lock handoff does, then carries; returns whether the attestation is current.
@@ -33,7 +34,7 @@ async fn a_handoff_carries_only_a_current_passing_attestation_of_a_lane_with_dep
             tx.put(node);
             let stale = hand_off(tx)?;
             attest(tx, '2', Some(true));
-            store::remove_nodes(tx, &[P.to_owned()].into())?;
+            remove_nodes(tx, &[P.to_owned()].into())?;
             Ok([current, failing, stale, hand_off(tx)?])
         })
         .await;

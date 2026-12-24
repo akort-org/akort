@@ -1,12 +1,24 @@
+mod adoption;
+mod compaction;
+
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::*;
+use akort_proto::v1;
+
 use crate::daemon::{Actor, DaemonConfig};
+use crate::error::Rejection;
 use crate::fixture::ids as seeded;
-use crate::plan_engine::pipelining::CodeReady;
+use crate::plan_engine::pipelining::launch::*;
+use crate::plan_engine::pipelining::test_support::{edge_unlocked, put_edge_policy};
+use crate::plan_engine::pipelining::{
+    CodeReady, ReconcileState, SpeculativeDep, UnlockOn, Upstream, store,
+};
+use crate::plan_engine::test_support::{contract_id, lock_key, release_files};
 use crate::plan_engine::{self, AdoptEvidence, AdoptRequest, node_launchable};
-use crate::state::{Attestation, NodeMeta};
+use crate::state::{Attestation, NodeMeta, ref_id};
+use crate::storage::Tx;
 
 const REPO: &str = "atlas-app";
 const API: &str = "contract:api@>=1";
@@ -67,7 +79,7 @@ fn pair(tx: &mut Tx, policy: UnlockOn, output: &str) -> Result<v1::Edge, Rejecti
     add_node(tx, "p");
     add_node(tx, "n");
     let edge = plan_engine::add_edge(tx, "p", "n", output)?;
-    store::put_edge_policy(tx, &ref_id(&edge.r#ref), policy)?;
+    put_edge_policy(tx, &ref_id(&edge.r#ref), policy)?;
     Ok(edge)
 }
 
@@ -355,7 +367,7 @@ async fn attestation_is_current_after(
             .entry("n".into())
             .or_default()
             .planned_owned_files = vec!["src/held.rs".into()];
-        let key = plan_engine::lock_key(REPO, "src/held.rs");
+        let key = lock_key(REPO, "src/held.rs");
         tx.put(v1::FileLock {
             r#ref: Some(tx.make_ref("file_locks", &key, 1)),
             repo_id: REPO.into(),
@@ -395,8 +407,8 @@ fn hand_off(tx: &mut Tx) -> Result<(), Rejection> {
         grant_ref: Some(tx.make_ref("grants", "held", 1)),
         ..Default::default()
     };
-    plan_engine::release_files(tx, &request)?;
-    let lock = tx.get::<v1::FileLock>(&plan_engine::lock_key(REPO, "src/held.rs"));
+    release_files(tx, &request)?;
+    let lock = tx.get::<v1::FileLock>(&lock_key(REPO, "src/held.rs"));
     assert_eq!(lock.expect("lock").holder_lane_id, "n");
     Ok(())
 }
@@ -423,8 +435,3 @@ async fn stale_evidence_and_explicit_grants_are_not_carried() {
     };
     assert!(!attestation_is_current_after(false, grant).await);
 }
-
-#[path = "adoption_tests.rs"]
-mod adoption;
-#[path = "compaction_tests.rs"]
-mod compaction;

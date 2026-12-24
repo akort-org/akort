@@ -11,6 +11,8 @@ mod ipc;
 mod mcp_catalog;
 mod mesh_interlock;
 mod mission;
+mod pipelining;
+mod plan_engine;
 mod projects;
 mod rotation;
 #[cfg(unix)]

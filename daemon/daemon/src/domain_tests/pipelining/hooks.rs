@@ -1,3 +1,6 @@
+mod baseline;
+mod evidence;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,11 +8,23 @@ use std::sync::Arc;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
-use super::super::command::TipAdmission;
-use super::super::{BumpObservation, CodeReady, ContractBump, Proof, RepoBinding, locate};
-use super::*;
 use crate::AkortDaemon;
 use crate::daemon::DaemonConfig;
+use crate::error::Rejection;
+use crate::plan_engine::pipelining::command::TipAdmission;
+use crate::plan_engine::pipelining::hooks::*;
+use crate::plan_engine::pipelining::test_support::{
+    attestation, carry_attestation, locator, on_attested, on_contract_published, on_done,
+    remove_nodes, scope_stamp,
+};
+use crate::plan_engine::pipelining::{
+    BumpObservation, CodeReady, ContractBump, ExplicitRequest, Intent, Proof, ReconcileState,
+    RepoBinding, SpeculativeDep, Upstream, store,
+};
+use crate::plan_engine::review_gates;
+use crate::plan_engine::test_support::{contract_id, live_node};
+use crate::state::Attestation;
+use crate::storage::Tx;
 
 const MISSION: &str = "mission-1";
 const P: &str = "p";
@@ -167,7 +182,7 @@ fn attest_node(tx: &mut Tx, id: &str, head: char, passed: Option<bool>) {
 }
 
 fn publish(tx: &mut Tx, version: u64) {
-    let id = contracts::contract_id(MISSION, "api");
+    let id = contract_id(MISSION, "api");
     tx.put(v1::Contract {
         r#ref: Some(tx.make_ref("contracts", &id, version)),
         name: "api".to_owned(),
@@ -319,7 +334,7 @@ async fn mark_done(f: &Fixture, admitted: bool) -> Result<(), Rejection> {
         let tip = if admitted {
             TipAdmission::Tip {
                 repo: RepoBinding::current(tx, P)?.expect("bound repository"),
-                locator: locate::locator(tx.state(), &node).expect("marked branch"),
+                locator: locator(tx.state(), &node).expect("marked branch"),
                 tip: sha('3'),
             }
         } else {
@@ -430,9 +445,3 @@ async fn an_explicit_request_travels_in_its_intent() {
         "the returned key is the stored one"
     );
 }
-
-#[path = "hooks_evidence_tests.rs"]
-mod evidence;
-
-#[path = "hooks_baseline_tests.rs"]
-mod baseline;

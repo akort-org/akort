@@ -218,7 +218,3 @@ pub(crate) fn on_compacted(tx: &mut Tx, ids: &BTreeSet<String>) -> Result<(), Re
         .collect();
     store::remove_edge_policies(tx, &removed)
 }
-
-#[cfg(test)]
-#[path = "launch_tests.rs"]
-mod tests;

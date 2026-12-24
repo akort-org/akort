@@ -2,9 +2,11 @@
 
 use rusqlite::params;
 
-use super::super::super::ReconcileBaseline;
 use super::*;
-use crate::plan_engine::{adopt_epoch_key, clear_adoption_baseline, mission_owner_stamp};
+use crate::plan_engine::pipelining::ReconcileBaseline;
+use crate::plan_engine::test_support::{
+    adopt_epoch_key, clear_adoption_baseline, mission_owner_stamp,
+};
 
 /// Stores a live adoption of N at `at`, as `adopt_agent` does.
 fn adopt(tx: &mut Tx, at: char) -> Result<(), Rejection> {

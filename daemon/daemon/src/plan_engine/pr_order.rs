@@ -54,7 +54,3 @@ pub(crate) fn on_unlinked(tx: &mut Tx, lane_id: &str, pr_id: &str) {
     order.retain(|id| id != pr_id);
     store(tx, lane_id, order);
 }
-
-#[cfg(test)]
-#[path = "pr_order_tests.rs"]
-mod tests;

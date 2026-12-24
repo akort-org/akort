@@ -2,7 +2,17 @@
 
 use std::path::PathBuf;
 
+use chrono::{DateTime, TimeZone, Utc};
+
 use crate::harness::pool::SessionKey;
+
+/// The environment a default daemon runs as.
+pub const ENV_LOCAL: &str = "env-local";
+
+/// An instant on the seeded demo day.
+pub fn at(hour: u32, minute: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 5, hour, minute, 0).unwrap()
+}
 
 pub struct TempDir(pub PathBuf);
 

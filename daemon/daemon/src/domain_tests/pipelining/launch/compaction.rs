@@ -1,6 +1,7 @@
 //! What a prerequisite must outlive before it is folded.
 
 use super::*;
+use crate::plan_engine::pipelining::test_support::{compaction_blockers, on_compacted};
 
 fn compact(tx: &mut Tx) -> crate::storage::Decision {
     let revision = tx.get::<v1::PlanNode>("p").expect("node").revision;

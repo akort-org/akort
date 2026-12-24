@@ -4,6 +4,7 @@ use super::*;
 use crate::plan_engine::pipelining::ReconcileBaseline;
 use crate::plan_engine::pipelining::UnlockOn;
 use crate::plan_engine::pipelining::store::put_baseline;
+use crate::plan_engine::pipelining::test_support::remove_nodes;
 use crate::plan_engine::review_gates::lane_gate;
 use crate::plan_engine::verify::settle_attempt;
 
@@ -49,7 +50,7 @@ fn stage_takes_the_attempt(tx: &Tx) -> Result<(), Rejection> {
     };
     let attempt = tx.internal_ref().nodes[LANE].attestation.as_ref();
     let evidence = tx.make_ref("attestations", &attempt.expect("minted").attempt_id, 1);
-    crate::mission::control::bind_evidence(tx, &check, &stage, &evidence)
+    crate::mission::test_support::bind_evidence(tx, &check, &stage, &evidence)
 }
 
 pub(super) fn witnessed(at: &str) -> v1::MarkDoneRequest {
@@ -135,34 +136,6 @@ async fn ordinary_nodes_stay_bound_to_the_linked_pr_head() {
     .await;
 }
 
-#[test]
-fn a_failed_read_blocks_only_where_the_lane_still_lives() {
-    let (current, locator) = (repo(), Locator::Branch("lane".to_owned()));
-    let moved = Locator::Worktree(PathBuf::from("/lane"));
-    let rebound = RepoBinding {
-        repo_root: PathBuf::from("/clone"),
-        ..repo()
-    };
-    let blocked = Err(Unbound::Blocked(LOCAL_TIP_UNRESOLVED));
-    let cases = [
-        (Some(&current), Some(&locator), blocked),
-        (Some(&rebound), Some(&locator), Err(Unbound::Stale)),
-        (None, Some(&locator), Err(Unbound::Stale)),
-        (Some(&current), Some(&moved), Err(Unbound::Stale)),
-        (Some(&current), None, Err(Unbound::Stale)),
-    ];
-    let failed = failed_read(Some(repo()), Some(locator.clone()));
-    for (repo, locator, expected) in cases {
-        assert_eq!(bind_tip(&failed, repo, locator, Some(&head())), expected);
-    }
-    let unlocated = failed_read(Some(repo()), None);
-    let (now, evidence) = (Some(&current), head());
-    let still = bind_tip(&unlocated, now, None, Some(&evidence));
-    assert_eq!(still, Err(Unbound::Blocked(LOCAL_TIP_UNRESOLVED)));
-    let since = bind_tip(&unlocated, now, Some(&locator), Some(&evidence));
-    assert_eq!(since, Err(Unbound::Stale), "located since the read");
-}
-
 #[tokio::test]
 async fn evidence_measured_against_its_own_head_never_lands_an_obliged_lane() {
     let measured_from = |tx: &mut Tx, baseline: String| {
@@ -197,7 +170,7 @@ async fn evidence_measured_against_its_own_head_never_lands_an_obliged_lane() {
         measured_from(tx, head());
         put_edge(tx, UPSTREAM, UnlockOn::Verified);
         let folded = std::collections::BTreeSet::from([UPSTREAM.to_owned()]);
-        crate::plan_engine::pipelining::store::remove_nodes(tx, &folded).expect("remove");
+        remove_nodes(tx, &folded).expect("remove");
         assert_eq!(reasons(tx, LANE), [""; 0], "an ordinary lane, as today");
     })
     .await;

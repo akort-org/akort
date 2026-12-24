@@ -24,7 +24,7 @@ impl RepoGit {
 }
 
 /// A main checkout plus real `git worktree add` lanes, below a directory with spaces and non-ASCII letters.
-pub(in crate::plan_engine::pipelining) struct Repo {
+pub(crate) struct Repo {
     dir: PathBuf,
     main: PathBuf,
 }
@@ -36,7 +36,7 @@ impl Drop for Repo {
 }
 
 impl Repo {
-    pub(in crate::plan_engine::pipelining) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let name = format!("akort pipelining é {}", uuid::Uuid::now_v7());
         let dir = fs::canonicalize(std::env::temp_dir())
             .expect("temp dir")
@@ -49,7 +49,7 @@ impl Repo {
         repo
     }
 
-    pub(in crate::plan_engine::pipelining) fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 

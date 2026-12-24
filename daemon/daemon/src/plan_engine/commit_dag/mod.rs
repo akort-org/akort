@@ -3,6 +3,8 @@
 mod types;
 mod validate;
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
@@ -11,8 +13,6 @@ pub use types::*;
 use akort_proto::v1::{self, IssueCode};
 use rusqlite::OptionalExtension;
 
-#[cfg(test)]
-pub(crate) use super::edge_storage_key as commit_dag_edge_key;
 use super::pipelining::{UnlockOn, hooks, store};
 use super::{allocate_edge_storage_key, bump_structure, contracts, grants, lock_key, put_node};
 use crate::authz::{self, ActorKind, BuiltInTool, CanonicalRole};

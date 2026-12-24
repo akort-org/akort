@@ -2,16 +2,18 @@ use akort_proto::v1;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::*;
 use crate::AkortDaemon;
 use crate::daemon::DaemonConfig;
 use crate::error::Rejection;
+use crate::plan_engine::lane_pr;
 use crate::plan_engine::pipelining::launch::{LaunchKind, record};
+use crate::plan_engine::pipelining::test_support::put_edge_policy;
 use crate::plan_engine::pipelining::{
     CodeReady, ReconcileState, SpeculativeDep, UnlockOn, Upstream, store,
 };
-use crate::plan_engine::{lane_pr, link_pr};
-use crate::state::NodeMeta;
+use crate::plan_engine::test_support::link_pr;
+use crate::state::{NodeMeta, ref_id};
+use crate::storage::Tx;
 
 const LANE: &str = "n";
 const REPO: &str = "acme/app";
@@ -203,7 +205,7 @@ fn oblige(tx: &mut Tx) -> Result<(), Rejection> {
     });
     tx.internal().nodes.insert("p".into(), NodeMeta::default());
     let edge = crate::plan_engine::add_edge(tx, "p", LANE, "")?;
-    store::put_edge_policy(tx, &ref_id(&edge.r#ref), UnlockOn::CodeReady)?;
+    put_edge_policy(tx, &ref_id(&edge.r#ref), UnlockOn::CodeReady)?;
     let mark = CodeReady {
         code_ready: true,
         sha: "1".repeat(40),

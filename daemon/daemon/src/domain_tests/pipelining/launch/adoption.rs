@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::plan_engine::pipelining::{NeedsReconcile, Proof, ReconcileBaseline, ReconcileReason};
-use crate::plan_engine::verify::enforced_baseline;
+use crate::plan_engine::test_support::enforced_baseline;
 
 fn adopt(tx: &mut Tx, at: char) -> Result<(), Rejection> {
     let agent_id = seeded::AGENT_QUALITY;
