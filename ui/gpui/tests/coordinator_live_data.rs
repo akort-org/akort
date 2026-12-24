@@ -470,7 +470,7 @@ fn composer_never_targets_a_fixture_agent(cx: &mut TestAppContext) {
 #[test]
 fn demo_copy_lives_only_in_the_demo_module() {
     let sources = [
-        include_str!("../src/composer/inputs.rs"),
+        include_str!("../../session/src/composer/inputs.rs"),
         include_str!("../src/views/coordinator.rs"),
         include_str!("../src/views/coordinator/batches.rs"),
         include_str!("../src/views/coordinator/composer.rs"),

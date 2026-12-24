@@ -14,28 +14,16 @@ pub use akort_ui_kit::{
     text_input, theme,
 };
 pub(crate) use akort_ui_kit::{dot_grid, form, format, images, scan_slot, surface};
-
-#[doc(hidden)]
-pub mod composer;
-pub mod favicon_cache;
-#[doc(hidden)]
-pub mod mcp_servers;
-pub(crate) mod mission_lookup;
-pub(crate) mod open_chats;
-pub(crate) mod popout_state;
-#[doc(hidden)]
-pub mod pr_summary;
-pub(crate) mod project_index;
-#[doc(hidden)]
-pub mod projects_cache;
-pub(crate) mod providers;
-#[doc(hidden)]
-pub mod request_text;
-#[doc(hidden)]
-pub mod schedule_form;
-pub mod session;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_support;
+pub(crate) use akort_ui_session::test_support;
+#[doc(hidden)]
+pub use akort_ui_session::{
+    composer, mcp_servers, pr_summary, projects_cache, request_text, schedule_form,
+};
+pub use akort_ui_session::{favicon_cache, session};
+pub(crate) use akort_ui_session::{mission_lookup, open_chats, project_index, providers};
+
+pub(crate) mod popout_state;
 pub mod views;
 #[cfg(test)]
 mod window_tests;

@@ -1,1 +1,29 @@
 //! Desktop session state and the helpers views share.
+
+pub(crate) use akort_client::v1;
+
+#[doc(hidden)]
+pub mod composer;
+pub mod favicon_cache;
+#[doc(hidden)]
+pub mod mcp_servers;
+#[doc(hidden)]
+pub mod mission_lookup;
+#[doc(hidden)]
+pub mod open_chats;
+#[doc(hidden)]
+pub mod pr_summary;
+#[doc(hidden)]
+pub mod project_index;
+#[doc(hidden)]
+pub mod projects_cache;
+#[doc(hidden)]
+pub mod providers;
+#[doc(hidden)]
+pub mod request_text;
+#[doc(hidden)]
+pub mod schedule_form;
+pub mod session;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
