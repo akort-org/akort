@@ -80,7 +80,7 @@ impl GithubClient {
     }
 
     fn build(base: String, plain: bool) -> Self {
-        let (tls, _) = crate::harness::adapters::local_v1::tls_client_config(&[]);
+        let (tls, _) = akort_daemon_kernel::net::tls_client_config(&[]);
         let builder = HttpsConnectorBuilder::new().with_tls_config(tls);
         let builder = if plain {
             builder.https_or_http()

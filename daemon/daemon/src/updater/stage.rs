@@ -99,7 +99,7 @@ pub(crate) fn build_http_client(
     allow_http_loopback: bool,
     extra_root_certs_der: &[Vec<u8>],
 ) -> HttpClient {
-    let (tls, _) = crate::harness::adapters::local_v1::tls_client_config(extra_root_certs_der);
+    let (tls, _) = akort_daemon_kernel::net::tls_client_config(extra_root_certs_der);
     let builder = HttpsConnectorBuilder::new().with_tls_config(tls);
     let connector = if allow_http_loopback {
         builder.https_or_http().enable_http1().build()

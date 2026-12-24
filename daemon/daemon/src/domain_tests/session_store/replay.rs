@@ -419,7 +419,7 @@ async fn migrated_continuation_caps_large_transcripts_to_token_and_byte_budgets(
             .all(|w| w[0].ordinal < w[1].ordinal)
     );
 
-    let rendered = crate::harness::adapters::replay::render_replay(&replay);
+    let rendered = akort_providers::replay::render_replay(&replay);
     assert!(
         rendered.len() <= MIGRATION_REPLAY_MAX_BYTES,
         "rendered bytes {} > {MIGRATION_REPLAY_MAX_BYTES}",

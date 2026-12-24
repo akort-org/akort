@@ -1,6 +1,5 @@
 //! The session pool of the provider core, plus the adapter registry, the concrete adapters and the observers.
 
-pub(crate) use akort_providers::pool::*;
 pub use akort_providers::pool::{
     CancelOutcome, ENV_AGENT_ROLE, FakeAdapter, FakeCall, HandoffReplay, HarnessPool,
     LOW_MEMORY_CAPABILITY, LaunchContract, LaunchSpec, PoolError, Prepared, ProbeOutcome,
