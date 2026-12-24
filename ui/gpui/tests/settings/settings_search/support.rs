@@ -9,8 +9,8 @@ use akort_gpui::views::settings::{SearchEntry, SearchGroup, search_index, search
 use akort_gpui::views::shortcuts::register_keybindings;
 use gpui::{Bounds, Context, Modifiers, Pixels, TestAppContext, px, size};
 
-use crate::approvals_support::{Harness, analysis_scope, open_harness};
 use super::counting_client::CountingClient;
+use crate::approvals_support::{Harness, analysis_scope, open_harness};
 
 pub struct Shell<'a> {
     pub h: Harness,
