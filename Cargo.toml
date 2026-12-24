@@ -159,11 +159,33 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = 0
 
+# Unoptimized SQLite takes most of the CPU time of the daemon tests.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+debug = 0
+
+# Their token counting makes one randomized test run for 50 s of CPU time.
+[profile.dev.package.akort-daemon-kernel]
+opt-level = 1
+
+[profile.dev.package.akort-daemon-authz]
+opt-level = 1
+
 [profile.test]
 debug = "line-tables-only"
 
 [profile.test.package."*"]
 debug = 0
+
+[profile.test.package.libsqlite3-sys]
+opt-level = 2
+debug = 0
+
+[profile.test.package.akort-daemon-kernel]
+opt-level = 1
+
+[profile.test.package.akort-daemon-authz]
+opt-level = 1
 
 [workspace.lints.rust]
 unsafe_code = "deny"
