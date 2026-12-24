@@ -7,7 +7,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
+use tracing::subscriber::{DefaultGuard, NoSubscriber};
+use tracing::{Dispatch, Event, Metadata, Subscriber};
 
 /// The fields of one event by name; its text is `message`.
 type Fields = BTreeMap<String, String>;
@@ -15,10 +16,20 @@ type Fields = BTreeMap<String, String>;
 #[derive(Clone, Default)]
 pub struct Events(Arc<Mutex<Vec<Fields>>>);
 
+/// Keeps the events coming until it is dropped.
+pub struct Recording {
+    _default: DefaultGuard,
+    _second: Dispatch,
+}
+
 impl Events {
     #[must_use]
-    pub fn record(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(self.clone())
+    pub fn record(&self) -> Recording {
+        Recording {
+            _default: tracing::subscriber::set_default(self.clone()),
+            // While only one dispatcher exists, a parallel test's thread without it would mute these callsites for all.
+            _second: Dispatch::new(NoSubscriber::default()),
+        }
     }
 
     fn matching(&self, message: &str) -> Vec<Fields> {
