@@ -948,12 +948,12 @@ impl Hibernator {
                         HandleState::Hibernating | HandleState::Resuming,
                     )) => {}
                     Ok(_) => {
-                        self.daemon.outbox_notify.notify_one();
+                        crate::internal::outbox_notify(&self.daemon).notify_one();
                         return;
                     }
                     Err(error) => {
                         if is_permanent_refusal(&error).is_some() {
-                            self.daemon.outbox_notify.notify_one();
+                            crate::internal::outbox_notify(&self.daemon).notify_one();
                         }
                         tracing::warn!(?key, %error, "dispatch resume failed; the outbox retries on backoff");
                         return;
@@ -963,7 +963,7 @@ impl Hibernator {
                     self.await_transition(&handle).await;
                 }
                 _ => {
-                    self.daemon.outbox_notify.notify_one();
+                    crate::internal::outbox_notify(&self.daemon).notify_one();
                     return;
                 }
             }
@@ -1181,7 +1181,7 @@ impl Hibernator {
     /// A session just committed `warm`: wake the idle `run` loop and the agent outbox worker.
     fn committed_warm(&self) {
         self.warm.notify_one();
-        self.daemon.outbox_notify.notify_one();
+        crate::internal::outbox_notify(&self.daemon).notify_one();
     }
 
     /// Waits for an in-flight `hibernating`/`resuming` handle to commit its next state.
@@ -1324,7 +1324,7 @@ impl Hibernator {
 
     /// Spawns `run` with the production cadence, stopping when the daemon shuts down.
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let shutdown = self.daemon.shutdown_tx.subscribe();
+        let shutdown = crate::internal::shutdown_tx(&self.daemon).subscribe();
         tokio::spawn(async move {
             self.run(shutdown, SAMPLE_INTERVAL).await;
             let now = tokio::time::Instant::now();
@@ -1337,7 +1337,7 @@ impl Hibernator {
         self: Arc<Self>,
         mut shutdown: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
-        let mut daemon_shutdown = self.daemon.shutdown_tx.subscribe();
+        let mut daemon_shutdown = crate::internal::shutdown_tx(&self.daemon).subscribe();
         let (stop, stopped) = watch::channel(false);
         tokio::spawn(async move {
             let either = async {

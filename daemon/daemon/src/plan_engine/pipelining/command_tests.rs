@@ -3,7 +3,7 @@ use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::super::git::tests::Repo;
+use super::super::git::test_support::Repo;
 use super::super::{Intent, ReconcileState, SpeculativeDep, Upstream};
 use super::*;
 use crate::daemon::DaemonConfig;

@@ -738,7 +738,7 @@ mod tests {
                 std::fs::create_dir_all(root.join(dir)).expect("dir");
             }
             let runtime = MeshRuntime::new(Arc::new(SystemBootClock));
-            let launcher = lane_process::test_launcher(&runtime);
+            let launcher = lane_process::test_launcher(&runtime, crate::SHIM_ENTRY);
             let sandbox = GitSandbox::new(
                 ContainmentPolicy::new(),
                 &root.join("state"),

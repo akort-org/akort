@@ -211,7 +211,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::CodeReady;
-    use super::super::git::tests::Repo;
+    use super::super::git::test_support::Repo;
     use super::*;
     use crate::AkortDaemon;
     use crate::daemon::DaemonConfig;

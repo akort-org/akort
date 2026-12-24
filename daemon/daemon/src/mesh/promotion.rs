@@ -568,7 +568,7 @@ mod tests {
                 std::fs::create_dir_all(root.join(dir)).expect("dir");
             }
             let daemon = AkortDaemon::open(DaemonConfig::new(root.join("state"))).expect("daemon");
-            let launcher = lane_process::test_launcher(daemon.mesh());
+            let launcher = lane_process::test_launcher(daemon.mesh(), crate::SHIM_ENTRY);
             let sandbox = GitSandbox::new(
                 ContainmentPolicy::new(),
                 &root.join("state"),
@@ -707,7 +707,10 @@ mod tests {
 
         fn reopened(&self) -> Promoter {
             Promoter {
-                launcher: lane_process::test_launcher(self.promoter.daemon.mesh()),
+                launcher: lane_process::test_launcher(
+                    self.promoter.daemon.mesh(),
+                    crate::SHIM_ENTRY,
+                ),
                 ..self.promoter.clone()
             }
         }

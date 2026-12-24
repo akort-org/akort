@@ -252,7 +252,7 @@ async fn atlas_seed_is_durable_and_applied_once() {
         count(&daemon, "SELECT COUNT(*) FROM archived_plan_nodes"),
         18
     );
-    let state = akort_daemon::DaemonState::seeded_atlas().expect("detached seed");
+    let state = akort_daemon::fixture::seeded_atlas_state().expect("detached seed");
     let detached = state.agent_counts(ids::MISSION_LIVE);
     assert_eq!(detached, daemon.read(|s| s.agent_counts(ids::MISSION_LIVE)));
     assert_eq!(state.tables.harnesses.len(), 17);

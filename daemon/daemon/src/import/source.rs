@@ -229,7 +229,7 @@ pub(super) fn rejected(reason: Uncontained) -> Rejection {
 }
 
 fn contained_source(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<PathBuf, Rejection> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     hooks::record_scan(raw);
     let given = Path::new(raw);
     match kind {
@@ -247,7 +247,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     }
     let path = contained_source(kind, raw, state_dir)?;
     let checked = fs::symlink_metadata(&path).map_err(|_| invalid())?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     hooks::before_open();
     let (source, stat) = open_source(kind, &path)?;
     if stat_identity(&stat) != (checked.dev(), checked.ino()) {
@@ -389,7 +389,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
         return super::snapshots::scan(kind, raw, state_dir);
     }
     let path = contained_source(kind, raw, state_dir)?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     hooks::before_open();
     #[cfg(windows)]
     let (file, metadata, (dev, ino)) = open_source_windows(kind, &path)?;
@@ -1563,7 +1563,7 @@ fn scrub_credential_shapes(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod hooks {
     use std::cell::RefCell;
     use std::path::Path;

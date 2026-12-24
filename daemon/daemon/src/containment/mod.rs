@@ -11,7 +11,7 @@ use command_fds::{CommandFdExt, FdMapping};
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
 
-use crate::daemon::{AkortDaemon, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
+use crate::daemon::{SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
 use crate::process::cgroup::ProcsFd;
 
 #[cfg(unix)]
@@ -159,10 +159,6 @@ impl ContainmentPolicy {
             disable_userns: true,
             extra_ro_paths: Vec::new(),
         }
-    }
-
-    pub fn from_daemon(daemon: &AkortDaemon) -> Self {
-        Self::new().with_allow_uncontained_local_workers(daemon.allow_uncontained_local_workers())
     }
 
     pub fn with_allow_uncontained_local_workers(mut self, allow: bool) -> Self {

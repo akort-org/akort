@@ -13,6 +13,7 @@ pub mod handoff;
 pub mod harness;
 mod host;
 pub mod import;
+mod internal;
 pub mod ipc;
 pub mod maintenance;
 pub mod mcp;
@@ -29,11 +30,14 @@ pub mod routing;
 pub mod scheduled_tasks;
 pub mod scheduler;
 pub mod server;
+mod spawn_admission;
 pub mod staging;
 pub mod state;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 pub mod transcript;
 #[cfg(test)]
 mod transcript_scale_tests;
@@ -53,6 +57,10 @@ pub use mission::{AgentRunner, DispatchAck, ReconcileOutcome};
 pub use server::serve_uds_with_shutdown;
 pub use server::{serve, serve_with_shutdown};
 pub use state::DaemonState;
+
+/// The test [`mesh::lane_process::test_launcher`] re-enters this crate's test binary through.
+#[cfg(all(test, target_os = "linux"))]
+const SHIM_ENTRY: &str = "mesh::lane_process::tests::shim_entry";
 
 pub type Io<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

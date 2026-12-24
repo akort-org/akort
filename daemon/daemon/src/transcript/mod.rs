@@ -363,7 +363,7 @@ pub(crate) fn saturated_range(from: i64, to: i64) -> RangeInclusive<u64> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;

@@ -1881,7 +1881,7 @@ mod tests {
         #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner (see lane_process.rs)"]
         async fn drain_joins_a_launcher_between_spawning_and_gate() {
             let fx = fixture().await;
-            let launcher = lane_process::test_launcher(fx.daemon.mesh());
+            let launcher = lane_process::test_launcher(fx.daemon.mesh(), crate::SHIM_ENTRY);
             let barrier = fx
                 .daemon
                 .mesh()
@@ -2004,7 +2004,7 @@ mod tests {
         #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner (see lane_process.rs)"]
         async fn a_natural_drain_escalates_to_kill_on_cancel() {
             let fx = fixture().await;
-            let launcher = lane_process::test_launcher(fx.daemon.mesh());
+            let launcher = lane_process::test_launcher(fx.daemon.mesh(), crate::SHIM_ENTRY);
             let mut appended = appends("c-drain");
             let mut run =
                 launch_attached(&fx, &launcher, "c-drain", "echo up; exec sleep 600").await;

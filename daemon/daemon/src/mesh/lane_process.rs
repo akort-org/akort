@@ -1320,12 +1320,12 @@ mod sys {
 }
 
 /// Parks stdout on a free fd (never one the launch inherits, e.g. bwrap's seccomp memfd) before libtest prints.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 const PARK_STDOUT: &str = r#"for fd in 9 8 7 6 5 4 3; do if [ ! -e /proc/self/fd/$fd ]; then eval "exec $fd>&1"; export AKORT_TEST_STDOUT_FD=$fd; break; fi; done; exec >/dev/null; exec "$@""#;
 
-/// Unit tests re-enter the libtest binary as the shim (`tests::shim_entry`); other B lanes reuse it.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn test_launcher(runtime: &MeshRuntime) -> LaneLauncher {
+/// Re-enters the calling libtest binary as the shim; `entry` is the path of its test that runs [`test_shim_entry`].
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+pub(crate) fn test_launcher(runtime: &MeshRuntime, entry: &str) -> LaneLauncher {
     CgroupRoot::ensure().expect("delegated cgroup v2");
     let exe = std::env::current_exe().expect("test exe");
     LaneLauncher::new(runtime).expect("launcher").with_shim(
@@ -1336,7 +1336,7 @@ pub(crate) fn test_launcher(runtime: &MeshRuntime) -> LaneLauncher {
             "sh".as_ref(),
             exe.as_os_str(),
             "--exact".as_ref(),
-            "mesh::lane_process::tests::shim_entry".as_ref(),
+            entry.as_ref(),
             "--nocapture".as_ref(),
             "--test-threads=1".as_ref(),
             "--".as_ref(),
@@ -1345,6 +1345,21 @@ pub(crate) fn test_launcher(runtime: &MeshRuntime) -> LaneLauncher {
         .map(OsString::from)
         .to_vec(),
     )
+}
+
+/// The body of a [`test_launcher`] entry test; returns at once when the argv carries no `__lane-shim`.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+pub(crate) fn test_shim_entry() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(at) = args.iter().position(|arg| arg == SHIM_ARG) {
+        // `test_launcher`'s sh prefix parked the real stdout on a free fd so libtest's banner went to /dev/null.
+        let fd = std::env::var("AKORT_TEST_STDOUT_FD").expect("parked stdout fd");
+        let stdout = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{fd}"))
+            .expect("parked stdout");
+        std::process::exit(shim_run(args.into_iter().skip(at + 1), Some(stdout)).into());
+    }
 }
 
 /// Run with each test binary as the sole member of its own delegated scope (see `CgroupRoot::ensure`):
@@ -1365,16 +1380,7 @@ mod tests {
     /// libtest re-entry: the test binary serves as the shim when its argv carries `__lane-shim`.
     #[test]
     fn shim_entry() {
-        let args: Vec<String> = std::env::args().collect();
-        if let Some(at) = args.iter().position(|arg| arg == SHIM_ARG) {
-            // `test_launcher`'s sh prefix parked the real stdout on a free fd so libtest's banner went to /dev/null.
-            let fd = std::env::var("AKORT_TEST_STDOUT_FD").expect("parked stdout fd");
-            let stdout = std::fs::OpenOptions::new()
-                .write(true)
-                .open(format!("/proc/self/fd/{fd}"))
-                .expect("parked stdout");
-            std::process::exit(shim_run(args.into_iter().skip(at + 1), Some(stdout)).into());
-        }
+        test_shim_entry();
     }
 
     /// How the test ledger's `release_gate` behaves: refuse, or lock a stand-in G3 and report a lease.
@@ -1450,7 +1456,7 @@ mod tests {
             std::fs::write(state_dir.join(SESSION_TOKEN_FILE), "secret").expect("token");
             let sock_dir = ensure_agent_socket_dir(&state_dir, "lane-t").expect("sock dir");
             let runtime = MeshRuntime::new(clock);
-            let launcher = test_launcher(&runtime);
+            let launcher = test_launcher(&runtime, crate::SHIM_ENTRY);
             Self {
                 root,
                 worktree,

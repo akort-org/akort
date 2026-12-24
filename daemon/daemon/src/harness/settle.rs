@@ -1030,7 +1030,7 @@ impl Inner {
         self.space.notify_waiters();
         // A committed terminal may have cleared the attempt that gates an agent's queued Sends.
         if !report.terminals.is_empty() {
-            self.daemon.outbox_notify.notify_one();
+            crate::internal::outbox_notify(&self.daemon).notify_one();
         }
         report
     }

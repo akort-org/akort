@@ -3528,7 +3528,7 @@ mod adopt_evidence_tests {
         let sandbox = GitSandbox::new(
             ContainmentPolicy::new(),
             &root.join("state"),
-            lane_process::test_launcher(&runtime),
+            lane_process::test_launcher(&runtime, crate::SHIM_ENTRY),
             runtime.clock().clone(),
         )
         .expect("sandbox");

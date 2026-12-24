@@ -1913,15 +1913,13 @@ fn seed_routing(tx: &mut Tx) {
     }
 }
 
-impl DaemonState {
-    /// The Atlas initial cut as a detached in-memory projection (no daemon, no files).
-    pub fn seeded_atlas() -> Result<DaemonState, crate::DaemonError> {
-        let mut state = DaemonState::default();
-        crate::storage::run_detached(&mut state, ENV_LOCAL, at(10, 50), |tx| {
-            crate::remote::register_self(tx, "Local")?;
-            seed(tx)
-        })?
-        .map_err(|issue| crate::DaemonError::Invalid(format!("atlas seed rejected: {issue:?}")))?;
-        Ok(state)
-    }
+/// The Atlas initial cut as a detached in-memory projection (no daemon, no files).
+pub fn seeded_atlas_state() -> Result<DaemonState, crate::DaemonError> {
+    let mut state = DaemonState::default();
+    crate::storage::run_detached(&mut state, ENV_LOCAL, at(10, 50), |tx| {
+        crate::remote::register_self(tx, "Local")?;
+        seed(tx)
+    })?
+    .map_err(|issue| crate::DaemonError::Invalid(format!("atlas seed rejected: {issue:?}")))?;
+    Ok(state)
 }

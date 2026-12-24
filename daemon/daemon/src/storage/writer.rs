@@ -83,7 +83,7 @@ pub(crate) type PreReplayGuard =
     Box<dyn FnOnce(&Connection, &DaemonState) -> Result<(), tonic::Status> + Send>;
 
 impl Writer {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn command(
         &mut self,
         envelope: &CommandEnvelope,
@@ -97,7 +97,7 @@ impl Writer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn command_with_guard(
         &mut self,
         envelope: &CommandEnvelope,

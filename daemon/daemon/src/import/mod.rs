@@ -33,7 +33,7 @@ use crate::mcp::{EXTERNAL_TOOL_PREFIX, MCP_TOOL_PREFIX};
 use crate::mission::expect_revision;
 use crate::state::{AgentMeta, MissionMeta};
 use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use source::hooks;
 use source::{MigrationMcpTransport, MigrationPlan, Scan, ScannedItem, SourceKind};
 pub use source::{

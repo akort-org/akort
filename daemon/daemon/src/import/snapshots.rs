@@ -162,7 +162,7 @@ pub(crate) fn is_denylisted_path(path: &Path) -> bool {
 }
 
 pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     super::source::hooks::record_scan(raw);
     let given = Path::new(raw);
     if is_denylisted_path(given) {
@@ -689,7 +689,7 @@ fn guard(path: &Path) -> Result<(), Rejection> {
     if is_denylisted_path(path) {
         return Err(invalid());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     super::source::hooks::record_opened_path(path);
     Ok(())
 }
@@ -2902,7 +2902,7 @@ mod t3 {
             OpenMode::DirectRo | OpenMode::DirectImmutable => None,
         };
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         super::super::source::hooks::before_open();
 
         let open_immutable = |db_path: &Path| -> Result<Connection, Rejection> {
@@ -2921,7 +2921,7 @@ mod t3 {
 
         let conn = match mode {
             OpenMode::DirectRo => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 super::super::source::hooks::record_opened_path(&db_path);
                 let uri = sqlite_uri(&db_path, false)?;
                 let conn = Connection::open_with_flags(
@@ -2958,7 +2958,7 @@ mod t3 {
                 }
             }
             OpenMode::DirectImmutable => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 super::super::source::hooks::record_opened_path(&db_path);
                 open_immutable(&db_path)?
             }

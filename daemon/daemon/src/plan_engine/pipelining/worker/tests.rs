@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
 
-use super::super::git::tests::Repo;
+use super::super::git::test_support::Repo;
 use super::super::{
     CodeReady, ExplicitRequest, Move, NeedsReconcile, Proof, ReconcileBaseline, ReconcileReason,
     ReconcileState, SpeculativeDep, Upstream, hooks, store,

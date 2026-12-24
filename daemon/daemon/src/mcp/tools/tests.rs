@@ -1266,3 +1266,40 @@ async fn wave_manage_open_defaults_parent_id_and_spawn_lead_attaches_to_wave_bef
     assert!(is_sealed, "wave {wave_id} should be sealed");
     daemon.shutdown();
 }
+
+#[test]
+fn the_typed_guard_authorizes_what_the_real_decoder_produces() {
+    let advertised = BTreeSet::from(["pool-a".to_owned()]);
+    for (raw, expected) in [
+        (
+            json!(["pools", "pool-b"]),
+            Some(v1::IssueCode::PermissionDenied),
+        ),
+        (
+            json!(["agents", "pool-a"]),
+            Some(v1::IssueCode::InvalidArgument),
+        ),
+        (
+            json!({ "id": "pool-a" }),
+            Some(v1::IssueCode::InvalidArgument),
+        ),
+        (json!(["pool", "pool-a"]), None),
+    ] {
+        let args = json!({ "route_ref": raw.clone() })
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let decoded = opt_ref(&args, "route_ref").expect("decodes");
+        assert_eq!(
+            spawn::admit_route_ref(decoded.as_ref(), &advertised)
+                .map_err(|rejection| rejection.code())
+                .err(),
+            expected.map(Some),
+            "{raw}"
+        );
+        assert!(
+            spawn::admit_spawn_args(&args, &advertised).is_err() || expected.is_none(),
+            "raw guard {raw}"
+        );
+    }
+}

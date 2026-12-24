@@ -59,7 +59,7 @@ pub(crate) fn spawn_with_retention(
     mut retention: Retention,
 ) -> tokio::task::JoinHandle<()> {
     let interval = interval.max(MIN_MAINTENANCE_INTERVAL);
-    let mut shutdown = daemon.shutdown_tx.subscribe();
+    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

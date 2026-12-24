@@ -1438,7 +1438,7 @@ mod tests {
             std::fs::create_dir_all(root.join("data/ro")).expect("ro");
             let clock: Arc<dyn BootClock> = Arc::new(SystemBootClock);
             let runtime = MeshRuntime::new(clock.clone());
-            let launcher = lane_process::test_launcher(&runtime);
+            let launcher = lane_process::test_launcher(&runtime, crate::SHIM_ENTRY);
             let sandbox = GitSandbox::new(ContainmentPolicy::new(), &state, launcher, clock)
                 .expect("sandbox");
             Self { root, sandbox }

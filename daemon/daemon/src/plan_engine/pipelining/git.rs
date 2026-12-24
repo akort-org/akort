@@ -23,7 +23,7 @@ pub(super) struct RepoGit {
     repo_root: PathBuf,
     home: TempHome,
     /// Runs once, right after the next `dirty` has looked at the worktree.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     after_status: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -72,7 +72,7 @@ impl RepoGit {
         let git = Self {
             repo_root: repo_root.to_owned(),
             home,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             after_status: std::sync::Mutex::new(None),
         };
         let version = git.run(OP, &[OP]).await?.success(OP)?;
@@ -263,7 +263,7 @@ impl RepoGit {
                 .map_err(|_| fail(OP, None, "git status listed a path that is not UTF-8"))?;
             paths.extend(parsed);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.changed_meanwhile();
         Ok(paths.into_iter().collect())
     }
@@ -368,6 +368,8 @@ impl RepoGit {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod test_support;
 #[cfg(test)]
 #[path = "git_tests.rs"]
-pub(super) mod tests;
+mod tests;

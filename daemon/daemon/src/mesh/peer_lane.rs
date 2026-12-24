@@ -4233,7 +4233,10 @@ mod tests {
 
     /// `DispatchHost::for_daemon` with the libtest shim instead of the akortd binary.
     fn test_host(daemon: &Arc<AkortDaemon>) -> Result<DispatchHost, DaemonError> {
-        DispatchHost::new(daemon, lane_process::test_launcher(daemon.mesh()))
+        DispatchHost::new(
+            daemon,
+            lane_process::test_launcher(daemon.mesh(), crate::SHIM_ENTRY),
+        )
     }
 
     fn code<T>(result: Result<T, Status>) -> Result<(), tonic::Code> {
@@ -5919,7 +5922,7 @@ mod tests {
             ..Default::default()
         };
         let attached = super::super::remote_command::attach(&lanes.daemon, "d1");
-        let launcher = lane_process::test_launcher(lanes.daemon.mesh());
+        let launcher = lane_process::test_launcher(lanes.daemon.mesh(), crate::SHIM_ENTRY);
         let daemon = lanes.daemon.clone();
         let limits = lanes.lanes.limits;
         let run = tokio::spawn(async move {

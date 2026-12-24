@@ -1,4 +1,5 @@
 use super::*;
+use crate::harness::session_store::test_support::put_session;
 
 #[tokio::test]
 async fn session_token_persists_0600_and_removes_loopback_owner_bypass() {
@@ -371,7 +372,7 @@ async fn agent_claim_is_unavailable_while_its_session_is_not_admitting() {
         chunk: b"claim".to_vec(),
         final_chunk: true,
     };
-    crate::scheduler::tests::put_session(&daemon, ids::AGENT_COORDINATOR, HandleState::Warm).await;
+    put_session(&daemon, ids::AGENT_COORDINATOR, HandleState::Warm).await;
     let committed = daemon
         .submit(&actor, request.clone())
         .await
@@ -386,14 +387,14 @@ async fn agent_claim_is_unavailable_while_its_session_is_not_admitting() {
         HandleState::Resuming,
         HandleState::RecoveryHold,
     ] {
-        crate::scheduler::tests::put_session(&daemon, ids::AGENT_COORDINATOR, state).await;
+        put_session(&daemon, ids::AGENT_COORDINATOR, state).await;
         let status = daemon
             .submit(&actor, request.clone())
             .await
             .expect_err("held session rejects the retry before replay");
         assert_eq!(status.code(), tonic::Code::Unavailable, "{state:?}");
     }
-    crate::scheduler::tests::put_session(&daemon, ids::AGENT_COORDINATOR, HandleState::Warm).await;
+    put_session(&daemon, ids::AGENT_COORDINATOR, HandleState::Warm).await;
     let replayed = daemon
         .submit(&actor, request)
         .await

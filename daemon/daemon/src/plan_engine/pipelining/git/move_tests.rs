@@ -1,25 +1,10 @@
 use super::*;
 
 impl RepoGit {
-    /// Lets `change` happen between the next look at a worktree's files and whatever git reads after it.
-    pub(in crate::plan_engine::pipelining) fn after_status(
-        &self,
-        change: impl FnOnce() + Send + 'static,
-    ) {
-        *self.after_status.lock().expect("hook") = Some(Box::new(change));
-    }
-
     /// What `worktree`, one of the bound repository, has checked out now.
     pub(super) async fn at(&self, worktree: &Path) -> Head {
         let head = self.head(worktree).await.expect("head");
         head.expect("a worktree of this repository")
-    }
-
-    pub(in crate::plan_engine::pipelining::git) fn changed_meanwhile(&self) {
-        let change = self.after_status.lock().expect("hook").take();
-        if let Some(change) = change {
-            change();
-        }
     }
 }
 

@@ -141,7 +141,7 @@ pub(crate) async fn run(daemon: Arc<AkortDaemon>, config: VerifyConfig) {
         tracing::warn!("verify worker disabled: no state dir and no verify roots configured");
         return;
     };
-    let mut shutdown = daemon.shutdown_tx.subscribe();
+    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
     loop {
         if *shutdown.borrow() {
             break;
@@ -1028,8 +1028,7 @@ pub(crate) async fn recover(
             .map(|artifact| artifact.digest.clone())
             .collect()
     });
-    let repos: Vec<String> = daemon
-        .store
+    let repos: Vec<String> = crate::internal::store(daemon)
         .read_sql(|sql| {
             let mut statement = sql.prepare("SELECT repo_root FROM project_repo_bindings")?;
             let roots = statement
@@ -1038,8 +1037,7 @@ pub(crate) async fn recover(
             Ok(roots)
         })
         .await?;
-    let claimed: BTreeSet<String> = daemon
-        .store
+    let claimed: BTreeSet<String> = crate::internal::store(daemon)
         .read_sql(|sql| {
             let mut statement =
                 sql.prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'claimed'")?;

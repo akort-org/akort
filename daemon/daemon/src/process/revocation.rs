@@ -445,7 +445,7 @@ pub fn spawn_scoped_effects_worker(
     signaler: Arc<dyn ProcessSignaler>,
     scopes: Arc<dyn ScopeFs>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut shutdown = daemon.shutdown_tx.subscribe();
+    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
     tokio::spawn(async move {
         let notify = daemon.process_effects_notify().clone();
         let mut include_retries = true;

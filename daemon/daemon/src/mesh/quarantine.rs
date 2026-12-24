@@ -107,7 +107,7 @@ pub struct QuarantineRequest {
     pub ro_dir: PathBuf,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
 pub(crate) fn test_binding(dispatch_id: &str) -> AttemptBinding {
     AttemptBinding {
         origin_env_id: "env-origin".into(),
@@ -2359,7 +2359,7 @@ mod tests {
             let sandbox = GitSandbox::new(
                 ContainmentPolicy::new(),
                 &state,
-                lane_process::test_launcher(&runtime),
+                lane_process::test_launcher(&runtime, crate::SHIM_ENTRY),
                 runtime.clock().clone(),
             )
             .expect("sandbox");

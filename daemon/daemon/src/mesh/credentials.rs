@@ -1967,12 +1967,16 @@ fn boot_vault(
     if let Some(vault) = &config.vault {
         return Ok(BootVault::InPoll(vault.clone()));
     }
-    let default =
-        if cfg!(any(test, feature = "mesh-test-hooks")) || state_dir.as_os_str().is_empty() {
-            "memory"
-        } else {
-            "keyring"
-        };
+    let default = if cfg!(any(
+        test,
+        feature = "mesh-test-hooks",
+        feature = "test-support"
+    )) || state_dir.as_os_str().is_empty()
+    {
+        "memory"
+    } else {
+        "keyring"
+    };
     let configured = std::env::var(VAULT_ENV).ok();
     Ok(match configured.as_deref().unwrap_or(default) {
         // Only the Secret Service backend is compiled in; elsewhere keyring would be its mock

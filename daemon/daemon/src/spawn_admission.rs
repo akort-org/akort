@@ -124,40 +124,6 @@ mod tests {
     }
 
     #[test]
-    fn the_typed_guard_authorizes_what_the_real_decoder_produces() {
-        let advertised = BTreeSet::from(["pool-a".to_owned()]);
-        for (raw, expected) in [
-            (
-                json!(["pools", "pool-b"]),
-                Some(IssueCode::PermissionDenied),
-            ),
-            (
-                json!(["agents", "pool-a"]),
-                Some(IssueCode::InvalidArgument),
-            ),
-            (json!({ "id": "pool-a" }), Some(IssueCode::InvalidArgument)),
-            (json!(["pool", "pool-a"]), None),
-        ] {
-            let args = json!({ "route_ref": raw.clone() })
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            let decoded = super::super::opt_ref(&args, "route_ref").expect("decodes");
-            assert_eq!(
-                admit_route_ref(decoded.as_ref(), &advertised)
-                    .map_err(code)
-                    .err(),
-                expected.map(Some),
-                "{raw}"
-            );
-            assert!(
-                admit_spawn_args(&args, &advertised).is_err() || expected.is_none(),
-                "raw guard {raw}"
-            );
-        }
-    }
-
-    #[test]
     fn nested_or_aliased_route_ref_keys_are_rejected() {
         let advertised = BTreeSet::from(["pool-a".to_owned()]);
         for raw in [

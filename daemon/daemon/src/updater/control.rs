@@ -1687,8 +1687,7 @@ pub async fn run_auto_check_once(
 ) -> Result<Option<v1::Receipt>, DaemonError> {
     let state_dir = daemon.state_dir().to_path_buf();
     let now_ms = daemon.now().timestamp_millis();
-    let due = daemon
-        .store
+    let due = crate::internal::store(daemon)
         .read_sql(move |sql| should_run_auto_check(&state_dir, sql, interval_secs, now_ms))
         .await?;
     if !due {
@@ -1724,7 +1723,7 @@ pub fn spawn_auto_check(
     if interval_secs == 0 {
         return None;
     }
-    let mut shutdown_rx = daemon.shutdown_tx.subscribe();
+    let mut shutdown_rx = crate::internal::shutdown_tx(&daemon).subscribe();
     Some(tokio::spawn(async move {
         let mut ticks = tokio::time::interval(Duration::from_secs(interval_secs));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

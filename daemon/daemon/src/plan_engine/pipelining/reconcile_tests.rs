@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::super::BaselineChange;
-use super::super::git::tests::Repo;
+use super::super::git::test_support::Repo;
 use super::*;
 
 #[path = "reconcile/baseline_tests.rs"]

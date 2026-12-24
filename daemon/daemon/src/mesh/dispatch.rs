@@ -3849,7 +3849,7 @@ mod tests {
 
         /// Contained git needs the exclusive delegated cgroup: only `#[ignore]`d tests call this.
         fn host(&self) -> DispatchHost {
-            let launcher = lane_process::test_launcher(self.daemon.mesh());
+            let launcher = lane_process::test_launcher(self.daemon.mesh(), crate::SHIM_ENTRY);
             DispatchHost::new(&self.daemon, launcher).expect("dispatch host")
         }
 

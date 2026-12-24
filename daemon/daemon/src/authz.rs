@@ -3480,7 +3480,7 @@ impl<'a> Viewer<'a> {
     }
 
     /// Canonical role key, no `UpdateRole` narrowing.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn canonical(actor: &'a Actor) -> Self {
         let role = match &actor.kind {
             ActorKind::Agent { role_key, .. } => CanonicalRole::parse(role_key),
@@ -3489,7 +3489,7 @@ impl<'a> Viewer<'a> {
         Self::new(actor, role, None, None)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn reading(self, transcripts: Transcripts<'a>) -> Self {
         Self {
             transcripts: Some(transcripts),

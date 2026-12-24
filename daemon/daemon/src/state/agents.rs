@@ -60,16 +60,16 @@ impl IndexedAgentTable {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Test-only count of agents reached on this thread; borrowing the whole map counts every one.
 #[inline]
-#[cfg_attr(not(test), allow(unused_variables))]
+#[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
 fn visited(agents: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     VISITED.set(VISITED.get() + agents);
 }
 

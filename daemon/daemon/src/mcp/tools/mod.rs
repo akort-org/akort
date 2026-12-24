@@ -9,6 +9,7 @@ use crate::authz::{self, ActorKind, BuiltInTool, CanonicalRole, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::mcp::McpError;
 use crate::mcp::catalog::{self, Access, DELEGATE_CUSTOM_TOOL_NAME, McpTool};
+pub(crate) use crate::spawn_admission as spawn;
 use crate::state::{DaemonState, ref_id};
 use crate::{mission, plan_engine};
 
@@ -21,7 +22,6 @@ pub(crate) mod next_step;
 mod pipelining;
 mod schedule;
 mod schema;
-pub(crate) mod spawn;
 #[cfg(test)]
 mod tests;
 mod wave3c;

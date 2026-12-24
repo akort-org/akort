@@ -1,11 +1,10 @@
-//! Seeding and whole-daemon reads for unit tests, so no test names where rows are stored.
+//! Seeding and whole-table reads for unit tests, so no test names where rows are stored.
 
 use std::collections::BTreeSet;
 
 use akort_proto::v1;
 use rusqlite::Connection;
 
-use crate::daemon::AkortDaemon;
 use crate::state::ref_id;
 
 /// Deterministic xorshift generator.
@@ -49,18 +48,6 @@ pub(crate) fn broken_ledger() -> Connection {
 /// Stores `item` outside any transaction, as a put would.
 pub(crate) fn seed(sql: &Connection, item: v1::TranscriptItem) {
     super::write::replace(sql, &ref_id(&item.r#ref), &item, 0).expect("seed a row");
-}
-
-/// Every row of every agent's thread.
-pub(crate) fn agent_rows(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
-    let threads: BTreeSet<String> = daemon.read(|state| {
-        let agents = state.tables.agents.values();
-        agents.map(|agent| agent.thread_id.clone()).collect()
-    });
-    threads
-        .iter()
-        .flat_map(|thread| daemon.transcript_rows(thread).expect("transcript rows"))
-        .collect()
 }
 
 /// Every row and reference exactly as stored: `(id, columns.., cursor)` and `(kind, ref, item)`.

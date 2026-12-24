@@ -1215,7 +1215,7 @@ mod tests {
             let sandbox = GitSandbox::new(
                 ContainmentPolicy::new(),
                 &root.join("state"),
-                lane_process::test_launcher(&runtime),
+                lane_process::test_launcher(&runtime, crate::SHIM_ENTRY),
                 runtime.clock().clone(),
             )
             .expect("sandbox");
@@ -1655,8 +1655,11 @@ mod tests {
     async fn negotiation_answers_only_from_the_callers_own_mirror() {
         let root = scratch_root("akneg2");
         let daemon = two_origin_daemon(&root).await;
-        let host =
-            DispatchHost::new(&daemon, lane_process::test_launcher(daemon.mesh())).expect("host");
+        let host = DispatchHost::new(
+            &daemon,
+            lane_process::test_launcher(daemon.mesh(), crate::SHIM_ENTRY),
+        )
+        .expect("host");
         let theirs = host.layout.mirror("env-a", "repo1").expect("mirror");
         host.owned_repo(&theirs, Vec::new()).expect("init");
         let src = root.join("src");
@@ -1888,8 +1891,11 @@ mod tests {
         async fn new(tag: &str) -> Self {
             let root = scratch_root(tag);
             let daemon = two_origin_daemon(&root).await;
-            let host = DispatchHost::new(&daemon, lane_process::test_launcher(daemon.mesh()))
-                .expect("host");
+            let host = DispatchHost::new(
+                &daemon,
+                lane_process::test_launcher(daemon.mesh(), crate::SHIM_ENTRY),
+            )
+            .expect("host");
             let mirror = host.layout.mirror("env-a", "repo1").expect("mirror");
             host.owned_repo(&mirror, Vec::new()).expect("init");
             let src = root.join("src");

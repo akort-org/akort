@@ -3598,32 +3598,20 @@ pub fn put_session_process(
     record_process(tx, key, launch, session_gen);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support {
-    use std::path::PathBuf;
+    //! Seeding and whole-daemon reads for tests that open an [`AkortDaemon`].
+
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    use akort_proto::v1;
+    use akort_proto::v1::{self, IssueCode};
 
     use super::*;
     use crate::clock::ManualClock;
     use crate::daemon::DaemonConfig;
-
-    pub struct TempDir(pub PathBuf);
-
-    impl TempDir {
-        pub fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::error::issue;
+    pub use crate::test_support::{TempDir, key};
 
     pub fn clock() -> Arc<ManualClock> {
         Arc::new(ManualClock::new(crate::fixture::at(10, 0)))
@@ -3642,15 +3630,6 @@ pub(crate) mod test_support {
         })
         .await
         .expect("pin");
-    }
-
-    pub fn key(agent: &str, harness: &str, account: &str) -> SessionKey {
-        SessionKey {
-            agent_id: agent.into(),
-            harness_key: harness.into(),
-            provider_key: "anthropic".into(),
-            account_key: account.into(),
-        }
     }
 
     pub fn handle(key: &SessionKey, state: HandleState) -> SessionHandle {
@@ -3700,6 +3679,46 @@ pub(crate) mod test_support {
             .expect("read")
             .expect("load")
             .expect("handle exists")
+    }
+
+    pub(crate) async fn put_session(daemon: &AkortDaemon, agent_id: &str, state: HandleState) {
+        let handle = SessionHandle {
+            key: SessionKey {
+                agent_id: agent_id.into(),
+                harness_key: "codex".into(),
+                provider_key: "openai".into(),
+                account_key: "acct-admission".into(),
+            },
+            external_session_id: Some("ext-admission".into()),
+            state,
+            process_gen: 1,
+            session_gen: 1,
+            resume_attempt_id: None,
+            launch_marker: LaunchMarker::Idle,
+            control_channel_uri: None,
+            process_group_token: None,
+            session_bind_token: None,
+            last_delivered_ordinal: 0,
+            last_activity_ms: 0,
+            checkpoint_ref: None,
+        };
+        daemon
+            .host(move |tx| put_handle(tx, &handle).map_err(|_| issue(IssueCode::Unsupported)))
+            .await
+            .expect("host")
+            .expect("put handle");
+    }
+
+    /// Every row of every agent's thread.
+    pub(crate) fn agent_rows(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
+        let threads: BTreeSet<String> = daemon.read(|state| {
+            let agents = state.tables.agents.values();
+            agents.map(|agent| agent.thread_id.clone()).collect()
+        });
+        threads
+            .iter()
+            .flat_map(|thread| daemon.transcript_rows(thread).expect("transcript rows"))
+            .collect()
     }
 }
 

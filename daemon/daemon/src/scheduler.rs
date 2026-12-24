@@ -4819,6 +4819,7 @@ pub(crate) mod tests {
     use crate::clock::ManualClock;
     use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::fixture::{at, ids};
+    use crate::harness::session_store::test_support::put_session;
 
     fn spawn_request(role_key: &str, owned: usize, action: v1::SpawnAction) -> v1::SpawnRequest {
         v1::SpawnRequest {
@@ -6668,39 +6669,6 @@ pub(crate) mod tests {
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    pub(crate) async fn put_session(
-        daemon: &AkortDaemon,
-        agent_id: &str,
-        state: crate::harness::session_store::HandleState,
-    ) {
-        use crate::harness::session_store::{LaunchMarker, SessionHandle, put_handle};
-        let handle = SessionHandle {
-            key: crate::harness::pool::SessionKey {
-                agent_id: agent_id.into(),
-                harness_key: "codex".into(),
-                provider_key: "openai".into(),
-                account_key: "acct-admission".into(),
-            },
-            external_session_id: Some("ext-admission".into()),
-            state,
-            process_gen: 1,
-            session_gen: 1,
-            resume_attempt_id: None,
-            launch_marker: LaunchMarker::Idle,
-            control_channel_uri: None,
-            process_group_token: None,
-            session_bind_token: None,
-            last_delivered_ordinal: 0,
-            last_activity_ms: 0,
-            checkpoint_ref: None,
-        };
-        daemon
-            .host(move |tx| put_handle(tx, &handle).map_err(|_| issue(IssueCode::Unsupported)))
-            .await
-            .expect("host")
-            .expect("put handle");
     }
 
     struct Rig {

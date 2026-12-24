@@ -774,8 +774,8 @@ pub fn spawn_mcp_drain_consumer(
     daemon: Arc<AkortDaemon>,
     pool: Arc<ExternalMcpPool>,
 ) -> McpDrainConsumer {
-    let mut events = daemon.store.events.subscribe();
-    let mut shutdown = daemon.shutdown_tx.subscribe();
+    let mut events = crate::internal::store(&daemon).events.subscribe();
+    let mut shutdown = crate::internal::shutdown_tx(&daemon).subscribe();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (settled_tx, settled) = tokio::sync::watch::channel(0u64);
     let task = tokio::spawn(async move {

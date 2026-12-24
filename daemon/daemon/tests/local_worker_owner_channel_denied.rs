@@ -563,7 +563,8 @@ async fn local_worker_owner_channel_denied() {
     );
     let privileged_fd_num = privileged_fd.as_raw_fd();
 
-    let policy = ContainmentPolicy::from_daemon(&daemon);
+    let policy = ContainmentPolicy::new()
+        .with_allow_uncontained_local_workers(daemon.allow_uncontained_local_workers());
 
     // Direct minimal Python worker proves the non-CLOEXEC parent FD returns exact EBADF (9) and seccomp blocks ptrace/io_uring/TIOCSTI.
     let py_spec = WorkerSandboxSpec::new(agent_id, &worktree, &agent_sock_dir)

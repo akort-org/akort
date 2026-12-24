@@ -2722,7 +2722,10 @@ async fn recover_one(
     .await
     .map_err(per_move)?;
     let reads = pool
-        .read_targets(targets, daemon.clock.now().timestamp_millis())
+        .read_targets(
+            targets,
+            crate::internal::clock(daemon).now().timestamp_millis(),
+        )
         .await
         .map_err(per_move)?;
     let pool = pool.clone();
@@ -3697,7 +3700,10 @@ pub async fn refresh_cliproxy_telemetry(
     let reader = reader.unwrap_or_else(|| daemon_reader(daemon));
     let pool = daemon_pool(daemon, reader, false)?;
     let reads = pool
-        .read_targets(targets, daemon.clock.now().timestamp_millis())
+        .read_targets(
+            targets,
+            crate::internal::clock(daemon).now().timestamp_millis(),
+        )
         .await?;
     let snapshots: Vec<_> = reads.into_values().filter_map(Result::ok).collect();
     let applied = snapshots.len();

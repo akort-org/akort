@@ -1140,7 +1140,10 @@ impl ExternalPoolConfig {
         Self {
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
-            containment: Some(ContainmentPolicy::from_daemon(daemon)),
+            containment: Some(
+                ContainmentPolicy::new()
+                    .with_allow_uncontained_local_workers(daemon.allow_uncontained_local_workers()),
+            ),
             state_dir,
             http_client: Arc::new(HyperStreamableHttpClient),
             workspaces: Arc::default(),
@@ -3460,7 +3463,7 @@ async fn settle_external_tool_effect(
         .map_err(|rej| McpError::from_issue(rej.issue()))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support {
     use super::*;
 
