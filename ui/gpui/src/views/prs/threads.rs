@@ -1,6 +1,6 @@
 //! Review threads tab: resolve, reply and quote.
 
-use super::ui::{PrContext, page, pill, plural, refresh_button, row, section_bar};
+use super::ui::{PrContext, page, plural, refresh_button, row, section_bar};
 use super::*;
 use crate::components::Tone;
 
@@ -173,7 +173,7 @@ fn render_thread(
                         .flex_none(),
                 )
                 .child(div().flex_1())
-                .child(pill(status, tone)),
+                .child(components::tone_pill(status, tone)),
         );
     if replying {
         card = card.child(reply_row(ctx, thread, idx, &thread_id, cx));

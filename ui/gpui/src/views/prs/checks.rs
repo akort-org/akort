@@ -1,7 +1,7 @@
 //! Checks tab.
 
 use super::actions::open_pr_owner_or_toast;
-use super::ui::{PrContext, list_card, page, pill, refresh_button, row, section_bar};
+use super::ui::{PrContext, list_card, page, refresh_button, row, section_bar};
 use super::*;
 use crate::components::Tone;
 
@@ -108,7 +108,7 @@ pub(super) fn render_checks(
                 .child(ctx.code(check_name(check)).flex_1().min_w_0().truncate())
                 .children((!short_sha.is_empty()).then(|| ctx.code_meta(short_sha).flex_none()));
             line = if failed {
-                line.child(pill(label, tone))
+                line.child(components::tone_pill(label, tone))
                     .child(send_control(owner.clone(), idx, cx))
             } else {
                 line.child(ctx.meta(label).flex_none())

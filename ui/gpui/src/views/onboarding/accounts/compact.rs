@@ -14,7 +14,7 @@ use crate::theme::{self, Token};
 
 use super::super::chrome::{
     BG_ELEVATED, BG_SIDEBAR, BORDER_CARD, BORDER_SUBTLE, STATE_ROSE, TEXT_BODY, TEXT_INK,
-    TEXT_MUTED, TEXT_TERTIARY, checkbox_box, mixed_box,
+    TEXT_MUTED, TEXT_TERTIARY, mixed_box,
 };
 use super::actions::{open_add_form, toggle, toggle_all};
 use super::copy::{Stage, StepView};
@@ -114,8 +114,8 @@ fn header(view: &StepView, locked: bool, bump: f32, cx: &mut Context<DesktopSess
         .cursor_pointer()
         .child(
             match look {
-                "none" => checkbox_box(false),
-                "all" => checkbox_box(true),
+                "none" => components::checkbox(false),
+                "all" => components::checkbox(true),
                 _ => mixed_box(),
             }
             .debug_selector(move || format!("accounts-select-all:{look}")),

@@ -7,9 +7,10 @@ use gpui::{
 
 use super::SettingsUiState;
 use crate::components;
+pub(in crate::views) use crate::components::{switch, switch_locked, switch_unavailable};
 pub(in crate::views) use crate::form::{
     code_row, col, divided, field, input_frame, notice, row, rows_card, section, setting_row,
-    switch, switch_locked, switch_unavailable, title_block,
+    title_block,
 };
 use crate::session::DesktopSession;
 use crate::theme;

@@ -1,12 +1,20 @@
 //! Buttons and segmented controls.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::{icon, sans, text_tooltip};
+use super::{icon, sans, text, text_tooltip};
 use crate::theme::{self, Token, radius};
+
+const BRAND_PRIMARY: Token = Token(0x3064E8);
+const BG_ELEVATED: Token = Token(0x181B23);
+const BG_TONAL: Token = Token(0x1E222D);
+const BORDER_CARD: Token = Token(0x282E3D);
+const TEXT_BODY: Token = Token(0xD5D9E4);
+const TEXT_MUTED: Token = Token(0x9FA7B8);
 
 fn button(
     id: impl Into<ElementId>,
@@ -169,6 +177,65 @@ pub fn icon_button(
     } else {
         base.hover(|s| s.bg(theme::RAISED))
     }
+}
+
+/// The taller filled button of a setup step.
+pub fn large_primary_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    bump: f32,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .h(px(36.0))
+        .px(px(18.0))
+        .rounded(px(8.0))
+        .bg(if enabled { BRAND_PRIMARY } else { BG_ELEVATED })
+        .text_color(if enabled {
+            theme::ON_PRIMARY
+        } else {
+            TEXT_MUTED
+        })
+        .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
+        .font_weight(FontWeight::MEDIUM)
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(BRAND_PRIMARY.alpha(0.9)))
+        })
+        .child(label.into())
+}
+
+/// The taller neutral button of a setup step.
+pub fn large_secondary_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    bump: f32,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .h(px(34.0))
+        .px(px(14.0))
+        .rounded(px(8.0))
+        .bg(BG_ELEVATED)
+        .border_1()
+        .border_color(BORDER_CARD)
+        .hover(|s| s.bg(BG_TONAL))
+        .cursor_pointer()
+        .child(
+            text(theme::size::CHROME + bump, TEXT_BODY, label.into())
+                .font_weight(FontWeight::MEDIUM),
+        )
 }
 
 /// The track holding [`segment`]s.

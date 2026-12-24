@@ -22,7 +22,7 @@ use super::model::{
 use super::state::ui_state;
 use super::{
     BG_ELEVATED, BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED, action_banner, badge_chip,
-    checkbox_box, notice_banner,
+    notice_banner,
 };
 
 fn render_item_groups(
@@ -212,7 +212,7 @@ fn render_item_groups(
                 let (mid, iid) = (manifest_id.to_owned(), id_str);
                 row = row
                     .cursor_pointer()
-                    .child(checkbox_box(checked))
+                    .child(components::checkbox_compact(checked))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let st = ui_state(cx);
                         let set = st.deselected_items.entry(mid.clone()).or_default();

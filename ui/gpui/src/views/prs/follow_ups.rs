@@ -1,6 +1,6 @@
 //! Follow-ups tab: triage what the review left behind.
 
-use super::ui::{PrContext, page, pill, row, section_bar, tag};
+use super::ui::{PrContext, page, row, section_bar, tag};
 use super::*;
 use crate::components::Tone;
 
@@ -56,7 +56,7 @@ fn render_follow_up(
                 .gap(px(8.0))
                 .child(tag(follow_up_kind_label(finding.kind), Tone::Neutral))
                 .child(div().flex_1())
-                .child(pill(status, tone)),
+                .child(components::tone_pill(status, tone)),
         )
         .child(ctx.body(finding.summary.clone()).text_color(theme::INK))
         .child(

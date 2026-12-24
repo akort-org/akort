@@ -1,13 +1,13 @@
 //! Footer: approve, land and send, with what is blocking them alongside.
 
-use super::ui::{GUTTER, PrContext, col, pill, row};
+use super::ui::{GUTTER, PrContext, col, row};
 use super::*;
 use crate::components::Tone;
 
 fn approve_control(ctx: &PrContext<'_>, cx: &mut Context<DesktopSession>) -> AnyElement {
     let head = ctx.head().to_owned();
     if ctx.pr.is_some_and(is_pr_approved_at_head) {
-        return pill(PR_APPROVED_BADGE_LABEL, Tone::Positive)
+        return components::tone_pill(PR_APPROVED_BADGE_LABEL, Tone::Positive)
             .id("pr-approved-badge")
             .tooltip(components::text_tooltip(pr_approved_tooltip(&head)))
             .into_any_element();

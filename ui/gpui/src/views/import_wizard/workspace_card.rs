@@ -16,9 +16,9 @@ use super::state::ui_state;
 use super::workspace_data::WorkspacePickerSummary;
 use super::workspace_ops::trigger_workspace_import;
 use super::{
-    BG_ELEVATED, BG_SELECTED_TINT, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_PRIMARY, BRAND_INDIGO,
-    BRAND_PRIMARY, STATE_RUNNING, STATUS_BLUE, STATUS_POSITIVE, STATUS_WARN, TEXT_BODY, TEXT_INK,
-    TEXT_MUTED, TEXT_TERTIARY,
+    BG_ELEVATED, BG_SELECTED_TINT, BG_TONAL, BORDER_CARD, BORDER_PRIMARY, BRAND_PRIMARY,
+    STATE_RUNNING, STATUS_BLUE, STATUS_POSITIVE, STATUS_WARN, TEXT_BODY, TEXT_INK, TEXT_MUTED,
+    TEXT_TERTIARY,
 };
 
 fn repo_icon_spec(name: &str) -> (&'static str, Token, Token) {
@@ -70,22 +70,6 @@ fn source_tag_chip(source: WorkspaceSourceKind, bump: f32) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(source.badge_label())
-}
-
-pub(super) fn picker_checkbox(checked: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(18.0))
-        .rounded(px(4.0))
-        .bg(if checked { BRAND_INDIGO } else { BG_SIDEBAR })
-        .border_1()
-        .border_color(if checked { BRAND_INDIGO } else { BORDER_CARD })
-        .when(checked, |el| {
-            el.child(components::icon("check", 12.0, theme::ON_PRIMARY))
-        })
 }
 
 pub(super) fn bucket_pill(
@@ -193,7 +177,7 @@ pub(super) fn render_repo_card(
         .items_start()
         .min_w_0()
         .gap(px(10.0))
-        .child(div().pt(px(2.0)).child(picker_checkbox(selected)))
+        .child(div().pt(px(2.0)).child(components::checkbox(selected)))
         .child(
             div()
                 .flex()
@@ -319,7 +303,7 @@ pub(super) fn render_opt_in_row(
                     .gap(px(10.0))
                     .flex_1()
                     .min_w_0()
-                    .child(picker_checkbox(keep_older))
+                    .child(components::checkbox(keep_older))
                     .child(
                         components::text(
                             theme::size::CHROME + bump,

@@ -50,9 +50,7 @@ impl NodeStatus {
     }
 
     pub(super) fn pill(&self, bump: f32) -> Div {
-        components::state_pill(self.label.clone(), self.fg, self.fill)
-            .whitespace_nowrap()
-            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+        components::state_pill_scaled(self.label.clone(), self.fg, self.fill, bump)
     }
 }
 

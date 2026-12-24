@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::components::{
     Tone, any, count_pill, empty_state, icon, primary_button, secondary_button, segment, segmented,
-    state_pill, text,
+    state_pill, switch_compact, text,
 };
 use crate::layout::LayoutRects;
 use crate::session::DesktopSession;
@@ -120,26 +120,6 @@ fn click(
     any(el.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| f(s, cx))))
 }
 
-/// The track and knob of an on/off switch; the caller adds the id and handler.
-fn switch(on: bool) -> Div {
-    let (track, knob) = if on {
-        (theme::PRIMARY, theme::ON_PRIMARY)
-    } else {
-        (theme::SURFACE_ACTIVE, theme::MUTED)
-    };
-    let base = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(32.0))
-        .h(px(18.0))
-        .p(px(2.0))
-        .rounded(px(radius::PILL))
-        .bg(track);
-    if on { base.justify_end() } else { base }
-        .child(div().size(px(14.0)).rounded(px(radius::PILL)).bg(knob))
-}
-
 fn enabled_switch(
     id: impl Into<SharedString>,
     s: &DesktopSession,
@@ -148,7 +128,7 @@ fn enabled_switch(
 ) -> AnyElement {
     let id = id.into();
     let selector = id.clone();
-    let base = switch(task.enabled)
+    let base = switch_compact(task.enabled)
         .id(id)
         .debug_selector(move || selector.to_string());
     if s.schedule_busy_ids.contains(&task.id) {

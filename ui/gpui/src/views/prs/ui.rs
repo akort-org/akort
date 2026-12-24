@@ -114,10 +114,6 @@ pub(super) fn tag(label: impl Into<SharedString>, tone: Tone) -> Div {
         .font_weight(FontWeight::MEDIUM)
 }
 
-pub(super) fn pill(label: impl Into<SharedString>, tone: Tone) -> Div {
-    components::state_pill(label, tone.fg(), tone.fill())
-}
-
 /// Section title, its summary and a quiet refresh.
 pub(super) fn section_bar(
     ctx: &PrContext<'_>,

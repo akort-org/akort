@@ -13,7 +13,6 @@ mod workspace_ops;
 #[cfg(test)]
 mod tests;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
@@ -65,7 +64,6 @@ pub(super) const TEXT_BODY: Token = Token(0xD5D9E4);
 pub(super) const TEXT_MUTED: Token = Token(0x9FA7B8);
 pub(super) const TEXT_TERTIARY: Token = Token(0x8D96AA);
 pub(super) const BRAND_PRIMARY: Token = Token(0x3064E8);
-pub(super) const BRAND_INDIGO: Token = Token(0x6366F1);
 pub(super) const STATE_RUNNING: Token = Token(0x6EE7B7);
 pub(super) const STATUS_POSITIVE: Token = Token(0x11342C);
 pub(super) const STATUS_BLUE: Token = Token(0x162B4D);
@@ -142,23 +140,6 @@ pub(super) fn action_banner(text: String, ok: bool, bump: f32) -> Div {
                 .flex_1()
                 .min_w_0(),
         )
-}
-
-pub(super) fn checkbox_box(checked: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(15.0))
-        .rounded(px(4.0))
-        .bg(if checked { BRAND_INDIGO } else { BG_SIDEBAR })
-        .border_1()
-        .border_color(if checked { BRAND_INDIGO } else { BORDER_CARD })
-        .text_size(px(10.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(theme::ON_PRIMARY)
-        .when(checked, |box_el| box_el.child("✓"))
 }
 
 pub fn render_import_wizard(

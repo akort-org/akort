@@ -12,7 +12,7 @@ use crate::views::import_wizard::{
 
 use super::chrome::{
     BG_SELECTED_TINT, BORDER_PRIMARY, STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_INK, footer_bar,
-    ghost_link_btn, primary_cta_btn, secondary_btn,
+    ghost_link_btn,
 };
 use super::shell::{OnboardingStageGeometry, StepContent, step_head};
 
@@ -69,7 +69,7 @@ pub(super) fn render_step_workspaces(
         "Continue →".to_owned()
     };
 
-    let footer_left = secondary_btn("import-back", "← Back", bump)
+    let footer_left = components::large_secondary_button("import-back", "← Back", bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
             s.open_management(
                 Some(ManagementView::Onboarding(OnboardingStep::Connect)),
@@ -92,12 +92,15 @@ pub(super) fn render_step_workspaces(
             )),
         )
         .child(
-            primary_cta_btn("import-next", cta_label, ready, bump).when(ready, |el| {
-                el.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.status_notice = None;
-                    trigger_workspace_import_with_advance(s, Some(OnboardingStep::Stages), cx);
-                }))
-            }),
+            components::large_primary_button("import-next", cta_label, ready, bump).when(
+                ready,
+                |el| {
+                    el.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.status_notice = None;
+                        trigger_workspace_import_with_advance(s, Some(OnboardingStep::Stages), cx);
+                    }))
+                },
+            ),
         )
         .into_any_element();
 

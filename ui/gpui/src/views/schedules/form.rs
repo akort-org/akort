@@ -201,7 +201,7 @@ impl Form<'_> {
                     .child(title(size::NODE_TITLE + self.bump, label).truncate())
                     .child(text(size::CHROME_SMALL + self.bump, theme::MUTED, hint)),
             )
-            .child(switch(on));
+            .child(switch_compact(on));
         click(item, cx, move |s, cx| s.mutate_schedule_draft(&flip, cx))
     }
 }

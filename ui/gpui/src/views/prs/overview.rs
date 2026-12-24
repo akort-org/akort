@@ -2,7 +2,7 @@
 
 use super::evidence::render_witness;
 use super::ui::{
-    PrContext, col, menu_card, menu_row, open_file, open_tab_button, page, pill, plural, row, tag,
+    PrContext, col, menu_card, menu_row, open_file, open_tab_button, page, plural, row, tag,
 };
 use super::*;
 use crate::components::Tone;
@@ -108,7 +108,9 @@ fn render_guide_card(
                     theme::size::NODE_TITLE + ctx.bump,
                     "Review guide",
                 ))
-                .when(narrative.stale, |r| r.child(pill("Stale", Tone::Warn)))
+                .when(narrative.stale, |r| {
+                    r.child(components::tone_pill("Stale", Tone::Warn))
+                })
                 .child(div().flex_1())
                 .child(guide_actions(ctx, cx)),
         );
@@ -183,7 +185,7 @@ fn render_failing_card(
         .child(
             row()
                 .gap(px(10.0))
-                .child(pill(
+                .child(components::tone_pill(
                     if summary.failed == 1 {
                         "Failed check"
                     } else {

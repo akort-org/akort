@@ -67,6 +67,18 @@ pub fn state_pill(label: impl Into<SharedString>, fg: Token, fill: Token) -> Div
         .child(label.into())
 }
 
+/// A [`state_pill`] coloured by `tone`.
+pub fn tone_pill(label: impl Into<SharedString>, tone: Tone) -> Div {
+    state_pill(label, tone.fg(), tone.fill())
+}
+
+/// A one-line [`state_pill`] whose text follows the type `bump`.
+pub fn state_pill_scaled(label: impl Into<SharedString>, fg: Token, fill: Token, bump: f32) -> Div {
+    state_pill(label, fg, fill)
+        .whitespace_nowrap()
+        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+}
+
 pub fn count_pill(n: usize, tone: Tone) -> Div {
     pill(tone.fg(), tone.fill())
         .justify_center()

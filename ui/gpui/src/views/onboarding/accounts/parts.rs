@@ -12,7 +12,7 @@ use crate::theme::{self, Token};
 
 use super::super::chrome::{
     BG_ELEVATED, BG_TONAL, BORDER_CARD, BRAND_PRIMARY, STATE_ROSE, STATE_RUNNING, STATE_WAITING,
-    STATUS_POSITIVE, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, checkbox_box,
+    STATUS_POSITIVE, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY,
 };
 use super::actions::{change_refused_name, copy_rows, sign_in_instead};
 use super::copy::failure_sentence;
@@ -124,7 +124,7 @@ fn lead(child: impl IntoElement) -> Div {
 
 pub(super) fn row_lead(state: &RowState, source: RowSource) -> Div {
     match state {
-        RowState::Ready { ticked, .. } => checkbox_box(*ticked),
+        RowState::Ready { ticked, .. } => components::checkbox(*ticked),
         RowState::Added => lead(components::icon("circle-check", 16.0, STATE_RUNNING)),
         RowState::AlreadyConnected { .. } if source == RowSource::ThisComputer => {
             lead(components::icon("circle-check", 16.0, STATE_RUNNING))

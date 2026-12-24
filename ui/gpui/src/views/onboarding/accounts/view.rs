@@ -10,7 +10,7 @@ use crate::components;
 use crate::session::DesktopSession;
 use crate::theme;
 
-use super::super::chrome::{TEXT_MUTED, TEXT_TERTIARY, footer_bar, primary_cta_btn, quiet_cta_btn};
+use super::super::chrome::{TEXT_MUTED, TEXT_TERTIARY, footer_bar, quiet_cta_btn};
 use super::super::shell::{StepContent, step_head};
 use super::actions::{copy_ticked, open_next_step};
 use super::add_form::render_add_form;
@@ -49,8 +49,12 @@ fn main_button(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> 
     let selector = format!("accounts-continue:{label}");
     // The outer box only names the label for tests; the button inside it takes the click.
     let el = match button.kind {
-        ButtonKind::Primary => primary_cta_btn("accounts-continue", label, true, bump),
-        ButtonKind::Off => primary_cta_btn("accounts-continue", label, false, bump),
+        ButtonKind::Primary => {
+            components::large_primary_button("accounts-continue", label, true, bump)
+        }
+        ButtonKind::Off => {
+            components::large_primary_button("accounts-continue", label, false, bump)
+        }
         ButtonKind::Quiet => quiet_cta_btn("accounts-continue", label, bump),
     };
     let action = button.action;

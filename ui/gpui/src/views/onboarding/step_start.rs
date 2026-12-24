@@ -16,7 +16,6 @@ use super::accounts::StepView;
 use super::chrome::{
     BG_ELEVATED, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE, STATE_RUNNING,
     STATUS_ERROR_BG, STATUS_ERROR_FG, TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY, footer_bar,
-    primary_cta_btn, secondary_btn,
 };
 use super::projects_cache::last_created_project_id_for_env;
 use super::shell::{StepContent, step_head};
@@ -290,7 +289,7 @@ pub(super) fn render_step_start(
             "Repositories, worktrees, and account homes stay local on this machine. Model requests go only to providers you enabled.",
         ));
 
-    let footer_left = secondary_btn("launch-back", "← Back", bump)
+    let footer_left = components::large_secondary_button("launch-back", "← Back", bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
             s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Stages)), cx);
         }))
@@ -308,22 +307,26 @@ pub(super) fn render_step_start(
         .items_center()
         .gap(px(10.0))
         .child(
-            secondary_btn("onboard-new-thread-popover", "New thread…", bump).on_click(cx.listener(
-                |s, _: &ClickEvent, _, cx| {
+            components::large_secondary_button("onboard-new-thread-popover", "New thread…", bump)
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     sync_workflow_to_session(s, cx);
                     s.open_management(None, cx);
                     s.open_new_thread_popover(cx);
-                },
-            )),
+                })),
         )
         .child(
-            primary_cta_btn("onboard-launch-thread", launch_label, !launching, bump)
-                .debug_selector(|| "onboard-launch-thread".to_owned())
-                .when(!launching, |button| {
-                    button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        launch_first_thread_from_onboarding(s, cx);
-                    }))
-                }),
+            components::large_primary_button(
+                "onboard-launch-thread",
+                launch_label,
+                !launching,
+                bump,
+            )
+            .debug_selector(|| "onboard-launch-thread".to_owned())
+            .when(!launching, |button| {
+                button.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    launch_first_thread_from_onboarding(s, cx);
+                }))
+            }),
         )
         .into_any_element();
 

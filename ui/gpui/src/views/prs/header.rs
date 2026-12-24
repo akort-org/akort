@@ -1,6 +1,6 @@
 //! PR switcher, the one PR header and its tabs.
 
-use super::ui::{GUTTER, PrContext, pill, row};
+use super::ui::{GUTTER, PrContext, row};
 use super::*;
 use crate::components::Tone;
 
@@ -123,7 +123,9 @@ pub(super) fn render_pr_header(
                 .min_w_0()
                 .truncate(),
         )
-        .when(pr.is_some(), |r| r.child(pill(badge_text, badge_tone)));
+        .when(pr.is_some(), |r| {
+            r.child(components::tone_pill(badge_text, badge_tone))
+        });
 
     let mut header = div()
         .flex()

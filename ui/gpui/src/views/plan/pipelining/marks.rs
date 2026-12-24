@@ -50,10 +50,7 @@ fn badges(row: &v1::NodePipelining, reconciling: bool) -> Vec<PlanNodeBadge> {
 }
 
 pub(super) fn pill(badge: &PlanNodeBadge, bump: f32) -> Div {
-    components::state_pill(badge.label.clone(), badge.fg, badge.bg)
-        .h(px(BADGE_H))
-        .whitespace_nowrap()
-        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+    components::state_pill_scaled(badge.label.clone(), badge.fg, badge.bg, bump).h(px(BADGE_H))
 }
 
 /// Makes `look` open the node's panel without the click reaching the card or the canvas.

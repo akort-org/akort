@@ -1,14 +1,13 @@
-//! Cards, rows, switches and fields shared by every settings-like form.
+//! Cards, rows and fields shared by every settings-like form.
 
 use gpui::{
-    AnyElement, App, Div, ElementId, Entity, Focusable as _, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    AnyElement, App, Div, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::components::{self, Tone};
 use crate::text_input::TextInput;
-use crate::theme::{self, Token};
+use crate::theme;
 
 pub(crate) fn row() -> Div {
     div().flex().flex_row().items_center().min_w_0()
@@ -39,12 +38,12 @@ pub(crate) fn divided(rows: impl IntoIterator<Item = AnyElement>) -> Div {
 }
 
 /// A card holding only [`divided`] rows.
-pub(crate) fn rows_card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
+pub fn rows_card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
     components::card().child(divided(rows))
 }
 
 /// Title and optional explanation on the left, one control on the right.
-pub(crate) fn setting_row(
+pub fn setting_row(
     title: impl Into<SharedString>,
     detail: Option<SharedString>,
     control: impl IntoElement,
@@ -90,69 +89,6 @@ pub(crate) fn code_row(
                 .min_w_0()
                 .truncate(),
         )
-}
-
-fn switch_track(id: impl Into<ElementId>, on: bool, track: Token, thumb: Token) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(34.0))
-        .h(px(20.0))
-        .p(px(2.0))
-        .rounded_full()
-        .border_1()
-        .border_color(if on { track } else { theme::HOVER_EDGE })
-        .bg(track)
-        .child(div().size(px(14.0)).rounded_full().bg(thumb));
-    if on { base.justify_end() } else { base }
-}
-
-pub(crate) fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
-    let (track, thumb) = if on {
-        (theme::PRIMARY, theme::ON_PRIMARY)
-    } else {
-        (theme::RAISED, theme::TERTIARY)
-    };
-    switch_track(id, on, track, thumb)
-        .cursor_pointer()
-        .hover(|s| s.border_color(theme::EDGE_IDLE))
-        .focus(|s| s.border_color(theme::FOCUS))
-        .tooltip(components::text_tooltip(if on {
-            "On. Click to turn off."
-        } else {
-            "Off. Click to turn on."
-        }))
-}
-
-pub(crate) fn switch_unavailable(
-    id: impl Into<ElementId>,
-    reason: impl Into<SharedString>,
-) -> Stateful<Div> {
-    switch_track(id, false, theme::NAV, theme::EDGE)
-        .cursor_not_allowed()
-        .tooltip(components::text_tooltip(reason))
-}
-
-/// A switch that cannot change right now but still shows its confirmed value.
-pub(crate) fn switch_locked(
-    id: impl Into<ElementId>,
-    on: bool,
-    reason: impl Into<SharedString>,
-) -> Stateful<Div> {
-    let (track, thumb) = if on {
-        (theme::EDGE, theme::BODY)
-    } else {
-        (theme::NAV, theme::EDGE)
-    };
-    let state = if on { "On" } else { "Off" };
-    switch_track(id, on, track, thumb)
-        .cursor_not_allowed()
-        .tooltip(components::text_tooltip(format!(
-            "{state}. {}",
-            reason.into()
-        )))
 }
 
 /// A framed input as wide as its place; a click anywhere in the frame focuses it.

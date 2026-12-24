@@ -26,7 +26,7 @@ fn render_run(ctx: &PrContext<'_>, id: SharedString, run: &Run<'_>) -> AnyElemen
         .child(
             row()
                 .gap(px(8.0))
-                .child(super::ui::pill(run.label, run.tone))
+                .child(components::tone_pill(run.label, run.tone))
                 .child(ctx.code_meta(format!("{short} · exit {}", run.exit_code))),
         );
     if !run.excerpt.trim().is_empty() {

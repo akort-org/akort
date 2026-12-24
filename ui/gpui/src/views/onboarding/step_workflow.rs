@@ -11,8 +11,7 @@ use crate::theme;
 use super::chrome::{
     BG_ELEVATED, BG_SELECTED_TINT, BG_SIDEBAR, BG_TONAL, BORDER_CARD, BORDER_HAIRLINE,
     BORDER_PRIMARY, STATE_RUNNING, STATUS_POSITIVE, STATUS_POSITIVE_BORDER, TEXT_BODY, TEXT_INK,
-    TEXT_MUTED, TEXT_TERTIARY, checkbox_box, footer_bar, ghost_link_btn, primary_cta_btn,
-    secondary_btn,
+    TEXT_MUTED, TEXT_TERTIARY, footer_bar, ghost_link_btn,
 };
 use super::shell::{StepContent, step_head};
 use super::state::{
@@ -99,7 +98,7 @@ fn render_workflow_card(
                                 )
                             }),
                     )
-                    .child(checkbox_box(selected)),
+                    .child(components::checkbox(selected)),
             )
             .child(components::text(
                 theme::size::CHROME + bump,
@@ -273,7 +272,7 @@ pub(super) fn render_step_workflow(
                 )),
         );
 
-    let footer_left = secondary_btn("stages-back", "← Back", bump)
+    let footer_left = components::large_secondary_button("stages-back", "← Back", bump)
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
             s.open_management(
                 Some(ManagementView::Onboarding(OnboardingStep::Project)),
@@ -295,12 +294,11 @@ pub(super) fn render_step_workflow(
             )),
         )
         .child(
-            primary_cta_btn("stages-next", "Continue to start →", true, bump).on_click(
-                cx.listener(|s, _: &ClickEvent, _, cx| {
+            components::large_primary_button("stages-next", "Continue to start →", true, bump)
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     sync_workflow_to_session(s, cx);
                     s.open_management(Some(ManagementView::Onboarding(OnboardingStep::Launch)), cx);
-                }),
-            ),
+                })),
         )
         .into_any_element();
 

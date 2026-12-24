@@ -1,7 +1,5 @@
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, ParentElement, SharedString, Stateful, Styled,
-    div, px,
+    AnyElement, Div, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div, px,
 };
 
 use crate::components;
@@ -83,59 +81,12 @@ pub(super) fn step_index_of(step: OnboardingStep) -> usize {
     }
 }
 
-pub(super) fn checkbox_box(checked: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(18.0))
-        .rounded(px(4.0))
-        .bg(if checked { BRAND_INDIGO } else { BG_SIDEBAR })
-        .border_1()
-        .border_color(if checked { BRAND_INDIGO } else { BORDER_CARD })
-        .when(checked, |el| {
-            el.child(components::icon("check", 12.0, theme::ON_PRIMARY))
-        })
-}
-
 /// Some of the boxes it stands for are ticked, not all.
 pub(super) fn mixed_box() -> Div {
-    checkbox_box(false)
+    components::checkbox(false)
         .bg(BRAND_INDIGO)
         .border_color(BRAND_INDIGO)
         .child(div().w(px(8.0)).h(px(2.0)).bg(theme::ON_PRIMARY))
-}
-
-pub(super) fn primary_cta_btn(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    bump: f32,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .flex_none()
-        .h(px(36.0))
-        .px(px(18.0))
-        .rounded(px(8.0))
-        .bg(if enabled { BRAND_PRIMARY } else { BG_ELEVATED })
-        .text_color(if enabled {
-            theme::ON_PRIMARY
-        } else {
-            TEXT_MUTED
-        })
-        .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
-        .font_weight(FontWeight::MEDIUM)
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(BRAND_PRIMARY.alpha(0.9)))
-        })
-        .child(label.into())
 }
 
 /// The main button of a step when going on is possible but not the point.
@@ -144,38 +95,12 @@ pub(super) fn quiet_cta_btn(
     label: impl Into<SharedString>,
     bump: f32,
 ) -> Stateful<Div> {
-    primary_cta_btn(id, label, false, bump)
+    components::large_primary_button(id, label, false, bump)
         .border_1()
         .border_color(BORDER_CARD)
         .text_color(TEXT_INK)
         .cursor_pointer()
         .hover(|s| s.bg(BG_TONAL))
-}
-
-pub(super) fn secondary_btn(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    bump: f32,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .flex_none()
-        .h(px(34.0))
-        .px(px(14.0))
-        .rounded(px(8.0))
-        .bg(BG_ELEVATED)
-        .border_1()
-        .border_color(BORDER_CARD)
-        .hover(|s| s.bg(BG_TONAL))
-        .cursor_pointer()
-        .child(
-            components::text(theme::size::CHROME + bump, TEXT_BODY, label.into())
-                .font_weight(FontWeight::MEDIUM),
-        )
 }
 
 pub(super) fn ghost_link_btn(
