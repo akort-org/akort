@@ -369,9 +369,10 @@ fn sidebar_collapse_is_reversible() {
 
 #[test]
 fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
-    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let views = src.join("views");
     let mut dirs = vec![views.join("shell"), views.join("home")];
-    let mut files = Vec::new();
+    let mut files = vec![src.join("format.rs")];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).expect("read view module") {
             let path = entry.expect("dir entry").path();
@@ -389,7 +390,7 @@ fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
         );
     }
     assert!(
-        files.len() >= 9,
+        files.len() >= 10,
         "expected every shell module, got {files:?}"
     );
     for path in files {

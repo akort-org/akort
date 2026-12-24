@@ -126,6 +126,7 @@ fn docs_production_source_contains_no_fixture_names_or_plumbing_banner() {
         include_str!("markdown.rs"),
         include_str!("model.rs"),
         include_str!("reader.rs"),
+        include_str!("../../session/docs.rs"),
     ];
     for src in sources {
         for forbidden in [
