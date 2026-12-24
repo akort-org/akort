@@ -250,7 +250,7 @@ fn as_owner<T>(daemon: &AkortDaemon, message: T) -> Request<T> {
 
 /// Runs `op` on the writer thread's counters: `op` must do its transcript work in writer jobs only.
 async fn on_writer<R>(daemon: &AkortDaemon, op: impl Future<Output = R>) -> (R, Work) {
-    let run = |job: fn() -> Work| crate::internal::store(&daemon).run(move |_| job());
+    let run = |job: fn() -> Work| crate::internal::store(daemon).run(move |_| job());
     run(transcript_work::take).await.expect("reset");
     let result = op.await;
     (result, run(transcript_work::take).await.expect("take"))
