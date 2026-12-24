@@ -4,9 +4,9 @@ use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
 use crate::session::{DesktopSession, StagedHandoff, WindowKey};
+use crate::test_support::scale::{coordinator_id, mission_id, put_row};
 use crate::views::agent_chat::overlays::open_lightbox_for_window;
 use crate::views::popout::PopoutView;
-use crate::views::scale_support::{coordinator_id, mission_id, put_row};
 use crate::views::shell::root::AGE_TICK;
 use crate::views::tree::hover::TreeWindowRegistry;
 

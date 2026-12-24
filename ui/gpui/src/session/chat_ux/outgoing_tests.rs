@@ -8,9 +8,10 @@ use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 use super::OutgoingPhase;
 use crate::scale_counters::Surface;
 use crate::session::interests::{COORDINATOR_QUEUE, COORDINATOR_TRANSCRIPT};
+use crate::test_support::scale::{Scale, mission_id, put_row, row_id, thread_id};
 use crate::v1;
 use crate::views::coordinator::coordinator_composer_focus_handle;
-use crate::views::scale_support::{Scale, ScaleApp, mission_id, put_row, row_id, thread_id};
+use crate::window_tests::scale::ScaleApp;
 
 const TEXT: &str = "Look at the map";
 const ROWS: usize = 40;

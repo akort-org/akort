@@ -1,7 +1,8 @@
 use gpui::{Modifiers, TestAppContext};
 
 use super::*;
-use crate::views::scale_support::{Scale, ScaleApp, row_id, text_row, thread_id};
+use crate::test_support::scale::{Scale, row_id, text_row, thread_id};
+use crate::window_tests::scale::ScaleApp;
 
 #[test]
 fn a_jump_waits_for_the_conversation_that_was_clicked() {

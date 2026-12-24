@@ -10,10 +10,11 @@ use super::header::{Favicon, HeaderContent, HeaderModel, MenuModel, ThreadHeader
 use super::status::{StatusModel, UsageTotals};
 use super::{ArcMemo, OpenRequests};
 use crate::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
+use crate::test_support::scale::{Scale, coordinator_id, mission_id, thread_id};
 use crate::theme::AgentState;
 use crate::v1;
-use crate::views::scale_support::{Scale, ScaleApp, coordinator_id, mission_id, thread_id};
 use crate::views::shell::ShellUiState;
+use crate::window_tests::scale::ScaleApp;
 
 fn open(cx: &mut TestAppContext) -> ScaleApp {
     let scale = Scale {

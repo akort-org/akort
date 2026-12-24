@@ -44,6 +44,8 @@ mod schedules;
 mod send;
 mod settings_nav;
 mod targets;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod thread_launch;
@@ -67,14 +69,14 @@ pub use agent::{
 };
 pub(crate) use capture_onboarding::{CAPTURED_NAME, OnboardingCapture, found_row_id};
 pub(crate) use capture_settings::CaptureSettings;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
 pub(crate) use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStatus};
 pub use chat_ux::{OutgoingMessage, OutgoingPhase};
 pub use docs::active_docs_project_id;
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use home::OWNER_REQUEST_READS;
 use import_ops::execute_workspace_import_op;
 use interests::{

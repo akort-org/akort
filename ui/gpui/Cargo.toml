@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fixtures, work counters and probes for other crates' tests; not part of the public API.
+test-support = ["akort-client/test-support", "gpui/test-support"]
+
 [dependencies]
 akort-client.workspace = true
 akort-proto.workspace = true

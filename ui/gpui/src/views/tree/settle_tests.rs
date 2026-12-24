@@ -2,8 +2,9 @@ use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
 use crate::session::WindowKey;
+use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
 use crate::views::popout::PopoutView;
-use crate::views::scale_support::{Scale, ScaleApp, coordinator_id, mission_id, put_row};
+use crate::window_tests::scale::ScaleApp;
 
 /// Far more frames than a move of the camera that is made to end at once.
 const FRAME_LIMIT: usize = 10;

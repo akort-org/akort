@@ -5,11 +5,12 @@ use gpui::{
 };
 
 use super::*;
+use crate::test_support::scale::{Scale, put_row, row_id, thread_id};
 use crate::views::agent_chat::citations::TranscriptCitationUiState;
 use crate::views::agent_chat::delivery::TurnState;
 use crate::views::agent_chat::media::MediaArtifactCache;
 use crate::views::agent_chat::selectable_text::active_selection;
-use crate::views::scale_support::{Scale, ScaleApp, put_row, row_id, thread_id};
+use crate::window_tests::scale::ScaleApp;
 
 const ROWS: usize = 60;
 const PILL: &str = "jump-to-latest-message";

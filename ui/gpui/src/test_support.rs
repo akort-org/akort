@@ -10,6 +10,8 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 
 use crate::session::{DesktopSession, bootstrap_store};
 
+pub(crate) mod scale;
+
 /// `live` sessions have no shadow controls, so they probe the machine like a real one.
 pub(crate) fn test_session(cx: &mut TestAppContext, live: bool) -> Entity<DesktopSession> {
     // No worker threads: the gpui test scheduler rejects wake-ups from other threads.

@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use gpui::{Modifiers, TestAppContext};
 
-use super::scale_support::{Scale, ScaleApp, coordinator_id, mission_id, put_row};
-use super::tree::hover::ENTER_DELAY_MS;
+use super::scale::ScaleApp;
 use crate::scale_counters::{Counts, REGIONS, Rows, Surface};
 use crate::session::{ManagementView, TURN_ITEMS_READ};
+use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
+use crate::views::home;
+use crate::views::tree::hover::ENTER_DELAY_MS;
 
 const AGENTS: usize = 200;
 const THREADS: usize = 100;
@@ -265,7 +267,7 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
     home.assert_sidebar_drawn(0);
     // Budget: cards built per frame <= visible + overdraw, and only their threads read, to order them.
     let cards = home.counts.rows(Surface::Home);
-    let card = 1 + super::home::MAX_THREADS_PER_PROJECT;
+    let card = 1 + home::MAX_THREADS_PER_PROJECT;
     assert!(
         (card..=HOME_CARDS * card).contains(&cards.built),
         "{cards:?}"

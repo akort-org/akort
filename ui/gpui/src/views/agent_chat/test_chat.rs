@@ -7,12 +7,11 @@ use gpui::{
 
 use super::transcript::row_gap;
 use crate::session::WindowKey;
+use crate::test_support::scale::{Scale, coordinator_id, mission_id, put_row, row_id, thread_id};
 use crate::views::chat_view::registry::{self, Surface};
 use crate::views::chat_view::{ChatView, RowId};
 use crate::views::popout::PopoutView;
-use crate::views::scale_support::{
-    Scale, ScaleApp, coordinator_id, mission_id, put_row, row_id, thread_id,
-};
+use crate::window_tests::scale::ScaleApp;
 
 /// Less than the list measures ahead of scrolling.
 const STEP: f32 = 300.0;

@@ -4,8 +4,8 @@ use gpui::{TestAppContext, WindowId};
 
 use super::*;
 use crate::session::{ManagementView, PanelTab, SettingsPage};
+use crate::test_support::scale::{coordinator_id, put_row, thread_id};
 use crate::views::agent_chat::overlays::open_lightbox_for_window;
-use crate::views::scale_support::{coordinator_id, put_row, thread_id};
 
 const PAGE_PARTS: [Part; 6] = [
     Part::Rail,

@@ -10,7 +10,7 @@ use akort_client::{AkortStore, StoreSnapshot, ThreadPin};
 use super::super::interest_live_at_least;
 use crate::views::agent_chat::delivery::ActiveTurn;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Transcript rows read while looking for turns.
     pub(crate) static TURN_ITEMS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -19,13 +19,13 @@ thread_local! {
 /// The latest turn the loaded rows of `thread_id` name; a row without one does not end the running turn.
 fn latest_turn<'a>(snapshot: &'a StoreSnapshot, thread_id: &str) -> Option<&'a str> {
     let read = || snapshot.transcript.thread(thread_id)?.latest_turn_id();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         let (turn, cost) = akort_client::transcripts::measure(read);
         TURN_ITEMS_READ.with(|count| count.set(count.get() + cost.rows_visited));
         turn
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         read()
     }
@@ -229,7 +229,7 @@ impl ThreadTurns {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn covering(&self, thread_id: &str) -> Vec<String> {
         self.interests.with(|interests| {
             let mut ids: Vec<String> = interests

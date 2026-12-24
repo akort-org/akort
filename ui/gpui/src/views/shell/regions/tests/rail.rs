@@ -8,7 +8,7 @@ use super::*;
 use crate::favicon_cache::{FaviconCache, favicon_cache_key};
 use crate::scale_counters::{Counts, Surface};
 use crate::session::{DesktopSession, ManagementView, PanelTab};
-use crate::views::scale_support::{mission_id, put_row};
+use crate::test_support::scale::{mission_id, put_row};
 use crate::views::shell::ShellUiState;
 use crate::views::shell::models::rail::{RailModel, RailState};
 use crate::views::sidebar::RailContent;

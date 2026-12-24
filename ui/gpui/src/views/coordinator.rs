@@ -142,7 +142,7 @@ pub fn render_coordinator_with_state(
     ui: Option<&Entity<CoordinatorUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     crate::scale_counters::rendered(crate::scale_counters::Region::Chat);
     agent_chat::media::begin_media_frame(cx);
     agent_chat::rich_text::begin_rich_text_frame(cx);

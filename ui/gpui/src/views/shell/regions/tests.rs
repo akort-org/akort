@@ -14,9 +14,10 @@ use gpui::{Quad, TestAppContext, px, size};
 use super::frame::header_rect;
 use super::{Part, layout_for};
 use crate::layout::{LayoutRects, Rect};
+use crate::test_support::scale::Scale;
 use crate::v1;
 use crate::views::agent_chat::overlays::MediaPreviewItem;
-use crate::views::scale_support::{Scale, ScaleApp};
+use crate::window_tests::scale::ScaleApp;
 
 pub(super) fn open(cx: &mut TestAppContext) -> ScaleApp {
     let scale = Scale {

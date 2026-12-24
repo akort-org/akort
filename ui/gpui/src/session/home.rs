@@ -5,7 +5,7 @@ use gpui::Context;
 use super::{DesktopSession, ManagementView, PanelTab};
 use crate::v1;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     pub(crate) static OWNER_REQUEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -65,7 +65,7 @@ impl DesktopSession {
 
     /// Open owner requests for presentation; empty in the `w2-home-zero` capture.
     pub fn owner_requests(&self) -> Vec<&v1::OwnerRequest> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         OWNER_REQUEST_READS.with(|reads| reads.set(reads.get() + 1));
         if self.capture_home_zero {
             return Vec::new();

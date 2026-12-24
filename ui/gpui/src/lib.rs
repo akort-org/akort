@@ -1,5 +1,11 @@
 //! Akort desktop in GPUI: tokens, brand, pure geometry and Tree math, the shared `DesktopSession` and the view seam.
 
+// Until the crates are cut, nothing outside this one uses what `test-support` exposes.
+#![cfg_attr(
+    all(feature = "test-support", not(test)),
+    allow(dead_code, unused_imports)
+)]
+
 pub use akort_client::v1;
 
 pub mod assets;
@@ -30,7 +36,7 @@ pub(crate) mod providers;
 pub mod repaint;
 #[doc(hidden)]
 pub mod request_text;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod scale_counters;
 pub(crate) mod scan_slot;
 #[doc(hidden)]
@@ -38,11 +44,13 @@ pub mod schedule_form;
 pub mod session;
 pub mod shortcuts;
 pub(crate) mod surface;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support;
 pub mod text_input;
 pub mod theme;
 pub mod views;
+#[cfg(test)]
+mod window_tests;
 
 pub use assets::AkortAssets;
 pub use layout::{

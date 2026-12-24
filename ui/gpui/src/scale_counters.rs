@@ -1,8 +1,9 @@
 //! Work counters for the scale tests: region renders, and rows built and visited per surface.
 //!
-//! Compiled for tests only. Every count sits where the work happens, so work that later stops being
-//! done stops being counted. "Visited" is a row read outside building its element: scanned, looked
-//! up, ordered, compared or remeasured, once for each time that happens.
+//! Compiled for tests only, in the crate under test or through the `test-support` feature. Every
+//! count sits where the work happens, so work that later stops being done stops being counted.
+//! "Visited" is a row read outside building its element: scanned, looked up, ordered, compared or
+//! remeasured, once for each time that happens.
 
 use std::cell::{Cell, RefCell};
 

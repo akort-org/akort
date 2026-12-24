@@ -162,14 +162,14 @@ fn thread_activity(session: &DesktopSession, thread_id: &str) -> (Option<i64>, O
         let facts = ThreadFacts::of(&session.snapshot, thread_id);
         (facts.latest_at(), facts.latest_line())
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         use crate::scale_counters::{Surface, visited};
         let (activity, cost) = akort_client::transcripts::measure(read);
         visited(Surface::Tree, cost.rows_visited);
         activity
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         read()
     }
@@ -461,7 +461,7 @@ mod tests {
         };
         let expected = (Some(9), Some("Ran the tests".to_owned()));
         assert_eq!(read(&snapshot), expected);
-        crate::views::scale_support::summarize_threads(&mut snapshot);
+        crate::test_support::scale::summarize_threads(&mut snapshot);
         snapshot.transcript = Arc::default();
         assert_eq!(read(&snapshot), expected);
     }

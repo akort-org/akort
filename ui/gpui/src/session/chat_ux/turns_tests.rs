@@ -8,9 +8,10 @@ use gpui::TestAppContext;
 
 use super::*;
 use crate::session::DesktopSession;
+use crate::test_support::scale::{Scale, coordinator_id, put_row, text_row, thread_id};
 use crate::v1::SendDeliveryMode as Mode;
 use crate::views::agent_chat::delivery::{TurnState, select_delivery_mode};
-use crate::views::scale_support::{Scale, ScaleApp, coordinator_id, put_row, text_row, thread_id};
+use crate::window_tests::scale::ScaleApp;
 
 const ROWS: usize = 25;
 

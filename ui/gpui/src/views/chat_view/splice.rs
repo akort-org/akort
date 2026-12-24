@@ -29,7 +29,7 @@ pub(super) struct Alignment {
     /// Sorted, disjoint ranges of new indices.
     pub(super) changed: Vec<Range<usize>>,
     /// Messages read to find the runs.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) compared: usize,
 }
 
@@ -49,7 +49,7 @@ impl Alignment {
                     len: old.len() - trimmed_front,
                 }],
                 changed: changed.clone(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 compared: 0,
             },
         }
@@ -64,10 +64,10 @@ impl Alignment {
             .map(|(chunk, _)| chunk.len())
             .sum();
         let mut changed = Vec::new();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let mut compared = 0;
         let mut is_same = |was: usize, is: usize| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             {
                 compared += 1;
             }
@@ -100,7 +100,7 @@ impl Alignment {
                 },
             ],
             changed,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             compared,
         }
     }

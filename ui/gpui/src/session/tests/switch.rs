@@ -8,8 +8,9 @@ use gpui::TestAppContext;
 
 use crate::scale_counters::Region;
 use crate::session::interests::COORDINATOR_TRANSCRIPT;
+use crate::test_support::scale::{Scale, coordinator_id, mission_id, row_id, thread_id};
 use crate::views::agent_chat::delivery::TurnState;
-use crate::views::scale_support::{Scale, ScaleApp, coordinator_id, mission_id, row_id, thread_id};
+use crate::window_tests::scale::ScaleApp;
 
 const ROWS: usize = 20;
 

@@ -178,7 +178,7 @@ impl ProjectIndex {
     fn build(session: &DesktopSession) -> Self {
         let mut groups: BTreeMap<String, ProjectThreads> = BTreeMap::new();
         for project in session.all_projects() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             crate::scale_counters::project_list_visited();
             let Some(r) = project.r#ref.filter(|r| !r.id.trim().is_empty()) else {
                 continue;
@@ -199,7 +199,7 @@ impl ProjectIndex {
         }
         let missions = Arc::clone(&session.snapshot.missions);
         for (id, mission) in missions.iter() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             crate::scale_counters::project_list_visited();
             if mission.archived {
                 continue;
@@ -280,7 +280,7 @@ impl ProjectThreads {
             .iter()
             .filter_map(|id| Some((id.as_str(), index.mission(id)?)))
             .inspect(|_| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 crate::scale_counters::project_list_visited();
             })
             .filter(move |(id, mission)| order.lists(id, mission))

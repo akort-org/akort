@@ -241,7 +241,7 @@ impl DesktopSession {
     }
 
     /// Stops following the store, so a test's snapshots are not replaced by the store's own.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn detach_store_feed(&mut self) {
         self._store_listener = gpui::Task::ready(());
     }

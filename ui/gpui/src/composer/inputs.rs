@@ -183,7 +183,7 @@ pub(crate) fn clear_coordinator_inputs(thread_id: &str, draft: &str, cx: &mut Ap
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn focus_handle_for_test(
     presentation: AgentPresentation,
     thread_id: &str,
@@ -214,7 +214,7 @@ pub(crate) fn focus_handle_for_test(
     handle
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn tracked_composer_count_for_test(presentation: AgentPresentation, cx: &App) -> usize {
     cx.try_global::<AgentChatInputState>().map_or(0, |state| {
         state

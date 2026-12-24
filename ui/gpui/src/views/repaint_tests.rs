@@ -2,11 +2,12 @@ use gpui::{TestAppContext, VisualTestContext, px, size};
 
 use super::*;
 use crate::session::WindowKey;
+use crate::test_support::scale::{Scale, mission_id, thread_id};
 use crate::views::agent_chat::quote_active_assistant_selection;
 use crate::views::agent_chat::selectable_text::{ActiveAssistantSelection, select_in_thread};
 use crate::views::coordinator::coordinator_composer_focus_handle;
 use crate::views::popout::PopoutView;
-use crate::views::scale_support::{Scale, ScaleApp, mission_id, thread_id};
+use crate::window_tests::scale::ScaleApp;
 
 fn open(cx: &mut TestAppContext) -> ScaleApp {
     let scale = Scale {

@@ -67,7 +67,7 @@ impl<'a> Facts<'a> {
 
 /// Counts a message read outside rendering it.
 pub(super) fn read(window: &ThreadWindow, index: usize) -> Option<(&String, &v1::TranscriptItem)> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     crate::scale_counters::visited(crate::scale_counters::Surface::Coordinator, 1);
     Some((window.id(index)?, window.row(index)?))
 }

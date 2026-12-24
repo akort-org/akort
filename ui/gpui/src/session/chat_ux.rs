@@ -14,7 +14,7 @@ use akort_client::{ClientError, QueueEdit, Rpc, SendOptions, StoreSnapshot};
 use gpui::{App, Context};
 
 use super::DesktopSession;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use super::interests::COORDINATOR_QUEUE;
 use crate::theme::AgentState;
 use crate::v1;
@@ -81,7 +81,7 @@ impl DesktopSession {
     }
 
     /// Takes `interest_id` and the Coordinator queue for `thread_id` as given, without opening them on the store.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn assume_transcript_interest(&self, interest_id: &str, thread_id: &str) {
         let queue = Some((COORDINATOR_QUEUE.to_owned(), 0));
         self.turns

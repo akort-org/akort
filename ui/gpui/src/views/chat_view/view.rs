@@ -151,7 +151,7 @@ impl ChatView {
                 );
                 return div().into_any_element();
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             crate::scale_counters::built(counted_as(surface));
             let id = row.id.clone();
             let scope = RowScope {
@@ -310,7 +310,7 @@ impl ChatView {
             map: self.next_map(model, &diff),
         };
         let alignment = Alignment::of(&old.window, &rows.window, &diff);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         crate::scale_counters::visited(counted_as(self.surface), alignment.compared);
         // A list of errors shares no run of rows with the full conversation.
         let has_runs = self.model.shows_tail() == model.shows_tail();
@@ -445,7 +445,7 @@ impl ChatView {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn counted_as(surface: Surface) -> crate::scale_counters::Surface {
     match surface {
         Surface::Coordinator => crate::scale_counters::Surface::Coordinator,

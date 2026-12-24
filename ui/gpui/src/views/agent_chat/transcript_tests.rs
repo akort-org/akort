@@ -5,7 +5,7 @@ use gpui::{TestAppContext, px};
 use super::super::test_chat::{Chat, Screen};
 use super::*;
 use crate::scale_counters::Surface as Counted;
-use crate::views::scale_support::{coordinator_id, put_row, row_id, thread_id};
+use crate::test_support::scale::{coordinator_id, put_row, row_id, thread_id};
 
 /// Most one-line rows that fit in the panel and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;
