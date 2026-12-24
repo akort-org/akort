@@ -250,7 +250,7 @@ fn as_owner<T>(daemon: &AkortDaemon, message: T) -> Request<T> {
 
 /// Runs `op` on the writer thread's counters: `op` must do its transcript work in writer jobs only.
 async fn on_writer<R>(daemon: &AkortDaemon, op: impl Future<Output = R>) -> (R, Work) {
-    let run = |job: fn() -> Work| daemon.store.run(move |_| job());
+    let run = |job: fn() -> Work| crate::internal::store(&daemon).run(move |_| job());
     run(transcript_work::take).await.expect("reset");
     let result = op.await;
     (result, run(transcript_work::take).await.expect("take"))
@@ -335,7 +335,8 @@ async fn measure(rows: u64) -> Vec<Row> {
         assert_eq!(page.expect("tail").rows[0].ordinal, oldest);
     }
 
-    let decided = daemon.read_snapshot(
+    let decided = crate::internal::read_snapshot(
+        &daemon,
         |state, sql| {
             let owner = Actor::owner();
             let viewer = Viewer::resolve(sql, &owner);
@@ -352,7 +353,8 @@ async fn measure(rows: u64) -> Vec<Row> {
         author_id: "owner".into(),
         ..Default::default()
     };
-    let decided = daemon.read_snapshot(
+    let decided = crate::internal::read_snapshot(
+        &daemon,
         move |state, sql| {
             let transcripts = Some(Transcripts::new(sql));
             artifact_readable_by_mission(state, transcripts, MISSION, "", &artifact)
@@ -367,7 +369,7 @@ async fn measure(rows: u64) -> Vec<Row> {
     table.push(("staged gc references", work));
     assert_eq!(removed.expect("gc"), 1, "only the unreferenced batch goes");
 
-    let appended = daemon.store.run(|writer| {
+    let appended = crate::internal::store(&daemon).run(|writer| {
         transcript_work::reset();
         let ordinal = writer.internal(|tx| {
             let thread_id = thread_name(0);

@@ -158,11 +158,11 @@ async fn a_shutdown_during_planning_leaves_the_claim_for_recovery() {
 async fn a_daemon_without_pipelining_state_writes_nothing_and_stops() {
     let repo = Repo::new();
     let daemon = open(&repo);
-    let head = daemon.cut().head;
+    let head = crate::internal::cut(&daemon).head;
     within(recover(&daemon)).await.expect("recover");
     let idle = within(run_one(&daemon, StopAt::Settled)).await;
     assert_eq!(idle.expect("run"), None);
-    assert_eq!(daemon.cut().head, head);
+    assert_eq!(crate::internal::cut(&daemon).head, head);
     let empty = |s: &DaemonState| s.internal.pipelining.is_empty();
     assert!(daemon.read(empty));
     let worker = spawn_reconcile_worker(daemon.clone());

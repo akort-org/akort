@@ -27,7 +27,8 @@ use crate::routing::local_import::stage_detected_credentials;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 
-pub(crate) fn daemon_reader(daemon: &crate::daemon::AkortDaemon) -> Arc<dyn ProxyReader> {
+#[doc(hidden)]
+pub fn daemon_reader(daemon: &crate::daemon::AkortDaemon) -> Arc<dyn ProxyReader> {
     match daemon
         .mesh()
         .credentials()
@@ -38,7 +39,8 @@ pub(crate) fn daemon_reader(daemon: &crate::daemon::AkortDaemon) -> Arc<dyn Prox
     }
 }
 
-pub(crate) fn daemon_pool(
+#[doc(hidden)]
+pub fn daemon_pool(
     daemon: &crate::daemon::AkortDaemon,
     reader: Arc<dyn ProxyReader>,
     create_root: bool,
@@ -66,7 +68,8 @@ pub(crate) async fn writer_read<R: Send + 'static>(
 }
 
 /// One read on the daemon's reader connection, keeping a `NotFound` distinguishable from other failures.
-pub(crate) async fn read<R: Send + 'static>(
+#[doc(hidden)]
+pub async fn read<R: Send + 'static>(
     daemon: &crate::daemon::AkortDaemon,
     body: impl FnOnce(&Connection) -> Result<R, AccountError> + Send + 'static,
 ) -> Result<R, AccountError> {

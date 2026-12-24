@@ -5,8 +5,8 @@ pub mod title;
 pub mod watchers;
 pub mod waves;
 
-pub(crate) use crate::bound::mission::admit_create_mission;
-pub(crate) use crate::pr_links::{link_pr, unlink_pr, withdraw_merge};
+#[cfg(test)]
+pub(crate) use crate::pr_links::{link_pr, unlink_pr};
 pub(crate) use akort_daemon_mission::mission::*;
 pub use akort_daemon_mission::mission::{
     AgentDispatch, AgentDispatchAction, AgentOutboxPayload, AgentOutboxReport, AgentRunner,

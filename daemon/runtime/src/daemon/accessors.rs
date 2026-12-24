@@ -24,12 +24,14 @@ impl AkortDaemon {
     }
 
     /// This daemon's OS process (`pid@start identity`): an in-process runtime outlives a store reopen, never the process.
-    pub(crate) fn instance_id(&self) -> &str {
+    #[doc(hidden)]
+    pub fn instance_id(&self) -> &str {
         &self.instance
     }
 
     /// Earlier daemon processes of this store, the current one included on a same-process reopen, not proven gone at open.
-    pub(crate) fn predecessors(&self) -> &[DaemonInstance] {
+    #[doc(hidden)]
+    pub fn predecessors(&self) -> &[DaemonInstance] {
         &self.predecessors
     }
 
@@ -99,7 +101,8 @@ impl AkortDaemon {
     }
 
     /// Fired after a commit that enqueues a `lease_revocation` or `kill_process` intent.
-    pub(crate) fn process_effects_notify(&self) -> &Arc<Notify> {
+    #[doc(hidden)]
+    pub fn process_effects_notify(&self) -> &Arc<Notify> {
         &self.store.process_effects_notify
     }
 

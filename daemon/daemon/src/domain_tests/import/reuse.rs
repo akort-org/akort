@@ -65,8 +65,7 @@ async fn duplicate_projects_and_mcp_reuse_under_skip_and_disambiguate_under_keep
         .expect("ref")
         .id;
 
-    let items = daemon
-        .store
+    let items = crate::internal::store(&daemon)
         .read_sql({
             let p1 = p1.clone();
             move |sql| list_items(sql, &p1, Some("owner"))
@@ -329,8 +328,7 @@ async fn remote_harness_commit_leaves_routes_unpinned_and_preserves_existing_pre
         assert!(s.rows::<v1::RouteEvent>().is_empty());
         assert_eq!(s.internal.accounts["acct-remote"].launches_in_window, 0);
     });
-    let (slot_outbox, prefs_during) = daemon
-        .store
+    let (slot_outbox, prefs_during) = crate::internal::store(&daemon)
         .read_sql(|sql| {
             let count: i64 = sql.query_row(
                 "SELECT COUNT(*) FROM outbox WHERE kind = 'inference_slot_reserve'",
@@ -355,8 +353,7 @@ async fn remote_harness_commit_leaves_routes_unpinned_and_preserves_existing_pre
         .await
         .expect("remove");
     assert_completed(&removed);
-    let prefs_after = daemon
-        .store
+    let prefs_after = crate::internal::store(&daemon)
         .read_sql(|sql| read_meta(sql, IMPORT_PREFERENCES_META_KEY))
         .await
         .expect("prefs after");

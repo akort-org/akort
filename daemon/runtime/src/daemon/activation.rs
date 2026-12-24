@@ -23,11 +23,13 @@ impl AkortDaemon {
         *self.shutdown_tx.borrow()
     }
 
-    pub(crate) fn draining_flag(&self) -> Arc<AtomicBool> {
+    #[doc(hidden)]
+    pub fn draining_flag(&self) -> Arc<AtomicBool> {
         self.draining_for_update.clone()
     }
 
-    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+    #[doc(hidden)]
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
     }
 

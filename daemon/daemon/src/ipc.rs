@@ -1,6 +1,6 @@
-//! Local IPC of the kernel, plus bridge-token admission.
+//! Local IPC of the kernel.
 
-pub(crate) use crate::bound::bridge_token::admit_mint_bridge_token;
+#[cfg(any(test, windows))]
 pub(crate) use akort_daemon_kernel::ipc::*;
 #[cfg(windows)]
 pub use akort_daemon_kernel::ipc::{

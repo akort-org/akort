@@ -12,7 +12,7 @@ use tonic::Status;
 
 use super::git::RepoGit;
 pub use crate::bound::reconcile_wait::intent_note;
-pub(crate) use crate::bound::reconcile_wait::{SETTLED, unfinished, wait_intent};
+pub(crate) use crate::bound::reconcile_wait::{SETTLED, wait_intent};
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue_status};
 pub(crate) use crate::plan_engine::pipelining::wake::{WAKE, wake};

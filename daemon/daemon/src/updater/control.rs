@@ -4,10 +4,6 @@ pub use crate::bound::update_status::{
     dispatch_pending_activation, get_update_status, settle_desktop_handoff,
     settle_desktop_handoff_failed,
 };
-pub(crate) use crate::bound::updates::{
-    admit_apply_update, admit_cancel_update, admit_check_for_update, admit_set_update_policy,
-    admit_stage_update,
-};
 pub use crate::update_check::{run_auto_check_once, spawn_auto_check};
 pub(crate) use akort_daemon_updater::updater::control::*;
 pub use akort_daemon_updater::updater::control::{

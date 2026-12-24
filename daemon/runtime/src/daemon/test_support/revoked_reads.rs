@@ -9,30 +9,36 @@ use crate::daemon::{Actor, AkortDaemon};
 use crate::fixture::ids;
 use crate::storage::{self, Tx};
 
-pub(crate) const LANE: &str = ids::NODE_MAP_VIEW;
+#[doc(hidden)]
+pub const LANE: &str = ids::NODE_MAP_VIEW;
 
 pub(crate) const RECOVERY: &str = "recovery-raced";
 
-pub(crate) const PARKED: &str = "receipt-parked";
+#[doc(hidden)]
+pub const PARKED: &str = "receipt-parked";
 
-pub(crate) const QUERIED: &str = "receipt-queried";
+#[doc(hidden)]
+pub const QUERIED: &str = "receipt-queried";
 
 pub(crate) fn unsupported<E>(_: E) -> crate::error::Rejection {
     crate::error::issue(v1::IssueCode::Unsupported)
 }
 
-pub(crate) fn phone() -> Actor {
+#[doc(hidden)]
+pub fn phone() -> Actor {
     Actor::device("principal-owner", ids::DEVICE_PHONE)
 }
 
-pub(crate) fn milestone(id: &str) -> v1::ListMilestoneRangeRequest {
+#[doc(hidden)]
+pub fn milestone(id: &str) -> v1::ListMilestoneRangeRequest {
     v1::ListMilestoneRangeRequest {
         milestone_id: id.into(),
         ..Default::default()
     }
 }
 
-pub(crate) fn lane_blockers(kind: &str) -> v1::ListBlockersRequest {
+#[doc(hidden)]
+pub fn lane_blockers(kind: &str) -> v1::ListBlockersRequest {
     v1::ListBlockersRequest {
         blockers: Some(v1::Ref {
             kind: kind.into(),
@@ -43,7 +49,8 @@ pub(crate) fn lane_blockers(kind: &str) -> v1::ListBlockersRequest {
     }
 }
 
-pub(crate) fn receipt_query(actor: &Actor) -> v1::ReceiptQuery {
+#[doc(hidden)]
+pub fn receipt_query(actor: &Actor) -> v1::ReceiptQuery {
     v1::ReceiptQuery {
         environment_id: ids::ENV_LOCAL.into(),
         device_id: actor.device.clone(),
@@ -51,7 +58,8 @@ pub(crate) fn receipt_query(actor: &Actor) -> v1::ReceiptQuery {
     }
 }
 
-pub(crate) fn recovery_outcomes() -> v1::ListRecoveryOutcomesRequest {
+#[doc(hidden)]
+pub fn recovery_outcomes() -> v1::ListRecoveryOutcomesRequest {
     v1::ListRecoveryOutcomesRequest {
         recovery_id: RECOVERY.into(),
         idempotency_key: "key".into(),
@@ -60,7 +68,8 @@ pub(crate) fn recovery_outcomes() -> v1::ListRecoveryOutcomesRequest {
 }
 
 /// Seeds the rows the sites read that the fixture lacks.
-pub(crate) async fn seed(daemon: &AkortDaemon) {
+#[doc(hidden)]
+pub async fn seed(daemon: &AkortDaemon) {
     let submitted = akort_proto::new_request_id();
     let acquired = daemon
         .submit(
@@ -97,7 +106,8 @@ pub(crate) async fn seed(daemon: &AkortDaemon) {
         .expect("seeded");
 }
 
-pub(crate) fn set_revoked(tx: &mut Tx, revoked: bool) {
+#[doc(hidden)]
+pub fn set_revoked(tx: &mut Tx, revoked: bool) {
     for id in [ids::DEVICE_PHONE, "desktop-local"] {
         let mut device = tx.get::<v1::Device>(id).cloned().unwrap_or(v1::Device {
             r#ref: Some(tx.make_ref("devices", id, 1)),
@@ -108,18 +118,16 @@ pub(crate) fn set_revoked(tx: &mut Tx, revoked: bool) {
     }
 }
 
-pub(crate) fn rename_receipt(
-    tx: &mut Tx,
-    from: &str,
-    to: &str,
-) -> Result<(), crate::error::Rejection> {
+#[doc(hidden)]
+pub fn rename_receipt(tx: &mut Tx, from: &str, to: &str) -> Result<(), crate::error::Rejection> {
     let rename = "UPDATE receipts SET client_request_id = ?2 WHERE client_request_id = ?1";
     tx.sql.execute(rename, [from, to]).map_err(unsupported)?;
     Ok(())
 }
 
 /// One commit that revokes every caller and changes what every site answers.
-pub(crate) async fn revoke_and_change(daemon: &AkortDaemon, round: u64) {
+#[doc(hidden)]
+pub async fn revoke_and_change(daemon: &AkortDaemon, round: u64) {
     daemon
         .host(move |tx| {
             set_revoked(tx, true);

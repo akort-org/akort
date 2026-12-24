@@ -8,7 +8,7 @@ use super::super::{
     ExplicitRequest, Intent, IntentClaim, RECONCILE_KIND, RepoBinding, gate, locate,
 };
 use super::settle;
-pub(crate) use crate::bound::reconcile_wait::{Answered, read_note};
+pub(crate) use crate::bound::reconcile_wait::Answered;
 use crate::error::{Rejection, issue};
 use crate::mesh::interlock;
 use crate::plan_engine::{current_adoption, has_live_adoption_with_stamp, live_node};

@@ -1,7 +1,6 @@
 mod adapter_registry;
 pub mod artifacts;
 pub mod authz;
-mod bound;
 pub mod browser;
 mod cliproxy_refresh;
 pub mod daemon;
@@ -13,9 +12,7 @@ mod domain_tests;
 pub mod fixture;
 pub mod handoff;
 pub mod harness;
-mod host;
 pub mod import;
-mod internal;
 pub mod ipc;
 pub mod maintenance;
 pub mod mcp;
@@ -32,15 +29,12 @@ mod providers {
     pub(crate) use {akort_provider_types as types, akort_providers as core};
 }
 pub mod remote;
-mod retention;
 mod rotation_sink;
 pub mod routing;
 mod schedule_loop;
 pub mod scheduled_tasks;
 pub mod scheduler;
 pub mod server;
-#[cfg(all(test, target_os = "linux"))]
-mod shim_tests;
 pub mod staging;
 pub mod storage;
 pub mod stream;
@@ -49,9 +43,9 @@ mod update_check;
 pub mod updater;
 mod watchers;
 
-use std::sync::Arc;
-
-use akort_daemon_authz::{agent_tokens, mcp_config, mcp_error, role_config};
+#[cfg(test)]
+use akort_daemon_authz::role_config;
+use akort_daemon_authz::{agent_tokens, mcp_config, mcp_error};
 pub use akort_daemon_containment::containment;
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
@@ -59,14 +53,16 @@ use akort_daemon_kernel::test_support;
 use akort_daemon_kernel::transcript_work;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
 pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript};
-use akort_daemon_kernel::{event_scope, identity, outbox, session, tokens, usage};
 #[cfg(test)]
 use akort_daemon_kernel::{fsutil, ledger, pipelining};
+use akort_daemon_kernel::{outbox, session, tokens, usage};
 use akort_daemon_mission::{
-    dispatch_gate, model_approval, preset_provenance, restart_keys, spawn_admission, turns,
-    usage_record,
+    dispatch_gate, preset_provenance, restart_keys, spawn_admission, turns, usage_record,
 };
-use akort_daemon_plan_engine::{adopt_command, pr_links, release_files};
+#[cfg(test)]
+use akort_daemon_plan_engine::{pr_links, release_files};
+use akort_daemon_runtime::{bound, internal, retention};
+pub use akort_daemon_runtime::{mesh_router, router, router_with};
 pub use akort_proto::v1;
 pub use authz::ActorKind;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};
@@ -76,64 +72,3 @@ pub use mission::{AgentRunner, DispatchAck, ReconcileOutcome};
 pub use server::serve_uds_with_shutdown;
 pub use server::{serve, serve_with_shutdown};
 pub use state::DaemonState;
-
-/// The test [`mesh::lane_process::test_launcher`] re-enters this crate's test binary through.
-#[cfg(all(test, target_os = "linux"))]
-const SHIM_ENTRY: &str = "shim_tests::shim_entry";
-
-pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
-    router_with(tonic::transport::Server::builder(), daemon)
-}
-
-/// [`router`] on a configured server builder (e.g. the mesh h2 keepalive).
-pub fn router_with(
-    mut builder: tonic::transport::Server,
-    daemon: Arc<AkortDaemon>,
-) -> tonic::transport::server::Router {
-    use v1::artifact_service_server::ArtifactServiceServer;
-    use v1::browser_service_server::BrowserServiceServer;
-    use v1::docs_service_server::DocsServiceServer;
-    use v1::environment_service_server::EnvironmentServiceServer;
-    use v1::event_stream_service_server::EventStreamServiceServer;
-    use v1::mission_service_server::MissionServiceServer;
-    use v1::plan_service_server::PlanServiceServer;
-    use v1::pr_service_server::PrServiceServer;
-    use v1::project_service_server::ProjectServiceServer;
-    use v1::routing_service_server::RoutingServiceServer;
-    use v1::schedule_service_server::ScheduleServiceServer;
-    use v1::search_service_server::SearchServiceServer;
-    use v1::tree_service_server::TreeServiceServer;
-    use v1::update_service_server::UpdateServiceServer;
-
-    let service = Arc::new(server::AkortService::new(daemon));
-    let mesh = mesh_router(service.clone());
-    builder
-        .add_service(MissionServiceServer::from_arc(service.clone()))
-        .add_service(ProjectServiceServer::from_arc(service.clone()))
-        .add_service(TreeServiceServer::from_arc(service.clone()))
-        .add_service(PlanServiceServer::from_arc(service.clone()))
-        .add_service(PrServiceServer::from_arc(service.clone()))
-        .add_service(RoutingServiceServer::from_arc(service.clone()))
-        .add_service(EnvironmentServiceServer::from_arc(service.clone()))
-        .add_service(SearchServiceServer::from_arc(service.clone()))
-        .add_service(DocsServiceServer::from_arc(service.clone()))
-        .add_service(
-            ArtifactServiceServer::from_arc(service.clone())
-                // 16 MiB upload payload + 64 KiB protobuf framing headroom.
-                .max_decoding_message_size(
-                    (artifacts::MAX_FETCH_ARTIFACT_BYTES as usize) + 64 * 1024,
-                ),
-        )
-        .add_service(BrowserServiceServer::from_arc(service.clone()))
-        .add_service(UpdateServiceServer::from_arc(service.clone()))
-        .add_service(ScheduleServiceServer::from_arc(service.clone()))
-        .add_service(mesh)
-        .add_service(EventStreamServiceServer::from_arc(service))
-}
-
-/// `PeerMeshService` over the shared handler; served on every listener, gated per call by S3 policy.
-pub fn mesh_router(
-    service: Arc<server::AkortService>,
-) -> v1::peer_mesh_service_server::PeerMeshServiceServer<server::AkortService> {
-    v1::peer_mesh_service_server::PeerMeshServiceServer::from_arc(service)
-}

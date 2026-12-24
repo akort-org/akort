@@ -1,6 +1,6 @@
-//! Import pipeline of the import crate, plus the admissions that need a daemon.
+//! Import pipeline of the import crate.
 
-pub(crate) use crate::bound::import::{admit_commit, admit_preview, admit_stage};
+#[cfg(test)]
 pub(crate) use akort_daemon_import::import::*;
 pub use akort_daemon_import::import::{
     Admitted, IMPORT_THREAD_PREFIX, ImportedThreadScope, Uncontained, contained_dir,

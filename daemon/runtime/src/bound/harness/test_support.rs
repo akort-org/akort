@@ -6,7 +6,8 @@ use akort_proto::v1;
 
 use crate::daemon::{AkortDaemon, DaemonConfig};
 
-pub(crate) fn temp_daemon() -> (Arc<AkortDaemon>, std::path::PathBuf) {
+#[doc(hidden)]
+pub fn temp_daemon() -> (Arc<AkortDaemon>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "akort-harness-mod-{}",
         uuid::Uuid::now_v7().simple()
@@ -15,11 +16,8 @@ pub(crate) fn temp_daemon() -> (Arc<AkortDaemon>, std::path::PathBuf) {
     (daemon, dir)
 }
 
-pub(crate) fn cmd_meta(
-    env: &str,
-    entity_id: &str,
-    expected_revision: u64,
-) -> Option<v1::CommandMeta> {
+#[doc(hidden)]
+pub fn cmd_meta(env: &str, entity_id: &str, expected_revision: u64) -> Option<v1::CommandMeta> {
     Some(v1::CommandMeta {
         client_request_id: uuid::Uuid::now_v7().to_string(),
         device_id: "desktop-local".into(),
@@ -32,19 +30,22 @@ pub(crate) fn cmd_meta(
     })
 }
 
-pub(crate) fn plain(value: &str) -> v1::ConfigValue {
+#[doc(hidden)]
+pub fn plain(value: &str) -> v1::ConfigValue {
     v1::ConfigValue {
         value: Some(v1::config_value::Value::Plain(value.into())),
     }
 }
 
-pub(crate) fn secret_ref(id: &str) -> v1::ConfigValue {
+#[doc(hidden)]
+pub fn secret_ref(id: &str) -> v1::ConfigValue {
     v1::ConfigValue {
         value: Some(v1::config_value::Value::SecretRef(id.into())),
     }
 }
 
-pub(crate) fn stdio_config(
+#[doc(hidden)]
+pub fn stdio_config(
     args: Vec<v1::ConfigValue>,
     env: &[(&str, v1::ConfigValue)],
 ) -> v1::McpServerConfig {
@@ -63,7 +64,8 @@ pub(crate) fn stdio_config(
     }
 }
 
-pub(crate) fn set_request(
+#[doc(hidden)]
+pub fn set_request(
     env: &str,
     key: &str,
     action: v1::McpServerAction,

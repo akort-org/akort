@@ -442,8 +442,7 @@ async fn stop_rx_inside_writer_blocks_task_claim_without_firing() {
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let blocker_daemon = daemon.clone();
     let blocker = tokio::spawn(async move {
-        blocker_daemon
-            .store
+        crate::internal::store(&blocker_daemon)
             .run(move |_writer| {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(5));

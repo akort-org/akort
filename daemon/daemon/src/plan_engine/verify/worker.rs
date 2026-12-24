@@ -1631,8 +1631,7 @@ mod tests {
 
     async fn outbox_state(daemon: &AkortDaemon, attempt_id: &str) -> String {
         let key = intent_key(attempt_id);
-        daemon
-            .store
+        crate::internal::store(&daemon)
             .read_sql(move |sql| {
                 Ok(sql.query_row(
                     "SELECT state FROM outbox WHERE intent_key = ?1",
@@ -2105,8 +2104,7 @@ mod tests {
                     .encode_to_vec(),
             )
         });
-        let outbox = daemon
-            .store
+        let outbox = crate::internal::store(&daemon)
             .read_sql(|sql| {
                 let mut statement = sql.prepare(
                     "SELECT intent_key, state, claim_generation, payload FROM outbox ORDER BY intent_key",
@@ -2673,8 +2671,7 @@ mod tests {
                 .await
                 .expect("host")
                 .expect("settle");
-            let queued: i64 = daemon
-                .store
+            let queued: i64 = crate::internal::store(&daemon)
                 .read_sql(|sql| {
                     Ok(sql.query_row(
                         "SELECT count(*) FROM outbox WHERE kind = 'plan_reconcile'",

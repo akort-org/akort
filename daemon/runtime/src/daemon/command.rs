@@ -139,4 +139,5 @@ pub(crate) fn meta_identity(
 }
 
 /// Retryable refusal for any agent work, built-in or external, while its session is not admitting.
-pub(crate) const AGENT_NOT_ADMITTING: &str = "agent session is not admitting work; retry";
+#[doc(hidden)]
+pub const AGENT_NOT_ADMITTING: &str = "agent session is not admitting work; retry";

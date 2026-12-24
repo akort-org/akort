@@ -84,8 +84,7 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
     assert_completed(&preview);
     let manifest_id = preview.result.expect("manifest ref").id;
 
-    let items = daemon
-        .store
+    let items = crate::internal::store(&daemon)
         .read_sql({
             let manifest_id = manifest_id.clone();
             move |sql| list_items(sql, &manifest_id, Some("owner"))
@@ -266,8 +265,7 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
     );
 
     let clean_root = clean_mission.root_id.clone();
-    let (mig_meta, prefs_meta, gh_cfg, repo_bound, gone_bound) = daemon
-        .store
+    let (mig_meta, prefs_meta, gh_cfg, repo_bound, gone_bound) = crate::internal::store(&daemon)
         .read_sql({
             let repo_id = repo_proj.r#ref.as_ref().unwrap().id.clone();
             let gone_id = gone_proj.r#ref.as_ref().unwrap().id.clone();
@@ -332,8 +330,7 @@ async fn t3_code_migration_creates_real_entities_and_removes_atomically() {
         let left = daemon.transcript_rows(&agent.thread_id).expect("rows");
         assert!(left.is_empty());
     }
-    let (mig_after, prefs_after, cfg_after, gen_after) = daemon
-        .store
+    let (mig_after, prefs_after, cfg_after, gen_after) = crate::internal::store(&daemon)
         .read_sql({
             let clean_root = clean_mission.root_id.clone();
             move |sql| {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Model governance of the routing crate, plus the approval commands.
+//! Model governance of the routing crate.
 pub(crate) use akort_daemon_routing::routing::governance::*;
 pub use akort_daemon_routing::routing::governance::{
     ApprovalChoice, ApprovalRequester, ApprovalScope, ApprovalTuple, ApprovedDispatch, ChainEntry,
@@ -12,5 +12,3 @@ pub use akort_daemon_routing::routing::governance::{
     put_policy, recheck_before_dispatch, record_executed_model_check, revoke_grant,
     verify_executed_model,
 };
-
-pub(crate) use crate::model_approval::{approve_model, deny_model};

@@ -8,18 +8,24 @@ use akort_proto::v1;
 use chrono::TimeDelta;
 use rusqlite::Connection;
 
-use super::{Limits, Pruned, Retention};
-use crate::clock::{ManualClock, digest_hex};
+#[cfg(test)]
+use super::Pruned;
+use super::{Limits, Retention};
+use crate::clock::ManualClock;
+#[cfg(test)]
+use crate::clock::digest_hex;
 use crate::daemon::{AkortDaemon, DaemonConfig};
 use crate::error::DaemonError;
 use crate::fixture::at;
 use crate::mesh::clock::FakeBootClock;
 use crate::storage::{LogBounds, PruneLimits, PrunedBatch, log_bounds};
 
-pub(crate) const DAY_MS: i64 = super::DAY_MS;
+#[doc(hidden)]
+pub const DAY_MS: i64 = super::DAY_MS;
 
 /// Two small batches a pass, passes in quick succession, at most `cap` logged bytes.
-pub(crate) fn fast_retention(daemon: &AkortDaemon, cap: i64, pass_rows: u64) -> Retention {
+#[doc(hidden)]
+pub fn fast_retention(daemon: &AkortDaemon, cap: i64, pass_rows: u64) -> Retention {
     let fast = Limits {
         prune: PruneLimits {
             max_logged_bytes: cap,
@@ -37,7 +43,8 @@ pub(crate) fn fast_retention(daemon: &AkortDaemon, cap: i64, pass_rows: u64) -> 
 pub(crate) const THREAD: &str = "thread-retention";
 
 /// Prunes nothing; a test lowers the one limit it is about.
-pub(crate) const KEEP: PruneLimits = PruneLimits {
+#[doc(hidden)]
+pub const KEEP: PruneLimits = PruneLimits {
     max_age_ms: i64::MAX,
     max_logged_bytes: i64::MAX,
     batch_rows: u64::MAX,
@@ -64,11 +71,13 @@ pub(crate) fn row(id: &str, ordinal: u64, text: &str) -> v1::TranscriptItem {
     }
 }
 
-pub(crate) struct Rig {
+#[doc(hidden)]
+pub struct Rig {
     pub(crate) dir: PathBuf,
     pub(crate) wall: Arc<ManualClock>,
     pub(crate) boot: Arc<FakeBootClock>,
-    pub(crate) daemon: Arc<AkortDaemon>,
+    #[doc(hidden)]
+    pub daemon: Arc<AkortDaemon>,
 }
 
 impl Drop for Rig {
@@ -79,7 +88,8 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    pub(crate) fn open(seeded: bool) -> Self {
+    #[doc(hidden)]
+    pub fn open(seeded: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("akort-retention-{}", uuid::Uuid::now_v7()));
         let wall = Arc::new(ManualClock::new(at(10, 0)));
         let boot = Arc::new(FakeBootClock::new(at(10, 0).timestamp_millis()));
@@ -99,6 +109,7 @@ impl Rig {
     }
 
     /// Drops the daemon as a crash between two writer jobs would and opens its database again.
+    #[cfg(test)]
     pub(crate) fn reopen(&mut self) {
         self.daemon.shutdown();
         self.daemon = AkortDaemon::open(
@@ -110,17 +121,20 @@ impl Rig {
     }
 
     /// Time passes: both clocks move.
-    pub(crate) fn pass(&self, ms: i64) {
+    #[doc(hidden)]
+    pub fn pass(&self, ms: i64) {
         self.wall.advance(TimeDelta::milliseconds(ms));
         self.boot.advance(Duration::from_millis(ms as u64));
     }
 
     /// The wall clock is set; no time passes.
+    #[cfg(test)]
     pub(crate) fn set_wall(&self, by_ms: i64) {
         self.wall.advance(TimeDelta::milliseconds(by_ms));
     }
 
-    pub(crate) async fn host(
+    #[doc(hidden)]
+    pub async fn host(
         &self,
         write: impl FnOnce(&mut crate::storage::Tx) -> Result<(), crate::error::Rejection>
         + Send
@@ -131,7 +145,8 @@ impl Rig {
     }
 
     /// Commits rows `ordinals` of the thread in one transaction, one event each.
-    pub(crate) async fn say(&self, ordinals: std::ops::Range<u64>, text_bytes: usize) {
+    #[doc(hidden)]
+    pub async fn say(&self, ordinals: std::ops::Range<u64>, text_bytes: usize) {
         self.host(move |tx| {
             for ordinal in ordinals {
                 tx.put(row(
@@ -145,7 +160,8 @@ impl Rig {
         .await;
     }
 
-    pub(crate) async fn write_sql(&self, statement: &'static str) {
+    #[doc(hidden)]
+    pub async fn write_sql(&self, statement: &'static str) {
         self.host(move |tx| {
             tx.sql.execute_batch(statement).expect("statement");
             Ok(())
@@ -157,13 +173,15 @@ impl Rig {
         self.daemon.store.read_sql_blocking(read).expect("read")
     }
 
-    pub(crate) fn bounds(&self) -> LogBounds {
+    #[doc(hidden)]
+    pub fn bounds(&self) -> LogBounds {
         let (env, epoch) = (self.daemon.environment_id(), self.daemon.stream_epoch());
         self.sql(|sql| log_bounds(sql, env, epoch))
     }
 
     /// Every logged event of this stream as `(cursor, bytes)`.
-    pub(crate) fn log(&self) -> Vec<(u64, i64)> {
+    #[doc(hidden)]
+    pub fn log(&self) -> Vec<(u64, i64)> {
         let epoch = self.daemon.stream_epoch();
         self.sql(|sql| {
             let mut stmt = sql.prepare(
@@ -177,12 +195,14 @@ impl Rig {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn cursors(&self) -> Vec<u64> {
         self.log().into_iter().map(|(cursor, _)| cursor).collect()
     }
 
     /// The running total, asserted equal to a recount of every stored event.
-    pub(crate) fn logged_bytes(&self) -> i64 {
+    #[doc(hidden)]
+    pub fn logged_bytes(&self) -> i64 {
         self.sql(|sql| {
             // One snapshot for both, or a prune can commit in between.
             let sql = sql.unchecked_transaction()?;
@@ -201,6 +221,7 @@ impl Rig {
     }
 
     /// `(table, rows, digest)` of everything a prune must leave alone.
+    #[cfg(test)]
     pub(crate) fn other_tables(&self) -> Vec<(String, usize, String)> {
         self.sql(|sql| {
             let tables: Vec<String> = sql
@@ -240,12 +261,14 @@ impl Rig {
     }
 
     /// One production batch at the wall clock's time.
-    pub(crate) async fn prune(&self, limits: PruneLimits) -> PrunedBatch {
+    #[doc(hidden)]
+    pub async fn prune(&self, limits: PruneLimits) -> PrunedBatch {
         self.try_prune(limits).await.expect("prune")
     }
 
     /// Deletes every event up to `through`, by size.
-    pub(crate) async fn prune_through(&self, through: u64) {
+    #[doc(hidden)]
+    pub async fn prune_through(&self, through: u64) {
         let freed = self
             .log()
             .into_iter()
@@ -259,6 +282,7 @@ impl Rig {
         assert_eq!(self.bounds().pruned_through, through);
     }
 
+    #[cfg(test)]
     pub(crate) async fn prune_pass(&self, limits: Limits) -> Pruned {
         Retention::with_limits(&self.daemon, limits)
             .pass(&self.daemon)

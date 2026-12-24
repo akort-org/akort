@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! PR forge decisions of the plan-engine crate, plus the poller and the outbox that need a daemon.
 
 pub mod github;

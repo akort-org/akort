@@ -12,10 +12,10 @@ workspace = true
 
 [features]
 default = []
-dev-insecure-plaintext = []
-mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-lanes/mesh-test-hooks"]
+dev-insecure-plaintext = ["akort-daemon-runtime/dev-insecure-plaintext"]
+mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-lanes/mesh-test-hooks", "akort-daemon-runtime/mesh-test-hooks"]
 # Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
-test-support = ["akort-daemon-authz/test-support", "akort-daemon-import/test-support", "akort-daemon-kernel/test-support", "akort-daemon-lanes/test-support", "akort-daemon-mission/test-support", "akort-daemon-plan-engine/test-support", "akort-daemon-routing/test-support", "akort-daemon-updater/test-support", "akort-daemon-workspace/test-support", "akort-provider-claude/test-support", "akort-provider-codex/test-support", "akort-provider-opencode/test-support"]
+test-support = ["akort-daemon-authz/test-support", "akort-daemon-import/test-support", "akort-daemon-kernel/test-support", "akort-daemon-lanes/test-support", "akort-daemon-mission/test-support", "akort-daemon-plan-engine/test-support", "akort-daemon-routing/test-support", "akort-daemon-runtime/test-support", "akort-daemon-updater/test-support", "akort-daemon-workspace/test-support", "akort-provider-claude/test-support", "akort-provider-codex/test-support", "akort-provider-opencode/test-support"]
 
 [lib]
 name = "akort_daemon"
@@ -34,6 +34,7 @@ akort-daemon-lanes.workspace = true
 akort-daemon-mission.workspace = true
 akort-daemon-plan-engine.workspace = true
 akort-daemon-routing.workspace = true
+akort-daemon-runtime.workspace = true
 akort-daemon-updater.workspace = true
 akort-daemon-workspace.workspace = true
 akort-proto.workspace = true
@@ -105,6 +106,8 @@ akort-daemon-lanes = { workspace = true, features = ["mesh-test-hooks", "test-su
 akort-daemon-mission = { workspace = true, features = ["test-support"] }
 akort-daemon-plan-engine = { workspace = true, features = ["test-support"] }
 akort-daemon-routing = { workspace = true, features = ["test-support"] }
+# These features also keep tests off the OS keyring.
+akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-daemon-updater = { workspace = true, features = ["test-support"] }
 akort-daemon-workspace = { workspace = true, features = ["test-support"] }
 akort-provider-claude = { workspace = true, features = ["test-support"] }

@@ -948,7 +948,7 @@ pub(in crate::mcp::tools) mod tests {
         );
 
         let target = default_target(&daemon, &Actor::owner(), None, Some(node), None, None, None);
-        let state = daemon.store.state.clone();
+        let state = crate::internal::store(&daemon).state.clone();
         let env = daemon.environment_id().to_owned();
         let typed = daemon
             .query_ledger(move |sql| {

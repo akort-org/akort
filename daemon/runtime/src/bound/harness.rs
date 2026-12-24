@@ -11,7 +11,8 @@ use crate::role_config::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
 use crate::session::StoreError;
 use crate::storage::{Tx, read_meta};
 
-pub(crate) fn committed_mcp_server(daemon: &AkortDaemon, server_key: &str) -> Option<(bool, u64)> {
+#[doc(hidden)]
+pub fn committed_mcp_server(daemon: &AkortDaemon, server_key: &str) -> Option<(bool, u64)> {
     daemon.read(|state| {
         state.get::<v1::McpServer>(server_key).map(|server| {
             (
@@ -85,6 +86,7 @@ pub async fn write<R: Send + 'static>(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_support;
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

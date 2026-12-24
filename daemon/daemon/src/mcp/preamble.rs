@@ -2119,8 +2119,7 @@ mod tests {
             ..crate::retention::LIMITS.prune
         };
         let now_ms = daemon.now().timestamp_millis();
-        let pruned = daemon
-            .store
+        let pruned = crate::internal::store(&daemon)
             .run(move |writer| writer.prune_events(&limits, now_ms))
             .await
             .expect("writer")

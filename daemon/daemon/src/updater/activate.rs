@@ -1,7 +1,6 @@
 //! Activation of the updater crate, plus its start from a running daemon.
 
 pub use crate::bound::update_status::begin_daemon_activation;
-pub(crate) use akort_daemon_updater::updater::activate::*;
 pub use akort_daemon_updater::updater::activate::{
     ActivationFaultPoint, ActivationPlan, ActivationRuntimeGuard, ActivationRuntimeHooks,
     BootRecovery, BootRecoveryHooks, CANDIDATE_PREFLIGHT_ARG, DAEMON_BINARY_NAME, FaultAction,

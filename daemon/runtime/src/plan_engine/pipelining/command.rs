@@ -18,18 +18,24 @@ use crate::daemon::{
 };
 use crate::error::{Rejection, gate_blocked, invalid, revision_conflict, unsupported};
 use crate::mission::{expect_revision, meta};
-pub(crate) use crate::plan_engine::pipelining::tip::TipAdmission;
+#[doc(hidden)]
+pub use crate::plan_engine::pipelining::tip::TipAdmission;
 use crate::plan_engine::review_gates::requires_pr;
 use crate::plan_engine::{lane_pr, live_node, node_target, put_node};
 use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
-pub(crate) const COMMIT_MISSING: &str = "code_ready_commit_missing";
-pub(crate) const BRANCH_MOVED: &str = "code_ready_branch_moved";
-pub(crate) const BRANCH_UNRESOLVED: &str = "code_ready_branch_unresolved";
-pub(crate) const GIT_FAILED: &str = "code_ready_git_failed";
+#[doc(hidden)]
+pub const COMMIT_MISSING: &str = "code_ready_commit_missing";
+#[doc(hidden)]
+pub const BRANCH_MOVED: &str = "code_ready_branch_moved";
+#[doc(hidden)]
+pub const BRANCH_UNRESOLVED: &str = "code_ready_branch_unresolved";
+#[doc(hidden)]
+pub const GIT_FAILED: &str = "code_ready_git_failed";
 /// Kind of the result ref of an accepted `reconcile_upstream`; its id is the intent key.
-pub(crate) const RECONCILE_RESULT: &str = "plan_reconciles";
+#[doc(hidden)]
+pub const RECONCILE_RESULT: &str = "plan_reconciles";
 
 const NOT_BOUND: &str = "the node's project has no bound repository";
 
@@ -413,7 +419,8 @@ pub(crate) async fn admit_mark_done(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_support;
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 #[path = "command_tests.rs"]
 mod tests;

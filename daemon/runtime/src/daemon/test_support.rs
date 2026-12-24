@@ -1,6 +1,7 @@
 //! Seeding and whole-daemon reads for tests that open an [`AkortDaemon`].
 
-pub(crate) mod revoked_reads;
+#[doc(hidden)]
+pub mod revoked_reads;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -68,7 +69,8 @@ pub async fn get(daemon: &AkortDaemon, key: &SessionKey) -> SessionHandle {
         .expect("handle exists")
 }
 
-pub(crate) async fn put_session(daemon: &AkortDaemon, agent_id: &str, state: HandleState) {
+#[doc(hidden)]
+pub async fn put_session(daemon: &AkortDaemon, agent_id: &str, state: HandleState) {
     let handle = SessionHandle {
         key: SessionKey {
             agent_id: agent_id.into(),
@@ -97,7 +99,8 @@ pub(crate) async fn put_session(daemon: &AkortDaemon, agent_id: &str, state: Han
 }
 
 /// Every row of every agent's thread.
-pub(crate) fn agent_rows(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
+#[doc(hidden)]
+pub fn agent_rows(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
     let threads: BTreeSet<String> = daemon.read(|state| {
         let agents = state.tables.agents.values();
         agents.map(|agent| agent.thread_id.clone()).collect()
@@ -108,7 +111,8 @@ pub(crate) fn agent_rows(daemon: &AkortDaemon) -> Vec<v1::TranscriptItem> {
         .collect()
 }
 
-pub(crate) fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
+#[doc(hidden)]
+pub fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
     AkortDaemon::open(
         DaemonConfig::new(&dir.0)
             .with_clock(Arc::new(ManualClock::new(at(10, 50))))
@@ -117,7 +121,8 @@ pub(crate) fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
     .expect("open seeded daemon")
 }
 
-pub(crate) fn live_target() -> v1::Target {
+#[doc(hidden)]
+pub fn live_target() -> v1::Target {
     v1::Target {
         environment_id: ids::ENV_LOCAL.into(),
         mission_id: Some(ids::MISSION_LIVE.into()),

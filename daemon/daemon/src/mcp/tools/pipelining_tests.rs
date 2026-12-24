@@ -302,7 +302,7 @@ async fn a_wait_that_times_out_leaves_the_intent_intact() {
     let first = reconcile_briefly(&daemon, &request_id).await;
     let replay = reconcile_briefly(&daemon, &request_id).await;
     assert_eq!(first["result"], replay["result"]);
-    let rows = daemon.store.read_sql(|sql| {
+    let rows = crate::internal::store(&daemon).read_sql(|sql| {
         let mut rows =
             sql.prepare("SELECT intent_key, state FROM outbox WHERE kind = 'plan_reconcile'")?;
         let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;

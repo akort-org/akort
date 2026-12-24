@@ -8,15 +8,16 @@ use tonic::Status;
 
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
-use crate::plan_engine::pipelining::worker::claim;
 use crate::plan_engine::pipelining::{ExplicitRequest, RECONCILE_KIND};
 use crate::storage::blob_payload;
 
 /// Tells `wait_intent` that some run ended.
-pub(crate) static SETTLED: Notify = Notify::const_new();
+#[doc(hidden)]
+pub static SETTLED: Notify = Notify::const_new();
 
 /// Whether the intent was finished within `limit`; it runs no work, so a dropped caller strands nothing.
-pub(crate) async fn wait_intent(
+#[doc(hidden)]
+pub async fn wait_intent(
     daemon: &AkortDaemon,
     intent_key: &str,
     limit: Duration,
@@ -49,7 +50,7 @@ pub async fn intent_note(daemon: &AkortDaemon, intent_key: &str) -> Result<Optio
         })
         .await?
         .ok_or_else(|| Status::not_found(format!("no reconcile intent {intent_key}")))?;
-    Ok(claim::read_note(intent_key, payload.as_deref()))
+    Ok(read_note(intent_key, payload.as_deref()))
 }
 
 /// The nodes with a reconcile intent that is queued or running.
@@ -80,10 +81,13 @@ async fn is_finished(daemon: &AkortDaemon, intent_key: &str) -> Result<bool, Sta
 
 /// The answer of a finished explicit call, kept in its row beside the request.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Answered {
-    pub(crate) explicit: Option<ExplicitRequest>,
+#[doc(hidden)]
+pub struct Answered {
+    #[doc(hidden)]
+    pub explicit: Option<ExplicitRequest>,
     #[serde(default)]
-    pub(crate) note: Option<String>,
+    #[doc(hidden)]
+    pub note: Option<String>,
 }
 
 pub(crate) fn read_note(key: &str, payload: Option<&[u8]>) -> Option<String> {

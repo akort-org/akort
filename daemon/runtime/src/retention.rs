@@ -10,7 +10,8 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What the log may keep and how fast the rest is deleted.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Limits {
+#[doc(hidden)]
+pub struct Limits {
     pub prune: PruneLimits,
     /// Batches in one pass, so a pass never holds up other maintenance for long.
     pub pass_batches: u32,
@@ -31,7 +32,8 @@ impl Limits {
 }
 
 /// A batch takes about 18 ms, so passes delete over 4 times the SPEC section 3 load of 100 agents x 4 events/s x 4 KiB.
-pub(crate) const LIMITS: Limits = Limits {
+#[doc(hidden)]
+pub const LIMITS: Limits = Limits {
     prune: PruneLimits {
         max_age_ms: 7 * DAY_MS,
         max_logged_bytes: 2 << 30,
@@ -49,7 +51,8 @@ const CLOCK_STEP_MS: i64 = 60_000;
 
 /// What one pass deleted, over all its batches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Pruned {
+#[doc(hidden)]
+pub struct Pruned {
     pub aged: Removed,
     pub oversize: Removed,
     pub pruned_through: u64,
@@ -80,7 +83,8 @@ impl Pruned {
 }
 
 /// The retention state one maintenance loop carries between passes.
-pub(crate) struct Retention {
+#[doc(hidden)]
+pub struct Retention {
     limits: Limits,
     /// The lowest wall-clock time minus boottime seen, so setting the clock forward ages no event.
     offset_ms: i64,
@@ -89,7 +93,8 @@ pub(crate) struct Retention {
 
 impl Retention {
     /// Made right after open: a clock set forward later is told from time that passed.
-    pub(crate) fn new(daemon: &AkortDaemon) -> Self {
+    #[doc(hidden)]
+    pub fn new(daemon: &AkortDaemon) -> Self {
         Self::with_limits(daemon, LIMITS)
     }
 
@@ -118,7 +123,8 @@ impl Retention {
     }
 
     /// Deletes what is due, batch by batch through the writer's queue, and logs it once.
-    pub(crate) async fn pass(&mut self, daemon: &AkortDaemon) -> Pruned {
+    #[doc(hidden)]
+    pub async fn pass(&mut self, daemon: &AkortDaemon) -> Pruned {
         let now_ms = self.now_ms(daemon);
         let limits = self.limits;
         let mut shutdown = daemon.shutdown_receiver();
@@ -181,7 +187,8 @@ impl Retention {
     }
 
     /// How soon to pass again without waiting for the next maintenance tick.
-    pub(crate) fn next_pass(&self, last: &Pruned) -> Option<Duration> {
+    #[doc(hidden)]
+    pub fn next_pass(&self, last: &Pruned) -> Option<Duration> {
         if last.failed {
             None
         } else if last.more {
@@ -200,4 +207,5 @@ fn boottime_ms(daemon: &AkortDaemon) -> i64 {
 mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_support;
+#[doc(hidden)]
+pub mod test_support;

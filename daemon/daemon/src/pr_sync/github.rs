@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! GitHub client of the plan-engine crate, plus the token commands that need a daemon.
 
 pub use crate::pr_poller::{credential_status, provision_token};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The account pool of the routing crate, plus the account commands and logins that need a daemon.
+//! The account pool of the routing crate, plus the account refresh that needs a daemon.
 
 pub(crate) use akort_daemon_routing::routing::accounts::*;
 pub use akort_daemon_routing::routing::accounts::{
@@ -16,20 +16,7 @@ pub use akort_daemon_routing::routing::accounts::{
     verify_isolated_cli_home, wait_local_login,
 };
 
-pub(crate) mod identity {
-    pub(crate) use akort_daemon_routing::routing::accounts::identity::*;
-
-    pub(crate) use crate::bound::accounts::admit_import;
-}
-pub(crate) mod login_receipt;
-pub(crate) mod named_login;
-pub(crate) use crate::bound::accounts::{
-    add_account_source, admit_add_account_source, admit_remove_account_source,
-    admit_update_account_source, local_login_settled, update_account_source, writer_read,
-};
 pub use crate::cliproxy_refresh::{
     record_cliproxy_snapshot, record_quota_windows, recover_moves_async, recover_moves_with_reader,
     refresh_cliproxy_telemetry, spawn_cliproxy_refresh_loop,
 };
-pub(crate) use login_receipt::LOGIN_SESSION_KIND;
-pub(crate) use named_login::admit_named_login;

@@ -13,7 +13,7 @@ struct Lines(Arc<Mutex<Vec<Line>>>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        if event.metadata().target() == "akort_daemon::retention" {
+        if event.metadata().target() == "akort_daemon_runtime::retention" {
             let mut line = Fields(Line::from([(
                 "level",
                 event.metadata().level().to_string(),
