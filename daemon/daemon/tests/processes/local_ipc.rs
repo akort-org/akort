@@ -1,5 +1,3 @@
-use crate::common;
-
 use akort_daemon::ipc;
 
 #[test]
@@ -128,7 +126,7 @@ mod unix {
     use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
-    use super::common::{clock, count, issue, local, phase, rid};
+    use crate::common::{clock, count, issue, local, phase, rid};
 
     const READY_DEADLINE: Duration = Duration::from_secs(60);
     const OWNER_DEVICE: &str = "desktop-local";

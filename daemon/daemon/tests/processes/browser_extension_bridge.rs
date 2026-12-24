@@ -1,8 +1,6 @@
 //! Browser bridge end to end: tab bindings, the per-call identity recheck, the external-origin
 //! `NeedsYou` gate, network redaction, and the real `akort-browser-host` over the local-IPC hub.
 
-use crate::common;
-
 #[test]
 fn no_browser_rpc_is_pending() {
     assert!(
@@ -30,7 +28,7 @@ mod unix {
     use tonic::transport::Channel;
     use v1::browser_tool_response::Outcome;
 
-    use super::common::{clock, count, issue, local, owner_request, phase, rid};
+    use crate::common::{clock, count, issue, local, owner_request, phase, rid};
 
     const OWNER_DEVICE: &str = "desktop-local";
     const ORIGIN: &str = "https://app.test";
