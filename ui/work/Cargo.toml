@@ -23,7 +23,6 @@ chrono.workspace = true
 gpui.workspace = true
 jiff.workspace = true
 parking_lot.workspace = true
-tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 
@@ -32,3 +31,4 @@ akort-client = { workspace = true, features = ["test-support"] }
 akort-ui-kit = { workspace = true, features = ["test-support"] }
 akort-ui-session = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+tokio.workspace = true
