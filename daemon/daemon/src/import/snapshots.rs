@@ -770,7 +770,7 @@ mod dir {
         pub path: PathBuf,
     }
 
-    fn kind(mode: u32) -> Entry {
+    fn kind(mode: rustix::fs::RawMode) -> Entry {
         match FileType::from_raw_mode(mode) {
             FileType::Directory => Entry::Dir,
             FileType::RegularFile => Entry::File,
