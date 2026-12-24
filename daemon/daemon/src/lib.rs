@@ -1,6 +1,5 @@
 mod adapter_registry;
 mod adopt_command;
-mod agent_tokens;
 pub mod artifacts;
 pub mod authz;
 mod bound;
@@ -26,8 +25,6 @@ pub mod ipc;
 mod lane;
 pub mod maintenance;
 pub mod mcp;
-mod mcp_config;
-mod mcp_error;
 pub mod mesh;
 pub mod mission;
 mod model_approval;
@@ -46,14 +43,11 @@ mod release_files;
 pub mod remote;
 mod restart_keys;
 mod retention;
-mod review_binding;
-mod role_config;
 mod rotation_sink;
 pub mod routing;
 mod schedule_loop;
 pub mod scheduled_tasks;
 pub mod scheduler;
-mod selection;
 pub mod server;
 mod spawn_admission;
 pub mod staging;
@@ -64,20 +58,24 @@ mod turns;
 mod update_check;
 pub mod updater;
 mod usage_record;
-mod waiver;
 mod watchers;
 
 use std::sync::Arc;
 
+use akort_daemon_authz::{
+    agent_tokens, mcp_config, mcp_error, review_binding, role_config, selection, waiver,
+};
 pub use akort_daemon_containment::containment;
 use akort_daemon_containment::exec_path;
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
+#[cfg(test)]
+use akort_daemon_kernel::transcript_work;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
 pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript};
 use akort_daemon_kernel::{
     event_scope, fsutil, identity, import_scope, ledger, net, outbox, pipelining, redact,
-    secret_ref, session, tokens, transcript_work, usage,
+    secret_ref, session, tokens, usage,
 };
 pub use akort_proto::v1;
 pub use authz::ActorKind;

@@ -3,12 +3,8 @@ use akort_proto::v1::transcript_item::Body;
 
 use crate::error::DaemonError;
 
-pub(crate) fn imported_item(
-    id: &str,
-    thread: &str,
-    ordinal: u64,
-    author: String,
-) -> v1::TranscriptItem {
+#[doc(hidden)]
+pub fn imported_item(id: &str, thread: &str, ordinal: u64, author: String) -> v1::TranscriptItem {
     v1::TranscriptItem {
         r#ref: Some(v1::Ref {
             kind: "transcript".into(),
@@ -28,12 +24,8 @@ pub(crate) fn imported_item(
     }
 }
 
-pub(crate) fn import_author(
-    import_id: &str,
-    creator: &str,
-    mission: &str,
-    scrubbed: bool,
-) -> String {
+#[doc(hidden)]
+pub fn import_author(import_id: &str, creator: &str, mission: &str, scrubbed: bool) -> String {
     crate::import_scope::encode_imported_author(&crate::import_scope::ImportedThreadScope {
         import_id: import_id.into(),
         creator: creator.into(),
@@ -42,12 +34,14 @@ pub(crate) fn import_author(
     })
 }
 
-pub(crate) fn body_text(item: &v1::TranscriptItem) -> &str {
+#[doc(hidden)]
+pub fn body_text(item: &v1::TranscriptItem) -> &str {
     super::body_text(item)
 }
 
 /// One window's redacted texts, and the attempt lookups it took.
-pub(crate) fn redacted_window(
+#[doc(hidden)]
+pub fn redacted_window(
     sql: &rusqlite::Connection,
     thread_id: &str,
     bounds: &v1::TranscriptReadBounds,

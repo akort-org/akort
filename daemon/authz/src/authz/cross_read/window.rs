@@ -15,7 +15,8 @@ use crate::DaemonError;
 use crate::state::ref_id;
 use crate::transcript::{Listed, Order, Transcripts};
 
-pub(crate) struct TranscriptWindow {
+#[doc(hidden)]
+pub struct TranscriptWindow {
     pub(super) thread_id: String,
     pub(super) rows: Vec<v1::TranscriptItem>,
     pub(super) groups: Vec<RedactionGroup>,
@@ -25,7 +26,8 @@ pub(crate) struct TranscriptWindow {
 /// Selects one page and the text around it that its redaction needs, by index seeks on the pinned snapshot.
 ///
 /// Deliberate exception to a bounded read: a run of empty rows of the edge row's own class is crossed whole, since a secret may continue behind it.
-pub(crate) fn select_transcript_window_sql(
+#[doc(hidden)]
+pub fn select_transcript_window_sql(
     sql: &rusqlite::Connection,
     thread_id: &str,
     bounds: &v1::TranscriptReadBounds,

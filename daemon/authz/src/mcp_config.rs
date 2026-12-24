@@ -326,7 +326,8 @@ pub fn validate_transport(transport: &ExternalMcpTransport) -> Result<(), Config
 }
 
 /// Default-deny: the server must list the role, and the role's committed override (if any) must list the server.
-pub(crate) fn role_admits(
+#[doc(hidden)]
+pub fn role_admits(
     server_roles: Option<&BTreeSet<String>>,
     role: CanonicalRole,
     role_grant: Option<&BTreeSet<String>>,
@@ -606,7 +607,8 @@ impl ExternalMcpServerSpec {
     }
 
     /// `class` is the agent's `resolve_role_class`; owners and devices ignore it.
-    pub(crate) fn allows_actor(&self, actor: &Actor, class: Option<CanonicalRole>) -> bool {
+    #[doc(hidden)]
+    pub fn allows_actor(&self, actor: &Actor, class: Option<CanonicalRole>) -> bool {
         match &actor.kind {
             ActorKind::Owner | ActorKind::Device => true,
             ActorKind::Agent { .. } => class.is_some_and(|role| {

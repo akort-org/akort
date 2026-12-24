@@ -271,6 +271,7 @@ name = "akort-daemon"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
  "akort-mesh",
@@ -328,6 +329,26 @@ dependencies = [
 [[package]]
 name = "akort-daemon-authz"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-kernel",
+ "akort-proto",
+ "bytes",
+ "chrono",
+ "hex",
+ "http",
+ "prost",
+ "prost-types",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "akort-daemon-containment"

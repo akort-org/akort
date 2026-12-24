@@ -3,7 +3,8 @@ use akort_proto::v1;
 use crate::state::ReviewBinding;
 
 /// Bound review subject of a reviewer: `(node_id, spec)`.
-pub(crate) fn binding_subject(binding: &ReviewBinding) -> (&str, bool) {
+#[doc(hidden)]
+pub fn binding_subject(binding: &ReviewBinding) -> (&str, bool) {
     if binding.plan_id.is_empty() {
         (binding.lane_id.as_str(), false)
     } else {
@@ -12,7 +13,8 @@ pub(crate) fn binding_subject(binding: &ReviewBinding) -> (&str, bool) {
 }
 
 /// Why a submit does not match its reviewer's binding.
-pub(crate) enum BindingMismatch {
+#[doc(hidden)]
+pub enum BindingMismatch {
     /// Another subject, slot, round or (code review) head: never this reviewer's to submit.
     Subject,
     /// The bound subject moved on; carries the node's current revision of the moved counter.
@@ -21,7 +23,8 @@ pub(crate) enum BindingMismatch {
 
 /// The one binding check behind ReviewSubmit authz and decide. A spec (`plan_id`) binding skips
 /// `head_sha` and `review_generation`; both kinds compare `structural_revision`. The Owner is exempt (callers skip it).
-pub(crate) fn binding_matches(
+#[doc(hidden)]
+pub fn binding_matches(
     binding: &ReviewBinding,
     request: &v1::ReviewSubmitRequest,
     node: &v1::PlanNode,

@@ -21,7 +21,8 @@ fn try_decode_preconditions(bytes: &[u8]) -> Option<Vec<v1::NodeRevisionPrecondi
     (!rows.is_empty()).then_some(rows)
 }
 
-pub(crate) fn decode_run_selection_bytes(
+#[doc(hidden)]
+pub fn decode_run_selection_bytes(
     bytes: &[u8],
 ) -> Result<(BTreeSet<String>, Option<Vec<v1::NodeRevisionPrecondition>>), crate::error::Rejection>
 {

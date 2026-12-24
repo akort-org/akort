@@ -78,10 +78,8 @@ fn imported_scope_visible_to(viewer: &Viewer<'_>, scope: &ImportedThreadScope) -
 }
 
 /// `SyncEvents` gate for one event: its own import scope must be scrubbed and agree with the thread's rows.
-pub(crate) fn imported_transcript_item_visible_to(
-    viewer: &Viewer<'_>,
-    item: &v1::TranscriptItem,
-) -> bool {
+#[doc(hidden)]
+pub fn imported_transcript_item_visible_to(viewer: &Viewer<'_>, item: &v1::TranscriptItem) -> bool {
     if !is_imported_thread(&item.thread_id) {
         return true;
     }
@@ -240,7 +238,8 @@ fn linked_through(
     matched
 }
 
-pub(crate) fn artifact_readable_by_mission(
+#[doc(hidden)]
+pub fn artifact_readable_by_mission(
     state: &DaemonState,
     transcripts: Option<Transcripts<'_>>,
     mission_id: &str,

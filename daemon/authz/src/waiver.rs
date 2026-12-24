@@ -5,16 +5,21 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{DaemonError, invalid};
 
-pub(crate) struct Ledger {
-    pub(crate) revision: u64,
-    pub(crate) scope: v1::LeadScope,
+#[doc(hidden)]
+pub struct Ledger {
+    #[doc(hidden)]
+    pub revision: u64,
+    #[doc(hidden)]
+    pub scope: v1::LeadScope,
 }
 
-pub(crate) fn criterion_state(criterion: &v1::ScopeCriterion) -> ScopeCriterionState {
+#[doc(hidden)]
+pub fn criterion_state(criterion: &v1::ScopeCriterion) -> ScopeCriterionState {
     criterion.state()
 }
 
-pub(crate) fn decode_ledger(
+#[doc(hidden)]
+pub fn decode_ledger(
     mission_id: &str,
     agent_id: &str,
     revision: i64,
@@ -34,7 +39,8 @@ pub(crate) fn decode_ledger(
     Ok(Ledger { revision, scope })
 }
 
-pub(crate) fn read_ledger(
+#[doc(hidden)]
+pub fn read_ledger(
     sql: &Connection,
     env: &str,
     mission_id: &str,
@@ -51,7 +57,8 @@ pub(crate) fn read_ledger(
         .transpose()
 }
 
-pub(crate) fn ledger_key(target: &v1::Target) -> Result<(String, String), DaemonError> {
+#[doc(hidden)]
+pub fn ledger_key(target: &v1::Target) -> Result<(String, String), DaemonError> {
     match (
         target.mission_id.as_deref().filter(|v| !v.is_empty()),
         target.entity_id.as_deref().filter(|v| !v.is_empty()),
@@ -62,7 +69,8 @@ pub(crate) fn ledger_key(target: &v1::Target) -> Result<(String, String), Daemon
 }
 
 /// Whether `criteria` waive a criterion or change one `existing` already waived (an identical echo is neither).
-pub(crate) fn touches_waiver_in(
+#[doc(hidden)]
+pub fn touches_waiver_in(
     existing: Option<&v1::LeadScope>,
     criteria: &[v1::ScopeCriterion],
 ) -> bool {

@@ -56,11 +56,8 @@ pub fn pin_floor(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
 
 /// The only writer of `pin_high_water`: records `generation` as issued on top of the full `pin_floor`, so initialising the
 /// mark can never skip history. A missing agent record has no durable home for it.
-pub(crate) fn record_issued_pin(
-    tx: &mut Tx,
-    agent_id: &str,
-    generation: u64,
-) -> Result<(), Rejection> {
+#[doc(hidden)]
+pub fn record_issued_pin(tx: &mut Tx, agent_id: &str, generation: u64) -> Result<(), Rejection> {
     let mark = pin_floor(tx, agent_id)?.max(generation);
     if let Some(meta) = tx.internal().agents.get_mut(agent_id)
         && meta.pin_high_water < mark
