@@ -481,7 +481,7 @@ fn demo_copy_lives_only_in_the_demo_module() {
         include_str!("../src/views/coordinator/timeline.rs"),
         include_str!("../src/views/coordinator/transcript_row.rs"),
         include_str!("../src/views/coordinator/workers.rs"),
-        include_str!("../src/views/tree/display.rs"),
+        include_str!("../../work/src/tree/display.rs"),
     ];
     let demo = include_str!("../src/views/coordinator/demo.rs");
     for needle in [

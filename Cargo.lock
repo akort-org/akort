@@ -419,6 +419,7 @@ dependencies = [
  "akort-ui-kit",
  "akort-ui-session",
  "akort-ui-settings",
+ "akort-ui-work",
  "chrono",
  "gpui",
  "icu_normalizer",
@@ -629,6 +630,19 @@ dependencies = [
 [[package]]
 name = "akort-ui-work"
 version = "0.1.0"
+dependencies = [
+ "akort-client",
+ "akort-proto",
+ "akort-ui-kit",
+ "akort-ui-session",
+ "chrono",
+ "gpui",
+ "jiff",
+ "parking_lot",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+]
 
 [[package]]
 name = "aligned"

@@ -15,6 +15,7 @@ test-support = [
     "akort-client/test-support",
     "akort-ui-kit/test-support",
     "akort-ui-session/test-support",
+    "akort-ui-work/test-support",
     "gpui/test-support",
 ]
 
@@ -25,6 +26,7 @@ akort-ui-design.workspace = true
 akort-ui-kit.workspace = true
 akort-ui-session.workspace = true
 akort-ui-settings.workspace = true
+akort-ui-work.workspace = true
 chrono.workspace = true
 gpui.workspace = true
 icu_normalizer.workspace = true
@@ -44,4 +46,5 @@ rustix.workspace = true
 akort-client = { workspace = true, features = ["test-support"] }
 akort-ui-kit = { workspace = true, features = ["test-support"] }
 akort-ui-session = { workspace = true, features = ["test-support"] }
+akort-ui-work = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

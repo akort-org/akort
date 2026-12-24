@@ -13,7 +13,7 @@ pub use akort_ui_kit::{
     assets, brand, components, layout, perf, project_icon, project_palette, repaint, shortcuts,
     text_input, theme,
 };
-pub(crate) use akort_ui_kit::{dot_grid, form, format, images, scan_slot, surface};
+pub(crate) use akort_ui_kit::{form, format, images, scan_slot, surface};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use akort_ui_session::test_support;
 #[doc(hidden)]
@@ -22,8 +22,8 @@ pub use akort_ui_session::{
 };
 pub use akort_ui_session::{favicon_cache, session};
 pub(crate) use akort_ui_session::{mission_lookup, open_chats, project_index, providers};
+pub(crate) use akort_ui_work::popout_state;
 
-pub(crate) mod popout_state;
 pub mod views;
 #[cfg(test)]
 mod window_tests;
