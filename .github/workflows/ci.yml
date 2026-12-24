@@ -52,8 +52,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest@0.9.146
       - name: Workspace tests
-        run: cargo test --workspace --no-fail-fast
+        run: scripts/test.sh
 
   design-parity:
     name: Design parity (Python harness, manifest, token parity)

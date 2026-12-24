@@ -16,8 +16,9 @@ Thank you for your interest in contributing to Akort!
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+scripts/test.sh
 ```
+`scripts/test.sh` needs `cargo install --locked cargo-nextest --version 0.9.146`. Pass it nextest arguments to run some of the tests, such as `scripts/test.sh -E 'test(coord_tunnel)'`. `cargo test --workspace` runs the same tests, needs nothing installed and is much slower.
 
 ### Standalone Coordination Server (`apps/coordination-server`)
 ```bash

@@ -64,8 +64,9 @@ Akort targets Rust **1.100+** (edition 2024) and Node **22+**.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+scripts/test.sh
 ```
+`scripts/test.sh` runs the tests in parallel with [cargo-nextest](https://nexte.st) and keeps their temp files in memory; `scripts/test.sh --help` lists its limits. `cargo test --workspace` runs the same tests, needs nothing installed and is much slower.
 
 ### Standalone Coordination Server (`apps/coordination-server`)
 ```bash
