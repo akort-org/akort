@@ -464,7 +464,7 @@ impl TunnelConnector for WssConnector {
 pub struct CoordTunnel<H: CoordHttp = HyperHttp> {
     core: Arc<Core<H>>,
     tasks: Vec<JoinHandle<()>>,
-    /// Reached via `MeshRuntime::coord_dialer`, which only holds a `Weak`.
+    /// Reached via `MeshHost::coord_dialer`, which only holds a `Weak`.
     _dialer: Arc<RelayDialer>,
     /// Reached via `MeshRuntime::coord_push`, which only holds a `Weak`.
     _push: Arc<CoordPushBridge>,
@@ -562,7 +562,7 @@ pub fn start_with<C: TunnelConnector, H: CoordHttp>(
     let events = daemon.store.events.subscribe();
     let watch = daemon.read(PushWatch::seed);
     let (push_tx, push_rx) = mpsc::unbounded_channel();
-    let push = Arc::new(CoordPushBridge { commands: push_tx });
+    let push = Arc::new(CoordPushBridge::new(push_tx));
     daemon.mesh().set_coord_push(Some(Arc::downgrade(&push)));
     let push_worker = tokio::spawn(push_worker(core.clone(), events, push_rx, watch));
     let run = tokio::spawn(run(core.clone(), connector, served_tx, Some(dial_rx)));
@@ -682,6 +682,10 @@ pub struct CoordPushBridge {
 }
 
 impl CoordPushBridge {
+    pub(crate) fn new(commands: mpsc::UnboundedSender<PushCommand>) -> Self {
+        Self { commands }
+    }
+
     pub fn send(&self, command: PushCommand) -> bool {
         self.commands.send(command).is_ok()
     }

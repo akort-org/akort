@@ -46,7 +46,7 @@ struct Cached {
 
 type Slot = Arc<tokio::sync::Mutex<Option<Cached>>>;
 
-/// Lives on `MeshRuntime`; entries die on revoke or any `peer:<env>` epoch move and redial lazily.
+/// Lives on `MeshHost`; entries die on revoke or any `peer:<env>` epoch move and redial lazily.
 #[derive(Default)]
 pub struct PeerRouter {
     slots: parking_lot::Mutex<HashMap<String, Slot>>,
@@ -1018,24 +1018,24 @@ mod tests {
     use crate::mesh::host_keys::HostKeys;
     use crate::mesh::transport::tests::{FixedSpki, pin};
     use crate::mesh::transport::{self, accept_connection, acceptor};
-    use crate::mesh::{MeshEffect, PeerPin, clock, pin_peer};
+    use crate::mesh::{MeshEffect, MeshHost, PeerPin, clock, pin_peer};
 
-    fn runtime_with_keys() -> MeshRuntime {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+    fn runtime_with_keys() -> MeshHost {
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
         runtime
             .install_host_keys(Arc::new(HostKeys::generate().expect("keys")))
             .expect("install");
         runtime
     }
 
-    fn noise_pub(runtime: &MeshRuntime) -> [u8; 32] {
+    fn noise_pub(runtime: &MeshHost) -> [u8; 32] {
         runtime.host_keys().expect("keys").noise.public
     }
 
     /// A bare TLS + IK h2 acceptor that counts admitted connections.
     /// Counts admitted connections, h2 requests, and connections that ended.
     struct Peer {
-        runtime: MeshRuntime,
+        runtime: MeshHost,
         addr: std::net::SocketAddr,
         accepted: Arc<AtomicUsize>,
         requests: Arc<AtomicUsize>,
@@ -1086,7 +1086,7 @@ mod tests {
     }
 
     /// The dialer's runtime pins the peer as `env-b`; the peer pins it as `env-a`.
-    fn linked(peer: &Peer) -> (MeshRuntime, DialTarget) {
+    fn linked(peer: &Peer) -> (MeshHost, DialTarget) {
         let local = runtime_with_keys();
         pin(&peer.runtime, "env-a", noise_pub(&local));
         pin(&local, "env-b", noise_pub(&peer.runtime));
@@ -1156,7 +1156,7 @@ mod tests {
             .expect("redial after epoch move");
         assert_eq!(peer.accepted.load(Ordering::SeqCst), 2);
 
-        runtime.apply_all(std::iter::once(MeshEffect::PeerRevoked("env-b".into())));
+        runtime.apply_for_test(MeshEffect::PeerRevoked("env-b".into()));
         let err = session(&router, &runtime, &target, &resolves)
             .await
             .unwrap_err();
@@ -2968,7 +2968,7 @@ mod tests {
         };
         let started = std::time::Instant::now();
         b.mesh()
-            .apply_all(std::iter::once(MeshEffect::PeerRevoked("env-a".into())));
+            .apply_for_test(MeshEffect::PeerRevoked("env-a".into()));
         let err = in_flight.await.expect("join").unwrap_err();
         assert!(refused_promptly(&err), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));

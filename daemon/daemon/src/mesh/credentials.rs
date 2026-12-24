@@ -199,7 +199,7 @@ impl std::fmt::Debug for LeaseStore {
 }
 
 impl LeaseStore {
-    /// `vault: None` refuses every share (D9); host keys come from `MeshRuntime::host_keys`.
+    /// `vault: None` refuses every share (D9); host keys come from `MeshHost::host_keys`.
     /// `vault` must complete each operation within one poll (in-memory vaults); a blocking
     /// vault uses `with_self_gated_vault`. `None` refuses every share (D9).
     pub fn new(vault: Option<Arc<dyn SecretVault>>) -> Self {
@@ -1927,7 +1927,7 @@ pub const VAULT_ENV: &str = "AKORTD_CREDENTIAL_VAULT";
 /// later fails answers `VaultUnavailable`; nothing falls back to another vault.
 pub fn install_at_boot(
     state_dir: &std::path::Path,
-    mesh: &super::MeshRuntime,
+    mesh: &super::MeshHost,
     config: &CredentialConfig,
 ) -> Result<(), DaemonError> {
     let store = match boot_vault(state_dir, config)? {

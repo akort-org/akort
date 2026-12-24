@@ -372,7 +372,7 @@ struct RecordHold {
     hold: Arc<TestHold>,
 }
 
-/// The peer-lane host installed into `MeshRuntime`; paths come from B5's `LaneLayout`.
+/// The peer-lane host installed into `MeshHost`; paths come from B5's `LaneLayout`.
 pub struct PeerLanes {
     pub policy: AcceptPolicy,
     pub runner: Arc<dyn RemoteLaneRunner>,

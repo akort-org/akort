@@ -33,7 +33,7 @@ impl AkortDaemon {
         &self.predecessors
     }
 
-    pub fn mesh(&self) -> &mesh::MeshRuntime {
+    pub fn mesh(&self) -> &mesh::MeshHost {
         &self.mesh
     }
 

@@ -12,7 +12,7 @@ use x25519_dalek::StaticSecret;
 use zeroize::Zeroizing;
 
 use super::pairing::{announce_rotation, current_rotation, finalize_rotation, load_rotation};
-use super::{HostIdentity, MeshRuntime, read_auth};
+use super::{HostIdentity, MeshHost, read_auth};
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection};
 use crate::storage::Tx;
@@ -1035,7 +1035,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
 }
 
 /// Called by `AkortDaemon::open`: loads or creates the identity (ephemeral for an in-memory daemon) and installs it.
-pub fn load_or_create_and_install(state_dir: &Path, mesh: &MeshRuntime) -> Result<(), DaemonError> {
+pub fn load_or_create_and_install(state_dir: &Path, mesh: &MeshHost) -> Result<(), DaemonError> {
     let keys = if state_dir.as_os_str().is_empty() {
         HostKeys::generate()?
     } else {
@@ -1134,7 +1134,7 @@ fn record_step(tx: &mut Tx, keys: &HostKeys, finalize_early: bool) -> Result<Fil
 }
 
 /// Boot writer tx, after the key file is durable: the rotation record must match the on-disk leaf state (idempotent).
-pub fn converge_rotation(tx: &mut Tx, mesh: &MeshRuntime) -> Result<(), Rejection> {
+pub fn converge_rotation(tx: &mut Tx, mesh: &MeshHost) -> Result<(), Rejection> {
     let refuse = || crate::error::issue(crate::v1::IssueCode::Unsupported);
     let keys = mesh.host_keys().ok_or_else(refuse)?;
     let step = record_step(tx, &keys, false)?;
@@ -1154,7 +1154,7 @@ fn installed(daemon: &AkortDaemon) -> Result<Arc<HostKeys>, DaemonError> {
 }
 
 /// File first (tmp+fsync+rename), then the runtime swap the listener and `GetHostPins` read.
-fn commit_keys(mesh: &MeshRuntime, keys: HostKeys) -> Result<LeafPhase, DaemonError> {
+fn commit_keys(mesh: &MeshHost, keys: HostKeys) -> Result<LeafPhase, DaemonError> {
     if let Some(path) = &keys.path {
         write_private(path, &keys.encode())?;
     }
@@ -1164,11 +1164,7 @@ fn commit_keys(mesh: &MeshRuntime, keys: HostKeys) -> Result<LeafPhase, DaemonEr
 }
 
 /// The file and runtime change for a step whose record (if any) is already written; shared by boot and advance.
-fn apply_step(
-    mesh: &MeshRuntime,
-    keys: &HostKeys,
-    step: FileStep,
-) -> Result<LeafPhase, DaemonError> {
+fn apply_step(mesh: &MeshHost, keys: &HostKeys, step: FileStep) -> Result<LeafPhase, DaemonError> {
     let next = match (step, &keys.rotation) {
         (
             FileStep::Switch,
@@ -1422,7 +1418,7 @@ mod tests {
 
     #[test]
     fn identity_derives_from_the_installed_keys() {
-        let runtime = super::super::MeshRuntime::default();
+        let runtime = super::super::MeshHost::default();
         let keys = Arc::new(HostKeys::generate().expect("generate"));
         runtime.install_host_keys(keys.clone()).expect("install");
         assert!(

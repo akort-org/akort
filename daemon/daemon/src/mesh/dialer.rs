@@ -13,7 +13,7 @@ use tokio_rustls::TlsConnector;
 
 use super::host_keys::TLS_SERVER_NAME;
 use super::transport::{ALPN_MESH, HANDSHAKE_TIMEOUT, MeshIo, admit};
-use super::{ChannelBinding, ConnCtx, Locality, MeshPeer, MeshRuntime, Transport};
+use super::{ChannelBinding, ConnCtx, Locality, MeshHost, MeshPeer, Transport};
 use crate::error::DaemonError;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,7 +36,7 @@ pub struct Route {
 pub struct DialTarget {
     pub env_id: String,
     pub routes: Vec<Route>,
-    pub mesh: MeshRuntime,
+    pub mesh: MeshHost,
     pub remote_static: [u8; 32],
     pub spki: Arc<dyn SpkiPolicy>,
 }
@@ -215,19 +215,19 @@ mod tests {
     use crate::mesh::transport::{accept_connection, acceptor};
     use crate::mesh::{MeshEffect, clock};
 
-    fn runtime_with_keys() -> MeshRuntime {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+    fn runtime_with_keys() -> MeshHost {
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
         let keys = HostKeys::generate().expect("keys");
         runtime.install_host_keys(Arc::new(keys)).expect("install");
         runtime
     }
 
-    fn noise_pub(runtime: &MeshRuntime) -> [u8; 32] {
+    fn noise_pub(runtime: &MeshHost) -> [u8; 32] {
         runtime.host_keys().expect("keys").noise.public
     }
 
     struct Peer {
-        runtime: MeshRuntime,
+        runtime: MeshHost,
         addr: SocketAddr,
         accepted: mpsc::Receiver<Result<ConnCtx, String>>,
         closed: mpsc::Receiver<()>,
@@ -339,7 +339,7 @@ mod tests {
             .expect("admitted");
         target
             .mesh
-            .apply_all(std::iter::once(MeshEffect::PeerRevoked("env-b".into())));
+            .apply_for_test(MeshEffect::PeerRevoked("env-b".into()));
         closes(&mut peer.closed).await;
         drop(dialed);
     }
@@ -355,7 +355,7 @@ mod tests {
             .expect("accepted")
             .expect("admitted");
         peer.runtime
-            .apply_all(std::iter::once(MeshEffect::PeerRevoked("env-a".into())));
+            .apply_for_test(MeshEffect::PeerRevoked("env-a".into()));
         closes(&mut peer.closed).await;
         drop(dialed);
     }
@@ -446,7 +446,7 @@ mod tests {
         let revoked = linked(&peer, vec![direct(peer.addr.to_string())]);
         revoked
             .mesh
-            .apply_all(std::iter::once(MeshEffect::PeerRevoked("env-b".into())));
+            .apply_for_test(MeshEffect::PeerRevoked("env-b".into()));
         for (case, target) in [
             ("spki mismatch", spki),
             ("wrong IK static", wrong_static),

@@ -1939,7 +1939,7 @@ impl DispatchHost {
     pub fn quarantine(&self) -> Quarantine {
         Quarantine {
             sandbox: self.sandbox.clone(),
-            runtime: self.daemon.mesh().clone(),
+            runtime: self.daemon.mesh().runtime().clone(),
             ledger: self.daemon.clone(),
             limits: QuarantineLimits::default(),
         }

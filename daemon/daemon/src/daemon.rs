@@ -165,7 +165,7 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
-    mesh: mesh::MeshRuntime,
+    mesh: mesh::MeshHost,
     mesh_work_root: Option<PathBuf>,
     workspaces: Option<Arc<crate::harness::workspace::WorkspaceResolver>>,
     verify: plan_engine::verify::VerifyConfig,

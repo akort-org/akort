@@ -18,7 +18,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::host_keys::HostKeys;
-use super::{ChannelBinding, ConnCtx, Locality, MeshRuntime, Transport, connection_actor};
+use super::{
+    ChannelBinding, ConnCtx, Locality, MeshHost, MeshRuntime, Transport, connection_actor,
+};
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 
@@ -135,10 +137,7 @@ struct LiveAcceptor {
 }
 
 impl LiveAcceptor {
-    fn current(
-        &mut self,
-        runtime: &MeshRuntime,
-    ) -> Result<(Arc<HostKeys>, TlsAcceptor), DaemonError> {
+    fn current(&mut self, runtime: &MeshHost) -> Result<(Arc<HostKeys>, TlsAcceptor), DaemonError> {
         let keys = runtime
             .host_keys()
             .ok_or_else(|| DaemonError::Invalid("TLS listener needs installed host keys".into()))?;
@@ -158,7 +157,7 @@ impl LiveAcceptor {
 async fn accept_loop(
     listener: TcpListener,
     mut live: LiveAcceptor,
-    runtime: MeshRuntime,
+    runtime: MeshHost,
     tx: mpsc::Sender<Result<MeshIo, io::Error>>,
 ) {
     let mut pending = JoinSet::new();
@@ -201,7 +200,7 @@ pub async fn accept_connection(
     tcp: TcpStream,
     acceptor: &TlsAcceptor,
     keys: &HostKeys,
-    runtime: &MeshRuntime,
+    runtime: &MeshHost,
 ) -> Result<MeshIo, DaemonError> {
     let remote_addr = tcp.peer_addr().ok();
     let handshake = async {
@@ -273,7 +272,7 @@ pub fn precheck_ik(
 
 /// Completes a [`precheck_ik`] admission with the finished handshake's binding.
 pub fn bind_ik(
-    runtime: &MeshRuntime,
+    runtime: &MeshHost,
     mut admission: IkAdmission,
     session: &NoiseSession,
 ) -> IkAdmission {
@@ -284,7 +283,7 @@ pub fn bind_ik(
 
 /// The remote static must resolve to a live pin (`MeshNoise`), or to exactly one live pin or device (`CoordNoise`).
 pub fn admit_ik(
-    runtime: &MeshRuntime,
+    runtime: &MeshHost,
     session: &NoiseSession,
     transport: Transport,
 ) -> Result<IkAdmission, DaemonError> {
@@ -382,7 +381,7 @@ impl MeshIo {
     }
 
     /// An admitted session whose I/O fails, waking any parked reader, once its identity stops being live.
-    pub fn admitted<S>(inner: S, runtime: &MeshRuntime, admission: IkAdmission) -> Self
+    pub fn admitted<S>(inner: S, runtime: &MeshHost, admission: IkAdmission) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -501,18 +500,18 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn pin(runtime: &MeshRuntime, env_id: &str, noise_static: [u8; 32]) {
-        runtime.apply_all(std::iter::once(MeshEffect::Pin(PeerPin {
+        runtime.apply_for_test(MeshEffect::Pin(PeerPin {
             env_id: env_id.into(),
             ed25519_pub: [1; 32],
             noise_x25519_pub: noise_static,
             sealing_x25519_pub: [3; 32],
             revoked: false,
-        })));
+        }));
     }
 
     struct Host {
         keys: Arc<HostKeys>,
-        runtime: MeshRuntime,
+        runtime: MeshHost,
         listener: TcpListener,
         addr: SocketAddr,
     }
@@ -522,7 +521,7 @@ pub(crate) mod tests {
         let addr = listener.local_addr().expect("addr");
         Host {
             keys: Arc::new(HostKeys::generate().expect("keys")),
-            runtime: MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0))),
+            runtime: MeshHost::new(Arc::new(clock::FakeBootClock::new(0))),
             listener,
             addr,
         }
@@ -721,7 +720,7 @@ pub(crate) mod tests {
             server.read(&mut buf).await
         });
         host.runtime
-            .apply_all(std::iter::once(MeshEffect::PeerRevoked("env-b".into())));
+            .apply_for_test(MeshEffect::PeerRevoked("env-b".into()));
         let error = tokio::time::timeout(Duration::from_secs(5), read)
             .await
             .expect("revoke wakes the reader")
@@ -732,7 +731,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn coord_noise_admits_live_devices_only() {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
         let session = NoiseSession {
             remote_static: [2; 32],
             handshake_hash: noise::HandshakeHash([7; 32]),
@@ -747,7 +746,7 @@ pub(crate) mod tests {
             scopes: crate::mesh::ScopeSet::of(&[crate::mesh::Scope::Read]),
             revoked: false,
         };
-        runtime.apply_all(std::iter::once(MeshEffect::Grant(grant)));
+        runtime.apply_for_test(MeshEffect::Grant(grant));
         let admitted = admit_ik(&runtime, &session, Transport::CoordNoise).expect("device");
         assert_eq!(admitted.ctx.device_static, Some([2; 32]));
         assert_eq!(admitted.ctx.binding, ChannelBinding::Noise([7; 32]));
@@ -755,7 +754,7 @@ pub(crate) mod tests {
             admit_ik(&runtime, &session, Transport::MeshNoise).is_err(),
             "a device static is not a peer pin"
         );
-        runtime.apply_all(std::iter::once(MeshEffect::DeviceRevoked("phone".into())));
+        runtime.apply_for_test(MeshEffect::DeviceRevoked("phone".into()));
         assert!(admit_ik(&runtime, &session, Transport::CoordNoise).is_err());
     }
 
@@ -768,7 +767,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn coord_noise_admits_a_pinned_peer_as_a_peer() {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
         pin(&runtime, "env-b", [5; 32]);
         let admitted = admit_ik(&runtime, &coord_session([5; 32]), Transport::CoordNoise)
             .expect("pinned peer");
@@ -784,25 +783,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn coord_noise_refuses_a_revoked_peer() {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
         pin(&runtime, "env-b", [5; 32]);
-        runtime.apply_all(std::iter::once(MeshEffect::PeerRevoked("env-b".into())));
+        runtime.apply_for_test(MeshEffect::PeerRevoked("env-b".into()));
         assert!(admit_ik(&runtime, &coord_session([5; 32]), Transport::CoordNoise).is_err());
     }
 
     #[tokio::test]
     async fn coord_noise_device_static_never_gains_peer_authority() {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
-        runtime.apply_all(std::iter::once(MeshEffect::Grant(
-            crate::mesh::DeviceGrant {
-                device_id: "phone".into(),
-                principal_id: "owner".into(),
-                ed25519_pub: [1; 32],
-                x25519_pub: [2; 32],
-                scopes: crate::mesh::ScopeSet::of(&[crate::mesh::Scope::Read]),
-                revoked: false,
-            },
-        )));
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
+        runtime.apply_for_test(MeshEffect::Grant(crate::mesh::DeviceGrant {
+            device_id: "phone".into(),
+            principal_id: "owner".into(),
+            ed25519_pub: [1; 32],
+            x25519_pub: [2; 32],
+            scopes: crate::mesh::ScopeSet::of(&[crate::mesh::Scope::Read]),
+            revoked: false,
+        }));
         let admitted =
             admit_ik(&runtime, &coord_session([2; 32]), Transport::CoordNoise).expect("device");
         assert!(admitted.ctx.mesh_peer.is_none(), "a device is never a peer");
@@ -813,7 +810,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn coord_noise_refuses_an_unknown_static() {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
         pin(&runtime, "env-b", [5; 32]);
         assert!(admit_ik(&runtime, &coord_session([6; 32]), Transport::CoordNoise).is_err());
     }
@@ -978,7 +975,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_revocation_landing_after_the_pre_msg2_admission_still_kills_the_session() {
-        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+        let runtime = MeshHost::new(Arc::new(clock::FakeBootClock::new(0)));
         let grant = crate::mesh::DeviceGrant {
             device_id: "phone".into(),
             principal_id: "owner".into(),
@@ -987,10 +984,10 @@ pub(crate) mod tests {
             scopes: crate::mesh::ScopeSet::of(&[crate::mesh::Scope::Read]),
             revoked: false,
         };
-        runtime.apply_all(std::iter::once(MeshEffect::Grant(grant)));
+        runtime.apply_for_test(MeshEffect::Grant(grant));
         let admission =
             precheck_ik(&runtime, &[2; 32], Transport::CoordNoise).expect("live right before msg2");
-        runtime.apply_all(std::iter::once(MeshEffect::DeviceRevoked("phone".into())));
+        runtime.apply_for_test(MeshEffect::DeviceRevoked("phone".into()));
         let admission = bind_ik(&runtime, admission, &coord_session([2; 32]));
         let (near, _far) = tokio::io::duplex(64);
         let mut session_io = MeshIo::admitted(near, &runtime, admission);

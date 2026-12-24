@@ -14,6 +14,8 @@ workspace = true
 default = []
 dev-insecure-plaintext = []
 mesh-test-hooks = []
+# Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
+test-support = []
 
 [lib]
 name = "akort_daemon"
