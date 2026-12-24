@@ -2912,6 +2912,13 @@ pub fn opencode_disabled_tools(role: Option<CanonicalRole>) -> Vec<&'static str>
     tools
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support {
+    pub(crate) const OPENCODE_COMPETING_ORCHESTRATION_TOOLS: &[&str] =
+        super::OPENCODE_COMPETING_ORCHESTRATION_TOOLS;
+    pub(crate) const OPENCODE_WRITE_TOOLS: &[&str] = super::OPENCODE_WRITE_TOOLS;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

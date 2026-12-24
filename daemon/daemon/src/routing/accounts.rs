@@ -3616,93 +3616,15 @@ pub(crate) fn accounts_root(state_dir: &Path) -> Option<String> {
     shown
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
+    use super::test_support::{Dir, PROXY};
+    #[cfg(unix)]
+    use super::test_support::{Shown, local};
     use super::*;
-    use crate::bound::accounts::LoginTarget;
-    use crate::bound::accounts::PreparedLogin;
-    use crate::bound::accounts::prepare_login;
-    #[cfg(unix)]
-    use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::mesh::SecretVault;
-
-    const PROXY: &str = "https://proxy.test";
-
-    /// Shows each listed auth_index with its disabled flag, at every base.
-    #[cfg(unix)]
-    #[derive(Default)]
-    struct Shown(Mutex<HashMap<String, bool>>);
-
-    #[cfg(unix)]
-    impl ProxyReader for Shown {
-        fn auth_files<'a>(
-            &'a self,
-            _base_url: &'a str,
-            _secret_ref: &'a str,
-        ) -> crate::Io<'a, Result<Vec<AuthFile>, CliProxyError>> {
-            let files = self
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(auth_index, disabled)| AuthFile {
-                    auth_index: auth_index.clone(),
-                    provider: "claude".into(),
-                    email: None,
-                    label: None,
-                    status: None,
-                    disabled: *disabled,
-                    quota: None,
-                    cooldowns: Vec::new(),
-                })
-                .collect();
-            Box::pin(async move { Ok(files) })
-        }
-    }
-
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn new() -> Self {
-            let id = uuid::Uuid::now_v7().simple().to_string();
-            let root = std::env::temp_dir().join(format!("akort-accounts-{id}"));
-            for path in ["state", "home/.claude", "home/.codex"] {
-                std::fs::create_dir_all(root.join(path)).unwrap();
-            }
-            Self(root.canonicalize().unwrap())
-        }
-
-        #[cfg(unix)]
-        fn pool(&self, reader: Arc<dyn ProxyReader>) -> AccountPool {
-            AccountPool::new(&self.0.join("state"), Some(&self.0.join("home")), reader).unwrap()
-        }
-
-        fn db(&self) -> Connection {
-            let mut conn =
-                Connection::open(self.0.join("state").join("accounts-test.sqlite")).unwrap();
-            crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
-            conn
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[cfg(unix)]
-    fn local(pool: &AccountPool, id: &str) -> NewAccount {
-        NewAccount {
-            account_id: id.into(),
-            provider: "claude".into(),
-            provider_account_id: format!("org-{id}"),
-            priority: 0,
-            binding: Binding::Local {
-                home_path: pool.prepare_local_home("claude", id).unwrap(),
-            },
-        }
-    }
 
     #[cfg(unix)]
     fn pin_columns(sql: &Connection, id: &str) -> (Option<i64>, Option<i64>, Option<String>) {
@@ -4147,7 +4069,7 @@ mod tests {
 
     #[tokio::test]
     async fn f255_secrets_are_minted_under_their_issued_ref_and_history_hides_owner_moves() {
-        let vault = crate::mesh::vault::MemoryVault::new();
+        let vault = crate::mesh::memory_vault::MemoryVault::new();
         let secret_ref = mint_account_secret(&vault, SecretScheme::Vault, "claude", "a1", b"sk")
             .await
             .unwrap();
@@ -4196,78 +4118,6 @@ mod tests {
                 .is_empty()
         );
         assert!(!assert_session_account_key(&conn, "agent-1", "a1").unwrap());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn f210_async_recovery_reads_upstream_then_rolls_a_pending_move_back() {
-        let dir = Dir::new();
-        let daemon = AkortDaemon::open(DaemonConfig::new(dir.0.join("state"))).unwrap();
-        let shown = Arc::new(Shown::default());
-        assert!(
-            recover_moves_with_reader(&daemon, shown.clone())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let pool = dir.pool(shown.clone());
-        let native = local(&pool, "native");
-        let (binding, pin) = pool.checked_binding(&native).unwrap();
-        let target = NewAccount {
-            account_id: "proxied".into(),
-            binding: Binding::Cliproxy {
-                base_url: PROXY.into(),
-                secret_ref: account_secret_ref(SecretScheme::Keychain, "claude", "proxied"),
-            },
-            ..native.clone()
-        };
-        let staged = (native.clone(), target.clone());
-        daemon
-            .host(move |tx| {
-                let (native, target) = &staged;
-                insert(tx.sql, native, &binding, pin.as_ref(), false, 1).unwrap();
-                insert(tx.sql, target, &target.binding, None, false, 1).unwrap();
-                tx.sql
-                    .execute(
-                        "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
-                           to_account_id, reason, outcome, started_at_ms)
-                         VALUES ('m1', ?1, 'claude', 'native', 'proxied', ?2, 'pending', 1)",
-                        params![MOVE_AGENT_ID, MOVE_REASON],
-                    )
-                    .unwrap();
-                Ok(())
-            })
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            recover_moves_with_reader(&daemon, shown.clone())
-                .await
-                .unwrap(),
-            [("m1".to_owned(), Ok(MoveOutcome::AwaitingQuiescence))],
-            "no upstream read shows the target quiesced yet"
-        );
-        shown.0.lock().unwrap().insert("proxied".into(), true);
-        assert_eq!(
-            recover_moves_with_reader(&daemon, shown.clone())
-                .await
-                .unwrap(),
-            [("m1".to_owned(), Ok(MoveOutcome::RolledBack))]
-        );
-        let enabled = daemon
-            .store
-            .read_sql(|sql| Ok(get(sql, "native").unwrap().unwrap().enabled))
-            .await
-            .unwrap();
-        assert!(enabled);
-        assert!(
-            recover_moves_with_reader(&daemon, shown)
-                .await
-                .unwrap()
-                .is_empty()
-        );
     }
 
     fn proxied(id: &str, upstream: &str) -> NewAccount {
@@ -4896,132 +4746,6 @@ mod tests {
         assert!(!is_managed_source(&custom("local_v1", "legacy:a")));
         assert!(is_managed_source(&custom("local_v1", "legacy:b")));
         assert!(is_managed_source(&custom("claude", "legacy:a")));
-    }
-
-    #[cfg(unix)]
-    fn login_target(dir: &Dir, source_id: &str, provider: &str) -> LoginTarget {
-        LoginTarget {
-            state_dir: dir.0.join("state"),
-            database: dir.0.join("state").join("accounts-test.sqlite"),
-            source_id: source_id.into(),
-            provider: provider.into(),
-            named: None,
-        }
-    }
-
-    #[cfg(unix)]
-    fn refusal(prepared: Result<PreparedLogin, LocalLoginOutcome>) -> Option<&'static str> {
-        match prepared {
-            Err(LocalLoginOutcome::Refused {
-                reason: Cow::Borrowed(reason),
-            }) => Some(reason),
-            _ => None,
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn p1_6_a_fresh_login_prepares_its_own_home_and_refuses_providers_without_a_cli() {
-        let dir = Dir::new();
-        let config = LocalLoginConfig::cli_defaults();
-        assert_eq!(
-            refusal(prepare_login(
-                &login_target(&dir, "", "local_v1"),
-                "s1",
-                &config
-            )),
-            Some("provider has no interactive CLI login")
-        );
-        assert!(!dir.0.join("state/accounts/local_v1/s1").exists());
-        let prepared = prepare_login(&login_target(&dir, "", "claude"), "s3", &config)
-            .unwrap_or_else(|_| panic!("fresh login prepared"));
-        assert_eq!(prepared.command.args, ["auth", "login"]);
-        assert_eq!(prepared.home, dir.0.join("state/accounts/claude/s3"));
-        assert!(prepared.home.join(".xdg/config").is_dir());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn p1_2_a_relogin_reuses_only_its_pinned_unmoving_managed_home_and_never_recreates_it() {
-        let dir = Dir::new();
-        let conn = dir.db();
-        let config = LocalLoginConfig::cli_defaults();
-        let pool = dir.pool(Arc::new(Shown::default()));
-        pool.register(&conn, &local(&pool, "a1"), 1).await.unwrap();
-        let home = pool.local_home("claude", "a1");
-        let prepared = prepare_login(&login_target(&dir, "a1", ""), "s-ok", &config)
-            .unwrap_or_else(|_| panic!("relogin prepared"));
-        assert_eq!(
-            (prepared.provider.as_str(), &prepared.home),
-            ("claude", &home)
-        );
-
-        conn.execute(
-            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-               priority, enabled, refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
-             VALUES ('raw', 'claude', 'org-raw', 'local', 0, 0, 'local_harness', ?1, 1, 1, 1)",
-            params![dir.0.join("home/.claude").to_string_lossy()],
-        )
-        .unwrap();
-        assert_eq!(
-            refusal(prepare_login(
-                &login_target(&dir, "raw", ""),
-                "s-raw",
-                &config
-            )),
-            Some("unmanaged local home")
-        );
-        assert_eq!(
-            refusal(prepare_login(
-                &login_target(&dir, "absent", ""),
-                "s-x",
-                &config
-            )),
-            Some("not a Local account source")
-        );
-
-        conn.execute(
-            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id,
-               to_account_id, reason, outcome, started_at_ms)
-             VALUES ('m1', ?1, 'claude', 'a1', 'other', 'test move', 'pending', 1)",
-            params![MOVE_AGENT_ID],
-        )
-        .unwrap();
-        assert_eq!(
-            refusal(prepare_login(
-                &login_target(&dir, "a1", ""),
-                "s-mv",
-                &config
-            )),
-            Some("account source has a pending move")
-        );
-        conn.execute(
-            "UPDATE rotation_attempts SET outcome = 'failed', finished_at_ms = 2",
-            [],
-        )
-        .unwrap();
-
-        std::fs::remove_dir_all(&home).unwrap();
-        assert_eq!(
-            refusal(prepare_login(
-                &login_target(&dir, "a1", ""),
-                "s-del",
-                &config
-            )),
-            Some("local home failed isolation or pin check")
-        );
-        assert!(!home.exists(), "a relogin never recreates a deleted home");
-        dir.pool(Arc::new(Shown::default()))
-            .prepare_local_home("claude", "a1")
-            .unwrap();
-        assert_eq!(
-            refusal(prepare_login(
-                &login_target(&dir, "a1", ""),
-                "s-rep",
-                &config
-            )),
-            Some("local home failed isolation or pin check")
-        );
     }
 
     #[cfg(unix)]

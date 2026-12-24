@@ -596,3 +596,6 @@ pub(crate) async fn admit_import(
         _provider: lock,
     })
 }
+
+#[cfg(all(test, unix))]
+mod tests;

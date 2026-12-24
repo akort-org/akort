@@ -17,6 +17,7 @@ pub mod git;
 pub mod host_keys;
 pub mod interlock;
 pub mod lane_process;
+pub(crate) mod memory_vault;
 mod mesh_host;
 pub mod pairing;
 pub mod peer_lane;

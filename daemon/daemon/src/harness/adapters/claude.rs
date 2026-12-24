@@ -2287,6 +2287,13 @@ pub fn claude_disallowed_tools_arg(role: Option<CanonicalRole>) -> String {
     claude_disallowed_tools(role).join(",")
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support {
+    pub(crate) const CLAUDE_COMPETING_ORCHESTRATION_TOOLS: &[&str] =
+        super::CLAUDE_COMPETING_ORCHESTRATION_TOOLS;
+    pub(crate) const CLAUDE_WRITE_TOOLS: &[&str] = super::CLAUDE_WRITE_TOOLS;
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

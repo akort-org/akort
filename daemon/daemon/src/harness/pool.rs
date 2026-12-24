@@ -1036,15 +1036,7 @@ impl RuntimeAdapter for FakeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::AkortDaemon;
     use crate::harness::CAPABILITY_KEYS;
-    use crate::harness::adapters::claude::CLAUDE_COMPETING_ORCHESTRATION_TOOLS;
-    use crate::harness::adapters::claude::CLAUDE_WRITE_TOOLS;
-    use crate::harness::adapters::opencode::OPENCODE_COMPETING_ORCHESTRATION_TOOLS;
-    use crate::harness::adapters::opencode::OPENCODE_WRITE_TOOLS;
-    use crate::mcp::advisories::AdvisoryTracker;
-    use CapabilitySupport::{Supported, Unavailable};
-    use akort_proto::v1;
 
     const BEARER: &str = "akort-agent:0198b1c0-7c2e-7a40-9d11-2a3b4c5d6e7f:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const BRIDGE: &str = "akort-bridge:0198b1c0-8d3f-7b51-ae22-3b4c5d6e7f80:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
@@ -1220,51 +1212,6 @@ mod tests {
     #[test]
     fn low_memory_index_names_low_memory() {
         assert_eq!(CAPABILITY_KEYS[LOW_MEMORY_CAPABILITY], "low_memory");
-    }
-
-    #[test]
-    fn adapters_match_runtime_class_table() {
-        let expected = [
-            (
-                "claude",
-                RuntimeClass::PerSessionSubprocess,
-                Unavailable,
-                false,
-            ),
-            ("codex", RuntimeClass::Multiplexed, Supported, true),
-            ("opencode", RuntimeClass::Multiplexed, Supported, true),
-            ("antigravity", RuntimeClass::Multiplexed, Supported, true),
-            ("local-v1", RuntimeClass::InProcess, Supported, false),
-        ];
-        let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
-        assert_eq!(registry.adapter_keys().count(), expected.len());
-        for (adapter_key, class, low_memory, reconnectable) in expected {
-            let adapter = adapter_for(adapter_key).unwrap();
-            assert_eq!(adapter.adapter_key(), adapter_key);
-            assert_eq!(adapter.runtime_class(), class, "{adapter_key}");
-            assert_eq!(adapter.low_memory(), low_memory, "{adapter_key}");
-            assert_eq!(
-                adapter.low_memory(),
-                descriptor(adapter_key).capabilities[LOW_MEMORY_CAPABILITY]
-            );
-            assert_eq!(adapter.reconnectable(), reconnectable, "{adapter_key}");
-        }
-        assert!(adapter_for("acp").is_none());
-    }
-
-    #[tokio::test]
-    async fn non_reconnectable_adapters_refuse_reattach() {
-        let binding = SessionBinding {
-            control_channel_uri: Some("uri".into()),
-            ..bare_binding()
-        };
-        for adapter_key in ["claude", "local-v1"] {
-            let refused = adapter_for(adapter_key)
-                .unwrap()
-                .reattach(&key("a"), &binding)
-                .await;
-            assert_eq!(refused, Err(ReattachRefused::NotReconnectable));
-        }
     }
 
     #[tokio::test]
@@ -1446,28 +1393,6 @@ mod tests {
         assert_eq!(
             fake.calls().last(),
             Some(&FakeCall::CancelTurn(attempt("i1", 1)))
-        );
-    }
-
-    #[tokio::test]
-    async fn local_v1_runs_in_process() {
-        let adapter = adapter_for("local-v1").unwrap();
-        let binding = bare_binding();
-        let spec = LaunchSpec::default();
-        let launch = adapter.spawn(&key("a"), &spec, &binding).await.unwrap();
-        assert_eq!(
-            (launch.pid, launch.control_channel_uri.as_deref()),
-            (None, None)
-        );
-        assert_eq!(binding.check(RuntimeClass::InProcess, &launch), Ok(()));
-        let resumed = adapter
-            .resume(&key("a"), &spec, &launch.external_session_id, &binding)
-            .await
-            .unwrap();
-        assert_eq!(resumed.external_session_id, launch.external_session_id);
-        assert_eq!(
-            adapter.terminate(&launch).await,
-            Ok(TerminateOutcome::Unbound)
         );
     }
 
@@ -1682,78 +1607,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_usage_over_150k_advises_the_parent_lead_once_per_crossing() {
-        use crate::clock::ManualClock;
-        use crate::daemon::DaemonConfig;
-        use crate::fixture::{at, ids};
-        use crate::harness::session_store::test_support::TempDir;
-        use crate::mcp::advisories::{ADVISORY_MARKER_PREFIX, AdvisoryKind, HIGH_CONTEXT_TOKENS};
-
-        let dir = TempDir::new("usage-bridge");
-        let daemon = AkortDaemon::open(
-            DaemonConfig::new(&dir.0)
-                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
-                .with_atlas_seed(),
-        )
-        .unwrap();
-        daemon
-            .host(|tx| {
-                for (id, parent, role) in [
-                    ("agent-usage-lead", ids::AGENT_COORDINATOR, "lead"),
-                    ("agent-usage-worker", "agent-usage-lead", "implementer"),
-                ] {
-                    tx.put(v1::Agent {
-                        r#ref: Some(tx.make_ref("agents", id, 1)),
-                        parent_id: Some(parent.into()),
-                        thread_id: format!("thread-{id}"),
-                        role_key: role.into(),
-                        state: Some(v1::AgentState::Running as i32),
-                        ..Default::default()
-                    });
-                }
-                Ok(())
-            })
-            .await
-            .unwrap()
-            .unwrap();
-
-        let bridge = AdvisoryBridge::new(daemon.clone(), Arc::new(AdvisoryTracker::new()));
-        let fake = FakeAdapter::new("claude", RuntimeClass::PerSessionSubprocess)
-            .with_observer(Arc::new(bridge));
-        let worker = SessionKey {
-            agent_id: "agent-usage-worker".into(),
-            ..key("a")
-        };
-        let usage = |context_tokens| UsageSample {
-            context_tokens,
-            ..UsageSample::default()
-        };
-        let advisories = || {
-            let marker = format!(
-                "{ADVISORY_MARKER_PREFIX}{}:agent-usage-worker",
-                AdvisoryKind::HighContext.as_str()
-            );
-            let rows = daemon.transcript_rows("thread-agent-usage-lead");
-            rows.expect("rows")
-                .iter()
-                .filter(|item| {
-                    matches!(&item.body, Some(v1::transcript_item::Body::Marker(m)) if m.marker_id == marker)
-                })
-                .count()
-        };
-
-        fake.emit_usage(&worker, usage(HIGH_CONTEXT_TOKENS)).await;
-        assert_eq!(advisories(), 0);
-        fake.emit_usage(&worker, usage(HIGH_CONTEXT_TOKENS + 1_000))
-            .await;
-        assert_eq!(advisories(), 1);
-        fake.emit_usage(&worker, usage(HIGH_CONTEXT_TOKENS + 50_000))
-            .await;
-        assert_eq!(advisories(), 1);
-        daemon.shutdown();
-    }
-
-    #[tokio::test]
     async fn fake_multiplexed_reattach_verifies_the_live_binding() {
         let fake = FakeAdapter::new("codex", RuntimeClass::Multiplexed);
         let spec = LaunchSpec::default();
@@ -1794,78 +1647,5 @@ mod tests {
             Err(ReattachRefused::Mismatch)
         );
         assert_eq!(fake.live_sessions(&key("a")), 1);
-    }
-
-    #[test]
-    fn tool_suppression_policy_covers_all_canonical_roles() {
-        assert_eq!(LaunchSpec::default().role(), None);
-        let mut unknown = LaunchSpec::default();
-        unknown
-            .env
-            .insert(ENV_AGENT_ROLE.to_owned(), "unknown-role".to_owned());
-        assert_eq!(unknown.role(), None);
-        let mut alias = LaunchSpec::default();
-        alias
-            .env
-            .insert(ENV_AGENT_ROLE.to_owned(), "speccer".to_owned());
-        assert_eq!(alias.role(), Some(CanonicalRole::Researcher));
-
-        let mut read_only_count = 0usize;
-        for role in CanonicalRole::ALL {
-            let spec = LaunchSpec::default().with_role(role);
-            assert_eq!(spec.role(), Some(role));
-            let expected_ro = matches!(
-                role,
-                CanonicalRole::Researcher
-                    | CanonicalRole::Reviewer
-                    | CanonicalRole::SpecReviewer
-                    | CanonicalRole::Watcher
-            );
-            assert_eq!(role_is_read_only(role), expected_ro, "{role:?}");
-            if expected_ro {
-                read_only_count += 1;
-            }
-
-            let claude = claude_disallowed_tools(Some(role));
-            for tool in CLAUDE_COMPETING_ORCHESTRATION_TOOLS {
-                assert!(claude.contains(tool), "{role:?} missing {tool}");
-            }
-            for tool in CLAUDE_WRITE_TOOLS {
-                assert_eq!(claude.contains(tool), expected_ro, "{role:?} {tool}");
-            }
-            for coding_tool in ["Read", "Bash", "Grep", "Glob"] {
-                assert!(
-                    !claude.contains(&coding_tool),
-                    "{role:?} must keep {coding_tool}"
-                );
-            }
-            assert_eq!(claude_disallowed_tools_arg(Some(role)), claude.join(","));
-
-            let opencode = opencode_disabled_tools(Some(role));
-            for tool in OPENCODE_COMPETING_ORCHESTRATION_TOOLS {
-                assert!(opencode.contains(tool), "{role:?} missing {tool}");
-            }
-            for tool in OPENCODE_WRITE_TOOLS {
-                assert_eq!(opencode.contains(tool), expected_ro, "{role:?} {tool}");
-            }
-
-            let codex = codex_disabled_features(Some(role));
-            assert!(codex.contains(&"features.multi_agent"));
-            assert_eq!(
-                codex.contains(&"features.apply_patch_freeform"),
-                expected_ro,
-                "{role:?}"
-            );
-        }
-        assert_eq!(read_only_count, 4);
-        assert_eq!(
-            claude_disallowed_tools(None),
-            CLAUDE_COMPETING_ORCHESTRATION_TOOLS
-        );
-        assert_eq!(
-            opencode_disabled_tools(None),
-            OPENCODE_COMPETING_ORCHESTRATION_TOOLS
-        );
-        assert_eq!(codex_disabled_features(None), vec!["features.multi_agent"]);
     }
 }

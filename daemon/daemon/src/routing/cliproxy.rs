@@ -1529,14 +1529,14 @@ mod tests {
         assert!(shown.contains("<redacted>"));
     }
 
-    fn vault_reader(vault: &Arc<crate::mesh::vault::MemoryVault>) -> VaultProxyReader {
+    fn vault_reader(vault: &Arc<crate::mesh::memory_vault::MemoryVault>) -> VaultProxyReader {
         VaultProxyReader::new(vault.clone(), fast())
     }
 
     #[tokio::test]
     async fn the_vault_reader_uses_the_key_its_secret_ref_names() {
         let stub = stub(Reply::Body(SAMPLE.to_owned())).await;
-        let vault = Arc::new(crate::mesh::vault::MemoryVault::new());
+        let vault = Arc::new(crate::mesh::memory_vault::MemoryVault::new());
         vault
             .put("akort/account/claude/a1/api-key", KEY.as_bytes())
             .await
