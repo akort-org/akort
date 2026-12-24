@@ -2,17 +2,10 @@
 //! [`Supervisor`] proves each held account's recovery (reachability or its persisted timer) and resumes it.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use akort_proto::v1::{self, AccountLifecycleStatus};
-use bytes::Bytes;
-use http::{Method, Request, Uri};
-use http_body_util::Empty;
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -23,11 +16,12 @@ use crate::Io;
 use crate::clock::from_ts;
 use crate::daemon::AkortDaemon;
 use crate::mcp::advisories::{CommandSample, UsageSample};
+pub use crate::providers::core::probe::{
+    PROBE_TIMEOUT, models_uri, probe_base, probe_fixed_base, proves_path,
+};
 use crate::scheduler::{self, OutageHold, ProofClass, Recovery};
 use crate::state::{AccountEndpoint, DaemonState, account_status};
 
-/// Each reachability probe answers within this or counts as unreachable.
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Accounts probed at once.
 pub const PROBE_CONCURRENCY: usize = 8;
 /// How often the supervisor recomputes its due set.
@@ -80,59 +74,6 @@ impl TurnObserver for HealthBridge {
                 .record_provider_signal(agent_id, attempt, signal);
         }
         Box::pin(async {})
-    }
-}
-
-/// An HTTP status that proves the provider path: any answer below 500 except 429, a 401 included.
-pub fn proves_path(status: u16) -> bool {
-    status < 500 && status != 429
-}
-
-/// `{base}/v1/models` under the Local /v1 route policy: no query, fragment or userinfo, cleartext only on loopback.
-pub fn models_uri(base: &str) -> Option<Uri> {
-    super::adapters::local_v1::route_uri(base, "models").ok()
-}
-
-type ProbeClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
-
-fn probe_client() -> &'static ProbeClient {
-    static CLIENT: OnceLock<ProbeClient> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        let (tls, _) = super::adapters::local_v1::tls_client_config(&[]);
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_or_http()
-            .enable_http1()
-            .build();
-        Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .build(connector)
-    })
-}
-
-/// An adapter's fixed public base proves only an account without a configured endpoint; a configured one stays unproven here.
-pub async fn probe_fixed_base(target: &ProbeTarget, base: &str) -> ProbeOutcome {
-    match target.endpoint {
-        Some(_) => ProbeOutcome::Unsupported,
-        None => probe_base(base).await,
-    }
-}
-
-/// One unauthenticated `GET {base}/v1/models` on public roots within [`PROBE_TIMEOUT`], for an adapter's fixed public base only.
-pub async fn probe_base(base: &str) -> ProbeOutcome {
-    let Some(uri) = models_uri(base) else {
-        return ProbeOutcome::Unsupported;
-    };
-    let Ok(request) = Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .body(Empty::new())
-    else {
-        return ProbeOutcome::Unsupported;
-    };
-    match tokio::time::timeout(PROBE_TIMEOUT, probe_client().request(request)).await {
-        Ok(Ok(response)) if proves_path(response.status().as_u16()) => ProbeOutcome::Reachable,
-        _ => ProbeOutcome::Unreachable,
     }
 }
 

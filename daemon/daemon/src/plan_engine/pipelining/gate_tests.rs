@@ -1,3 +1,4 @@
+use crate::plan_engine::pipelining::UnlockOn;
 use std::collections::BTreeMap;
 
 use akort_proto::v1::{MergeQueueState, PlanNodeKind, Verdict};

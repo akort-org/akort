@@ -11,6 +11,10 @@ use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
 use crate::authz::CanonicalRole;
+pub use crate::capacity::{
+    DEFAULT_ACCOUNT_CAPACITY, account_admits, account_dispatch_eligible, aimd_admits,
+};
+pub(crate) use crate::capacity::{account_health_admits, now_ms, tx_state_dir};
 use crate::clock::{digest_hex, from_ts, ts};
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::harness::ROLE_CONFIG_META_PREFIX;
@@ -33,7 +37,6 @@ use crate::state::{
 };
 use crate::storage::{Accepted, Decision, Tx, read_meta};
 
-pub const DEFAULT_ACCOUNT_CAPACITY: u32 = 8;
 pub const MAX_RESUME_SELECTION: usize = 100;
 
 /// The single reaction each classified provider error maps to.
@@ -81,68 +84,12 @@ pub fn aimd_grow(meta: &mut AccountMeta) {
     meta.launches_in_window = 0;
 }
 
-pub fn aimd_admits(meta: &AccountMeta, now_ms: i64) -> bool {
-    let retry_clear = meta
-        .retry_after_until_ms
-        .is_none_or(|until| now_ms >= until);
-    retry_clear && meta.launches_in_window < meta.aimd_window.max(1)
-}
-
-fn now_ms(tx: &Tx) -> i64 {
-    tx.now.timestamp_millis()
-}
-
-fn account_health_admits(account: &v1::Account) -> bool {
-    matches!(
-        account_health(account),
-        Some(AccountHealth::Healthy | AccountHealth::Unknown)
-    )
-}
-
 fn account_health_rank(account: &v1::Account) -> u8 {
     match account_health(account) {
         Some(AccountHealth::Healthy) => 0,
         Some(AccountHealth::Unknown) => 1,
         _ => 2,
     }
-}
-
-/// Only ACTIVE accounts with healthy or unverified health admit new pins, subject to AIMD and slot capacity.
-pub fn account_admits(state: &DaemonState, account_key: &str, now_ms: i64) -> bool {
-    let Some(account) = state.get::<v1::Account>(account_key) else {
-        return false;
-    };
-    if account_status(account) != Some(Status::AccountStatusActive)
-        || !account_health_admits(account)
-    {
-        return false;
-    }
-    if let (Some(used), Some(total)) = (account.slots_used, account.slots_total)
-        && used >= total
-    {
-        return false;
-    }
-    state
-        .internal
-        .accounts
-        .get(account_key)
-        .is_none_or(|meta| aimd_admits(meta, now_ms))
-}
-
-/// An already-pinned account keeps dispatching unless inactive, unhealthy, or in retry backoff.
-pub fn account_dispatch_eligible(state: &DaemonState, account_key: &str, now_ms: i64) -> bool {
-    let Some(account) = state.get::<v1::Account>(account_key) else {
-        return false;
-    };
-    if account_status(account) != Some(Status::AccountStatusActive)
-        || !account_health_admits(account)
-    {
-        return false;
-    }
-    state.internal.accounts.get(account_key).is_none_or(|meta| {
-        meta.retry_after_until_ms
-            .is_none_or(|until| now_ms >= until)
-    })
 }
 
 fn used_fraction(state: &DaemonState, account_key: &str) -> f64 {
@@ -188,14 +135,6 @@ pub fn ranked_accounts(state: &DaemonState, pool_key: &str, now_ms: i64) -> Vec<
             .then(a.0.cmp(&b.0))
     });
     eligible.into_iter().map(|(key, _, _, _)| key).collect()
-}
-
-/// The state dir of a disk-backed writer: `akortd.sqlite3` sits directly in it.
-pub(crate) fn tx_state_dir<'t>(tx: &'t Tx) -> Option<&'t std::path::Path> {
-    tx.sql
-        .path()
-        .filter(|path| !path.is_empty())
-        .and_then(|path| std::path::Path::new(path).parent())
 }
 
 fn pool_error(error: crate::routing::accounts::AccountError) -> crate::error::Rejection {

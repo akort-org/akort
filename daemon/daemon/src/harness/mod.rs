@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
-use akort_proto::v1::{CapabilitySupport, ErrorClass, HarnessConnection, IssueCode};
+use akort_proto::v1::{CapabilitySupport, HarnessConnection, IssueCode};
 use rusqlite::OptionalExtension;
 use tokio::sync::broadcast::error::RecvError;
 use tonic::Status;
@@ -35,111 +35,15 @@ use crate::staging::STAGED_BATCH_KIND;
 use crate::state::{CapabilityRow, DaemonState, Entity};
 use crate::storage::{Accepted, CommitBatch, Decision, Tx, read_meta, set_meta};
 
-pub const CAPABILITY_KEYS: [&str; 9] = [
-    "tools",
-    "mcp",
-    "images",
-    "plan",
-    "resume",
-    "subagents",
-    "effort",
-    "cost",
-    "low_memory",
-];
-
-pub const ROLE_CONFIG_META_PREFIX: &str = "role.config.";
-pub const MCP_SERVER_GENERATION_META_PREFIX: &str = "mcp_server_generation:";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdapterFamily {
-    NativeCli,
-    LocalOpenAiCompatible,
-    CustomAcp,
-    Generic,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AdapterDescriptor {
-    pub adapter_key: &'static str,
-    pub label: &'static str,
-    pub family: AdapterFamily,
-    pub capabilities: [CapabilitySupport; 9],
-}
-
+pub use crate::mcp_config::MCP_SERVER_GENERATION_META_PREFIX;
 pub use crate::outbox::{McpServerDrainAction, McpServerDrainEvent, OUTBOX_KIND_MCP_SERVER_DRAIN};
+pub(crate) use crate::providers::types::descriptor::low_memory_reason;
+pub use crate::providers::types::descriptor::{
+    AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, LAUNCH_ADAPTERS, LOCAL_V1,
+    UNUSABLE_RETRY_AFTER_MS, classify, descriptor,
+};
+pub use crate::role_config::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
 pub use crate::session::{ProviderSignal, QuotaWindowKind};
-use CapabilitySupport::{Partial as P, Supported as S, Unavailable as U, Unknown as Q};
-
-pub const LAUNCH_ADAPTERS: [AdapterDescriptor; 4] = [
-    AdapterDescriptor {
-        adapter_key: "claude",
-        label: "Claude",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, S, S, S, S, U],
-    },
-    AdapterDescriptor {
-        adapter_key: "antigravity",
-        label: "Antigravity",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, P, S, S, P, S],
-    },
-    AdapterDescriptor {
-        adapter_key: "opencode",
-        label: "OpenCode",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, P, S, S, P, P, P, S],
-    },
-    AdapterDescriptor {
-        adapter_key: "codex",
-        label: "Codex",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, S, S, S, S, S],
-    },
-];
-
-pub const LOCAL_V1: AdapterDescriptor = AdapterDescriptor {
-    adapter_key: "local-v1",
-    label: "Local /v1",
-    family: AdapterFamily::LocalOpenAiCompatible,
-    capabilities: [S, S, P, P, P, S, U, P, S],
-};
-
-pub const CUSTOM_ACP: AdapterDescriptor = AdapterDescriptor {
-    adapter_key: "acp",
-    label: "Custom ACP",
-    family: AdapterFamily::CustomAcp,
-    capabilities: [S, P, Q, P, P, Q, Q, Q, P],
-};
-
-pub fn descriptor(adapter_key: &str) -> AdapterDescriptor {
-    LAUNCH_ADAPTERS
-        .iter()
-        .chain([&LOCAL_V1, &CUSTOM_ACP])
-        .find(|d| d.adapter_key == adapter_key)
-        .copied()
-        .unwrap_or(AdapterDescriptor {
-            adapter_key: "generic",
-            label: "Adapter",
-            family: AdapterFamily::Generic,
-            capabilities: [Q; 9],
-        })
-}
-
-fn low_memory_reason(adapter_key: &str) -> &'static str {
-    match adapter_key {
-        "claude" => {
-            "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process."
-        }
-        "codex" => "Single shared codex app-server multiplexes concurrent threads in one process.",
-        "opencode" => "Single shared opencode serve daemon serves unlimited concurrent sessions.",
-        "antigravity" => "Single shared ACP server per account multiplexes concurrent sessions.",
-        "local-v1" => {
-            "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess)."
-        }
-        "acp" => "Depends on whether the custom ACP binary multiplexes sessions.",
-        _ => "",
-    }
-}
 
 pub(crate) fn new_harness(
     tx: &Tx,
@@ -809,25 +713,6 @@ pub fn spawn_mcp_drain_consumer(
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RoleConfigOverride {
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub instruction_append: Option<String>,
-    #[serde(default)]
-    pub allowed_builtin_tools: Option<Vec<String>>,
-    #[serde(default)]
-    pub allowed_external_mcp_servers: Option<Vec<String>>,
-    #[serde(default)]
-    pub max_external_tools: Option<usize>,
-    #[serde(default)]
-    pub max_external_schema_tokens: Option<usize>,
-    /// Authorization class of a custom role (`custom_role_bases`); absent keeps the least-privilege default.
-    #[serde(default)]
-    pub base_role: Option<String>,
-}
-
 /// The validated custom-role base; canonical roles carry none, and `root` / `sub_coordinator` are never grantable.
 fn custom_role_base(
     canonical: Option<CanonicalRole>,
@@ -1127,30 +1012,6 @@ impl AkortDaemon {
         self.host(move |tx| install_models(tx, &key, &host, &models))
             .await?
             .map_err(|_| Status::not_found("harness"))
-    }
-}
-
-/// A supplied but malformed or oversized wait: no deadline can be derived, so a timer hold on it is Owner-only.
-pub const UNUSABLE_RETRY_AFTER_MS: u64 = u64::MAX;
-
-pub fn classify(signal: &ProviderSignal) -> ErrorClass {
-    if signal.credential_rejected || signal.unknown_model || signal.invalid_route {
-        return ErrorClass::FatalConfig;
-    }
-    if signal.session_missing {
-        return ErrorClass::SessionLost;
-    }
-    match signal.http_status {
-        // An explicit long window is quota exhaustion even without a reset; cooling still requires `resets_at`.
-        Some(429) => match signal.quota_window {
-            Some(QuotaWindowKind::FiveHour | QuotaWindowKind::Weekly) => {
-                ErrorClass::MacroQuotaExhausted
-            }
-            _ => ErrorClass::MicroRateLimit,
-        },
-        Some(401 | 403) => ErrorClass::FatalConfig,
-        Some(status) if (500..600).contains(&status) || status == 529 => ErrorClass::ProviderOutage,
-        _ => ErrorClass::TransientNetwork,
     }
 }
 

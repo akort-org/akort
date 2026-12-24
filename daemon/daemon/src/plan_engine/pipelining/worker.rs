@@ -17,12 +17,11 @@ use super::RECONCILE_KIND;
 use super::git::RepoGit;
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection, issue_status};
+pub(crate) use crate::plan_engine::pipelining::wake::{WAKE, wake};
 use crate::storage::{Tx, blob_payload};
 use claim::Claim;
 use plan::Next;
 
-/// Wakes the worker after a decide enqueues; the claim runs on the writer, so it always sees the commit.
-static WAKE: Notify = Notify::const_new();
 /// Tells `wait_intent` that some run ended.
 static SETTLED: Notify = Notify::const_new();
 /// Held from claim to settle, so two runs never touch refs together and a claimed row seen under it is stranded.
@@ -38,10 +37,6 @@ pub enum StopAt {
     Journaled,
     /// Git has run; the settle transaction never happened.
     RefMoved,
-}
-
-pub(super) fn wake() {
-    WAKE.notify_one();
 }
 
 /// One writer transaction; a rejection writes nothing and becomes an error status.

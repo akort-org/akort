@@ -7,27 +7,16 @@ use akort_proto::v1;
 
 use super::pool::{LaunchSpec, SessionKey};
 use crate::authz::CanonicalRole;
+pub use crate::containment::LAUNCH_CONTEXT_DIR;
 use crate::docs::REPO_BINDING_KIND;
+pub use crate::providers::types::launch_env::{
+    ENV_FOLDERS_MANIFEST, ENV_TARGET_FOLDERS, ENV_TRACKED_FOLDERS, MAX_LAUNCH_FOLDERS_ENV_BYTES,
+    launch_folder_env,
+};
 use crate::state::DaemonState;
 
 pub const DIR_BINDING_KIND: &str = "dir_binding";
-pub const ENV_TARGET_FOLDERS: &str = "AKORT_TARGET_FOLDERS";
-pub const ENV_TRACKED_FOLDERS: &str = "AKORT_TRACKED_FOLDERS";
-pub const ENV_FOLDERS_MANIFEST: &str = "AKORT_FOLDERS_MANIFEST";
-pub const MAX_LAUNCH_FOLDERS_ENV_BYTES: usize = 16 * 1024;
 pub const MAX_LAUNCH_FOLDERS_MANIFEST_BYTES: usize = 512 * 1024;
-pub const LAUNCH_CONTEXT_DIR: &str = "launch_context";
-
-pub fn launch_folder_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    [
-        ENV_TARGET_FOLDERS,
-        ENV_TRACKED_FOLDERS,
-        ENV_FOLDERS_MANIFEST,
-    ]
-    .into_iter()
-    .filter_map(|key| env.get(key).map(|value| (key.to_owned(), value.clone())))
-    .collect()
-}
 
 #[derive(serde::Serialize)]
 struct LaunchFoldersManifest<'a> {

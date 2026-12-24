@@ -10,6 +10,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+pub(crate) use crate::adopt_command::{AdmittedAdopt, adopt_agent_command};
 use crate::authz::{ActorKind, ReadScope};
 use crate::daemon::Actor;
 use crate::design::engine::{ArtifactPathError, artifact_sha256, parse_design, read_artifact};
@@ -1014,7 +1015,7 @@ pub(crate) fn check_design_gate_for_implement(
     Ok(())
 }
 
-fn command_node_and_mission(
+pub(crate) fn command_node_and_mission(
     tx: &Tx,
     meta_field: &Option<v1::CommandMeta>,
 ) -> Result<(String, NodeMeta), Rejection> {
@@ -1039,20 +1040,6 @@ fn owner_actor_from_tx(tx: &Tx) -> Result<Actor, Rejection> {
         return Err(issue(IssueCode::PermissionDenied));
     }
     Ok(Actor::owner_with(tx.actor, tx.device))
-}
-
-pub(crate) struct AdmittedAdopt {
-    actor: Actor,
-    evidence: Option<Result<crate::plan_engine::AdoptEvidence, Rejection>>,
-    fence: Option<std::sync::Arc<crate::plan_engine::AdoptWorkspaceFenceGuard>>,
-}
-
-impl AdmittedAdopt {
-    pub(crate) fn commit_fence(&self) -> Option<std::sync::Arc<dyn Send + Sync>> {
-        self.fence
-            .as_ref()
-            .map(|fence| std::sync::Arc::clone(fence) as std::sync::Arc<dyn Send + Sync>)
-    }
 }
 
 pub(crate) async fn admit_adopt_agent(
@@ -1142,50 +1129,6 @@ pub(crate) async fn admit_adopt_agent(
             },
         }
     }
-}
-
-pub(crate) fn adopt_agent_command(
-    tx: &mut Tx,
-    request: &v1::AdoptAgentRequest,
-    admitted: AdmittedAdopt,
-) -> Decision {
-    let (node_id, meta) = command_node_and_mission(tx, &request.meta)?;
-    let adopt_req = crate::plan_engine::AdoptRequest {
-        agent_id: &request.agent_id,
-        node_id: &node_id,
-        mission_id: &meta.mission_id,
-    };
-    if let Some(adoption) = crate::plan_engine::replay_adoption(tx, &admitted.actor, &adopt_req)? {
-        let rev = tx
-            .get::<v1::PlanNode>(&adoption.node_id)
-            .map_or(0, |n| n.revision);
-        return Ok(Accepted::completed(
-            rev,
-            Some(tx.make_ref("plan_adoptions", &adoption.node_id, rev)),
-        ));
-    }
-    let current_rev = tx.get::<v1::PlanNode>(&node_id).map_or(0, |n| n.revision);
-    let evidence = admitted
-        .evidence
-        .ok_or_else(|| revision_conflict(current_rev))??;
-    let fence = admitted
-        .fence
-        .as_ref()
-        .ok_or_else(|| revision_conflict(current_rev))?;
-    let adoption = crate::plan_engine::adopt_agent_fenced(
-        tx,
-        &admitted.actor,
-        &adopt_req,
-        &evidence,
-        Some(fence.as_ref()),
-    )?;
-    let rev = tx
-        .get::<v1::PlanNode>(&adoption.node_id)
-        .map_or(0, |n| n.revision);
-    Ok(Accepted::completed(
-        rev,
-        Some(tx.make_ref("plan_adoptions", &adoption.node_id, rev)),
-    ))
 }
 
 enum VerifiedDesign {

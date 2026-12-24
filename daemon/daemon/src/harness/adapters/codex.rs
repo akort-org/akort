@@ -34,11 +34,12 @@ use crate::containment::{
     ensure_agent_socket_dir, spawn_contained,
 };
 use crate::harness::agent_sockets::agent_mcp_endpoint;
+use crate::harness::pool::role_is_read_only;
 use crate::harness::pool::{
     CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
     RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
     TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    codex_disabled_features, in_process_launch, terminate_verified,
+    in_process_launch, terminate_verified,
 };
 use crate::harness::workspace::{ENV_FOLDERS_MANIFEST, launch_folder_env};
 use crate::harness::{ProviderSignal, QuotaWindowKind};
@@ -3720,6 +3721,14 @@ async fn apply(
         }
         _ => {}
     }
+}
+
+pub fn codex_disabled_features(role: Option<CanonicalRole>) -> Vec<&'static str> {
+    let mut features = vec!["features.multi_agent"];
+    if role.is_some_and(role_is_read_only) {
+        features.push("features.apply_patch_freeform");
+    }
+    features
 }
 
 #[cfg(all(test, not(unix)))]

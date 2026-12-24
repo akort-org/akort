@@ -30,9 +30,13 @@ pub mod scope;
 pub mod shape;
 pub mod verify;
 
+pub use crate::effects::SettleOutcome;
+pub(crate) use crate::effects::settle_effect;
 pub use crate::fsutil::canonical_path;
 pub use crate::ledger::canonical_scope;
 pub(crate) use crate::ledger::{is_node_archived, node_target};
+pub use crate::selection::MAX_COMPACT_SELECTION;
+pub(crate) use crate::selection::decode_run_selection_bytes;
 use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
 use pipelining::launch::LaunchKind;
@@ -47,8 +51,6 @@ pub(crate) use review_gates::{
 pub(crate) use verify::plan_verify_lane;
 
 pub const MAX_GRANT_PATHS: usize = 512;
-/// Cap on inline `CompactPlanRequest.selection`; larger selections go through a staged `selection_ref`.
-pub const MAX_COMPACT_SELECTION: usize = 4096;
 
 pub(super) fn live_node(tx: &Tx, node_id: &str) -> Result<v1::PlanNode, crate::error::Rejection> {
     tx.get::<v1::PlanNode>(node_id)
@@ -291,40 +293,6 @@ pub(super) fn check_evidence_ref(
         return Err(issue(IssueCode::PermissionDenied));
     }
     Ok(())
-}
-
-fn try_decode_preconditions(bytes: &[u8]) -> Option<Vec<v1::NodeRevisionPrecondition>> {
-    let mut slice = bytes;
-    let mut rows = Vec::new();
-    while !slice.is_empty() {
-        let row = v1::NodeRevisionPrecondition::decode_length_delimited(&mut slice).ok()?;
-        if row.node_id.is_empty() || row.node_id.contains('\n') || row.node_id.contains('\r') {
-            return None;
-        }
-        rows.push(row);
-    }
-    (!rows.is_empty()).then_some(rows)
-}
-
-pub(crate) fn decode_run_selection_bytes(
-    bytes: &[u8],
-) -> Result<(BTreeSet<String>, Option<Vec<v1::NodeRevisionPrecondition>>), crate::error::Rejection>
-{
-    if let Some(preconditions) = try_decode_preconditions(bytes) {
-        let ids = preconditions
-            .iter()
-            .map(|item| item.node_id.clone())
-            .collect();
-        return Ok((ids, Some(preconditions)));
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let ids = text
-        .lines()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .collect();
-    Ok((ids, None))
 }
 
 fn decode_run_selection(
@@ -2988,32 +2956,6 @@ pub(crate) fn resolve_thread(tx: &mut Tx, request: &v1::ResolveThreadRequest) ->
     Ok(Accepted::completed(rev, result))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettleOutcome {
-    Settled,
-    Duplicate,
-    /// Recorded against an archived node: no reopen, no new effect, no wake.
-    ArchivedObservation {
-        conflicting: bool,
-    },
-    AlreadyObserved,
-}
-
-fn is_archived(
-    sql: &rusqlite::Connection,
-    mission_id: &str,
-    node_id: &str,
-) -> Result<bool, crate::error::Rejection> {
-    sql.query_row(
-        "SELECT 1 FROM archived_plan_nodes WHERE mission_id = ?1 AND node_id = ?2",
-        params![mission_id, node_id],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|found| found.is_some())
-    .map_err(|_| issue(IssueCode::Unsupported))
-}
-
 /// Boot: binds landing intents written before outbox targets existed to their lane.
 pub(crate) fn backfill_outbox_targets(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     let untargeted: Vec<(String, String)> = {
@@ -3112,65 +3054,6 @@ pub(crate) fn claim_effect(
         Vec::new(),
     );
     Ok(1)
-}
-
-/// Settles by effect key and original node ID before any live-node validation.
-pub(crate) fn settle_effect(
-    tx: &mut Tx,
-    effect_key: &str,
-    observation_id: &str,
-    outcome: &str,
-) -> Result<SettleOutcome, crate::error::Rejection> {
-    let row: Option<(String, String, String, Option<String>)> = tx
-        .sql
-        .query_row(
-            "SELECT mission_id, target_id, state, outcome FROM effect_ledger WHERE effect_key = ?1",
-            params![effect_key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    let (mission_id, node_id, state, terminal) = row.ok_or_else(not_found)?;
-    let seen: bool = tx
-        .sql
-        .query_row(
-            "SELECT 1 FROM effect_observations WHERE effect_key = ?1 AND observation_id = ?2",
-            params![effect_key, observation_id],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(|_| issue(IssueCode::Unsupported))?
-        .is_some();
-    if seen {
-        return Ok(SettleOutcome::AlreadyObserved);
-    }
-    let archived = is_archived(tx.sql, &mission_id, &node_id)?;
-    let conflicting = terminal.as_deref().is_some_and(|t| t != outcome);
-    tx.sql
-        .execute(
-            "INSERT INTO effect_observations (effect_key, observation_id, outcome, archived, conflicting, observed_cursor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![effect_key, observation_id, outcome, archived, conflicting, tx.next_cursor as i64],
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    if archived {
-        return Ok(SettleOutcome::ArchivedObservation { conflicting });
-    }
-    if state == "settled" {
-        return Ok(SettleOutcome::Duplicate);
-    }
-    tx.sql
-        .execute(
-            "UPDATE effect_ledger SET state = 'settled', outcome = ?2, settled_observation_id = ?3, settled_cursor = ?4 WHERE effect_key = ?1",
-            params![effect_key, outcome, observation_id, tx.next_cursor as i64],
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    tx.sql
-        .execute(
-            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
-            params![effect_key],
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    Ok(SettleOutcome::Settled)
 }
 
 pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Decision {

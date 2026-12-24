@@ -36,11 +36,12 @@ use crate::containment::{
 };
 use crate::harness::ProviderSignal;
 use crate::harness::agent_sockets::agent_mcp_endpoint;
+use crate::harness::pool::role_is_read_only;
 use crate::harness::pool::{
     CancelOutcome, HandoffReplay, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
     RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
     ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, opencode_disabled_tools, terminate_verified,
+    TurnRequest, terminate_verified,
 };
 use crate::harness::workspace::{ENV_FOLDERS_MANIFEST, launch_folder_env};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
@@ -2897,6 +2898,18 @@ impl RuntimeAdapter for OpenCodeServe {
             }
         })
     }
+}
+
+pub(crate) const OPENCODE_COMPETING_ORCHESTRATION_TOOLS: &[&str] =
+    &["task", "todowrite", "todoread"];
+pub(crate) const OPENCODE_WRITE_TOOLS: &[&str] = &["write", "edit", "patch"];
+
+pub fn opencode_disabled_tools(role: Option<CanonicalRole>) -> Vec<&'static str> {
+    let mut tools = OPENCODE_COMPETING_ORCHESTRATION_TOOLS.to_vec();
+    if role.is_some_and(role_is_read_only) {
+        tools.extend_from_slice(OPENCODE_WRITE_TOOLS);
+    }
+    tools
 }
 
 #[cfg(test)]

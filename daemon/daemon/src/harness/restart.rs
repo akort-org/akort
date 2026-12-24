@@ -18,7 +18,7 @@ use super::session_store::{
     self as store, DispatchAuthorization, DispatchBlock, Fence, HandleState, OutboxClaim,
     ResumeFence, StoreError, TurnFence,
 };
-use super::settle::{TurnLedger, accept_attempt_in_tx, clear_attempt_in_tx};
+use super::settle::{TurnLedger, accept_attempt_in_tx};
 use crate::daemon::AkortDaemon;
 use crate::handoff::SeedError;
 use crate::mcp::preamble::DocHintSource;
@@ -29,14 +29,14 @@ use crate::mission::{
     AgentDispatch, DispatchAck, DispatchError, OUTBOX_KIND_RESTART_AGENT, ReconcileOutcome,
     RestartEnvelopes, RestartPhase, RestartProgress, SeedAck, SeedDelivery,
 };
+pub use crate::restart_keys::{
+    RETRY_SUFFIX, release_attempt_in_tx, retry_index, retry_key, seed_in_flight,
+};
 use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
 use crate::storage::Tx;
 
 /// A seed proven not executed this many times fails the restart (OD2 settles its turn).
 pub const MAX_SEED_ATTEMPTS: u32 = 3;
-
-/// Suffix of the one re-enqueue T10 allows after a proven non-execution.
-pub const RETRY_SUFFIX: &str = ":r1";
 
 /// Retire, relaunch, seed: a plan never needs more passes than that plus one re-read.
 const MAX_STEPS: usize = 4;
@@ -44,28 +44,6 @@ const MAX_STEPS: usize = 4;
 const CONTINUE_KEEP: &str = "Your session was restarted and the conversation so far was replayed above. Continue the work from where it stopped.";
 const CONTINUE_COMPACT: &str = "Your session was restarted from the seed above instead of the full conversation. Continue the work from that seed.";
 const CONTINUE_FRESH: &str = "Your session was restarted fresh, without the earlier conversation. Reload your scope with scope_manage(action=\"get\") and continue the work.";
-
-/// T10's retry index, read from the envelope the retry was enqueued with; the intent key never decides it.
-pub fn retry_index(envelopes: &RestartEnvelopes) -> u32 {
-    envelopes.retry
-}
-
-pub fn retry_key(intent_key: &str) -> String {
-    format!("{intent_key}{RETRY_SUFFIX}")
-}
-
-/// True while the restart's seed may have reached a provider, so its claim must stay claimed and be reconciled.
-pub fn seed_in_flight(envelopes: &RestartEnvelopes) -> bool {
-    matches!(
-        envelopes.progress.as_ref().map(|progress| &progress.phase),
-        Some(RestartPhase::Seeding(_))
-    )
-}
-
-/// Clears `agent_id`'s active attempt when it is still `intent_key`'s: the attempt was proven never to run.
-pub fn release_attempt_in_tx(tx: &mut Tx, agent_id: &str, intent_key: &str) {
-    clear_attempt_in_tx(tx, agent_id, |active| active.intent_key == intent_key);
-}
 
 /// What the plan tx found for one claimed restart.
 #[derive(Debug)]

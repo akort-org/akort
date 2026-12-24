@@ -19,6 +19,7 @@ use super::{ProcIdentity, ProcState, PromotionState};
 use crate::Io;
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, issue};
+pub use crate::mesh::quarantine::ZERO_SHA;
 use crate::storage::Tx;
 use crate::v1;
 
@@ -27,9 +28,6 @@ pub struct StagingRef {
     pub git_dir: PathBuf,
     pub ref_name: String,
 }
-
-/// The object id `update-ref` compares against when a ref must not exist yet.
-pub const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 /// `failure_reason` of a dispatch whose target ref moved away from the value read under the lock.
 pub const TARGET_MOVED: &str = "promotion_target_moved";

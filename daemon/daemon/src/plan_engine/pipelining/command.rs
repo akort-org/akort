@@ -18,6 +18,7 @@ use crate::daemon::{
 };
 use crate::error::{Rejection, gate_blocked, invalid, revision_conflict, unsupported};
 use crate::mission::{expect_revision, meta};
+pub(crate) use crate::plan_engine::pipelining::tip::TipAdmission;
 use crate::plan_engine::review_gates::requires_pr;
 use crate::plan_engine::{lane_pr, live_node, node_target, put_node};
 use crate::state::DaemonState;
@@ -96,41 +97,6 @@ impl Command for v1::ReconcileUpstreamRequest {
         match admission.and_then(|admission| admission.downcast().ok()) {
             Some(tip) => decide_reconcile(tx, request, *tip),
             None => Err(unsupported()),
-        }
-    }
-}
-
-/// The lane's branch tip read off-lock, with the binding and locator it was read, or failed to be read, through.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TipAdmission {
-    NotNeeded,
-    Tip {
-        repo: RepoBinding,
-        locator: Locator,
-        tip: String,
-    },
-    Unresolved {
-        repo: Option<RepoBinding>,
-        locator: Option<Locator>,
-        needs: NeedsReconcile,
-    },
-}
-
-impl TipAdmission {
-    /// Whether the read, even a failed one, went through the binding and locator in force now.
-    pub(super) fn is_current(
-        &self,
-        repo_now: Option<&RepoBinding>,
-        locator_now: Option<&Locator>,
-    ) -> bool {
-        match self {
-            Self::NotNeeded => false,
-            Self::Tip { repo, locator, .. } => {
-                Some(repo) == repo_now && Some(locator) == locator_now
-            }
-            Self::Unresolved { repo, locator, .. } => {
-                repo.as_ref() == repo_now && locator.as_ref() == locator_now
-            }
         }
     }
 }

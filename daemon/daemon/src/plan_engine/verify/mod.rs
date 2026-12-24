@@ -26,6 +26,7 @@ mod worker;
 
 pub use crate::state::DiffCounts;
 pub(crate) use git::{TempHome, pinned_git};
+use tokio::sync::Notify;
 pub use worker::{AttemptOutcome, AttemptSpec, PathScope, StopAt, run_attempt, run_one};
 
 /// Test seam over the `pub(crate)` parser: `(counts, added bytes, sections)` of one patch stream.
@@ -516,7 +517,7 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
         // evidence_revision is versioned apart from revision, so staged selections and review CAS stay valid.
         tx.put(node);
     }
-    worker::wake();
+    wake();
     Ok(Accepted::intent(
         revision,
         Some(tx.make_ref("attestations", &attempt_id, 1)),
@@ -661,6 +662,27 @@ pub async fn sweep_orphans(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), Status> {
     worker::recover(daemon, config, now).await
+}
+
+/// Wakes the worker after a decide enqueues; the claim runs on the writer, so it always sees the commit.
+pub(crate) static WAKE: Notify = Notify::const_new();
+
+pub(crate) fn wake() {
+    WAKE.notify_one();
+}
+
+thread_local! {
+    pub(crate) static DIR_SYNCS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl VerifyConfig {
+    /// Test seam: runs `work` on this thread and returns every directory it fsynced, in order.
+    #[doc(hidden)]
+    pub fn dir_syncs_of<T>(work: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+        let previous = DIR_SYNCS.replace(Some(Vec::new()));
+        let value = work();
+        (value, DIR_SYNCS.replace(previous).unwrap_or_default())
+    }
 }
 
 #[cfg(test)]

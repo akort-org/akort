@@ -1,3 +1,4 @@
+use crate::plan_engine::pipelining::UnlockOn;
 use std::path::PathBuf;
 
 use akort_proto::v1::IssueCode;

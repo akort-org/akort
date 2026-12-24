@@ -1,3 +1,4 @@
+use akort_proto::v1;
 use std::path::PathBuf;
 use std::sync::Arc;
 

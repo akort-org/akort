@@ -12,12 +12,13 @@ use crate::harness::MCP_SERVER_GENERATION_META_PREFIX;
 use crate::mcp::pool::{
     ConfigValue, ExternalMcpServerConfig, ExternalMcpTransport, MCP_SERVER_CONFIG_META_PREFIX,
 };
+pub(crate) use crate::preset_provenance::record_builtin_preset_owner_action;
+pub use crate::preset_provenance::{
+    AKORT_DESIGN_SERVER_KEY, MCP_BUILTIN_PRESET_META_PREFIX, PRESET_PROVENANCE_OWNER_MANAGED,
+    PRESET_PROVENANCE_OWNER_REMOVED,
+};
 
-pub const AKORT_DESIGN_SERVER_KEY: &str = "akort-design";
-pub const MCP_BUILTIN_PRESET_META_PREFIX: &str = "mcp_builtin_preset:";
 pub const PRESET_PROVENANCE_MANAGED: &str = "managed";
-pub const PRESET_PROVENANCE_OWNER_MANAGED: &str = "owner_managed";
-pub const PRESET_PROVENANCE_OWNER_REMOVED: &str = "owner_removed";
 
 pub const AKORT_DESIGN_READ_ONLY_TOOLS: [&str; 6] = [
     "get_metadata",
@@ -80,23 +81,6 @@ pub fn akort_design_server_config(binary_path: &Path) -> ExternalMcpServerConfig
         raw_tool_budget_tokens: Some(AKORT_DESIGN_RAW_SCHEMA_TOKEN_BUDGET),
         tool_budget_tokens: Some(AKORT_DESIGN_SCHEMA_TOKEN_BUDGET),
     }
-}
-
-pub(crate) fn record_builtin_preset_owner_action(
-    sql: &rusqlite::Connection,
-    server_key: &str,
-    removed: bool,
-) -> Result<(), crate::error::DaemonError> {
-    if server_key != AKORT_DESIGN_SERVER_KEY {
-        return Ok(());
-    }
-    let meta_key = format!("{MCP_BUILTIN_PRESET_META_PREFIX}{server_key}");
-    let state = if removed {
-        PRESET_PROVENANCE_OWNER_REMOVED
-    } else {
-        PRESET_PROVENANCE_OWNER_MANAGED
-    };
-    crate::storage::set_meta(sql, &meta_key, state)
 }
 
 pub async fn register_builtin_akort_design_mcp(daemon: &AkortDaemon) -> AkortDesignMcpStatus {

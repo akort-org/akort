@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::pipelining::command::TipAdmission;
 use super::pipelining::{gate, hooks, launch};
-use super::pr_order::{self, PrUnknown};
+use super::pr_order::PrUnknown;
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
 use super::{contracts, scope};
 use crate::error::{
@@ -21,7 +21,13 @@ use crate::storage::{self, Accepted, Decision, Tx};
 use crate::telemetry;
 
 pub const UNTRIAGED: &str = "untriaged_follow_up";
+pub use crate::families::{
+    WAITING_ON_CROSS_FAMILY_QUOTA, check_cross_family, context_window_for, family_of,
+};
 pub use crate::mission::control::STAGE_CHECK_UNMET;
+pub use crate::pr_evidence::{CURRENT_PR_UNKNOWN, requires_pr};
+pub(crate) use crate::pr_evidence::{bound_pr, current_pr, current_pr_unknown};
+pub(crate) use crate::review_binding::{BindingMismatch, binding_matches, binding_subject};
 pub const FIX_NOW_UNRESOLVED: &str = "fix_now_unresolved";
 pub const FIX_NOW_REREVIEW_REQUIRED: &str = "fix_now_rereview_required";
 pub const USE_LAND_LANE: &str = "use_land_lane";
@@ -29,9 +35,6 @@ pub const BLOCKING_FINDING_OPEN: &str = "blocking_finding_open";
 pub const REVIEW_MISSING_OR_STALE: &str = "review_missing_or_stale";
 pub const VERIFICATION_MISSING: &str = "verification_missing";
 pub const CI_EVIDENCE_MISSING: &str = "ci_evidence_missing";
-/// Several PRs were linked before their order was recorded; linking one again makes it current.
-pub const CURRENT_PR_UNKNOWN: &str = "current_pr_unknown";
-pub const WAITING_ON_CROSS_FAMILY_QUOTA: &str = "waiting_on_cross_family_quota";
 pub const REVIEW_ROUND_CAP: &str = "review_round_cap";
 pub const EXCLUSIVE_RESOURCE_LEASE_REQUIRED: &str = "exclusive_resource_lease_required";
 
@@ -48,15 +51,6 @@ pub(super) fn decide_error(error: DaemonError) -> Rejection {
     match error {
         DaemonError::Rejected(rejection) => rejection,
         _ => issue(IssueCode::Unsupported),
-    }
-}
-
-/// Bound review subject of a reviewer: `(node_id, spec)`.
-pub(crate) fn binding_subject(binding: &ReviewBinding) -> (&str, bool) {
-    if binding.plan_id.is_empty() {
-        (binding.lane_id.as_str(), false)
-    } else {
-        (binding.plan_id.as_str(), true)
     }
 }
 
@@ -234,39 +228,6 @@ pub(crate) fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> D
     telemetry::record_review(tx, &record)?;
     let result = Some(tx.make_ref("reviews", &review_id, rev));
     Ok(Accepted::completed(rev, result))
-}
-
-/// Why a submit does not match its reviewer's binding.
-pub(crate) enum BindingMismatch {
-    /// Another subject, slot, round or (code review) head: never this reviewer's to submit.
-    Subject,
-    /// The bound subject moved on; carries the node's current revision of the moved counter.
-    Stale(u64),
-}
-
-/// The one binding check behind ReviewSubmit authz and decide. A spec (`plan_id`) binding skips
-/// `head_sha` and `review_generation`; both kinds compare `structural_revision`. The Owner is exempt (callers skip it).
-pub(crate) fn binding_matches(
-    binding: &ReviewBinding,
-    request: &v1::ReviewSubmitRequest,
-    node: &v1::PlanNode,
-) -> Result<(), BindingMismatch> {
-    let (subject, spec) = binding_subject(binding);
-    if subject.is_empty()
-        || subject != node.id
-        || binding.review_slot_id != request.review_slot_id
-        || binding.round != request.review_round
-        || (!spec && binding.head_sha != request.reviewed_sha)
-    {
-        return Err(BindingMismatch::Subject);
-    }
-    if !spec && binding.review_generation != node.review_generation {
-        return Err(BindingMismatch::Stale(node.review_generation));
-    }
-    if binding.structural_revision != node.structural_revision {
-        return Err(BindingMismatch::Stale(node.structural_revision));
-    }
-    Ok(())
 }
 
 pub const REVIEW_ROUND_ALREADY_ADMITTED: &str = "review_round_already_admitted";
@@ -699,53 +660,13 @@ pub fn compute_review_and_finding_blockers(
     Ok(out)
 }
 
-/// PR/CI/attestation gating applies to `requires_pr == Some(true)`, or unset on LANE and HOTFIX nodes.
-pub fn requires_pr(node: &v1::PlanNode) -> bool {
-    node.requires_pr.unwrap_or_else(|| {
-        matches!(
-            node.kind.and_then(|raw| PlanNodeKind::try_from(raw).ok()),
-            Some(PlanNodeKind::Lane | PlanNodeKind::Hotfix)
-        )
-    })
-}
-
 pub(crate) fn is_merged(pr: &v1::PullRequest) -> bool {
     pr.queue_state == Some(v1::MergeQueueState::Merged as i32)
-}
-
-/// The lane's current PR: with speculative obligations the last one linked, else the first by storage key.
-pub(crate) fn current_pr<'a>(
-    state: &'a DaemonState,
-    lane_id: &str,
-) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
-    if gate::has_obligations(state, lane_id) {
-        return pr_order::current(state, lane_id);
-    }
-    Ok(state.tables.prs.values().find(|pr| pr.lane_id == lane_id))
 }
 
 /// `current_pr` for display and lookups, also `None` when it is unknown; a decision must tell the two apart.
 pub fn lane_pr<'a>(state: &'a DaemonState, lane_id: &str) -> Option<&'a v1::PullRequest> {
     current_pr(state, lane_id).ok().flatten()
-}
-
-/// The linked PR whose head the node's evidence must name; `Ok(None)` for a node judged at its local tip or without a PR.
-pub(crate) fn bound_pr<'a>(
-    state: &'a DaemonState,
-    node_id: &str,
-) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
-    let at_local_tip = state
-        .get::<v1::PlanNode>(node_id)
-        .is_some_and(|node| gate::needs_local_tip(state, node));
-    if at_local_tip {
-        Ok(None)
-    } else {
-        current_pr(state, node_id)
-    }
-}
-
-pub(crate) fn current_pr_unknown(tx: &Tx, node_id: &str) -> Rejection {
-    gate_blocked(tx.make_ref(CURRENT_PR_UNKNOWN, node_id, 0), 1)
 }
 
 /// The node's passing attestation, if it was taken at the current `evidence_revision`.
@@ -1279,71 +1200,6 @@ pub fn apply_round_override(tx: &mut Tx, node_id: &str, patch: &v1::Ref) -> Resu
         .or_default()
         .review_round_override = (!reason.is_empty()).then(|| reason.to_owned());
     Ok(())
-}
-
-/// Rejects a reviewer route in the same model family as the author agent's pinned route.
-pub fn check_cross_family(
-    state: &DaemonState,
-    author_agent_id: &str,
-    reviewer_harness_key: &str,
-    reviewer_model_key: &str,
-) -> Result<(), Rejection> {
-    let Some(author) = state
-        .get::<v1::Pin>(author_agent_id)
-        .and_then(|pin| pin.route.as_ref())
-    else {
-        return Ok(());
-    };
-    if family_of(&author.harness_key, &author.model_key)
-        == family_of(reviewer_harness_key, reviewer_model_key)
-    {
-        let reference = v1::Ref {
-            kind: WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
-            id: author_agent_id.to_owned(),
-            ..Default::default()
-        };
-        return Err(gate_blocked(reference, 1));
-    }
-    Ok(())
-}
-
-/// Pure model-family key used for cross-family review and rotation caps.
-pub fn family_of(harness_key: &str, model_key: &str) -> String {
-    let model = model_key.to_ascii_lowercase();
-    let harness = harness_key.to_ascii_lowercase();
-    let o_series = model
-        .strip_prefix('o')
-        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-    if model.starts_with("claude") || model == "anthropic" {
-        "anthropic".to_owned()
-    } else if model.starts_with("gpt") || o_series || model.starts_with("codex") {
-        "openai".to_owned()
-    } else if model.starts_with("gemini") {
-        "google".to_owned()
-    } else if model.starts_with("qwen") {
-        "qwen".to_owned()
-    } else if harness.starts_with("claude") || harness == "anthropic" {
-        "anthropic".to_owned()
-    } else if harness.starts_with("codex") {
-        "openai".to_owned()
-    } else if harness == "local-v1" {
-        format!("local:{model}")
-    } else {
-        model
-    }
-}
-
-/// Effective rotation windows, not vendor maxima: Claude stays at 200k per 07:30 (190k hard cap) although ~1M was observed (ROI:98);
-/// the GPT entries use the ROI:32 long-context price tier (272k) as a conservative lower bound. Unknown models get the 200k cliff.
-pub fn context_window_for(_harness_key: &str, model_key: &str) -> u64 {
-    let model = model_key.to_ascii_lowercase();
-    if model.starts_with("claude") {
-        200_000
-    } else if model.starts_with("gpt-6.2-sol") || model.starts_with("gpt-5.4") {
-        272_000
-    } else {
-        200_000
-    }
 }
 
 #[cfg(test)]

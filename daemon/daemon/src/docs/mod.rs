@@ -16,6 +16,7 @@ use crate::mcp::preamble::{DocHint, DocHintSource, DocKind};
 use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
+pub(crate) mod hints;
 pub mod index;
 pub mod stale;
 

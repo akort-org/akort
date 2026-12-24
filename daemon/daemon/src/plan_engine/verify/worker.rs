@@ -15,7 +15,6 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
 use tonic::Status;
 
 use super::git::{TempHome, pinned_git};
@@ -27,14 +26,13 @@ use super::{
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
+pub(crate) use crate::plan_engine::verify::{DIR_SYNCS, WAKE, wake};
 use crate::plan_engine::{canonical_path, canonical_scope};
 use crate::state::{DaemonState, FailedEntry};
 use crate::storage::Tx;
 
 type EntryStatus = v1::VerificationEntryStatus;
 
-/// Wakes the worker after a decide enqueues; the claim runs on the writer, so it always sees the commit.
-static WAKE: Notify = Notify::const_new();
 /// Attempts this process is executing; claims register under this lock and the sweep rechecks it per file.
 static IN_FLIGHT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Fallback tick: storage only signals agent outbox kinds, and the wake permit is process-wide.
@@ -54,10 +52,6 @@ pub const FAILED_ENTRIES: &str = "FAILED_ENTRIES";
 pub const BUDGET_EXCEEDED: &str = "BUDGET_EXCEEDED";
 /// A submitted id that names a tag (or other object) peeling to a different commit: settled as a failed verdict, because decide cannot inspect objects.
 pub const NOT_A_COMMIT: &str = "NOT_A_COMMIT";
-
-pub(super) fn wake() {
-    WAKE.notify_one();
-}
 
 fn in_flight() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
     IN_FLIGHT
@@ -681,20 +675,6 @@ fn publish_manifest(config: &VerifyConfig, attempt_id: &str, digest: &str) -> io
     }
     sync_dir(dir)?;
     sync_dir(spool.parent().unwrap_or(manifest_root))
-}
-
-thread_local! {
-    static DIR_SYNCS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
-}
-
-impl VerifyConfig {
-    /// Test seam: runs `work` on this thread and returns every directory it fsynced, in order.
-    #[doc(hidden)]
-    pub fn dir_syncs_of<T>(work: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
-        let previous = DIR_SYNCS.replace(Some(Vec::new()));
-        let value = work();
-        (value, DIR_SYNCS.replace(previous).unwrap_or_default())
-    }
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

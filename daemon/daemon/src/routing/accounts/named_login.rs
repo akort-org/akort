@@ -20,16 +20,6 @@ use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
 use crate::storage::Tx;
 use crate::v1;
 
-/// Where every account home lives, as `ListAccountSources` reports it.
-pub(crate) fn accounts_root(state_dir: &Path) -> Option<String> {
-    let root = cache_dir_key(state_dir).join("accounts");
-    let shown = root.to_str().map(str::to_owned);
-    if shown.is_none() {
-        tracing::warn!(root = %root.display(), "the accounts folder is not UTF-8, so clients cannot show it");
-    }
-    shown
-}
-
 fn source_ref(account_id: &str) -> v1::Ref {
     v1::Ref {
         kind: "account_sources".into(),

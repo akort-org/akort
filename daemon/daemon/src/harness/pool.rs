@@ -1,7 +1,6 @@
 //! Multiplexed harness session pool: runtime classes, adapters and warm sessions.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use akort_proto::v1::CapabilitySupport;
@@ -19,44 +18,24 @@ use super::descriptor;
 use crate::Io;
 use crate::authz::CanonicalRole;
 use crate::daemon::AkortDaemon;
-use crate::mcp::advisories::{AdvisoryTracker, CommandSample, SampleSession, UsageSample};
+pub use crate::harness::adapters::claude::{claude_disallowed_tools, claude_disallowed_tools_arg};
+pub use crate::harness::adapters::codex::codex_disabled_features;
+pub use crate::harness::adapters::opencode::opencode_disabled_tools;
+use crate::mcp::advisories::{AdvisoryTracker, CommandSample, UsageSample};
 use crate::process::{ProcessHost, ProcfsHost};
+pub use crate::providers::types::launch::{
+    ENV_AGENT_ROLE, HandoffReplay, LaunchSpec, ReplayMessage, ReplayRole, TurnAttempt,
+    harness_seals_agent_bearer,
+};
 pub use crate::redact::{bearer_spans, is_bearer_char, redact_bearers};
 pub use crate::session::{
     PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
     SessionLaunch, new_bind_token, process_group_token,
 };
 use crate::telemetry::{UsageCall, UsageCallSink};
+pub use crate::usage_record::usage_event_id;
 
 pub const LOW_MEMORY_CAPABILITY: usize = 8;
-pub const ENV_AGENT_ROLE: &str = "AKORT_AGENT_ROLE";
-
-const CLAUDE_COMPETING_ORCHESTRATION_TOOLS: &[&str] = &[
-    "Agent",
-    "Task",
-    "TaskCreate",
-    "TaskUpdate",
-    "TaskList",
-    "TaskGet",
-    "TaskOutput",
-    "TaskStop",
-    "TodoWrite",
-    "EnterPlanMode",
-    "ExitPlanMode",
-    "EnterWorktree",
-    "ExitWorktree",
-    "CronCreate",
-    "CronDelete",
-    "CronList",
-    "ScheduleWakeup",
-    "RemoteTrigger",
-    "SendMessage",
-    "TeamCreate",
-    "TeamDelete",
-];
-const CLAUDE_WRITE_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
-const OPENCODE_COMPETING_ORCHESTRATION_TOOLS: &[&str] = &["task", "todowrite", "todoread"];
-const OPENCODE_WRITE_TOOLS: &[&str] = &["write", "edit", "patch"];
 
 pub const fn role_is_read_only(role: CanonicalRole) -> bool {
     matches!(
@@ -66,34 +45,6 @@ pub const fn role_is_read_only(role: CanonicalRole) -> bool {
             | CanonicalRole::SpecReviewer
             | CanonicalRole::Watcher
     )
-}
-
-pub fn claude_disallowed_tools(role: Option<CanonicalRole>) -> Vec<&'static str> {
-    let mut tools = CLAUDE_COMPETING_ORCHESTRATION_TOOLS.to_vec();
-    if role.is_some_and(role_is_read_only) {
-        tools.extend_from_slice(CLAUDE_WRITE_TOOLS);
-    }
-    tools
-}
-
-pub fn claude_disallowed_tools_arg(role: Option<CanonicalRole>) -> String {
-    claude_disallowed_tools(role).join(",")
-}
-
-pub fn opencode_disabled_tools(role: Option<CanonicalRole>) -> Vec<&'static str> {
-    let mut tools = OPENCODE_COMPETING_ORCHESTRATION_TOOLS.to_vec();
-    if role.is_some_and(role_is_read_only) {
-        tools.extend_from_slice(OPENCODE_WRITE_TOOLS);
-    }
-    tools
-}
-
-pub fn codex_disabled_features(role: Option<CanonicalRole>) -> Vec<&'static str> {
-    let mut features = vec!["features.multi_agent"];
-    if role.is_some_and(role_is_read_only) {
-        features.push("features.apply_patch_freeform");
-    }
-    features
 }
 
 /// Turn events an adapter observes for the agent that owns a session; anything persisting turn output must buffer it per attempt until `commit_turn_accepted` commits.
@@ -202,14 +153,6 @@ pub enum TurnOutcome {
     Failed(String),
 }
 
-/// The generation-fenced identity of one delivery: the outbox `intent_key` and the agent turn it was issued for.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TurnAttempt {
-    pub intent_key: String,
-    pub turn_id: String,
-    pub turn_generation: u64,
-}
-
 /// One user turn handed to a warm session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnRequest {
@@ -218,48 +161,6 @@ pub struct TurnRequest {
     pub text: String,
     /// Transcript the session never received, delivered ahead of `text`; from `session_store::pending_replay`.
     pub replay: Option<HandoffReplay>,
-}
-
-/// Committed transcript `covered_from..=covered_to` a replacement session has not received, resolved from its handoff packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandoffReplay {
-    pub packet_id: String,
-    pub covered_from: i64,
-    pub covered_to: i64,
-    pub summary: Option<String>,
-    pub messages: Vec<ReplayMessage>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplayMessage {
-    pub ordinal: i64,
-    pub role: ReplayRole,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplayRole {
-    Owner,
-    Coordinator,
-    Agent,
-    System,
-}
-
-impl ReplayRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Owner => "owner",
-            Self::Coordinator => "coordinator",
-            Self::Agent => "agent",
-            Self::System => "system",
-        }
-    }
-}
-
-impl std::fmt::Display for ReplayRole {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 /// The runtime's acknowledgement that it now owns the turn; `runtime_ack_id` is stable and non-empty.
@@ -370,25 +271,6 @@ impl UsageRecorder {
     }
 }
 
-/// Hex sha256 over the agent, the producing session and its call key, each length-prefixed so a repeat report of one call keeps one id.
-pub fn usage_event_id(agent_id: &str, session: &SampleSession, call_key: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    let session_gen = session.session_gen.to_string();
-    for field in [
-        agent_id,
-        &session.harness_key,
-        &session.provider_key,
-        &session.account_key,
-        &session_gen,
-        call_key,
-    ] {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field.as_bytes());
-    }
-    format!("usage:{}", hex::encode(hasher.finalize()))
-}
-
 impl TurnObserver for UsageRecorder {
     fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
         Box::pin(async move {
@@ -442,40 +324,6 @@ pub enum LaunchContract {
     Uncovered,
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct LaunchSpec {
-    pub cwd: PathBuf,
-    pub model: Option<String>,
-    pub env: BTreeMap<String, String>,
-    /// The lease scope a contained launch joins before bubblewrap forks; its outcome is the join acknowledgement.
-    pub scope_join: Option<crate::containment::ScopeJoin>,
-}
-
-impl LaunchSpec {
-    pub fn role(&self) -> Option<CanonicalRole> {
-        self.env
-            .get(ENV_AGENT_ROLE)
-            .and_then(|value| CanonicalRole::parse(value.trim()))
-    }
-
-    pub fn with_role(mut self, role: CanonicalRole) -> Self {
-        self.env
-            .insert(ENV_AGENT_ROLE.to_owned(), role.as_str().to_owned());
-        self
-    }
-}
-
-impl std::fmt::Debug for LaunchSpec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LaunchSpec")
-            .field("cwd", &self.cwd)
-            .field("model", &self.model)
-            .field("env", &self.env.keys().collect::<Vec<_>>())
-            .field("scope_join", &self.scope_join)
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reattached {
     pub launch: SessionLaunch,
@@ -513,14 +361,6 @@ pub enum ReattachRefused {
     /// The host durably recorded the unbind of this exact binding; host listings never prove it.
     #[error("the resume attempt's binding was durably unbound")]
     Absent,
-}
-
-/// Harnesses whose adapter seals the launch bearer into the contained worker; a session of one outlives no pin generation.
-pub fn harness_seals_agent_bearer(harness_key: &str) -> bool {
-    matches!(
-        harness_key,
-        "claude" | "codex" | "opencode" | "antigravity" | "acp" | "local-v1"
-    )
 }
 
 pub trait RuntimeAdapter: Send + Sync {
@@ -1401,6 +1241,10 @@ impl RuntimeAdapter for FakeAdapter {
 mod tests {
     use super::*;
     use crate::harness::CAPABILITY_KEYS;
+    use crate::harness::adapters::claude::CLAUDE_COMPETING_ORCHESTRATION_TOOLS;
+    use crate::harness::adapters::claude::CLAUDE_WRITE_TOOLS;
+    use crate::harness::adapters::opencode::OPENCODE_COMPETING_ORCHESTRATION_TOOLS;
+    use crate::harness::adapters::opencode::OPENCODE_WRITE_TOOLS;
     use CapabilitySupport::{Supported, Unavailable};
 
     const BEARER: &str = "akort-agent:0198b1c0-7c2e-7a40-9d11-2a3b4c5d6e7f:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";

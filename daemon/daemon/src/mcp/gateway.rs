@@ -42,10 +42,8 @@ use crate::mcp::tools::{
     MCP_TOOL_PREFIX, ToolCallResult, dispatch_builtin_tool, list_configured_tools_for_actor,
     stamp_request_id,
 };
+pub use crate::providers::types::mcp::{MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER, MCP_SOCKET_FILE};
 
-pub const MCP_SOCKET_FILE: &str = "mcp.sock";
-pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
-pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
 pub const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_SSE_KEEPALIVE_SECS: u64 = 15;

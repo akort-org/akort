@@ -5,7 +5,7 @@ use akort_proto::v1;
 use super::launch::{self, LaunchKind};
 use super::{
     ExplicitRequest, Intent, RECONCILE_KIND, ReconcileState, SpeculativeDep, Upstream, gate, store,
-    worker,
+    wake,
 };
 use crate::error::{Rejection, gate_blocked};
 use crate::plan_engine::{contracts, live_node, review_gates, verify};
@@ -23,7 +23,7 @@ pub(crate) fn enqueue(tx: &mut Tx, node_id: &str, explicit: Option<ExplicitReque
         ("plan_nodes", node_id),
         payload,
     );
-    worker::wake();
+    wake::wake();
     key
 }
 

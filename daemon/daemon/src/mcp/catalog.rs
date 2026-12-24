@@ -593,6 +593,42 @@ pub async fn compute_next_step(
     crate::mcp::tools::next_step::next_step_for(daemon, actor, Some(tool), outcome).await
 }
 
+pub const MCP_TOOL_PREFIX: &str = "akort.";
+
+const ALL_BUILTIN_TOOLS: [BuiltInTool; 23] = [
+    BuiltInTool::StageUpdate,
+    BuiltInTool::TodoUpdate,
+    BuiltInTool::AskParent,
+    BuiltInTool::Escalate,
+    BuiltInTool::Delegate,
+    BuiltInTool::WaveManage,
+    BuiltInTool::AgentControl,
+    BuiltInTool::SubtreeRead,
+    BuiltInTool::WatcherSet,
+    BuiltInTool::WatcherNotify,
+    BuiltInTool::PlanRead,
+    BuiltInTool::PlanEdit,
+    BuiltInTool::PlanCompact,
+    BuiltInTool::FileGrant,
+    BuiltInTool::ContractRead,
+    BuiltInTool::ContractPublish,
+    BuiltInTool::LeaseManage,
+    BuiltInTool::LaneVerify,
+    BuiltInTool::ReviewSubmit,
+    BuiltInTool::FindingTriage,
+    BuiltInTool::FindingUpdate,
+    BuiltInTool::LaneComplete,
+    BuiltInTool::PrManage,
+];
+
+pub fn builtin_tool_for_name(name: &str) -> Option<BuiltInTool> {
+    let suffix = name.strip_prefix(MCP_TOOL_PREFIX)?;
+    ALL_BUILTIN_TOOLS
+        .iter()
+        .copied()
+        .find(|tool| tool.name() == suffix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

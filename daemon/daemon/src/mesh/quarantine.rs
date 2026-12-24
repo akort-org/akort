@@ -17,7 +17,6 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWri
 use tokio::process::{ChildStdin, ChildStdout};
 
 use super::git::{ContainedGit, GitLimits, GitSandbox};
-use super::promotion::ZERO_SHA;
 use super::{MeshRuntime, QuarantineDirection, QuarantineState};
 use crate::Io;
 use crate::containment::SpawnIo;
@@ -2156,6 +2155,10 @@ fn attributes_forbidden(blob: &[u8]) -> bool {
             })
     })
 }
+
+/// The object id `update-ref` compares against when a ref must not exist yet.
+pub const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::process::Command;

@@ -1,40 +1,12 @@
 //! Which of a lane's linked PRs is current: the last one linked. An order that was not recorded is unknown, never guessed.
 
-use akort_proto::v1;
-
 use super::pipelining::gate;
+pub(crate) use crate::pr_evidence::{PrUnknown, current, linked};
 use crate::state::{DaemonState, ref_id};
 use crate::storage::Tx;
 
-/// The lane has several PRs and no record of which was linked last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PrUnknown;
-
-fn linked<'a>(state: &'a DaemonState, lane_id: &str) -> impl Iterator<Item = &'a v1::PullRequest> {
-    state
-        .tables
-        .prs
-        .values()
-        .filter(move |pr| pr.lane_id == lane_id)
-}
-
 pub(super) fn any_linked(state: &DaemonState, lane_id: &str) -> bool {
     linked(state, lane_id).next().is_some()
-}
-
-pub(super) fn current<'a>(
-    state: &'a DaemonState,
-    lane_id: &str,
-) -> Result<Option<&'a v1::PullRequest>, PrUnknown> {
-    let order = state.internal.lane_pr_order.get(lane_id);
-    if let Some(last) = order.and_then(|order| order.iter().rev().find_map(|id| state.get(id))) {
-        return Ok(Some(last));
-    }
-    let mut linked = linked(state, lane_id);
-    match (linked.next(), linked.next()) {
-        (Some(_), Some(_)) => Err(PrUnknown),
-        (only, _) => Ok(only),
-    }
 }
 
 /// An order says nothing about a lane with a single PR, so none is kept there.

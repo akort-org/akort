@@ -44,8 +44,8 @@ pub(crate) use crate::fsutil::is_unique_file_id;
 use login_process::{LoginEnv, login_env, make_login_dirs, spawn_login};
 pub(crate) use login_receipt::LOGIN_SESSION_KIND;
 use login_receipt::{LoginEnd, LoginReceipt};
+pub(crate) use named_login::admit_named_login;
 use named_login::{NamedHome, NamedLogin, login_pending};
-pub(crate) use named_login::{accounts_root, admit_named_login};
 
 /// `rotation_attempts.agent_id` of an owner source move; agent ids are UUIDv7 and never contain `:`.
 pub const MOVE_AGENT_ID: &str = "owner:account-move";
@@ -4304,6 +4304,16 @@ fn relogin_home(
         .ok_or(LocalLoginOutcome::Refused {
             reason: "local home failed isolation or pin check".into(),
         })
+}
+
+/// Where every account home lives, as `ListAccountSources` reports it.
+pub(crate) fn accounts_root(state_dir: &Path) -> Option<String> {
+    let root = cache_dir_key(state_dir).join("accounts");
+    let shown = root.to_str().map(str::to_owned);
+    if shown.is_none() {
+        tracing::warn!(root = %root.display(), "the accounts folder is not UTF-8, so clients cannot show it");
+    }
+    shown
 }
 
 #[cfg(test)]

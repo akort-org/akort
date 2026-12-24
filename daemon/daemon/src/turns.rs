@@ -1,0 +1,64 @@
+use crate::error::Rejection;
+use crate::harness::ProviderSignal;
+use crate::mcp::advisories::UsageSample;
+use crate::providers::types::launch::TurnAttempt;
+use crate::state::ActiveAttempt;
+use crate::storage::Tx;
+
+/// What L7a's outage close receives instead of the normal settle when a provider signal was recorded for the attempt.
+pub struct OutageClose<'a> {
+    pub agent_id: &'a str,
+    pub attempt: &'a TurnAttempt,
+    pub pin_generation: u64,
+    pub signal: &'a ProviderSignal,
+}
+
+/// Writes attempt-keyed usage rows, deduped by `event_id`; never touches the watermark.
+pub(crate) fn record_usage_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    usage: &[UsageSample],
+) -> Result<(), Rejection> {
+    for sample in usage {
+        match crate::telemetry::usage_call_for(tx.state(), agent_id, sample, tx.now) {
+            Some(call) => crate::telemetry::record_usage_call(tx, &call)?,
+            None => tracing::warn!(
+                agent_id,
+                "usage sample without session or agent; not recorded"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Clears `agent_id`'s active attempt when `owns` claims it, returning it; a newer attempt is never touched.
+pub(crate) fn clear_attempt_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    owns: impl FnOnce(&ActiveAttempt) -> bool,
+) -> Option<ActiveAttempt> {
+    let meta = tx.internal().agents.get_mut(agent_id)?;
+    match meta.active_attempt.as_ref().is_some_and(owns) {
+        true => meta.active_attempt.take(),
+        false => None,
+    }
+}
+
+/// Stamps a runtime's acceptance on the reservation it answers; any other attempt, or none, is left as is.
+pub(crate) fn accept_attempt_in_tx(tx: &mut Tx, agent_id: &str, accepted: &ActiveAttempt) {
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return;
+    };
+    let answers = |active: &ActiveAttempt| {
+        let reserved = ActiveAttempt {
+            phase: active.phase.clone(),
+            ..accepted.clone()
+        };
+        reserved == *active
+    };
+    if let Some(active) = meta.active_attempt.as_mut()
+        && answers(active)
+    {
+        active.phase = accepted.phase.clone();
+    }
+}

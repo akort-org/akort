@@ -48,6 +48,7 @@ use zeroize::Zeroizing;
 
 use crate::daemon::{Actor, PeerTransport};
 use crate::error::{DaemonError, Rejection, issue};
+pub use crate::lane::{LaneLaunch, RemoteLaneRunner};
 use crate::storage::Tx;
 use crate::{Io, v1};
 
@@ -389,23 +390,6 @@ pub trait TokenEndpoint: Send + Sync {
         account_key: &'a str,
         refresh_token: &'a [u8],
     ) -> Io<'a, Result<TokenGrant, TokenEndpointError>>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaneLaunch {
-    pub dispatch_id: String,
-    pub origin_env_id: String,
-    pub agent_id: String,
-    pub worktree_path: PathBuf,
-    pub trust_profile: String,
-}
-
-/// Builds the contained launch spec for a peer lane (D11); B0 runs it under a per-run cgroup.
-pub trait RemoteLaneRunner: Send + Sync {
-    fn launch_spec(
-        &self,
-        launch: &LaneLaunch,
-    ) -> Result<crate::containment::WorkerSandboxSpec, DaemonError>;
 }
 
 /// Hands brokered access tokens to consumers; only `LeaseStore::checkout` may back it (S9).

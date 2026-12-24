@@ -2,8 +2,8 @@
 
 use super::{DispatchState, PromotionState};
 use crate::error::{Rejection, issue};
-use crate::storage::{Decision, Tx};
-use crate::{plan_engine, v1};
+pub(crate) use crate::release_files::guarded_release_files;
+use crate::storage::Tx;
 use akort_proto::v1::IssueCode;
 
 fn uncertain() -> Rejection {
@@ -85,7 +85,7 @@ pub fn ownership_settled(
     dispatch_active(tx, mission_id, lane_id)
 }
 
-fn lane_settled(tx: &Tx, lane_id: &str) -> Result<(), Rejection> {
+pub(crate) fn lane_settled(tx: &Tx, lane_id: &str) -> Result<(), Rejection> {
     let mission = tx
         .internal_ref()
         .nodes
@@ -97,20 +97,6 @@ fn lane_settled(tx: &Tx, lane_id: &str) -> Result<(), Rejection> {
     };
     reserved(tx, scope)?;
     active(tx, scope)
-}
-
-/// The `ReleaseFilesRequest` route (`daemon.rs:413`): both S8 guards, then the unchanged release.
-pub(crate) fn guarded_release_files(tx: &mut Tx, request: &v1::ReleaseFilesRequest) -> Decision {
-    let grant_id = request.grant_ref.as_ref().map(|grant| grant.id.as_str());
-    let lane = tx
-        .rows::<v1::FileLock>()
-        .values()
-        .find(|lock| lock.grant_ref.as_ref().map(|grant| grant.id.as_str()) == grant_id)
-        .map(|lock| lock.holder_lane_id.clone());
-    if let Some(lane) = lane {
-        lane_settled(tx, &lane)?;
-    }
-    plan_engine::release_files(tx, request)
 }
 
 /// Pre-commit guard: every staged put by a dispatched or promoting lane must keep a path that lane held.
@@ -131,6 +117,7 @@ pub fn check_writes(tx: &Tx) -> Result<(), Rejection> {
 
 #[cfg(test)]
 mod tests {
+    use crate::v1;
     use chrono::{TimeZone, Utc};
 
     use std::sync::Arc;

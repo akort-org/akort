@@ -31,6 +31,7 @@ pub use crate::outbox::{
     OUTBOX_KIND_CANCEL_TURN, OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_SEND, OUTBOX_KIND_STEER,
     is_agent_outbox_kind,
 };
+pub(crate) use crate::pr_links::{link_pr, unlink_pr, withdraw_merge};
 use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx, blob_payload};
@@ -4937,7 +4938,7 @@ const GUIDE_RISK_NAMES: usize = 8;
 const LANDING_INTENT_KINDS: &str = "('land_lane', 'retry_landing')";
 
 /// The PR a PR-mutating command addresses; its target names the PR and, when it names a lane, that lane must own it.
-fn pr_target(
+pub(crate) fn pr_target(
     tx: &Tx,
     meta_field: &Option<v1::CommandMeta>,
 ) -> Result<v1::PullRequest, crate::error::Rejection> {
@@ -4957,12 +4958,12 @@ fn pr_target(
     Ok(pr)
 }
 
-fn merge_queue_state(pr: &v1::PullRequest) -> Option<v1::MergeQueueState> {
+pub(crate) fn merge_queue_state(pr: &v1::PullRequest) -> Option<v1::MergeQueueState> {
     pr.queue_state
         .and_then(|raw| v1::MergeQueueState::try_from(raw).ok())
 }
 
-fn landing_prefix(pr: &v1::PullRequest, head_sha: Option<&str>) -> String {
+pub(crate) fn landing_prefix(pr: &v1::PullRequest, head_sha: Option<&str>) -> String {
     format!(
         "land:{}:{}:{}",
         pr.repo_id,
@@ -4972,7 +4973,7 @@ fn landing_prefix(pr: &v1::PullRequest, head_sha: Option<&str>) -> String {
 }
 
 /// Landing intents of the PR's lane that have not finished, as `(intent_key, state)`; `head_sha` narrows them to one head.
-fn live_landing_intents(
+pub(crate) fn live_landing_intents(
     tx: &Tx,
     pr: &v1::PullRequest,
     head_sha: Option<&str>,
@@ -4999,7 +5000,7 @@ pub fn history_id(pr_id: &str, lane_id: &str) -> String {
     format!("{ARCHIVED_PR_PREFIX}{}/{pr_id}/{lane_id}", pr_id.len())
 }
 
-const ARCHIVED_PR_PREFIX: &str = "archived-pr/";
+pub(crate) const ARCHIVED_PR_PREFIX: &str = "archived-pr/";
 
 const ARCHIVED_ROW_PREFIX: &str = "archived-row/";
 
@@ -5060,47 +5061,22 @@ fn move_history(
         + rekey_rows::<v1::GuideEntry>(tx, from, to, new_key, |r| (&mut r.pr_id, &mut r.r#ref))
 }
 
-fn archive_history(tx: &mut Tx, pr_id: &str, lane_id: &str) -> usize {
+pub(crate) fn archive_history(tx: &mut Tx, pr_id: &str, lane_id: &str) -> usize {
     let archive_id = history_id(pr_id, lane_id);
     move_history(tx, pr_id, &archive_id, &|key| {
         Some(archived_key(&archive_id, key))
     })
 }
 
-fn restore_history(tx: &mut Tx, pr_id: &str, lane_id: &str) -> usize {
+pub(crate) fn restore_history(tx: &mut Tx, pr_id: &str, lane_id: &str) -> usize {
     let archive_id = history_id(pr_id, lane_id);
     move_history(tx, &archive_id, pr_id, &|key| {
         unarchived_key(&archive_id, key)
     })
 }
 
-/// `plan_engine::link_pr`, then restores the history this lane's earlier link left behind; another lane's history stays archived.
-pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
-    let mut accepted = crate::plan_engine::link_pr(tx, request)?;
-    let pr_id = ref_id(&accepted.result);
-    if pr_id.starts_with(ARCHIVED_PR_PREFIX) {
-        return Err(invalid());
-    }
-    let lane_id = required(target(&request.meta)?.node_id.as_ref())?;
-    if restore_history(tx, &pr_id, &lane_id) == 0 {
-        return Ok(accepted);
-    }
-    let open = tx
-        .rows::<v1::ReviewThread>()
-        .values()
-        .filter(|thread| thread.pr_id == pr_id && !thread.resolved)
-        .count() as u64;
-    if let Some(mut pr) = tx.get::<v1::PullRequest>(&pr_id).cloned() {
-        pr.unresolved_count = open;
-        accepted.revision = bump(&mut pr.r#ref);
-        accepted.result = pr.r#ref.clone();
-        tx.put(pr);
-    }
-    Ok(accepted)
-}
-
 /// Cancels undelivered forge writes for the PR, optionally only of one kind.
-fn delete_pending_pr_outbox(
+pub(crate) fn delete_pending_pr_outbox(
     tx: &mut Tx,
     pr_id: &str,
     kind: Option<&str>,
@@ -5113,133 +5089,6 @@ fn delete_pending_pr_outbox(
         )
         .map(|_| ())
         .map_err(|_| issue(IssueCode::Unsupported))
-}
-
-/// Detaches a PR from its lane; its review threads and guide are archived for a relink to that lane; its checks are dropped for the next sync to re-observe. Refused once a merge is queued, in flight or settled.
-pub(crate) fn unlink_pr(tx: &mut Tx, request: &v1::UnlinkPrRequest) -> Decision {
-    let mut pr = pr_target(tx, &request.meta)?;
-    expect_revision(&request.meta, revision(&pr.r#ref))?;
-    if matches!(
-        merge_queue_state(&pr),
-        Some(
-            v1::MergeQueueState::Queued
-                | v1::MergeQueueState::Merging
-                | v1::MergeQueueState::Merged
-        )
-    ) || !live_landing_intents(tx, &pr, None)?.is_empty()
-    {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    let pr_id = ref_id(&pr.r#ref);
-    if pr.watched {
-        let unwatch = v1::WatchPrRequest {
-            meta: request.meta.clone(),
-            enabled: false,
-        };
-        crate::plan_engine::watch_pr(tx, &unwatch)?;
-    }
-    let checks: Vec<String> = tx
-        .rows::<v1::PrCheck>()
-        .iter()
-        .filter(|(_, check)| check.pr_id == pr_id)
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in checks {
-        tx.remove::<v1::PrCheck>(&key);
-    }
-    crate::pr_sync::clear_pr_files(tx, &pr_id)?;
-    delete_pending_pr_outbox(tx, &pr_id, None)?;
-    archive_history(tx, &pr_id, &pr.lane_id);
-    tx.remove::<v1::PullRequest>(&pr_id);
-    crate::plan_engine::pr_order::on_unlinked(tx, &pr.lane_id, &pr_id);
-    let rev = bump(&mut pr.r#ref);
-    Ok(Accepted::completed(rev, pr.r#ref))
-}
-
-/// Reverses an approval or a merge that has not started: cancels the unclaimed landing intent and leaves the PR visibly withdrawn.
-pub(crate) fn withdraw_merge(tx: &mut Tx, request: &v1::WithdrawMergeRequest) -> Decision {
-    let mut pr = pr_target(tx, &request.meta)?;
-    expect_revision(&request.meta, revision(&pr.r#ref))?;
-    if request.head_sha.is_empty() {
-        return Err(invalid());
-    }
-    if request.head_sha != pr.head_sha {
-        return Err(revision_conflict(revision(&pr.r#ref))
-            .with_winner(pr.r#ref.clone().unwrap_or_default()));
-    }
-    let state = merge_queue_state(&pr);
-    match state {
-        Some(v1::MergeQueueState::Merged | v1::MergeQueueState::Failed) => {
-            return Err(issue(IssueCode::GateBlocked));
-        }
-        Some(v1::MergeQueueState::Withdrawn) => {
-            return Ok(Accepted::completed(revision(&pr.r#ref), pr.r#ref));
-        }
-        _ => {}
-    }
-    let intents = live_landing_intents(tx, &pr, Some(&request.head_sha))?;
-    if intents.iter().any(|(_, state)| state != "pending") {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    let stage_prefix = format!("{}:", landing_prefix(&pr, Some(&request.head_sha)));
-    let dispatched = tx
-        .rows::<v1::LandingStage>()
-        .range(stage_prefix.clone()..)
-        .take_while(|(id, _)| id.starts_with(&stage_prefix))
-        .any(|(_, stage)| {
-            stage.lane_id == pr.lane_id
-                && stage.state.is_some_and(|s| {
-                    s == v1::LandingStageState::Running as i32
-                        || s == v1::LandingStageState::Succeeded as i32
-                })
-        });
-    if dispatched {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    let queued = matches!(
-        state,
-        Some(v1::MergeQueueState::Queued | v1::MergeQueueState::Merging)
-    );
-    if state == Some(v1::MergeQueueState::Merging) && intents.is_empty() {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    if !queued && intents.is_empty() && pr.approved_head_sha.is_none() {
-        return Err(not_found());
-    }
-    for (key, _) in &intents {
-        tx.sql
-            .execute(
-                "DELETE FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
-                params![key],
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-    }
-    let pending_stages: Vec<String> = tx
-        .rows::<v1::LandingStage>()
-        .range(stage_prefix.clone()..)
-        .take_while(|(id, _)| id.starts_with(&stage_prefix))
-        .filter(|(_, stage)| {
-            stage.state == Some(v1::LandingStageState::Pending as i32)
-                && stage.lane_id == pr.lane_id
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in pending_stages {
-        tx.remove::<v1::LandingStage>(&id);
-    }
-    delete_pending_pr_outbox(
-        tx,
-        &ref_id(&pr.r#ref),
-        Some(crate::pr_sync::OUTBOX_KIND_FORGE_APPROVE),
-    )?;
-    pr.approved_head_sha = None;
-    if queued || !intents.is_empty() {
-        pr.queue_state = Some(v1::MergeQueueState::Withdrawn as i32);
-    }
-    let rev = bump(&mut pr.r#ref);
-    let result = pr.r#ref.clone();
-    tx.put(pr);
-    Ok(Accepted::completed(rev, result))
 }
 
 /// The newest red-before-green witness the PR's lane recorded at exactly `head_sha`.

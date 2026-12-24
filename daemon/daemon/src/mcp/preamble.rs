@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::authz::{self, CanonicalRole};
 use crate::daemon::AkortDaemon;
+pub use crate::docs::hints::{DocHint, DocHintSource, DocKind, NoDocHints};
 use crate::mcp::McpError;
 use crate::mcp::advisories::ADVISORY_MARKER_PREFIX;
 use crate::mcp::catalog::{McpTool, tool_access};
@@ -27,34 +28,6 @@ const MAX_EVENT_LINE_BYTES: usize = 160;
 const MAX_ADVISORY_LINE_BYTES: usize = 360;
 const EVENT_SCAN_PAGE_SIZE: usize = 512;
 pub const MAX_DOC_HINT_TOKENS: usize = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocKind {
-    Invariant,
-    Background,
-}
-
-/// One project doc whose `owns_paths` match the session's files: a pointer, never a body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DocHint {
-    pub id: String,
-    pub summary: String,
-    pub kind: DocKind,
-}
-
-/// Seam for `matching_doc_ids`; project docs persistence lands in Wave 3C.
-pub trait DocHintSource: Send + Sync {
-    fn matching_doc_ids(&self, agent_id: &str, files: &[String]) -> Vec<DocHint>;
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoDocHints;
-
-impl DocHintSource for NoDocHints {
-    fn matching_doc_ids(&self, _agent_id: &str, _files: &[String]) -> Vec<DocHint> {
-        Vec::new()
-    }
-}
 
 /// Renders at most `MAX_DOC_HINT_TOKENS`, invariants first and tagged explicitly; empty when no hints fit.
 pub fn render_doc_hints(hints: &[DocHint]) -> String {

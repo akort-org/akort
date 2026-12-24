@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 
-use crate::authz::{self, ActorKind, BuiltInTool, CanonicalRole, ReadScope};
+use crate::authz::{self, ActorKind, CanonicalRole, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::mcp::McpError;
 use crate::mcp::catalog::{self, Access, DELEGATE_CUSTOM_TOOL_NAME, McpTool};
@@ -27,6 +27,7 @@ mod tests;
 mod wave3c;
 mod witness;
 
+pub use crate::mcp::catalog::{MCP_TOOL_PREFIX, builtin_tool_for_name};
 use handlers::*;
 use schema::tool_definition;
 
@@ -35,38 +36,11 @@ fn not_served() -> McpError {
     McpError::from_issue(crate::error::issue(v1::IssueCode::Unsupported).issue())
 }
 
-pub const MCP_TOOL_PREFIX: &str = "akort.";
 pub const SPILL_THRESHOLD_BYTES: usize = 32 * 1024;
 pub const SPILL_PREVIEW_BYTES: usize = 2 * 1024;
 pub const SPILL_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_WORKER_SCHEMA_TOKENS: usize = 1_500;
 pub const MAX_COORDINATOR_SCHEMA_TOKENS: usize = 2_800;
-
-const ALL_BUILTIN_TOOLS: [BuiltInTool; 23] = [
-    BuiltInTool::StageUpdate,
-    BuiltInTool::TodoUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::Escalate,
-    BuiltInTool::Delegate,
-    BuiltInTool::WaveManage,
-    BuiltInTool::AgentControl,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::WatcherSet,
-    BuiltInTool::WatcherNotify,
-    BuiltInTool::PlanRead,
-    BuiltInTool::PlanEdit,
-    BuiltInTool::PlanCompact,
-    BuiltInTool::FileGrant,
-    BuiltInTool::ContractRead,
-    BuiltInTool::ContractPublish,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::ReviewSubmit,
-    BuiltInTool::FindingTriage,
-    BuiltInTool::FindingUpdate,
-    BuiltInTool::LaneComplete,
-    BuiltInTool::PrManage,
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDefinition {
@@ -117,14 +91,6 @@ pub struct ToolCallResult {
     pub spilled: bool,
     pub artifact_ref: Option<JsonRef>,
     pub payload: Value,
-}
-
-pub fn builtin_tool_for_name(name: &str) -> Option<BuiltInTool> {
-    let suffix = name.strip_prefix(MCP_TOOL_PREFIX)?;
-    ALL_BUILTIN_TOOLS
-        .iter()
-        .copied()
-        .find(|tool| tool.name() == suffix)
 }
 
 /// Per-role tool surface inputs read from the ledger: `UpdateRole` narrowing and owner-configured custom roles.
@@ -1122,6 +1088,7 @@ pub async fn dispatch_builtin_tool(
 #[cfg(test)]
 mod narrowing_tests {
     use super::*;
+    use crate::authz::BuiltInTool;
 
     fn surface(entries: Option<&[&str]>) -> RoleSurface {
         RoleSurface {

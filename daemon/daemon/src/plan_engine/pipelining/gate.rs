@@ -4,7 +4,7 @@ use akort_proto::v1;
 use akort_proto::v1::Verdict;
 
 use super::command::TipAdmission;
-use super::{ContractBump, Locator, ReconcileState, RepoBinding, SpeculativeDep, UnlockOn, locate};
+use super::{ContractBump, Locator, ReconcileState, RepoBinding, SpeculativeDep, locate};
 use crate::error::{Rejection, gate_blocked, revision_conflict};
 use crate::plan_engine::contracts::contract_id;
 use crate::plan_engine::review_gates::{
@@ -12,6 +12,9 @@ use crate::plan_engine::review_gates::{
     requires_pr,
 };
 use crate::plan_engine::verify::default_baseline;
+pub(crate) use crate::pr_evidence::{
+    has_deps, has_obligations, live_incoming, needs_local_tip, unrecorded,
+};
 use crate::state::DaemonState;
 use crate::storage::Tx;
 
@@ -23,49 +26,6 @@ pub const CONTRACT_BUMPED: &str = "speculative_contract_bumped";
 pub const LINEAGE_UNPROVEN: &str = "speculative_lineage_unproven";
 pub const LOCAL_TIP_UNRESOLVED: &str = "local_tip_unresolved";
 pub const LOCAL_TIP_MOVED: &str = "local_tip_moved";
-
-/// Incoming edges whose prerequisite still exists, with their storage keys; a compacted one owes nothing.
-fn live_incoming<'a>(
-    state: &'a DaemonState,
-    node_id: &'a str,
-) -> impl Iterator<Item = (&'a str, &'a v1::Edge)> {
-    let edges = &state.tables.edges;
-    edges
-        .incident_edge_ids(node_id)
-        .filter_map(|key| Some((key, edges.get(key)?)))
-        .filter(move |(_, edge)| {
-            edge.dependent_id == node_id
-                && state.get::<v1::PlanNode>(&edge.prerequisite_id).is_some()
-        })
-}
-
-/// Prerequisites behind a `code_ready` edge that have no recorded disposition.
-fn unrecorded<'a>(state: &'a DaemonState, node_id: &'a str) -> impl Iterator<Item = &'a str> {
-    let pipelining = &state.internal.pipelining;
-    live_incoming(state, node_id)
-        .filter(move |(key, edge)| {
-            pipelining.policy(key) == UnlockOn::CodeReady
-                && pipelining
-                    .upstream(node_id, &edge.prerequisite_id)
-                    .is_none()
-        })
-        .map(|(_, edge)| edge.prerequisite_id.as_str())
-}
-
-pub(super) fn has_deps(state: &DaemonState, node_id: &str) -> bool {
-    state.internal.pipelining.deps_of(node_id).next().is_some()
-}
-
-pub(crate) fn has_obligations(state: &DaemonState, node_id: &str) -> bool {
-    !state.internal.pipelining.is_empty()
-        && (has_deps(state, node_id) || unrecorded(state, node_id).next().is_some())
-}
-
-/// Counts an unrecorded obligation too: `mark_done` records it only after admission.
-pub(crate) fn needs_local_tip(state: &DaemonState, node: &v1::PlanNode) -> bool {
-    !requires_pr(node)
-        && (state.internal.pipelining.mark(&node.id).is_some() || has_obligations(state, &node.id))
-}
 
 /// H: the linked PR's head for a PR node, `None` until the forge sync observes it; else the head of the passing attestation.
 pub(crate) fn evidence_head<'a>(state: &'a DaemonState, node: &v1::PlanNode) -> Option<&'a str> {

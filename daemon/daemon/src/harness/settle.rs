@@ -21,6 +21,8 @@ use crate::routing::governance::{
 };
 use crate::state::{ActiveAttempt, AgentHold, AttemptKey, AttemptKind, AttemptPhase, HoldReason};
 use crate::storage::Tx;
+pub use crate::turns::OutageClose;
+pub(crate) use crate::turns::{accept_attempt_in_tx, clear_attempt_in_tx, record_usage_in_tx};
 
 /// One host tx per tick, committed or rolled back, recovery included.
 pub const TICK: Duration = Duration::from_millis(250);
@@ -47,14 +49,6 @@ pub fn cost(output: &Output) -> usize {
         Output::Text(text) => text.len(),
         Output::Tool { .. } => TOOL_COST,
     }
-}
-
-/// What L7a's outage close receives instead of the normal settle when a provider signal was recorded for the attempt.
-pub struct OutageClose<'a> {
-    pub agent_id: &'a str,
-    pub attempt: &'a TurnAttempt,
-    pub pin_generation: u64,
-    pub signal: &'a ProviderSignal,
 }
 
 pub type OutageTerminal = Arc<dyn Fn(&mut Tx, &OutageClose) -> Result<(), Rejection> + Send + Sync>;
@@ -1053,24 +1047,6 @@ fn account_in_tx(tx: &mut Tx, agent_id: &str, terminal: &Terminal) -> Result<(),
     Ok(())
 }
 
-/// Writes attempt-keyed usage rows, deduped by `event_id`; never touches the watermark.
-pub(crate) fn record_usage_in_tx(
-    tx: &mut Tx,
-    agent_id: &str,
-    usage: &[UsageSample],
-) -> Result<(), Rejection> {
-    for sample in usage {
-        match crate::telemetry::usage_call_for(tx.state(), agent_id, sample, tx.now) {
-            Some(call) => crate::telemetry::record_usage_call(tx, &call)?,
-            None => tracing::warn!(
-                agent_id,
-                "usage sample without session or agent; not recorded"
-            ),
-        }
-    }
-    Ok(())
-}
-
 /// Raises the thread's committed total, never lowering it, in the tx that settles the attempt.
 fn advance_watermark_in_tx(tx: &mut Tx, watermark: &Watermark) {
     match tx.internal().accounts.get_mut(&watermark.account_key) {
@@ -1249,38 +1225,6 @@ fn is_attempt(active: &ActiveAttempt, attempt: &TurnAttempt) -> bool {
     active.intent_key == attempt.intent_key
         && active.turn_id == attempt.turn_id
         && active.turn_generation == attempt.turn_generation
-}
-
-/// Clears `agent_id`'s active attempt when `owns` claims it, returning it; a newer attempt is never touched.
-pub(crate) fn clear_attempt_in_tx(
-    tx: &mut Tx,
-    agent_id: &str,
-    owns: impl FnOnce(&ActiveAttempt) -> bool,
-) -> Option<ActiveAttempt> {
-    let meta = tx.internal().agents.get_mut(agent_id)?;
-    match meta.active_attempt.as_ref().is_some_and(owns) {
-        true => meta.active_attempt.take(),
-        false => None,
-    }
-}
-
-/// Stamps a runtime's acceptance on the reservation it answers; any other attempt, or none, is left as is.
-pub(crate) fn accept_attempt_in_tx(tx: &mut Tx, agent_id: &str, accepted: &ActiveAttempt) {
-    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
-        return;
-    };
-    let answers = |active: &ActiveAttempt| {
-        let reserved = ActiveAttempt {
-            phase: active.phase.clone(),
-            ..accepted.clone()
-        };
-        reserved == *active
-    };
-    if let Some(active) = meta.active_attempt.as_mut()
-        && answers(active)
-    {
-        active.phase = accepted.phase.clone();
-    }
 }
 
 /// Durable `SettleFailed` hold, fenced like the settle it replaces; `None` defers it to a later tick.

@@ -4,12 +4,7 @@ use tonic::Status;
 
 use crate::authz::{ActorKind, ReadScope};
 use crate::daemon::{Actor, AkortDaemon};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PreviewScope {
-    pub(super) mission_id: Option<String>,
-    pub(super) project_id: Option<String>,
-}
+pub(crate) use crate::design::akd_bridge::config::PreviewScope;
 
 pub(super) async fn authorize_preview_scope(
     daemon: &AkortDaemon,

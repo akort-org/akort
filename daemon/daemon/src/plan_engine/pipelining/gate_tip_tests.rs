@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::plan_engine::pipelining::ReconcileBaseline;
+use crate::plan_engine::pipelining::UnlockOn;
 use crate::plan_engine::pipelining::store::put_baseline;
 use crate::plan_engine::review_gates::lane_gate;
 use crate::plan_engine::verify::settle_attempt;
