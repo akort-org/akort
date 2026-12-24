@@ -3997,6 +3997,7 @@ async fn a_held_account_fences_every_launch_of_another_account_until_its_release
 /// Owner recovery of a held session (C scope): only an Owner pass acts, and it is always a proven cold transition.
 mod owner_live_release {
     use akort_daemon::fixture::ids;
+    use akort_daemon::harness::hibernation::{DispatchGate, DispatchGateDecision, DispatchPoll};
     use akort_daemon::harness::pool::AdapterRegistry;
     use akort_daemon::harness::runner::PoolRunner;
     use akort_daemon::harness::settle::TurnLedger;
@@ -4014,6 +4015,19 @@ mod owner_live_release {
     impl ProcessHost for UnknownHost {
         fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
             Liveness::Unknown
+        }
+    }
+
+    /// Leaves cold sessions cold, so a test can look at one before the next drain resumes it.
+    struct NoResumes;
+
+    impl DispatchGate for NoResumes {
+        fn await_dispatchable<'a>(&'a self, _: &'a str) -> Io<'a, DispatchGateDecision> {
+            Box::pin(async { DispatchGateDecision::Blocked(DispatchBlock::FenceMoved) })
+        }
+
+        fn poll_dispatchable(self: Arc<Self>, _: String) -> Io<'static, DispatchPoll> {
+            Box::pin(async { DispatchPoll::Pending })
         }
     }
 
@@ -4228,8 +4242,12 @@ mod owner_live_release {
         }
 
         async fn drain(&self) {
+            self.drain_through(self.hibernator.clone()).await;
+        }
+
+        async fn drain_through(&self, gate: Arc<dyn DispatchGate>) {
             self.daemon
-                .drain_agent_outbox_gated(&self.runner, self.hibernator.clone())
+                .drain_agent_outbox_gated(&self.runner, gate)
                 .await
                 .expect("drain");
         }
@@ -4286,7 +4304,7 @@ mod owner_live_release {
             })
             .await;
         assert_accepted(&resumed);
-        rig.drain().await;
+        rig.drain_through(Arc::new(NoResumes)).await;
         let released = get(&rig.daemon, &rig.session).await;
         assert_eq!(released.state, HandleState::Hibernated);
         assert_eq!(
