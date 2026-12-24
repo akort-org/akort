@@ -7,10 +7,65 @@ use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{
     AkortClient, AkortStore, BackendMode, DeviceScope, ShadowControls, StoreSnapshot, connect,
 };
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement, Render, Styled,
+    Subscription, TestAppContext, VisualTestContext, Window, div, px, size,
+};
 
-use crate::RootView;
-use crate::session::{DesktopSession, bootstrap_store};
+use super::page::{render_settings_page, render_usage_page};
+use crate::layout::{Rect, compute_layout_full};
+use crate::session::{DesktopSession, ManagementView, SessionEvent, bootstrap_store};
+use crate::surface::placed;
+
+/// The page of the main window, at its place there; the shell around it is left out.
+struct SettingsHost {
+    session: Entity<DesktopSession>,
+    _follows_session: [Subscription; 2],
+}
+
+impl SettingsHost {
+    fn new(session: Entity<DesktopSession>, cx: &mut Context<Self>) -> Self {
+        let follows_session = [
+            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.subscribe(&session, |_, _, SessionEvent::StoreChanged, cx| cx.notify()),
+        ];
+        session.update(cx, |session, cx| {
+            if !session.projects_loaded {
+                session.refresh_projects(cx);
+            }
+        });
+        Self {
+            session,
+            _follows_session: follows_session,
+        }
+    }
+}
+
+impl Render for SettingsHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        self.session.update(cx, |session, cx| {
+            let layout = compute_layout_full(
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+                session.sidebar_collapsed,
+                session.full_page_open(),
+                session.panel_collapsed,
+                session.portrait_fraction,
+            );
+            // Any other page is not drawn, so a test that opened none finds no selector.
+            let page = match session.active_management {
+                Some(ManagementView::Usage) => render_usage_page(session, &layout, cx),
+                None if session.settings_open => render_settings_page(session, &layout, cx),
+                _ => return div(),
+            };
+            let detail = layout.management_detail.expect("the page is open");
+            let left = layout.management_list.map_or(detail.x, |list| list.x);
+            let area = Rect::new(left, detail.y, detail.right() - left, detail.h);
+            div().relative().size_full().child(placed(area).child(page))
+        })
+    }
+}
 
 pub(in crate::views) struct Harness {
     pub(in crate::views) rt: Arc<tokio::runtime::Runtime>,
@@ -56,8 +111,7 @@ impl Harness {
                 cx,
             )
         });
-        let (_root, vcx) =
-            cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
+        let (_host, vcx) = cx.add_window_view(|_, cx| SettingsHost::new(session.clone(), cx));
         let vcx = vcx.clone();
         vcx.simulate_resize(size(px(1512.0), px(2400.0)));
         vcx.run_until_parked();
