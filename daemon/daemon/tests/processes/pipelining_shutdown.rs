@@ -2,7 +2,7 @@
 
 //! A stopping akortd keeps its state directory locked until git is done moving a lane's worktree.
 
-mod common;
+use crate::common;
 
 use std::fs::{self, File};
 use std::io::Read as _;

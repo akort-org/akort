@@ -3,7 +3,6 @@
 
 #[path = "akort_design_bridge/akd_ext.rs"]
 mod akd_ext;
-mod common;
 #[path = "akort_design_bridge/multirepo.rs"]
 mod multirepo;
 

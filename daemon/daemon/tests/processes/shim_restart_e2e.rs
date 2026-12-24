@@ -2,7 +2,7 @@
 
 //! Real-process mid-turn SIGKILL restart E2E proof for `akortd` + `akort-shim` + `akort-mcp-bridge`.
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -25,7 +25,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-const FAKE_CLAUDE: &str = include_str!("provider_adapters_e2e/fixtures/claude/fake-claude.sh");
+const FAKE_CLAUDE: &str = include_str!("../provider_adapters_e2e/fixtures/claude/fake-claude.sh");
 const OWNER_DEVICE: &str = "desktop-local";
 const WORKSPACE_ID: &str = "ws-shim-e2e";
 const TURN_PROMPT: &str = "hello-sigkill-mid-turn";

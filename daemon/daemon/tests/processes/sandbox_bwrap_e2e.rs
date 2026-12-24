@@ -2,7 +2,7 @@
 
 //! Real-bwrap proofs for the D5 sandbox: sealed token fd, ready handshake, egress forwarder, pgid teardown.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};

@@ -1,5 +1,3 @@
-mod common;
-
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +16,7 @@ use akort_daemon::{
 use akort_daemon::{authz, ipc, v1};
 
 #[cfg(any(unix, windows))]
+use crate::common;
 use common::{TestDir, clock, open_seeded};
 use common::{local, owner, phase, rid};
 

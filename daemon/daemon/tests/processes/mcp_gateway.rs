@@ -1,12 +1,11 @@
 #![cfg(unix)]
 
-mod common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::common;
 use akort_daemon::authz::{CanonicalRole, ReadScope};
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::pool::MCP_SERVER_CONFIG_META_PREFIX;

@@ -2,7 +2,7 @@
 
 //! Codex and OpenCode worker hosts run through `spawn_contained`: fail closed without bwrap, and isolated from daemon secrets under real bwrap.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -30,9 +30,9 @@ const BEARER: &str = "akort-test-bearer-0123456789abcdef";
 const CODEX_AGENT: &str = "agent-cx";
 const OPENCODE_AGENT: &str = "agent-oc";
 const OTHER_AGENT: &str = "other-agent";
-const MOCK_CODEX: &str = include_str!("provider_adapters_e2e/fixtures/codex/mock-app-server.py");
+const MOCK_CODEX: &str = include_str!("../provider_adapters_e2e/fixtures/codex/mock-app-server.py");
 const FAKE_OPENCODE: &str =
-    include_str!("provider_adapters_e2e/fixtures/opencode/fake-opencode.py");
+    include_str!("../provider_adapters_e2e/fixtures/opencode/fake-opencode.py");
 
 /// Runs first in the fake host: records what the sandbox shows it into `$PROBE_REPORT`.
 const PROBE: &str = r#"#!/usr/bin/env python3

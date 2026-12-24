@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(unix)]
 
-mod common;
-
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};

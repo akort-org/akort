@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 #[path = "akort_design_mcp/multirepo.rs"]
 mod multirepo;
 

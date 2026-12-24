@@ -1,7 +1,7 @@
 //! Browser bridge end to end: tab bindings, the per-call identity recheck, the external-origin
 //! `NeedsYou` gate, network redaction, and the real `akort-browser-host` over the local-IPC hub.
 
-mod common;
+use crate::common;
 
 #[test]
 fn no_browser_rpc_is_pending() {
