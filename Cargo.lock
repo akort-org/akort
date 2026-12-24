@@ -271,6 +271,7 @@ name = "akort-daemon"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-daemon-containment",
  "akort-daemon-kernel",
  "akort-mesh",
  "akort-proto",
@@ -331,6 +332,32 @@ version = "0.1.0"
 [[package]]
 name = "akort-daemon-containment"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-kernel",
+ "akort-proto",
+ "bytes",
+ "chrono",
+ "command-fds",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix 0.29.0",
+ "parking_lot",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-daemon-import"

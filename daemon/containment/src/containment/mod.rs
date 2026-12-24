@@ -862,7 +862,8 @@ fn reject_state_dir_overlap(
     clippy::enum_variant_names,
     reason = "each mode names the private-dir policy it enforces"
 )]
-pub(crate) enum DirChainMode {
+#[doc(hidden)]
+pub enum DirChainMode {
     /// Creates missing levels 0700 and forces every level to 0700.
     CreatePrivate,
     /// Refuses a group- or world-writable level.
@@ -882,7 +883,8 @@ impl DirChainMode {
 
 /// What a walk proved: `identities[0]` is the base's `(st_dev, st_ino)`, then one per component.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrivateDirChain {
+#[doc(hidden)]
+pub struct PrivateDirChain {
     pub identities: Vec<(u64, u64)>,
     /// Whether this walk's `mkdirat` created the last component.
     pub created_leaf: bool,
@@ -890,7 +892,8 @@ pub(crate) struct PrivateDirChain {
 
 /// A walked level the chain refuses; callers that predate it surface it as `InvalidSpec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnsafeDir {
+#[doc(hidden)]
+pub struct UnsafeDir {
     pub path: PathBuf,
     pub reason: &'static str,
 }
@@ -907,7 +910,8 @@ impl From<UnsafeDir> for ContainmentError {
 
 /// Either an I/O failure walking the chain or a level that fails its mode's checks.
 #[derive(Debug)]
-pub(crate) enum DirChainError {
+#[doc(hidden)]
+pub enum DirChainError {
     #[cfg_attr(not(unix), allow(dead_code))]
     Io(std::io::Error),
     Unsafe(UnsafeDir),
@@ -922,7 +926,8 @@ impl From<DirChainError> for ContainmentError {
     }
 }
 
-pub(crate) fn open_private_dir_chain(
+#[doc(hidden)]
+pub fn open_private_dir_chain(
     base: &Path,
     components: &[&OsStr],
     mode: DirChainMode,
@@ -945,7 +950,8 @@ pub(crate) fn open_private_dir_chain_for_uid(
 
 /// The walk itself, keeping the refusal reason structured for callers that report it in their own errors.
 #[cfg(unix)]
-pub(crate) fn walk_private_dir_chain(
+#[doc(hidden)]
+pub fn walk_private_dir_chain(
     base: &Path,
     components: &[&OsStr],
     mode: DirChainMode,
@@ -1010,7 +1016,8 @@ pub(crate) fn walk_private_dir_chain(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn walk_private_dir_chain(
+#[doc(hidden)]
+pub fn walk_private_dir_chain(
     base: &Path,
     _components: &[&OsStr],
     _mode: DirChainMode,

@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
+use akort_daemon_containment::daemon::instance;
+
 use crate::clock::Clock;
 use crate::file_lock::HeldFileLock;
 use crate::storage::Store;
@@ -21,7 +23,6 @@ mod commands;
 mod commit_dag;
 pub(crate) mod config;
 mod draining;
-mod instance;
 mod ledger;
 mod open;
 mod pinned;

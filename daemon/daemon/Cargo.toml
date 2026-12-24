@@ -26,6 +26,7 @@ name = "akortd"
 path = "src/bin/akortd.rs"
 
 [dependencies]
+akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
 akort-proto.workspace = true
 akort-mesh.workspace = true

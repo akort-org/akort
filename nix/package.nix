@@ -69,7 +69,7 @@ rustPlatform.buildRustPackage {
       --replace-fail 'features = ["wayland", "x11"]' 'features = ["wayland", "x11", "runtime_shaders"]'
   ''
   + lib.optionalString isLinux ''
-    substituteInPlace daemon/daemon/src/containment/mod.rs \
+    substituteInPlace daemon/containment/src/containment/mod.rs \
       --replace-fail '"/usr/bin/bwrap"' '"${lib.getExe bubblewrap}"'
   '';
 

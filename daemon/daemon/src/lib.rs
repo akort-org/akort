@@ -7,7 +7,6 @@ mod bound;
 pub mod browser;
 mod capacity;
 mod cliproxy_refresh;
-pub mod containment;
 pub mod daemon;
 pub mod design;
 mod dispatch_gate;
@@ -16,7 +15,6 @@ mod docs_watch;
 #[cfg(test)]
 mod domain_tests;
 mod effects;
-mod exec_path;
 mod families;
 pub mod fixture;
 pub mod handoff;
@@ -71,6 +69,8 @@ mod watchers;
 
 use std::sync::Arc;
 
+pub use akort_daemon_containment::containment;
+use akort_daemon_containment::exec_path;
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};

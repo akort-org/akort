@@ -467,12 +467,8 @@ fn pending_create(internal: &InternalState, lease_id: &str, scope_id: &str) -> b
 /// The post-commit `mkdir`, run inside the worker's tx so it is atomic with the Active check: never after a
 /// withdrawal, never for a scope made before. A name collision stays unparented (never joined or killed) and
 /// uncovered. Returns the effect outcome.
-pub(crate) fn make_in_tx(
-    tx: &mut Tx,
-    fs: &dyn ScopeFs,
-    lease_id: &str,
-    scope_id: &str,
-) -> &'static str {
+#[doc(hidden)]
+pub fn make_in_tx(tx: &mut Tx, fs: &dyn ScopeFs, lease_id: &str, scope_id: &str) -> &'static str {
     if !pending_create(tx.internal_ref(), lease_id, scope_id) {
         return "skipped";
     }
