@@ -4,7 +4,6 @@ pub mod artifacts;
 pub mod authz;
 mod bound;
 pub mod browser;
-mod capacity;
 mod cliproxy_refresh;
 pub mod daemon;
 pub mod design;
@@ -14,7 +13,6 @@ mod docs_watch;
 #[cfg(test)]
 mod domain_tests;
 mod effects;
-mod families;
 pub mod fixture;
 pub mod handoff;
 pub mod harness;
@@ -77,6 +75,7 @@ use akort_daemon_kernel::{
     event_scope, fsutil, identity, import_scope, ledger, net, outbox, pipelining, redact,
     secret_ref, session, tokens, usage,
 };
+use akort_daemon_routing::{capacity, families};
 pub use akort_proto::v1;
 pub use authz::ActorKind;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};

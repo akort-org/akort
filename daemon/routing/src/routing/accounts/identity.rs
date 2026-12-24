@@ -11,17 +11,18 @@ use rusqlite::Connection;
 use tokio::sync::OwnedMutexGuard;
 
 use super::{AccountError, AccountLocks, Binding, NewAccount, list};
-pub(crate) use crate::bound::accounts::admit_import;
 use crate::routing::local_import::{StagedCredentials, read_account_file, read_home_credentials};
 
 /// One add per provider runs from its duplicate check through the writer's commit.
-pub(crate) async fn lock_provider(provider: &str) -> OwnedMutexGuard<()> {
+#[doc(hidden)]
+pub async fn lock_provider(provider: &str) -> OwnedMutexGuard<()> {
     static LOCKS: std::sync::OnceLock<AccountLocks> = std::sync::OnceLock::new();
     LOCKS.get_or_init(AccountLocks::new).lock(provider).await
 }
 
 /// The login found in a CLI home: every key it yields, strongest first and never empty.
-pub(crate) struct LoginIdentity(Vec<UpstreamIdentity>);
+#[doc(hidden)]
+pub struct LoginIdentity(Vec<UpstreamIdentity>);
 
 impl LoginIdentity {
     fn has_key(&self, key: &str) -> bool {
@@ -33,7 +34,8 @@ impl LoginIdentity {
     }
 
     /// The key `account` is stored under: a token changes over time, so it only ever replaces a placeholder.
-    pub(crate) fn apply(found: Option<&Self>, account: &mut NewAccount) {
+    #[doc(hidden)]
+    pub fn apply(found: Option<&Self>, account: &mut NewAccount) {
         let best = found.and_then(|login| login.0.first());
         let strength = best.map(|best| best.strength);
         if let Some(best) = best
@@ -54,7 +56,8 @@ impl LoginIdentity {
 }
 
 /// `None` when `credentials` name no login. An account file that is missing or unreadable only yields fewer keys.
-pub(crate) fn identify(
+#[doc(hidden)]
+pub fn identify(
     provider: &str,
     credentials: &[u8],
     home: &Path,
@@ -88,7 +91,8 @@ fn read_login(
 }
 
 /// Blocking: the login a sign-in left in its new home, `None` when it holds none this host can name.
-pub(super) fn identify_home(provider: &str, home: &Path, owner_uid: u32) -> Option<LoginIdentity> {
+#[doc(hidden)]
+pub fn identify_home(provider: &str, home: &Path, owner_uid: u32) -> Option<LoginIdentity> {
     read_login(provider, home, owner_uid)
         .inspect_err(
             |error| tracing::warn!(provider, %error, "account credentials not readable; its login is unknown"),
@@ -97,7 +101,8 @@ pub(super) fn identify_home(provider: &str, home: &Path, owner_uid: u32) -> Opti
 }
 
 /// An enabled Local account, as a new login is compared with it.
-pub(crate) struct ActiveAccount {
+#[doc(hidden)]
+pub struct ActiveAccount {
     account_id: String,
     stored_key: String,
     home: PathBuf,
@@ -122,7 +127,8 @@ impl ActiveAccount {
     }
 }
 
-pub(crate) fn active_accounts(
+#[doc(hidden)]
+pub fn active_accounts(
     sql: &Connection,
     provider: &str,
 ) -> Result<Vec<ActiveAccount>, AccountError> {
@@ -140,7 +146,8 @@ pub(crate) fn active_accounts(
 }
 
 /// Blocking: the first of `accounts` that holds the same login.
-pub(crate) fn find_same_login(
+#[doc(hidden)]
+pub fn find_same_login(
     provider: &str,
     login: &LoginIdentity,
     accounts: Vec<ActiveAccount>,
@@ -152,7 +159,8 @@ pub(crate) fn find_same_login(
         .map(|account| account.account_id)
 }
 
-pub(crate) fn already_active(account: &NewAccount, active_account_id: String) -> AccountError {
+#[doc(hidden)]
+pub fn already_active(account: &NewAccount, active_account_id: String) -> AccountError {
     AccountError::AliasConflict {
         provider: account.provider.clone(),
         provider_account_id: account.provider_account_id.clone(),
@@ -161,7 +169,10 @@ pub(crate) fn already_active(account: &NewAccount, active_account_id: String) ->
 }
 
 /// Credentials ready to copy; `_provider` keeps a second copy of the login out until this one is stored.
-pub(crate) struct AdmittedImport {
-    pub(crate) credentials: StagedCredentials,
-    pub(crate) _provider: OwnedMutexGuard<()>,
+#[doc(hidden)]
+pub struct AdmittedImport {
+    #[doc(hidden)]
+    pub credentials: StagedCredentials,
+    #[doc(hidden)]
+    pub _provider: OwnedMutexGuard<()>,
 }

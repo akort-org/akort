@@ -37,13 +37,15 @@ pub fn provider_credential_allowlist(provider: &str) -> Option<&'static [&'stati
 #[cfg(unix)]
 type StagedFiles = Vec<(&'static str, Zeroizing<Vec<u8>>)>;
 
-pub(crate) struct StagedCredentials {
+#[doc(hidden)]
+pub struct StagedCredentials {
     #[cfg(unix)]
     files: StagedFiles,
 }
 
 impl StagedCredentials {
-    pub(crate) fn credentials(&self) -> Option<&[u8]> {
+    #[doc(hidden)]
+    pub fn credentials(&self) -> Option<&[u8]> {
         #[cfg(unix)]
         return self.files.first().map(|(_, bytes)| bytes.as_slice());
         #[cfg(not(unix))]
@@ -66,7 +68,8 @@ fn existing_credentials_error() -> AccountError {
     }
 }
 
-pub(crate) fn cleanup_written_files(written: &[PathBuf]) {
+#[doc(hidden)]
+pub fn cleanup_written_files(written: &[PathBuf]) {
     for path in written {
         if let Err(error) = fs::remove_file(path)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -406,7 +409,8 @@ pub(crate) fn read_account_file(
 }
 
 #[cfg(unix)]
-pub(crate) fn stage_detected_credentials(
+#[doc(hidden)]
+pub fn stage_detected_credentials(
     state_dir: &Path,
     provider: &str,
     source_home: &Path,
@@ -424,7 +428,8 @@ pub(crate) fn stage_detected_credentials(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn stage_detected_credentials(
+#[doc(hidden)]
+pub fn stage_detected_credentials(
     _: &Path,
     _: &str,
     _: &Path,
@@ -465,7 +470,8 @@ fn unlink_temp_logged(dir_fd: &rustix::fd::OwnedFd, dest: &Path, tmp: &str) {
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
-pub(crate) fn write_staged_credentials(
+#[doc(hidden)]
+pub fn write_staged_credentials(
     state_dir: &Path,
     dest_isolated_home: &Path,
     expected_uid: u32,
@@ -544,7 +550,8 @@ pub(crate) fn write_staged_credentials(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn write_staged_credentials(
+#[doc(hidden)]
+pub fn write_staged_credentials(
     _: &Path,
     dest: &Path,
     _: u32,

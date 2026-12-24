@@ -13,12 +13,14 @@ use super::{AccountError, AccountPool, Binding, HomePin, NewAccount};
 #[cfg(unix)]
 use crate::routing::cliproxy::{AuthFile, CliProxyError, ProxyReader};
 
-pub(crate) const PROXY: &str = "https://proxy.test";
+#[doc(hidden)]
+pub const PROXY: &str = "https://proxy.test";
 
 /// Shows each listed auth_index with its disabled flag, at every base.
 #[cfg(unix)]
 #[derive(Default)]
-pub(crate) struct Shown(pub Mutex<HashMap<String, bool>>);
+#[doc(hidden)]
+pub struct Shown(pub Mutex<HashMap<String, bool>>);
 
 #[cfg(unix)]
 impl ProxyReader for Shown {
@@ -47,10 +49,12 @@ impl ProxyReader for Shown {
     }
 }
 
-pub(crate) struct Dir(pub PathBuf);
+#[doc(hidden)]
+pub struct Dir(pub PathBuf);
 
 impl Dir {
-    pub(crate) fn new() -> Self {
+    #[doc(hidden)]
+    pub fn new() -> Self {
         let id = uuid::Uuid::now_v7().simple().to_string();
         let root = std::env::temp_dir().join(format!("akort-accounts-{id}"));
         for path in ["state", "home/.claude", "home/.codex"] {
@@ -60,11 +64,13 @@ impl Dir {
     }
 
     #[cfg(unix)]
-    pub(crate) fn pool(&self, reader: Arc<dyn ProxyReader>) -> AccountPool {
+    #[doc(hidden)]
+    pub fn pool(&self, reader: Arc<dyn ProxyReader>) -> AccountPool {
         AccountPool::new(&self.0.join("state"), Some(&self.0.join("home")), reader).unwrap()
     }
 
-    pub(crate) fn db(&self) -> Connection {
+    #[doc(hidden)]
+    pub fn db(&self) -> Connection {
         let mut conn = Connection::open(self.0.join("state").join("accounts-test.sqlite")).unwrap();
         crate::storage::migrate_through(&mut conn, i64::MAX).unwrap();
         conn
@@ -78,7 +84,8 @@ impl Drop for Dir {
 }
 
 #[cfg(unix)]
-pub(crate) fn local(pool: &AccountPool, id: &str) -> NewAccount {
+#[doc(hidden)]
+pub fn local(pool: &AccountPool, id: &str) -> NewAccount {
     NewAccount {
         account_id: id.into(),
         provider: "claude".into(),
@@ -92,7 +99,8 @@ pub(crate) fn local(pool: &AccountPool, id: &str) -> NewAccount {
 
 /// Inserts `account` enabled or not, without the checks of a registration.
 #[cfg(unix)]
-pub(crate) fn insert(
+#[doc(hidden)]
+pub fn insert(
     sql: &Connection,
     account: &NewAccount,
     binding: &Binding,

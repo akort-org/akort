@@ -274,6 +274,7 @@ dependencies = [
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
+ "akort-daemon-routing",
  "akort-mesh",
  "akort-proto",
  "akort-shim",
@@ -433,6 +434,34 @@ version = "0.1.0"
 [[package]]
 name = "akort-daemon-routing"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-proto",
+ "bytes",
+ "chrono",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "parking_lot",
+ "prost",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "winapi-util",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-daemon-runtime"

@@ -38,21 +38,19 @@ const LOGIN_XDG_DIRS: [(&str, &str); 4] = [
 pub(super) type ParentEnv<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// Everything a login CLI finds in its environment.
-pub(crate) type LoginEnv = Vec<(&'static str, OsString)>;
+#[doc(hidden)]
+pub type LoginEnv = Vec<(&'static str, OsString)>;
 
-pub(crate) fn make_login_dirs(home: &Path) -> std::io::Result<()> {
+#[doc(hidden)]
+pub fn make_login_dirs(home: &Path) -> std::io::Result<()> {
     LOGIN_XDG_DIRS
         .iter()
         .try_for_each(|(_, dir)| std::fs::create_dir_all(home.join(dir)))
 }
 
 /// Blocking: on Linux it also writes the browser launcher under `state_dir`, which must be canonical.
-pub(crate) fn login_env(
-    parent: ParentEnv<'_>,
-    provider: &str,
-    home: &Path,
-    state_dir: &Path,
-) -> LoginEnv {
+#[doc(hidden)]
+pub fn login_env(parent: ParentEnv<'_>, provider: &str, home: &Path, state_dir: &Path) -> LoginEnv {
     let mut env: LoginEnv = LOGIN_ENV_ALLOWLIST
         .iter()
         .chain(LOGIN_DISPLAY_ENV)
@@ -68,7 +66,8 @@ pub(crate) fn login_env(
     env
 }
 
-pub(crate) async fn spawn_login(
+#[doc(hidden)]
+pub async fn spawn_login(
     command: &LocalLoginCommand,
     env: LoginEnv,
     home: &Path,
