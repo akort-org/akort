@@ -2,8 +2,9 @@
 
 //! Codex and OpenCode worker hosts run through `spawn_contained`: fail closed without bwrap, and isolated from daemon secrets under real bwrap.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -99,16 +100,7 @@ fn canonical(path: PathBuf) -> PathBuf {
 
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(&path)
-            .expect("create fake host");
-        file.write_all(body.as_bytes()).expect("write fake host");
-    }
+    common::write_program(&path, body);
     path
 }
 

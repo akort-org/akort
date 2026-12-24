@@ -867,11 +867,7 @@ exit 0
             std::fs::create_dir_all(dir).unwrap();
         }
         let binary = bin.join("claude");
-        std::fs::write(&binary, FAKE_QUOTA_CLAUDE).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        super::common::write_program(&binary, FAKE_QUOTA_CLAUDE);
 
         let daemon = AkortDaemon::open(
             DaemonConfig::new(&state)
@@ -1214,7 +1210,6 @@ async fn p1_5_cliproxy_quota_telemetry_and_0ms_all_in_cooldown_failover() {
 #[cfg(target_os = "linux")]
 mod local_login {
     use std::collections::{BTreeMap, HashMap};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -1246,11 +1241,6 @@ mod local_login {
         "_",
     ];
     const FORBIDDEN_VARS: [&str; 3] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK"];
-
-    fn write_script(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
 
     fn configure(state: &Path, binary: &Path, args: &[&str], timeout: Duration) {
         let command = LocalLoginCommand {
@@ -1364,9 +1354,9 @@ mod local_login {
         let daemon = common::open_plain(&dir, "env-local", clock());
 
         let login_cli = tools.path().join("fake-claude-login");
-        write_script(
+        common::write_program(
             &login_cli,
-            &format!(
+            format!(
                 r#"#!/bin/sh
 log="{logs}/$(basename "$HOME").log"
 {{
@@ -1433,9 +1423,9 @@ exit 0
         assert!(made.success());
         let pid_file = tools.path().join("sleep.pid");
         let hung_cli = tools.path().join("fake-claude-hung");
-        write_script(
+        common::write_program(
             &hung_cli,
-            &format!(
+            format!(
                 "#!/bin/sh\nexec 3>\"{fifo}\"\nsleep 60 &\necho $! > \"{pids}\"\nwait\n",
                 fifo = fifo.display(),
                 pids = pid_file.display()
@@ -1477,9 +1467,9 @@ exit 0
     fn counting_cli(tools: &Path) -> (PathBuf, PathBuf) {
         let launches = tools.join("launches");
         let cli = tools.join("fake-claude-counting");
-        write_script(
+        common::write_program(
             &cli,
-            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", launches.display()),
+            format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", launches.display()),
         );
         (cli, launches)
     }

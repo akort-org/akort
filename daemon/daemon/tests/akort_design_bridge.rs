@@ -8,7 +8,7 @@ mod common;
 mod multirepo;
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use tokio_stream::StreamExt;
 use tonic::Code;
 
-use crate::common::{TestDir, clock, local, owner_request, shutdown};
+use crate::common::{TestDir, clock, local, owner_request, shutdown, write_program};
 
 const DEFAULT_META_XML: &str = r#"<document name="Hero Doc"><page id="p1" name="Page 1"><frame id="hero" name="Hero" x="0" y="0" width="640" height="480"><rect id="bg" name="Background" x="12" y="16" width="616" height="448"/><text id="title" name="Hello World" x="24" y="32" width="200" height="24"/></frame></page></document>"#;
 
@@ -39,8 +39,7 @@ fn sample_png_bytes() -> Vec<u8> {
 
 fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("write script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    write_program(&path, body);
     path
 }
 

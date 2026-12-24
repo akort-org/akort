@@ -138,6 +138,23 @@ fn act_sh(act: Act) -> String {
     }
 }
 
+/// Writes an executable through a shell: a file this process holds open for writing leaks into a concurrent fork and fails with `ETXTBSY`.
+fn write_program(path: &Path, body: impl AsRef<[u8]>) {
+    use std::io::Write as _;
+    let mut shell = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"cat >"$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the shell that writes a program");
+    let mut stdin = shell.stdin.take().expect("shell stdin");
+    let written = stdin.write_all(body.as_ref());
+    drop(stdin);
+    let status = shell.wait().expect("wait for the shell");
+    assert!(status.success(), "write {path:?}: {status}");
+    written.expect("pipe the program");
+}
+
 /// A stand-in `claude` that really edits and runs in its cwd and prints stream-json like the CLI.
 fn fake_claude(dir: &Path, name: &str, acts: &[Act]) -> PathBuf {
     let mut script = format!("{PRELUDE}MODEL={MODEL}\n");
@@ -154,11 +171,7 @@ fn fake_claude(dir: &Path, name: &str, acts: &[Act]) -> PathBuf {
         })
     ));
     let path = dir.join(format!("{name}.sh"));
-    std::fs::write(&path, script).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_program(&path, script);
     path
 }
 
@@ -561,18 +574,13 @@ fn provider_credentials_reach_claude_without_entering_any_argv() {
     let dir = temp_dir("rf-cred");
     let log = dir.join("bwrap.argv");
     let bwrap = dir.join("bwrap");
-    std::fs::write(
+    write_program(
         &bwrap,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" >> '{}'\nexec {DEFAULT_BWRAP_BINARY} \"$@\"\n",
             log.display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let policy = ContainmentPolicy::new().with_bwrap_binary(&bwrap);
     let jail = Jail::with_probe(policy.clone(), probe_containment_available(&policy));
     let mut acts = vec![Act::CheckKey(SECRET)];
@@ -759,18 +767,13 @@ fn anthropic_auth_token_and_base_url_work_contained_without_leaking_secrets() {
     let dir = temp_dir("rf-cliproxy");
     let log = dir.join("bwrap.argv");
     let bwrap = dir.join("bwrap");
-    std::fs::write(
+    write_program(
         &bwrap,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" >> '{}'\nexec {DEFAULT_BWRAP_BINARY} \"$@\"\n",
             log.display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let policy = ContainmentPolicy::new().with_bwrap_binary(&bwrap);
     let jail = Jail::with_probe(policy.clone(), probe_containment_available(&policy));
     let mut acts = vec![
@@ -1185,7 +1188,6 @@ fn shell_wrapper_and_symlink_targeting_external_package_run_contained() {
     else {
         return;
     };
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = temp_dir("rf-wrapper-e2e");
     let pkg_dir = dir.join("opt/claude-code");
@@ -1205,26 +1207,22 @@ fn shell_wrapper_and_symlink_targeting_external_package_run_contained() {
     let body = std::fs::read_to_string(&base_script).unwrap();
     let (_, rest) = body.split_once('\n').unwrap();
     let target = pkg_bin.join("claude");
-    std::fs::write(
+    write_program(
         &target,
         format!(
             "#!/bin/sh\n[ \"$(cat '{}')\" = 'asset-ok' ] || exit 91\n{rest}",
             sibling_asset.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let wrapper = wrapper_dir.join("claude");
-    std::fs::write(
+    write_program(
         &wrapper,
         format!(
             "#!/bin/sh\nexport DISABLE_UPDATES=1\nexec '{}' \"$@\"\n",
             target.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let wrapper_runner = ClaudeRedFirst::new(&wrapper)
         .offline()

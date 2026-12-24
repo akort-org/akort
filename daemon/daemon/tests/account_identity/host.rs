@@ -279,8 +279,7 @@ impl Host {
         let cli = self.tools.path().join(uuid::Uuid::now_v7().to_string());
         let launches = self.tools.path().join("launches");
         let body = format!("#!/bin/sh\necho x >> '{}'\n{script}\n", launches.display());
-        std::fs::write(&cli, body).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_program(&cli, body);
         self.configure(cli, timeout);
     }
 

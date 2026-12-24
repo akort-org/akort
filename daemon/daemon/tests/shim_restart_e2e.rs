@@ -2,6 +2,8 @@
 
 //! Real-process mid-turn SIGKILL restart E2E proof for `akortd` + `akort-shim` + `akort-mcp-bridge`.
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -561,14 +563,10 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
         let _shim_cleanup = ShimCleanupGuard(state_dir.clone());
 
         let fake_claude_path = worktree.join("fake-claude.sh");
-        std::fs::write(&fake_claude_path, FAKE_CLAUDE).expect("write fake-claude.sh");
-        std::fs::set_permissions(&fake_claude_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake-claude.sh");
+        common::write_program(&fake_claude_path, FAKE_CLAUDE);
 
         let wrapper_path = worktree.join("fake-claude-wrapper.sh");
-        std::fs::write(&wrapper_path, WRAPPER_SCRIPT).expect("write wrapper");
-        std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod wrapper");
+        common::write_program(&wrapper_path, WRAPPER_SCRIPT);
 
         let outer_gate = worktree.join("outer.gate");
         let inner_gate = worktree.join("inner.gate");

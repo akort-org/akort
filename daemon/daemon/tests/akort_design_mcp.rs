@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(unix)]
 
+mod common;
 #[path = "akort_design_mcp/multirepo.rs"]
 mod multirepo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,8 +66,7 @@ fn open_seeded(state_dir: &Path) -> Arc<AkortDaemon> {
 }
 
 fn write_exec(path: &Path, script: &str) -> PathBuf {
-    std::fs::write(path, script).expect("write script");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    common::write_program(path, script);
     std::fs::canonicalize(path).expect("canonical exec")
 }
 

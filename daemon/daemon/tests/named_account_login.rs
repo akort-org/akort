@@ -15,7 +15,7 @@ use akort_daemon::routing::accounts::{
 };
 use akort_daemon::{AkortDaemon, v1};
 use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path};
-use common::{TestDir, assert_accepted, assert_rejected, clock, open_plain, owner};
+use common::{TestDir, assert_accepted, assert_rejected, clock, open_plain, owner, write_program};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -45,8 +45,7 @@ impl Host {
         let cli = self.tools.path().join(uuid::Uuid::now_v7().to_string());
         let launches = self.launches_file();
         let body = format!("#!/bin/sh\necho x >> '{}'\n{script}\n", launches.display());
-        std::fs::write(&cli, body).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&cli, body);
         let command = LocalLoginCommand {
             binary: cli,
             args: Vec::new(),

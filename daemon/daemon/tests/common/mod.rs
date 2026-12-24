@@ -34,6 +34,23 @@ impl Drop for TestDir {
     }
 }
 
+/// Writes an executable through a shell: a file this process holds open for writing leaks into a concurrent fork and fails with `ETXTBSY`.
+pub fn write_program(path: &Path, body: impl AsRef<[u8]>) {
+    use std::io::Write as _;
+    let mut shell = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"cat >"$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the shell that writes a program");
+    let mut stdin = shell.stdin.take().expect("shell stdin");
+    let written = stdin.write_all(body.as_ref());
+    drop(stdin);
+    let status = shell.wait().expect("wait for the shell");
+    assert!(status.success(), "write {path:?}: {status}");
+    written.expect("pipe the program");
+}
+
 pub fn clock() -> Arc<ManualClock> {
     Arc::new(ManualClock::new(at(10, 50)))
 }

@@ -2,9 +2,10 @@
 
 //! A stopping akortd keeps its state directory locked until git is done moving a lane's worktree.
 
+mod common;
+
 use std::fs::{self, File};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -62,8 +63,7 @@ fn holding_git(dir: &Path) -> PathBuf {
         real = real.display(),
     );
     let wrapper = bin.join("git");
-    fs::write(&wrapper, script).expect("wrapper");
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+    common::write_program(&wrapper, script);
     bin
 }
 

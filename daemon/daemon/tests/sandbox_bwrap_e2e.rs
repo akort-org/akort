@@ -2,6 +2,8 @@
 
 //! Real-bwrap proofs for the D5 sandbox: sealed token fd, ready handshake, egress forwarder, pgid teardown.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -358,7 +360,6 @@ async fn claude_launch_runs_the_egress_forwarder_and_exports_the_proxy() {
         ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
     };
     use akort_daemon::process::ProcfsHost;
-    use std::os::unix::fs::PermissionsExt;
 
     let Some(policy) = bwrap_policy() else { return };
     let bridge = bridge_binary();
@@ -369,12 +370,10 @@ async fn claude_launch_runs_the_egress_forwarder_and_exports_the_proxy() {
     let bin = fx.worktree.parent().expect("root").join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
     let claude = bin.join("claude");
-    std::fs::write(
+    common::write_program(
         &claude,
         "#!/bin/sh\necho \"proxy=${HTTPS_PROXY:-unset}\" > \"$FAKE_CLAUDE_LOG\"\ncat >/dev/null\n",
-    )
-    .expect("fake claude");
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     let log = fx.worktree.join("claude.log");
     let adapter = ClaudeCli::new(
         Arc::new(ProcfsHost),

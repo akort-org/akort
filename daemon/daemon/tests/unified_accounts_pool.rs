@@ -3413,8 +3413,7 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
         std::fs::create_dir_all(dir).unwrap();
     }
     let binary = bin.join("claude");
-    std::fs::write(&binary, FAKE_FAILOVER_CLAUDE).unwrap();
-    set_mode(&binary, 0o755);
+    common::write_program(&binary, FAKE_FAILOVER_CLAUDE);
     let log_path = root.0.join("claude.log");
 
     let reader: Arc<dyn ProxyReader> = Arc::new(StubProxy::default());

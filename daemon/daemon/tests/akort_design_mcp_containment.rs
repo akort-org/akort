@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,8 +41,7 @@ fn write_exec(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create parent");
     }
-    std::fs::write(path, body).expect("write script");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    common::write_program(path, body);
     std::fs::canonicalize(path).expect("canonicalize")
 }
 
