@@ -24,6 +24,7 @@ akort-proto.workspace = true
 akort-ui-design.workspace = true
 akort-ui-kit.workspace = true
 akort-ui-session.workspace = true
+akort-ui-settings.workspace = true
 chrono.workspace = true
 gpui.workspace = true
 icu_normalizer.workspace = true

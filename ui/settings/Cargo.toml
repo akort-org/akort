@@ -9,3 +9,21 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+akort-client.workspace = true
+akort-proto.workspace = true
+akort-ui-kit.workspace = true
+akort-ui-session.workspace = true
+chrono.workspace = true
+gpui.workspace = true
+icu_normalizer.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+akort-client = { workspace = true, features = ["test-support"] }
+akort-ui-kit = { workspace = true, features = ["test-support"] }
+akort-ui-session = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
