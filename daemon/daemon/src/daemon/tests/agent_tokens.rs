@@ -1,5 +1,5 @@
 use super::*;
-use crate::harness::session_store::test_support::put_session;
+use crate::daemon::test_support::put_session;
 
 #[tokio::test]
 async fn session_token_persists_0600_and_removes_loopback_owner_bypass() {

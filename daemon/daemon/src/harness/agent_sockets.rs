@@ -487,10 +487,10 @@ mod tests {
     use crate::containment::egress::EgressPolicy;
     #[cfg(target_os = "linux")]
     use crate::containment::{ContainmentPolicy, ENV_AGENT_TOKEN};
+    #[cfg(unix)]
+    use crate::daemon::test_support::{self as ts, TempDir};
     #[cfg(target_os = "linux")]
     use crate::harness::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
-    #[cfg(unix)]
-    use crate::harness::session_store::test_support::{self as ts, TempDir};
     use crate::mcp::{ExternalMcpPool, McpTokenAuthority};
 
     #[cfg(target_os = "linux")]
@@ -787,7 +787,7 @@ mod tests {
         std::fs::create_dir_all(&dir.0).unwrap();
         let daemon = crate::daemon::AkortDaemon::open(
             crate::daemon::DaemonConfig::new(dir.0.join("state"))
-                .with_clock(crate::harness::session_store::test_support::clock()),
+                .with_clock(crate::daemon::test_support::clock()),
         )
         .unwrap();
         let state_dir = daemon.state_dir().to_path_buf();
@@ -1009,7 +1009,7 @@ mod tests {
         let dir = crate::harness::session_store::test_support::TempDir::new("agent-pipes");
         let daemon = crate::daemon::AkortDaemon::open(
             crate::daemon::DaemonConfig::new(dir.0.join("state"))
-                .with_clock(crate::harness::session_store::test_support::clock()),
+                .with_clock(crate::daemon::test_support::clock()),
         )
         .expect("open daemon");
         let state_dir = daemon.state_dir().to_path_buf();
@@ -1069,7 +1069,7 @@ mod tests {
         let dir = crate::harness::session_store::test_support::TempDir::new("agent-sockets");
         let daemon = crate::daemon::AkortDaemon::open(
             crate::daemon::DaemonConfig::new(dir.0.join("state"))
-                .with_clock(crate::harness::session_store::test_support::clock()),
+                .with_clock(crate::daemon::test_support::clock()),
         )
         .expect("open daemon");
         let state_dir = daemon.state_dir().to_path_buf();

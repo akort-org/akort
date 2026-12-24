@@ -2018,13 +2018,13 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::daemon::test_support::{self as ts, TempDir};
     use crate::harness::memory::FakeSampler;
     use crate::harness::pool::SessionBinding;
     use crate::harness::pool::{
         FakeAdapter, FakeCall, LaunchSpec, Prepared, ReattachRefused, Reattached, RuntimeClass,
         TerminateOutcome, TurnAccepted, TurnObserver, TurnOutcome,
     };
-    use crate::harness::session_store::test_support::{self as ts, TempDir};
     use crate::harness::settle::SettlementBridge;
     use crate::harness::transcript::Output;
     use crate::harness::workspace::{LaunchSpecSource, WorkspaceError};

@@ -1,0 +1,479 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use akort_proto::v1::{self, scheduled_task_trigger::Kind};
+use chrono::{DateTime, TimeZone as _, Utc};
+use tokio::sync::watch;
+
+use crate::clock::ManualClock;
+use crate::daemon::{AkortDaemon, DaemonConfig};
+use crate::scheduled_tasks::test_support::create_mission_in_tx;
+use crate::scheduled_tasks::*;
+use crate::storage::Accepted;
+
+struct TestEnv {
+    dir: std::path::PathBuf,
+    clock: Arc<ManualClock>,
+    daemon: Arc<AkortDaemon>,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl TestEnv {
+    async fn new(name: &str, t0: DateTime<Utc>, routable: bool) -> Self {
+        let dir = std::env::temp_dir().join(format!("akort-sched-{name}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock = Arc::new(ManualClock::new(t0));
+        let cfg = DaemonConfig::new(dir.clone())
+            .with_environment("env-sched", "Sched Test")
+            .with_clock(clock.clone());
+        let daemon = AkortDaemon::open(cfg).unwrap();
+        daemon
+            .host(move |tx| {
+                tx.put(v1::Project {
+                    r#ref: Some(tx.make_ref("projects", "proj-1", 1)),
+                    name: "Project proj-1".to_owned(),
+                    ..Default::default()
+                });
+                if routable {
+                    let mut h = crate::harness::new_harness(
+                        tx,
+                        "claude",
+                        "Claude",
+                        "claude",
+                        v1::HarnessConnection::Connected,
+                    );
+                    h.handshake_verified = true;
+                    h.permission_reviewed = true;
+                    h.account_count = 1;
+                    tx.put(h);
+                    let _ = crate::harness::install_models(
+                        tx,
+                        "claude",
+                        "env-sched",
+                        &[crate::harness::DiscoveredModel {
+                            model_key: "claude-opus".to_owned(),
+                            label: "Claude Opus".to_owned(),
+                        }],
+                    );
+                    crate::harness::project_capabilities(tx, "claude");
+                    tx.put(v1::Pool {
+                        r#ref: Some(tx.make_ref("pools", "claude-pool", 1)),
+                        pool_key: "claude-pool".to_owned(),
+                        harness_key: "claude".to_owned(),
+                        label: "Claude".to_owned(),
+                        account_count: 1,
+                    });
+                    tx.put(v1::Account {
+                        r#ref: Some(tx.make_ref("accounts", "claude-acct-1", 1)),
+                        harness_key: "claude".to_owned(),
+                        label: "Claude Acct 1".to_owned(),
+                        health: Some(v1::AccountHealth::Healthy as i32),
+                        status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                        ..Default::default()
+                    });
+                    tx.internal().accounts.insert(
+                        "claude-acct-1".to_owned(),
+                        crate::state::AccountMeta {
+                            pool_key: "claude-pool".to_owned(),
+                            aimd_window: 2,
+                            aimd_capacity: 2,
+                            ..Default::default()
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        Self { dir, clock, daemon }
+    }
+
+    async fn seed_mission(&self, archived: bool) -> (String, String) {
+        self.daemon
+            .host(move |tx| Ok(create_mission_in_tx(tx, "proj-1", "Bound", archived)))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn interval(every_ms: u64) -> v1::ScheduledTaskTrigger {
+    v1::ScheduledTaskTrigger {
+        kind: Some(Kind::Interval(v1::IntervalTrigger { every_ms })),
+    }
+}
+
+fn once(run_at_ms: i64) -> v1::ScheduledTaskTrigger {
+    v1::ScheduledTaskTrigger {
+        kind: Some(Kind::Once(v1::OnceTrigger { run_at_ms })),
+    }
+}
+
+fn create_req(
+    title: &str,
+    prompt: &str,
+    trigger: v1::ScheduledTaskTrigger,
+) -> v1::UpsertScheduledTaskRequest {
+    v1::UpsertScheduledTaskRequest {
+        project_id: Some("proj-1".to_owned()),
+        title: Some(title.to_owned()),
+        prompt: Some(prompt.to_owned()),
+        trigger: Some(trigger),
+        enabled: Some(true),
+        ..Default::default()
+    }
+}
+
+async fn upsert(daemon: &AkortDaemon, req: v1::UpsertScheduledTaskRequest) -> Accepted {
+    daemon
+        .host(move |tx| decide_upsert(tx, &req))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+const SUCCEEDED: Option<i32> = Some(v1::ScheduledTaskRunStatus::Succeeded as i32);
+
+const FAILED: Option<i32> = Some(v1::ScheduledTaskRunStatus::Failed as i32);
+
+fn base_time() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap()
+}
+
+async fn upsert_id(daemon: &AkortDaemon, req: v1::UpsertScheduledTaskRequest) -> String {
+    upsert(daemon, req).await.result.unwrap().id
+}
+
+fn get_task(daemon: &AkortDaemon, id: &str) -> v1::ScheduledTask {
+    daemon.read(|s| s.get::<v1::ScheduledTask>(id).cloned().unwrap())
+}
+
+#[tokio::test]
+async fn crud_upsert_partial_update_list_delete_and_sql_sync() {
+    let t0 = base_time();
+    let env = TestEnv::new("crud", t0, true).await;
+    let (daemon, clock) = (&env.daemon, &env.clock);
+    let mut req = create_req("  Nightly Check  ", "Run tests", interval(60_000));
+    req.meta = Some(v1::CommandMeta {
+        client_request_id: "req-create-1".to_owned(),
+        ..Default::default()
+    });
+    req.max_iterations = Some(3);
+    let created = upsert(daemon, req).await;
+    let task_id = created.result.expect("ref").id;
+    assert_eq!(created.revision, 1);
+
+    let id_sql = task_id.clone();
+    let row: (String, i64, Option<i64>, i64) = daemon
+        .query_ledger(move |c| {
+            Ok(c.query_row(
+                "SELECT title, enabled, next_run_at_ms, run_count FROM scheduled_tasks WHERE id = ?1",
+                [id_sql],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(row.0, "Nightly Check");
+    assert_eq!(
+        (row.1, row.2, row.3),
+        (1, Some(t0.timestamp_millis() + 60_000), 0)
+    );
+
+    clock.advance(chrono::Duration::seconds(10));
+    let upd = v1::UpsertScheduledTaskRequest {
+        scheduled_task_id: Some(task_id.clone()),
+        title: Some("Renamed Check".to_owned()),
+        clear_max_iterations: true,
+        ..Default::default()
+    };
+    assert_eq!(upsert(daemon, upd).await.revision, 2);
+
+    let list_req = v1::ListScheduledTasksRequest {
+        project_id: Some("proj-1".to_owned()),
+        enabled_only: Some(true),
+        ..Default::default()
+    };
+    let listed = daemon.read(|s| list_tasks(s, &list_req));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "Renamed Check");
+    assert_eq!(listed[0].max_iterations, None);
+    assert_eq!(
+        listed[0].next_run_at_ms,
+        Some(t0.timestamp_millis() + 60_000)
+    );
+
+    let del = v1::DeleteScheduledTaskRequest {
+        scheduled_task_id: task_id.clone(),
+        ..Default::default()
+    };
+    daemon
+        .host(move |tx| decide_delete(tx, &del))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(daemon.read(|s| s.get::<v1::ScheduledTask>(&task_id).is_none()));
+    let n: i64 = daemon
+        .query_ledger(
+            |c| Ok(c.query_row("SELECT COUNT(*) FROM scheduled_tasks", [], |r| r.get(0))?),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn run_due_fires_bound_fresh_once_max_iter_and_no_offline_storm() {
+    let t0 = base_time();
+    let env = TestEnv::new("fire", t0, true).await;
+    let (daemon, clock) = (&env.daemon, &env.clock);
+    let (bound_mid, bound_root) = env.seed_mission(false).await;
+
+    let mut req1 = create_req("Bound recurring", "Check status", interval(60_000));
+    req1.bound_mission_id = Some(bound_mid.clone());
+    req1.max_iterations = Some(2);
+    let id1 = upsert_id(daemon, req1).await;
+    let mut req2 = create_req(
+        "One-shot fresh",
+        "Run once",
+        once(t0.timestamp_millis() + 120_000),
+    );
+    req2.fresh_session = Some(true);
+    let id2 = upsert_id(daemon, req2).await;
+
+    assert_eq!(
+        earliest_next_run_ms(daemon),
+        Some(t0.timestamp_millis() + 60_000)
+    );
+    assert_eq!(run_due(daemon, t0).await, 0);
+
+    let t_off = t0 + chrono::Duration::minutes(10);
+    clock.set(t_off);
+    assert_eq!(run_due(daemon, t_off).await, 2);
+
+    let task1 = get_task(daemon, &id1);
+    assert_eq!((task1.run_count, task1.enabled), (1, true));
+    assert_eq!(
+        task1.next_run_at_ms,
+        Some(t_off.timestamp_millis() + 60_000)
+    );
+    assert_eq!(
+        task1.last_run_mission_id.as_deref(),
+        Some(bound_mid.as_str())
+    );
+    assert_eq!(task1.last_run_status, SUCCEEDED);
+    assert_eq!(
+        daemon.read(|s| s
+            .internal
+            .agents
+            .get(&bound_root)
+            .map_or(0, |m| m.system_inbox.len())),
+        1
+    );
+
+    let task2 = get_task(daemon, &id2);
+    assert_eq!(
+        (task2.run_count, task2.enabled, task2.next_run_at_ms),
+        (1, false, None)
+    );
+    let fresh_mid = task2.last_run_mission_id.expect("created fresh mission");
+    assert_ne!(fresh_mid, bound_mid);
+    assert!(daemon.read(|s| s.get::<v1::Mission>(&fresh_mid).is_some()));
+    assert_eq!(run_due(daemon, t_off).await, 0);
+
+    let t_final = t_off + chrono::Duration::minutes(1);
+    clock.set(t_final);
+    assert_eq!(run_due(daemon, t_final).await, 1);
+    let t1_final = get_task(daemon, &id1);
+    assert_eq!(
+        (
+            t1_final.run_count,
+            t1_final.enabled,
+            t1_final.next_run_at_ms
+        ),
+        (2, false, None)
+    );
+    assert_eq!(earliest_next_run_ms(daemon), None);
+}
+
+#[tokio::test]
+async fn run_now_keeps_future_schedule_and_failure_clears_last_run_mission_id() {
+    let t0 = base_time();
+    let env = TestEnv::new("run-now-and-fail", t0, true).await;
+    let (daemon, clock) = (&env.daemon, &env.clock);
+    let id = upsert_id(daemon, create_req("Hourly", "Ping", interval(3_600_000))).await;
+
+    let run_req = v1::RunScheduledTaskNowRequest {
+        scheduled_task_id: id.clone(),
+        ..Default::default()
+    };
+    daemon
+        .host(move |tx| decide_run_now(tx, &run_req))
+        .await
+        .unwrap()
+        .unwrap();
+    let after_now = get_task(daemon, &id);
+    assert_eq!(after_now.run_count, 1);
+    assert_eq!(
+        after_now.next_run_at_ms,
+        Some(t0.timestamp_millis() + 3_600_000)
+    );
+    assert_eq!(after_now.last_run_status, SUCCEEDED);
+    assert!(after_now.last_run_mission_id.is_some());
+
+    // Remove project so dispatch fails; schedule advances, records Failed, and clears stale mission id.
+    daemon
+        .host(|tx| {
+            let _ = tx.remove::<v1::Project>("proj-1");
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let t1 = t0 + chrono::Duration::hours(1);
+    clock.set(t1);
+    assert_eq!(run_due(daemon, t1).await, 1);
+    let after_fail = get_task(daemon, &id);
+    assert_eq!(after_fail.run_count, 2);
+    assert_eq!(
+        after_fail.next_run_at_ms,
+        Some(t1.timestamp_millis() + 3_600_000)
+    );
+    assert_eq!(after_fail.last_run_status, FAILED);
+    assert_eq!(after_fail.last_run_mission_id, None);
+    assert!(
+        after_fail
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("project"))
+    );
+}
+
+#[tokio::test]
+async fn unroutable_project_fails_cleanly_without_orphan_mission_or_wake() {
+    let t0 = base_time();
+    let env = TestEnv::new("unroutable", t0, false).await;
+    let (daemon, clock) = (&env.daemon, &env.clock);
+    let id = upsert_id(daemon, create_req("No route", "Ping", interval(60_000))).await;
+
+    let t1 = t0 + chrono::Duration::minutes(1);
+    clock.set(t1);
+    assert_eq!(run_due(daemon, t1).await, 1);
+
+    let task = get_task(daemon, &id);
+    assert_eq!(task.run_count, 1);
+    assert_eq!(task.last_run_status, FAILED);
+    assert_eq!(task.last_run_mission_id, None);
+    assert_eq!(task.next_run_at_ms, Some(t1.timestamp_millis() + 60_000));
+    assert!(
+        task.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("route"))
+    );
+    assert_eq!(daemon.read(|s| s.rows::<v1::Mission>().len()), 0);
+    assert_eq!(daemon.read(|s| s.rows::<v1::Agent>().len()), 0);
+}
+
+#[tokio::test]
+async fn draining_run_due_claims_zero_tasks_and_loop_wakes_when_drain_clears() {
+    let t0 = base_time();
+    let env = TestEnv::new("loop-drain", t0, true).await;
+    let (daemon, clock) = (&env.daemon, &env.clock);
+    let id = upsert_id(
+        daemon,
+        create_req("One-shot", "Hello", once(t0.timestamp_millis() + 60_000)),
+    )
+    .await;
+
+    // Draining blocks direct run_due calls and leaves the due one-shot untouched.
+    daemon.set_draining_for_update(true);
+    let due = t0 + chrono::Duration::minutes(2);
+    clock.set(due);
+    assert_eq!(run_due(daemon, due).await, 0);
+    let untouched = get_task(daemon, &id);
+    assert_eq!(untouched.run_count, 0);
+    assert!(untouched.enabled);
+
+    // Loop uses daemon.schedule_notify(); clearing drain wakes it without any polling interval.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(run_scheduled_tasks_loop(
+        daemon.clone(),
+        daemon.schedule_notify(),
+        stop_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(get_task(daemon, &id).run_count, 0);
+
+    daemon.set_draining_for_update(false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while get_task(daemon, &id).run_count == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "loop did not wake promptly after drain cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("loop exited promptly")
+        .expect("loop joined cleanly");
+}
+
+#[tokio::test]
+async fn stop_rx_inside_writer_blocks_task_claim_without_firing() {
+    let t0 = base_time();
+    let env = TestEnv::new("stop-rx-writer", t0, true).await;
+    let (daemon, clock) = (&env.daemon, &env.clock);
+    let fire_at = t0.timestamp_millis() + 60_000;
+    let id1 = upsert_id(daemon, create_req("Once 1", "p1", once(fire_at))).await;
+    let id2 = upsert_id(daemon, create_req("Once 2", "p2", once(fire_at))).await;
+    let due = t0 + chrono::Duration::minutes(2);
+    clock.set(due);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker_daemon = daemon.clone();
+    let blocker = tokio::spawn(async move {
+        blocker_daemon
+            .store
+            .run(move |_writer| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok::<(), crate::error::DaemonError>(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("writer entered")
+        .expect("entered ok");
+
+    let run_daemon = daemon.clone();
+    let run_rx = stop_rx.clone();
+    let runner = tokio::spawn(async move { run_due_with_stop(&run_daemon, due, &run_rx).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    stop_tx.send(true).unwrap();
+    release_tx.send(()).unwrap();
+
+    blocker.await.unwrap();
+    let fired = tokio::time::timeout(Duration::from_secs(2), runner)
+        .await
+        .expect("run_due_with_stop finished")
+        .expect("runner ok");
+    assert_eq!(fired, 0);
+    for id in [&id1, &id2] {
+        let task = get_task(daemon, id);
+        assert_eq!(task.run_count, 0);
+        assert!(task.enabled);
+    }
+}

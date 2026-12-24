@@ -83,3 +83,8 @@ pub async fn write<R: Send + 'static>(
             .unwrap_or_else(|| StoreError::Writer(format!("{rejection:?}")))),
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;

@@ -3211,9 +3211,9 @@ mod tests {
     use akort_proto::v1::AgentState;
 
     use super::*;
+    use crate::daemon::test_support::*;
     use crate::harness::memory::FakeSampler;
     use crate::harness::pool::{FakeAdapter, FakeCall, Reattached, SessionBinding};
-    use crate::harness::session_store::test_support::*;
     use crate::harness::workspace::WorkspaceError;
     use crate::state::DaemonState;
 

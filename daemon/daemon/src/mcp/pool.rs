@@ -3766,8 +3766,8 @@ mod tests {
 
     impl ClaimRig {
         async fn open(label: &str) -> Self {
+            use crate::daemon::test_support::{TempDir, clock, key};
             use crate::fixture::ids;
-            use crate::harness::session_store::test_support::{TempDir, clock, key};
 
             let dir = TempDir::new(label);
             let daemon = crate::daemon::AkortDaemon::open(
@@ -3934,7 +3934,7 @@ mod tests {
         }
 
         async fn seed(&self, state: crate::harness::session_store::HandleState) {
-            use crate::harness::session_store::test_support::{handle, seed};
+            use crate::daemon::test_support::{handle, seed};
             seed(&self.daemon, handle(&self.session, state)).await;
         }
 

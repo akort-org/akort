@@ -1,4 +1,6 @@
 pub mod schedule_calc;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 
 use std::time::Duration;
 

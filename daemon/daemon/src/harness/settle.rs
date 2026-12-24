@@ -2031,7 +2031,7 @@ mod tests {
 
     #[tokio::test]
     async fn reattached_attempt_seeds_transcript_cursor_past_existing_rows() {
-        use crate::harness::session_store::test_support::{self as ts, TempDir};
+        use crate::daemon::test_support::{self as ts, TempDir};
 
         let dir = TempDir::new("settle-reattach-cursor");
         let daemon = crate::daemon::AkortDaemon::open(
@@ -2131,7 +2131,7 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_flush_durably_forwards_to_inner_observers() {
-        use crate::harness::session_store::test_support::{self as ts, TempDir};
+        use crate::daemon::test_support::{self as ts, TempDir};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingObserver(Arc<AtomicUsize>);
@@ -2231,8 +2231,8 @@ mod tests {
     #[tokio::test]
     async fn flush_durably_returns_true_on_clean_drain_and_false_on_writer_stopped() {
         use crate::daemon::DaemonConfig;
+        use crate::daemon::test_support::{self as ts, TempDir};
         use crate::fixture::ids;
-        use crate::harness::session_store::test_support::{self as ts, TempDir};
 
         const AGENT: &str = ids::AGENT_MAP_VIEW;
         let dir = TempDir::new("settle-flush-writer-stopped");
@@ -2316,8 +2316,8 @@ mod tests {
     #[tokio::test]
     async fn flush_durably_returns_false_on_attempt_savepoint_fault() {
         use crate::daemon::DaemonConfig;
+        use crate::daemon::test_support::{self as ts, TempDir};
         use crate::fixture::ids;
-        use crate::harness::session_store::test_support::{self as ts, TempDir};
 
         const AGENT: &str = ids::AGENT_MAP_VIEW;
         let dir = TempDir::new("settle-flush-savepoint-fault");

@@ -1,0 +1,29 @@
+use akort_proto::v1;
+
+use super::RestartRotation;
+use crate::storage::{Decision, Tx};
+
+pub(crate) const ENVELOPE_ORIGIN: &str = super::ENVELOPE_ORIGIN;
+
+pub(crate) fn envelope<T: serde::de::DeserializeOwned>(payload: &[u8], field: &str) -> Option<T> {
+    super::envelope(payload, field)
+}
+
+pub(crate) fn restart_in_tx(
+    tx: &mut Tx,
+    agent_id: String,
+    policy: v1::ContextPolicy,
+    rotation: Option<RestartRotation>,
+    meta: Option<&v1::CommandMeta>,
+) -> Decision {
+    super::restart_in_tx(tx, agent_id, policy, rotation, meta)
+}
+
+pub(crate) fn try_pin_migrated_route(
+    tx: &mut Tx<'_>,
+    agent_id: &str,
+    preferred_provider: Option<&str>,
+    preferred_model: Option<&str>,
+) -> bool {
+    super::try_pin_migrated_route(tx, agent_id, preferred_provider, preferred_model)
+}

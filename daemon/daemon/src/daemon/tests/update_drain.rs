@@ -255,8 +255,8 @@ async fn a_command_admitted_before_the_drain_cannot_commit_after_it() {
 
 #[tokio::test]
 async fn an_update_resumes_only_sessions_it_found_live_and_drained() {
+    use crate::daemon::test_support::{handle, key, seed};
     use crate::harness::session_store::HandleState;
-    use crate::harness::session_store::test_support::{handle, key, seed};
     let dir = TempDir::new("resume-candidates");
     let daemon = open_seeded(&dir);
     let warm = key("agent-warm", "claude", "a");
@@ -315,7 +315,7 @@ async fn an_update_resumes_only_sessions_it_found_live_and_drained() {
 
 #[tokio::test]
 async fn the_drain_waits_for_running_turns_until_its_deadline() {
-    use crate::harness::session_store::test_support::seed_agent;
+    use crate::daemon::test_support::seed_agent;
     let dir = TempDir::new("drain-turns");
     let daemon = open_seeded(&dir);
     seed_agent(&daemon, "agent-busy", v1::AgentState::Running).await;

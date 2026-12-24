@@ -10,11 +10,16 @@ mod import;
 mod ipc;
 mod mcp_catalog;
 mod mesh_interlock;
+mod mission;
 mod projects;
+mod rotation;
 #[cfg(unix)]
 mod routing_accounts;
+mod scheduled_tasks;
+mod session_store;
 mod staging;
 mod state_agents;
 mod telemetry;
 mod transcript_write;
 mod updater_control;
+mod watchers;

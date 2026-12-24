@@ -638,3 +638,6 @@ impl AkortDaemon {
         Ok(ToolOutcome::Executed(outcome))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -55,8 +55,9 @@ async fn owner_recover(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn pre_upgrade_warm_session_recovers_from_hold_after_owner_retirement() {
+    use crate::daemon::test_support as ts;
     use crate::harness::hibernation::{Hibernator, Reconciled};
-    use crate::harness::session_store::{self as store, HandleState, test_support as ts};
+    use crate::harness::session_store::{self as store, HandleState};
     let dir = ts::TempDir::new("codex-upgrade");
     let clock = ts::clock();
     let daemon = ts::open(&dir, clock.clone());
@@ -155,8 +156,9 @@ async fn pre_upgrade_warm_session_recovers_from_hold_after_owner_retirement() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn ordinary_owner_recovery_retires_live_pre_upgrade_codex_host_and_refuses_mismatch() {
+    use crate::daemon::test_support as ts;
     use crate::harness::hibernation::{Hibernator, Reconciled};
-    use crate::harness::session_store::{self as store, HandleState, test_support as ts};
+    use crate::harness::session_store::{self as store, HandleState};
     enum Skew {
         None,
         Gen,

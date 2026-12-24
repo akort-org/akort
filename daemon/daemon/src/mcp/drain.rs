@@ -232,3 +232,6 @@ pub fn spawn_mcp_drain_consumer(
         settled,
     }
 }
+
+#[cfg(test)]
+mod tests;

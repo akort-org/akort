@@ -4756,9 +4756,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::clock::ManualClock;
+    use crate::daemon::test_support::put_session;
     use crate::daemon::{AkortDaemon, DaemonConfig};
     use crate::fixture::{at, ids};
-    use crate::harness::session_store::test_support::put_session;
 
     fn spawn_request(role_key: &str, owned: usize, action: v1::SpawnAction) -> v1::SpawnRequest {
         v1::SpawnRequest {

@@ -32,6 +32,8 @@ mod receipts;
 mod remediation;
 mod state_lock;
 mod submit;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod update_resume;
