@@ -417,6 +417,7 @@ dependencies = [
  "akort-proto",
  "akort-ui-chat",
  "akort-ui-design",
+ "akort-ui-docs",
  "akort-ui-kit",
  "akort-ui-onboarding",
  "akort-ui-plan",
@@ -593,6 +594,16 @@ dependencies = [
 [[package]]
 name = "akort-ui-docs"
 version = "0.1.0"
+dependencies = [
+ "akort-client",
+ "akort-ui-chat",
+ "akort-ui-kit",
+ "akort-ui-session",
+ "gpui",
+ "parking_lot",
+ "tokio",
+ "tokio-stream",
+]
 
 [[package]]
 name = "akort-ui-kit"

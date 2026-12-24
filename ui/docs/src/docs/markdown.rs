@@ -7,10 +7,10 @@ use gpui::{
     Styled, StyledText, div, px,
 };
 
-use crate::components;
-use crate::session::DesktopSession;
-use crate::theme::{self, size};
-use crate::views::agent_chat::rich_text::render_inert_rich_body;
+use akort_ui_chat::agent_chat::rich_text::render_inert_rich_body;
+use akort_ui_kit::components;
+use akort_ui_kit::theme::{self, size};
+use akort_ui_session::session::DesktopSession;
 
 const LINE: f32 = 22.0;
 

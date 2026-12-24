@@ -7,10 +7,10 @@ use gpui::{Context, Entity, EntityId};
 use parking_lot::Mutex;
 
 use super::model::parse_file_paths;
-use crate::session::{DesktopSession, active_docs_project_id};
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
-use crate::theme;
 use crate::v1;
+use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use akort_ui_kit::theme;
+use akort_ui_session::session::{DesktopSession, active_docs_project_id};
 
 const DOCS_INDEX_PAGE_SIZE: u32 = 100;
 const DOCS_SEARCH_PAGE_SIZE: u32 = 50;

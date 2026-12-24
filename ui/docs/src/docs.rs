@@ -17,13 +17,13 @@ use gpui::{
     px,
 };
 
-use crate::components::{self, Tone};
-use crate::layout::LayoutRects;
-use crate::session::{DesktopSession, GuideLoad};
-use crate::theme::{self, radius, size};
 use crate::v1;
+use akort_ui_kit::components::{self, Tone};
+use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::theme::{self, radius, size};
+use akort_ui_session::session::{DesktopSession, GuideLoad};
 
-pub use crate::session::active_docs_project_id;
+pub use akort_ui_session::session::active_docs_project_id;
 use data::*;
 pub use model::{
     DocSubsystemEntry, DocsServiceStatus, DocsViewModel, PrGuideSummaryRow, build_docs_view_model,
@@ -167,7 +167,7 @@ pub fn render_docs_with_meta(
     let project_name = project_id
         .as_ref()
         .map(|pid| {
-            let (_, names) = crate::schedule_form::project_catalog(session);
+            let (_, names) = akort_ui_session::schedule_form::project_catalog(session);
             names.get(pid).cloned().unwrap_or_else(|| pid.clone())
         })
         .unwrap_or_default();

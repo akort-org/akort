@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 /// Folders of `ui/` whose crate holds more than its `lib.rs`; each crate cut from this one adds its own.
-const CRATES_WITH_CODE: [&str; 9] = [
+const CRATES_WITH_CODE: [&str; 10] = [
     "chat",
     "design",
+    "docs",
     "gpui",
     "kit",
     "onboarding",

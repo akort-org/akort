@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use gpui::{Entity, EntityId, Global};
 
 use super::*;
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 
 const LABEL: &str = "Mark as checked";
 const HELP: &str = "Paste the commit you checked this doc against";
