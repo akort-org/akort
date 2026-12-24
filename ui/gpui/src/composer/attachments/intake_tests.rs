@@ -3,6 +3,8 @@ use std::path::Path;
 use gpui::{Entity, TestAppContext};
 
 use super::*;
+use crate::composer::inputs::prune_unmounted_composers;
+use crate::session::AgentPresentation;
 use crate::views::test_support::{TestDir, test_session};
 
 const SVG: &[u8] =

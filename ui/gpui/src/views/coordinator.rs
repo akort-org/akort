@@ -22,6 +22,7 @@ use gpui::{
 };
 
 use crate::components;
+use crate::composer::inputs::CoordinatorInputs;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
 use crate::session::{AgentTarget, DesktopSession, PanelTab, resolve_agent_route_view};
 use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
@@ -31,6 +32,7 @@ use crate::views::agent_chat::message::{AuthorIdentity, GROUP_GAP, TURN_GAP, Tur
 use crate::views::agent_chat::{self, message, rows};
 use crate::views::{local, placed};
 
+pub(crate) use crate::composer::inputs::clear_coordinator_inputs;
 pub(crate) use batches::batch_progress_label;
 use batches::{render_batch_divider, render_folded_wave, render_needs_you_strip};
 use composer::render_composer;
@@ -81,38 +83,12 @@ impl CoordinatorUiState {
 #[derive(Default)]
 struct CoordinatorComposerState {
     focus_handle: Option<FocusHandle>,
-    inputs: HashMap<String, (String, Entity<TextInput>)>,
     subscriptions: HashMap<String, (EntityId, String, Subscription)>,
-    last_synced_drafts: HashMap<String, String>,
     queue_edit_subs: HashMap<String, (EntityId, Subscription)>,
     editing_queue_fallback: Option<QueueEditing>,
 }
 
 impl Global for CoordinatorComposerState {}
-
-/// Empties the mounted inputs of a thread whose sent `draft` was just cleared.
-pub(crate) fn clear_coordinator_inputs(thread_id: &str, draft: &str, cx: &mut App) {
-    let targets: Vec<(String, Entity<TextInput>)> = cx
-        .try_global::<CoordinatorComposerState>()
-        .map(|state| {
-            state
-                .inputs
-                .iter()
-                .filter(|(_, (tid, _))| tid == thread_id)
-                .map(|(k, (_, e))| (k.clone(), e.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let (_, expected_body) = agent_chat::draft_quotes::split_draft(draft);
-    for (draft_key, entity) in targets {
-        if entity.read(cx).text() == expected_body {
-            entity.update(cx, |ti, cx| ti.clear(cx));
-            cx.default_global::<CoordinatorComposerState>()
-                .last_synced_drafts
-                .insert(draft_key, String::new());
-        }
-    }
-}
 
 /// Returns the persistent FocusHandle for the main Coordinator composer, creating it lazily.
 pub fn coordinator_composer_focus_handle(cx: &mut App) -> FocusHandle {

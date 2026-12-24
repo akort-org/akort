@@ -65,13 +65,13 @@ fn ensure_coordinator_input(
 
     let ext_draft = session.thread_draft(&target.thread_id);
     let needs_sync = cx
-        .try_global::<CoordinatorComposerState>()
+        .try_global::<CoordinatorInputs>()
         .and_then(|s| s.last_synced_drafts.get(&draft_key))
         .is_none_or(|prev| prev != &ext_draft);
     if needs_sync {
         let (_, body) = agent_chat::draft_quotes::split_draft(&ext_draft);
         input.update(cx, |ti, cx| ti.sync_external(&body, cx));
-        cx.default_global::<CoordinatorComposerState>()
+        cx.default_global::<CoordinatorInputs>()
             .last_synced_drafts
             .insert(draft_key.clone(), ext_draft);
     }
@@ -106,9 +106,7 @@ fn ensure_coordinator_input(
                     );
                     let (draft, resync) =
                         agent_chat::draft_quotes::edited_draft(s, &sub_target.thread_id, text);
-                    let synced = &mut cx
-                        .default_global::<CoordinatorComposerState>()
-                        .last_synced_drafts;
+                    let synced = &mut cx.default_global::<CoordinatorInputs>().last_synced_drafts;
                     if resync {
                         synced.remove(&sub_key);
                     } else {
@@ -154,7 +152,7 @@ fn ensure_coordinator_input(
                             &sub_target.thread_id,
                             &completed,
                         );
-                        cx.default_global::<CoordinatorComposerState>()
+                        cx.default_global::<CoordinatorInputs>()
                             .last_synced_drafts
                             .insert(sub_key.clone(), completed.clone());
                         s.set_thread_draft(&sub_target.thread_id, completed, cx);
@@ -174,7 +172,7 @@ fn ensure_coordinator_input(
             );
     }
 
-    cx.default_global::<CoordinatorComposerState>()
+    cx.default_global::<CoordinatorInputs>()
         .inputs
         .insert(draft_key.clone(), (target.thread_id.clone(), input.clone()));
 
@@ -233,7 +231,7 @@ pub(super) fn render_composer(
                         &tid,
                         &completed,
                     );
-                    cx.default_global::<CoordinatorComposerState>()
+                    cx.default_global::<CoordinatorInputs>()
                         .last_synced_drafts
                         .insert(slash_draft_key.clone(), completed.clone());
                     slash_session.update(cx, |s, cx| s.set_thread_draft(&tid, completed, cx));

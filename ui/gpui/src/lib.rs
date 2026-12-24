@@ -5,6 +5,8 @@ pub use akort_client::v1;
 pub mod assets;
 pub mod brand;
 pub mod components;
+#[doc(hidden)]
+pub mod composer;
 pub(crate) mod dot_grid;
 pub mod favicon_cache;
 pub(crate) mod form;

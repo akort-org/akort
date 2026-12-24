@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use super::header::*;
 use super::*;
-use crate::views::agent_chat::input::{focus_handle_for_test, tracked_composer_count_for_test};
+use crate::composer::inputs::{focus_handle_for_test, tracked_composer_count_for_test};
 
 mod handoff_divider;
 
