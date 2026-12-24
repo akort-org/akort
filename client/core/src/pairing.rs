@@ -410,11 +410,15 @@ impl Awaiting {
 #[doc(hidden)]
 pub enum Mode2Target {
     Qr(QrRendezvous),
-    Typed {
-        coordination_url: String,
-        locator: String,
-        handle: String,
-    },
+    Typed(TypedRendezvous),
+}
+
+/// The typed-code counterpart of [`QrRendezvous`]; its locator unwraps the offer and stays private.
+#[doc(hidden)]
+pub struct TypedRendezvous {
+    coordination_url: String,
+    locator: String,
+    handle: String,
 }
 
 impl Mode2Target {
@@ -432,11 +436,11 @@ impl Mode2Target {
                     ));
                 }
                 let locator = pake::parse_typed_code(code).map_err(pake_error)?.locator;
-                Ok(Self::Typed {
+                Ok(Self::Typed(TypedRendezvous {
                     coordination_url: coordination_url.to_owned(),
                     handle: canon::rendezvous_handle(&locator),
                     locator,
-                })
+                }))
             }
         }
     }
@@ -445,9 +449,7 @@ impl Mode2Target {
     pub fn coordination_url(&self) -> &str {
         match self {
             Self::Qr(qr) => &qr.coordination_url,
-            Self::Typed {
-                coordination_url, ..
-            } => coordination_url,
+            Self::Typed(typed) => &typed.coordination_url,
         }
     }
 
@@ -455,7 +457,7 @@ impl Mode2Target {
     pub fn handle(&self) -> &str {
         match self {
             Self::Qr(qr) => &qr.handle,
-            Self::Typed { handle, .. } => handle,
+            Self::Typed(typed) => &typed.handle,
         }
     }
 
@@ -464,9 +466,7 @@ impl Mode2Target {
     pub fn open_offer(&self, wrapped: &[u8]) -> Result<v1::RendezvousOffer, ClientError> {
         match self {
             Self::Qr(qr) => qr.open_offer(wrapped),
-            Self::Typed {
-                locator, handle, ..
-            } => open_rendezvous_offer(locator, handle, wrapped),
+            Self::Typed(typed) => open_rendezvous_offer(&typed.locator, &typed.handle, wrapped),
         }
     }
 }
