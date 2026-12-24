@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A first sign-in with a name: name to id to home to label, its refusals, and what a failed login leaves behind.
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::common;
+use akort_daemon::routing::accounts::{
+    self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus,
+};
+use akort_daemon::{AkortDaemon, v1};
+use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path};
+use common::{TestDir, assert_accepted, assert_rejected, clock, open_plain, owner, write_program};
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+struct Host {
+    daemon: Arc<AkortDaemon>,
+    tools: TestDir,
+    state: PathBuf,
+    dir: TestDir,
+}
+
+impl Host {
+    /// Every sign-in runs `script`; a line lands in `launches` first.
+    fn new(name: &str, script: &str) -> Self {
+        let (dir, tools) = (TestDir::new(name), TestDir::new("named-login-tools"));
+        let daemon = open_plain(&dir, "env-local", clock());
+        let host = Self {
+            state: std::fs::canonicalize(dir.path()).unwrap(),
+            daemon,
+            tools,
+            dir,
+        };
+        host.sign_in_runs(script, LIMIT);
+        host
+    }
+
+    fn sign_in_runs(&self, script: &str, timeout: Duration) {
+        let cli = self.tools.path().join(uuid::Uuid::now_v7().to_string());
+        let launches = self.launches_file();
+        let body = format!("#!/bin/sh\necho x >> '{}'\n{script}\n", launches.display());
+        write_program(&cli, body);
+        let command = LocalLoginCommand {
+            binary: cli,
+            args: Vec::new(),
+        };
+        let commands = CLI_LOGIN_PROVIDERS.map(|provider| (provider.to_owned(), command.clone()));
+        accounts::set_local_login_config(
+            self.daemon.state_dir(),
+            LocalLoginConfig {
+                commands: BTreeMap::from(commands),
+                timeout,
+            },
+        );
+    }
+
+    fn launches_file(&self) -> PathBuf {
+        self.tools.path().join("launches")
+    }
+
+    fn launches(&self) -> usize {
+        std::fs::read_to_string(self.launches_file()).map_or(0, |text| text.lines().count())
+    }
+
+    fn home(&self, provider: &str, id: &str) -> PathBuf {
+        self.state.join("accounts").join(provider).join(id)
+    }
+
+    async fn sign_in(&self, provider: &str, name: Option<&str>) -> v1::Receipt {
+        self.daemon
+            .submit(&owner(), login(provider, name))
+            .await
+            .expect("submit sign-in")
+    }
+
+    async fn settled(&self, receipt: &v1::Receipt) -> LocalLoginStatus {
+        assert_accepted(receipt);
+        let session = &receipt.result.as_ref().expect("login session ref").id;
+        accounts::wait_local_login(self.daemon.state_dir(), session, LIMIT)
+            .await
+            .expect("login status")
+    }
+
+    async fn signed_in(&self, provider: &str, name: &str) -> LocalLoginStatus {
+        self.settled(&self.sign_in(provider, Some(name)).await)
+            .await
+    }
+
+    async fn listed(&self) -> v1::ListAccountSourcesResponse {
+        self.daemon
+            .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
+            .await
+            .expect("list account sources")
+    }
+
+    async fn add(&self, source: v1::AccountSource, import: Option<&Path>) -> v1::Receipt {
+        let request = v1::AddAccountSourceRequest {
+            meta: common::meta(common::local(), 0),
+            source: Some(source),
+            import_source_path: import.map(|path| path.to_str().unwrap().to_owned()),
+        };
+        self.daemon.submit(&owner(), request).await.expect("add")
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        accounts::clear_local_login_config(self.daemon.state_dir());
+        self.daemon.shutdown();
+    }
+}
+
+fn login(provider: &str, name: Option<&str>) -> v1::LaunchLocalAccountLoginRequest {
+    v1::LaunchLocalAccountLoginRequest {
+        meta: common::meta(common::local(), 0),
+        provider_key: provider.into(),
+        account_name: name.map(str::to_owned),
+        ..Default::default()
+    }
+}
+
+fn local_source(provider: &str, id: &str, label: &str) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account_sources".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Local as i32),
+        harness_key: provider.into(),
+        label: label.into(),
+        priority: 4,
+        enabled: true,
+        upstream_identity: format!("up-{id}"),
+        refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+        generation: 1,
+        ..Default::default()
+    }
+}
+
+fn id(source: &v1::AccountSource) -> &str {
+    source.r#ref.as_ref().map_or("", |r| r.id.as_str())
+}
+
+#[tokio::test]
+async fn a_name_becomes_the_id_the_home_and_the_label_once_the_login_succeeded() {
+    let host = Host::new("named-ok", "echo secret > \"$HOME/creds\"\nexit 0");
+    assert_accepted(
+        &host
+            .add(local_source("codex", "codex-first", "First"), None)
+            .await,
+    );
+
+    let status = host.signed_in("codex", "  Müşteri İşi ").await;
+    assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+    assert_eq!(status.source_id, "codex-musteri-isi");
+    let home = host.home("codex", "codex-musteri-isi");
+    assert_eq!(status.isolated_home, home);
+    assert!(home.join("creds").is_file(), "the CLI wrote into the home");
+    for level in [&home, home.parent().unwrap(), &host.state.join("accounts")] {
+        let mode = std::fs::symlink_metadata(level)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", level.display());
+    }
+
+    let listed = host.listed().await;
+    let row = listed
+        .rows
+        .iter()
+        .find(|row| id(row) == "codex-musteri-isi")
+        .expect("the signed-in account is listed");
+    assert_eq!(row.label, "Müşteri İşi");
+    assert_eq!(row.harness_key, "codex");
+    assert_eq!(row.upstream_identity, "local:codex:musteri-isi");
+    assert_eq!((row.priority, row.enabled, row.generation), (5, true, 1));
+    let root = listed.accounts_root.expect("the host reports its folder");
+    assert_eq!(
+        row.home_path.as_deref(),
+        Some(account_home_path(&root, "codex", id(row)).as_str()),
+        "the previewed folder is the real one"
+    );
+    let account = host
+        .daemon
+        .read(|state| state.get::<v1::Account>("codex-musteri-isi").cloned())
+        .expect("a routable account");
+    assert_eq!(account.label, "Müşteri İşi");
+
+    let relogin = v1::LaunchLocalAccountLoginRequest {
+        source_id: "codex-musteri-isi".into(),
+        ..login("", None)
+    };
+    let relogin = host.daemon.submit(&owner(), relogin).await.unwrap();
+    let status = host.settled(&relogin).await;
+    assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+    assert_eq!(status.isolated_home, home);
+    assert_eq!(host.listed().await.rows.len(), 2);
+}
+
+#[tokio::test]
+async fn an_unfinished_login_adds_nothing_and_frees_its_name() {
+    let host = Host::new("named-fail", "echo half > \"$HOME/creds\"\nexit 3");
+    let home = host.home("claude", "claude-work");
+    let status = host.signed_in("claude", "Work").await;
+    assert_eq!(
+        status.outcome,
+        LocalLoginOutcome::Failed { exit_code: Some(3) }
+    );
+    assert!(!home.exists(), "a failed login leaves no home");
+
+    host.sign_in_runs("sleep 60", Duration::from_millis(200));
+    let status = host.signed_in("claude", "Work").await;
+    assert_eq!(status.outcome, LocalLoginOutcome::TimedOut);
+    assert!(!home.exists(), "a timed-out login leaves no home");
+    assert!(host.listed().await.rows.is_empty());
+
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(home.join("older"), "keep").unwrap();
+    host.sign_in_runs("exit 1", LIMIT);
+    host.signed_in("claude", "Work").await;
+    assert!(
+        home.join("older").is_file(),
+        "a home this login did not create stays"
+    );
+
+    host.sign_in_runs("exit 0", LIMIT);
+    let status = host.signed_in("claude", "Work").await;
+    assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+    assert_eq!(host.listed().await.rows.len(), 1);
+}
+
+#[tokio::test]
+async fn a_pending_sign_in_holds_its_name() {
+    let host = Host::new("named-pending", "exit 0");
+    let gate = host.tools.path().join("gate");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    host.sign_in_runs(&format!("read _ < '{}'", gate.display()), LIMIT);
+    let pending = host.sign_in("claude", Some("Work")).await;
+    assert_accepted(&pending);
+
+    let second = host.sign_in("claude", Some(" WORK ")).await;
+    assert_rejected(&second, v1::IssueCode::GateBlocked);
+    let added = host
+        .add(local_source("claude", "claude-work", "Other"), None)
+        .await;
+    assert_rejected(&added, v1::IssueCode::GateBlocked);
+    assert!(
+        host.listed().await.rows.is_empty(),
+        "no account while signing in"
+    );
+
+    let release = tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n"));
+    tokio::time::timeout(LIMIT, release)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        host.settled(&pending).await.outcome,
+        LocalLoginOutcome::Succeeded
+    );
+    assert_eq!(host.launches(), 1);
+
+    host.sign_in_runs("exit 0", LIMIT);
+    let taken = host.sign_in("claude", Some("work")).await;
+    assert_rejected(&taken, v1::IssueCode::RevisionConflict);
+    let elsewhere = host.signed_in("codex", "Work").await;
+    assert_eq!(elsewhere.outcome, LocalLoginOutcome::Succeeded);
+    assert_eq!(elsewhere.source_id, "codex-work");
+}
+
+#[tokio::test]
+async fn a_taken_name_is_refused_and_the_account_behind_it_is_untouched() {
+    let host = Host::new("named-taken", "exit 0");
+    for (source, name) in [("claude-work", "Work"), ("Claude-Team", "Team")] {
+        assert_accepted(
+            &host
+                .add(local_source("claude", source, "Original"), None)
+                .await,
+        );
+        let before = host.listed().await.rows;
+        let refused = host.sign_in("claude", Some(name)).await;
+        assert_rejected(&refused, v1::IssueCode::RevisionConflict);
+        assert_eq!(host.listed().await.rows, before);
+        assert!(host.home("claude", source).is_dir());
+    }
+    let removed = v1::RemoveAccountSourceRequest {
+        meta: common::meta(common::local(), 0),
+        source_id: "claude-work".into(),
+    };
+    assert_accepted(&host.daemon.submit(&owner(), removed).await.unwrap());
+    let refused = host.sign_in("claude", Some("Work")).await;
+    assert_rejected(&refused, v1::IssueCode::RevisionConflict);
+    assert_eq!(host.launches(), 0, "no refused sign-in starts a CLI");
+}
+
+#[tokio::test]
+async fn hostile_names_are_refused_with_a_reason_and_touch_no_disk() {
+    let host = Host::new("named-hostile", "exit 0");
+    let long = "a".repeat(65);
+    for (name, reason) in [
+        ("", "Enter a name"),
+        ("   ", "Enter a name"),
+        ("../../etc", "/ or \\"),
+        ("a\\b", "/ or \\"),
+        ("..", "two dots"),
+        ("a\0b", "control characters"),
+        ("a\nb", "control characters"),
+        (long.as_str(), "at most 64"),
+        ("...", "two dots"),
+        ("!!!", "letter or number"),
+        ("nul", "reserved"),
+    ] {
+        let refused = host
+            .daemon
+            .submit(&owner(), login("claude", Some(name)))
+            .await
+            .expect_err("hostile name");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{name:?}");
+        assert!(refused.message().contains(reason), "{name:?}: {refused}");
+    }
+    let both = v1::LaunchLocalAccountLoginRequest {
+        source_id: "claude-work".into(),
+        ..login("claude", Some("Work"))
+    };
+    let refused = host.daemon.submit(&owner(), both).await.expect_err("both");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    for provider in ["antigravity", "local_v1"] {
+        let refused = host.sign_in(provider, Some("Work")).await;
+        assert_rejected(&refused, v1::IssueCode::Unsupported);
+    }
+    assert!(!host.state.join("accounts").exists());
+    assert_eq!(host.launches(), 0);
+}
+
+#[tokio::test]
+async fn a_symlinked_home_is_refused_and_its_target_kept() {
+    let host = Host::new("named-symlink", "exit 0");
+    let status = host.signed_in("claude", "Real").await;
+    assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+    let outside = host.tools.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("file"), "keep").unwrap();
+    let home = host.home("claude", "claude-trap");
+    symlink(&outside, &home).unwrap();
+    let status = host.signed_in("claude", "Trap").await;
+    assert_eq!(
+        status.outcome,
+        LocalLoginOutcome::Refused {
+            reason: "isolated home unavailable".into()
+        }
+    );
+    assert!(outside.join("file").is_file());
+    assert!(std::fs::symlink_metadata(&home).unwrap().is_symlink());
+    assert_eq!(host.launches(), 1);
+    assert_eq!(host.listed().await.rows.len(), 1);
+}
+
+#[tokio::test]
+async fn a_home_swapped_during_the_login_adds_no_account_and_is_not_followed() {
+    let host = Host::new("named-swap", "exit 0");
+    let outside = host.tools.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("file"), "keep").unwrap();
+    host.sign_in_runs(
+        &format!(
+            "cd / && mv \"$HOME\" \"$HOME.old\" && ln -s '{}' \"$HOME\"",
+            outside.display()
+        ),
+        LIMIT,
+    );
+    let status = host.signed_in("claude", "Work").await;
+    assert_eq!(
+        status.outcome,
+        LocalLoginOutcome::Refused {
+            reason: "account could not be added".into()
+        }
+    );
+    assert!(outside.join("file").is_file());
+    assert!(host.listed().await.rows.is_empty());
+}
+
+#[tokio::test]
+async fn a_login_without_a_name_still_adds_no_account() {
+    let host = Host::new("named-none", "exit 0");
+    let receipt = host.sign_in("claude", None).await;
+    let status = host.settled(&receipt).await;
+    let session = receipt.result.expect("session").id;
+    assert_eq!(status.outcome, LocalLoginOutcome::Succeeded);
+    assert_eq!(status.source_id, session);
+    assert_eq!(status.isolated_home, host.home("claude", &session));
+    assert!(status.isolated_home.is_dir());
+    assert!(host.listed().await.rows.is_empty());
+}
+
+#[tokio::test]
+async fn a_replay_after_a_restart_never_signs_in_over_the_account_it_added() {
+    let host = Host::new("named-replay", "exit 0");
+    let request = login("claude", Some("Work"));
+    let first = host.daemon.submit(&owner(), request.clone()).await.unwrap();
+    assert_eq!(
+        host.settled(&first).await.outcome,
+        LocalLoginOutcome::Succeeded
+    );
+    let before = host.listed().await.rows;
+    host.daemon.shutdown();
+
+    let copy = TestDir::new("named-replay-restarted");
+    let made = std::process::Command::new("cp")
+        .args(["-a", "--"])
+        .arg(host.dir.path().join("."))
+        .arg(copy.path())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let restarted = open_plain(&copy, "env-local", clock());
+    let config = LocalLoginConfig {
+        commands: BTreeMap::from([(
+            "claude".to_owned(),
+            LocalLoginCommand {
+                binary: "/bin/true".into(),
+                args: Vec::new(),
+            },
+        )]),
+        timeout: LIMIT,
+    };
+    accounts::set_local_login_config(restarted.state_dir(), config);
+    let replay = restarted.submit(&owner(), request).await.unwrap();
+    assert_eq!(common::phase(&replay), v1::ReceiptPhase::Completed);
+    let added = replay.result.as_ref().expect("the added account");
+    assert_eq!(added.kind, "account_sources");
+    assert_eq!(added.id, "claude-work");
+    restarted.host(|_| Ok(())).await.unwrap().unwrap();
+    let session = &first.result.as_ref().unwrap().id;
+    assert_eq!(
+        accounts::local_login_status(restarted.state_dir(), session),
+        None,
+        "the settled receipt starts no login"
+    );
+    let rows = restarted
+        .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows, before);
+    assert!(copy.path().join("accounts/claude/claude-work").is_dir());
+    accounts::clear_local_login_config(restarted.state_dir());
+    restarted.shutdown();
+}
+
+#[tokio::test]
+async fn an_imported_account_keeps_its_custom_name() {
+    let host = Host::new("named-import", "exit 0");
+    let from = host.tools.path().join(".claude");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let credentials = from.join(".credentials.json");
+    std::fs::write(
+        &credentials,
+        r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-x"}}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let source = local_source("claude", "claude-client-work", "Client work");
+    assert_accepted(&host.add(source, Some(&from)).await);
+    let rows = host.listed().await.rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].label, "Client work");
+    let home = host.home("claude", "claude-client-work");
+    assert!(home.join(".credentials.json").is_file());
+    let account = host
+        .daemon
+        .read(|state| state.get::<v1::Account>("claude-client-work").cloned())
+        .expect("a routable account");
+    assert_eq!(account.label, "Client work");
+}
+
+#[test]
+fn the_shared_provider_list_is_the_one_with_a_login_cli() {
+    let commands = LocalLoginConfig::cli_defaults().commands;
+    for provider in akort_proto::ACCOUNT_PROVIDERS {
+        assert_eq!(
+            commands.contains_key(provider),
+            CLI_LOGIN_PROVIDERS.contains(&provider),
+            "{provider}"
+        );
+    }
+}
