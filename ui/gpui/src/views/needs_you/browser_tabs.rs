@@ -7,11 +7,12 @@ use gpui::{
 
 use super::card::{history_row, section_heading};
 use super::history::cap_toggle;
-use super::model::{attachment_label, binding_id, external_origin_approval_label};
+use super::model::{attachment_label, external_origin_approval_label};
 use super::{
     MAX_VISIBLE_REVERSE_ITEMS, NeedsYouUiState, active_browser_tab_bindings, visible_slice_len,
 };
 use crate::components;
+use crate::request_text::binding_id;
 use crate::session::DesktopSession;
 use crate::theme;
 

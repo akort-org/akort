@@ -47,11 +47,12 @@ mod usage_detail;
 mod usage_metrics;
 mod usage_subject;
 
+pub use crate::mcp_servers::invalidate_mcp_cache;
+pub(crate) use crate::providers::provider_title;
 pub use account_rows::{
     QuotaBarModel, UnifiedAccountRow, build_unified_account_row, move_source_by_delta,
     reorder_source_ids, unified_account_rows_for_harness,
 };
-pub(crate) use account_setup::provider_title;
 pub(in crate::views) use accounts_model::now_unix_secs;
 pub(crate) use add_account_sign_in::capture_open_sign_in;
 pub(crate) use add_source::{id_taken, prefill_account_name};
@@ -71,8 +72,8 @@ pub use local_login::{
 };
 pub use mcp::{
     McpServerRow, build_mcp_server_rows, cached_mcp_servers_for_session, dismiss_mcp_toggle_error,
-    invalidate_mcp_cache, mcp_fetch_count_for_session, mcp_pending_toggles_for_session,
-    mcp_toggle_error_for_session, reset_mcp_cache_for_test, toggle_mcp_server_state,
+    mcp_fetch_count_for_session, mcp_pending_toggles_for_session, mcp_toggle_error_for_session,
+    reset_mcp_cache_for_test, toggle_mcp_server_state,
 };
 pub use models_text::role_chain_text;
 pub use pins::{RouteHistoryRow, build_route_history_rows};
@@ -103,7 +104,6 @@ use parking_lot::Mutex;
 
 use account_rows::{account_pool_key, account_quota_display, account_source_kind};
 use add_source::AddSourceForm;
-use add_source_draft::normalize_account_harness;
 use add_source_submit::{AddSourceSubmissionEntry, fail_add_source};
 use cooldown::CooldownTickerState;
 use local_login::LocalLoginEntry;
@@ -135,6 +135,7 @@ use usage_metrics::{
 
 use crate::components;
 use crate::layout::LayoutRects;
+use crate::providers::normalize_account_harness;
 use crate::session::{
     DesktopSession, ManagementView, PanelTab, ReceiptOutcome, SettingsPage, classify_receipt,
 };

@@ -6,10 +6,10 @@ use gpui::{
 };
 
 use super::card::{RequestCard, SourceInfo, body_text, confirm_button, detail_block};
-use super::model::display_effort;
 use super::selection::CardMark;
 use super::{format_model_approval_labels, request_id};
 use crate::components::{self, Tone};
+use crate::request_text::display_effort;
 use crate::session::{DesktopSession, SettingsAnchor, SettingsPage};
 use crate::theme;
 use crate::v1;

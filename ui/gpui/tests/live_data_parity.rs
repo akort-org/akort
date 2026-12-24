@@ -44,9 +44,13 @@ const LIVE_TAX_PATCH: &str = "\
  }
 ";
 
-fn production_prs_source() -> &'static str {
-    let source = include_str!("../src/views/prs.rs");
-    source.split("#[cfg(test)]").next().unwrap_or(source)
+fn production_prs_source() -> String {
+    [
+        include_str!("../src/views/prs.rs"),
+        include_str!("../src/pr_summary.rs"),
+    ]
+    .map(|source| source.split("#[cfg(test)]").next().unwrap_or(source))
+    .concat()
 }
 
 fn live_scope() -> DeviceScope {

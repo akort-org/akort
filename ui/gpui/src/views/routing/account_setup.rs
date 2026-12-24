@@ -3,6 +3,7 @@
 use akort_proto::ACCOUNT_PROVIDERS;
 
 use super::*;
+pub(super) use crate::providers::{provider_title, supported_provider};
 
 /// The provider an account action is for, fixed when the user chose it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,25 +30,6 @@ fn registry_row<'a>(snapshot: &'a StoreSnapshot, provider: &str) -> Option<&'a v
 
 fn turned_off(harness: &v1::Harness) -> bool {
     harness.connection == Some(v1::HarnessConnection::Disabled as i32)
-}
-
-pub(super) fn supported_provider(harness_key: &str) -> Option<&'static str> {
-    let key = normalize_account_harness(harness_key);
-    ACCOUNT_PROVIDERS
-        .into_iter()
-        .find(|provider| *provider == key)
-}
-
-/// Name of a supported provider the registry has no label for.
-pub(crate) fn provider_title(harness_key: &str) -> Option<&'static str> {
-    Some(match supported_provider(harness_key)? {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        "opencode" => "OpenCode",
-        "local_v1" => "Local endpoint",
-        other => other,
-    })
 }
 
 impl AccountTarget {

@@ -13,14 +13,21 @@ pub(crate) mod form;
 pub(crate) mod format;
 pub(crate) mod images;
 pub mod layout;
+#[doc(hidden)]
+pub mod mcp_servers;
 pub(crate) mod mission_lookup;
 pub mod perf;
+#[doc(hidden)]
+pub mod pr_summary;
 pub mod project_icon;
 pub(crate) mod project_index;
 pub mod project_palette;
 #[doc(hidden)]
 pub mod projects_cache;
+pub(crate) mod providers;
 pub mod repaint;
+#[doc(hidden)]
+pub mod request_text;
 #[cfg(test)]
 pub(crate) mod scale_counters;
 pub(crate) mod scan_slot;

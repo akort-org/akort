@@ -1,6 +1,7 @@
 //! Pure projections of owner requests, policies and tab bindings.
 
 use super::request_id;
+use crate::request_text::binding_id;
 use crate::v1;
 
 pub fn request_matches_approvals_filter(req: &v1::OwnerRequest) -> bool {
@@ -13,56 +14,6 @@ pub fn request_matches_approvals_filter(req: &v1::OwnerRequest) -> bool {
                 | v1::owner_request::Body::BrowserOrigin(_)
         )
     )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelApprovalLabels {
-    pub allow_label: String,
-    pub fallback_label: String,
-    pub route_spec: String,
-    pub account_id: String,
-    pub policy_revision: u64,
-    pub account_generation: u64,
-}
-
-const ABSENT_EFFORT: &str = "<absent>";
-
-pub(super) fn display_effort(value: &str) -> Option<&str> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty() && trimmed != ABSENT_EFFORT).then_some(trimmed)
-}
-
-pub fn format_model_approval_labels(body: &v1::ModelApprovalBody) -> ModelApprovalLabels {
-    let binding = body.binding.as_ref();
-    let selected_model = binding
-        .map(|b| b.selected_model.trim())
-        .filter(|model| !model.is_empty())
-        .unwrap_or_else(|| body.primary_model.trim());
-    let effort = binding.and_then(|b| display_effort(&b.reasoning_effort));
-    let allow_label = match (selected_model.is_empty(), effort) {
-        (false, Some(effort)) => format!("Allow {selected_model} ({effort})"),
-        (false, None) => format!("Allow {selected_model}"),
-        (true, _) => "Allow model".to_owned(),
-    };
-    let role_label = if body.role_key.trim().is_empty() {
-        "role"
-    } else {
-        body.role_key.trim()
-    };
-    let primary_label = body.primary_model.trim();
-    let fallback_label = if primary_label.is_empty() {
-        format!("Use standard {role_label}")
-    } else {
-        format!("Use standard {role_label} ({primary_label})")
-    };
-    ModelApprovalLabels {
-        allow_label,
-        fallback_label,
-        route_spec: binding.map(|b| b.route_spec.clone()).unwrap_or_default(),
-        account_id: binding.map(|b| b.account_id.clone()).unwrap_or_default(),
-        policy_revision: binding.map_or(0, |b| b.policy_revision),
-        account_generation: binding.map_or(0, |b| b.account_generation),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,10 +69,6 @@ pub(super) fn external_origin_approval_label(approval: Option<i32>) -> &'static 
     }
 }
 
-pub(super) fn binding_id(binding: &v1::BrowserTabBinding) -> &str {
-    binding.r#ref.as_ref().map_or("", |r| r.id.as_str())
-}
-
 pub fn format_browser_origin_card(body: &v1::BrowserOriginApprovalBody) -> BrowserOriginCardView {
     let binding = body.binding.as_ref();
     BrowserOriginCardView {
@@ -171,14 +118,6 @@ pub fn resolved_model_approvals(
             .cmp(&resolved_timestamp_key(a.2))
             .then_with(|| request_id(b.0).cmp(&request_id(a.0)))
     });
-    rows
-}
-
-pub fn active_browser_tab_bindings(
-    snapshot: &akort_client::StoreSnapshot,
-) -> Vec<&v1::BrowserTabBinding> {
-    let mut rows: Vec<&v1::BrowserTabBinding> = snapshot.tab_bindings.values().collect();
-    rows.sort_by(|a, b| binding_id(a).cmp(binding_id(b)));
     rows
 }
 

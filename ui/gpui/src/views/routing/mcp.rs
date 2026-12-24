@@ -1,9 +1,8 @@
 //! MCP servers of the connected machine.
 
-use std::cell::RefCell;
-
 use super::*;
 use crate::components::Tone;
+use crate::mcp_servers::{edit_cache, invalidate_mcp_cache, read_cache};
 use crate::views::settings::widgets::switch;
 
 /// What the host last answered for this window, ready to draw.
@@ -167,31 +166,6 @@ pub struct McpServerRow {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-struct CachedMcpServers {
-    loaded_env_id: Option<String>,
-    in_flight: bool,
-    fetch_seq: u64,
-    fetch_count: u64,
-    rows: Vec<v1::McpServer>,
-    fetch_error: Option<String>,
-    toggle_error: Option<String>,
-    pending_toggles: HashSet<String>,
-}
-
-thread_local! {
-    /// The server lists by window; only the UI thread reads and writes them.
-    static CACHE: RefCell<HashMap<EntityId, CachedMcpServers>> = RefCell::default();
-}
-
-fn read_cache<T>(session_id: EntityId, read: impl FnOnce(&CachedMcpServers) -> T) -> Option<T> {
-    CACHE.with_borrow(|cache| cache.get(&session_id).map(read))
-}
-
-fn edit_cache<T>(session_id: EntityId, edit: impl FnOnce(&mut CachedMcpServers) -> T) -> T {
-    CACHE.with_borrow_mut(|cache| edit(cache.entry(session_id).or_default()))
-}
-
 pub fn build_mcp_server_rows(servers: &[v1::McpServer]) -> Vec<McpServerRow> {
     let mut rows: Vec<McpServerRow> = servers
         .iter()
@@ -228,10 +202,6 @@ pub fn build_mcp_server_rows(servers: &[v1::McpServer]) -> Vec<McpServerRow> {
             .then_with(|| a.server_key.cmp(&b.server_key))
     });
     rows
-}
-
-pub fn invalidate_mcp_cache(session_id: EntityId) {
-    CACHE.with_borrow_mut(|cache| cache.remove(&session_id));
 }
 
 pub fn reset_mcp_cache_for_test(session_id: EntityId) {
@@ -420,6 +390,7 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
+    use crate::mcp_servers::CachedMcpServers;
     use crate::views::settings::test_support::Harness;
 
     fn show(h: &mut Harness, edit: impl FnOnce(&mut CachedMcpServers)) {

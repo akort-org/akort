@@ -5,64 +5,9 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
-use super::format_model_approval_labels;
 use crate::components;
 use crate::session::{AnswerNotice, DesktopSession};
 use crate::theme;
-use crate::v1;
-use crate::v1::owner_request::Body;
-use crate::v1::request_answer::Answer;
-
-/// The request in the words its card asks it, if it has any.
-pub(crate) fn request_question(req: &v1::OwnerRequest) -> Option<String> {
-    let text = match req.body.as_ref()? {
-        Body::Decision(b) => b.question.clone(),
-        Body::Escalation(b) => b.question.clone(),
-        Body::Grant(b) => b.reason.clone(),
-        Body::Approval(b) => b.summary.clone(),
-        Body::FailedCi(b) if b.check_name.trim().is_empty() => String::new(),
-        Body::FailedCi(b) => format!("{} failed", b.check_name.trim()),
-        Body::ModelApproval(b) => format!("{}?", format_model_approval_labels(b).allow_label),
-        Body::BrowserOrigin(b) if !b.summary.trim().is_empty() => b.summary.clone(),
-        Body::BrowserOrigin(b) if !b.target_origin.trim().is_empty() => {
-            format!("Allow the browser to open {}?", b.target_origin.trim())
-        }
-        Body::BrowserOrigin(_) => String::new(),
-    };
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
-}
-
-/// A recorded answer in plain words, such as "Allowed" or "Answered: Every 5s".
-pub(crate) fn outcome_label(req: &v1::OwnerRequest, answer: Option<&Answer>) -> String {
-    let label = match answer {
-        Some(Answer::Approval(raw)) => match v1::ApprovalDecision::try_from(*raw) {
-            Ok(v1::ApprovalDecision::AllowScope)
-                if matches!(req.body, Some(Body::BrowserOrigin(_))) =>
-            {
-                "Allowed for this tab"
-            }
-            Ok(v1::ApprovalDecision::AllowOnce | v1::ApprovalDecision::AllowScope) => "Allowed",
-            Ok(v1::ApprovalDecision::Deny) => "Denied",
-            Err(_) => "Answered",
-        },
-        Some(Answer::OptionKey(key)) => match (&req.body, key.as_str()) {
-            (Some(Body::FailedCi(_)), "assign-lead") => "Assigned to lead",
-            (Some(Body::FailedCi(_)), "defer") => "Deferred",
-            (Some(Body::Escalation(_)), "ack") => "Acknowledged",
-            (Some(Body::Decision(decision)), _) => {
-                let option = decision.options.iter().find(|o| o.option_key == *key);
-                return format!("Answered: {}", option.map_or(key.as_str(), |o| &o.label));
-            }
-            _ => return format!("Answered: {key}"),
-        },
-        Some(Answer::CustomRef(text)) if text.kind == "custom_answer" => {
-            return format!("Answered: {}", text.id);
-        }
-        Some(Answer::CustomRef(_)) | None => "Answered",
-    };
-    label.to_owned()
-}
 
 /// Stands in for a request's actions while its answer may still take effect.
 pub(crate) fn answering_actions(

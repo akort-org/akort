@@ -15,10 +15,6 @@ pub struct AddSourceDraft {
     pub home_path: String,
 }
 
-pub(super) fn normalize_account_harness(harness_key: &str) -> String {
-    akort_client::account_provider(harness_key.trim()).to_owned()
-}
-
 fn single_path_component(value: &str) -> bool {
     let mut components = std::path::Path::new(value).components();
     matches!(

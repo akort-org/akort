@@ -28,15 +28,17 @@ use crate::text_input::{self, TextInputConfig, TextInputEvent};
 use crate::theme;
 use crate::v1;
 
+pub use crate::request_text::{
+    ModelApprovalLabels, active_browser_tab_bindings, format_model_approval_labels,
+};
+pub(crate) use crate::request_text::{outcome_label, request_question};
 pub use model::{
-    BrowserOriginCardView, ModelApprovalLabels, active_browser_tab_bindings,
-    format_browser_origin_card, format_model_approval_labels, request_matches_approvals_filter,
+    BrowserOriginCardView, format_browser_origin_card, request_matches_approvals_filter,
     resolved_model_approvals,
 };
 
 pub(crate) use outcome::{
-    answering_actions, outcome_label, render_answer_notice, render_answer_outcomes,
-    request_question, send_again_button,
+    answering_actions, render_answer_notice, render_answer_outcomes, send_again_button,
 };
 pub use selection::focused_request_id;
 pub(crate) use selection::reveal_request;
