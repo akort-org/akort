@@ -1,12 +1,8 @@
 //! What the capture harness shows on Step 01. Everything is made up and only the demo host gets it.
 
-use akort_proto::account_name::named_account;
 use gpui::Context;
 
-use crate::session::{
-    AccountCopy, AccountCopyFailure, AccountCopyState, AccountsBatch, DesktopSession,
-    NamedSignInPhase, OnboardingCapture,
-};
+use crate::session::{CAPTURED_NAME, DesktopSession, OnboardingCapture};
 
 use super::add_form::AddForm;
 use super::detect::{DetectedLogin, Detection};
@@ -14,8 +10,6 @@ use super::model::{AccountName, FoundLogin};
 use super::provider::Provider;
 use super::rename;
 use super::state::{StepPage, step};
-
-const NEW_NAME: &str = "Client work";
 
 /// Provider, name, folder and tick of each row.
 const MANY: [(Provider, &str, &str, bool); 10] = [
@@ -40,44 +34,6 @@ fn login(provider: Provider, folder: &str) -> DetectedLogin {
     }
 }
 
-/// Copies and sign-ins, which the session keeps.
-pub(crate) fn seed(session: &mut DesktopSession, capture: OnboardingCapture) {
-    let added = |provider: Provider| AccountCopyState::Added {
-        account_id: format!("{}-personal", provider.key()),
-    };
-    let codex = match capture {
-        OnboardingCapture::Copying => Some(AccountCopyState::Copying),
-        OnboardingCapture::Failed => Some(AccountCopyState::Failed(AccountCopyFailure::NoLogin)),
-        OnboardingCapture::Returning => Some(added(Provider::Codex)),
-        _ => None,
-    };
-    if let Some(codex) = codex {
-        let copy = |provider: Provider, state| AccountCopy {
-            row_id: FoundLogin::new(login(provider, "")).row_id,
-            state,
-        };
-        session.onboarding_accounts_batch = AccountsBatch {
-            running: capture == OnboardingCapture::Copying,
-            copies: vec![
-                copy(Provider::Claude, added(Provider::Claude)),
-                copy(Provider::Codex, codex),
-            ],
-        };
-    }
-    let phase = match capture {
-        OnboardingCapture::SigningIn => NamedSignInPhase::Open,
-        OnboardingCapture::Duplicate => NamedSignInPhase::AlreadyConnected {
-            label: "Personal".to_owned(),
-        },
-        _ => return,
-    };
-    let provider = Provider::Codex.key();
-    match named_account(provider, NEW_NAME) {
-        Ok(account) => session.capture_named_sign_in(provider, account, phase),
-        Err(error) => tracing::warn!(%error, "the capture has no sign-in to show"),
-    }
-}
-
 /// The logins and the page, which the step keeps.
 pub(super) fn fill(capture: OnboardingCapture, cx: &mut Context<DesktopSession>) {
     let step = step(cx);
@@ -96,7 +52,7 @@ pub(super) fn fill(capture: OnboardingCapture, cx: &mut Context<DesktopSession>)
         step.page = StepPage::AddAccount;
         step.form = AddForm {
             provider: Provider::Codex,
-            name: NEW_NAME.to_owned(),
+            name: CAPTURED_NAME.to_owned(),
             replaces: None,
         };
         super::actions::focus_form_name(cx);

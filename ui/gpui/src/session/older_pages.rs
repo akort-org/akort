@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use akort_client::{LoadOlder, ThreadWindow};
-use gpui::{App, Context, SharedString};
+use gpui::{Context, SharedString};
 
 use super::DesktopSession;
-use crate::views::chat_view::registry;
+use crate::open_chats::redraw;
 
 /// Why a page is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,12 +52,6 @@ enum Stage {
 
 #[derive(Default)]
 pub(in crate::session) struct OlderPages(HashMap<String, Stage>);
-
-fn redraw(thread_id: &str, cx: &mut App) {
-    for view in registry::views_of(thread_id, cx) {
-        view.update(cx, |_, cx| cx.notify());
-    }
-}
 
 impl DesktopSession {
     pub(crate) fn older_status(&self, thread_id: &str) -> OlderStatus {

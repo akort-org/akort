@@ -7,7 +7,7 @@ use akort_proto::account_name::{NamedAccount, named_account};
 use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
 
 use crate::session::{
-    AccountCopyFailure, AccountCopyState, AccountsBatch, NamedSignInPhase, RefusedAt,
+    AccountCopyFailure, AccountCopyState, AccountsBatch, NamedSignInPhase, RefusedAt, found_row_id,
 };
 use crate::views::routing::add_account::{name_taken_text, shorten_host_home};
 use crate::views::routing::id_taken;
@@ -61,7 +61,7 @@ pub(super) struct FoundLogin {
 impl FoundLogin {
     pub(super) fn new(login: DetectedLogin) -> Self {
         Self {
-            row_id: format!("found-{}", login.provider.key()),
+            row_id: found_row_id(login.provider.key()),
             name: AccountName::new(login.provider, DEFAULT_NAME),
             login,
             ticked: true,

@@ -1,30 +1,11 @@
 //! Add account, step 3: the provider's own sign-in for the name on screen, and how it stands.
 
-use akort_proto::account_name::named_account;
-
 use super::add_source::with_form;
 use super::*;
 use crate::components::Tone;
 use crate::session::{NamedSignIn, NamedSignInPhase, RefusedAt};
 use account_setup::ProviderBinding;
 use gpui::Stateful;
-
-/// Shows a capture a sign-in that is open and not finished; the host is not asked for one.
-pub(crate) fn capture_open_sign_in(
-    session: &mut DesktopSession,
-    provider: &'static str,
-    name: &str,
-) {
-    let account = match named_account(provider, name) {
-        Ok(account) => account,
-        Err(error) => {
-            tracing::warn!(provider, %error, "the capture has no sign-in to show");
-            return;
-        }
-    };
-    add_source::prefill_account_name(session.entity_id, name);
-    session.capture_named_sign_in(provider, account, NamedSignInPhase::Open);
-}
 
 /// Starts the sign-in for the provider and name on screen, unless it is already starting.
 fn start(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {

@@ -289,7 +289,7 @@ pub(super) fn with_form<R>(session_id: EntityId, edit: impl FnOnce(&mut AddSourc
 }
 
 /// Fills in the name a capture shows.
-pub(crate) fn prefill_account_name(session_id: EntityId, name: &str) {
+pub(super) fn prefill_account_name(session_id: EntityId, name: &str) {
     with_form(session_id, |form| form.name = name.to_owned());
 }
 

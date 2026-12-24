@@ -189,6 +189,7 @@ impl DesktopSession {
             tree_outline_mode: false,
             tree_focused_subtree: None,
             window_registry: HashMap::new(),
+            popout_opener: None,
             main_window_id: None,
             watcher_enabled_overrides: HashMap::new(),
             mission_switch_seq: 0,

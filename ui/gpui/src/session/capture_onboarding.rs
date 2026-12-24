@@ -1,7 +1,20 @@
 //! The states of Step 01 the capture harness can show. A real host is never touched and no folder is read.
 
-use super::{AccountsBatch, DesktopSession};
-use crate::views::onboarding;
+use akort_client::shadow::atlas::{HARNESS_CLAUDE, HARNESS_CODEX};
+use akort_proto::account_name::named_account;
+
+use super::{
+    AccountCopy, AccountCopyFailure, AccountCopyState, AccountsBatch, DesktopSession,
+    NamedSignInPhase,
+};
+
+/// The name of the account a board adds.
+pub(crate) const CAPTURED_NAME: &str = "Client work";
+
+/// The row of Step 01 for the login found on this machine for a provider.
+pub(crate) fn found_row_id(provider_key: &str) -> String {
+    format!("found-{provider_key}")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OnboardingCapture {
@@ -55,6 +68,45 @@ impl DesktopSession {
             return;
         }
         self.onboarding_capture = Some(capture);
-        onboarding::seed_capture(self, capture);
+        self.seed_onboarding_capture(capture);
+    }
+
+    /// Copies and sign-ins, which the session keeps; the step fills in the rest itself.
+    fn seed_onboarding_capture(&mut self, capture: OnboardingCapture) {
+        let added = |provider: &str| AccountCopyState::Added {
+            account_id: format!("{provider}-personal"),
+        };
+        let codex = match capture {
+            OnboardingCapture::Copying => Some(AccountCopyState::Copying),
+            OnboardingCapture::Failed => {
+                Some(AccountCopyState::Failed(AccountCopyFailure::NoLogin))
+            }
+            OnboardingCapture::Returning => Some(added(HARNESS_CODEX)),
+            _ => None,
+        };
+        if let Some(codex) = codex {
+            let copy = |provider: &str, state| AccountCopy {
+                row_id: found_row_id(provider),
+                state,
+            };
+            self.onboarding_accounts_batch = AccountsBatch {
+                running: capture == OnboardingCapture::Copying,
+                copies: vec![
+                    copy(HARNESS_CLAUDE, added(HARNESS_CLAUDE)),
+                    copy(HARNESS_CODEX, codex),
+                ],
+            };
+        }
+        let phase = match capture {
+            OnboardingCapture::SigningIn => NamedSignInPhase::Open,
+            OnboardingCapture::Duplicate => NamedSignInPhase::AlreadyConnected {
+                label: "Personal".to_owned(),
+            },
+            _ => return,
+        };
+        match named_account(HARNESS_CODEX, CAPTURED_NAME) {
+            Ok(account) => self.capture_named_sign_in(HARNESS_CODEX, account, phase),
+            Err(error) => tracing::warn!(%error, "the capture has no sign-in to show"),
+        }
     }
 }

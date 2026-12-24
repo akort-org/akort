@@ -65,7 +65,7 @@ pub use agent::{
     sorted_model_approval_policies, sorted_thread_read_grants, thread_interests_live,
     to_proto_apply_timing, to_proto_context_policy, transcript_attachments_for_thread,
 };
-pub(crate) use capture_onboarding::OnboardingCapture;
+pub(crate) use capture_onboarding::{CAPTURED_NAME, OnboardingCapture, found_row_id};
 pub(crate) use capture_settings::CaptureSettings;
 #[cfg(test)]
 pub(crate) use chat_ux::turns::TURN_ITEMS_READ;
@@ -209,6 +209,7 @@ pub struct DesktopSession {
     pub tree_outline_mode: bool,
     pub tree_focused_subtree: Option<String>,
     pub window_registry: HashMap<WindowKey, WindowSlot>,
+    popout_opener: Option<popouts::OpenPopout>,
     pub main_window_id: Option<gpui::WindowId>,
     pub watcher_enabled_overrides: HashMap<String, bool>,
     /// Bumped on every mission switch; views reset what they keep per mission when it changes.

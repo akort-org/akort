@@ -12,6 +12,7 @@ use akort_client::{AkortStore, BackendMode, DeviceScope, MemoryDeviceStorage, co
 use akort_gpui::layout::{LayoutRects, compute_layout};
 use akort_gpui::session::{DesktopSession, WindowKey, WindowSlot, bootstrap_store};
 use akort_gpui::views::plan::render_plan;
+use akort_gpui::views::popout::open_popout_window;
 use gpui::{
     AppContext as _, Bounds, Context, DevicePixels, Entity, Font, FontId, FontMetrics, FontRun,
     GlyphId, IntoElement, LineLayout, Modifiers, NoopTextSystem, ParentElement, Pixels,
@@ -149,6 +150,7 @@ impl Harness {
         });
         let session = app
             .new(|cx| DesktopSession::new(rt, store, controls, "Backend", mission_id, false, cx));
+        session.update(&mut app, |s, _| s.set_popout_opener(open_popout_window));
         let (host, vcx) = app.add_window_view(|_, _| PlanHost {
             session: session.clone(),
             blank: false,

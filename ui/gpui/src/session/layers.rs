@@ -44,13 +44,10 @@ impl DesktopSession {
         self.top_overlay().is_some()
     }
 
-    /// Closes one layer; the shell owns its dropdown and closes that itself.
+    /// Closes one layer; the shell closes what its views own: the dropdown, a page inside a setup step, the unfolded sidebar.
     pub fn dismiss_layer(&mut self, target: DismissTarget, cx: &mut Context<Self>) {
         match target {
-            DismissTarget::SettingsSearch => {
-                self.clear_settings_query(cx);
-                crate::views::settings::search_field::fold_back(self, cx);
-            }
+            DismissTarget::SettingsSearch => self.clear_settings_query(cx),
             DismissTarget::ContextMenu => self.clear_main_window_context_menu(),
             DismissTarget::AccountPopover => self.close_account_popover(cx),
             DismissTarget::NewThreadPopover => self.close_new_thread_popover(cx),
@@ -70,11 +67,7 @@ impl DesktopSession {
             DismissTarget::SidebarDrawer => self.set_drawer_open(false, cx),
             DismissTarget::SettingsMenu => self.settings_menu = None,
             DismissTarget::Settings => self.close_settings(cx),
-            DismissTarget::ManagementView => {
-                if !crate::views::onboarding::dismiss_inside_step(self, cx) {
-                    self.open_management(None, cx);
-                }
-            }
+            DismissTarget::ManagementView => self.open_management(None, cx),
             DismissTarget::InlineAgent => self.back_to_tree(cx),
             DismissTarget::FocusedSubtree => self.tree_focused_subtree = None,
             DismissTarget::SelectedAgent => self.select_agent(None, cx),

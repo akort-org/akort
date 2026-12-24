@@ -7,6 +7,7 @@ use super::super::{DesktopSession, drafts::join_drafts};
 use super::settlement::is_accepted;
 use super::submission::{ComposerSubmission, is_awaiting_reply};
 use super::turns::{LiveInterest, ThreadTurns, is_stale};
+use crate::open_chats;
 use crate::v1;
 use crate::views::agent_chat::{self, StagedComposerAttachment, citations};
 use crate::views::coordinator;
@@ -174,7 +175,7 @@ impl DesktopSession {
             stage: Stage::Sending,
             thread_id: thread_id.clone(),
         });
-        agent_chat::show_latest(&thread_id, cx);
+        open_chats::show_latest(&thread_id, cx);
         cx.notify();
     }
 

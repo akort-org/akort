@@ -1,11 +1,11 @@
 //! Pop-out windows: identity, opening and titles.
 
-use gpui::{
-    AppContext as _, Bounds, Context, TitlebarOptions, Window, WindowBounds, WindowOptions, px,
-    size,
-};
+use gpui::{Context, Window};
 
 use super::{DesktopSession, PopoutSurface, WindowKey, WindowSlot, agent};
+
+/// Opens the window of a key whose registry slot is `Opening`.
+pub type OpenPopout = fn(&mut DesktopSession, WindowKey, &mut Window, &mut Context<DesktopSession>);
 
 impl DesktopSession {
     pub fn active_popout_key(&self) -> Option<WindowKey> {
@@ -27,6 +27,11 @@ impl DesktopSession {
 
     // ---- windows ---------------------------------------------------------
 
+    /// Every window whose content can ask for a pop-out installs this before it draws.
+    pub fn set_popout_opener(&mut self, open: OpenPopout) {
+        self.popout_opener = Some(open);
+    }
+
     /// Focuses a live pop-out for `key`, coalesces a pending open, or opens one sharing this session.
     pub fn open_or_focus_popout(
         &mut self,
@@ -47,47 +52,13 @@ impl DesktopSession {
             }
             None => {}
         }
+        let Some(open) = self.popout_opener else {
+            tracing::error!(?key, "no window installed a pop-out opener");
+            return self.fail("This window cannot open pop-outs", cx);
+        };
         self.window_registry
             .insert(key.clone(), WindowSlot::Opening);
-        let title = self.popout_title(&key);
-        let bounds = Bounds::centered(
-            window.display(cx).map(|d| d.id()),
-            size(px(1100.0), px(820.0)),
-            cx,
-        );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
-            app_id: Some("akort".to_owned()),
-            ..Default::default()
-        };
-        let session = cx.entity();
-        let view_key = key.clone();
-        let task = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| crate::views::popout::PopoutView::new(session, view_key, window, cx))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |session, cx| {
-                match result {
-                    Ok(handle) => {
-                        session
-                            .window_registry
-                            .insert(key, WindowSlot::Open(handle.into()));
-                    }
-                    Err(error) => {
-                        session.window_registry.remove(&key);
-                        session.last_error = Some(format!("open window: {error}"));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        open(self, key, window, cx);
     }
 
     /// Project, mission, target and machine, per the window title contract.

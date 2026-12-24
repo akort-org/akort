@@ -1,6 +1,9 @@
 //! Pop-out window: one surface of the shared session in its own OS window; closing it never stops work.
 
 mod breadcrumb;
+mod open;
+
+pub use open::open_popout_window;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,6 +76,7 @@ impl PopoutView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        session.update(cx, |s, _| s.set_popout_opener(open_popout_window));
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
         let observe_store = cx.subscribe(&session, |_, _, _: &SessionEvent, cx| cx.notify());
         let (selected_pr_id, pr_sub_tab, pr_diff_open) = {

@@ -3,7 +3,9 @@
 use gpui::{Context, Window};
 
 use crate::shortcuts::{DismissTarget, DismissTopLayer};
+use crate::views::onboarding;
 use crate::views::overlays;
+use crate::views::settings::search_field;
 
 use super::RootView;
 
@@ -28,9 +30,17 @@ impl RootView {
                     cx.notify();
                 }
             }),
-            Some(target) => self
-                .session
-                .update(cx, |session, cx| session.dismiss_layer(target, cx)),
+            Some(target) => self.session.update(cx, |session, cx| {
+                if target == DismissTarget::ManagementView
+                    && onboarding::dismiss_inside_step(session, cx)
+                {
+                    return cx.notify();
+                }
+                session.dismiss_layer(target, cx);
+                if target == DismissTarget::SettingsSearch {
+                    search_field::fold_back(session, cx);
+                }
+            }),
             None => {}
         }
     }

@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use gpui::{App, AppContext as _, Entity, Global, SharedString, WindowId};
 
 use super::view::{ChatView, RowGap};
+use crate::open_chats::OpenChats;
+use crate::views::agent_chat;
 use crate::views::agent_chat::selectable_text::ActiveAssistantSelection;
 
 /// Conversations kept after they leave the screen.
@@ -101,6 +103,12 @@ pub(crate) fn open(
                     "conversation without a window; another one of this thread would share its scroll and selection"
                 );
             }
+            if !cx.has_global::<OpenChats>() {
+                cx.set_global(OpenChats {
+                    redraw,
+                    show_latest: agent_chat::show_latest,
+                });
+            }
             Entry {
                 slot,
                 thread_id: SharedString::from(thread_id.to_owned()),
@@ -159,6 +167,12 @@ pub(crate) fn views_of(thread_id: &str, cx: &App) -> Vec<Entity<ChatView>> {
         .flatten()
         .filter(|e| e.thread_id == *thread_id);
     of_thread.map(|entry| entry.view.clone()).collect()
+}
+
+fn redraw(thread_id: &str, cx: &mut App) {
+    for view in views_of(thread_id, cx) {
+        view.update(cx, |_, cx| cx.notify());
+    }
 }
 
 /// Selects text in `view` and nowhere else, so copy and quote have one source.

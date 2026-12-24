@@ -16,6 +16,7 @@ pub mod layout;
 #[doc(hidden)]
 pub mod mcp_servers;
 pub(crate) mod mission_lookup;
+pub(crate) mod open_chats;
 pub mod perf;
 #[doc(hidden)]
 pub mod pr_summary;

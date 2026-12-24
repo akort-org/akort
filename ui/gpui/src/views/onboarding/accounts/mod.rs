@@ -17,7 +17,6 @@ mod state;
 mod view;
 
 pub(crate) use actions::dismiss_inside_step;
-pub(crate) use capture::seed as seed_capture;
 pub(super) use copy::StepView;
 pub(super) use state::step_view;
 pub(super) use view::render_step_accounts;

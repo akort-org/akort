@@ -8,8 +8,8 @@ use super::add_account_sign_in::render_sign_in;
 use super::add_source::{Field, Way, text_input, with_form};
 use super::*;
 use crate::components::Tone;
-use crate::session::{NamedSignIn, NamedSignInPhase, RefusedAt};
-use crate::views::settings::page::content_width;
+use crate::session::{CaptureSettings, NamedSignIn, NamedSignInPhase, RefusedAt};
+use crate::views::settings::page::{content_width, first_time};
 use crate::views::settings::parts::page_title;
 use crate::views::settings::widgets::input_frame;
 use account_setup::ProviderBinding;
@@ -26,6 +26,16 @@ pub(in crate::views) fn render_add_account(
 ) -> Div {
     let bump = layout.type_bump;
     let snapshot = &session.snapshot;
+    if let Some(CaptureSettings::AccountName(name)) = session.capture_settings_state
+        && first_time(
+            session.entity_id,
+            session.settings_visit_seq(),
+            "account-capture",
+            cx,
+        )
+    {
+        add_source::prefill_account_name(session.entity_id, name);
+    }
     let binding = add_source::bind_for_visit(session, provider, cx);
     let rows = table_rows(snapshot, now_unix_secs(session, cx));
     let refusal = match (binding, provider) {

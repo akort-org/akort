@@ -2,10 +2,10 @@
 
 use akort_client::shadow::atlas::{ACCOUNT_CODEX_TEAM, HARNESS_CODEX, PROJECT_ATLAS};
 use akort_client::{AkortStore, ClientError};
+use akort_proto::account_name::named_account;
 
-use super::DesktopSession;
+use super::{DesktopSession, NamedSignInPhase};
 use crate::project_palette::ProjectColor;
-use crate::views::routing;
 
 const ACCOUNT_NAME: &str = "Client work";
 const FOLDERS: [(&str, &str); 2] = [
@@ -23,6 +23,8 @@ pub(crate) enum CaptureSettings {
         letters: &'static str,
         color: ProjectColor,
     },
+    /// The name already typed on Add account.
+    AccountName(&'static str),
 }
 
 impl DesktopSession {
@@ -69,10 +71,23 @@ impl DesktopSession {
                 });
             }
             "settings-add-account-pending" => {
-                routing::capture_open_sign_in(self, HARNESS_CODEX, ACCOUNT_NAME);
+                self.capture_open_sign_in(HARNESS_CODEX, ACCOUNT_NAME);
             }
-            _ => routing::prefill_account_name(self.entity_id, ACCOUNT_NAME),
+            _ => self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME)),
         }
+    }
+
+    /// Shows a sign-in that is open and not finished; the host is not asked for one.
+    fn capture_open_sign_in(&mut self, provider: &'static str, name: &'static str) {
+        let account = match named_account(provider, name) {
+            Ok(account) => account,
+            Err(error) => {
+                tracing::warn!(provider, %error, "the capture has no sign-in to show");
+                return;
+            }
+        };
+        self.capture_settings_state = Some(CaptureSettings::AccountName(name));
+        self.capture_named_sign_in(provider, account, NamedSignInPhase::Open);
     }
 
     fn read_from_host(

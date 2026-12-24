@@ -13,7 +13,7 @@ use crate::shortcuts::ROOT_KEY_CONTEXT;
 use crate::theme;
 use crate::views::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use crate::views::settings::search_field;
-use crate::views::{details, repaint};
+use crate::views::{details, popout, repaint};
 
 use super::{
     Regions, RootModel, RootView, ShellRegion, ShellUiState, Splitter, arrange, layout_for,
@@ -73,6 +73,7 @@ impl RootView {
         let main_window_id = window.window_handle().window_id();
         let setup_decided = session.update(cx, |s, cx| {
             s.main_window_id = Some(main_window_id);
+            s.set_popout_opener(popout::open_popout_window);
             if std::mem::take(&mut s.capture_design_inspector) {
                 details::open_design_inspector(s, None, cx);
             }

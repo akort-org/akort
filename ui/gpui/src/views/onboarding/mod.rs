@@ -22,9 +22,9 @@ pub use crate::projects_cache::{
     last_created_project_id_for_env, merge_projects_page_for_tests, open_create_project_flow,
     should_offer_create_project, submit_create_project,
 };
+pub(crate) use accounts::dismiss_inside_step;
 #[cfg(any(test, debug_assertions))]
 pub use accounts::search_accounts_in_for_tests;
-pub(crate) use accounts::{dismiss_inside_step, seed_capture};
 pub use shell::{OnboardingStageGeometry, onboarding_stage_geometry};
 pub use state::{
     WorkflowMode, enabled_workflow_stages, reset_onboarding_ui_state, set_workflow_mode,
