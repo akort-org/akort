@@ -9,7 +9,7 @@ use super::draining::DRAIN_REFUSED_LAUNCHES;
 use super::ledger::ledger_scrub;
 use super::reads::canonical_browser_read_scope;
 use super::*;
-use crate::authz::ReadScope;
+use crate::authz::{self, ActorKind, ReadScope};
 use crate::clock::ManualClock;
 use crate::error::DaemonError;
 use crate::fixture::{self, at, ids};

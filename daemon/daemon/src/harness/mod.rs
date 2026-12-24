@@ -47,7 +47,6 @@ pub const CAPABILITY_KEYS: [&str; 9] = [
     "low_memory",
 ];
 
-pub const OUTBOX_KIND_MCP_SERVER_DRAIN: &str = "mcp_server_drain";
 pub const ROLE_CONFIG_META_PREFIX: &str = "role.config.";
 pub const MCP_SERVER_GENERATION_META_PREFIX: &str = "mcp_server_generation:";
 
@@ -67,6 +66,8 @@ pub struct AdapterDescriptor {
     pub capabilities: [CapabilitySupport; 9],
 }
 
+pub use crate::outbox::{McpServerDrainAction, McpServerDrainEvent, OUTBOX_KIND_MCP_SERVER_DRAIN};
+pub use crate::session::{ProviderSignal, QuotaWindowKind};
 use CapabilitySupport::{Partial as P, Supported as S, Unavailable as U, Unknown as Q};
 
 pub const LAUNCH_ADAPTERS: [AdapterDescriptor; 4] = [
@@ -290,20 +291,6 @@ pub fn effective_capabilities(
             }
         })
         .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum McpServerDrainAction {
-    Disable,
-    Remove,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct McpServerDrainEvent {
-    pub server_key: String,
-    pub action: McpServerDrainAction,
-    pub revision: u64,
 }
 
 /// The `SetMcpServer` config policy; admission and decide both run it, so neither can drift.
@@ -1143,30 +1130,8 @@ impl AkortDaemon {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProviderSignal {
-    pub http_status: Option<u16>,
-    pub network_failure: bool,
-    pub quota_window: Option<QuotaWindowKind>,
-    /// `None` only when the provider gave no wait; [`UNUSABLE_RETRY_AFTER_MS`] when it gave one that cannot be used.
-    pub retry_after_ms: Option<u64>,
-    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub session_missing: bool,
-    pub credential_rejected: bool,
-    pub unknown_model: bool,
-    pub invalid_route: bool,
-    pub reason_code: String,
-}
-
 /// A supplied but malformed or oversized wait: no deadline can be derived, so a timer hold on it is Owner-only.
 pub const UNUSABLE_RETRY_AFTER_MS: u64 = u64::MAX;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuotaWindowKind {
-    Burst,
-    FiveHour,
-    Weekly,
-}
 
 pub fn classify(signal: &ProviderSignal) -> ErrorClass {
     if signal.credential_rejected || signal.unknown_model || signal.invalid_route {

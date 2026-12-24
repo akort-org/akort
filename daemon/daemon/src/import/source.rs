@@ -5,7 +5,7 @@
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
@@ -27,6 +27,9 @@ pub use super::snapshots::{
     ImportError, LoadedThreadTurns, MigrationItemMeta, MigrationMcpServer, MigrationMcpTransport,
     MigrationPlan, MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn,
     load_snapshot_threads_turns,
+};
+pub use crate::fsutil::{
+    Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,
 };
 
 pub(super) const MAX_DEPTH: usize = 32;
@@ -145,81 +148,6 @@ pub struct Scan {
 
 #[allow(dead_code)]
 pub type ScannedSource = Scan;
-
-/// Why a path failed containment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Uncontained {
-    Invalid,
-    Missing,
-}
-
-/// Strips the Windows verbatim `\\?\` prefix from standard drive-letter paths (`\\?\X:\...` -> `X:\...`).
-pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
-    let Some(s) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let bytes = s.as_bytes();
-    if bytes.len() >= 7
-        && s.starts_with(r"\\?\")
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-        && bytes[6] == b'\\'
-    {
-        return PathBuf::from(&s[4..]);
-    }
-    path.to_path_buf()
-}
-
-/// The one containment rule for a source or bound repo root: absolute, no `.`/`..`, already canonical (no
-/// symlinked component), existing, and disjoint from the daemon state dir.
-pub fn contained_path(given: &Path, state_dir: &Path) -> Result<PathBuf, Uncontained> {
-    if given.as_os_str().is_empty()
-        || !given.is_absolute()
-        || given
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err(Uncontained::Invalid);
-    }
-    let canonical = match fs::canonicalize(given) {
-        Ok(path) => path,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Err(Uncontained::Missing),
-        Err(_) => return Err(Uncontained::Invalid),
-    };
-    let canon_norm = strip_windows_verbatim(&canonical);
-    let given_norm = strip_windows_verbatim(given);
-    if canon_norm != given_norm {
-        return Err(Uncontained::Invalid);
-    }
-    let state = fs::canonicalize(state_dir).map_err(|_| Uncontained::Invalid)?;
-    let state_norm = strip_windows_verbatim(&state);
-    if canon_norm.starts_with(&state_norm) || state_norm.starts_with(&canon_norm) {
-        return Err(Uncontained::Invalid);
-    }
-    if cfg!(windows) && given_norm == given {
-        Ok(canon_norm)
-    } else {
-        Ok(canonical)
-    }
-}
-
-/// [`contained_path`] that is also a real directory (no `.git` required).
-pub fn contained_dir(given: &Path, state_dir: &Path) -> Result<PathBuf, Uncontained> {
-    let root = contained_path(given, state_dir)?;
-    if !fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
-        return Err(Uncontained::Invalid);
-    }
-    Ok(root)
-}
-
-/// [`contained_path`] that is also a git work tree root.
-pub fn contained_repo(given: &Path, state_dir: &Path) -> Result<PathBuf, Uncontained> {
-    let root = contained_dir(given, state_dir)?;
-    if fs::symlink_metadata(root.join(".git")).is_err() {
-        return Err(Uncontained::Invalid);
-    }
-    Ok(root)
-}
 
 pub(super) fn rejected(reason: Uncontained) -> Rejection {
     match reason {

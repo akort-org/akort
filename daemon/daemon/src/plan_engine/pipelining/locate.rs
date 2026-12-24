@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
 use rusqlite::{OptionalExtension as _, params};
-use serde::{Deserialize, Serialize};
 
 use super::git::{Head, RepoGit, WorktreeEntry, needs, short_branch};
 use super::{NeedsReconcile, ReconcileReason};
 use crate::error::{Rejection, issue};
+pub(crate) use crate::pipelining::Locator;
 use crate::plan_engine::lane_pr;
 use crate::state::DaemonState;
 use crate::storage::Tx;
@@ -51,12 +51,6 @@ impl RepoBinding {
             repo_root: repo_root.into(),
         }))
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Locator {
-    Worktree(PathBuf),
-    Branch(String),
 }
 
 /// `branch` is the short name.

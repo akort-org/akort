@@ -11,6 +11,7 @@ use crate::harness::pool::SessionKey;
 use crate::harness::session_store::{self as store, HandleState, SessionHandle};
 use crate::mcp::preamble::estimate_tokens;
 use crate::mission::{mission_of_agent, pause_phase, restart_seeded_in_tx};
+pub use crate::session::FRESH_CHECKPOINT_PREFIX;
 use crate::storage::Tx;
 use crate::transcript::{saturated_range, unreadable};
 
@@ -45,8 +46,6 @@ pub const HANDOFF_BUDGET_TOKENS: usize = 1_500;
 pub const ARTIFACT_PREFIX: &str = "handoff:";
 /// A Keep packet's `artifact_ref`: the thread's own transcript is the payload.
 pub const TRANSCRIPT_ARTIFACT_PREFIX: &str = "transcript:";
-/// `session_handles.checkpoint_ref` of a target that discarded its history through this ordinal.
-pub const FRESH_CHECKPOINT_PREFIX: &str = "fresh:";
 
 const RETIRE_MARKER_PREFIX: &str = "retire:";
 const EXCERPT_BYTES: usize = 240;

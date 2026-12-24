@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use super::super::{
     BaselineChange, Basis, BumpObservation, ContractBump, DepUpdate, IntentClaim, Locator,
-    NeedsReconcile, Plan, ReconcileReason,
+    NeedsReconcile, Plan, Proof, ReconcileReason, SpeculativeDep,
 };
 use super::*;
 use crate::AkortDaemon;

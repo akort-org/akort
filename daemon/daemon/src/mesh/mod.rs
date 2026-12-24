@@ -1,8 +1,10 @@
 //! Sovereign mesh runtime (plan 3D-1): connection context, policy, interlock, clocks and seam traits.
 
+mod account_locks;
 pub mod bundle;
 pub mod clock;
 pub mod coord_tunnel;
+mod credential_row;
 pub mod credentials;
 pub mod dialer;
 pub mod dispatch;
@@ -18,6 +20,7 @@ pub mod peer_lane;
 pub mod peer_router;
 pub mod policy;
 pub mod promotion;
+mod push;
 pub mod quarantine;
 pub mod read_auth;
 pub mod refresh;
@@ -28,6 +31,7 @@ pub mod vault;
 pub mod worktree_pool;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -35,7 +39,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use tokio::sync::watch;
 use tokio_stream::Stream;
 use tokio_stream::wrappers::WatchStream;
@@ -1082,6 +1086,25 @@ macro_rules! failpoint_async {
             Ok::<(), $crate::error::DaemonError>(())
         }
     }};
+}
+
+/// Evicts every cached grant row of a device; run in the revoke, downgrade or grant-revoke transaction.
+pub fn evict_device(sql: &Connection, device_id: &str) -> rusqlite::Result<usize> {
+    sql.prepare_cached("DELETE FROM peer_snapshot_cache WHERE device_id = ?1")?
+        .execute(params![device_id])
+}
+
+/// Evicts every cached row served by a peer; run in the unlink transaction.
+pub fn evict_peer(sql: &Connection, peer_env_id: &str) -> rusqlite::Result<usize> {
+    sql.prepare_cached("DELETE FROM peer_snapshot_cache WHERE peer_env_id = ?1")?
+        .execute(params![peer_env_id])
+}
+
+/// What tonic attaches to every request on a TLS or Noise connection: its `ConnCtx` and real peer.
+#[derive(Debug, Clone)]
+pub struct MeshConnectInfo {
+    pub ctx: ConnCtx,
+    pub remote_addr: Option<SocketAddr>,
 }
 
 #[cfg(test)]

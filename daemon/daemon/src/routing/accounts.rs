@@ -39,6 +39,8 @@ mod identity;
 mod login_process;
 mod login_receipt;
 mod named_login;
+#[cfg(any(windows, test))]
+pub(crate) use crate::fsutil::is_unique_file_id;
 use login_process::{LoginEnv, login_env, make_login_dirs, spawn_login};
 pub(crate) use login_receipt::LOGIN_SESSION_KIND;
 use login_receipt::{LoginEnd, LoginReceipt};
@@ -561,13 +563,6 @@ fn resolve_links_lexically(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(resolved)
-}
-
-/// Whether a Windows `(volume serial, legacy file index)` pair can identify a file: ReFS and some network
-/// filesystems report 0 or `u64::MAX` when no unique 64-bit ID exists, and such a pair proves nothing.
-#[cfg(any(windows, test))]
-pub(crate) fn is_unique_file_id(serial: u64, index: u64) -> bool {
-    serial != 0 && index != 0 && index != u64::MAX
 }
 
 /// `path`'s `(st_dev, st_ino)` (Windows: volume serial and file index), following symlinks like `std::fs::metadata`.

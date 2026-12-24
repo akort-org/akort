@@ -19,6 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::error::DaemonError;
+pub(crate) use crate::fsutil::{
+    atomic_write_secure_file, ensure_secure_dir, fsync_dir, reject_if_symlink,
+};
 use crate::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, VerifiedManifest, is_lowercase_hex, validate_safe_version,
     validate_update_url,
@@ -518,51 +521,6 @@ pub fn remove_staged_version(state_dir: &Path, version: &str) -> Result<(), Daem
     }
     reject_if_symlink(&version_dir)?;
     std::fs::remove_dir_all(&version_dir)?;
-    Ok(())
-}
-
-/// Atomically writes `bytes` to `target` via sibling temp file + `fsync` + `rename` + parent dir `fsync`.
-pub(crate) fn atomic_write_secure_file(target: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
-    use std::io::Write;
-    let parent = target
-        .parent()
-        .ok_or_else(|| DaemonError::Invalid("target path has no parent directory".into()))?;
-    ensure_secure_dir(parent)?;
-    reject_if_symlink(target)?;
-
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| DaemonError::Invalid("target path has invalid file name".into()))?;
-    let tmp = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::now_v7()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    let write_res: Result<(), DaemonError> = (|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    fsync_dir(parent)?;
     Ok(())
 }
 
@@ -1184,50 +1142,6 @@ fn emit_progress(
             total_bytes,
         });
     }
-}
-
-pub(crate) fn ensure_secure_dir(path: &Path) -> Result<(), DaemonError> {
-    let created = if path.exists() {
-        reject_if_symlink(path)?;
-        false
-    } else {
-        std::fs::create_dir_all(path)?;
-        true
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if created && let Some(parent) = path.parent() {
-        fsync_dir(parent)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn reject_if_symlink(path: &Path) -> Result<(), DaemonError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(DaemonError::QuarantineRejected(format!(
-            "refusing symlink in updater state path: {}",
-            path.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-pub(crate) fn fsync_dir(dir: &Path) -> Result<(), DaemonError> {
-    #[cfg(unix)]
-    {
-        let handle = std::fs::File::open(dir)?;
-        handle.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -22,6 +22,15 @@ use crate::harness::session_store::{
     DispatchAuthorization, DispatchBlock, DispatchCheck, TurnFence, check_dispatch,
     revalidate_dispatch, turn_fence,
 };
+pub(crate) use crate::ledger::{
+    bump, descendants, enum_field, expect_revision, meta, mission_of_agent, pause_phase, required,
+    revision, target,
+};
+pub(crate) use crate::outbox::AGENT_OUTBOX_KINDS;
+pub use crate::outbox::{
+    OUTBOX_KIND_CANCEL_TURN, OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_SEND, OUTBOX_KIND_STEER,
+    is_agent_outbox_kind,
+};
 use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx, blob_payload};
@@ -33,25 +42,6 @@ pub mod rotation;
 pub mod title;
 pub mod watchers;
 pub mod waves;
-
-pub const OUTBOX_KIND_STEER: &str = "steer_agent";
-pub const OUTBOX_KIND_RESTART_AGENT: &str = "restart_agent";
-pub const OUTBOX_KIND_SEND: &str = "send_agent";
-/// Stop's cancel of the attempt it found open; claimed ahead of the resume fence.
-pub const OUTBOX_KIND_CANCEL_TURN: &str = "cancel_turn";
-
-/// Every kind the agent outbox worker claims, in the order of the `IN (?1..?4)` lists below.
-const AGENT_OUTBOX_KINDS: [&str; 4] = [
-    OUTBOX_KIND_STEER,
-    OUTBOX_KIND_RESTART_AGENT,
-    OUTBOX_KIND_SEND,
-    OUTBOX_KIND_CANCEL_TURN,
-];
-
-/// Whether an outbox kind is runtime work the gated agent outbox worker dispatches.
-pub fn is_agent_outbox_kind(kind: &str) -> bool {
-    AGENT_OUTBOX_KINDS.contains(&kind)
-}
 
 pub fn cancel_intent_key(attempt_intent_key: &str) -> String {
     format!("cancel:{attempt_intent_key}")
@@ -411,70 +401,10 @@ struct ClaimedAgentIntent {
     promoted_send_item_id: Option<String>,
 }
 
-pub(crate) fn meta(
-    meta: &Option<v1::CommandMeta>,
-) -> Result<&v1::CommandMeta, crate::error::Rejection> {
-    meta.as_ref().ok_or_else(invalid)
-}
-
-pub(crate) fn target(
-    meta_field: &Option<v1::CommandMeta>,
-) -> Result<&v1::Target, crate::error::Rejection> {
-    meta(meta_field)?.target.as_ref().ok_or_else(invalid)
-}
-
-pub(crate) fn required(value: Option<&String>) -> Result<String, crate::error::Rejection> {
-    value.filter(|v| !v.is_empty()).cloned().ok_or_else(invalid)
-}
-
-pub(crate) fn expect_revision(
-    meta_field: &Option<v1::CommandMeta>,
-    current: u64,
-) -> Result<(), crate::error::Rejection> {
-    if meta(meta_field)?.expected_revision == current {
-        Ok(())
-    } else {
-        Err(revision_conflict(current))
-    }
-}
-
-pub(crate) fn enum_field<E: TryFrom<i32>>(
-    field: &'static str,
-    raw: Option<i32>,
-) -> Result<E, crate::error::Rejection> {
-    akort_proto::require_enum(field, raw).map_err(|_| invalid())
-}
-
-pub(crate) fn revision(value: &Option<v1::Ref>) -> u64 {
-    value.as_ref().map(|r| r.revision).unwrap_or_default()
-}
-
-/// Increments the revision on a row's `Ref`, returning the new revision.
-pub(crate) fn bump(value: &mut Option<v1::Ref>) -> u64 {
-    let r = value.get_or_insert_with(Default::default);
-    r.revision += 1;
-    r.revision
-}
-
 pub(crate) fn agent_target(
     meta_field: &Option<v1::CommandMeta>,
 ) -> Result<String, crate::error::Rejection> {
     required(target(meta_field)?.entity_id.as_ref())
-}
-
-pub(crate) fn mission_of_agent(state: &DaemonState, agent_id: &str) -> Option<String> {
-    state
-        .internal
-        .agents
-        .get(agent_id)
-        .map(|meta| meta.mission_id.clone())
-}
-
-pub(crate) fn pause_phase(mission: &v1::Mission) -> v1::PausePhase {
-    mission
-        .pause_phase
-        .and_then(|raw| v1::PausePhase::try_from(raw).ok())
-        .unwrap_or(v1::PausePhase::Live)
 }
 
 /// Recomputes derived mission counts after agent or request transitions; writes only on change.
@@ -1726,27 +1656,6 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
     }
     scheduler::release_pin(tx, agent_id, v1::RouteEventKind::Stopped, "explicit_stop")?;
     Ok(true)
-}
-
-pub(crate) fn descendants(state: &DaemonState, root_id: &str) -> Vec<(String, u32)> {
-    let mut children: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for (id, agent) in &state.tables.agents {
-        if let Some(parent) = agent.parent_id.as_deref() {
-            children.entry(parent).or_default().push(id.as_str());
-        }
-    }
-    let mut out = vec![(root_id.to_owned(), 0)];
-    let mut index = 0;
-    while index < out.len() {
-        let (id, depth) = out[index].clone();
-        if let Some(kids) = children.get(id.as_str()) {
-            for kid in kids {
-                out.push(((*kid).to_owned(), depth + 1));
-            }
-        }
-        index += 1;
-    }
-    out
 }
 
 pub(crate) fn stop_agent(tx: &mut Tx, request: &v1::StopAgentRequest) -> Decision {

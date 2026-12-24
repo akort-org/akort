@@ -19,6 +19,8 @@ use tonic::{Request, Response, Status};
 
 use crate::authz::{self, ActorKind, ReadScope, UnknownBridge};
 use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
+#[cfg(unix)]
+pub use crate::ipc::bind_uds;
 use crate::mesh::policy::{self, Rpc, Verdict};
 use crate::mesh::transport::MeshConnectInfo;
 use crate::mesh::{self, ConnCtx};
@@ -1782,13 +1784,6 @@ pub async fn serve_with_shutdown(
     }
     served?;
     Ok(())
-}
-
-#[cfg(unix)]
-pub async fn bind_uds(
-    socket_path: &std::path::Path,
-) -> Result<tokio::net::UnixListener, crate::DaemonError> {
-    crate::ipc::bind_local_uds(socket_path).await
 }
 
 #[cfg(unix)]

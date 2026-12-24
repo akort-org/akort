@@ -22,11 +22,10 @@ use super::{
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
+pub use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION, is_process_effect_kind};
 use crate::state::{DaemonState, LeaseScopeState, ref_id};
 use crate::storage::{Tx, blob_payload};
 
-pub const KIND_LEASE_REVOCATION: &str = "lease_revocation";
-pub const KIND_KILL_PROCESS: &str = "kill_process";
 /// Tags an Owner confirm of a fence rearmed beside unreadable rows, on its receipt and its ledger outcome.
 pub const DEGRADED_UNREADABLE_ROSTER: &str = "degraded:unreadable_roster";
 
@@ -34,13 +33,6 @@ const RETRY_BASE: Duration = Duration::from_millis(250);
 const RETRY_CAP: Duration = Duration::from_secs(30);
 /// New identities one roster may take; a fence that could not bind one stays unproven.
 pub const MAX_ROSTER: usize = 1024;
-
-pub fn is_process_effect_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        KIND_LEASE_REVOCATION | KIND_KILL_PROCESS | KIND_LEASE_SCOPE
-    )
-}
 
 /// One process a roster must prove gone; every field is part of its proof key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

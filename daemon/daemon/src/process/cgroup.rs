@@ -18,11 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{holder_agents, holder_processes, ownership_revision};
 use crate::harness::session_store::{self, HandleState, LaunchMarker};
+pub use crate::outbox::KIND_LEASE_SCOPE;
 use crate::state::{DaemonState, InternalState, LeaseScope, LeaseScopeState, ScopeParent};
 use crate::storage::Tx;
 
-/// Outbox kind of the post-commit `mkdir` a grant stages; drained by the process-effects worker.
-pub const KIND_LEASE_SCOPE: &str = "lease_scope";
 #[cfg(target_os = "linux")]
 const LEASES_DIR: &str = "leases";
 

@@ -13,12 +13,12 @@ use crate::mission::rotation;
 use crate::state::{DaemonState, ref_id};
 use crate::storage::{EventPage, LogBounds, LoggedEvent, log_bounds, read_events};
 use crate::stream::EventScope;
+pub use crate::tokens::{MAX_DELTA_PREAMBLE_TOKENS, MAX_SECTION_BYTES, estimate_tokens};
+pub(crate) use crate::tokens::{PROSE_BYTES_PER_TOKEN, TokenMeter};
 
 const ROTATION_SEED_LABEL_PREFIX: &str = "rotation_seed:";
-pub const MAX_SECTION_BYTES: usize = 3_800;
 pub const HARD_SECTION_LIMIT_BYTES: usize = 4_000;
 pub const TARGET_DELTA_PREAMBLE_TOKENS: usize = 256;
-pub const MAX_DELTA_PREAMBLE_TOKENS: usize = 512;
 /// Byte ceiling implied by the pessimistic estimator: no byte costs less than half a token.
 pub const MAX_DELTA_PREAMBLE_BYTES: usize = MAX_DELTA_PREAMBLE_TOKENS * PROSE_BYTES_PER_TOKEN;
 
@@ -81,41 +81,6 @@ pub fn render_doc_hints(hints: &[DocHint]) -> String {
         out.push_str(&piece);
     }
     out
-}
-
-/// ASCII letters and whitespace tokenize at ~4 bytes/token in practice; counting 2 keeps the estimate above any real tokenizer.
-const PROSE_BYTES_PER_TOKEN: usize = 2;
-
-/// Additive, pessimistic token meter: digits, punctuation and every byte of non-ASCII text cost one token each.
-#[derive(Debug, Clone, Copy, Default)]
-struct TokenMeter {
-    fixed: usize,
-    prose_bytes: usize,
-}
-
-impl TokenMeter {
-    fn push(&mut self, text: &str) {
-        for ch in text.chars() {
-            if ch.is_ascii_alphabetic() || ch.is_ascii_whitespace() {
-                self.prose_bytes += 1;
-            } else {
-                self.fixed += ch.len_utf8();
-            }
-        }
-    }
-
-    fn with(mut self, text: &str) -> Self {
-        self.push(text);
-        self
-    }
-
-    const fn tokens(&self) -> usize {
-        self.fixed + self.prose_bytes.div_ceil(PROSE_BYTES_PER_TOKEN)
-    }
-}
-
-pub fn estimate_tokens(text: &str) -> usize {
-    TokenMeter::default().with(text).tokens()
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> &str {

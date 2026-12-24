@@ -30,6 +30,9 @@ pub mod scope;
 pub mod shape;
 pub mod verify;
 
+pub use crate::fsutil::canonical_path;
+pub use crate::ledger::canonical_scope;
+pub(crate) use crate::ledger::{is_node_archived, node_target};
 use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
 use pipelining::launch::LaunchKind;
@@ -46,12 +49,6 @@ pub(crate) use verify::plan_verify_lane;
 pub const MAX_GRANT_PATHS: usize = 512;
 /// Cap on inline `CompactPlanRequest.selection`; larger selections go through a staged `selection_ref`.
 pub const MAX_COMPACT_SELECTION: usize = 4096;
-
-pub(super) fn node_target(
-    meta_field: &Option<v1::CommandMeta>,
-) -> Result<String, crate::error::Rejection> {
-    required(target(meta_field)?.node_id.as_ref())
-}
 
 pub(super) fn live_node(tx: &Tx, node_id: &str) -> Result<v1::PlanNode, crate::error::Rejection> {
     tx.get::<v1::PlanNode>(node_id)
@@ -243,32 +240,6 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
         pipelining::hooks::on_adoption_ended(tx, &node_id)?;
     }
     Ok(Accepted::completed(rev, result))
-}
-
-/// Canonical repository-relative path; rejects absolute, parent-escaping or empty paths.
-pub fn canonical_path(path: &str) -> Option<String> {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return None,
-            other => parts.push(other),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-/// A grant scope: a canonical file path, or a canonical directory keeping its trailing `/` marker.
-pub fn canonical_scope(path: &str) -> Option<String> {
-    let canonical = canonical_path(path)?;
-    Some(if path.ends_with('/') {
-        canonical + "/"
-    } else {
-        canonical
-    })
 }
 
 pub(super) fn lock_key(repo_id: &str, path: &str) -> String {
@@ -3026,20 +2997,6 @@ pub enum SettleOutcome {
         conflicting: bool,
     },
     AlreadyObserved,
-}
-
-pub(crate) fn is_node_archived(
-    sql: &rusqlite::Connection,
-    node_id: &str,
-) -> Result<bool, crate::error::Rejection> {
-    sql.query_row(
-        "SELECT 1 FROM archived_plan_nodes WHERE node_id = ?1 LIMIT 1",
-        params![node_id],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|found| found.is_some())
-    .map_err(|_| issue(IssueCode::Unsupported))
 }
 
 fn is_archived(

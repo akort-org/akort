@@ -21,6 +21,11 @@ use crate::authz::CanonicalRole;
 use crate::daemon::AkortDaemon;
 use crate::mcp::advisories::{AdvisoryTracker, CommandSample, SampleSession, UsageSample};
 use crate::process::{ProcessHost, ProcfsHost};
+pub use crate::redact::{bearer_spans, is_bearer_char, redact_bearers};
+pub use crate::session::{
+    PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
+    SessionLaunch, new_bind_token, process_group_token,
+};
 use crate::telemetry::{UsageCall, UsageCallSink};
 
 pub const LOW_MEMORY_CAPABILITY: usize = 8;
@@ -180,15 +185,6 @@ pub trait TurnObserver: Send + Sync {
     fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
         Box::pin(async { true })
     }
-}
-
-/// One real provider-reported quota window sample (e.g. `five_hour` or `seven_day`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct QuotaWindowSample {
-    pub window_key: String,
-    pub used_fraction: f64,
-    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub measured_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// A tool invocation the runtime made during a turn; `arguments_json` is the provider's raw JSON.
@@ -437,34 +433,6 @@ impl TurnObserver for UsageRecorder {
     }
 }
 
-/// Account-scoped `session_handles` primary key.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionKey {
-    pub agent_id: String,
-    pub harness_key: String,
-    pub provider_key: String,
-    pub account_key: String,
-}
-
-impl SessionKey {
-    /// The identity a usage sample from this key's session at `session_gen` carries; fixed at launch so a stale sample stays stale.
-    pub fn sample_session(&self, session_gen: i64) -> SampleSession {
-        SampleSession {
-            harness_key: self.harness_key.clone(),
-            provider_key: self.provider_key.clone(),
-            account_key: self.account_key.clone(),
-            session_gen: u64::try_from(session_gen).unwrap_or_default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeClass {
-    PerSessionSubprocess,
-    Multiplexed,
-    InProcess,
-}
-
 /// What a launch can promise about its process tree and the lease scope it was authorized against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchContract {
@@ -508,123 +476,6 @@ impl std::fmt::Debug for LaunchSpec {
     }
 }
 
-/// `text` with every agent or bridge bearer replaced by `[redacted]`, for any sink that may carry child output.
-pub fn redact_bearers(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut spans = bearer_spans(text).peekable();
-    if spans.peek().is_none() {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    for span in spans {
-        out.push_str(&text[copied..span.start]);
-        out.push_str("[redacted]");
-        copied = span.end;
-    }
-    out.push_str(&text[copied..]);
-    std::borrow::Cow::Owned(out)
-}
-
-/// Whether `c` can continue an agent or bridge bearer; both prefixes are made only of such chars.
-pub fn is_bearer_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '-' || c == ':'
-}
-
-/// Byte ranges of every agent or bridge bearer in `text`, prefix included, in order and non-overlapping.
-pub fn bearer_spans(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    let prefixes = [
-        crate::authz::AGENT_TOKEN_PREFIX,
-        crate::authz::BRIDGE_TOKEN_PREFIX,
-    ];
-    let mut from = 0;
-    // Next match per prefix; `None` once a prefix is exhausted, so each prefix is scanned once overall.
-    let mut next = prefixes.map(|prefix| text.find(prefix));
-    std::iter::from_fn(move || {
-        for (slot, prefix) in next.iter_mut().zip(prefixes) {
-            if let Some(at) = *slot
-                && at < from
-            {
-                *slot = text[from..].find(prefix).map(|found| from + found);
-            }
-        }
-        let (start, prefix_len) = next
-            .iter()
-            .zip(prefixes)
-            .filter_map(|(at, prefix)| at.map(|at| (at, prefix.len())))
-            .min_by_key(|(at, _)| *at)?;
-        let token = start + prefix_len;
-        let end = text[token..]
-            .find(|c: char| !is_bearer_char(c))
-            .map_or(text.len(), |end| token + end);
-        from = end;
-        Some(start..end)
-    })
-}
-
-/// What [`RuntimeAdapter::prepare`] readied before any session RPC.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Prepared {
-    /// The reconnectable host the session will run on; `None` for adapters without one.
-    pub control_channel_uri: Option<String>,
-}
-
-/// The daemon-owned identity a launch must carry, persisted before the spawn or session RPC.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionBinding {
-    pub resume_attempt_id: String,
-    pub session_gen: i64,
-    pub session_bind_token: String,
-    pub control_channel_uri: Option<String>,
-}
-
-impl SessionBinding {
-    /// A first launch's binding (`session_gen` 1) on what `prepared` readied.
-    pub fn fresh(prepared: Prepared) -> Self {
-        Self {
-            resume_attempt_id: format!("launch:{}", uuid::Uuid::now_v7()),
-            session_gen: 1,
-            session_bind_token: new_bind_token(),
-            control_channel_uri: prepared.control_channel_uri,
-        }
-    }
-
-    /// Rejects a launch that does not echo this binding, or that names a process for a session without one.
-    pub fn check(&self, class: RuntimeClass, launch: &SessionLaunch) -> Result<(), PoolError> {
-        let mismatch = |what: &str| Err(PoolError::BindingMismatch(what.to_owned()));
-        if launch.external_session_id.is_empty() {
-            return mismatch("empty external_session_id");
-        }
-        if launch.session_bind_token != self.session_bind_token {
-            return mismatch("session_bind_token not echoed");
-        }
-        if launch.control_channel_uri != self.control_channel_uri {
-            return mismatch("control_channel_uri differs from the prepared host");
-        }
-        let names_process = launch.pid.is_some()
-            || launch.start_identity.is_some()
-            || launch.process_group_token.is_some();
-        if class != RuntimeClass::PerSessionSubprocess && names_process {
-            return mismatch("a shared or in-process session must not claim a process");
-        }
-        Ok(())
-    }
-}
-
-/// A fresh daemon-generated `session_bind_token`.
-pub fn new_bind_token() -> String {
-    format!("bind:{}", uuid::Uuid::now_v7())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionLaunch {
-    pub pid: Option<u32>,
-    pub start_identity: Option<String>,
-    pub external_session_id: String,
-    pub control_channel_uri: Option<String>,
-    pub session_bind_token: String,
-    pub process_group_token: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reattached {
     pub launch: SessionLaunch,
@@ -640,49 +491,6 @@ pub enum TerminateOutcome {
     NotRunning,
     /// The live host held this exact binding and dropped it; no process was signalled.
     Unbound,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum PoolError {
-    #[error("{adapter_key}: {operation} is not wired yet")]
-    NotWired {
-        adapter_key: &'static str,
-        operation: &'static str,
-    },
-    #[error("refusing to signal unverified process: {0}")]
-    Unverified(String),
-    #[error("unsupported on this platform: {0}")]
-    Unsupported(&'static str),
-    #[error("launch failed: {0}")]
-    Launch(String),
-    #[error("signal failed: {0}")]
-    Signal(String),
-    #[error("launch does not match its session binding: {0}")]
-    BindingMismatch(String),
-    #[error("launch refused: {0}")]
-    LaunchRefused(String),
-    #[error("native resume unsupported: {0}")]
-    ResumeUnsupported(String),
-    /// The runtime permanently refused a delivered turn; retrying the same input cannot succeed.
-    #[error("turn rejected: {0}")]
-    TurnRejected(String),
-    /// The provider answered the turn request with a refusal before accepting it, so it never ran; set only by an
-    /// adapter that knows that, with the refusal's evidence. `error` is how the refusal maps otherwise.
-    #[error("{error}")]
-    Refused {
-        error: Box<PoolError>,
-        signal: Box<ProviderSignal>,
-    },
-}
-
-impl PoolError {
-    /// The error a refusal wraps, or this error itself.
-    pub fn unrefused(&self) -> &PoolError {
-        match self {
-            Self::Refused { error, .. } => error.unrefused(),
-            other => other,
-        }
-    }
 }
 
 /// What one reachability probe must prove: the account's configured route endpoint when it has one, else the
@@ -874,10 +682,6 @@ pub(crate) fn not_wired(adapter_key: &'static str, operation: &'static str) -> P
         adapter_key,
         operation,
     }
-}
-
-pub fn process_group_token(pgid: u32) -> String {
-    format!("pgid:{pgid}")
 }
 
 /// SIGTERMs the leader via a pidfd opened before the identity check; never a numeric PGID.

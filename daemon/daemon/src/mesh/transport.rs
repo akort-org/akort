@@ -23,6 +23,7 @@ use super::{
 };
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
+pub use crate::mesh::MeshConnectInfo;
 
 pub const ALPN_MESH: &[u8] = tls::ALPN_MESH;
 pub const ALPN_H2: &[u8] = tls::ALPN_H2;
@@ -458,13 +459,6 @@ impl AsyncWrite for MeshIo {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
-}
-
-/// What tonic attaches to every request on a TLS or Noise connection: its `ConnCtx` and real peer.
-#[derive(Debug, Clone)]
-pub struct MeshConnectInfo {
-    pub ctx: ConnCtx,
-    pub remote_addr: Option<SocketAddr>,
 }
 
 impl tonic::transport::server::Connected for MeshIo {

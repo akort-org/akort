@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
-use sha2::Digest;
 use subtle::ConstantTimeEq;
 use tonic::Status;
 
@@ -18,31 +17,14 @@ pub mod cross_read;
 pub mod custom_roles;
 mod transcript_scope;
 
+pub use crate::identity::{
+    AGENT_TOKEN_PREFIX, ActorKind, BRIDGE_TOKEN_PREFIX, agent_device_id, bridge_device_id,
+    token_digest_hex,
+};
 use transcript_scope::{ImportMemo, verified_import_scope};
 pub(crate) use transcript_scope::{
     artifact_readable_by_mission, imported_transcript_item_visible_to,
 };
-
-pub const AGENT_TOKEN_PREFIX: &str = "akort-agent:";
-pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActorKind {
-    Owner,
-    Device,
-    Agent {
-        token_id: String,
-        agent_id: String,
-        role_key: String,
-        mission_id: String,
-        owner_epoch: u64,
-        pin_generation: u64,
-    },
-    Bridge {
-        token_id: String,
-        profile_id: String,
-    },
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalRole {
@@ -256,14 +238,6 @@ impl CanonicalRole {
     }
 }
 
-pub fn agent_device_id(agent_id: &str) -> String {
-    format!("agent:{agent_id}")
-}
-
-pub fn token_digest_hex(bearer_token: &str) -> String {
-    hex::encode(sha2::Sha256::digest(bearer_token.as_bytes()))
-}
-
 pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
@@ -279,10 +253,6 @@ pub fn parse_agent_bearer(token: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((token_id, mac_hex))
-}
-
-pub fn bridge_device_id(token_id: &str) -> String {
-    format!("bridge:{token_id}")
 }
 
 pub fn parse_bridge_bearer(token: &str) -> Option<(&str, &str)> {

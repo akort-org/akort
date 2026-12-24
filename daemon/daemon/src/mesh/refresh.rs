@@ -1,7 +1,6 @@
 //! C3 · S9 account lock, refresh marker, `RequestAccessToken` brokering and owner transfer.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
@@ -16,6 +15,7 @@ use super::credentials::{
 };
 use super::{Activation, ConnCtx, CredentialAccountState, TokenEndpointError, TokenGrant};
 use crate::daemon::AkortDaemon;
+pub use crate::mesh::account_locks::AccountLocks;
 use crate::v1;
 
 /// Bound on each outbound credential RPC; the account lock is never held across one.
@@ -49,29 +49,6 @@ pub fn decode_access(stored: &[u8]) -> Result<(i64, Zeroizing<Vec<u8>>), Credent
         i64::from_be_bytes(expiry),
         Zeroizing::new(stored[8..].to_vec()),
     ))
-}
-
-/// Serializes refresh, lease issuance and transfer per account (S9; ≤20 accounts).
-#[derive(Debug, Default)]
-pub struct AccountLocks {
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-impl AccountLocks {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub async fn lock(&self, account_key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = self
-            .locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(account_key.to_owned())
-            .or_default()
-            .clone();
-        lock.lock_owned().await
-    }
 }
 
 fn kind_sql(kind: v1::CredentialGrantKind) -> &'static str {

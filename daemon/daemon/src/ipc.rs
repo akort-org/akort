@@ -1657,6 +1657,18 @@ pub(crate) fn revoke_bridge_token(tx: &mut Tx, req: &v1::RevokeBridgeTokenReques
     ))
 }
 
+pub const SESSION_TOKEN_FILE: &str = "session.token";
+pub const LOCK_FILE: &str = "akortd.lock";
+
+pub const UNIX_SOCKET_FILE: &str = "akortd.sock";
+
+#[cfg(unix)]
+pub async fn bind_uds(
+    socket_path: &std::path::Path,
+) -> Result<tokio::net::UnixListener, crate::DaemonError> {
+    crate::ipc::bind_local_uds(socket_path).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

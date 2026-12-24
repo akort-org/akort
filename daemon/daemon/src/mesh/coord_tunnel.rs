@@ -41,6 +41,7 @@ use crate::error::{DaemonError, Rejection, issue};
 use crate::mesh::Transport;
 use crate::mesh::host_keys::HostKeys;
 use crate::mesh::pairing::{self, QrCoordination};
+pub use crate::mesh::push::{CoordPushBridge, PushCommand, WakeKind};
 use crate::mesh::transport::{self, MeshIo};
 use crate::state::{DaemonState, Entity};
 use crate::storage::{CommitBatch, Tx, read_meta, set_meta};
@@ -105,15 +106,6 @@ const ENROLL_CLOCK_WAIT: Duration = Duration::from_secs(1);
 pub enum WakePrivacy {
     #[default]
     Typed,
-    Generic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WakeKind {
-    NeedsYou,
-    WaveDone,
-    CiFailed,
     Generic,
 }
 
@@ -666,29 +658,6 @@ struct StoredPushToken {
 struct PushSync {
     mutations: usize,
     tokens_present: bool,
-}
-
-/// What the push worker accepts from the rest of the daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PushCommand {
-    SyncRegistrations { force: bool },
-    Wake(WakeKind),
-}
-
-/// The running tunnel's push worker inbox; `MeshRuntime` only holds a `Weak` to it.
-#[derive(Debug)]
-pub struct CoordPushBridge {
-    commands: mpsc::UnboundedSender<PushCommand>,
-}
-
-impl CoordPushBridge {
-    pub(crate) fn new(commands: mpsc::UnboundedSender<PushCommand>) -> Self {
-        Self { commands }
-    }
-
-    pub fn send(&self, command: PushCommand) -> bool {
-        self.commands.send(command).is_ok()
-    }
 }
 
 fn push_platform(raw: &str) -> Option<PushPlatform> {

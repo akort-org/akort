@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
-use crate::authz::{self, ActorKind};
 use crate::clock::Clock;
 use crate::file_lock::HeldFileLock;
 use crate::storage::Store;
@@ -38,6 +37,8 @@ mod tests;
 mod update_resume;
 mod uploads;
 
+pub use crate::identity::Actor;
+pub use crate::ipc::{LOCK_FILE, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
 pub use auth::{credential_digest, validate_plaintext_listener};
 use bridge::reconcile_bridge_files_at;
 pub(crate) use command::{AGENT_NOT_ADMITTING, AuthorizeCheck, meta_identity};
@@ -55,89 +56,10 @@ use state_lock::{acquire_state_lock, lock_state_dir_for_open, record_store_owner
 pub use update_resume::UpdateResumeCandidates;
 use uploads::MAX_UPLOAD_FILENAME_BYTES;
 
-pub const SESSION_TOKEN_FILE: &str = "session.token";
-pub const LOCK_FILE: &str = "akortd.lock";
 const STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-pub const UNIX_SOCKET_FILE: &str = "akortd.sock";
 pub const DEFAULT_RAM_HIGH_WATERMARK_PCT: u32 = 75;
 pub const DEFAULT_RAM_LOW_WATERMARK_PCT: u32 = 65;
 pub const DEFAULT_IDLE_HIBERNATE_SECS: u64 = 600;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Actor {
-    pub principal: String,
-    pub device: String,
-    pub kind: ActorKind,
-}
-
-impl Default for Actor {
-    fn default() -> Self {
-        Self::owner()
-    }
-}
-
-impl Actor {
-    pub fn new(principal: impl Into<String>, device: impl Into<String>) -> Self {
-        Self::owner_with(principal, device)
-    }
-
-    pub fn owner() -> Self {
-        Self::owner_with("owner", "desktop-local")
-    }
-
-    pub fn owner_with(principal: impl Into<String>, device: impl Into<String>) -> Self {
-        Self {
-            principal: principal.into(),
-            device: device.into(),
-            kind: ActorKind::Owner,
-        }
-    }
-
-    pub fn device(principal: impl Into<String>, device: impl Into<String>) -> Self {
-        Self {
-            principal: principal.into(),
-            device: device.into(),
-            kind: ActorKind::Device,
-        }
-    }
-
-    pub fn agent(
-        token_id: impl Into<String>,
-        agent_id: impl Into<String>,
-        role_key: impl Into<String>,
-        mission_id: impl Into<String>,
-        owner_epoch: u64,
-        pin_generation: u64,
-    ) -> Self {
-        let agent_id = agent_id.into();
-        let device = authz::agent_device_id(&agent_id);
-        Self {
-            principal: agent_id.clone(),
-            device,
-            kind: ActorKind::Agent {
-                token_id: token_id.into(),
-                agent_id,
-                role_key: role_key.into(),
-                mission_id: mission_id.into(),
-                owner_epoch,
-                pin_generation,
-            },
-        }
-    }
-
-    pub fn bridge(token_id: impl Into<String>, profile_id: impl Into<String>) -> Self {
-        let token_id = token_id.into();
-        let id = authz::bridge_device_id(&token_id);
-        Self {
-            principal: id.clone(),
-            device: id,
-            kind: ActorKind::Bridge {
-                token_id,
-                profile_id: profile_id.into(),
-            },
-        }
-    }
-}
 
 pub struct AkortDaemon {
     pub(crate) store: Store,

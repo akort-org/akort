@@ -6,6 +6,7 @@ use super::{
     DaemonInstance,
 };
 use crate::clock::{Clock, SystemClock};
+pub use crate::identity::PeerTransport;
 use crate::{fixture, maintenance, mesh, mission, plan_engine};
 
 pub struct DaemonConfig {
@@ -163,19 +164,5 @@ impl DaemonConfig {
             self.environment_id = Some(fixture::ids::ENV_LOCAL.to_owned());
         }
         self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PeerTransport {
-    UnixSocket,
-    LoopbackTcp,
-    RemoteTcp,
-    InProcess,
-}
-
-impl PeerTransport {
-    pub const fn is_local(self) -> bool {
-        matches!(self, Self::UnixSocket | Self::LoopbackTcp | Self::InProcess)
     }
 }

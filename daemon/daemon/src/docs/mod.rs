@@ -56,22 +56,6 @@ fn sql_failed(error: rusqlite::Error) -> Rejection {
     issue(IssueCode::Unsupported)
 }
 
-/// Project of a command/read target: `project_id`, else the mission's project.
-pub(crate) fn project_for_target(
-    state: &DaemonState,
-    target: Option<&v1::Target>,
-) -> Option<String> {
-    let target = target?;
-    if let Some(project) = target.project_id.as_deref().filter(|p| !p.is_empty()) {
-        return Some(project.to_owned());
-    }
-    let mission = target.mission_id.as_deref()?;
-    state
-        .get::<v1::Mission>(mission)
-        .map(|m| m.project_id.clone())
-        .filter(|p| !p.is_empty())
-}
-
 /// The project an agent works in, via its mission.
 pub(crate) fn project_for_agent(state: &DaemonState, agent_id: &str) -> Option<String> {
     let mission = &state.internal.agents.get(agent_id)?.mission_id;
@@ -1131,6 +1115,7 @@ pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Dec
     ))
 }
 
+pub(crate) use crate::ledger::project_for_target;
 #[cfg(unix)]
 pub(crate) use disk::open_root;
 

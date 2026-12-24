@@ -4,6 +4,7 @@ use tonic::Status;
 use super::{Actor, AkortDaemon, PeerTransport};
 use crate::authz::{self, ActorKind};
 use crate::error::DaemonError;
+pub use crate::identity::credential_digest;
 
 /// Plaintext gRPC is served only on loopback unless the dev override explicitly allows a remote bind.
 pub fn validate_plaintext_listener(
@@ -14,16 +15,6 @@ pub fn validate_plaintext_listener(
         return Ok(());
     }
     Err(DaemonError::InsecureListener(addr))
-}
-
-pub fn credential_digest(device_id: &str, credential: &str) -> String {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"akort-auth-v1:");
-    hasher.update(device_id.as_bytes());
-    hasher.update(b":");
-    hasher.update(credential.as_bytes());
-    hex::encode(hasher.finalize())
 }
 
 fn credential_matches(stored_digest: &str, device_id: &str, presented: &str) -> bool {

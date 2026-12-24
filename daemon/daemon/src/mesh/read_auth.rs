@@ -12,6 +12,7 @@ use tonic::Status;
 use super::{ChannelBinding, ConnCtx, MeshRuntime, Scope, Transport};
 use crate::authz::ActorKind;
 use crate::daemon::{Actor, AkortDaemon};
+pub use crate::mesh::{evict_device, evict_peer};
 use crate::v1;
 
 /// Upper bound on any nonce, challenge or grant lifetime (§(f)).
@@ -770,18 +771,6 @@ pub async fn authorize_gateway_read(
         Ok(GatewayRead::Upstream { authorized })
     })
     .await
-}
-
-/// Evicts every cached grant row of a device; run in the revoke, downgrade or grant-revoke transaction.
-pub fn evict_device(sql: &Connection, device_id: &str) -> rusqlite::Result<usize> {
-    sql.prepare_cached("DELETE FROM peer_snapshot_cache WHERE device_id = ?1")?
-        .execute(params![device_id])
-}
-
-/// Evicts every cached row served by a peer; run in the unlink transaction.
-pub fn evict_peer(sql: &Connection, peer_env_id: &str) -> rusqlite::Result<usize> {
-    sql.prepare_cached("DELETE FROM peer_snapshot_cache WHERE peer_env_id = ?1")?
-        .execute(params![peer_env_id])
 }
 
 /// One indexed sweep tick: at most `SWEEP_LIMIT` expired rows per store.

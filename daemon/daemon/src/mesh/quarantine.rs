@@ -23,6 +23,7 @@ use crate::Io;
 use crate::containment::SpawnIo;
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, issue};
+pub(crate) use crate::fsutil::free_bytes;
 
 /// A peer-received attempt no Start pinned within this long is collectible (A2); 08's orphan TTL, far past
 /// any Start an origin could still retry, so admission (`staged_at_ms > now − TTL`) never races collection.
@@ -513,22 +514,6 @@ fn is_sha(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-/// Bytes an unprivileged process may still write on `dir`'s filesystem.
-pub(crate) fn free_bytes(dir: &Path) -> Result<u64, DaemonError> {
-    #[cfg(unix)]
-    {
-        let stat = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
-        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Err(DaemonError::Unsupported(
-            "the free-space statvfs check requires Unix".into(),
-        ))
-    }
 }
 
 /// Positioned read that never leaves the file's cursor moved on platforms where positioned I/O shares it.
