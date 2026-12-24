@@ -23,70 +23,85 @@ pub(crate) const DEVICE_A: &str = "device-a";
 pub(crate) const DEVICE_B: &str = "device-b";
 
 pub(crate) const MIGRATION_SQLS: &[(i64, &str)] = &[
-    (1, include_str!("../../migrations/0001_initial.sql")),
-    (2, include_str!("../../migrations/0002_staged_chunks.sql")),
+    (
+        1,
+        include_str!("../../../kernel/migrations/0001_initial.sql"),
+    ),
+    (
+        2,
+        include_str!("../../../kernel/migrations/0002_staged_chunks.sql"),
+    ),
     (
         3,
-        include_str!("../../migrations/0003_outbox_targets_event_scope.sql"),
+        include_str!("../../../kernel/migrations/0003_outbox_targets_event_scope.sql"),
     ),
     (
         4,
-        include_str!("../../migrations/0004_receipt_format_and_scrub.sql"),
+        include_str!("../../../kernel/migrations/0004_receipt_format_and_scrub.sql"),
     ),
     (
         5,
-        include_str!("../../migrations/0005_mcp_gateway_and_handoff.sql"),
+        include_str!("../../../kernel/migrations/0005_mcp_gateway_and_handoff.sql"),
     ),
     (
         6,
-        include_str!("../../migrations/0006_mesh_dispatch_and_creds.sql"),
+        include_str!("../../../kernel/migrations/0006_mesh_dispatch_and_creds.sql"),
     ),
     (
         7,
-        include_str!("../../migrations/0007_usage_and_roi_telemetry.sql"),
+        include_str!("../../../kernel/migrations/0007_usage_and_roi_telemetry.sql"),
     ),
     (
         8,
-        include_str!("../../migrations/0008_lead_scope_and_project_docs.sql"),
+        include_str!("../../../kernel/migrations/0008_lead_scope_and_project_docs.sql"),
     ),
-    (9, include_str!("../../migrations/0009_mesh_runtime.sql")),
+    (
+        9,
+        include_str!("../../../kernel/migrations/0009_mesh_runtime.sql"),
+    ),
     (
         10,
-        include_str!("../../migrations/0010_credential_fences.sql"),
+        include_str!("../../../kernel/migrations/0010_credential_fences.sql"),
     ),
-    (11, include_str!("../../migrations/0011_peer_lane.sql")),
+    (
+        11,
+        include_str!("../../../kernel/migrations/0011_peer_lane.sql"),
+    ),
     (
         12,
-        include_str!("../../migrations/0012_wave4_v1_completion.sql"),
+        include_str!("../../../kernel/migrations/0012_wave4_v1_completion.sql"),
     ),
     (
         13,
-        include_str!("../../migrations/0013_wave4_hardening.sql"),
+        include_str!("../../../kernel/migrations/0013_wave4_hardening.sql"),
     ),
     (
         14,
-        include_str!("../../migrations/0014_rowid_sentinel_legacy.sql"),
+        include_str!("../../../kernel/migrations/0014_rowid_sentinel_legacy.sql"),
     ),
-    (15, include_str!("../../migrations/0015_remediation_v1.sql")),
+    (
+        15,
+        include_str!("../../../kernel/migrations/0015_remediation_v1.sql"),
+    ),
     (
         16,
-        include_str!("../../migrations/0016_scheduled_tasks.sql"),
+        include_str!("../../../kernel/migrations/0016_scheduled_tasks.sql"),
     ),
     (
         17,
-        include_str!("../../migrations/0017_project_settings_and_multirepo.sql"),
+        include_str!("../../../kernel/migrations/0017_project_settings_and_multirepo.sql"),
     ),
     (
         18,
-        include_str!("../../migrations/0018_commit_dag_outcomes.sql"),
+        include_str!("../../../kernel/migrations/0018_commit_dag_outcomes.sql"),
     ),
     (
         19,
-        include_str!("../../migrations/0019_speculative_pipelining.sql"),
+        include_str!("../../../kernel/migrations/0019_speculative_pipelining.sql"),
     ),
     (
         20,
-        include_str!("../../migrations/0020_transcript_items_and_retention.sql"),
+        include_str!("../../../kernel/migrations/0020_transcript_items_and_retention.sql"),
     ),
 ];
 

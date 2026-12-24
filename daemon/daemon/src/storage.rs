@@ -1,71 +1,21 @@
-//! SQLite WAL event store: one writer thread per state database, an atomic commit of projection
-//! rows + ordered events + receipt + outbox, and short read transactions on a separate connection.
+//! SQLite storage of the kernel; the store itself stays crate-internal.
 
-mod event_usage;
-mod events;
-mod flush;
-mod grants;
-mod migrations;
-mod model_approval;
-mod open;
-mod projection;
-mod prune;
-mod readers;
-mod receipts;
-mod rows;
-mod scrub;
-mod snapshot;
-mod staged;
-mod store;
-mod tx;
-mod update_resume;
-mod writer;
-
-pub use events::{EventPage, LogBounds, LoggedEvent, change_identity, log_bounds, read_events};
-pub use flush::CommitBatch;
-pub use grants::{
-    LaneCompletionWitness, ThreadReadGrant, active_thread_read_grant, insert_thread_read_grant,
-    read_lane_completion_witness, record_lane_completion_witness, revoke_thread_read_grant,
+pub(crate) use akort_daemon_kernel::storage::*;
+pub use akort_daemon_kernel::storage::{
+    Accepted, CREDENTIAL_SCRUB_PENDING_KEY, CREDENTIAL_VERIFIER_VERSION, CommandEnvelope,
+    CommitBatch, DATABASE_FILE, Decision, EventPage, IMPLICIT_MODEL_POLICY_REVISION,
+    LATEST_SCHEMA_VERSION, LaneCompletionWitness, LogBounds, LoggedEvent, PreflightReport,
+    RECEIPT_FORMAT_VERSION, ResolvedSpawn, ThreadReadGrant, Tx, UPDATE_RESUME_OUTBOX_KIND,
+    UpdateActivation, UpdateResumeEntry, UpdateResumeIntent, UpdateResumeList,
+    abandon_update_resume_intents, active_thread_read_grant, canonical_legacy_target,
+    change_identity, checkpoint_and_snapshot_db, command_digest, commit_update_activation,
+    complete_update_agent_resume, consume_model_approval, dedup_update_resume_entries,
+    delete_scheduled_task_row, ensure_update_activation_committed, environment_id_of,
+    get_update_activation, get_update_resume_list, has_update_activation_tables,
+    import_update_resume_handoff, insert_thread_read_grant, list_pending_update_resume_agents,
+    log_bounds, lookup_receipt, mark_update_agent_resumed, migrate_through, preflight_state_dir,
+    put_update_resume_entries, put_update_resume_list, read_events, read_lane_completion_witness,
+    record_lane_completion_witness, resumed_update_agents, revoke_thread_read_grant,
+    schema_version, settle_update_resume_intent, sha256_file_hex, update_resume_intent_key,
+    upsert_scheduled_task_row, validate_account_home, verify_model_approval_grant,
 };
-pub use migrations::{LATEST_SCHEMA_VERSION, migrate_through};
-pub use model_approval::{
-    IMPLICIT_MODEL_POLICY_REVISION, ResolvedSpawn, consume_model_approval, validate_account_home,
-    verify_model_approval_grant,
-};
-pub use open::{DATABASE_FILE, PreflightReport, preflight_state_dir};
-pub use receipts::{
-    RECEIPT_FORMAT_VERSION, canonical_legacy_target, command_digest, lookup_receipt,
-};
-pub use rows::{delete_scheduled_task_row, upsert_scheduled_task_row};
-pub use scrub::{CREDENTIAL_SCRUB_PENDING_KEY, CREDENTIAL_VERIFIER_VERSION, schema_version};
-pub use snapshot::{checkpoint_and_snapshot_db, sha256_file_hex};
-pub use tx::Tx;
-pub use update_resume::{
-    UPDATE_RESUME_OUTBOX_KIND, UpdateActivation, UpdateResumeEntry, UpdateResumeIntent,
-    UpdateResumeList, abandon_update_resume_intents, commit_update_activation,
-    complete_update_agent_resume, dedup_update_resume_entries, ensure_update_activation_committed,
-    environment_id_of, get_update_activation, get_update_resume_list, has_update_activation_tables,
-    import_update_resume_handoff, list_pending_update_resume_agents, mark_update_agent_resumed,
-    put_update_resume_entries, put_update_resume_list, resumed_update_agents,
-    settle_update_resume_intent, update_resume_intent_key,
-};
-pub use writer::{Accepted, CommandEnvelope, Decision};
-
-pub(crate) use events::with_coherent_snapshot;
-pub(crate) use flush::blob_payload;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use migrations::migrate_probed;
-pub(crate) use open::OpenOptions;
-pub(crate) use projection::Projection;
-pub(crate) use prune::{PruneLimits, PrunedBatch, Removed};
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use readers::READERS;
-pub(crate) use rows::{read_commit_dag_outcome, write_commit_dag_outcome};
-pub(crate) use scrub::{
-    read_meta, schema_version_conn, scrub_legacy_pairing_credentials, set_meta,
-};
-pub(crate) use store::{Store, run_detached};
-pub(crate) use writer::PreReplayGuard;
-
-#[cfg(test)]
-mod tests;

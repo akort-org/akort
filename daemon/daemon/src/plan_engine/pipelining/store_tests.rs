@@ -62,7 +62,7 @@ fn load_fails_closed_on_an_undecodable_row() {
     ] {
         let conn = Connection::open_in_memory().expect("memory db");
         conn.execute_batch(include_str!(
-            "../../../migrations/0019_speculative_pipelining.sql"
+            "../../../../kernel/migrations/0019_speculative_pipelining.sql"
         ))
         .expect("schema");
         assert_eq!(load(&conn).expect("empty"), PipeliningState::default());

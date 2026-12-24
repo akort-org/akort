@@ -28,7 +28,7 @@ use crate::storage::{EventPage, change_identity, read_events};
 mod imports;
 
 pub use crate::event_scope::{EventScope, receipt_scope};
-pub(crate) use crate::event_scope::{event_scope, is_scheduled_task_kind, non_empty};
+pub(crate) use crate::event_scope::{is_scheduled_task_kind, non_empty};
 use imports::hidden_imports;
 
 const OUTBOUND_DEPTH: usize = 256;

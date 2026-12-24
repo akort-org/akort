@@ -7,7 +7,6 @@ mod bound;
 pub mod browser;
 mod capacity;
 mod cliproxy_refresh;
-pub mod clock;
 pub mod containment;
 pub mod daemon;
 pub mod design;
@@ -17,23 +16,16 @@ mod docs_watch;
 #[cfg(test)]
 mod domain_tests;
 mod effects;
-pub mod error;
-mod event_scope;
 mod exec_path;
 mod families;
-pub mod file_lock;
 pub mod fixture;
-mod fsutil;
 pub mod handoff;
 pub mod harness;
 mod host;
-mod identity;
 pub mod import;
-mod import_scope;
 mod internal;
 pub mod ipc;
 mod lane;
-mod ledger;
 pub mod maintenance;
 pub mod mcp;
 mod mcp_config;
@@ -41,11 +33,7 @@ mod mcp_error;
 pub mod mesh;
 pub mod mission;
 mod model_approval;
-mod net;
 mod observers;
-mod outbox;
-pub mod paging;
-mod pipelining;
 pub mod plan_engine;
 mod pr_evidence;
 mod pr_links;
@@ -56,7 +44,6 @@ pub mod process;
 mod process_effects;
 pub mod projects;
 mod providers;
-mod redact;
 mod release_files;
 pub mod remote;
 mod restart_keys;
@@ -68,33 +55,30 @@ pub mod routing;
 mod schedule_loop;
 pub mod scheduled_tasks;
 pub mod scheduler;
-mod secret_ref;
 mod selection;
 pub mod server;
-mod session;
 mod spawn_admission;
 pub mod staging;
-pub mod state;
 pub mod storage;
 pub mod stream;
 pub mod telemetry;
-#[cfg(any(test, feature = "test-support"))]
-mod test_support;
-mod tokens;
-pub mod transcript;
-mod transcript_work;
 mod turns;
 mod update_check;
 pub mod updater;
-mod usage;
 mod usage_record;
 mod waiver;
 mod watchers;
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "test-support"))]
+use akort_daemon_kernel::test_support;
+pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
+pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript};
+use akort_daemon_kernel::{
+    event_scope, fsutil, identity, import_scope, ledger, net, outbox, pipelining, redact,
+    secret_ref, session, tokens, transcript_work, usage,
+};
 pub use akort_proto::v1;
 pub use authz::ActorKind;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};
@@ -108,8 +92,6 @@ pub use state::DaemonState;
 /// The test [`mesh::lane_process::test_launcher`] re-enters this crate's test binary through.
 #[cfg(all(test, target_os = "linux"))]
 const SHIM_ENTRY: &str = "mesh::lane_process::tests::shim_entry";
-
-pub type Io<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
     router_with(tonic::transport::Server::builder(), daemon)

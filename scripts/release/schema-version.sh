@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-MIGRATIONS_DIR="$ROOT/daemon/daemon/migrations"
+MIGRATIONS_DIR="$ROOT/daemon/kernel/migrations"
 
 if [ ! -d "$MIGRATIONS_DIR" ]; then
   echo "schema-version: migrations directory not found: $MIGRATIONS_DIR" >&2

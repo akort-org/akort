@@ -10,7 +10,9 @@ use super::{
     CodeReady, Move, PipeliningState, ReconcileBaseline, ReconcileState, UnlockOn, Upstream,
 };
 use crate::error::{DaemonError, Rejection, gate_blocked};
-pub(crate) use crate::pipelining::{AFTER_DONE, SPECULATIVE, load};
+#[cfg(test)]
+use crate::pipelining::load;
+pub(crate) use crate::pipelining::{AFTER_DONE, SPECULATIVE};
 use crate::plan_engine::review_gates::decide_error;
 use crate::storage::Tx;
 

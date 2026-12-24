@@ -176,7 +176,7 @@ class VersionGateTests(unittest.TestCase):
     def test_schema_version_reads_highest_migration(self) -> None:
         result = run(["bash", str(SCHEMA_VERSION)])
         self.assertEqual(result.returncode, 0, result.stderr)
-        latest = sorted((REPO_ROOT / "daemon/daemon/migrations").glob("[0-9]*_*.sql"))[-1]
+        latest = sorted((REPO_ROOT / "daemon/kernel/migrations").glob("[0-9]*_*.sql"))[-1]
         self.assertEqual(int(result.stdout.strip()), int(latest.name[:4]))
 
 
