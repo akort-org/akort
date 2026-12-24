@@ -214,21 +214,22 @@ fn trace_calls_are_checked_against_the_actual_catalog() {
 
 #[test]
 fn cert_gaps_demand_the_whole_passing_behavioral_suite() {
-    assert_eq!(certified_report().cert_gaps(), Vec::<String>::new());
+    let certified = certified_report();
+    assert_eq!(certified.cert_gaps(), Vec::<String>::new());
 
-    let mut missing = certified_report();
+    let mut missing = certified.clone();
     missing.behavioral.pop();
     assert!(missing.cert_gaps().iter().any(|g| g.contains("behavioral")));
 
-    let mut none = certified_report();
+    let mut none = certified.clone();
     none.behavioral.clear();
     assert!(none.cert_gaps().iter().any(|g| g.contains("behavioral")));
 
-    let mut failed = certified_report();
+    let mut failed = certified.clone();
     failed.behavioral[0].status = Status::Fail;
     assert!(!failed.cert_gaps().is_empty());
 
-    let mut no_trace = certified_report();
+    let mut no_trace = certified.clone();
     no_trace.behavioral[0]
         .transcript
         .turns
@@ -241,7 +242,7 @@ fn cert_gaps_demand_the_whole_passing_behavioral_suite() {
             .any(|g| g.contains("no MCP trace"))
     );
 
-    let mut substituted = certified_report();
+    let mut substituted = certified.clone();
     let evidence = substituted.behavioral[0]
         .evidence
         .as_mut()
@@ -249,7 +250,7 @@ fn cert_gaps_demand_the_whole_passing_behavioral_suite() {
     evidence.provider_model_id = "claude-opus-5-5-20260101".into();
     assert!(substituted.cert_gaps().iter().any(|g| g.contains("served")));
 
-    let mut no_evidence = certified_report();
+    let mut no_evidence = certified.clone();
     no_evidence.behavioral[0].evidence = None;
     assert!(!no_evidence.cert_gaps().is_empty());
 }
