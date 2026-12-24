@@ -259,10 +259,12 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain_tests::scheduler::outage::{
+        OutageRig, attempt_of, network_signal, quota_signal,
+    };
     use crate::harness::pool::TurnOutcome;
     use crate::harness::pool::{FakeAdapter, FakeCall, RuntimeClass};
     use crate::harness::settle::Settled;
-    use crate::scheduler::tests::{OutageRig, attempt_of, network_signal, quota_signal};
 
     fn supervisor(rig: &OutageRig, fake: Option<Arc<FakeAdapter>>) -> Supervisor {
         let harness = rig.account_row().harness_key;

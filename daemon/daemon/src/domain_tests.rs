@@ -16,6 +16,7 @@ mod rotation;
 #[cfg(unix)]
 mod routing_accounts;
 mod scheduled_tasks;
+pub(crate) mod scheduler;
 mod session_store;
 mod staging;
 mod state_agents;
