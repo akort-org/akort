@@ -1,0 +1,22 @@
+//! The window around the pages: layout, keyboard, home, inbox, overlays and onboarding.
+
+mod actions;
+mod home;
+mod home_navigation;
+mod home_support;
+mod inbox_choice;
+mod inbox_selection;
+mod keyboard;
+mod layout;
+mod onboarding_accounts;
+#[path = "onboarding_accounts/host.rs"]
+mod onboarding_host;
+mod onboarding_many;
+mod onboarding_redesign;
+mod overlay_focus;
+mod pr_diff_close;
+mod setup_skip;
+mod shell_chrome;
+mod thread_launch;
+#[path = "../ui_sources/mod.rs"]
+mod ui_sources;
