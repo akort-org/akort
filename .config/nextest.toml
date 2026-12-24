@@ -1,0 +1,29 @@
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[test-groups]
+budget = { max-threads = 1 }
+owner-pipe = { max-threads = 1 }
+
+# Compares wall time with a limit while it renders on one core, so it runs first and alone.
+[[profile.default.overrides]]
+filter = 'package(akort-daemon) & test(/design_engine::perf_/)'
+priority = 100
+threads-required = "num-test-threads"
+
+# The longest tests start first, so that none of them runs alone at the end.
+[[profile.default.overrides]]
+filter = 'test(=authz::cross_read::window::comparison::random_threads_match_the_full_scan_at_every_start_and_bound) | test(=transcript::write::tests::random_edits_and_nested_rollbacks_match_a_full_recount) | test(=transcript::backfill::tests::too_little_free_space_names_both_sizes_and_changes_nothing)'
+priority = 90
+
+# Tests with time or heap limits; an in-process lock cannot keep them apart here.
+[[profile.default.overrides]]
+filter = 'package(akort-daemon) & (binary(verify_streaming) | binary(updater_stage) | test(/design_engine::(paint_work|dense_text_attack)/))'
+test-group = 'budget'
+
+# These tests share the pipe name in AKORTD_SLOT.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(akort-daemon) & binary(platform_compat)'
+test-group = 'owner-pipe'
