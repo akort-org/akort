@@ -9,7 +9,6 @@ use akort_proto::{
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use crate::bound::projects::{admit_update_project, admit_upsert_project};
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bound_root};
 use crate::error::{Rejection, invalid, not_found, unsupported};

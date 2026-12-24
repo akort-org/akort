@@ -66,7 +66,6 @@ use akort_daemon_authz::{
     agent_tokens, mcp_config, mcp_error, review_binding, role_config, selection, waiver,
 };
 pub use akort_daemon_containment::containment;
-use akort_daemon_containment::exec_path;
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
 #[cfg(test)]

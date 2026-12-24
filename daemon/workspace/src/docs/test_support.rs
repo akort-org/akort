@@ -5,35 +5,42 @@ use rusqlite::Connection;
 
 use crate::error::{DaemonError, Rejection};
 
-pub(crate) const LEAF_TOKEN_CAP: u64 = super::LEAF_TOKEN_CAP;
+#[doc(hidden)]
+pub const LEAF_TOKEN_CAP: u64 = super::LEAF_TOKEN_CAP;
 
-pub(crate) fn doc_text(id: &str, kind: &str, owns: &str, body: &str) -> String {
+#[doc(hidden)]
+pub fn doc_text(id: &str, kind: &str, owns: &str, body: &str) -> String {
     format!(
         "---\nid: {id}\nkind: {kind}\ntitle: Title {id}\nsummary: About {id}\nowns_paths: [{owns}]\ntags: [t]\nlast_verified_commit: \n---\n{body}"
     )
 }
 
-pub(crate) fn sql_failed(error: rusqlite::Error) -> Rejection {
+#[doc(hidden)]
+pub fn sql_failed(error: rusqlite::Error) -> Rejection {
     super::sql_failed(error)
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+#[doc(hidden)]
+pub fn sha256_hex(bytes: &[u8]) -> String {
     super::sha256_hex(bytes)
 }
 
-pub(crate) fn is_temp_name(name: &str) -> bool {
+#[doc(hidden)]
+pub fn is_temp_name(name: &str) -> bool {
     super::is_temp_name(name)
 }
 
 /// The indexed row of one doc path.
 #[derive(Debug)]
-pub(crate) struct IndexedRow {
+#[doc(hidden)]
+pub struct IndexedRow {
     pub doc_id: String,
     pub revision: u64,
     pub sha256: String,
 }
 
-pub(crate) fn row_by_path(
+#[doc(hidden)]
+pub fn row_by_path(
     sql: &Connection,
     project_id: &str,
     rel: &str,
@@ -47,13 +54,16 @@ pub(crate) fn row_by_path(
 }
 
 /// A doc that passed validation, ready to index.
-pub(crate) struct ValidDoc(super::ValidDoc);
+#[doc(hidden)]
+pub struct ValidDoc(super::ValidDoc);
 
-pub(crate) fn validate_doc(bytes: &[u8]) -> Option<ValidDoc> {
+#[doc(hidden)]
+pub fn validate_doc(bytes: &[u8]) -> Option<ValidDoc> {
     super::validate_doc(bytes).ok().map(ValidDoc)
 }
 
-pub(crate) fn write_index(
+#[doc(hidden)]
+pub fn write_index(
     sql: &Connection,
     project_id: &str,
     rel: &str,
@@ -63,7 +73,8 @@ pub(crate) fn write_index(
     super::write_index(sql, project_id, rel, &doc.0, revision)
 }
 
-pub(crate) fn refresh_stale(
+#[doc(hidden)]
+pub fn refresh_stale(
     sql: &Connection,
     project_id: &str,
     root: &Path,
@@ -74,12 +85,14 @@ pub(crate) fn refresh_stale(
 
 /// The prefix probes and SQLite VM steps of one counted query.
 #[derive(Debug)]
-pub(crate) struct QueryWork {
+#[doc(hidden)]
+pub struct QueryWork {
     pub prefixes: usize,
     pub vm_steps: i64,
 }
 
-pub(crate) fn docs_for_paths_counted(
+#[doc(hidden)]
+pub fn docs_for_paths_counted(
     sql: &Connection,
     project_id: &str,
     paths: &[String],

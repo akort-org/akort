@@ -12,7 +12,8 @@ use crate::error::{Rejection, gate_blocked, invalid, issue, not_found, revision_
 use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
-pub(crate) mod hints;
+#[doc(hidden)]
+pub mod hints;
 pub mod index;
 pub mod stale;
 
@@ -20,7 +21,8 @@ pub use index::{for_files, index, list_stale, read, search};
 
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const LEAF_TOKEN_CAP: u64 = 1_500;
-pub(crate) const FOR_FILES_CAP: usize = 32;
+#[doc(hidden)]
+pub const FOR_FILES_CAP: usize = 32;
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) const DOCS_DIR: [&str; 2] = [".akort", "docs"];
 const TMP_MAX_AGE: chrono::Duration = chrono::Duration::hours(1);
@@ -54,7 +56,8 @@ fn sql_failed(error: rusqlite::Error) -> Rejection {
 }
 
 /// The project an agent works in, via its mission.
-pub(crate) fn project_for_agent(state: &DaemonState, agent_id: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn project_for_agent(state: &DaemonState, agent_id: &str) -> Option<String> {
     let mission = &state.internal.agents.get(agent_id)?.mission_id;
     state
         .get::<v1::Mission>(mission)
@@ -62,10 +65,8 @@ pub(crate) fn project_for_agent(state: &DaemonState, agent_id: &str) -> Option<S
         .filter(|p| !p.is_empty())
 }
 
-pub(crate) fn bound_root(
-    sql: &Connection,
-    project_id: &str,
-) -> Result<Option<PathBuf>, rusqlite::Error> {
+#[doc(hidden)]
+pub fn bound_root(sql: &Connection, project_id: &str) -> Result<Option<PathBuf>, rusqlite::Error> {
     sql.query_row(
         "SELECT repo_root FROM project_repo_bindings WHERE project_id = ?1",
         params![project_id],
@@ -94,7 +95,8 @@ pub(crate) fn require_root(sql: &Connection, project_id: &str) -> Result<PathBuf
 // ---------------------------------------------------------------- validation
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DocError {
+#[doc(hidden)]
+pub enum DocError {
     Invalid(String),
     TooLarge(String),
 }
@@ -120,13 +122,15 @@ fn bad(reason: impl Into<String>) -> DocError {
 
 /// Where a doc file lives: writable `.akort/docs/` or the read-only external `docs/architecture/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DocBase {
+#[doc(hidden)]
+pub enum DocBase {
     Local,
     External,
 }
 
 /// Stored `rel_path` prefix of external docs; `DocPath::parse` rejects a leading `/`, so upsert can never name one.
-pub(crate) const EXTERNAL_PREFIX: &str = "/docs/architecture/";
+#[doc(hidden)]
+pub const EXTERNAL_PREFIX: &str = "/docs/architecture/";
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 const EXTERNAL_DIR: [&str; 2] = ["docs", "architecture"];
 const MAX_EXTERNAL_BYTES: usize = 1024 * 1024;
@@ -159,7 +163,8 @@ impl DocBase {
 
 /// A validated doc path; `rel` is the stored `rel_path` (relative to `.akort/docs/`, or `EXTERNAL_PREFIX` + path).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DocPath {
+#[doc(hidden)]
+pub struct DocPath {
     pub rel: String,
     pub parents: Vec<String>,
     pub name: String,
@@ -168,7 +173,8 @@ pub(crate) struct DocPath {
 
 impl DocPath {
     /// A stored `rel_path` of either base.
-    pub(crate) fn from_stored(stored: &str) -> Result<Self, DocError> {
+    #[doc(hidden)]
+    pub fn from_stored(stored: &str) -> Result<Self, DocError> {
         match stored.strip_prefix(EXTERNAL_PREFIX) {
             Some(rest) => {
                 let mut path = Self::parse(rest)?;
@@ -220,7 +226,8 @@ fn kind_from_str(raw: &str) -> Option<v1::DocKind> {
     })
 }
 
-pub(crate) fn kind_str(kind: v1::DocKind) -> &'static str {
+#[doc(hidden)]
+pub fn kind_str(kind: v1::DocKind) -> &'static str {
     match kind {
         v1::DocKind::Overview => "overview",
         v1::DocKind::Domain => "domain",
@@ -710,7 +717,8 @@ fn clear_invalid(sql: &Connection, project_id: &str, rel: &str) -> Result<(), ru
 }
 
 /// `rel → reason` for the project's docs that failed validation on disk.
-pub(crate) fn invalid_docs(
+#[doc(hidden)]
+pub fn invalid_docs(
     sql: &Connection,
     project_id: &str,
 ) -> Result<BTreeMap<String, (String, String)>, rusqlite::Error> {
@@ -799,7 +807,8 @@ fn index_at(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Reindexed {
+#[doc(hidden)]
+pub enum Reindexed {
     Unchanged,
     Indexed { revision: u64 },
     Removed,
@@ -893,7 +902,8 @@ pub(crate) fn reindex_path(
 }
 
 /// `reindex_path` in a savepoint: a SQL failure rolls back only this doc, which is dropped and marked invalid for retry.
-pub(crate) fn reindex_isolated(
+#[doc(hidden)]
+pub fn reindex_isolated(
     sql: &Connection,
     project_id: &str,
     root: &Path,
@@ -920,7 +930,8 @@ pub(crate) fn reindex_isolated(
     }
 }
 
-pub(crate) fn indexed_paths(
+#[doc(hidden)]
+pub fn indexed_paths(
     sql: &Connection,
     project_id: &str,
 ) -> Result<HashMap<String, String>, rusqlite::Error> {
@@ -1112,16 +1123,18 @@ pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Dec
     ))
 }
 
-pub use crate::docs_watch::{DocHints, reconcile};
-pub(crate) use crate::ledger::project_for_target;
+#[doc(hidden)]
+pub use crate::ledger::project_for_target;
 #[cfg(unix)]
-pub(crate) use disk::open_root;
+#[doc(hidden)]
+pub use disk::open_root;
 
 /// `workspace_ref.kind` of a project whose workspace is its repo binding; only import creates it.
 pub const REPO_BINDING_KIND: &str = "repo_binding";
 
 /// The one writer of `project_repo_bindings`; bumps `Project` revision (and moves a `repo_binding` mirror) in the same tx.
-pub(crate) fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Rejection> {
+#[doc(hidden)]
+pub fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Rejection> {
     tx.sql
         .execute(
             "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)
@@ -1146,7 +1159,8 @@ pub(crate) fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn unbind_repo(tx: &Tx, project_id: &str) -> Result<(), Rejection> {
+#[doc(hidden)]
+pub fn unbind_repo(tx: &Tx, project_id: &str) -> Result<(), Rejection> {
     tx.sql
         .execute(
             "DELETE FROM project_repo_bindings WHERE project_id = ?1",
@@ -1157,7 +1171,8 @@ pub(crate) fn unbind_repo(tx: &Tx, project_id: &str) -> Result<(), Rejection> {
 }
 
 /// Any project already bound to `root`.
-pub(crate) fn project_bound_to(sql: &Connection, root: &str) -> Result<Option<String>, Rejection> {
+#[doc(hidden)]
+pub fn project_bound_to(sql: &Connection, root: &str) -> Result<Option<String>, Rejection> {
     sql.query_row(
         "SELECT project_id FROM project_repo_bindings WHERE repo_root = ?1 ORDER BY project_id LIMIT 1",
         params![root],
@@ -1169,14 +1184,19 @@ pub(crate) fn project_bound_to(sql: &Connection, root: &str) -> Result<Option<St
 
 // ---------------------------------------------------------------- reconcile
 
-pub(crate) struct ProjectScan {
-    pub(crate) project_id: String,
-    pub(crate) root: PathBuf,
-    pub(crate) dirty: Vec<String>,
+#[doc(hidden)]
+pub struct ProjectScan {
+    #[doc(hidden)]
+    pub project_id: String,
+    #[doc(hidden)]
+    pub root: PathBuf,
+    #[doc(hidden)]
+    pub dirty: Vec<String>,
 }
 
 /// Hashes disk against the index outside the writer (GCing old temps); id clashes always retry since the holder may move.
-pub(crate) fn scan_project(
+#[doc(hidden)]
+pub fn scan_project(
     project_id: String,
     root: PathBuf,
     indexed: HashMap<String, String>,
@@ -1305,7 +1325,8 @@ pub(crate) struct QueryWork {
 }
 
 /// Docs whose `owns_paths` prefix-match any path (or the project's invariants when `paths` is empty), invariants first.
-pub(crate) fn docs_for_paths(
+#[doc(hidden)]
+pub fn docs_for_paths(
     sql: &Connection,
     project_id: &str,
     paths: &[String],
@@ -1375,7 +1396,8 @@ pub(crate) fn docs_for_paths_counted(
 // ---------------------------------------------------------------- disk
 
 #[derive(Debug)]
-pub(crate) enum DiskError {
+#[doc(hidden)]
+pub enum DiskError {
     #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     Escape(String),
     Io(std::io::Error),
@@ -1419,7 +1441,8 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) mod disk {
+#[doc(hidden)]
+pub mod disk {
     use std::io::{Read, Write};
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::{Component, Path};
@@ -1448,7 +1471,8 @@ pub(crate) mod disk {
     }
 
     /// Opens `root` from `/` one component at a time with `O_NOFOLLOW|O_DIRECTORY`: no symlinked ancestor is traversed.
-    pub(crate) fn open_root(root: &Path) -> Result<OwnedFd, DiskError> {
+    #[doc(hidden)]
+    pub fn open_root(root: &Path) -> Result<OwnedFd, DiskError> {
         if !root.is_absolute() {
             return Err(DiskError::Escape("repo root must be absolute".into()));
         }
@@ -1475,7 +1499,8 @@ pub(crate) mod disk {
     }
 
     /// A real directory (reached without symlinks) that holds a `.git` directory or file.
-    pub(crate) fn is_repo(root: &Path) -> Result<bool, DiskError> {
+    #[doc(hidden)]
+    pub fn is_repo(root: &Path) -> Result<bool, DiskError> {
         let dir = open_root(root)?;
         Ok(matches!(
             stat_kind(&dir, ".git").map_err(io)?,
@@ -1632,7 +1657,8 @@ pub(crate) mod disk {
 }
 
 #[cfg(windows)]
-pub(crate) mod disk {
+#[doc(hidden)]
+pub mod disk {
     use std::fs::File;
     use std::io::Read;
     use std::path::{Component, Path, PathBuf};
@@ -1711,7 +1737,8 @@ pub(crate) mod disk {
     }
 
     /// A real directory (reached without reparse points) that holds a `.git` directory or file.
-    pub(crate) fn is_repo(root: &Path) -> Result<bool, DiskError> {
+    #[doc(hidden)]
+    pub fn is_repo(root: &Path) -> Result<bool, DiskError> {
         let (root_path, held) = open_root_strict(root)?;
         let root_index = held.len() - 1;
         let git_path = win_fs::verbatim_child(&root_path, ".git".as_ref());
@@ -1882,7 +1909,8 @@ pub(crate) mod disk {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) mod disk {
+#[doc(hidden)]
+pub mod disk {
     use std::path::Path;
 
     use super::{DiskError, DocBase, DocPath, Walk};
@@ -1891,7 +1919,8 @@ pub(crate) mod disk {
         DiskError::Io(std::io::ErrorKind::Unsupported.into())
     }
 
-    pub(crate) fn is_repo(_root: &Path) -> Result<bool, DiskError> {
+    #[doc(hidden)]
+    pub fn is_repo(_root: &Path) -> Result<bool, DiskError> {
         Err(unsupported())
     }
 
@@ -1916,7 +1945,8 @@ pub(crate) mod disk {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_support;
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod tests {
     use super::index::fts_query;

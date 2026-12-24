@@ -12,20 +12,24 @@ use tokio::process::Command;
 use tonic::Status;
 
 use super::{AkortDesignBridgeConfig, PreviewScope};
-pub(crate) use crate::bound::design::register_preview_artifact_row;
 
 const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-pub(super) struct SubprocessOutput {
-    pub(super) status: ExitStatus,
-    pub(super) stdout: Vec<u8>,
+#[doc(hidden)]
+pub struct SubprocessOutput {
+    #[doc(hidden)]
+    pub status: ExitStatus,
+    #[doc(hidden)]
+    pub stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
-    pub(super) stdout_truncated: bool,
+    #[doc(hidden)]
+    pub stdout_truncated: bool,
     pub(super) stderr_truncated: bool,
 }
 
-pub(super) async fn blob_exists(state_dir: PathBuf, sha256: String) -> bool {
+#[doc(hidden)]
+pub async fn blob_exists(state_dir: PathBuf, sha256: String) -> bool {
     tokio::task::spawn_blocking(move || {
         crate::artifacts::read_artifact_blob(&state_dir, &sha256).is_ok()
     })
@@ -33,7 +37,8 @@ pub(super) async fn blob_exists(state_dir: PathBuf, sha256: String) -> bool {
     .unwrap_or(false)
 }
 
-pub(crate) fn scoped_artifact_id(scope: &PreviewScope, png_sha256: &str) -> String {
+#[doc(hidden)]
+pub fn scoped_artifact_id(scope: &PreviewScope, png_sha256: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"akd-prev-scope-v1\0");
     h.update(scope.mission_id.as_deref().unwrap_or("").as_bytes());
@@ -44,10 +49,12 @@ pub(crate) fn scoped_artifact_id(scope: &PreviewScope, png_sha256: &str) -> Stri
     format!("akd-prev-{}-{png_prefix}", &scope_hex[..8])
 }
 
-pub(crate) struct PrivateTempDir(PathBuf);
+#[doc(hidden)]
+pub struct PrivateTempDir(PathBuf);
 
 impl PrivateTempDir {
-    pub(super) fn new(label: &str) -> Result<Self, Status> {
+    #[doc(hidden)]
+    pub fn new(label: &str) -> Result<Self, Status> {
         let name = format!(
             "akort-akd-{label}-{}-{}",
             std::process::id(),
@@ -63,7 +70,8 @@ impl PrivateTempDir {
         Ok(Self(path))
     }
 
-    pub(super) fn path(&self) -> &Path {
+    #[doc(hidden)]
+    pub fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -121,7 +129,8 @@ async fn read_capped<R: AsyncRead + Unpin>(
     Ok((out, truncated))
 }
 
-pub(super) async fn run_cli(
+#[doc(hidden)]
+pub async fn run_cli(
     bin: &Path,
     args: &[OsString],
     subcmd: &str,
@@ -215,7 +224,8 @@ pub(super) async fn run_subprocess(
     }
 }
 
-pub(super) fn read_png_bounded(path: &Path) -> Result<Vec<u8>, String> {
+#[doc(hidden)]
+pub fn read_png_bounded(path: &Path) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|e| format!("rendered png missing: {e}"))?;
     let meta = file
         .metadata()

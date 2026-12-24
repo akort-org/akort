@@ -31,7 +31,5 @@ pub use crate::cliproxy_refresh::{
     record_cliproxy_snapshot, record_quota_windows, recover_moves_async, recover_moves_with_reader,
     refresh_cliproxy_telemetry, spawn_cliproxy_refresh_loop,
 };
-#[cfg(windows)]
-pub(crate) use crate::fsutil::is_unique_file_id;
 pub(crate) use login_receipt::LOGIN_SESSION_KIND;
 pub(crate) use named_login::admit_named_login;

@@ -9,3 +9,41 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+# Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
+test-support = []
+
+[dependencies]
+akort-daemon-authz.workspace = true
+akort-daemon-containment.workspace = true
+akort-daemon-kernel.workspace = true
+akort-proto.workspace = true
+akort-provider-types.workspace = true
+chrono.workspace = true
+hex.workspace = true
+rand.workspace = true
+resvg = { version = "=0.50.0", default-features = false }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
+thiserror.workspace = true
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["net", "sync"] }
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+akort-daemon-kernel = { workspace = true, features = ["test-support"] }

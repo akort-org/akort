@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use super::exec::PrivateTempDir;
-pub(crate) use crate::bound::design::prepare_source;
 
-pub(crate) const MAX_INLINE_BYTES: usize = 512 * 1024;
+#[doc(hidden)]
+pub const MAX_INLINE_BYTES: usize = 512 * 1024;
 #[cfg(unix)]
 const MAX_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(unix)]
@@ -24,7 +24,8 @@ const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_DEP_DEPTH: usize = 16;
 
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) enum SourceKind {
+#[doc(hidden)]
+pub enum SourceKind {
     Inline,
     WorkspaceAkDesign {
         canon_root: PathBuf,
@@ -40,19 +41,27 @@ pub(crate) enum SourceKind {
     },
 }
 
-pub(crate) struct PreparedSource {
-    pub(crate) kind: SourceKind,
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) title: String,
-    pub(crate) cacheable: bool,
-    pub(crate) unavailable_reason: Option<String>,
+#[doc(hidden)]
+pub struct PreparedSource {
+    #[doc(hidden)]
+    pub kind: SourceKind,
+    #[doc(hidden)]
+    pub bytes: Vec<u8>,
+    #[doc(hidden)]
+    pub title: String,
+    #[doc(hidden)]
+    pub cacheable: bool,
+    #[doc(hidden)]
+    pub unavailable_reason: Option<String>,
 }
 
-pub(crate) fn inv(msg: impl Into<String>) -> Status {
+#[doc(hidden)]
+pub fn inv(msg: impl Into<String>) -> Status {
     Status::invalid_argument(msg)
 }
 
-pub(crate) fn non_empty(raw: &str, fallback: &str) -> String {
+#[doc(hidden)]
+pub fn non_empty(raw: &str, fallback: &str) -> String {
     if raw.trim().is_empty() {
         fallback.to_owned()
     } else {
@@ -148,7 +157,8 @@ fn write_snapshot_file(snapshot_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(
         .map_err(|e| Status::internal(format!("snapshot write: {e}")))
 }
 
-pub(crate) fn validate_rel_path(rel: &str) -> Result<(Vec<&str>, bool), Status> {
+#[doc(hidden)]
+pub fn validate_rel_path(rel: &str) -> Result<(Vec<&str>, bool), Status> {
     if rel.is_empty()
         || rel.len() > 1024
         || rel.contains(['\0', '\\'])
@@ -244,7 +254,8 @@ fn finalize_dep_digest(hashes: BTreeMap<String, [u8; 32]>) -> String {
 }
 
 #[cfg(unix)]
-pub(crate) fn read_jailed_workspace_source(
+#[doc(hidden)]
+pub fn read_jailed_workspace_source(
     root: &Path,
     segs: &[String],
     rel_path: String,
@@ -565,7 +576,8 @@ fn stage_workspace_snapshot_and_digest_unix(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn read_jailed_workspace_source(
+#[doc(hidden)]
+pub fn read_jailed_workspace_source(
     _root: &Path,
     _segs: &[String],
     _rel_path: String,

@@ -9,7 +9,6 @@ pub mod runner;
 pub mod session_store;
 pub mod settle;
 pub mod transcript;
-pub mod workspace;
 
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
@@ -42,6 +41,7 @@ pub use crate::providers::types::descriptor::{
 };
 pub use crate::role_config::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
 pub use crate::session::{ProviderSignal, QuotaWindowKind};
+pub use akort_daemon_workspace::harness::workspace;
 
 pub(crate) fn new_harness(
     tx: &Tx,

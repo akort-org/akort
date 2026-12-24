@@ -11,11 +11,13 @@ use super::exec::SubprocessOutput;
 use super::workspace::SourceKind;
 use crate::design::engine::MAX_TOKENS_PER_GROUP;
 
-pub(super) const MAX_DIAGNOSTICS: usize = 256;
+#[doc(hidden)]
+pub const MAX_DIAGNOSTICS: usize = 256;
 
 pub(super) type CheckOutcome = (bool, u32, u32, u32, Vec<v1::DesignDiagnosticItem>);
 
-pub(super) fn summarize_failure(subcmd: &str, out: &SubprocessOutput) -> String {
+#[doc(hidden)]
+pub fn summarize_failure(subcmd: &str, out: &SubprocessOutput) -> String {
     let err = String::from_utf8_lossy(&out.stderr);
     let trimmed = err.trim();
     let suffix = if out.stderr_truncated {
@@ -34,7 +36,8 @@ pub(super) fn summarize_failure(subcmd: &str, out: &SubprocessOutput) -> String 
     }
 }
 
-pub(super) fn compute_content_hash(
+#[doc(hidden)]
+pub fn compute_content_hash(
     kind: &SourceKind,
     bytes: &[u8],
     node_id: &str,
@@ -114,7 +117,8 @@ fn parse_diag(item: &Value) -> Option<v1::DesignDiagnosticItem> {
     })
 }
 
-pub(super) fn parse_render_json(stdout: &[u8]) -> (u32, u32, Vec<v1::DesignDiagnosticItem>) {
+#[doc(hidden)]
+pub fn parse_render_json(stdout: &[u8]) -> (u32, u32, Vec<v1::DesignDiagnosticItem>) {
     let Ok(val) = serde_json::from_slice::<Value>(stdout) else {
         return (0, 0, Vec::new());
     };
@@ -140,7 +144,8 @@ pub(super) fn parse_render_json(stdout: &[u8]) -> (u32, u32, Vec<v1::DesignDiagn
     (width, height, diags)
 }
 
-pub(super) fn check_unavailable(message: impl Into<String>) -> CheckOutcome {
+#[doc(hidden)]
+pub fn check_unavailable(message: impl Into<String>) -> CheckOutcome {
     (
         false,
         0,
@@ -155,7 +160,8 @@ pub(super) fn check_unavailable(message: impl Into<String>) -> CheckOutcome {
     )
 }
 
-pub(super) fn parse_check_output(out: &SubprocessOutput) -> CheckOutcome {
+#[doc(hidden)]
+pub fn parse_check_output(out: &SubprocessOutput) -> CheckOutcome {
     let parsed = (!out.stdout_truncated)
         .then(|| serde_json::from_slice::<Value>(&out.stdout).ok())
         .flatten()

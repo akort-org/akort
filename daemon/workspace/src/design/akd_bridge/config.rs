@@ -91,7 +91,8 @@ impl AkortDesignBridgeConfig {
     }
 }
 
-pub(crate) fn unavail(
+#[doc(hidden)]
+pub fn unavail(
     content_sha256: String,
     title: String,
     unavailable_reason: String,
@@ -104,16 +105,13 @@ pub(crate) fn unavail(
     }
 }
 
-pub(crate) fn os_args(parts: &[&OsStr]) -> Vec<OsString> {
+#[doc(hidden)]
+pub fn os_args(parts: &[&OsStr]) -> Vec<OsString> {
     parts.iter().map(|s| (*s).to_os_string()).collect()
 }
 
-pub(crate) fn jailed_args(
-    root: &Path,
-    subcmd: &str,
-    rel_file: &str,
-    extra: &[&str],
-) -> Vec<OsString> {
+#[doc(hidden)]
+pub fn jailed_args(root: &Path, subcmd: &str, rel_file: &str, extra: &[&str]) -> Vec<OsString> {
     let mut args = os_args(&[
         OsStr::new("--root"),
         root.as_os_str(),
@@ -125,7 +123,8 @@ pub(crate) fn jailed_args(
     args
 }
 
-pub(crate) fn build_render_args(
+#[doc(hidden)]
+pub fn build_render_args(
     jailed_root: &Path,
     rel_file: &str,
     scale_s: &str,
@@ -147,7 +146,10 @@ pub(crate) fn build_render_args(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreviewScope {
-    pub(crate) mission_id: Option<String>,
-    pub(crate) project_id: Option<String>,
+#[doc(hidden)]
+pub struct PreviewScope {
+    #[doc(hidden)]
+    pub mission_id: Option<String>,
+    #[doc(hidden)]
+    pub project_id: Option<String>,
 }

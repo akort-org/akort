@@ -13,7 +13,8 @@ use crate::design::engine::{
     MAX_ARTBOARDS, MAX_COORD, MAX_DEPTH, MAX_LAYERS, MAX_TEXT_BYTES, parse_design,
 };
 
-pub(super) async fn fetch_metadata_xml(
+#[doc(hidden)]
+pub async fn fetch_metadata_xml(
     bin: &Path,
     jailed_root: &Path,
     rel_file: &str,
@@ -347,7 +348,8 @@ fn collect_artboard_nodes(root: &XmlNode) -> Vec<&XmlNode> {
     boards
 }
 
-pub(super) fn build_inspector_json_from_metadata(
+#[doc(hidden)]
+pub fn build_inspector_json_from_metadata(
     title: &str,
     metadata_xml: Option<&str>,
     tokens_val: Option<&Value>,

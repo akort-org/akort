@@ -15,7 +15,7 @@ default = []
 dev-insecure-plaintext = []
 mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks"]
 # Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
-test-support = ["akort-daemon-authz/test-support", "akort-daemon-kernel/test-support", "akort-daemon-routing/test-support"]
+test-support = ["akort-daemon-authz/test-support", "akort-daemon-kernel/test-support", "akort-daemon-routing/test-support", "akort-daemon-workspace/test-support"]
 
 [lib]
 name = "akort_daemon"
@@ -30,6 +30,7 @@ akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
 akort-daemon-routing.workspace = true
+akort-daemon-workspace.workspace = true
 akort-proto.workspace = true
 akort-provider-types.workspace = true
 akort-providers.workspace = true
@@ -90,6 +91,7 @@ nix = { version = "0.29", default-features = false, features = ["fs"] }
 akort-daemon-authz = { workspace = true, features = ["test-support"] }
 akort-daemon-kernel = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-daemon-routing = { workspace = true, features = ["test-support"] }
+akort-daemon-workspace = { workspace = true, features = ["test-support"] }
 akort-test-alloc.workspace = true
 akort-client.workspace = true
 snow.workspace = true

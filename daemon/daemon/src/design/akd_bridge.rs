@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-mod compat;
-pub(crate) mod config;
-pub(crate) mod exec;
-mod metadata;
-mod project;
 pub(crate) mod scope;
-pub(crate) mod workspace;
-mod xml;
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -16,20 +9,19 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tonic::Status;
 
+use crate::bound::design::{prepare_source, register_preview_artifact_row};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::design::binary::{AkortDesignBinaryResolution as BinRes, resolve_akort_design_binary};
 
 use self::compat::{should_retry_legacy_compat, stage_akdesign_compat_aliases};
-use self::exec::{
-    PrivateTempDir, blob_exists, read_png_bounded, register_preview_artifact_row, run_cli,
-};
+use self::exec::{PrivateTempDir, blob_exists, read_png_bounded, run_cli};
 use self::metadata::{build_inspector_json_from_metadata, fetch_metadata_xml};
 use self::project::{
     MAX_DIAGNOSTICS, check_unavailable, compute_content_hash, parse_check_output,
     parse_render_json, summarize_failure,
 };
-use self::scope::{PreviewScope, authorize_preview_scope};
-use self::workspace::{SourceKind, prepare_source};
+use self::scope::authorize_preview_scope;
+use self::workspace::SourceKind;
 pub use crate::design::akd_bridge::config::{
     AkortDesignBridgeConfig, BinaryResolver, DEFAULT_CACHE_CAPACITY, DEFAULT_MAX_SNAPSHOT_BYTES,
     DEFAULT_MAX_SNAPSHOT_FILES, DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES,
@@ -37,6 +29,9 @@ pub use crate::design::akd_bridge::config::{
 };
 pub(crate) use crate::design::akd_bridge::config::{
     build_render_args, jailed_args, os_args, unavail,
+};
+pub(crate) use akort_daemon_workspace::design::akd_bridge::{
+    compat, config, exec, metadata, project, workspace,
 };
 
 pub struct AkortDesignBridge {

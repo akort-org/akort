@@ -86,7 +86,8 @@ fn normalize_module_path(raw: &str) -> &str {
     s
 }
 
-pub(super) fn should_retry_legacy_compat(
+#[doc(hidden)]
+pub fn should_retry_legacy_compat(
     jailed_root: &Path,
     rel_file: &str,
     out: &SubprocessOutput,
@@ -349,7 +350,8 @@ fn charge_rewrite_budget(
     })
 }
 
-pub(super) fn stage_akdesign_compat_aliases(
+#[doc(hidden)]
+pub fn stage_akdesign_compat_aliases(
     jailed_root: &Path,
     entry_rel: &str,
     snapshot_files: usize,
