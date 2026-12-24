@@ -100,5 +100,7 @@ Most integration tests of a package share a few programs, because each program i
 | `akort-client` | `state`, `threads` | `seam_parity`, `request_residency` |
 | `akort-proto` | `contracts` | |
 | `akort-mobile-ffi` | `ffi` | |
+| `akort-daemon` | `plans`, `hibernation`, `turns`, `accounts`, `missions`, `rpc`, `processes` | `contained_fd_hygiene`, `local_worker_owner_channel_denied`, `verify_streaming`, `cross_read_adopt_design`, `updater_rollback`, `updater_stage`, `import_and_pr_sync`, `migration_upgrade`, `provider_adapters_e2e`, `review_and_plan_gates`, `speculative_pipelining`, `bundle_security_containment`, `remote_build_offload`, `remote_lane_bundle`, `orphan_git_runs`, `mesh_auth_and_e2ee`, `credential_single_owner`, `coordination_e2ee_wire` |
+| `akort-evals` | `evals` | |
 
 Review the wire and store signatures together before implementation. Check generated descriptors first, then independently exercise daemon durability, store replay, transport mapping and Shadow behavior before joining at parity. Reject any UI-only gate, provider enum, unbounded collection, duplicate effect or client-specific policy.

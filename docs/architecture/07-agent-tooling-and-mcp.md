@@ -262,7 +262,7 @@ House model-facing verification under `evals/` (`evals/cases/*.json` + `daemon/e
 - **H8.** Live eval `ModelDriver`: a scriptable per-model prompt→MCP-call loop in the harness, so `cargo run -p akort-evals --bin live` can run the 8 behavioral cases for real (the stub exits 3 until then).
 - **Surfaces touched:** Daemon (`mcp/`, `providers/core/src/pool.rs`, `harness/hibernation.rs`, `plan_engine/{verify/,scope.rs}`, `docs/`), Desktop/Mobile capability & **Docs** views (reconciling 9th `low_memory` capability in [04](04-frontend-gpui.md), [05](05-mobile-apps.md), [06](06-landing-site.md)), Details/Plan views (`HandoffNotice.artifact_ref`, `DIFF_UNAVAILABLE`, stage checks/waivers, Lead rotation divider, `Stale` doc pills), and i18n reason codes.
 
-**Acceptance gates** — extend existing proof seams (`daemon/daemon/tests/plan_gates.rs:55`, `wal_recovery.rs:134`, `grpc_smoke.rs:1095`) and run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>`:
+**Acceptance gates** — extend existing proof seams (`daemon/daemon/tests/plans/plan_gates.rs:54`, `wal_recovery.rs:134`, `grpc_smoke.rs:1095`) and run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>`. Five targets are files of a suite and run with `--test <suite> <name>::`: `mcp_gateway` (suite `processes`), `harness_hibernation` and `hibernation_resuming_crash_recovery` (`hibernation`), `wave_and_watchers` and `lead_scope_and_docs` (`plans`). `eval_contracts` runs with `cargo test -p akort-evals --test evals eval_contracts::`:
 
 | Target (`daemon/daemon/tests/`) | Proof |
 | --- | --- |

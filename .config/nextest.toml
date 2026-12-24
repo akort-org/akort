@@ -25,5 +25,5 @@ test-group = 'budget'
 # These tests share the pipe name in AKORTD_SLOT.
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(akort-daemon) & binary(platform_compat)'
+filter = 'package(akort-daemon) & test(platform_compat::)'
 test-group = 'owner-pipe'

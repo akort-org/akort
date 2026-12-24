@@ -139,7 +139,7 @@ Only explicit `HandoffMission` transfers existing execution authority. DispatchB
 
 ## Acceptance gates
 
-Run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <name>` for each named target under `daemon/daemon/tests/`. Use injected clocks, crash barriers and awaited durable receipts.
+Run `RUSTUP_TOOLCHAIN=1.100.1 cargo test -p akort-daemon --test <suite> <name>::` for each named target under `daemon/daemon/tests/`: `wal_recovery` and `recovery_batches` are in the suite `turns`, `routing_recovery` is in `missions` and `plan_gates` in `plans` ([list of suites](00-workspace-and-seams.md#acceptance-and-substitution)). Use injected clocks, crash barriers and awaited durable receipts.
 
 | Name | Proof |
 | --- | --- |

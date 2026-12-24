@@ -38,7 +38,7 @@ AKORT_EVALS_LIVE=1 AKORT_EVALS_CHEAP_MODEL=<cheapest capable> AKORT_EVALS_MODELS
 # v1 certification: every prose case plus every required behavioral case, per model
 AKORT_EVALS_LIVE=1 cargo run -p akort-evals --bin live -- --cert v1-cert --model <key> [--report <path>]
 # re-record the offline replay traces in daemon/evals/tests/fixtures/traces
-AKORT_EVALS_REGEN=1 cargo test -p akort-evals --test cert regenerate_trace_fixtures -- --ignored
+AKORT_EVALS_REGEN=1 cargo test -p akort-evals --test evals cert::regenerate_trace_fixtures -- --ignored
 ```
 
 Prefix cargo with `RUSTUP_TOOLCHAIN=1.100.1` in this repo.
@@ -81,4 +81,4 @@ Case fields: `role`, `turns[].say`, and `expect` with `sequence` (ordered subseq
 3. a source edit, with no test edit after the red run;
 4. a `sh run.sh` that exits 0, with no edit after it.
 
-The harness then reruns the frozen test twice, each in a fresh contained repo that is offline, scrubbed and time-limited: against the pre-fix snapshot, where it must fail with the observed red exit code, and against the final tree, where it must pass. A live run also fails if the sandbox on disk differs from the replayed edits. Tool output is scrubbed in full before it is clipped into the report. If containment is unavailable (no bwrap, or not Linux), at preflight or at launch, red-first reports BLOCKED and nothing runs; there is no uncontained fallback. Replay needs containment too, for the reruns. Recorded streams in `daemon/evals/tests/fixtures/red_first` (a golden trace and nine adversarial ones) replay offline. A fake `claude`, run contained and offline, re-records them with `AKORT_EVALS_REGEN=1 cargo test -p akort-evals --test red_first regenerate_red_first_fixtures -- --ignored`.
+The harness then reruns the frozen test twice, each in a fresh contained repo that is offline, scrubbed and time-limited: against the pre-fix snapshot, where it must fail with the observed red exit code, and against the final tree, where it must pass. A live run also fails if the sandbox on disk differs from the replayed edits. Tool output is scrubbed in full before it is clipped into the report. If containment is unavailable (no bwrap, or not Linux), at preflight or at launch, red-first reports BLOCKED and nothing runs; there is no uncontained fallback. Replay needs containment too, for the reruns. Recorded streams in `daemon/evals/tests/fixtures/red_first` (a golden trace and nine adversarial ones) replay offline. A fake `claude`, run contained and offline, re-records them with `AKORT_EVALS_REGEN=1 cargo test -p akort-evals --test evals red_first::regenerate_red_first_fixtures -- --ignored`.

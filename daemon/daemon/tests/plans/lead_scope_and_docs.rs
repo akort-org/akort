@@ -1767,7 +1767,7 @@ fn p95(samples: &mut [Duration]) -> Duration {
 }
 
 #[tokio::test]
-#[ignore = "budget bench: cargo test --release -p akort-daemon --test lead_scope_and_docs -- --ignored --nocapture"]
+#[ignore = "budget bench: cargo test --release -p akort-daemon --test plans lead_scope_and_docs:: -- --ignored --nocapture"]
 async fn docs_budget_bench_at_300_docs_by_8_sections() {
     let dir = TestDir::new("lsd-bench");
     let daemon = open_seeded(&dir, clock());
