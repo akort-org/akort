@@ -276,6 +276,7 @@ dependencies = [
  "akort-daemon-import",
  "akort-daemon-kernel",
  "akort-daemon-lanes",
+ "akort-daemon-mcp",
  "akort-daemon-mission",
  "akort-daemon-plan-engine",
  "akort-daemon-routing",
@@ -472,6 +473,40 @@ dependencies = [
 [[package]]
 name = "akort-daemon-mcp"
 version = "0.1.0"
+dependencies = [
+ "akort-daemon-authz",
+ "akort-daemon-containment",
+ "akort-daemon-kernel",
+ "akort-daemon-mission",
+ "akort-daemon-plan-engine",
+ "akort-daemon-runtime",
+ "akort-daemon-workspace",
+ "akort-proto",
+ "akort-provider-types",
+ "axum",
+ "bytes",
+ "hex",
+ "hmac 0.13.0",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rand 0.9.5",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "akort-daemon-mission"

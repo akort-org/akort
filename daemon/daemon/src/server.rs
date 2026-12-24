@@ -2,7 +2,6 @@
 
 #[cfg(windows)]
 pub use akort_daemon_runtime::server::serve_named_pipe_with_shutdown;
-pub(crate) use akort_daemon_runtime::server::*;
 pub use akort_daemon_runtime::server::{
     ACTOR_HEADER, AkortService, CREDENTIAL_HEADER, DEVICE_HEADER, peer_addr, serve,
     serve_with_shutdown,

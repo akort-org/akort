@@ -15,7 +15,6 @@ pub mod harness;
 pub mod import;
 pub mod ipc;
 pub mod maintenance;
-pub mod mcp;
 pub mod mesh;
 pub mod mission;
 mod observers;
@@ -44,8 +43,7 @@ pub mod updater;
 mod watchers;
 
 #[cfg(test)]
-use akort_daemon_authz::role_config;
-use akort_daemon_authz::{agent_tokens, mcp_config, mcp_error};
+use akort_daemon_authz::mcp_config;
 pub use akort_daemon_containment::containment;
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_kernel::test_support;
@@ -54,11 +52,10 @@ use akort_daemon_kernel::transcript_work;
 pub use akort_daemon_kernel::{Io, failpoint, failpoint_async};
 pub use akort_daemon_kernel::{clock, error, file_lock, paging, state, transcript};
 #[cfg(test)]
-use akort_daemon_kernel::{fsutil, ledger, pipelining};
-use akort_daemon_kernel::{outbox, session, tokens, usage};
-use akort_daemon_mission::{
-    dispatch_gate, preset_provenance, restart_keys, spawn_admission, turns, usage_record,
-};
+use akort_daemon_kernel::{fsutil, ledger, pipelining, tokens, usage};
+use akort_daemon_kernel::{outbox, session};
+pub use akort_daemon_mcp::mcp;
+use akort_daemon_mission::{dispatch_gate, restart_keys, turns, usage_record};
 #[cfg(test)]
 use akort_daemon_plan_engine::{pr_links, release_files};
 use akort_daemon_runtime::{bound, internal, retention};

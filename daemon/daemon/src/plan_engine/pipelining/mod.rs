@@ -2,6 +2,7 @@
 
 pub mod command {
     pub use akort_daemon_runtime::plan_engine::pipelining::command::MarkCodeReadyRequest;
+    #[cfg(test)]
     pub(crate) use akort_daemon_runtime::plan_engine::pipelining::command::*;
 }
 pub(crate) mod worker;
@@ -13,5 +14,4 @@ pub use akort_daemon_plan_engine::plan_engine::pipelining::{
     Proof, ReconcileBaseline, ReconcileReason, ReconcileState, SpeculativeDep, UnlockOn, Upstream,
     gate,
 };
-pub(crate) use worker::wait_intent;
 pub use worker::{StopAt, intent_note, recover, run_one, spawn_reconcile_worker};

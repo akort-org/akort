@@ -335,7 +335,8 @@ pub(super) fn verification_step(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_support;
+#[doc(hidden)]
+pub mod test_support;
 
 #[cfg(test)]
 #[path = "pipelining_tests.rs"]

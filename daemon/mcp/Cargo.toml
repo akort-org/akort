@@ -9,3 +9,53 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-runtime/mesh-test-hooks"]
+# Enable from [dev-dependencies] only; exposes test helpers to other crates' tests.
+test-support = ["akort-daemon-kernel/test-support", "akort-daemon-runtime/test-support"]
+
+[dependencies]
+akort-daemon-authz.workspace = true
+akort-daemon-containment.workspace = true
+akort-daemon-kernel.workspace = true
+akort-daemon-mission.workspace = true
+akort-daemon-plan-engine.workspace = true
+akort-daemon-runtime.workspace = true
+akort-daemon-workspace.workspace = true
+akort-proto.workspace = true
+akort-provider-types.workspace = true
+axum.workspace = true
+bytes.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["net", "sync"] }
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+akort-daemon-authz = { workspace = true, features = ["test-support"] }
+akort-daemon-kernel = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
+akort-daemon-mission = { workspace = true, features = ["test-support"] }
+akort-daemon-plan-engine = { workspace = true, features = ["test-support"] }
+# These features also keep tests off the OS keyring.
+akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
+tower.workspace = true

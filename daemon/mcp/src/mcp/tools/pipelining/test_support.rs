@@ -11,7 +11,8 @@ use crate::plan_engine::pipelining::{CodeReady, Upstream, store};
 use crate::state::{NodeDesignAdoption, NodeMeta};
 use crate::storage::Tx;
 
-pub(crate) async fn reconcile_within(
+#[doc(hidden)]
+pub async fn reconcile_within(
     daemon: &AkortDaemon,
     actor: &Actor,
     args: &Map<String, Value>,
@@ -25,9 +26,11 @@ pub(crate) const LEAD: &str = "agent-spec-lead";
 
 pub(crate) const P: &str = "spec-p";
 
-pub(crate) const N: &str = "spec-n";
+#[doc(hidden)]
+pub const N: &str = "spec-n";
 
-pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+#[doc(hidden)]
+pub fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -90,13 +93,18 @@ pub(crate) fn put_adoption(tx: &mut Tx, adopted_at: &str) {
 }
 
 /// A lead whose lane `N` owes the final commit of the marked and finished `P`, in a real repository.
-pub(crate) struct Lane {
+#[doc(hidden)]
+pub struct Lane {
     pub(crate) _dir: TempDir,
-    pub(crate) daemon: Arc<AkortDaemon>,
-    pub(crate) lead: Actor,
-    pub(crate) tree: PathBuf,
+    #[doc(hidden)]
+    pub daemon: Arc<AkortDaemon>,
+    #[doc(hidden)]
+    pub lead: Actor,
+    #[doc(hidden)]
+    pub tree: PathBuf,
     /// The lane's own commit.
-    pub(crate) head: String,
+    #[doc(hidden)]
+    pub head: String,
 }
 
 impl Drop for Lane {
@@ -106,7 +114,8 @@ impl Drop for Lane {
 }
 
 impl Lane {
-    pub(crate) async fn new(label: &str, adopted: bool) -> Self {
+    #[doc(hidden)]
+    pub async fn new(label: &str, adopted: bool) -> Self {
         let dir = TempDir::new(label);
         let main = dir.path().join("repo");
         std::fs::create_dir(&main).expect("repo");
@@ -176,17 +185,20 @@ impl Lane {
         }
     }
 
-    pub(crate) async fn send(&self, tool: McpTool, args: &Value) -> Result<Value, McpError> {
+    #[doc(hidden)]
+    pub async fn send(&self, tool: McpTool, args: &Value) -> Result<Value, McpError> {
         dispatch_mcp_tool(&self.daemon, &self.lead, tool, Access::Full, args).await
     }
 
-    pub(crate) async fn reconcile(&self) -> Value {
+    #[doc(hidden)]
+    pub async fn reconcile(&self) -> Value {
         let args = json!({ "action": "reconcile_upstream", "node_id": N });
         let answered = self.send(McpTool::LaneComplete, &args).await;
         answered.expect("answer")
     }
 
-    pub(crate) fn rail(&self) -> NextStep {
+    #[doc(hidden)]
+    pub fn rail(&self) -> NextStep {
         let view = RailView {
             agent_id: LEAD,
             role: CanonicalRole::Lead,
@@ -199,7 +211,8 @@ impl Lane {
     }
 
     /// `(head, baseline)` of the one queued verification.
-    pub(crate) async fn queued(&self) -> (String, String) {
+    #[doc(hidden)]
+    pub async fn queued(&self) -> (String, String) {
         let attempt = self.daemon.read(|state| {
             let attempt = state.internal.nodes[N].attestation.clone();
             attempt.expect("an attempt")

@@ -14,6 +14,7 @@ pub use crate::bound::harness::read_role_config;
 pub use crate::mcp::drain::{
     McpDrainConsumer, close_unreadable_mcp_drain, spawn_mcp_drain_consumer,
 };
+#[cfg(test)]
 pub(crate) use akort_daemon_mission::harness::*;
 pub use akort_daemon_mission::harness::{
     AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, DiscoveredModel,

@@ -2862,7 +2862,7 @@ async fn settle_external_tool_effect(
         .map_err(|rej| McpError::from_issue(rej.issue()))
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
 

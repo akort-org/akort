@@ -11,8 +11,10 @@ use std::time::Duration;
 use tonic::Status;
 
 use super::git::RepoGit;
+pub(crate) use crate::bound::reconcile_wait::SETTLED;
 pub use crate::bound::reconcile_wait::intent_note;
-pub(crate) use crate::bound::reconcile_wait::{SETTLED, wait_intent};
+#[cfg(test)]
+use crate::bound::reconcile_wait::wait_intent;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue_status};
 pub(crate) use crate::plan_engine::pipelining::wake::{WAKE, wake};

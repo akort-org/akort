@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use akort_proto::v1;
 
-pub(crate) use super::pipelining::test_support as pipelining;
+pub use super::pipelining::test_support as pipelining;
 use crate::clock::ManualClock;
 use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
 use crate::fixture::{at, ids};

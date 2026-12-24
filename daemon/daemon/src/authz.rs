@@ -2,6 +2,7 @@
 
 pub mod cross_read;
 
+#[cfg(test)]
 pub(crate) use akort_daemon_authz::authz::*;
 pub use akort_daemon_authz::authz::{
     AGENT_TOKEN_PREFIX, ActorKind, BRIDGE_TOKEN_PREFIX, BuiltInTool, CanonicalRole, CommandAction,

@@ -1,7 +1,8 @@
 pub mod advisories;
 pub mod auth;
 pub mod catalog;
-pub(crate) mod drain;
+#[doc(hidden)]
+pub mod drain;
 pub mod gateway;
 pub mod pool;
 pub mod preamble;
