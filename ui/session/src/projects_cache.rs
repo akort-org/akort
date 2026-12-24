@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use akort_client::{AkortStore, Command, StoreSnapshot, v1};
 use gpui::Context;
@@ -25,8 +24,10 @@ struct EnvProjectsCache {
 
 /// Each machine's projects by environment id.
 fn env_projects() -> &'static Mutex<HashMap<String, EnvProjectsCache>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, EnvProjectsCache>>> = OnceLock::new();
-    CACHE.get_or_init(Mutex::default)
+    thread_local! {
+        static CACHE: &'static Mutex<HashMap<String, EnvProjectsCache>> = Box::leak(Box::default());
+    }
+    CACHE.with(|cache| *cache)
 }
 
 #[doc(hidden)]

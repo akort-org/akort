@@ -1,7 +1,6 @@
-//! Process-wide plan selection and fetch caches.
+//! Plan selection and fetch caches.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use gpui::Context;
 use parking_lot::Mutex;
@@ -32,8 +31,10 @@ impl PlanUiState {
 }
 
 pub(super) fn plan_ui_state() -> &'static Mutex<PlanUiState> {
-    static STATE: OnceLock<Mutex<PlanUiState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(PlanUiState::default()))
+    thread_local! {
+        static STATE: &'static Mutex<PlanUiState> = Box::leak(Box::default());
+    }
+    STATE.with(|state| *state)
 }
 
 pub(super) fn cached_milestones_for_session(session: &DesktopSession) -> Vec<v1::MilestoneSummary> {

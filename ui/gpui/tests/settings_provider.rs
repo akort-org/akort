@@ -14,10 +14,6 @@ use akort_gpui::v1::{self, AccountLifecycleStatus as Status};
 use akort_gpui::views::routing::{LocalLoginUiState, local_login_state};
 use approvals_support::{Harness, open_harness, source_ref};
 use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, point, px, size};
-use parking_lot::Mutex;
-
-/// The routing pages keep their open rows and tabs outside the session.
-static PAGE_STATE: Mutex<()> = Mutex::new(());
 
 const SOURCES: [&str; 2] = ["src-first", "src-second"];
 
@@ -147,7 +143,6 @@ fn local_source(id: &str) -> v1::AccountSource {
 
 #[gpui::test]
 fn stopping_and_resuming_acts_on_the_clicked_account_only(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     let north = page.status(ACCOUNT_NORTH);
     page.open_actions(ACCOUNT_CODEX_TEAM);
@@ -171,7 +166,6 @@ fn stopping_and_resuming_acts_on_the_clicked_account_only(cx: &mut TestAppContex
 
 #[gpui::test]
 fn moving_agents_off_needs_a_confirmation(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     let (north, team) = (
         page.agents_on(ACCOUNT_NORTH),
@@ -214,7 +208,6 @@ fn moving_agents_off_needs_a_confirmation(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn disconnecting_and_reconnecting_act_on_the_clicked_account(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     let others = [ACCOUNT_NORTH, ACCOUNT_CODEX_TEAM].map(|id| page.status(id));
     page.open_actions(ACCOUNT_CODEX_STUDIO);
@@ -242,7 +235,6 @@ fn disconnecting_and_reconnecting_act_on_the_clicked_account(cx: &mut TestAppCon
 
 #[gpui::test]
 fn a_folder_is_shown_only_for_the_account_it_was_reported_for(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     assert!(!page.has(format!("acct-path-{ACCOUNT_CODEX_TEAM}")));
     page.overlay(|s| {
@@ -257,7 +249,6 @@ fn a_folder_is_shown_only_for_the_account_it_was_reported_for(cx: &mut TestAppCo
 
 #[gpui::test]
 fn agents_and_handoffs_share_one_list(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     page.click("provider-tab-agents");
     let rows = |page: &mut Page| -> usize {
@@ -288,7 +279,6 @@ fn agents_and_handoffs_share_one_list(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn switching_back_moves_that_agent_and_stays_on_the_page(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     page.click("provider-tab-agents");
     page.inject(ScenarioInput::QuotaReset {
@@ -305,7 +295,6 @@ fn switching_back_moves_that_agent_and_stays_on_the_page(cx: &mut TestAppContext
 
 #[gpui::test]
 fn the_sign_in_order_keeps_every_action(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     assert!(!page.has("unified-sources-refresh"));
     page.click("provider-sign-in-order");
@@ -359,7 +348,6 @@ fn the_sign_in_order_keeps_every_action(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_sign_in_stops_and_resumes_the_account_it_belongs_to(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     page.click("provider-sign-in-order");
     page.overlay(|s| {
@@ -378,7 +366,6 @@ fn a_sign_in_stops_and_resumes_the_account_it_belongs_to(cx: &mut TestAppContext
 
 #[gpui::test]
 fn a_local_sign_in_stops_and_resumes_its_account(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     page.visit(HARNESS_LOCAL_V1, Some(SettingsAnchor::SignInOrder));
     for next in [Status::AccountStatusDraining, Status::AccountStatusActive] {
@@ -405,7 +392,6 @@ fn a_local_sign_in_stops_and_resumes_its_account(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn local_handoffs_are_listed(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     let route = |harness: &str| {
         Some(v1::RouteTarget {
@@ -455,7 +441,6 @@ fn local_handoffs_are_listed(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn capabilities_open_in_place(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     assert!(!page.has("provider-supports-low_memory"));
     page.click("provider-supports");
@@ -468,7 +453,6 @@ fn capabilities_open_in_place(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn links_open_and_mark_what_they_point_at(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     let marked = |page: &mut Page, id: String| {
         let anchor = page.bounds("settings-anchor");
@@ -510,7 +494,6 @@ fn links_open_and_mark_what_they_point_at(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_account_looks_the_same_here_and_in_the_accounts_table(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     page.overlay(|s| {
         let team = Arc::make_mut(&mut s.accounts)
@@ -572,7 +555,6 @@ fn an_account_looks_the_same_here_and_in_the_accounts_table(cx: &mut TestAppCont
 
 #[gpui::test]
 fn a_narrow_page_stacks_without_clipping(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     page.add_sources();
     page.click("provider-tab-agents");
@@ -607,7 +589,6 @@ fn a_narrow_page_stacks_without_clipping(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_unknown_provider_says_so(cx: &mut TestAppContext) {
-    let _serial = PAGE_STATE.lock();
     let mut page = Page::open(cx);
     page.visit("no-such-provider", None);
     assert!(page.has("provider-unknown"));

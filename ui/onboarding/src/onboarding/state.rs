@@ -1,5 +1,3 @@
-use std::sync::OnceLock;
-
 use akort_client::v1;
 use gpui::Context;
 use parking_lot::Mutex;
@@ -83,8 +81,10 @@ impl Default for OnboardingUiState {
 }
 
 pub(super) fn ui_state() -> &'static Mutex<OnboardingUiState> {
-    static STATE: OnceLock<Mutex<OnboardingUiState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(OnboardingUiState::default()))
+    thread_local! {
+        static STATE: &'static Mutex<OnboardingUiState> = Box::leak(Box::default());
+    }
+    STATE.with(|state| *state)
 }
 
 pub fn reset_onboarding_ui_state() {

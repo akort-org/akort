@@ -85,7 +85,12 @@ const MAX_VISIBLE_LAPTOP: usize = 8;
 const MAX_VISIBLE_WIDE: usize = 12;
 const FOLD_THRESHOLD: usize = 16;
 
-static TREE_CACHE: LazyLock<Mutex<TreeCache>> = LazyLock::new(|| Mutex::new(TreeCache::default()));
+fn tree_cache() -> &'static Mutex<TreeCache> {
+    thread_local! {
+        static CACHE: &'static Mutex<TreeCache> = Box::leak(Box::default());
+    }
+    CACHE.with(|cache| *cache)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrayGeometry {
@@ -280,7 +285,7 @@ impl TreeInteractionTarget {
             )
         };
         match self {
-            Self::MainWindow => read(&mut TREE_CACHE.lock()),
+            Self::MainWindow => read(&mut tree_cache().lock()),
             Self::Popout(local) => local.update(cx, |local, _| read(&mut local.cache)),
         }
     }

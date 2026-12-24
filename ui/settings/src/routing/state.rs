@@ -78,8 +78,10 @@ impl Default for RoutingUiState {
 }
 
 pub(super) fn ui_state() -> &'static Mutex<RoutingUiState> {
-    static STATE: OnceLock<Mutex<RoutingUiState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(RoutingUiState::default()))
+    thread_local! {
+        static STATE: &'static Mutex<RoutingUiState> = Box::leak(Box::default());
+    }
+    STATE.with(|state| *state)
 }
 
 pub fn set_selected_harness(harness_key: &str) {

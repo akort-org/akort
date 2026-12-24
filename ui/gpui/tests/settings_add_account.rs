@@ -8,15 +8,11 @@ use akort_gpui::views::routing::{
     AddSourceSubmissionState, add_source_submission_state, reset_add_account_for_test,
 };
 use gpui::{TestAppContext, px};
-use parking_lot::Mutex;
 
 #[path = "settings_add_account/host.rs"]
 mod host;
 
 use host::{Answer, Page};
-
-/// Page state is process-wide and keyed by entity id, which repeats across test apps.
-static UI: Mutex<()> = Mutex::new(());
 
 const NAME: &str = "add-account-name";
 const SIGN_IN: &str = "add-account-sign-in";
@@ -45,7 +41,6 @@ fn start_client_work(page: &mut Page) {
 
 #[gpui::test]
 fn the_route_chooses_the_provider_and_nothing_else_changes_it(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     page.write(NAME, "Client work");
     let path = "add-account-path:~/.akort/accounts/codex/codex-client-work";
@@ -71,7 +66,6 @@ fn the_route_chooses_the_provider_and_nothing_else_changes_it(cx: &mut TestAppCo
 
 #[gpui::test]
 fn the_folder_follows_the_name_and_is_left_out_when_the_host_reports_none(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     page.write(NAME, "Müşteri");
     assert!(page.has("add-account-path:~/.akort/accounts/codex/codex-musteri"));
@@ -88,7 +82,6 @@ fn the_folder_follows_the_name_and_is_left_out_when_the_host_reports_none(cx: &m
 
 #[gpui::test]
 fn a_bad_or_taken_name_is_flagged_before_anything_is_sent(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     page.click(SIGN_IN);
     page.write(NAME, "a/b");
@@ -112,7 +105,6 @@ fn a_bad_or_taken_name_is_flagged_before_anything_is_sent(cx: &mut TestAppContex
 
 #[gpui::test]
 fn a_double_click_signs_in_once(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     for at_once in [true, false] {
         let mut page = open(cx, Some("codex"));
         page.write(NAME, "Client work");
@@ -127,7 +119,6 @@ fn a_double_click_signs_in_once(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_refusal_says_why_at_its_step_and_keeps_the_name(cx: &mut TestAppContext) {
     use v1::IssueCode::{GateBlocked, InvalidArgument, RevisionConflict, Unsupported};
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     for (name, answer, shown) in [
         (
@@ -172,7 +163,6 @@ fn a_refusal_says_why_at_its_step_and_keeps_the_name(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_account_joins_under_its_name_and_only_then_is_it_connected(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     start_client_work(&mut page);
     assert!(!page.has(CONNECTED), "opening a sign-in is not success");
@@ -211,7 +201,6 @@ fn the_account_joins_under_its_name_and_only_then_is_it_connected(cx: &mut TestA
 
 #[gpui::test]
 fn a_sign_in_can_be_started_again_until_it_is_verified(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     start_client_work(&mut page);
     let blocked = Answer::Refuse(v1::IssueCode::GateBlocked);
@@ -236,7 +225,6 @@ fn a_sign_in_can_be_started_again_until_it_is_verified(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_sign_in_that_ended_without_an_account_says_why_and_can_start_again(cx: &mut TestAppContext) {
     use v1::{IssueCode, ReceiptPhase};
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     let duplicate =
         "add-account-refusal:Already connected as Personal. Sign in with a different account.";
@@ -278,7 +266,6 @@ fn a_sign_in_that_ended_without_an_account_says_why_and_can_start_again(cx: &mut
 
 #[gpui::test]
 fn two_names_sign_in_side_by_side(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     start_client_work(&mut page);
     page.write(NAME, "Side job");
@@ -295,7 +282,6 @@ fn two_names_sign_in_side_by_side(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_provider_without_its_own_sign_in_opens_the_form_that_fits(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("antigravity"));
     assert!(page.has("add-account-no-sign-in") && !page.has(SIGN_IN));
     assert!(page.has("add-source-submit-folder") && !page.has("add-source-submit-custom"));
@@ -312,7 +298,6 @@ fn a_provider_without_its_own_sign_in_opens_the_form_that_fits(cx: &mut TestAppC
 
 #[gpui::test]
 fn a_sign_in_folder_is_added_under_the_name(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     page.write(NAME, "Client work");
     page.click("add-way-folder");
@@ -352,7 +337,6 @@ fn a_sign_in_folder_is_added_under_the_name(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_proxy_and_a_custom_endpoint_keep_the_name_and_never_echo_a_secret(cx: &mut TestAppContext) {
     const RAW: &str = "sk-live-abc123";
-    let _ui = UI.lock();
     let mut page = open(cx, Some("claude"));
     let session_id = page.session.entity_id();
     for (way, name, id) in [
@@ -392,7 +376,6 @@ fn a_proxy_and_a_custom_endpoint_keep_the_name_and_never_echo_a_secret(cx: &mut 
 
 #[gpui::test]
 fn cancel_returns_to_accounts_and_keeps_the_draft(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     page.write(NAME, "Client work");
     page.click("add-way-proxy");
@@ -412,7 +395,6 @@ fn cancel_returns_to_accounts_and_keeps_the_draft(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_footer_leads_to_the_other_providers_and_nothing_is_cut_off(cx: &mut TestAppContext) {
-    let _ui = UI.lock();
     let mut page = open(cx, Some("codex"));
     page.write(NAME, "Client work");
     let footer = "add-account-footer:Looking for Cursor, Grok, Kiro or another one? Akort can see them but cannot connect them yet.";

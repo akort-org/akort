@@ -1,7 +1,6 @@
 //! Docs loading: per-project caches, single-flight index reads and one-shot lookups.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use gpui::{Context, Entity, EntityId};
 use parking_lot::Mutex;
@@ -59,13 +58,17 @@ pub(super) struct DocsUiState {
 }
 
 pub(super) fn docs_ui_state() -> &'static Mutex<DocsUiState> {
-    static STATE: OnceLock<Mutex<DocsUiState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(DocsUiState::default()))
+    thread_local! {
+        static STATE: &'static Mutex<DocsUiState> = Box::leak(Box::default());
+    }
+    STATE.with(|state| *state)
 }
 
 pub(super) fn docs_subscribed_inputs() -> &'static Mutex<HashSet<EntityId>> {
-    static IDS: OnceLock<Mutex<HashSet<EntityId>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashSet::new()))
+    thread_local! {
+        static IDS: &'static Mutex<HashSet<EntityId>> = Box::leak(Box::default());
+    }
+    IDS.with(|ids| *ids)
 }
 
 /// A docs text input; `on_submit` runs on Enter with the current text.

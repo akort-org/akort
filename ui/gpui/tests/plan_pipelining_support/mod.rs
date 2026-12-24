@@ -19,7 +19,7 @@ use gpui::{
     PlatformTextSystem, Render, RenderGlyphParams, Result, Size, Styled, TestAppContext,
     TestDispatcher, TextRenderingMode, VisualTestContext, Window, div, px, size,
 };
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 
 pub use host::{Host, ScriptedClient};
 
@@ -77,9 +77,6 @@ pub struct PlanHost {
     size: (f32, f32),
 }
 
-/// Only one test at a time: the plan's selection is shared by the whole process.
-static SELECTION: Mutex<()> = Mutex::new(());
-
 impl Render for PlanHost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.blank {
@@ -109,13 +106,11 @@ pub struct Harness {
     pub session: Entity<DesktopSession>,
     host: Entity<PlanHost>,
     seen: Arc<Mutex<Vec<String>>>,
-    _selection: MutexGuard<'static, ()>,
 }
 
 impl Harness {
     /// The Plan tab in a window of `width` by `height`, after `script` had its say.
     pub fn open(width: f32, height: f32, script: impl FnOnce(&Host)) -> Self {
-        let selection = SELECTION.lock();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let text = Arc::new(RecordingText {
             inner: NoopTextSystem::new(),
@@ -166,7 +161,6 @@ impl Harness {
             session,
             host,
             seen,
-            _selection: selection,
         };
         harness.settle();
         if harness.has("plan-pipelining-close") {
