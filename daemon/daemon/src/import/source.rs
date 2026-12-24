@@ -12,7 +12,9 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use akort_proto::v1::IssueCode;
 use prost::Message;
@@ -312,7 +314,7 @@ fn tree_digest(mut entries: Vec<(String, char)>) -> String {
 
 /// Portable scan without fd anchoring: links and reparse points are refused outright on open.
 #[cfg(not(unix))]
-pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
+pub(crate) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejection> {
     if kind.is_snapshot() {
         return super::snapshots::scan(kind, raw, state_dir);
     }

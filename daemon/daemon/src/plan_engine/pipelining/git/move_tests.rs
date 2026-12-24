@@ -231,6 +231,7 @@ async fn a_very_dirty_tree_is_listed_exactly() {
     assert_eq!(repo.open().await.dirty(repo.main()).await, Ok(names));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn no_hook_runs_whether_a_file_or_a_config_entry() {
     let repo = Repo::new();

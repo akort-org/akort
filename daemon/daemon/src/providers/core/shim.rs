@@ -1,5 +1,7 @@
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use crate::harness::pool::PoolError;
 
 pub const EGRESS_SOCKET_FILE: &str = "egress.sock";

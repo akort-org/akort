@@ -1632,7 +1632,7 @@ pub(crate) mod disk {
 }
 
 #[cfg(windows)]
-mod disk {
+pub(crate) mod disk {
     use std::fs::File;
     use std::io::Read;
     use std::path::{Component, Path, PathBuf};
@@ -1882,7 +1882,7 @@ mod disk {
 }
 
 #[cfg(not(any(unix, windows)))]
-mod disk {
+pub(crate) mod disk {
     use std::path::Path;
 
     use super::{DiskError, DocBase, DocPath, Walk};

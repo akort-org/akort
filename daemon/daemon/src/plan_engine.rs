@@ -1848,7 +1848,7 @@ pub(crate) fn resolve_validated_git_dirs(
 }
 
 #[cfg(not(unix))]
-fn resolve_validated_git_dirs(
+pub(crate) fn resolve_validated_git_dirs(
     worktree: &std::path::Path,
     bound_root: Option<&std::path::Path>,
 ) -> Result<ValidatedGitDirs, crate::error::Rejection> {

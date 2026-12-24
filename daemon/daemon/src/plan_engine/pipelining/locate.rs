@@ -301,6 +301,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_and_branch_find_the_same_lane() {
         let repo = Repo::new();

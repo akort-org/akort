@@ -10,9 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use akort_daemon::fixture::ids;
 use akort_daemon::mesh::SecretVault;
 use akort_daemon::mesh::credentials::CredentialConfig;
-use akort_daemon::routing::accounts::{
-    self, AccountSource, Binding, SecretScheme, account_secret_ref,
-};
+use akort_daemon::routing::accounts::{self, AccountSource, SecretScheme, account_secret_ref};
 use akort_daemon::routing::cliproxy::{
     AuthFile, CliProxyClient, CliProxyError, CliProxyLimits, ProxyReader, parse_auth_files,
     snapshot_cache,
@@ -132,9 +130,10 @@ fn stored_source(daemon: &AkortDaemon, id: &str) -> AccountSource {
         .unwrap_or_else(|| panic!("account source {id} has no row"))
 }
 
+#[cfg(unix)]
 fn stored_home(daemon: &AkortDaemon, id: &str) -> PathBuf {
     match stored_source(daemon, id).binding {
-        Binding::Local { home_path } => home_path,
+        accounts::Binding::Local { home_path } => home_path,
         other => panic!("{id} is not a Local source: {other:?}"),
     }
 }
@@ -196,6 +195,7 @@ async fn drain_seeded_claude(daemon: &AkortDaemon) {
 }
 
 /// Starts a turn for `agent` on its current pin and closes it on a five-hour quota rejection through the turn ledger.
+#[cfg(unix)]
 async fn close_on_quota(
     daemon: &Arc<AkortDaemon>,
     agent: &str,
@@ -543,6 +543,7 @@ async fn p1_7_p2_9_label_edits_respect_moves_and_clearing_resets_the_account_lab
     daemon.shutdown();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn p1_4_add_account_source_syncs_routable_account_and_routes_by_priority_with_local_failover()
 {

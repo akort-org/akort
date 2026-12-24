@@ -565,7 +565,7 @@ fn stage_workspace_snapshot_and_digest_unix(
 }
 
 #[cfg(not(unix))]
-fn read_jailed_workspace_source(
+pub(crate) fn read_jailed_workspace_source(
     _root: &Path,
     _segs: &[String],
     _rel_path: String,
