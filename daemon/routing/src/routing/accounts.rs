@@ -1154,6 +1154,7 @@ impl AccountPool {
     ) -> Result<(), AccountError> {
         ensure_insertable(sql, account, enabled)?;
         endpoint::ensure_usable_address(account, None)?;
+        endpoint::ensure_not_mirror_identity(account)?;
         let (binding, pin) = self.checked_binding(account)?;
         if enabled {
             let candidate = as_source(account, &binding);

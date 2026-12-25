@@ -54,6 +54,19 @@ pub fn ensure_usable_address(
         })
 }
 
+/// Refuses an owner's local endpoint named like the row mirrored from a flag: that flag would then overwrite its address and key.
+pub(super) fn ensure_not_mirror_identity(account: &NewAccount) -> Result<(), AccountError> {
+    if account.provider != PROVIDER
+        || account.provider_account_id != format!("legacy:{}", account.account_id)
+    {
+        return Ok(());
+    }
+    Err(AccountError::Invalid {
+        field: "upstream_identity",
+        reason: "is reserved for a route endpoint given to akortd".into(),
+    })
+}
+
 /// The dispatch refusal of a stored row whose address can never route, without quoting it.
 pub fn refused_address_text(row: &AccountSource) -> Option<&'static str> {
     let Binding::Custom {

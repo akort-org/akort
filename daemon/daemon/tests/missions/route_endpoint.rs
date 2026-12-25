@@ -81,6 +81,15 @@ impl Host {
     }
 
     async fn submit_add(&self, url: &str, secret_ref: Option<String>) -> v1::Receipt {
+        self.submit_add_as("own-gpu", url, secret_ref).await
+    }
+
+    async fn submit_add_as(
+        &self,
+        identity: &str,
+        url: &str,
+        secret_ref: Option<String>,
+    ) -> v1::Receipt {
         let source = v1::AccountSource {
             r#ref: Some(v1::Ref {
                 kind: "account_sources".into(),
@@ -93,7 +102,7 @@ impl Host {
             enabled: true,
             base_url: Some(url.into()),
             secret_ref,
-            upstream_identity: "own-gpu".into(),
+            upstream_identity: identity.into(),
             refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
             generation: 1,
             ..Default::default()
@@ -448,6 +457,17 @@ async fn an_address_that_can_never_route_is_refused_when_added_or_updated() {
     assert_rejected(&moved.await, v1::IssueCode::InvalidArgument);
     assert_eq!(host.row().await.base_url.as_deref(), Some(GPU));
     assert_eq!(host.stored(), (Some(GPU.into()), 1));
+    host.daemon.shutdown();
+}
+
+/// Such a row would count as mirrored from a flag, which could then overwrite its address and key.
+#[tokio::test]
+async fn an_owners_endpoint_cannot_take_the_identity_of_a_flags_row() {
+    let host = Host::new("route-mirror");
+    let mirror = format!("legacy:{ACCOUNT}");
+    let refused = host.submit_add_as(&mirror, GPU, None).await;
+    assert_rejected(&refused, v1::IssueCode::InvalidArgument);
+    host.add(GPU, None).await;
     host.daemon.shutdown();
 }
 
