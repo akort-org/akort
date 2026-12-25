@@ -1376,8 +1376,8 @@ mod stop_and_steer {
     use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
     use akort_daemon::harness::memory::FakeSampler;
     use akort_daemon::harness::pool::{
-        AdapterRegistry, CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, PoolError, Prepared,
-        ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
+        CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, PoolError, Prepared, ReattachRefused,
+        Reattached, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding, SessionKey,
         SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnObserver as _, TurnOutcome,
         TurnReconcile, TurnRequest,
     };
@@ -1575,7 +1575,7 @@ mod stop_and_steer {
         adapter: Arc<Hooked>,
         host: Arc<dyn ProcessHost>,
     ) -> (Arc<TurnLedger>, Arc<Hibernator>, PoolRunner) {
-        let registry = AdapterRegistry::empty().with(adapter);
+        let registry = RuntimeTable::empty().with(adapter);
         let hibernator = Arc::new(
             Hibernator::new(
                 daemon.clone(),

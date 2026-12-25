@@ -11,8 +11,8 @@ use akort_daemon::harness::hibernation::{
 };
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, PoolError, Prepared,
-    ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
+    CancelOutcome, FakeAdapter, FakeCall, LaunchSpec, PoolError, Prepared, ReattachRefused,
+    Reattached, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding, SessionKey,
     SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnOutcome, TurnReconcile,
     TurnRequest,
 };
@@ -235,7 +235,7 @@ fn runtime(daemon: &Arc<AkortDaemon>) -> (Arc<Scripted>, Arc<Hibernator>, PoolRu
         cancelled: tokio::sync::Notify::new(),
         fence_before_spawn: Mutex::new(None),
     });
-    let registry = AdapterRegistry::empty().with(adapter.clone());
+    let registry = RuntimeTable::empty().with(adapter.clone());
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),
@@ -633,7 +633,7 @@ async fn owner_compact_seeds_packet() {
 async fn second_owner_compact_same_pin_gen_covers_new_turns() {
     let rig = rig("restart-compact-twice").await;
     let ledger = Arc::new(TurnLedger::manual(rig.daemon.clone()));
-    let registry = AdapterRegistry::empty().with(rig.adapter.clone());
+    let registry = RuntimeTable::empty().with(rig.adapter.clone());
     let runner = PoolRunner::new(
         rig.daemon.clone(),
         &registry,
@@ -1500,7 +1500,7 @@ async fn owner_restart_between_handoff_and_ack_keeps_the_send_accepted() {
         .fake
         .script_cancel_provider_turn(CancelOutcome::Cancelled);
     let ledger = Arc::new(TurnLedger::manual(rig.daemon.clone()));
-    let registry = AdapterRegistry::empty().with(rig.adapter.clone());
+    let registry = RuntimeTable::empty().with(rig.adapter.clone());
     let runner = RestartBeforeAck {
         rig: &rig,
         inner: PoolRunner::new(
@@ -1616,7 +1616,7 @@ impl AgentRunner for SignalBlocked {
 async fn cleared_attempt_wakes_queued_send_before_backoff() {
     let rig = rig("restart-wake-send").await;
     let ledger = Arc::new(TurnLedger::manual(rig.daemon.clone()));
-    let registry = AdapterRegistry::empty().with(rig.adapter.clone());
+    let registry = RuntimeTable::empty().with(rig.adapter.clone());
     let blocked = Arc::new(tokio::sync::Notify::new());
     let runner = SignalBlocked {
         inner: PoolRunner::new(

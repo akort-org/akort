@@ -14,11 +14,12 @@ use akort_daemon::harness::adapters::claude::McpBridge;
 use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, CancelOutcome, ClaudeCli, ClaudeConfig, LaunchSpec, PoolError, Prepared,
-    ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
-    SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver,
-    TurnOutcome, TurnReconcile, TurnRequest, terminate_verified,
+    CancelOutcome, ClaudeCli, ClaudeConfig, LaunchSpec, PoolError, Prepared, ReattachRefused,
+    Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
+    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
+    TurnReconcile, TurnRequest, terminate_verified,
 };
+use akort_daemon::harness::providers::production_runtimes;
 use akort_daemon::harness::session_store::{self as store, HandleState};
 use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
 use akort_daemon::harness::{ProviderSignal, QuotaWindowKind, classify};
@@ -36,12 +37,12 @@ const FAKE_CLAUDE: &str = include_str!("fixtures/claude/fake-claude.sh");
 
 #[test]
 fn registered_in_production() {
-    let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
+    let registry = production_runtimes(Arc::new(ProcfsHost));
     let adapter = registry.get("claude").expect("claude adapter registered");
     assert_eq!(adapter.adapter_key(), "claude");
     assert_eq!(adapter.runtime_class(), RuntimeClass::PerSessionSubprocess);
     assert_eq!(
-        adapter.low_memory(),
+        super::low_memory_support("claude"),
         akort_daemon::v1::CapabilitySupport::Unavailable
     );
     assert!(!adapter.reconnectable());

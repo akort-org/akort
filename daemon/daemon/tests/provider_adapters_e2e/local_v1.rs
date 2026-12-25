@@ -5,11 +5,12 @@ use std::time::Duration;
 use akort_daemon::Io;
 use akort_daemon::harness::ProviderSignal;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, HandoffReplay, LaunchSpec, LocalOpenAiV1, LocalV1Config, PoolError, Prepared,
-    ProbeOutcome, ReattachRefused, ReplayMessage, ReplayRole, RuntimeAdapter, SessionBinding,
-    SessionKey, SessionLaunch, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome,
-    TurnReconcile, TurnRequest,
+    HandoffReplay, LaunchSpec, LocalOpenAiV1, LocalV1Config, PoolError, Prepared, ProbeOutcome,
+    ReattachRefused, ReplayMessage, ReplayRole, RuntimeAdapter, SessionBinding, SessionKey,
+    SessionLaunch, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest,
 };
+use akort_daemon::harness::providers::production_runtimes;
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::process::ProcfsHost;
 use akort_daemon::state::{AccountEndpoint, SecretRef};
@@ -33,7 +34,7 @@ use akort_daemon::harness::adapters::local_v1::{
 
 #[test]
 fn registered_in_production() {
-    let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
+    let registry = production_runtimes(Arc::new(ProcfsHost));
     let adapter = registry
         .get("local-v1")
         .expect("local-v1 adapter registered");

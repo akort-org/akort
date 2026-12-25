@@ -59,6 +59,7 @@ pub fn open_seeded(dir: &TestDir, clock: Arc<ManualClock>) -> Arc<AkortDaemon> {
     AkortDaemon::open(
         DaemonConfig::new(dir.path())
             .with_clock(clock)
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_atlas_seed(),
     )
     .expect("open seeded daemon")
@@ -68,6 +69,7 @@ pub fn open_plain(dir: &TestDir, env: &str, clock: Arc<ManualClock>) -> Arc<Akor
     AkortDaemon::open(
         DaemonConfig::new(dir.path())
             .with_environment(env, env)
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_clock(clock),
     )
     .expect("open daemon")

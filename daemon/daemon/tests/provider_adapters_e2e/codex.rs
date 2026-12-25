@@ -12,11 +12,12 @@ use akort_daemon::fixture::{at, ids};
 use akort_daemon::harness::adapters::claude::McpBridge;
 use akort_daemon::harness::agent_sockets::{AgentSockets, WithAgentSockets, agent_mcp_endpoint};
 use akort_daemon::harness::pool::{
-    AdapterRegistry, CancelOutcome, CodexAppServer, CodexConfig, LaunchSpec, PoolError, Prepared,
-    ReattachRefused, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
-    TerminateOutcome, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, new_bind_token,
+    CancelOutcome, CodexAppServer, CodexConfig, LaunchSpec, PoolError, Prepared, ReattachRefused,
+    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
+    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+    new_bind_token,
 };
+use akort_daemon::harness::providers::production_runtimes;
 use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::mcp::auth::next_pin_generation;
@@ -33,11 +34,14 @@ const MOCK_APP_SERVER: &str = include_str!("fixtures/codex/mock-app-server.py");
 
 #[test]
 fn registered_in_production() {
-    let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
+    let registry = production_runtimes(Arc::new(ProcfsHost));
     let adapter = registry.get("codex").expect("codex adapter registered");
     assert_eq!(adapter.adapter_key(), "codex");
     assert_eq!(adapter.runtime_class(), RuntimeClass::Multiplexed);
-    assert_eq!(adapter.low_memory(), v1::CapabilitySupport::Supported);
+    assert_eq!(
+        super::low_memory_support("codex"),
+        v1::CapabilitySupport::Supported
+    );
     assert!(adapter.reconnectable());
 }
 
