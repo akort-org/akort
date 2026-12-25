@@ -3,15 +3,14 @@
 
 use std::path::{Path, PathBuf};
 
-use akort_proto::upstream_identity::{
-    IdentityStrength, UpstreamIdentity, claude_account_files, is_placeholder_identity,
-    upstream_identity_keys,
-};
+use akort_daemon_kernel::login_files::LoginConflict;
+use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity, is_placeholder_identity};
 use rusqlite::Connection;
 use tokio::sync::OwnedMutexGuard;
 
 use super::{AccountError, AccountLocks, Binding, NewAccount, list};
-use crate::routing::local_import::{StagedCredentials, read_account_file, read_home_credentials};
+use crate::routing::login_store::{FoundLogin, read_home_login};
+use crate::routing::provider_port::AccountProviders;
 
 /// One add per provider runs from its duplicate check through the writer's commit.
 #[doc(hidden)]
@@ -55,49 +54,49 @@ impl LoginIdentity {
     }
 }
 
-/// `None` when `credentials` name no login. An account file that is missing or unreadable only yields fewer keys.
+/// Blocking: `None` when `login` names no account; an error only when its files name two.
 #[doc(hidden)]
 pub fn identify(
-    provider: &str,
-    credentials: &[u8],
-    home: &Path,
-    owner_uid: u32,
-) -> Option<LoginIdentity> {
-    let own = upstream_identity_keys(provider, credentials, None);
-    let account_files = match provider {
-        "claude" => claude_account_files(home),
-        _ => Vec::new(),
-    };
-    let with_file = account_files.iter().find_map(|path| {
-        let bytes = read_account_file(path, owner_uid)
-            .inspect_err(
-                |error| tracing::warn!(provider, %error, "account file skipped while identifying a login"),
-            )
-            .ok()??;
-        let keys = upstream_identity_keys(provider, credentials, Some(&bytes));
-        (keys != own).then_some(keys)
-    });
-    let keys = with_file.unwrap_or(own);
-    (!keys.is_empty()).then_some(LoginIdentity(keys))
+    providers: &dyn AccountProviders,
+    login: &FoundLogin,
+) -> Result<Option<LoginIdentity>, AccountError> {
+    let keys =
+        login
+            .identify(providers)
+            .map_err(|LoginConflict(reason)| AccountError::LoginConflict {
+                provider: login.provider().to_owned(),
+                reason,
+            })?;
+    Ok((!keys.is_empty()).then_some(LoginIdentity(keys)))
 }
 
 fn read_login(
+    providers: &dyn AccountProviders,
     provider: &str,
     home: &Path,
     owner_uid: u32,
 ) -> Result<Option<LoginIdentity>, AccountError> {
-    let credentials = read_home_credentials(provider, home, owner_uid)?;
-    Ok(credentials.and_then(|bytes| identify(provider, &bytes, home, owner_uid)))
+    match read_home_login(providers, provider, home, owner_uid)? {
+        Some(login) => identify(providers, &login),
+        None => Ok(None),
+    }
 }
 
-/// Blocking: the login a sign-in left in its new home, `None` when it holds none this host can name.
+/// Blocking: the login a sign-in left in its new home, `None` when it holds none this host can name or read; an error only when its files name two.
 #[doc(hidden)]
-pub fn identify_home(provider: &str, home: &Path, owner_uid: u32) -> Option<LoginIdentity> {
-    read_login(provider, home, owner_uid)
-        .inspect_err(
-            |error| tracing::warn!(provider, %error, "account credentials not readable; its login is unknown"),
-        )
-        .ok()?
+pub fn identify_home(
+    providers: &dyn AccountProviders,
+    provider: &str,
+    home: &Path,
+    owner_uid: u32,
+) -> Result<Option<LoginIdentity>, AccountError> {
+    match read_login(providers, provider, home, owner_uid) {
+        Err(error) if !matches!(error, AccountError::LoginConflict { .. }) => {
+            tracing::warn!(provider, %error, "account credentials not readable; its login is unknown");
+            Ok(None)
+        }
+        known => known,
+    }
 }
 
 /// An enabled Local account, as a new login is compared with it.
@@ -109,16 +108,22 @@ pub struct ActiveAccount {
 }
 
 impl ActiveAccount {
-    /// Blocking: a home that cannot be read leaves only the stored key to compare.
-    fn holds(&self, login: &LoginIdentity, provider: &str, owner_uid: u32) -> bool {
+    /// Blocking: a home that cannot be read, or whose files name two accounts, leaves only the stored key to compare.
+    fn holds(
+        &self,
+        providers: &dyn AccountProviders,
+        login: &LoginIdentity,
+        provider: &str,
+        owner_uid: u32,
+    ) -> bool {
         login.has_key(&self.stored_key)
-            || read_login(provider, &self.home, owner_uid)
+            || read_login(providers, provider, &self.home, owner_uid)
                 .inspect_err(|error| {
                     tracing::warn!(
                         account_id = %self.account_id,
                         provider,
                         %error,
-                        "account home not readable; compared by its stored identity only"
+                        "login of an account home unknown; compared by its stored identity only"
                     );
                 })
                 .ok()
@@ -148,6 +153,7 @@ pub fn active_accounts(
 /// Blocking: the first of `accounts` that holds the same login.
 #[doc(hidden)]
 pub fn find_same_login(
+    providers: &dyn AccountProviders,
     provider: &str,
     login: &LoginIdentity,
     accounts: Vec<ActiveAccount>,
@@ -155,7 +161,7 @@ pub fn find_same_login(
 ) -> Option<String> {
     accounts
         .into_iter()
-        .find(|account| account.holds(login, provider, owner_uid))
+        .find(|account| account.holds(providers, login, provider, owner_uid))
         .map(|account| account.account_id)
 }
 
@@ -168,11 +174,14 @@ pub fn already_active(account: &NewAccount, active_account_id: String) -> Accoun
     }
 }
 
-/// Credentials ready to copy; `_provider` keeps a second copy of the login out until this one is stored.
+/// A login ready to copy; `_provider` keeps a second copy of the login out until this one is stored.
 #[doc(hidden)]
 pub struct AdmittedImport {
     #[doc(hidden)]
-    pub credentials: StagedCredentials,
+    pub login: FoundLogin,
     #[doc(hidden)]
     pub _provider: OwnedMutexGuard<()>,
 }
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -56,6 +56,11 @@ pub enum AccountError {
     HomeContainment { home: PathBuf, reason: &'static str },
     #[error("account home {home:?} is a live CLI home")]
     LiveHome { home: PathBuf },
+    #[error("the files of this {provider} login contradict each other: {reason}")]
+    LoginConflict {
+        provider: String,
+        reason: &'static str,
+    },
     #[error("{provider} account {provider_account_id} is already active as {active_account_id}")]
     AliasConflict {
         provider: String,
@@ -294,15 +299,6 @@ pub enum MoveOutcome {
 /// The `AccountLocks` key that fences refresh, lease issuance and source moves of one provider account.
 pub fn fence_key(provider: &str, provider_account_id: &str) -> String {
     format!("{provider}:{provider_account_id}")
-}
-
-/// The env var an official CLI reads its isolated Local home from.
-pub fn home_env(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" => Some("CLAUDE_CONFIG_DIR"),
-        "codex" => Some("CODEX_HOME"),
-        _ => None,
-    }
 }
 
 /// CLIProxy reads the pool took itself for one operation, keyed by account_id, each begun at its `now_ms`. Only this module fills it.
@@ -1238,9 +1234,8 @@ impl AccountPool {
         }
         ensure_not_moving(sql, &current)?;
         let account = current;
-        let home_env = match self.checked_row_binding(sql, &as_new(&account))? {
-            Binding::Local { home_path } => home_env(&account.provider)
-                .map(|var| (var, home_path.to_string_lossy().into_owned())),
+        let home = match self.checked_row_binding(sql, &as_new(&account))? {
+            Binding::Local { home_path } => Some(home_path),
             _ => None,
         };
         Ok(FreshFailoverLaunch {
@@ -1258,7 +1253,7 @@ impl AccountPool {
                 control_channel_uri: None,
             },
             account,
-            home_env,
+            home,
             handoff_artifact_id,
         })
     }
@@ -1862,14 +1857,14 @@ impl AccountPool {
     }
 }
 
-/// What a failover launches: a brand-new session on the picked account, its isolated home env, and the handoff to resume from.
+/// What a failover launches: a brand-new session on the picked account, its isolated home, and the handoff to resume from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshFailoverLaunch {
     pub from_account_id: String,
     pub account: AccountSource,
     pub session_key: SessionKey,
     pub session_binding: SessionBinding,
-    pub home_env: Option<(&'static str, String)>,
+    pub home: Option<PathBuf>,
     pub handoff_artifact_id: Option<String>,
 }
 
@@ -2733,7 +2728,7 @@ pub enum Admitted {
         label: String,
         enabled: bool,
         reads: ProxyReads,
-        import: Option<identity::AdmittedImport>,
+        import: Option<Box<identity::AdmittedImport>>,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
     },
@@ -3094,6 +3089,7 @@ pub fn rejection(error: AccountError) -> Rejection {
         | AccountError::UpstreamReactivated { .. }
         | AccountError::Exhausted(_) => issue(IssueCode::GateBlocked),
         AccountError::Invalid { .. }
+        | AccountError::LoginConflict { .. }
         | AccountError::HomeContainment { .. }
         | AccountError::LiveHome { .. }
         | AccountError::InvalidMove(_)
@@ -3369,12 +3365,12 @@ pub fn has_managed_sources(sql: &Connection, provider: &str) -> Result<bool, Acc
     Ok(routable(sql, provider)?.iter().any(is_managed_source))
 }
 
-/// Rechecks a picked source right before a fresh launch and returns its isolated home env, if it has one.
+/// Rechecks a picked source right before a fresh launch and returns its isolated home, if it has one.
 pub fn verify_fresh_launch(
     sql: &Connection,
     state_dir: &Path,
     account: &AccountSource,
-) -> Result<Option<(&'static str, PathBuf)>, AccountError> {
+) -> Result<Option<PathBuf>, AccountError> {
     let row = load(sql, &account.account_id)?;
     if !row.enabled {
         return Err(AccountError::MoveTokenMismatch(
@@ -3393,7 +3389,7 @@ pub fn verify_fresh_launch(
         false,
     )?;
     Ok(match pool.checked_row_binding(sql, &as_new(&row))? {
-        Binding::Local { home_path } => home_env(&row.provider).map(|var| (var, home_path)),
+        Binding::Local { home_path } => Some(home_path),
         _ => None,
     })
 }
@@ -3435,29 +3431,6 @@ pub struct LocalLoginConfig {
 
 impl LocalLoginConfig {
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
-
-    /// Each provider's own interactive login; `local_v1` has none.
-    pub fn cli_defaults() -> Self {
-        let commands = [
-            ("claude", "claude", &["auth", "login"][..]),
-            ("codex", "codex", &["login"][..]),
-            ("opencode", "opencode", &["auth", "login"][..]),
-            ("gemini", "gemini", &["auth", "login"][..]),
-        ]
-        .into_iter()
-        .map(|(provider, binary, args)| {
-            let command = LocalLoginCommand {
-                binary: PathBuf::from(binary),
-                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            };
-            (provider.to_owned(), command)
-        })
-        .collect();
-        Self {
-            commands,
-            timeout: Self::DEFAULT_TIMEOUT,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3526,7 +3499,7 @@ pub fn local_logins() -> &'static (parking_lot::Mutex<LocalLogins>, tokio::sync:
     LOGINS.get_or_init(Default::default)
 }
 
-/// Overrides the login CLIs of the daemon at `state_dir`; without one, [`LocalLoginConfig::cli_defaults`] applies.
+/// Overrides the login CLIs of the daemon at `state_dir`; without one, each provider's own browser login applies.
 pub fn set_local_login_config(state_dir: &Path, config: LocalLoginConfig) {
     let key = cache_dir_key(state_dir);
     local_logins().0.lock().configs.insert(key, config);
@@ -3537,15 +3510,10 @@ pub fn clear_local_login_config(state_dir: &Path) {
     local_logins().0.lock().configs.remove(&key);
 }
 
+/// The override set for the daemon at `dir_key`, if any.
 #[doc(hidden)]
-pub fn login_config(dir_key: &Path) -> LocalLoginConfig {
-    local_logins()
-        .0
-        .lock()
-        .configs
-        .get(dir_key)
-        .cloned()
-        .unwrap_or_else(LocalLoginConfig::cli_defaults)
+pub fn login_config(dir_key: &Path) -> Option<LocalLoginConfig> {
+    local_logins().0.lock().configs.get(dir_key).cloned()
 }
 
 pub fn local_login_status(state_dir: &Path, session_id: &str) -> Option<LocalLoginStatus> {
@@ -4129,13 +4097,8 @@ mod tests {
             second.session_binding.session_bind_token
         );
         assert_eq!(
-            first.home_env,
-            Some((
-                "CLAUDE_CONFIG_DIR",
-                pool.local_home("claude", "next")
-                    .to_string_lossy()
-                    .into_owned()
-            ))
+            first.home.as_deref(),
+            Some(pool.local_home("claude", "next").as_path())
         );
         assert_eq!(first.handoff_artifact_id.as_deref(), Some("handoff-1"));
     }

@@ -38,14 +38,14 @@ pub struct TestPort {
 }
 
 impl TestPort {
-    /// `two` keeps two files in folder `kept`; `held` has no import hook and only `traces`.
+    /// `two` has every login hook, keeps two files in folder `kept` and takes its home as a variable; `held` has only `traces` and takes it as an argument.
     pub fn new(
         candidates: Vec<CandidateFolder>,
         side: Vec<SideFile>,
         traces: Vec<UncopyableTrace>,
     ) -> Self {
         let traces: &'static [UncopyableTrace] = traces.leak();
-        let entry = |key: &'static str, import: bool| CatalogEntry {
+        let entry = |key: &'static str, import: bool, home: HomeContract| CatalogEntry {
             meta: ProviderMeta {
                 harness_key: key,
                 account_key: key,
@@ -65,13 +65,17 @@ impl TestPort {
                 seals_agent_bearer: true,
                 uncopyable_traces: traces,
             },
-            capabilities: ProviderCapabilities::from_hooks(import, true, false, false, true),
-            home: HomeContract::Env("TEST_HOME"),
+            capabilities: ProviderCapabilities::from_hooks(import, true, import, false, true),
+            home,
             endpoint: None,
         };
         Self {
             catalog: Arc::new(
-                ProviderCatalog::new(vec![entry("two", true), entry("held", false)]).unwrap(),
+                ProviderCatalog::new(vec![
+                    entry("two", true, HomeContract::Env("TWO_HOME")),
+                    entry("held", false, HomeContract::Argument("--held-home")),
+                ])
+                .unwrap(),
             ),
             layout: LoginLayout {
                 folder: Some("kept"),
@@ -159,8 +163,17 @@ impl AccountProviders for TestPort {
             .collect())
     }
 
-    fn login_command(&self, _: &str, _: &Path) -> Option<Result<LocalLoginCommand, String>> {
-        None
+    fn login_command(
+        &self,
+        provider: &str,
+        home: &Path,
+    ) -> Option<Result<LocalLoginCommand, String>> {
+        (provider == "two").then(|| {
+            Ok(LocalLoginCommand {
+                binary: "two-cli".into(),
+                args: vec!["login".into(), home.to_str().unwrap().into()],
+            })
+        })
     }
 
     fn login_blocker(&self, _: &str) -> Option<String> {
