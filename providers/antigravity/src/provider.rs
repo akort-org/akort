@@ -17,8 +17,9 @@ use akort_providers::provider::{
 
 use crate::account_home::ManagedLaunch;
 use crate::binary::{BinaryLookup, check_available, resolve_binary};
+use crate::host_files::HostRoot;
 use crate::isolation::{KeyringIsolation, default_run_user};
-use crate::lifecycle::UnisolatedHosts;
+use crate::lifecycle::AbandonedHosts;
 use crate::login::{APP_DATA, LoginAccount, TRACES};
 use crate::{AcpConfig, AcpRuntime};
 
@@ -49,7 +50,7 @@ pub static META: ProviderMeta = ProviderMeta {
 pub struct AntigravityProvider {
     config: AcpConfig,
     launch: ManagedLaunch,
-    old_hosts: UnisolatedHosts,
+    abandoned: AbandonedHosts,
 }
 
 impl AntigravityProvider {
@@ -84,11 +85,19 @@ impl AntigravityProvider {
             keyring,
             run_user: default_run_user(),
         };
-        let old_hosts = UnisolatedHosts::new(settings.state_dir.as_deref(), META.harness_key);
+        let mut roots = Vec::new();
+        if let Some(state_dir) = &settings.state_dir {
+            roots.push(HostRoot::open(state_dir, META.harness_key));
+            // A held runtime adopts none of its own hosts either, so the owner must be able to free those too.
+            if launch.keyring.bwrap().is_err() {
+                roots.push(HostRoot::sealed(state_dir, META.harness_key));
+            }
+        }
+        let abandoned = AbandonedHosts::new(roots, config.term_grace);
         Self {
             config,
             launch,
-            old_hosts,
+            abandoned,
         }
     }
 
@@ -138,7 +147,7 @@ impl Provider for AntigravityProvider {
     }
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
-        Some(&self.old_hosts)
+        Some(&self.abandoned)
     }
 }
 

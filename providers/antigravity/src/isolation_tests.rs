@@ -5,8 +5,8 @@ use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
 use akort_providers::pool::{PoolError, RuntimeAdapter, TerminateOutcome};
 
 use super::*;
-use crate::test_support::{ACCOUNT, World, has_bwrap, key, write_executable};
-use crate::{AcpRuntime, HOST_FILE, HostRecord, dir_of};
+use crate::test_support::{ACCOUNT, World, has_bwrap, host_record, key, write_executable};
+use crate::{AcpRuntime, HostRecord};
 
 /// Tries every socket it is given, then shows what it was started with.
 const PROBE: &str = r#"#!/usr/bin/env python3
@@ -167,11 +167,6 @@ async fn a_bubblewrap_that_fails_at_launch_starts_nothing() {
     }
 }
 
-fn record(uri: Option<&str>) -> HostRecord {
-    let dir = dir_of(uri.unwrap()).unwrap();
-    serde_json::from_slice(&std::fs::read(dir.join(HOST_FILE)).unwrap()).unwrap()
-}
-
 fn liveness(record: &HostRecord) -> Liveness {
     ProcfsHost.inspect(record.pid, &record.start_identity)
 }
@@ -195,7 +190,7 @@ async fn the_recorded_process_is_the_agent_and_sigterm_ends_it() {
         let prepared = runtime.prepare(&key("a"), &spec).await.unwrap();
         let binding = akort_providers::pool::SessionBinding::fresh(prepared);
         let launch = runtime.spawn(&key("a"), &spec, &binding).await.unwrap();
-        let host = record(binding.control_channel_uri.as_deref());
+        let host = host_record(&binding);
         assert_eq!(host.pid, world.agent_pid());
         let identity = ProcfsHost::start_identity(host.pid);
         assert_eq!(identity.as_ref(), Some(&host.start_identity));
@@ -217,7 +212,7 @@ async fn an_agent_survives_its_parent_and_is_found_again() {
     let agent = world.agent(true);
     let first = world.managed(agent.clone());
     let (binding, _) = world.start(&first, &key("a")).await.unwrap();
-    let host = record(binding.control_channel_uri.as_deref());
+    let host = host_record(&binding);
     let parent = i32::try_from(parent_of(host.pid)).unwrap();
     let parent = rustix::process::Pid::from_raw(parent).unwrap();
     rustix::process::kill_process(parent, rustix::process::Signal::KILL).unwrap();

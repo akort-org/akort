@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use akort_daemon_containment::process::ProcfsHost;
 use akort_daemon_kernel::login_files::{CandidateFolder, LoginFiles};
 use akort_providers::descriptor::{descriptor, low_memory_reason};
-use akort_providers::pool::{PoolError, SessionBinding};
+use akort_providers::pool::{PoolError, ReattachRefused, SessionBinding, TerminateOutcome};
 use akort_providers::registry::ProviderRegistry;
 use akort_providers::shim::McpBridge;
 use zeroize::Zeroizing;
@@ -111,7 +111,9 @@ fn an_import_needs_the_file_the_cli_reads() {
     }
     let alone = check(&[(ACP_FILE, acp)]).unwrap_err();
     assert!(alone.starts_with("acp_token.json alone"), "{alone}");
-    assert!(check(&[]).unwrap_err().starts_with(OAUTH_FILE));
+    for unknown in [&[][..], &[("auth.json", OAUTH_LOGIN)]] {
+        assert!(check(unknown).unwrap_err().starts_with(OAUTH_FILE));
+    }
     for body in [
         "",
         "{}",
@@ -185,6 +187,37 @@ async fn an_isolated_provider_launches_on_the_account_home() {
             "antigravity-acp"
         ]
     );
+}
+
+#[tokio::test]
+async fn a_held_provider_adopts_no_host_but_lets_the_owner_free_it() {
+    if !has_bwrap() {
+        return;
+    }
+    let world = World::new();
+    world.register(ACCOUNT).await;
+    let first = world.managed(world.agent(true));
+    let (binding, session) = world.start(&first, &key("a")).await.unwrap();
+    drop(first);
+
+    let provider = AntigravityProvider::new(&settings(&world), held());
+    let runtime = provider.runtime(&wiring());
+    let refused = runtime.reattach(&key("a"), &binding).await;
+    assert!(matches!(refused, Err(ReattachRefused::Mismatch)));
+    let usable = AntigravityProvider::new(&settings(&world), isolated());
+    let runtime = usable.runtime(&wiring());
+    let adopted = runtime.reattach(&key("a"), &binding).await;
+    assert!(adopted.is_ok(), "the host itself is fine");
+
+    let retire = async |provider: &AntigravityProvider| {
+        let hook = provider.lifecycle().unwrap();
+        hook.retire_for_owner(&ProcfsHost, &key("a"), &binding, &session)
+            .await
+    };
+    let in_use = retire(&usable).await;
+    assert!(matches!(in_use, Err(PoolError::BindingMismatch(_))));
+    let freed = retire(&provider).await.unwrap();
+    assert_eq!(freed, TerminateOutcome::NotRunning);
 }
 
 #[test]
