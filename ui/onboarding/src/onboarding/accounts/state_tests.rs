@@ -76,7 +76,9 @@ fn the_demo_host_has_three_logins_found_and_ticked(cx: &mut TestAppContext) {
     assert_eq!((view.ticked(), view.selected()), (3, (3, 3)));
     let labels: Vec<&str> = view.sign_ins.iter().map(|p| p.label.as_str()).collect();
     assert_eq!(labels, ["Claude", "Codex", "Antigravity"]);
-    assert_eq!((view.notes, view.notice), (Vec::new(), None));
+    let note = "OpenCode is signed in here too. Akort cannot copy that login yet: this login was found, but it cannot be copied.";
+    assert_eq!(view.notes, [note]);
+    assert_eq!(view.notice, None);
 }
 
 #[gpui::test]
