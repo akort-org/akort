@@ -1,9 +1,14 @@
 //! What the Settings boards show beyond the simulated host's start state. A real host is never touched.
 
-use akort_client::shadow::atlas::{ACCOUNT_CODEX_TEAM, HARNESS_CODEX, PROJECT_ATLAS};
+use std::sync::Arc;
+
+use akort_client::shadow::atlas::{
+    ACCOUNT_CODEX_TEAM, HARNESS_ANTIGRAVITY, HARNESS_CODEX, PROJECT_ATLAS,
+};
 use akort_client::{AkortStore, ClientError};
 use akort_proto::account_name::named_account;
 
+use super::capture_onboarding::PASTE_CODE_NAME;
 use super::{DesktopSession, NamedSignInPhase};
 use akort_ui_kit::project_palette::ProjectColor;
 
@@ -36,6 +41,7 @@ impl DesktopSession {
                 | "settings-project"
                 | "settings-add-account"
                 | "settings-add-account-pending"
+                | "settings-add-account-paste-code"
         ) {
             return;
         }
@@ -72,23 +78,34 @@ impl DesktopSession {
                 });
             }
             "settings-add-account-pending" => {
-                self.capture_open_sign_in(HARNESS_CODEX, ACCOUNT_NAME);
+                let provider = self.demo_provider(HARNESS_CODEX);
+                self.capture_open_sign_in(provider, ACCOUNT_NAME, NamedSignInPhase::Open);
+            }
+            "settings-add-account-paste-code" => {
+                let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
+                let phase = NamedSignInPhase::AwaitingCode;
+                self.capture_open_sign_in(provider, PASTE_CODE_NAME, phase);
             }
             _ => self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME)),
         }
     }
 
     /// Shows a sign-in that is open and not finished; the host is not asked for one.
-    fn capture_open_sign_in(&mut self, provider: &'static str, name: &'static str) {
-        let account = match named_account(provider, name) {
+    fn capture_open_sign_in(
+        &mut self,
+        provider: Arc<str>,
+        name: &'static str,
+        phase: NamedSignInPhase,
+    ) {
+        let account = match named_account(&provider, name) {
             Ok(account) => account,
             Err(error) => {
-                tracing::warn!(provider, %error, "the capture has no sign-in to show");
+                tracing::warn!(%provider, %error, "the capture has no sign-in to show");
                 return;
             }
         };
         self.capture_settings_state = Some(CaptureSettings::AccountName(name));
-        self.capture_named_sign_in(provider, account, NamedSignInPhase::Open);
+        self.capture_named_sign_in(provider, account, phase);
     }
 
     fn read_from_host(

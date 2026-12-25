@@ -5,6 +5,7 @@ use super::*;
 use crate::settings::parts::page_title;
 use akort_ui_kit::components::Tone;
 use akort_ui_kit::form::section;
+use akort_ui_session::providers::{descriptor, hooks};
 
 fn verified_pill(harness: &v1::Harness) -> Div {
     let (label, tone) = if harness.handshake_verified {
@@ -37,7 +38,7 @@ impl<'a> OtherProviders<'a> {
                 .collect()
         };
         let mut local = with(&[MatrixFilter::Connected]);
-        local.retain(|h| providers::same_provider(&h.harness_key, HARNESS_LOCAL_V1));
+        local.retain(|h| descriptor(snapshot, &h.harness_key).is_some_and(|d| hooks(d).endpoint));
         let mut not_connected = with(&[MatrixFilter::Available]);
         not_connected.retain(|h| table.iter().all(|row| row.key != h.harness_key));
         Self {
@@ -183,4 +184,31 @@ pub(crate) fn render_other_providers(
         }))
         .children(group("NOT CONNECTED", &others.not_connected, plain("Not connected")))
         .children(group("TURNED OFF", &others.off, plain("Turned off")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matrix_data::tests::{harness, provider, snapshot};
+    use super::*;
+
+    #[test]
+    fn registry_local_models_are_the_providers_with_an_endpoint() {
+        let mut endpoint = provider("house_gpu", &[]);
+        endpoint.hooks = Some(v1::ProviderHooks {
+            endpoint: true,
+            ..Default::default()
+        });
+        let snapshot = snapshot(
+            vec![harness("house_gpu", "house"), harness("cloudy", "cloudy")],
+            vec![endpoint, provider("cloudy", &[])],
+        );
+        let others = OtherProviders::of(&snapshot, &[]);
+        let local: Vec<_> = others
+            .local
+            .iter()
+            .map(|h| h.harness_key.as_str())
+            .collect();
+        assert_eq!(local, ["house_gpu"]);
+        assert_eq!(others.summary(), "Local models on this machine.");
+    }
 }

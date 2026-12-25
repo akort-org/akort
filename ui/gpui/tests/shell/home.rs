@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use akort_client::{StoreSnapshot, v1};
+use akort_client::{ProviderListing, StoreSnapshot, v1};
 use akort_gpui::session::{ManagementView, PanelTab};
 use akort_gpui::views::home::{
     MAX_THREADS_PER_PROJECT, MAX_TRIAGE_CARDS, ThreadState, composer_error, composer_input,
@@ -122,6 +122,16 @@ fn pulse_omits_providers_and_hosts_without_data() {
     ] {
         Arc::make_mut(&mut snapshot.quotas).insert(id.to_owned(), quota);
     }
+    assert_eq!(provider_quotas(&snapshot, 0)[0].label, "claude");
+    snapshot.provider_listing = ProviderListing::Ready {
+        providers: Arc::new([v1::ProviderDescriptor {
+            provider_key: "claude".to_owned(),
+            harness_key: "claude".to_owned(),
+            label: "Claude".to_owned(),
+            ..Default::default()
+        }]),
+        dropped: 0,
+    };
     let quotas = provider_quotas(&snapshot, 0);
     assert_eq!(quotas.len(), 1);
     assert_eq!(

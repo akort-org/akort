@@ -20,14 +20,16 @@ use super::actions::{open_add_form, toggle, toggle_all};
 use super::copy::{Stage, StepView};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
-    ButtonLook, added_pill, failed_actions, icon_button, provider_mark, row_lead, row_text,
-    sign_in_actions,
+    ButtonLook, added_pill, check_again_button, code_form, failed_actions, icon_button,
+    provider_mark, row_lead, row_text, sign_in_actions,
 };
 use super::rename::{self, draft_input};
 use super::state::{row_focus, step};
 
 const ROW_H: f32 = 40.0;
 const HEADER_H: f32 = 44.0;
+/// Room for "10 of 10 selected" and its tick; with less beside them, the buttons take their own line.
+const HEADER_COUNT_W: f32 = 156.0;
 const PAD_X: f32 = 16.0;
 const GAP: f32 = 12.0;
 const TICK_W: f32 = 18.0;
@@ -121,35 +123,63 @@ fn header(view: &StepView, locked: bool, bump: f32, cx: &mut Context<DesktopSess
             .debug_selector(move || format!("accounts-select-all:{look}")),
         )
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| toggle_all(s, cx)));
-    div()
+    let count = div()
         .flex()
         .flex_row()
-        .flex_none()
+        .flex_1()
+        .min_w(px(HEADER_COUNT_W))
         .items_center()
         .gap(px(GAP))
-        .h(px(HEADER_H + 1.0))
-        .px(px(PAD_X))
-        .bg(BG_ELEVATED)
-        .rounded_t(px(INNER_RADIUS))
-        .border_b_1()
-        .border_color(BORDER_SUBTLE)
         .children(choose.then_some(tick))
         .child(
             components::text(theme::size::NODE_TITLE + bump, TEXT_BODY, text)
                 .debug_selector(move || selector)
                 .flex_1()
-                .min_w_0(),
+                .min_w_0()
+                .truncate(),
+        );
+    let check = view
+        .list_checks_again()
+        .then(|| check_again_button(view.searching, bump, cx));
+    let add = (!locked && view.can_add()).then(|| {
+        icon_button(
+            "accounts-add",
+            "plus",
+            "Add account",
+            ButtonLook::Raised,
+            bump,
         )
-        .children((!locked).then(|| {
-            icon_button(
-                "accounts-add",
-                "plus",
-                "Add account",
-                ButtonLook::Raised,
-                bump,
-            )
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| open_add_form(cx)))
-        }))
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| open_add_form(cx)))
+    });
+    let buttons = (check.is_some() || add.is_some()).then(|| {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .flex_none()
+            .max_w_full()
+            .items_center()
+            .gap(px(8.0))
+            .children(check)
+            .children(add)
+    });
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .flex_none()
+        .items_center()
+        .gap_x(px(GAP))
+        .gap_y(px(8.0))
+        .min_h(px(HEADER_H + 1.0))
+        .px(px(PAD_X))
+        .py(px(8.0))
+        .bg(BG_ELEVATED)
+        .rounded_t(px(INNER_RADIUS))
+        .border_b_1()
+        .border_color(BORDER_SUBTLE)
+        .child(count)
+        .children(buttons)
 }
 
 /// Its column stays empty in the other rows of the group.
@@ -167,12 +197,12 @@ fn provider_cell(row: &AccountRow, first: bool, bump: f32) -> Div {
     }
     let selector = format!("accounts-group-{}", row.id);
     cell.debug_selector(move || selector)
-        .child(provider_mark(row.provider, 24.0, bump))
+        .child(provider_mark(&row.provider, 24.0, bump))
         .child(
             components::text(
                 theme::size::NODE_TITLE + bump,
                 TEXT_INK,
-                row.provider.label(),
+                row.provider.account_label.clone(),
             )
             .font_weight(FontWeight::MEDIUM)
             .truncate(),
@@ -293,6 +323,7 @@ struct Place {
 }
 
 fn compact_row(
+    session: &DesktopSession,
     row: &AccountRow,
     place: Place,
     locked: bool,
@@ -382,23 +413,25 @@ fn compact_row(
         })
         .child(columns)
         .children(below)
+        .children(code_form(session, row, bump, cx))
 }
 
-pub(super) fn render_compact(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+pub(super) fn render_compact(
+    session: &DesktopSession,
+    view: &StepView,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     let locked = view.stage == Stage::Copying;
-    let group = |row: &AccountRow| {
-        let open = row.source == RowSource::SignIn && row.state != RowState::Added;
-        (row.provider, open)
-    };
     let rows = &view.rows;
     let rows: Vec<Div> = (0..rows.len())
         .map(|at| {
             let place = Place {
                 top: at == 0,
-                first: at == 0 || group(&rows[at - 1]) != group(&rows[at]),
+                first: at == 0 || rows[at - 1].group() != rows[at].group(),
                 last: at + 1 == rows.len(),
             };
-            compact_row(&rows[at], place, locked, bump, cx)
+            compact_row(session, &rows[at], place, locked, bump, cx)
         })
         .collect();
     let scroll = step(cx).scroll.clone();

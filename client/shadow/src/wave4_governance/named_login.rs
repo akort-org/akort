@@ -1,8 +1,9 @@
 //! The demo host's named sign-in: the provider's login succeeds at once, so the account is there when its receipt completes.
 
-use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path, named_account};
+use akort_proto::account_name::{account_home_path, named_account};
 
 use super::{ACCOUNTS_ROOT, Binding, SOURCE_REF_KIND, stored_source};
+use crate::providers;
 use crate::v1;
 use crate::world::World;
 use crate::{Rejection, issue};
@@ -14,7 +15,7 @@ pub(crate) fn add_named_account(
     name: &str,
 ) -> Result<v1::Ref, Rejection> {
     let named = named_account(provider, name).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
-    if !CLI_LOGIN_PROVIDERS.contains(&provider) {
+    if !providers::hooks(provider).is_some_and(|hooks| hooks.browser_login) {
         return Err(issue(v1::IssueCode::Unsupported));
     }
     let id = named.account_id;

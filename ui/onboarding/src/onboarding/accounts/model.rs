@@ -1,124 +1,37 @@
 //! The rows of Step 01: what was found on this computer, what is being signed in, and what Akort already has.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use akort_client::{StoreSnapshot, v1};
-use akort_proto::account_name::{NamedAccount, named_account};
-use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
+use akort_client::{StoreSnapshot, account_provider, v1};
 
+use akort_ui_session::paste_code_form::PasteCodeStep;
 use akort_ui_session::session::{
-    AccountCopyFailure, AccountCopyState, AccountsBatch, NamedSignInPhase, RefusedAt, found_row_id,
+    AccountCopyFailure, AccountCopyState, AccountsBatch, NamedSignInPhase, RefusedAt,
 };
 use akort_ui_settings::routing::add_account::{name_taken_text, shorten_host_home};
 use akort_ui_settings::routing::id_taken;
 
-use super::detect::DetectedLogin;
-use super::provider::Provider;
+use super::found::{AccountName, DEFAULT_NAME, DetectedLogin, FoundLogin};
+use super::provider::ProviderView;
 
-const DEFAULT_NAME: &str = "Personal";
 /// From this many rows on, the list uses its compact layout.
 pub(super) const COMPACT_ROWS: usize = 6;
 
 /// Row ids of sign-ins start with this, before the id of their account.
 pub(super) const SIGN_IN_ROW: &str = "sign-in-";
 
-/// A typed name and what it makes, worked out once per edit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AccountName {
-    pub(super) text: String,
-    pub(super) named: Result<NamedAccount, &'static str>,
-}
-
-impl AccountName {
-    pub(super) fn new(provider: Provider, text: impl Into<String>) -> Self {
-        let text = text.into();
-        Self {
-            named: named_account(provider.key(), &text),
-            text,
-        }
-    }
-
-    pub(super) fn account_id(&self) -> Option<&str> {
-        self.named.as_ref().ok().map(|n| n.account_id.as_str())
-    }
-}
-
-/// A detected login and what the user chose for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FoundLogin {
-    pub(super) row_id: String,
-    pub(super) login: DetectedLogin,
-    pub(super) ticked: bool,
-    pub(super) name: AccountName,
-    /// Typed or already sent, so a default no longer replaces it.
-    pub(super) keeps_name: bool,
-    /// The name being typed in the compact list, which counts once it is saved.
-    pub(super) draft: Option<AccountName>,
-    /// Its copy failed and the user signs in for it instead.
-    pub(super) signing_in: bool,
-}
-
-impl FoundLogin {
-    pub(super) fn new(login: DetectedLogin) -> Self {
-        Self {
-            row_id: found_row_id(login.provider.key()),
-            name: AccountName::new(login.provider, DEFAULT_NAME),
-            login,
-            ticked: true,
-            keeps_name: false,
-            draft: None,
-            signing_in: false,
-        }
-    }
-
-    /// Two reads of one login: a token changes on refresh, so only keys that last can tell two logins apart.
-    fn is_same_login(&self, other: &DetectedLogin) -> bool {
-        let lasting = |identities: &[UpstreamIdentity]| -> HashSet<String> {
-            identities
-                .iter()
-                .filter(|identity| identity.strength != IdentityStrength::Token)
-                .map(|identity| identity.key.clone())
-                .collect()
-        };
-        let (before, after) = (lasting(&self.login.identities), lasting(&other.identities));
-        before.is_empty() || after.is_empty() || !before.is_disjoint(&after)
-    }
-}
-
-/// Takes in a new detection. A row that is still there keeps its tick and name; the ids of the others are returned.
-pub(super) fn merge_detection(
-    found: &mut Vec<FoundLogin>,
-    logins: Vec<DetectedLogin>,
-) -> Vec<String> {
-    let mut before = std::mem::take(found);
-    for login in logins {
-        let mut row = FoundLogin::new(login);
-        if let Some(at) = before
-            .iter()
-            .position(|old| old.row_id == row.row_id && old.is_same_login(&row.login))
-        {
-            let old = before.remove(at);
-            row = FoundLogin {
-                login: row.login,
-                ..old
-            };
-        }
-        found.push(row);
-    }
-    before.into_iter().map(|old| old.row_id).collect()
-}
-
 /// A sign-in of this session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SignIn {
-    pub(super) provider: Provider,
+    pub(super) provider: Arc<str>,
     pub(super) account_id: String,
     pub(super) name: String,
     pub(super) phase: NamedSignInPhase,
 }
 
 /// "Personal", or the first of "Personal 2", "Personal 3", … that `taken` does not refuse.
-fn first_free_name(provider: Provider, taken: impl Fn(&str) -> bool) -> AccountName {
+fn first_free_name(provider: &str, taken: impl Fn(&str) -> bool) -> AccountName {
     let mut name = AccountName::new(provider, DEFAULT_NAME);
     let mut n = 1;
     while name.account_id().is_some_and(&taken) {
@@ -134,7 +47,7 @@ fn same_id(a: Option<&str>, b: &str) -> bool {
 
 /// The name a sign-in without a form uses.
 pub(super) fn default_name(
-    provider: Provider,
+    provider: &str,
     found: &[FoundLogin],
     sign_ins: &[SignIn],
     snapshot: &StoreSnapshot,
@@ -163,7 +76,7 @@ pub(super) fn settle_default_names(
                 || earlier.iter().any(|f| same_id(f.name.account_id(), id))
         };
         if row.name.account_id().is_some_and(taken) {
-            row.name = first_free_name(row.login.provider, taken);
+            row.name = first_free_name(&row.login.provider, taken);
         }
     }
 }
@@ -202,18 +115,31 @@ pub(super) enum RowState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AccountRow {
     pub(super) id: String,
-    pub(super) provider: Provider,
+    pub(super) provider: Arc<ProviderView>,
     pub(super) name: String,
     /// The folder its login is copied from, as a person writes it.
     pub(super) folder: Option<String>,
     pub(super) renaming: bool,
     pub(super) source: RowSource,
     pub(super) state: RowState,
+    /// How far its sign-in is, when that ends with a pasted code.
+    pub(super) code_step: Option<PasteCodeStep>,
 }
 
 impl AccountRow {
     pub(super) fn is_ticked(&self) -> bool {
         matches!(self.state, RowState::Ready { ticked: true, .. })
+    }
+
+    /// Rows with the same one stand together: open sign-ins last, then in host order.
+    pub(super) fn group(&self) -> (bool, usize, &str) {
+        let open = self.source == RowSource::SignIn && self.state != RowState::Added;
+        (open, self.provider.order, &self.provider.key)
+    }
+
+    /// The id of the account a sign-in row is for.
+    pub(super) fn sign_in_account(&self) -> &str {
+        self.id.strip_prefix(SIGN_IN_ROW).unwrap_or(&self.id)
     }
 
     /// The account behind it can be used now.
@@ -236,7 +162,7 @@ fn connected_as<'a>(login: &DetectedLogin, snapshot: &'a StoreSnapshot) -> Optio
         .iter()
         .find(|(_, source)| {
             source.enabled
-                && Provider::of(&source.harness_key) == login.provider
+                && account_provider(source.harness_key.trim()) == &*login.provider
                 && login
                     .identities
                     .iter()
@@ -270,7 +196,7 @@ fn name_problem<'a>(
         || others
             .into_iter()
             .any(|f| f.ticked && same_id(f.name.account_id(), id));
-    taken.then(|| name_taken_text(row.login.provider.key()))
+    taken.then(|| name_taken_text(snapshot, &row.login.provider))
 }
 
 /// One row per account, in an order that ticking, renaming and copying never change.
@@ -283,6 +209,10 @@ pub(super) fn account_rows(
     let mut rows = Vec::new();
     let mut shown: HashSet<String> = HashSet::new();
     for (at, row) in found.iter().enumerate() {
+        let provider = ProviderView::of(snapshot, &row.login.provider);
+        if !provider.hooks.auth_import {
+            continue;
+        }
         let copied = batch.state(&row.row_id);
         let planned = row.name.account_id();
         let account = match copied {
@@ -344,22 +274,27 @@ pub(super) fn account_rows(
         };
         rows.push(AccountRow {
             id: row.row_id.clone(),
-            provider: row.login.provider,
+            provider,
             name: row.name.text.trim().to_owned(),
             folder: Some(shorten_host_home(&row.login.folder)),
             renaming: row.draft.is_some() && matches!(state, RowState::Ready { .. }),
             source: RowSource::ThisComputer,
             state,
+            code_step: None,
         });
     }
     for sign_in in sign_ins {
         let id = &sign_in.account_id;
+        let provider = ProviderView::of(snapshot, &sign_in.provider);
         let state = match &sign_in.phase {
             // Its own row below shows it, or it was removed since.
             NamedSignInPhase::Added if snapshot.account_sources.contains_key(id) => continue,
             NamedSignInPhase::Added => RowState::Added,
             NamedSignInPhase::Starting => RowState::SigningIn { opening: true },
-            NamedSignInPhase::Open => RowState::SigningIn { opening: false },
+            NamedSignInPhase::Open
+            | NamedSignInPhase::Preparing
+            | NamedSignInPhase::AwaitingCode
+            | NamedSignInPhase::Finishing => RowState::SigningIn { opening: false },
             NamedSignInPhase::AlreadyConnected { label } => RowState::AlreadyConnected {
                 label: Some(label.clone()),
             },
@@ -367,10 +302,12 @@ pub(super) fn account_rows(
                 at: RefusedAt::Machine,
                 ..
             } => RowState::SignInFailed {
-                reason: format!(
-                    "This computer cannot open {}'s sign-in. You can connect it another way in Settings, Accounts.",
-                    sign_in.provider.label()
-                ),
+                reason: provider.login_blocker.clone().unwrap_or_else(|| {
+                    format!(
+                        "This computer cannot open {}'s sign-in. You can connect it another way in Settings, Accounts.",
+                        provider.label
+                    )
+                }),
                 at_name: false,
             },
             NamedSignInPhase::Refused { at, message } => RowState::SignInFailed {
@@ -384,12 +321,13 @@ pub(super) fn account_rows(
         };
         rows.push(AccountRow {
             id: format!("{SIGN_IN_ROW}{id}"),
-            provider: sign_in.provider,
+            provider,
             name: sign_in.name.clone(),
             folder: None,
             renaming: false,
             source: RowSource::SignIn,
             state,
+            code_step: PasteCodeStep::of(&sign_in.phase),
         });
     }
     let own = snapshot
@@ -398,18 +336,16 @@ pub(super) fn account_rows(
         .filter(|(id, source)| source.enabled && !shown.contains(*id));
     rows.extend(own.map(|(id, source)| AccountRow {
         id: id.clone(),
-        provider: Provider::of(&source.harness_key),
+        provider: ProviderView::of(snapshot, &source.harness_key),
         name: label_of(snapshot, id).unwrap_or_else(|| id.clone()),
         folder: None,
         renaming: false,
         source: RowSource::Akort,
         state: RowState::Added,
+        code_step: None,
     }));
     // Open sign-ins come last; the sort is stable, so found rows keep their order before older accounts.
-    rows.sort_by_key(|row| {
-        let open = row.source == RowSource::SignIn && row.state != RowState::Added;
-        (open, row.provider)
-    });
+    rows.sort_by(|a, b| a.group().cmp(&b.group()));
     rows
 }
 

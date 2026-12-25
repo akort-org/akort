@@ -426,6 +426,13 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Empties the input for good: undo and redo cannot bring the text back.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.sync_external("", cx);
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if self.content.is_empty() && self.marked_range.is_none() {
             return;
@@ -1805,6 +1812,22 @@ mod tests {
                     .contains_key("search:stale")
             );
         });
+    }
+
+    #[gpui::test]
+    fn a_reset_input_cannot_be_undone(cx: &mut TestAppContext) {
+        let config = TextInputConfig::single_line("Code");
+        let input = cx.new(|cx| TextInput::new(config, cx));
+        for emptied_first in [false, true] {
+            input.update(cx, |input, cx| {
+                input.set_text("secret", cx);
+                if emptied_first {
+                    input.clear(cx);
+                }
+                input.reset(cx);
+                assert!(!input.undo(cx) && !input.redo(cx) && input.is_empty());
+            });
+        }
     }
 
     #[test]

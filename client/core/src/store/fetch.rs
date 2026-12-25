@@ -416,12 +416,13 @@ impl Inner {
                         rows.push(Loaded::List(ListReport::new("usage_samples", &usage)));
                         rows.extend(usage.rows.into_iter().map(Loaded::UsageSample));
                         rows.push(Loaded::UsagePagesComplete(usage.complete));
-                        if let Some((listed, root)) = optional(
+                        let account_listing =
                             list_account_sources(client.as_ref(), None, |token, size| {
                                 with_page(fwd(), token, size).unwrap_or_default()
                             })
-                            .await,
-                        )? {
+                            .await;
+                        rows.extend(account_listing.providers.map(Loaded::Providers));
+                        if let Some((listed, root)) = optional(account_listing.sources)? {
                             rows.push(Loaded::List(ListReport::new("account_sources", &listed)));
                             rows.push(Loaded::AccountSources(listed.rows, listed.complete, root));
                         }

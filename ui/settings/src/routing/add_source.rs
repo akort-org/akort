@@ -1,11 +1,14 @@
 //! What is typed on Add account, kept for the session; secrets are keychain or vault references, never raw tokens.
 
+use std::sync::Arc;
+
 use akort_proto::account_name::{NamedAccount, account_home_path, named_account};
 
 use super::*;
 use crate::settings::needs_subscription;
 use crate::settings::widgets::{is_open, toggle_open};
 use account_setup::ProviderBinding;
+use akort_ui_session::providers::{account_providers, descriptor, hooks};
 use akort_ui_session::session::{NamedSignIn, NamedSignInPhase};
 
 /// How an account is connected without its provider's own sign-in.
@@ -45,14 +48,47 @@ impl Way {
     }
 
     /// The way that fits a provider without a sign-in the host can run.
-    pub(super) fn fitting(provider: &str) -> Option<Self> {
-        if akort_proto::account_name::CLI_LOGIN_PROVIDERS.contains(&provider) {
+    pub(super) fn fitting(provider: &v1::ProviderDescriptor) -> Option<Self> {
+        let hooks = hooks(provider);
+        if hooks.browser_login {
             None
-        } else if providers::same_provider(provider, HARNESS_LOCAL_V1) {
+        } else if hooks.endpoint {
             Some(Self::Custom)
         } else {
             Some(Self::Folder)
         }
+    }
+
+    pub(super) fn connects(self, provider: &v1::ProviderDescriptor) -> bool {
+        let hooks = hooks(provider);
+        match self {
+            Self::Folder => hooks.auth_import || hooks.isolated_home,
+            Self::Proxy => true,
+            Self::Custom => hooks.endpoint,
+        }
+    }
+
+    /// Whether the way can carry a stored key for the provider.
+    pub(super) fn takes_key(self, provider: &v1::ProviderDescriptor) -> bool {
+        match self {
+            Self::Folder => false,
+            Self::Proxy => true,
+            Self::Custom => hooks(provider).endpoint_accepts_stored_key,
+        }
+    }
+
+    /// The ways of the chosen provider; before a choice, of any that takes accounts.
+    pub(super) fn offered(
+        snapshot: &StoreSnapshot,
+        binding: Option<&ProviderBinding>,
+    ) -> Vec<Self> {
+        let chosen = binding.map(|bound| descriptor(snapshot, &bound.provider));
+        let providers: Vec<_> = match chosen {
+            Some(chosen) => chosen.into_iter().collect(),
+            None => account_providers(snapshot).collect(),
+        };
+        let connects = |way: &Self| providers.iter().any(|provider| way.connects(provider));
+        Self::ALL.into_iter().filter(connects).collect()
     }
 }
 
@@ -95,34 +131,35 @@ pub(super) struct AddSourceForm {
     visit: Option<u64>,
     binding: Option<ProviderBinding>,
     pub(super) name: String,
-    drafts: HashMap<&'static str, ProviderDraft>,
+    drafts: HashMap<Arc<str>, ProviderDraft>,
     /// The way the last submission was made from.
     pub(super) sent: Option<Way>,
 }
 
 impl AddSourceForm {
     pub(super) fn binding(&self) -> Option<ProviderBinding> {
-        self.binding
+        self.binding.clone()
     }
 
     fn draft_for_edit(&mut self) -> Option<&mut ProviderDraft> {
-        let provider = self.binding?.provider;
+        let provider = self.binding.as_ref()?.provider.clone();
         Some(self.drafts.entry(provider).or_default())
     }
 
     fn provider_draft(&self) -> ProviderDraft {
         self.binding
-            .and_then(|bound| self.drafts.get(bound.provider).cloned())
+            .as_ref()
+            .and_then(|bound| self.drafts.get(&bound.provider).cloned())
             .unwrap_or_default()
     }
 
     pub(super) fn named(&self) -> Option<NamedAccount> {
-        named_account(self.binding?.provider, &self.name).ok()
+        named_account(&self.binding.as_ref()?.provider, &self.name).ok()
     }
 
     /// The sign-in for the provider and name on screen.
     pub(super) fn sign_in<'a>(&self, session: &'a DesktopSession) -> Option<&'a NamedSignIn> {
-        let (provider, named) = (self.binding?.provider, self.named()?);
+        let (provider, named) = (&self.binding.as_ref()?.provider, self.named()?);
         session
             .named_sign_ins()
             .iter()
@@ -142,9 +179,9 @@ impl AddSourceForm {
             return home;
         }
         let id = self.folder_id();
-        match (accounts_root, self.binding) {
+        match (accounts_root, &self.binding) {
             (Some(root), Some(bound)) if !id.trim().is_empty() => {
-                account_home_path(root, bound.provider, id.trim())
+                account_home_path(root, &bound.provider, id.trim())
             }
             _ => String::new(),
         }
@@ -171,12 +208,13 @@ impl AddSourceForm {
     }
 
     /// What `way` would send; `None` until a provider is chosen.
-    fn draft(&self, way: Way, accounts_root: Option<&str>) -> Option<AddSourceDraft> {
-        let provider = self.binding?.provider;
+    fn draft(&self, way: Way, snapshot: &StoreSnapshot) -> Option<AddSourceDraft> {
+        let provider = &self.binding.as_ref()?.provider;
+        let takes_key = descriptor(snapshot, provider).is_some_and(|d| way.takes_key(d));
         let mut typed = self.provider_draft();
         let mut draft = AddSourceDraft {
             source_id: String::new(),
-            harness_key: provider.to_owned(),
+            harness_key: provider.to_string(),
             kind: way.kind(),
             label: self.name.clone(),
             upstream_identity: String::new(),
@@ -187,7 +225,10 @@ impl AddSourceForm {
         };
         if way == Way::Folder {
             draft.source_id = self.folder_id();
-            draft.home_path = self.folder_home(accounts_root).trim().to_owned();
+            draft.home_path = self
+                .folder_home(snapshot.accounts_root.as_deref())
+                .trim()
+                .to_owned();
             draft.upstream_identity = typed.folder.signed_in_as;
         } else {
             let remote = typed.remote(way);
@@ -195,8 +236,10 @@ impl AddSourceForm {
             // The host keeps one account per identity, and a proxied one has none of its own.
             draft.upstream_identity = format!("{}:{}", way.key(), draft.source_id);
             draft.base_url = remote.address.trim().to_owned();
-            draft.secret_scheme = remote.scheme.map(str::to_owned);
-            draft.secret_ref_override = remote.secret_ref.clone();
+            if takes_key {
+                draft.secret_scheme = remote.scheme.map(str::to_owned);
+                draft.secret_ref_override = remote.secret_ref.clone();
+            }
         }
         Some(draft)
     }
@@ -228,7 +271,8 @@ impl Field {
     }
 
     fn placeholder(self, form: &AddSourceForm) -> String {
-        let provider = form.binding.map_or("<provider>", |bound| bound.provider);
+        let bound = form.binding.as_ref();
+        let provider = bound.map_or("<provider>", |bound| &*bound.provider);
         match self {
             Self::Name => "Work".to_owned(),
             Self::FolderId => format!("{provider}-work"),
@@ -355,7 +399,7 @@ fn forget_connected(session: &DesktopSession, cx: &mut Context<DesktopSession>) 
     let this = cx.weak_entity();
     cx.defer(move |cx| {
         this.update(cx, |session, cx| {
-            session.dismiss_named_sign_in(sign_in.provider, &sign_in.account.account_id, cx);
+            session.dismiss_named_sign_in(&sign_in.provider, &sign_in.account.account_id, cx);
         })
         .ok();
     });
@@ -368,20 +412,23 @@ pub(super) fn bind_for_visit(
     cx: &mut Context<DesktopSession>,
 ) -> Option<ProviderBinding> {
     let (session_id, visit) = (cx.entity_id(), session.settings_visit_seq());
-    let provider = provider_key.and_then(account_setup::supported_provider);
-    let bound = with_form(session_id, |form| (form.visit, form.binding));
-    if bound.0 == Some(visit) && bound.1.map(|b| b.provider) == provider {
-        return bound.1;
+    let snapshot = &session.snapshot;
+    let binding = provider_key.and_then(|key| ProviderBinding::new(snapshot, key));
+    let (last_visit, last) = with_form(session_id, |form| (form.visit, form.binding.clone()));
+    let same_provider = last.as_ref().map(|b| &b.provider) == binding.as_ref().map(|b| &b.provider);
+    if last_visit == Some(visit) && same_provider {
+        return last;
     }
     forget_connected(session, cx);
-    let binding = provider.and_then(|key| ProviderBinding::new(&session.snapshot, key));
     with_form(session_id, |form| {
-        form.binding = binding;
+        form.binding = binding.clone();
         form.visit = Some(visit);
     });
     drop_settled_outcome(session_id);
-    if bound.1.map(|b| b.provider) != provider {
-        let fitting = provider.and_then(Way::fitting);
+    if !same_provider {
+        let chosen = binding.as_ref();
+        let chosen = chosen.and_then(|bound| descriptor(snapshot, &bound.provider));
+        let fitting = chosen.and_then(Way::fitting);
         for way in Way::ALL {
             if is_open(way.row(), cx) != (fitting == Some(way)) {
                 toggle_open(way.row().into(), cx);
@@ -397,8 +444,8 @@ pub fn open_add_source_form(
     provider_key: &str,
     cx: &mut Context<DesktopSession>,
 ) {
-    if account_setup::supported_provider(provider_key).is_none() {
-        tracing::warn!(provider_key, "no account form for this provider");
+    if let Err(reason) = account_setup::account_provider(&session.snapshot, provider_key) {
+        tracing::warn!(provider_key, reason, "no account form for this provider");
         return;
     }
     accounts::open_add_account(session, Some(provider_key), cx);
@@ -420,13 +467,13 @@ pub(super) fn clear_way(way: Way, cx: &mut Context<DesktopSession>) {
 /// Empties the form after `sent` was stored, unless the user changed anything since sending it.
 pub(super) fn clear_sent_draft(
     sent: &AddSourceDraft,
-    accounts_root: Option<&str>,
+    snapshot: &StoreSnapshot,
     cx: &mut Context<DesktopSession>,
 ) {
     with_form(cx.entity_id(), |form| {
         let way = form
             .sent
-            .filter(|way| form.draft(*way, accounts_root).as_ref() == Some(sent));
+            .filter(|way| form.draft(*way, snapshot).as_ref() == Some(sent));
         if let Some(way) = way {
             form.clear_way(way);
             form.name.clear();
@@ -458,23 +505,28 @@ pub(super) fn submit_way(session: &mut DesktopSession, way: Way, cx: &mut Contex
         form.sent = Some(way);
         form.clone()
     });
-    let root = session.snapshot.accounts_root.as_deref();
-    let (Some(binding), Some(draft)) = (form.binding, form.draft(way, root)) else {
+    let snapshot = &session.snapshot;
+    let draft = form.draft(way, snapshot);
+    let (Some(binding), Some(draft)) = (form.binding, draft) else {
         return;
     };
-    let refusal = binding.refusal(&session.snapshot).or_else(|| {
-        named_account(binding.provider, &form.name)
+    let refusal = binding.refusal(snapshot).or_else(|| {
+        let offered = Way::offered(snapshot, Some(&binding)).contains(&way);
+        (!offered).then(|| "This provider no longer takes accounts this way.".to_owned())
+    });
+    let refusal = refusal.or_else(|| {
+        named_account(&binding.provider, &form.name)
             .err()
             .map(str::to_owned)
     });
     let refusal = refusal.or_else(|| {
-        id_taken(&session.snapshot, draft.source_id.trim())
+        id_taken(snapshot, draft.source_id.trim())
             .then(|| "Another account already uses this name or short id.".to_owned())
     });
     if let Some(reason) = refusal {
         fail_add_source(reason, cx);
         return;
     }
-    let next_priority = account_setup::next_source_priority(&session.snapshot, binding.provider);
+    let next_priority = account_setup::next_source_priority(snapshot, &binding.provider);
     submit_add_account_source(session, draft, next_priority, cx);
 }

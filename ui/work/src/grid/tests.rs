@@ -331,6 +331,8 @@ fn grid_empty_and_live_store_never_emit_atlas_or_codex_north_fixtures(
     // Adding real pin, account, transcript, tool call, and queue item projects live data.
     session.update(cx, |s, _| {
         let mut snap = (*s.snapshot).clone();
+        snap.harnesses = Arc::default();
+        snap.provider_listing = listing("claude", "Claude");
         snap.accounts = Arc::new(BTreeMap::from([(
             "acct-live".to_owned(),
             v1::Account {
@@ -400,6 +402,46 @@ fn grid_empty_and_live_store_never_emit_atlas_or_codex_north_fixtures(
         );
         assert_eq!(pane.command_chip.as_deref(), Some("1 tool · 1 queued"));
     });
+}
+
+fn listing(key: &str, label: &str) -> akort_client::ProviderListing {
+    akort_client::ProviderListing::Ready {
+        providers: std::sync::Arc::new([v1::ProviderDescriptor {
+            provider_key: key.to_owned(),
+            harness_key: key.to_owned(),
+            label: label.to_owned(),
+            ..Default::default()
+        }]),
+        dropped: 0,
+    }
+}
+
+#[test]
+fn a_pane_names_its_harness_by_row_then_provider_then_raw_key() {
+    let row = |label: &str| v1::Harness {
+        label: label.to_owned(),
+        ..Default::default()
+    };
+    let snapshot = akort_client::StoreSnapshot {
+        provider_listing: listing("made-up", "Made Up"),
+        harnesses: std::sync::Arc::new(
+            [
+                ("lab-runner".to_owned(), row("Lab runner")),
+                ("made-up".to_owned(), row("")),
+            ]
+            .into(),
+        ),
+        ..Default::default()
+    };
+    for (harness, account, title) in [
+        ("lab-runner", "acct", "Lab runner"),
+        ("made-up", "acct", "Made Up"),
+        ("claude", "acct", "claude"),
+        ("", "acct", "acct"),
+        ("", " ", "Unassigned"),
+    ] {
+        assert_eq!(model::harness_title(&snapshot, harness, account), title);
+    }
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Add account, the other ways: a sign-in folder already on the machine, CLIProxy and a custom endpoint.
 
+use std::sync::Arc;
+
 use super::add_account_sign_in::open_provider_button;
 use super::add_source::{Field, Way, clear_way, submit_way, text_input, with_form};
 use super::*;
@@ -7,10 +9,11 @@ use crate::settings::parts::disclosure_row;
 use account_setup::ProviderBinding;
 use akort_ui_kit::components::Tone;
 use akort_ui_kit::form::{field, section};
+use akort_ui_session::providers::{account_providers, descriptor, hooks, provider_title};
 
 const FIELD_MIN_W: f32 = 220.0;
 
-const fn copy(way: Way) -> (&'static str, &'static str) {
+const fn copy(way: Way, takes_key: bool) -> (&'static str, &'static str) {
     match way {
         Way::Folder => (
             "Use an existing sign-in folder",
@@ -20,32 +23,46 @@ const fn copy(way: Way) -> (&'static str, &'static str) {
             "CLIProxy",
             "A proxy address and a keychain or vault reference.",
         ),
-        Way::Custom => (
+        Way::Custom if takes_key => (
             "Custom endpoint",
             "Your own base URL and a keychain or vault reference.",
         ),
+        Way::Custom => ("Custom endpoint", "Your own base URL."),
     }
 }
 
 pub(super) fn render_ways(
     session: &DesktopSession,
-    binding: Option<ProviderBinding>,
+    binding: Option<&ProviderBinding>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> Div {
-    let rows = Way::ALL.map(|way| {
-        let (title, detail) = copy(way);
+) -> Option<Div> {
+    let snapshot = &session.snapshot;
+    let ways = Way::offered(snapshot, binding);
+    if ways.is_empty() {
+        return None;
+    }
+    let rows = ways.into_iter().map(|way| {
+        let takes_key = match binding {
+            Some(bound) => takes_key(snapshot, way, bound),
+            None => account_providers(snapshot).any(|p| way.connects(p) && way.takes_key(p)),
+        };
+        let (title, detail) = copy(way, takes_key);
         disclosure_row(way.row(), title, Some(detail.into()), "", bump, cx, |cx| {
             render_way(session, binding, way, bump, cx)
         })
         .into_any_element()
     });
-    section("OTHER WAYS TO CONNECT", rows_card(rows))
+    Some(section("OTHER WAYS TO CONNECT", rows_card(rows)))
+}
+
+fn takes_key(snapshot: &StoreSnapshot, way: Way, binding: &ProviderBinding) -> bool {
+    descriptor(snapshot, &binding.provider).is_some_and(|provider| way.takes_key(provider))
 }
 
 fn render_way(
     session: &DesktopSession,
-    binding: Option<ProviderBinding>,
+    binding: Option<&ProviderBinding>,
     way: Way,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -73,21 +90,27 @@ fn render_way(
             .child(input("Short id", Field::FolderId, cx))
             .child(input("Signed in as", Field::SignedInAs, cx))
             .child(input("Folder", Field::FolderHome, cx).flex_none().w_full()),
-        Way::Proxy | Way::Custom => fields
-            .child(
-                input("Address", Field::Address(way), cx)
-                    .flex_none()
-                    .w_full(),
-            )
-            .child(render_schemes(way, bump, cx))
-            .child(input("Secret reference", Field::SecretRef(way), cx)),
+        Way::Proxy | Way::Custom => {
+            let address = input("Address", Field::Address(way), cx);
+            let fields = fields.child(address.flex_none().w_full());
+            if takes_key(&session.snapshot, way, binding) {
+                fields.child(render_schemes(way, bump, cx)).child(input(
+                    "Secret reference",
+                    Field::SecretRef(way),
+                    cx,
+                ))
+            } else {
+                fields
+            }
+        }
     };
     let refusal = binding.refusal(&session.snapshot);
-    let fits = Way::fitting(binding.provider) == Some(way);
+    let provider = descriptor(&session.snapshot, &binding.provider);
+    let fits = provider.and_then(Way::fitting) == Some(way);
     let submission = add_source_submission_state(cx.entity_id());
     let pending = matches!(submission, AddSourceSubmissionState::Pending { .. });
     let outcome = with_form(cx.entity_id(), |form| form.sent == Some(way))
-        .then(|| render_outcome(submission, bump, cx))
+        .then(|| render_outcome(&session.snapshot, submission, bump, cx))
         .flatten();
     body.child(hint(joins))
         .child(fields)
@@ -121,6 +144,7 @@ fn render_schemes(way: Way, bump: f32, cx: &mut Context<DesktopSession>) -> Div 
 }
 
 fn render_outcome(
+    snapshot: &StoreSnapshot,
     submission: AddSourceSubmissionState,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -139,20 +163,23 @@ fn render_outcome(
             message,
         } => {
             let selector = format!("add-way-added:{message}");
-            let provider = account_setup::supported_provider(&harness_key)?;
-            let title = account_setup::provider_title(provider).unwrap_or(provider);
+            let provider: Arc<str> = harness_key.into();
+            let title = provider_title(snapshot, &provider);
+            let can_sign_in = descriptor(snapshot, &provider)
+                .is_some_and(|d| hooks(d).browser_login && d.login_blocker.is_empty());
             let mut actions = row().flex_none().gap(px(8.0));
-            if kind == v1::AccountSourceKind::Local && Way::fitting(provider).is_none() {
+            if kind == v1::AccountSourceKind::Local && can_sign_in {
+                let provider = provider.clone();
                 actions = actions.child(
                     components::ghost_button("add-source-post-cli-login", "Sign in again")
                         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            trigger_local_account_login(s, &source_id, provider, None, None, cx);
+                            trigger_local_account_login(s, &source_id, &provider, None, None, cx);
                         })),
                 );
             }
             notice(Tone::Positive, message, bump)
                 .debug_selector(move || selector)
-                .child(actions.child(open_provider_button(provider, title, cx)))
+                .child(actions.child(open_provider_button(provider, &title, cx)))
         }
     })
 }

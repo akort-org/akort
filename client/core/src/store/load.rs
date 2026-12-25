@@ -6,7 +6,7 @@ use super::page_reads::PageRead;
 use super::reduce::ProjectReadGuard;
 use super::scheduled::{ScheduledTasksFilter, covers_scheduled_tasks};
 use super::transcript_tail::{TranscriptTail, whole_thread};
-use super::{Inner, PagedList, State};
+use super::{Inner, PagedList, ProviderListing, State};
 use crate::sync::{Collection, SyncAction};
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
@@ -41,6 +41,8 @@ pub(super) enum Loaded {
     UsageSample(v1::UsageSample),
     UsagePagesComplete(bool),
     AccountSources(Vec<v1::AccountSource>, bool, Option<String>),
+    /// Apart from the account rows, because a host that refuses those still says why.
+    Providers(ProviderListing),
     ImportManifests(Vec<v1::ImportManifest>, bool),
     ThreadReadGrants(Vec<v1::ThreadReadGrant>, bool),
     TabBindings(Vec<v1::BrowserTabBinding>, bool),
@@ -260,6 +262,9 @@ impl Inner {
                     }
                     Loaded::UsagePagesComplete(complete) => {
                         state.view.usage_pages_complete = complete;
+                    }
+                    Loaded::Providers(listing) => {
+                        state.install_provider_listing(generation_fetch, listing);
                     }
                     Loaded::AccountSources(rows, complete, root) => {
                         state.view.set_accounts_root(root);

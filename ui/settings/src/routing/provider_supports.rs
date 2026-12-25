@@ -68,30 +68,34 @@ fn row_line(name: &'static str, cap: &matrix_data::MatrixCellData, bump: f32) ->
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
+    use super::matrix_data::tests::{harness, provider, snapshot};
     use super::*;
+    use v1::CapabilitySupport::{Partial, Supported, Unavailable};
 
-    fn row(connection: v1::HarnessConnection, adapter: &str) -> Option<MatrixRowData> {
-        let mut snapshot = StoreSnapshot::default();
-        Arc::make_mut(&mut snapshot.harnesses).insert(
-            adapter.to_owned(),
-            v1::Harness {
-                harness_key: adapter.to_owned(),
-                adapter_key: adapter.to_owned(),
-                connection: Some(connection as i32),
-                ..Default::default()
-            },
-        );
-        build_matrix_rows(&snapshot, &HashMap::new()).pop()
+    fn row(
+        connection: v1::HarnessConnection,
+        last: Option<v1::CapabilitySupport>,
+    ) -> MatrixRowData {
+        let mut registered = harness("sixth", "sixth");
+        registered.connection = Some(connection as i32);
+        let support = MATRIX_COLS.map(|(key, _)| match (key, last) {
+            ("low_memory", Some(last)) => (key, last, ""),
+            _ => (key, Supported, ""),
+        });
+        let listed = last.map(|_| provider("sixth", &support));
+        let snapshot = snapshot(vec![registered], listed.into_iter().collect());
+        build_matrix_rows(&snapshot, &HashMap::new()).remove(0)
     }
 
     #[test]
-    fn the_count_covers_full_support_only_and_never_guesses() {
+    fn provider_count_covers_full_support_only_and_never_guesses() {
         use v1::HarnessConnection::{Available, Connected};
-        assert_eq!(summary(row(Connected, "codex").as_ref()), "9 of 9");
-        assert_eq!(summary(row(Connected, "claude").as_ref()), "8 of 9");
-        assert_eq!(summary(row(Available, "codex").as_ref()), "Not checked yet");
+        let text = |connection, last| summary(Some(&row(connection, last)));
+        assert_eq!(text(Connected, Some(Supported)), "9 of 9");
+        assert_eq!(text(Connected, Some(Partial)), "8 of 9");
+        assert_eq!(text(Connected, Some(Unavailable)), "8 of 9");
+        assert_eq!(text(Available, Some(Supported)), "Not checked yet");
+        assert_eq!(text(Connected, None), "Not checked yet");
         assert_eq!(summary(None), "Not checked yet");
     }
 }

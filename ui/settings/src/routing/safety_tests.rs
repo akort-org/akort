@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use akort_client::ProviderListing;
 use gpui::TestAppContext;
 
 use super::state::RoutingUiState;
@@ -31,8 +32,65 @@ fn harness_row(key: &str, connection: v1::HarnessConnection) -> v1::Harness {
     }
 }
 
+fn described(key: &str, label: &str, hooks: v1::ProviderHooks) -> v1::ProviderDescriptor {
+    v1::ProviderDescriptor {
+        provider_key: key.to_owned(),
+        harness_key: key.replace('_', "-"),
+        label: label.to_owned(),
+        account_label: label.to_owned(),
+        hooks: Some(hooks),
+        ..Default::default()
+    }
+}
+
+const SIGNS_IN: v1::ProviderHooks = v1::ProviderHooks {
+    auth_import: true,
+    identity: true,
+    browser_login: true,
+    endpoint: false,
+    isolated_home: true,
+    endpoint_accepts_stored_key: false,
+    login_paste_code: false,
+};
+
+const NO_HOOKS: v1::ProviderHooks = v1::ProviderHooks {
+    auth_import: false,
+    identity: false,
+    browser_login: false,
+    endpoint: false,
+    isolated_home: false,
+    endpoint_accepts_stored_key: false,
+    login_paste_code: false,
+};
+
+const ENDPOINT: v1::ProviderHooks = v1::ProviderHooks {
+    endpoint: true,
+    ..NO_HOOKS
+};
+
+fn listing(providers: Vec<v1::ProviderDescriptor>) -> ProviderListing {
+    ProviderListing::Ready {
+        providers: providers.into(),
+        dropped: 0,
+    }
+}
+
+fn five_providers() -> Vec<v1::ProviderDescriptor> {
+    vec![
+        described("claude", "Claude", SIGNS_IN),
+        described("codex", "Codex", SIGNS_IN),
+        described("antigravity", "Antigravity", SIGNS_IN),
+        described("opencode", "OpenCode", NO_HOOKS),
+        described("local_v1", "Local /v1", ENDPOINT),
+    ]
+}
+
+/// Registers `rows` on a host that lists the five providers.
 fn registry(rows: &[(&str, v1::HarnessConnection)]) -> StoreSnapshot {
-    let mut snapshot = StoreSnapshot::default();
+    let mut snapshot = StoreSnapshot {
+        provider_listing: listing(five_providers()),
+        ..Default::default()
+    };
     for (key, connection) in rows {
         Arc::make_mut(&mut snapshot.harnesses)
             .insert((*key).to_owned(), harness_row(key, *connection));
@@ -68,21 +126,24 @@ fn an_account_form_is_offered_only_where_the_host_takes_accounts() {
     let bound = |key: &str| {
         let target = account_setup::AccountTarget::of(&registry(&mixed), key);
         assert_eq!(target.harness, key, "the target is never swapped");
-        target.binding.map(|binding| binding.provider)
+        target.binding.map(|binding| binding.provider.to_string())
     };
     assert_eq!(bound("grok"), None);
     assert_eq!(bound("cursor"), None);
-    assert_eq!(bound("claude"), Some("claude"));
-    assert_eq!(bound("local-v1"), Some("local_v1"));
+    assert_eq!(bound("opencode"), None, "it has no way to take one");
+    assert_eq!(bound("claude").as_deref(), Some("claude"));
+    assert_eq!(bound("local-v1").as_deref(), Some("local_v1"));
     let providers = |rows: &[(&str, v1::HarnessConnection)]| {
         account_setup::setup_choices(&registry(rows))
             .into_iter()
-            .map(|choice| choice.provider)
+            .map(|choice| choice.provider.to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(providers(&[]), akort_proto::ACCOUNT_PROVIDERS);
-    assert_eq!(providers(&mixed), ["claude", "local_v1"]);
-    assert!(!providers(&[("claude", Disabled)]).contains(&"claude"));
+    let all = ["claude", "codex", "antigravity", "local_v1"];
+    assert_eq!(providers(&[]), all);
+    assert_eq!(providers(&mixed), all, "the registry adds and orders none");
+    assert_eq!(providers(&[("claude", Disabled)]), all[1..]);
+    assert_eq!(providers(&[("local-v1", Disabled)]), all[..3]);
 }
 
 #[gpui::test]
@@ -151,7 +212,9 @@ fn an_empty_registry_says_why_it_is_empty() {
 }
 
 #[gpui::test]
-fn built_in_capabilities_are_named_as_such_until_the_host_answers(cx: &mut TestAppContext) {
+fn matrix_names_providers_without_live_capabilities_until_the_host_answers(
+    cx: &mut TestAppContext,
+) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
     show(&mut h, SettingsPage::CompareProviders);
@@ -191,7 +254,9 @@ fn built_in_capabilities_are_named_as_such_until_the_host_answers(cx: &mut TestA
     let all: HashSet<String> = rows.iter().map(|row| row.harness_key.clone()).collect();
     assert_eq!(
         built_in_notice(&rows, &all).as_deref(),
-        Some("Could not read live capabilities. Showing Akort's built-in list.")
+        Some(
+            "The host did not answer with live capabilities. Showing what it lists for each provider, or that it is not reported."
+        )
     );
 
     matrix_data::record_capabilities(answered.into_iter().map(|(k, r)| (k, Ok(r))).collect());

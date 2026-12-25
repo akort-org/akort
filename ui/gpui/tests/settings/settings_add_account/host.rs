@@ -1,4 +1,4 @@
-//! A live session over the in-memory host, whose answers to a sign-in a test can script.
+//! A live session over the in-memory host, whose providers and answers to a sign-in a test can script.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -32,11 +32,15 @@ pub enum Answer {
     After(oneshot::Receiver<()>, Box<Answer>),
 }
 
+pub type EditProviders = fn(&mut Vec<v1::ProviderDescriptor>);
+
 #[derive(Default)]
 pub struct Host {
     pub answers: Mutex<VecDeque<Answer>>,
     pub sign_ins: Mutex<Vec<v1::LaunchLocalAccountLoginRequest>>,
     pub added: Mutex<Vec<v1::AccountSource>>,
+    /// Changes the providers the in-memory host lists.
+    pub edit_providers: Mutex<Option<EditProviders>>,
 }
 
 struct ScriptedClient {
@@ -90,6 +94,21 @@ macro_rules! scripted_client {
             fn add_account_source(&self, request: v1::AddAccountSourceRequest) -> Rpc<v1::Receipt> {
                 self.host.added.lock().extend(request.source.clone());
                 self.inner.add_account_source(request)
+            }
+
+            fn list_account_sources(
+                &self,
+                request: v1::ListAccountSourcesRequest,
+            ) -> Rpc<v1::ListAccountSourcesResponse> {
+                let edit = *self.host.edit_providers.lock();
+                let listed = self.inner.list_account_sources(request);
+                Box::pin(async move {
+                    let mut page = listed.await?;
+                    if let Some(edit) = edit {
+                        edit(&mut page.providers);
+                    }
+                    Ok(page)
+                })
             }
 
             fn launch_local_account_login(
@@ -154,7 +173,7 @@ scripted_client! {
     discover_models(DiscoverModelsRequest) -> Receipt; connect_account(ConnectAccountRequest) -> Receipt; set_fallback_policy(SetFallbackPolicyRequest) -> Receipt; failback(FailbackRequest) -> Receipt;
     update_role(UpdateRoleRequest) -> Receipt; set_mcp_server(SetMcpServerRequest) -> Receipt; set_account_status(SetAccountStatusRequest) -> Receipt; set_agent_route(SetAgentRouteRequest) -> Receipt;
     get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy; set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt; approve_model(ApproveModelRequest) -> Receipt; deny_model(DenyModelRequest) -> Receipt;
-    list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse; update_account_source(UpdateAccountSourceRequest) -> Receipt; remove_account_source(RemoveAccountSourceRequest) -> Receipt;
+    update_account_source(UpdateAccountSourceRequest) -> Receipt; remove_account_source(RemoveAccountSourceRequest) -> Receipt;
     reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt; list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse; list_routes(ListRoutesRequest) -> ListRoutesResponse; list_leases(ListLeasesRequest) -> ListLeasesResponse;
     list_waiters(ListWaitersRequest) -> ListWaitersResponse; list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse; list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse; begin_pairing(BeginPairingRequest) -> Receipt;
     pair_device(PairDeviceRequest) -> Receipt; revoke_device(RevokeDeviceRequest) -> Receipt; link_environment(LinkEnvironmentRequest) -> Receipt; unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -277,6 +296,14 @@ impl Page {
             cx.notify();
         });
         self.vcx.run_until_parked();
+    }
+
+    /// The host lists its providers like this from now on, and the session has read it.
+    pub fn list_providers(&mut self, edit: EditProviders) {
+        *self.host.edit_providers.lock() = Some(edit);
+        self.session
+            .update(&mut self.vcx, |s, cx| s.refresh_account_sources(cx));
+        self.settle();
     }
 
     /// The user finishes the provider's sign-in and the host adds the account.

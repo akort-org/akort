@@ -259,8 +259,6 @@ pub(crate) fn require_ref_kind(
     Ok(reference)
 }
 
-pub(crate) const IMPORT_SOURCE_PROVIDERS: [&str; 2] = ["claude", "codex"];
-
 #[doc(hidden)]
 pub fn validate_single_path_component(field: &'static str, value: &str) -> Result<(), ClientError> {
     if value.is_empty() || value.contains(['/', '\\', '\0']) {
@@ -278,11 +276,7 @@ pub fn validate_single_path_component(field: &'static str, value: &str) -> Resul
 }
 
 #[doc(hidden)]
-pub fn validate_import_source_path(
-    is_local: bool,
-    harness_key: &str,
-    raw: &str,
-) -> Result<String, ClientError> {
+pub fn validate_import_source_path(is_local: bool, raw: &str) -> Result<String, ClientError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ClientError::InvalidArgument(
@@ -293,11 +287,6 @@ pub fn validate_import_source_path(
         return Err(ClientError::InvalidArgument(
             "import_source_path is only valid for Local account sources".into(),
         ));
-    }
-    if !IMPORT_SOURCE_PROVIDERS.contains(&harness_key) {
-        return Err(ClientError::InvalidArgument(format!(
-            "import_source_path is not supported for provider {harness_key:?}"
-        )));
     }
     if trimmed.contains('\0') || trimmed.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES {
         return Err(ClientError::InvalidArgument(
@@ -510,7 +499,7 @@ impl Command {
             akort_proto::validate_account_source(&source)?;
         }
         let import_source_path = import_source_path
-            .map(|raw| validate_import_source_path(is_local, &source.harness_key, &raw))
+            .map(|raw| validate_import_source_path(is_local, &raw))
             .transpose()?;
         Ok(Self::AddAccountSource(v1::AddAccountSourceRequest {
             meta,
@@ -1783,29 +1772,6 @@ mod tests {
                 "expected reject for import_source_path {bad_path:?}"
             );
         }
-        for unsupported in ["opencode", "antigravity", "local_v1"] {
-            let mut other = local_source.clone();
-            other.harness_key = unsupported.into();
-            assert!(
-                Command::add_account_source_with_import(
-                    meta(),
-                    other,
-                    Some("/home/user/.cli".into()),
-                )
-                .is_err(),
-                "expected reject for unsupported provider {unsupported}"
-            );
-        }
-        let mut codex_local = local_source.clone();
-        codex_local.harness_key = "codex".into();
-        assert!(
-            Command::add_account_source_with_import(
-                meta(),
-                codex_local,
-                Some("/home/user/.codex".into()),
-            )
-            .is_ok()
-        );
         for bad_id in ["../escape", "a/b", "a\\b", "."] {
             let mut bad_account = local_source.clone();
             bad_account.r#ref = Some(v1::Ref {

@@ -780,6 +780,7 @@ name = "akort-gpui"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-client-core",
  "akort-proto",
  "akort-ui-chat",
  "akort-ui-design",
@@ -1111,6 +1112,7 @@ name = "akort-ui-onboarding"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-client-core",
  "akort-proto",
  "akort-ui-kit",
  "akort-ui-session",
@@ -1118,7 +1120,8 @@ dependencies = [
  "chrono",
  "gpui",
  "parking_lot",
- "rustix",
+ "tokio",
+ "tokio-stream",
  "tracing",
  "uuid",
 ]
@@ -1143,12 +1146,14 @@ name = "akort-ui-session"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-client-core",
  "akort-proto",
  "akort-ui-kit",
  "chrono",
  "gpui",
  "parking_lot",
  "tokio",
+ "tokio-stream",
  "tracing",
  "uuid",
 ]

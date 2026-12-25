@@ -53,7 +53,7 @@ pub fn provider_quotas(snapshot: &StoreSnapshot, now_unix_secs: i64) -> Vec<Prov
         else {
             continue;
         };
-        out.push(quota(account.harness_key, f64::from(used)));
+        out.push(quota(snapshot, account.harness_key, f64::from(used)));
     }
     let mut unmanaged: BTreeMap<&str, f64> = BTreeMap::new();
     for (key, account) in snapshot.accounts.iter() {
@@ -82,15 +82,15 @@ pub fn provider_quotas(snapshot: &StoreSnapshot, now_unix_secs: i64) -> Vec<Prov
     out.extend(
         unmanaged
             .into_iter()
-            .map(|(harness, used)| quota(harness.to_owned(), used)),
+            .map(|(harness, used)| quota(snapshot, harness.to_owned(), used)),
     );
     out.sort_by(|a, b| a.label.cmp(&b.label));
     out
 }
 
-fn quota(harness_key: String, used_fraction: f64) -> ProviderQuota {
+fn quota(snapshot: &StoreSnapshot, harness_key: String, used_fraction: f64) -> ProviderQuota {
     ProviderQuota {
-        label: harness_display(&harness_key),
+        label: harness_display(snapshot, &harness_key),
         harness_key,
         percent_left: ((1.0 - used_fraction.clamp(0.0, 1.0)) * 100.0).round() as u32,
     }
