@@ -1,5 +1,7 @@
 //! The states of Step 01 the capture harness can show. A real host is never touched and no folder is read.
 
+use std::sync::Arc;
+
 use akort_client::shadow::atlas::{HARNESS_CLAUDE, HARNESS_CODEX};
 use akort_proto::account_name::named_account;
 
@@ -7,6 +9,7 @@ use super::{
     AccountCopy, AccountCopyFailure, AccountCopyState, AccountsBatch, DesktopSession,
     NamedSignInPhase,
 };
+use crate::providers::descriptor;
 
 /// The name of the account a board adds.
 #[doc(hidden)]
@@ -85,10 +88,12 @@ impl DesktopSession {
             OnboardingCapture::Failed => {
                 Some(AccountCopyState::Failed(AccountCopyFailure::NoLogin))
             }
-            OnboardingCapture::Returning => Some(added(HARNESS_CODEX)),
+            OnboardingCapture::Returning => Some(added(&self.demo_provider(HARNESS_CODEX))),
             _ => None,
         };
         if let Some(codex) = codex {
+            let codex_key = self.demo_provider(HARNESS_CODEX);
+            let claude_key = self.demo_provider(HARNESS_CLAUDE);
             let copy = |provider: &str, state| AccountCopy {
                 row_id: found_row_id(provider),
                 state,
@@ -96,8 +101,8 @@ impl DesktopSession {
             self.onboarding_accounts_batch = AccountsBatch {
                 running: capture == OnboardingCapture::Copying,
                 copies: vec![
-                    copy(HARNESS_CLAUDE, added(HARNESS_CLAUDE)),
-                    copy(HARNESS_CODEX, codex),
+                    copy(&claude_key, added(&claude_key)),
+                    copy(&codex_key, codex),
                 ],
             };
         }
@@ -108,9 +113,22 @@ impl DesktopSession {
             },
             _ => return,
         };
-        match named_account(HARNESS_CODEX, CAPTURED_NAME) {
-            Ok(account) => self.capture_named_sign_in(HARNESS_CODEX, account, phase),
+        let codex_key = self.demo_provider(HARNESS_CODEX);
+        match named_account(&codex_key, CAPTURED_NAME) {
+            Ok(account) => self.capture_named_sign_in(codex_key, account, phase),
             Err(error) => tracing::warn!(%error, "the capture has no sign-in to show"),
         }
+    }
+
+    /// A demo row's provider, by the key the host lists it under.
+    pub(super) fn demo_provider(&self, key: &str) -> Arc<str> {
+        let Some(provider) = descriptor(&self.snapshot, key) else {
+            tracing::warn!(
+                key,
+                "the host does not list this board's provider; its demo key is used"
+            );
+            return key.into();
+        };
+        provider.provider_key.as_str().into()
     }
 }

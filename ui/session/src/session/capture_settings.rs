@@ -1,5 +1,7 @@
 //! What the Settings boards show beyond the simulated host's start state. A real host is never touched.
 
+use std::sync::Arc;
+
 use akort_client::shadow::atlas::{ACCOUNT_CODEX_TEAM, HARNESS_CODEX, PROJECT_ATLAS};
 use akort_client::{AkortStore, ClientError};
 use akort_proto::account_name::named_account;
@@ -72,18 +74,19 @@ impl DesktopSession {
                 });
             }
             "settings-add-account-pending" => {
-                self.capture_open_sign_in(HARNESS_CODEX, ACCOUNT_NAME);
+                let provider = self.demo_provider(HARNESS_CODEX);
+                self.capture_open_sign_in(provider, ACCOUNT_NAME);
             }
             _ => self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME)),
         }
     }
 
     /// Shows a sign-in that is open and not finished; the host is not asked for one.
-    fn capture_open_sign_in(&mut self, provider: &'static str, name: &'static str) {
-        let account = match named_account(provider, name) {
+    fn capture_open_sign_in(&mut self, provider: Arc<str>, name: &'static str) {
+        let account = match named_account(&provider, name) {
             Ok(account) => account,
             Err(error) => {
-                tracing::warn!(provider, %error, "the capture has no sign-in to show");
+                tracing::warn!(%provider, %error, "the capture has no sign-in to show");
                 return;
             }
         };
