@@ -30,6 +30,7 @@ pub(crate) fn render_compare(
         )
     };
     let all_rows = build_matrix_rows(&session.snapshot, &cache);
+    let selected_cell = selected_or_first(selected_cell, &all_rows);
     let needle = query.trim().to_ascii_lowercase();
     let filtered: Vec<&MatrixRowData> = all_rows
         .iter()
@@ -78,8 +79,8 @@ pub(crate) fn render_compare(
             table = table.child(components::hairline_h());
         }
         table = table
-            .child(render_row(data, &selected_cell, as_table, bump, cx))
-            .children(render_selected(data, &selected_cell, bump));
+            .child(render_row(data, selected_cell.as_ref(), as_table, bump, cx))
+            .children(render_selected(data, selected_cell.as_ref(), bump));
     }
 
     let mut content = col()
@@ -117,6 +118,14 @@ pub(crate) fn render_compare(
         );
     }
     content
+}
+
+/// The picked cell, else the last column of the first row; `None` without rows.
+fn selected_or_first(
+    picked: Option<(String, usize)>,
+    rows: &[MatrixRowData],
+) -> Option<(String, usize)> {
+    picked.or_else(|| Some((rows.first()?.harness_key.clone(), MATRIX_COLS.len() - 1)))
 }
 
 fn search_input(bump: f32, cx: &mut Context<DesktopSession>) -> Entity<TextInput> {
@@ -261,13 +270,13 @@ fn render_header_row(bump: f32) -> Div {
 fn render_cell(
     data: &MatrixRowData,
     col_idx: usize,
-    selected_cell: &(String, usize),
+    selected_cell: Option<&(String, usize)>,
     named: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<Div> {
     let cell = &data.caps[col_idx];
-    let selected = selected_cell.0 == data.harness_key && selected_cell.1 == col_idx;
+    let selected = selected_cell.is_some_and(|(k, col)| *k == data.harness_key && *col == col_idx);
     let key = data.harness_key.clone();
     let color = if cell.level == CapLevel::Unverified && !selected {
         theme::EDGE
@@ -302,7 +311,7 @@ fn render_cell(
         )))
         .child(cap_level_glyph(cell.level, 14.0, color))
         .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-            ui_state().lock().selected_cell = (key.clone(), col_idx);
+            ui_state().lock().selected_cell = Some((key.clone(), col_idx));
             cx.notify();
         }));
     if named {
@@ -322,7 +331,7 @@ fn render_cell(
 
 fn render_row(
     data: &MatrixRowData,
-    selected_cell: &(String, usize),
+    selected_cell: Option<&(String, usize)>,
     as_table: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -368,13 +377,11 @@ fn render_row(
 /// Why the selected cell says what it says, under its own row.
 fn render_selected(
     data: &MatrixRowData,
-    selected_cell: &(String, usize),
+    selected_cell: Option<&(String, usize)>,
     bump: f32,
 ) -> Option<Div> {
-    if selected_cell.0 != data.harness_key {
-        return None;
-    }
-    let idx = selected_cell.1.min(MATRIX_COLS.len() - 1);
+    let (_, col_idx) = selected_cell.filter(|(key, _)| *key == data.harness_key)?;
+    let idx = (*col_idx).min(MATRIX_COLS.len() - 1);
     let cell = &data.caps[idx];
     Some(
         row()
@@ -395,4 +402,23 @@ fn render_selected(
                 bump,
             )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matrix_data::tests::{harness, provider, snapshot};
+    use super::*;
+
+    #[test]
+    fn matrix_selection_starts_at_the_first_row_and_needs_one() {
+        let snapshot = snapshot(
+            vec![harness("alpha", "alpha"), harness("zeta", "zeta")],
+            vec![provider("zeta", &[]), provider("alpha", &[])],
+        );
+        let rows = build_matrix_rows(&snapshot, &HashMap::new());
+        assert_eq!(selected_or_first(None, &rows), Some(("zeta".to_owned(), 8)));
+        let picked = Some(("alpha".to_owned(), 2));
+        assert_eq!(selected_or_first(picked.clone(), &rows), picked);
+        assert_eq!(selected_or_first(None, &[]), None);
+    }
 }

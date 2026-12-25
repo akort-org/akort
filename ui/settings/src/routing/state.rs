@@ -29,6 +29,7 @@ pub(super) enum PoolsSubTab {
 }
 
 pub(super) struct RoutingUiState {
+    /// Empty until a provider was opened.
     pub(super) selected_harness: String,
     pub(super) pools_sub_tab: PoolsSubTab,
     pub(super) pools_show_all_pins: bool,
@@ -38,10 +39,11 @@ pub(super) struct RoutingUiState {
     pub(super) matrix_show_all: bool,
     pub(super) matrix_search_subscribed: Option<EntityId>,
     pub(super) capabilities_cache: HashMap<String, Vec<v1::Capability>>,
-    /// Providers the host gave no capabilities for, so built-in values stand in.
+    /// Providers the host gave no capabilities for, so what it lists for them, or "not reported", stands in.
     pub(super) capabilities_unread: HashSet<String>,
     pub(super) capabilities_fetched_rev: Option<u64>,
-    pub(super) selected_cell: (String, usize),
+    /// Provider and column; `None` until one was picked.
+    pub(super) selected_cell: Option<(String, usize)>,
     pub(super) roi_fetch: Option<RoiFetch>,
     pub(super) roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
     pub(super) usage_breakdown_cache: Option<(String, RoiFingerprint, UsageBreakdown)>,
@@ -54,7 +56,7 @@ pub(super) struct RoutingUiState {
 impl Default for RoutingUiState {
     fn default() -> Self {
         Self {
-            selected_harness: HARNESS_CODEX.to_owned(),
+            selected_harness: String::new(),
             pools_sub_tab: PoolsSubTab::PinnedSubagents,
             pools_show_all_pins: false,
             expanded_account_actions: None,
@@ -65,7 +67,7 @@ impl Default for RoutingUiState {
             capabilities_cache: HashMap::new(),
             capabilities_unread: HashSet::new(),
             capabilities_fetched_rev: None,
-            selected_cell: (HARNESS_CLAUDE.to_owned(), 8),
+            selected_cell: None,
             roi_fetch: None,
             roi_fingerprint_cache: None,
             usage_breakdown_cache: None,
