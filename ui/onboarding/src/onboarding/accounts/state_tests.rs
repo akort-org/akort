@@ -7,6 +7,9 @@ use super::super::model::RowState;
 use super::super::provider::tests::{demo_five, descriptor};
 use super::super::test_host::{Answer, Host, Page};
 use super::*;
+use akort_ui_session::session::{
+    AccountCopy, AccountCopyState, AccountsBatch, ManagementView, OnboardingStep,
+};
 
 fn login(provider: &str, folder: &str, key: &str) -> v1::DetectedLogin {
     v1::DetectedLogin {
@@ -264,4 +267,58 @@ fn a_login_akort_already_has_is_connected_and_not_ticked(cx: &mut TestAppContext
     let label = Some("Work".to_owned());
     assert_eq!(view.rows[0].state, RowState::AlreadyConnected { label });
     assert_eq!(view.ticked(), 1);
+}
+
+#[gpui::test]
+fn a_running_copy_survives_check_again(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    let two = [("claude", "/a", "k1"), ("codex", "/x", "k2")];
+    page.answers([scan(&two), scan(&[("codex", "/y", "k3"), two[0], two[1]])]);
+    page.searched(cx);
+    let batch = AccountsBatch {
+        running: true,
+        copies: vec![AccountCopy {
+            row_id: "found-claude".to_owned(),
+            state: AccountCopyState::Copying,
+        }],
+    };
+    page.update(cx, |s, _| s.onboarding_accounts_batch = batch.clone());
+    let view = page.check_again(cx);
+    let third = path_row_id("codex", "/y", 0);
+    assert_eq!(view.stage, Stage::Copying);
+    assert_eq!(ids(&view), ["found-claude", "found-codex", &third]);
+    assert_eq!(view.rows[0].state, RowState::Copying);
+    page.update(cx, |s, _| assert_eq!(s.onboarding_accounts_batch, batch));
+}
+
+#[gpui::test]
+fn an_answer_for_an_earlier_session_is_dropped(cx: &mut TestAppContext) {
+    let (first, second) = (
+        Page::open(cx, Host::default()),
+        Page::open(cx, Host::default()),
+    );
+    first.answers([scan(&[("claude", "/a", "k1")])]);
+    second.answers([scan(&[("codex", "/x", "k2")])]);
+    first.view(cx);
+    assert_eq!(second.view(cx).stage, Stage::Checking);
+    first.settle(cx);
+    assert_eq!(*first.host.searches.lock(), 1);
+    let view = second.view(cx);
+    assert_eq!((view.stage, view.rows.len()), (Stage::Checking, 0));
+    assert_eq!(ids(&second.searched(cx)), ["found-codex"]);
+}
+
+#[gpui::test]
+fn an_answer_after_the_step_was_left_moves_nobody(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.view(cx);
+    let next = Some(ManagementView::Onboarding(OnboardingStep::Project));
+    page.update(cx, |s, cx| s.open_management(next, cx));
+    page.settle(cx);
+    page.update(cx, |s, cx| {
+        assert_eq!(s.active_management, next);
+        assert!(step(cx).page == StepPage::List && step(cx).focus_next.is_none());
+    });
+    assert_eq!(page.view(cx).ticked(), 3);
+    assert_eq!(*page.host.searches.lock(), 1);
 }

@@ -141,3 +141,46 @@ fn the_hosts_keys_keep_their_order_and_an_unknown_strength_does_not_last() {
         ]
     );
 }
+
+#[test]
+fn two_accounts_that_share_a_token_are_two_logins() {
+    let with_token = |folder: &str, account: &str| {
+        let mut login = at("claude", folder, account);
+        login
+            .identities
+            .extend(at("claude", "", "claude-token:1").identities);
+        login
+    };
+    for folder in ["/a", "/b"] {
+        let mut found = Vec::new();
+        merge_logins(&mut found, vec![with_token("/a", "claude-acct:1")]);
+        found[0].ticked = false;
+        let gone = merge_logins(&mut found, vec![with_token(folder, "claude-acct:2")]);
+        assert_eq!(gone, ["found-claude"], "{folder}");
+        assert!(found[0].ticked);
+    }
+
+    let mut found = Vec::new();
+    merge_logins(&mut found, vec![at("claude", "/a", "claude-token:1")]);
+    let gone = merge_logins(&mut found, vec![with_token("/b", "claude-acct:1")]);
+    assert!(
+        gone.is_empty(),
+        "a token is enough while nothing better is known"
+    );
+}
+
+#[test]
+fn one_login_in_two_folders_keeps_the_row_of_its_folder() {
+    let mut found = Vec::new();
+    merge_logins(&mut found, vec![at("claude", "/a", "claude-acct:1")]);
+    found[0].ticked = false;
+    let both = vec![
+        at("claude", "/b", "claude-acct:1"),
+        at("claude", "/a", "claude-acct:1"),
+    ];
+    assert!(merge_logins(&mut found, both).is_empty());
+    let second = path_row_id("claude", "/b", 0);
+    assert_eq!(ids(&found), ["found-claude", &second]);
+    assert_eq!(found[0].login.folder, "/a");
+    assert!(!found[0].ticked && found[1].ticked);
+}

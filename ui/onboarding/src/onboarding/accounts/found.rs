@@ -101,19 +101,27 @@ impl FoundLogin {
         }
     }
 
-    /// The same folder, unless both reads name an account and the two differ. A token changes on refresh, so it cannot tell.
-    fn is_same_folder(&self, other: &DetectedLogin) -> bool {
-        let lasting = |login: &DetectedLogin| {
-            let mut keys = login.identities.iter();
-            keys.any(|key| key.strength != IdentityStrength::Token)
+    /// Whether both reads are of one account; `None` while one of them has only tokens, which change on refresh.
+    fn is_same_account(&self, other: &DetectedLogin) -> Option<bool> {
+        let lasting = |login: &DetectedLogin| -> HashSet<String> {
+            let keys = login.identities.iter();
+            keys.filter(|key| key.strength != IdentityStrength::Token)
+                .map(|key| key.key.clone())
+                .collect()
         };
-        self.login.folder == other.folder
-            && (!lasting(&self.login) || !lasting(other) || self.shares_key(other))
+        let (own, theirs) = (lasting(&self.login), lasting(other));
+        (!own.is_empty() && !theirs.is_empty()).then(|| !own.is_disjoint(&theirs))
+    }
+
+    fn is_same_folder(&self, other: &DetectedLogin) -> bool {
+        self.login.folder == other.folder && self.is_same_account(other) != Some(false)
     }
 
     fn shares_key(&self, other: &DetectedLogin) -> bool {
-        let mut own = self.login.identities.iter();
-        own.any(|key| other.identities.iter().any(|theirs| theirs.key == key.key))
+        self.is_same_account(other).unwrap_or_else(|| {
+            let mut own = self.login.identities.iter();
+            own.any(|key| other.identities.iter().any(|theirs| theirs.key == key.key))
+        })
     }
 }
 

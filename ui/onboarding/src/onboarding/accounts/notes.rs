@@ -33,6 +33,16 @@ pub(super) fn sentence(text: &str) -> String {
     format!("{}.", text.trim().trim_end_matches('.'))
 }
 
+/// Ends a sentence with its reason, when there is one.
+fn because(reason: &str) -> String {
+    match reason.trim().trim_end_matches('.') {
+        "" => ".".to_owned(),
+        reason => format!(": {}", sentence(reason)),
+    }
+}
+
+const UNNAMED: &str = "an unnamed provider";
+
 /// The accounts being signed in to right now.
 pub(super) fn waiting_names(rows: &[AccountRow]) -> Vec<String> {
     rows.iter()
@@ -64,8 +74,12 @@ fn uncopyable(sources: Sources) -> Vec<(String, Vec<String>)> {
     });
     let reported = sources.issues.iter().filter(|issue| issue.uncopyable);
     let reported = reported.map(|issue| {
-        let name = view(&issue.provider_key).label.clone();
-        (issue.reason.trim().to_owned(), name)
+        let name = match issue.provider_key.trim() {
+            "" => UNNAMED.to_owned(),
+            key => view(key).label.clone(),
+        };
+        let reason = issue.reason.trim().trim_end_matches('.');
+        (reason.to_owned(), name)
     });
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for (reason, name) in reported.chain(held) {
@@ -84,13 +98,13 @@ fn uncopyable_note(reason: &str, names: &[String], anything_else: bool) -> Strin
         _ => ("are", "those logins"),
     };
     let too = if anything_else { " too" } else { "" };
-    let why = match reason {
-        "" => ".".to_owned(),
-        reason => format!(": {}", sentence(reason)),
-    };
+    let mut names = joined(names);
+    if names.starts_with(UNNAMED) {
+        names.replace_range(..1, "A");
+    }
     format!(
-        "{} {is} signed in here{too}. Akort cannot copy {those} yet{why}",
-        joined(names)
+        "{names} {is} signed in here{too}. Akort cannot copy {those} yet{}",
+        because(reason)
     )
 }
 
@@ -107,8 +121,8 @@ fn issue_note(issue: &v1::LocalLoginIssue, snapshot: &StoreSnapshot) -> String {
         (label, folder) => format!("{label} in {folder}"),
     };
     format!(
-        "Akort could not check {place} completely: {}",
-        sentence(&issue.reason)
+        "Akort could not check {place} completely{}",
+        because(&issue.reason)
     )
 }
 
@@ -127,4 +141,43 @@ pub(super) fn notes(rows: &[AccountRow], sources: Sources) -> Vec<String> {
     notes.extend(other.map(|issue| issue_note(issue, snapshot)));
     notes.extend(dropped_notice(&snapshot.provider_listing));
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::provider::tests::{demo_five, listing};
+    use super::*;
+
+    #[test]
+    fn an_issue_without_a_provider_or_a_reason_is_still_a_sentence() {
+        let snapshot = listing(demo_five());
+        let issue = |provider: &str, reason: &str, uncopyable| v1::LocalLoginIssue {
+            provider_key: provider.to_owned(),
+            source_path: String::new(),
+            reason: reason.to_owned(),
+            uncopyable,
+        };
+        let issues = [
+            issue("", "", true),
+            issue("", "no room", true),
+            issue("opencode", "no room.", true),
+            issue("codex", " ", false),
+            issue("", ".", false),
+        ];
+        let sources = Sources {
+            snapshot: &snapshot,
+            found: &[],
+            issues: &issues,
+            end: &SearchEnd::Searched,
+        };
+        assert_eq!(
+            notes(&[], sources),
+            [
+                "An unnamed provider is signed in here. Akort cannot copy that login yet.",
+                "An unnamed provider and OpenCode are signed in here. Akort cannot copy those logins yet: no room.",
+                "Akort could not check Codex completely.",
+                "Akort could not check this computer completely.",
+            ]
+        );
+    }
 }
