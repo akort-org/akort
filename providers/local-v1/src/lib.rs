@@ -55,6 +55,8 @@ use akort_providers::pool::{
     TurnReconcile, TurnRequest, in_process_launch,
 };
 
+pub mod provider;
+
 pub mod secret_ref {
     pub use akort_daemon_kernel::secret_ref::{Stat, check_stat, read_file, resolve};
 }
@@ -519,15 +521,7 @@ mod mcp_client {
     }
 }
 
-/// The route endpoint of an account, keyed explicitly by the account; `None` means the account has no route.
-pub trait EndpointSource: Send + Sync {
-    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint>;
-
-    /// Bumped on every route change of `account_key`, so a probe can tell A→B→A from no change; back it with `AccountMeta.probe_epoch` or a route counter.
-    fn route_epoch(&self, _account_key: &str) -> u64 {
-        0
-    }
-}
+pub use akort_providers::provider::EndpointSource;
 
 /// A fixed account → endpoint map, such as the one built from the daemon's `--route-endpoint` flags.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

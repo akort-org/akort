@@ -1,5 +1,7 @@
 //! `opencode serve` v2 HTTP: one reconnectable host per account (per agent when contained) multiplexing its sessions.
 
+pub mod provider;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

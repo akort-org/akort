@@ -947,6 +947,7 @@ version = "0.1.0"
 dependencies = [
  "akort-daemon-containment",
  "akort-daemon-kernel",
+ "akort-proto",
  "akort-providers",
  "bytes",
  "chrono",
@@ -960,6 +961,7 @@ dependencies = [
  "sha2 0.11.3",
  "subtle",
  "tokio",
+ "tracing",
  "uuid",
  "zeroize",
 ]
@@ -971,6 +973,7 @@ dependencies = [
  "akort-daemon-authz",
  "akort-daemon-containment",
  "akort-daemon-kernel",
+ "akort-proto",
  "akort-providers",
  "akort-shim",
  "base64 0.22.1",

@@ -19,6 +19,7 @@ test-support = []
 akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
+akort-proto.workspace = true
 akort-providers.workspace = true
 base64.workspace = true
 bytes.workspace = true
