@@ -79,14 +79,15 @@ fn wave4_seam_hydrates_and_dispatches_against_shadow(cx: &mut gpui::TestAppConte
             id: "src-seam".to_owned(),
             ..Default::default()
         }),
-        kind: Some(v1::AccountSourceKind::Custom as i32),
+        kind: Some(v1::AccountSourceKind::Cliproxy as i32),
         harness_key: "claude".to_owned(),
         label: "Seam proxy".to_owned(),
         priority: 3,
         enabled: true,
         base_url: Some("https://proxy.example:8443".to_owned()),
         upstream_identity: "seam@example".to_owned(),
-        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
+        secret_ref: Some("keychain:akort/account/claude/src-seam/api-key".to_owned()),
         generation: 1,
         ..Default::default()
     };

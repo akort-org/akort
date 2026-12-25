@@ -372,12 +372,12 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
         .expect("local source");
     let proxy = build_new_account_source(&valid_cliproxy_draft("src-proxy", "proxy-up"), 1)
         .expect("cliproxy source");
-    let custom = build_new_account_source(&valid_custom_draft("src-custom", "custom-up"), 2)
-        .expect("custom source");
+    let gateway = build_new_account_source(&valid_cliproxy_draft("src-gateway", "gateway-up"), 2)
+        .expect("second cliproxy source");
     h.session.update(&mut h.vcx, |s, cx| {
         s.add_account_source(local.clone(), cx);
         s.add_account_source(proxy.clone(), cx);
-        s.add_account_source(custom.clone(), cx);
+        s.add_account_source(gateway.clone(), cx);
     });
     h.settle_session(cx, "session sees three sources", |s| {
         s.account_sources_for_harness("claude").len() == 3
@@ -390,11 +390,11 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
     };
     assert_eq!(
         h.session.read_with(&h.vcx, |s, _| ids(s)),
-        ["src-local", "src-proxy", "src-custom"]
+        ["src-local", "src-proxy", "src-gateway"]
     );
 
     let reordered = vec![
-        "src-custom".to_owned(),
+        "src-gateway".to_owned(),
         "src-local".to_owned(),
         "src-proxy".to_owned(),
     ];
@@ -405,7 +405,7 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
     h.settle_session(cx, "reordered account sources", move |s| ids(s) == expected);
     assert_eq!(
         h.session.read_with(&h.vcx, |s, _| ids(s)),
-        ["src-custom", "src-local", "src-proxy"]
+        ["src-gateway", "src-local", "src-proxy"]
     );
 
     let current = h.session.read_with(&h.vcx, |s, _| {
@@ -428,17 +428,17 @@ fn shadow_unified_accounts_add_reorder_toggle_remove_roundtrip(cx: &mut TestAppC
     );
 
     h.session.update(&mut h.vcx, |s, cx| {
-        s.remove_account_source("src-custom", cx);
+        s.remove_account_source("src-gateway", cx);
     });
     h.settle_session(cx, "source removed", |s| {
         s.snapshot
             .account_sources
-            .get("src-custom")
+            .get("src-gateway")
             .is_some_and(|src| !src.enabled)
     });
     h.session.read_with(&h.vcx, |s, _| {
         assert_eq!(s.last_error, None);
-        assert_eq!(ids(s), ["src-custom", "src-local", "src-proxy"]);
+        assert_eq!(ids(s), ["src-gateway", "src-local", "src-proxy"]);
     });
 }
 
