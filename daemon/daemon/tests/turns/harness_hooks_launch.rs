@@ -8,8 +8,8 @@ use akort_daemon::docs::{self, DocHints};
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, FakeCall, LaunchSpec, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey,
+    FakeAdapter, FakeCall, LaunchSpec, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding,
+    SessionKey,
 };
 use akort_daemon::harness::runner::PoolRunner;
 use akort_daemon::harness::session_store::{
@@ -129,7 +129,7 @@ async fn rig_of(
     .await
     .expect("seed agent");
     let adapter = Arc::new(FakeAdapter::new("claude", class));
-    let registry = AdapterRegistry::empty().with(adapter.clone());
+    let registry = RuntimeTable::empty().with(adapter.clone());
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),

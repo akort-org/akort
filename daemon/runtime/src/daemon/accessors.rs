@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_daemon_routing::routing::provider_port::AccountProviders;
 use tokio::sync::Notify;
 
 use super::{AkortDaemon, DaemonInstance};
@@ -11,6 +12,14 @@ use crate::{mesh, mission, plan_engine};
 impl AkortDaemon {
     pub fn title_generator(&self) -> Arc<dyn mission::title::TitleGenerator> {
         Arc::clone(&self.title_generator)
+    }
+
+    pub fn account_providers(&self) -> &Arc<dyn AccountProviders> {
+        &self.account_providers
+    }
+
+    pub fn user_home(&self) -> Option<&Path> {
+        self.user_home.as_deref()
     }
 
     pub(crate) fn active_title_jobs(

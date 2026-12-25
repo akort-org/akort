@@ -13,13 +13,6 @@ pub mod cliproxy {
     };
 }
 
-pub mod local_import {
-    pub use akort_daemon_routing::routing::local_import::{
-        MAX_CREDENTIAL_FILE_BYTES, copy_detected_credentials_non_destructively,
-        provider_credential_allowlist, validate_provider_auth_json,
-    };
-}
-
 pub mod endpoints {
     pub use akort_daemon_supervisor::routing::endpoints::reconcile_route_endpoints;
 }

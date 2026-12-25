@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use akort_daemon_kernel::provider_catalog::{HomeContract, ProviderCatalog};
+
 use super::login_process::ParentEnv;
 use crate::containment::{DirChainMode, open_private_dir_chain};
 
@@ -57,8 +59,12 @@ run xdg-open "$url"
 "#;
 
 /// Falls back to the user's own `BROWSER`, which then opens with the isolated home.
-pub(super) fn browser(parent: ParentEnv<'_>, state_dir: &Path) -> Option<OsString> {
-    match write_launcher(parent, state_dir) {
+pub(super) fn browser(
+    parent: ParentEnv<'_>,
+    catalog: &ProviderCatalog,
+    state_dir: &Path,
+) -> Option<OsString> {
+    match write_launcher(parent, catalog, state_dir) {
         Ok(launcher) => Some(launcher.into()),
         Err(reason) => {
             tracing::warn!(%reason, "no browser launcher for the sign-in; the browser may open an empty profile");
@@ -67,7 +73,11 @@ pub(super) fn browser(parent: ParentEnv<'_>, state_dir: &Path) -> Option<OsStrin
     }
 }
 
-fn write_launcher(parent: ParentEnv<'_>, state_dir: &Path) -> Result<PathBuf, String> {
+fn write_launcher(
+    parent: ParentEnv<'_>,
+    catalog: &ProviderCatalog,
+    state_dir: &Path,
+) -> Result<PathBuf, String> {
     let dir = state_dir.join(LAUNCHER_DIR);
     // Programs split BROWSER on spaces and colons, and some expand `%s` in it.
     let plain = |b: &u8| b.is_ascii_alphanumeric() || b"/._-+@,=~".contains(b);
@@ -86,7 +96,7 @@ fn write_launcher(parent: ParentEnv<'_>, state_dir: &Path) -> Result<PathBuf, St
     let launcher = dir.join(LAUNCHER_FILE);
     // Renamed into place, so a sign-in never runs a half-written script of another one.
     let staged = dir.join(format!(".{LAUNCHER_FILE}.{}", uuid::Uuid::now_v7()));
-    let written = write_private_script(&staged, &script(parent))
+    let written = write_private_script(&staged, &script(parent, catalog))
         .and_then(|()| fs::rename(&staged, &launcher));
     if let Err(error) = written {
         if let Err(error) = fs::remove_file(&staged)
@@ -109,8 +119,13 @@ fn write_private_script(path: &Path, body: &[u8]) -> std::io::Result<()> {
     file.write_all(body)
 }
 
-fn script(parent: ParentEnv<'_>) -> Vec<u8> {
-    let mut script = b"#!/bin/sh\nunset CLAUDE_CONFIG_DIR CODEX_HOME\n".to_vec();
+fn script(parent: ParentEnv<'_>, catalog: &ProviderCatalog) -> Vec<u8> {
+    let mut script = b"#!/bin/sh\n".to_vec();
+    for entry in catalog.entries() {
+        if let HomeContract::Env(name) = entry.home {
+            script.extend_from_slice(format!("unset {name}\n").as_bytes());
+        }
+    }
     for key in RESTORED {
         match parent(key) {
             Some(value) => {

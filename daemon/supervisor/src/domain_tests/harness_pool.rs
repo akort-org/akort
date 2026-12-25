@@ -3,7 +3,6 @@ use std::sync::Arc;
 use akort_proto::v1;
 use akort_proto::v1::CapabilitySupport::{Supported, Unavailable};
 
-use crate::adapter_registry::{AdapterRegistry, adapter_for};
 use crate::authz::CanonicalRole;
 use crate::daemon::AkortDaemon;
 use crate::harness::adapters::claude::test_support::{
@@ -19,8 +18,23 @@ use crate::harness::pool::*;
 use crate::mcp::advisories::AdvisoryTracker;
 use crate::observers::AdvisoryBridge;
 use crate::process::ProcfsHost;
-use crate::providers::types::descriptor::descriptor;
+use crate::provider_wiring::production;
+use crate::providers::core::provider::{ProviderSettings, RuntimeWiring};
+use crate::providers::core::registry::ProviderRegistry;
+use crate::providers::types::descriptor::CAPABILITY_KEYS;
 use crate::usage::UsageSample;
+
+fn registry() -> Arc<ProviderRegistry> {
+    production(&ProviderSettings::default()).unwrap()
+}
+
+fn adapters() -> RuntimeTable {
+    registry().runtimes(&RuntimeWiring {
+        host: Arc::new(ProcfsHost),
+        observer: None,
+        endpoints: None,
+    })
+}
 
 fn key(account: &str) -> SessionKey {
     SessionKey {
@@ -49,20 +63,30 @@ fn adapters_match_runtime_class_table() {
         ("antigravity", RuntimeClass::Multiplexed, Supported, true),
         ("local-v1", RuntimeClass::InProcess, Supported, false),
     ];
-    let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
-    assert_eq!(registry.adapter_keys().count(), expected.len());
+    let low_memory_index = CAPABILITY_KEYS
+        .iter()
+        .position(|key| *key == "low_memory")
+        .unwrap();
+    let registry = registry();
+    let adapters = adapters();
+    assert_eq!(adapters.adapter_keys().count(), expected.len());
     for (adapter_key, class, low_memory, reconnectable) in expected {
-        let adapter = adapter_for(adapter_key).unwrap();
+        let adapter = adapters.get(adapter_key).unwrap();
         assert_eq!(adapter.adapter_key(), adapter_key);
         assert_eq!(adapter.runtime_class(), class, "{adapter_key}");
-        assert_eq!(adapter.low_memory(), low_memory, "{adapter_key}");
+        let meta = &registry.catalog().by_harness(adapter_key).unwrap().meta;
         assert_eq!(
-            adapter.low_memory(),
-            descriptor(adapter_key).capabilities[LOW_MEMORY_CAPABILITY]
+            meta.turn_support[low_memory_index], low_memory,
+            "{adapter_key}"
+        );
+        assert_eq!(
+            adapter.seals_agent_bearer(),
+            meta.seals_agent_bearer,
+            "{adapter_key}"
         );
         assert_eq!(adapter.reconnectable(), reconnectable, "{adapter_key}");
     }
-    assert!(adapter_for("acp").is_none());
+    assert!(adapters.get("acp").is_none());
 }
 
 #[tokio::test]
@@ -71,8 +95,10 @@ async fn non_reconnectable_adapters_refuse_reattach() {
         control_channel_uri: Some("uri".into()),
         ..bare_binding()
     };
+    let adapters = adapters();
     for adapter_key in ["claude", "local-v1"] {
-        let refused = adapter_for(adapter_key)
+        let refused = adapters
+            .get(adapter_key)
             .unwrap()
             .reattach(&key("a"), &binding)
             .await;
@@ -82,7 +108,7 @@ async fn non_reconnectable_adapters_refuse_reattach() {
 
 #[tokio::test]
 async fn local_v1_runs_in_process() {
-    let adapter = adapter_for("local-v1").unwrap();
+    let adapter = adapters().get("local-v1").unwrap();
     let binding = bare_binding();
     let spec = LaunchSpec::default();
     let launch = adapter.spawn(&key("a"), &spec, &binding).await.unwrap();

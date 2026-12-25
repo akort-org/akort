@@ -28,6 +28,7 @@ impl Live {
     async fn start() -> (Self, BackendMode, GrpcAuth) {
         let dir = std::env::temp_dir().join(format!("akort-named-{}", uuid::Uuid::now_v7()));
         let config = DaemonConfig::new(&dir)
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_atlas_seed()
             .with_trusted_local_device(Some(common::DEVICE.to_owned()));
         let daemon = AkortDaemon::open(config).expect("open daemon");

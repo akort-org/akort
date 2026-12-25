@@ -7,7 +7,7 @@ pub(crate) mod pool {
         QuotaWindowSample, SessionBinding, SessionKey, SessionLaunch, new_bind_token,
     };
     pub(crate) use akort_provider_types::launch::{
-        HandoffReplay, ReplayMessage, ReplayRole, TurnAttempt, harness_seals_agent_bearer,
+        HandoffReplay, ReplayMessage, ReplayRole, TurnAttempt,
     };
 }
 pub(crate) mod restart {
@@ -41,10 +41,9 @@ use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
 
 pub use crate::mcp_config::MCP_SERVER_GENERATION_META_PREFIX;
 pub use crate::outbox::{McpServerDrainAction, McpServerDrainEvent, OUTBOX_KIND_MCP_SERVER_DRAIN};
-pub(crate) use crate::providers::types::descriptor::low_memory_reason;
 pub use crate::providers::types::descriptor::{
-    AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, LAUNCH_ADAPTERS, LOCAL_V1,
-    UNUSABLE_RETRY_AFTER_MS, classify, descriptor,
+    AdapterDescriptor, AdapterFamily, CAPABILITY_KEYS, CUSTOM_ACP, UNUSABLE_RETRY_AFTER_MS,
+    classify, describe,
 };
 pub use crate::role_config::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
 pub use crate::session::{ProviderSignal, QuotaWindowKind};
@@ -80,7 +79,7 @@ pub fn register_harness(tx: &mut Tx, request: &v1::RegisterHarnessRequest) -> De
     if tx.get::<v1::Harness>(&config.id).is_some() {
         return Err(issue(IssueCode::RevisionConflict));
     }
-    let label = descriptor(&config.kind).label;
+    let label = describe(&tx.state().providers, &config.kind).label;
     let harness = new_harness(
         tx,
         &config.id,
@@ -107,7 +106,7 @@ pub fn complete_handshake(
         .ok_or_else(not_found)?;
     harness.handshake_verified = verified;
     harness.permission_reviewed = permissions_reviewed;
-    if descriptor(&harness.adapter_key).family == AdapterFamily::CustomAcp
+    if describe(&tx.state().providers, &harness.adapter_key).family == AdapterFamily::CustomAcp
         && verified
         && permissions_reviewed
     {
@@ -141,14 +140,14 @@ pub fn discover_models(tx: &mut Tx, request: &v1::DiscoverModelsRequest) -> Deci
     ))
 }
 
-fn harness_effective(harness: &v1::Harness) -> Result<(), &'static str> {
+fn harness_effective(harness: &v1::Harness, family: AdapterFamily) -> Result<(), &'static str> {
     let connection = harness
         .connection
         .and_then(|raw| HarnessConnection::try_from(raw).ok());
     if connection != Some(HarnessConnection::Connected) {
         return Err("harness_not_connected");
     }
-    match descriptor(&harness.adapter_key).family {
+    match family {
         AdapterFamily::CustomAcp if !harness.handshake_verified => Err("acp_handshake_pending"),
         AdapterFamily::CustomAcp if !harness.permission_reviewed => {
             Err("acp_permission_review_pending")
@@ -168,14 +167,14 @@ pub fn effective_capabilities(
     let Some(harness) = state.get::<v1::Harness>(harness_key) else {
         return Vec::new();
     };
-    let adapter = descriptor(&harness.adapter_key);
+    let adapter = describe(&state.providers, &harness.adapter_key);
     let model_known = model_key.is_empty()
         || state
             .tables
             .models
             .values()
             .any(|model| model.harness_key == harness_key && model.model_key == model_key);
-    let gate = harness_effective(harness).and(if model_known {
+    let gate = harness_effective(harness, adapter.family).and(if model_known {
         Ok(())
     } else {
         Err("model_not_discovered")
@@ -188,7 +187,7 @@ pub fn effective_capabilities(
                 Ok(()) => (
                     support,
                     if *key == "low_memory" {
-                        low_memory_reason(adapter.adapter_key).to_owned()
+                        adapter.note(key).to_owned()
                     } else {
                         String::new()
                     },
@@ -665,6 +664,15 @@ pub fn update_role(tx: &mut Tx, request: &v1::UpdateRoleRequest) -> Decision {
 
 #[doc(hidden)]
 pub fn project_capabilities(tx: &mut Tx, harness_key: &str) {
+    if let Some(harness) = tx.get::<v1::Harness>(harness_key)
+        && describe(&tx.state().providers, &harness.adapter_key).family == AdapterFamily::Generic
+    {
+        tracing::warn!(
+            harness_key,
+            adapter_key = %harness.adapter_key,
+            "harness_adapter_unknown: no installed provider describes it, so its capabilities stay unknown"
+        );
+    }
     let models: Vec<String> = std::iter::once(String::new())
         .chain(
             tx.rows::<v1::Model>()
@@ -749,7 +757,8 @@ pub fn install_models(
         .values()
         .filter(|model| model.harness_key == harness_key)
         .count() as u64;
-    if descriptor(&harness.adapter_key).family == AdapterFamily::LocalOpenAiCompatible
+    if describe(&tx.state().providers, &harness.adapter_key).family
+        == AdapterFamily::LocalOpenAiCompatible
         && !models.is_empty()
     {
         harness.handshake_verified = true;
@@ -771,3 +780,6 @@ pub fn provider_error(signal: &ProviderSignal, route_ref: Option<v1::Ref>) -> v1
         reason_code: signal.reason_code.clone(),
     }
 }
+
+#[cfg(test)]
+mod provider_tests;

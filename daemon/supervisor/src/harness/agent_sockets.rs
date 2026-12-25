@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use akort_proto::v1::CapabilitySupport;
 use tokio::sync::watch;
 #[cfg(any(unix, windows))]
 use tokio::task::JoinHandle;
@@ -332,10 +331,6 @@ impl RuntimeAdapter for WithAgentSockets {
 
     fn launch_contract(&self) -> super::pool::LaunchContract {
         self.inner.launch_contract()
-    }
-
-    fn low_memory(&self) -> CapabilitySupport {
-        self.inner.low_memory()
     }
 
     fn reconnectable(&self) -> bool {

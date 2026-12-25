@@ -18,6 +18,7 @@ use akort_daemon::harness::pool::{
     ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
     TurnAttempt, TurnObserver, TurnOutcome, TurnRequest,
 };
+use akort_daemon::harness::providers::account_port;
 #[cfg(target_os = "linux")]
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::mesh::credentials::{CredentialConfig, CredentialError};
@@ -27,11 +28,12 @@ use akort_daemon::mesh::{SecretVault, TokenGrant};
 use akort_daemon::process::ProcfsHost;
 use akort_daemon::routing::accounts::{
     self, AccountError, AccountPool, AccountSource, Binding, MOVE_AGENT_ID, MOVE_REASON, MoveFence,
-    MoveOutcome, NewAccount, PoolDecision, SecretScheme, account_secret_ref, fence_key, home_env,
+    MoveOutcome, NewAccount, PoolDecision, SecretScheme, account_secret_ref, fence_key,
 };
 use akort_daemon::routing::cliproxy::{AuthFile, ProxyReader};
 use akort_daemon::storage::migrate_through;
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_daemon_kernel::provider_catalog::HomeContract;
 use common::TestDir;
 use common::mesh::{FakeBootClock, FakeTokenEndpoint, MemoryVault};
 use rusqlite::{Connection, params};
@@ -311,8 +313,8 @@ async fn local_accounts_register_update_disable_reenable_and_reprioritize() {
             home_path: pool.local_home("claude", "a1")
         }
     );
-    assert_eq!(home_env("claude"), Some("CLAUDE_CONFIG_DIR"));
-    assert_eq!(home_env("codex"), Some("CODEX_HOME"));
+    assert_eq!(home_variable("claude"), "CLAUDE_CONFIG_DIR");
+    assert_eq!(home_variable("codex"), "CODEX_HOME");
     assert_eq!(ids(&accounts::list(&conn, "claude").unwrap()), ["a2", "a1"]);
 
     let same = pool
@@ -2212,12 +2214,22 @@ fn daemon_db(daemon: &AkortDaemon) -> Connection {
     conn
 }
 
+/// The variable that points the provider's CLI at an account home.
+fn home_variable(provider: &str) -> &'static str {
+    let port = account_port();
+    match port.catalog().by_account(provider).expect("installed").home {
+        HomeContract::Env(name) => name,
+        other => panic!("{provider} takes its home as {other:?}"),
+    }
+}
+
 fn open_pool_daemon(env: &Env, provider_vault: &Arc<MemoryVault>) -> Arc<AkortDaemon> {
     let vault: Arc<dyn SecretVault> = provider_vault.clone();
     let at = chrono::DateTime::from_timestamp_millis(NOW + 1_000_000).expect("test clock");
     AkortDaemon::open(
         DaemonConfig::new(&env.state)
             .with_environment("env-pool", "env-pool")
+            .with_account_providers(account_port())
             .with_clock(Arc::new(akort_daemon::clock::ManualClock::new(at)))
             .with_mesh_clock(Arc::new(FakeBootClock::new(NOW)))
             .with_credentials(CredentialConfig {
@@ -2314,6 +2326,7 @@ async fn f249_refresh_account_is_fenced_by_pending_moves_and_non_local_owners() 
     let daemon = AkortDaemon::open(
         DaemonConfig::new(&env.state)
             .with_environment("env-f249", "env-f249")
+            .with_account_providers(account_port())
             .with_clock(common::clock())
             .with_mesh_clock(Arc::new(FakeBootClock::new(NOW)))
             .with_credentials(CredentialConfig {
@@ -2453,6 +2466,7 @@ async fn f249_refresh_account_is_fenced_by_pending_moves_and_non_local_owners() 
     let daemon = AkortDaemon::open(
         DaemonConfig::new(&env.state)
             .with_environment("env-f249p", "env-f249p")
+            .with_account_providers(account_port())
             .with_clock(common::clock())
             .with_mesh_clock(Arc::new(FakeBootClock::new(NOW)))
             .with_credentials(CredentialConfig {
@@ -3517,10 +3531,7 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
         .prepare_failover_launch(&conn, agent, "claude", "anthropic", decision)
         .expect("failover launch prepared");
     assert_eq!(failover.session_key.account_key, "a2");
-    assert_eq!(
-        failover.home_env,
-        Some(("CLAUDE_CONFIG_DIR", a2_home.to_string_lossy().into_owned()))
-    );
+    assert_eq!(failover.home.as_deref(), Some(a2_home.as_path()));
     assert_ne!(
         failover.session_binding.session_bind_token,
         launch1.session_bind_token
@@ -3530,8 +3541,10 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
         "FAKE_CLAUDE_LOG".to_owned(),
         log_path.to_string_lossy().into_owned(),
     );
-    let (home_var, home_value) = failover.home_env.clone().expect("isolated home env");
-    env2.insert(home_var.to_owned(), home_value);
+    env2.insert(
+        home_variable("claude").to_owned(),
+        a2_home.to_string_lossy().into_owned(),
+    );
     let spec2 = LaunchSpec {
         cwd: worktree.clone(),
         model: Some("claude-haiku-5-5".into()),

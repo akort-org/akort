@@ -12,10 +12,12 @@ pub mod forge_outbox;
 #[doc(hidden)]
 pub mod harness;
 pub(crate) mod import;
+pub(crate) mod local_logins;
 pub(crate) mod mission;
 pub(crate) mod outbox_worker;
 #[doc(hidden)]
 pub mod projects;
+pub(crate) mod provider_wire;
 #[doc(hidden)]
 pub mod reconcile_wait;
 #[doc(hidden)]

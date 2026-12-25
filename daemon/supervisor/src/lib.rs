@@ -1,8 +1,6 @@
 //! Agent session supervision, hibernation, background workers and the provider adapter registry.
 
 #[doc(hidden)]
-pub mod adapter_registry;
-#[doc(hidden)]
 pub mod cliproxy_refresh;
 #[doc(hidden)]
 pub mod docs_watch;
@@ -17,6 +15,8 @@ pub mod plan_engine;
 pub mod pr_poller;
 #[doc(hidden)]
 pub mod process_effects;
+#[doc(hidden)]
+pub mod provider_wiring;
 #[doc(hidden)]
 pub mod rotation_sink;
 pub mod routing;

@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use akort_daemon_containment::process::ProcfsHost;
 use akort_daemon_kernel::login_files::{CandidateFolder, LoginFiles};
-use akort_providers::descriptor::{descriptor, low_memory_reason};
 use akort_providers::pool::{PoolError, ReattachRefused, SessionBinding, TerminateOutcome};
 use akort_providers::registry::ProviderRegistry;
 use akort_providers::shim::McpBridge;
@@ -49,16 +48,22 @@ fn files(named: &[(&'static str, &str)]) -> LoginFiles {
 }
 
 #[test]
-fn meta_matches_the_descriptor_table() {
-    let row = descriptor(META.harness_key);
-    assert_eq!(row.adapter_key, META.harness_key);
-    assert_eq!(row.label, META.label);
-    assert_eq!(row.family, META.family);
-    assert_eq!(row.capabilities, META.turn_support);
+fn meta_keeps_its_published_values() {
+    assert_eq!(
+        (META.harness_key, META.account_key),
+        ("antigravity", "antigravity")
+    );
+    assert_eq!(META.label, "Antigravity");
+    assert_eq!(META.family, AdapterFamily::NativeCli);
+    assert_eq!(META.turn_support, [S, S, S, S, P, S, S, P, S]);
     assert_eq!(
         META.turn_notes,
-        [("low_memory", low_memory_reason(META.harness_key))]
+        [(
+            "low_memory",
+            "Single shared ACP server per account multiplexes concurrent sessions."
+        )]
     );
+    assert!(META.seals_agent_bearer);
 }
 
 #[test]

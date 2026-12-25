@@ -125,7 +125,6 @@ mod tests {
     use akort_daemon_containment::process::ProcfsHost;
     use akort_daemon_kernel::Io;
     use akort_daemon_kernel::usage::{CommandSample, UsageSample};
-    use akort_providers::descriptor::{descriptor, low_memory_reason};
     use akort_providers::pool::TurnObserver;
     use akort_providers::shim::McpBridge;
 
@@ -173,16 +172,22 @@ mod tests {
     }
 
     #[test]
-    fn meta_matches_the_descriptor_table() {
-        let row = descriptor(META.harness_key);
-        assert_eq!(row.adapter_key, META.harness_key);
-        assert_eq!(row.label, META.label);
-        assert_eq!(row.family, META.family);
-        assert_eq!(row.capabilities, META.turn_support);
+    fn meta_keeps_its_published_values() {
+        assert_eq!(
+            (META.harness_key, META.account_key),
+            ("opencode", "opencode")
+        );
+        assert_eq!(META.label, "OpenCode");
+        assert_eq!(META.family, AdapterFamily::NativeCli);
+        assert_eq!(META.turn_support, [S, S, P, S, S, P, P, P, S]);
         assert_eq!(
             META.turn_notes,
-            [("low_memory", low_memory_reason(META.harness_key))]
+            [(
+                "low_memory",
+                "Single shared opencode serve daemon serves unlimited concurrent sessions."
+            )]
         );
+        assert!(META.seals_agent_bearer);
     }
 
     #[test]

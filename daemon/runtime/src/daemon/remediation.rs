@@ -2,6 +2,8 @@ use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::{Rejection, invalid, issue, not_found};
+use crate::routing::accounts::login_process::offers_login;
+use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Accepted, Decision, Tx};
 
 const MAX_ID_BYTES: usize = 256;
@@ -210,6 +212,16 @@ pub(super) fn register_push_token(
     Ok(Accepted::completed(1, result))
 }
 
+fn admit_unnamed_login(tx: &Tx, provider: &str) -> Result<(), Rejection> {
+    let state_dir = crate::scheduler::tx_state_dir(tx)
+        .map(cache_dir_key)
+        .ok_or_else(invalid)?;
+    if !offers_login(&state_dir, &tx.state().providers, provider) {
+        return Err(issue(v1::IssueCode::Unsupported));
+    }
+    Ok(())
+}
+
 pub(super) fn launch_local_account_login(
     tx: &mut Tx,
     request: &v1::LaunchLocalAccountLoginRequest,
@@ -228,8 +240,9 @@ pub(super) fn launch_local_account_login(
             || akort_proto::ACCOUNT_PROVIDERS.contains(&request.provider_key.as_str()),
     )?;
     require(callback.is_empty() || is_valid_callback_uri(callback))?;
+    let mut provider = request.provider_key.clone();
     if !request.source_id.is_empty() {
-        let (provider, source_kind): (String, String) = tx
+        let (source_provider, source_kind): (String, String) = tx
             .sql()
             .query_row(
                 "SELECT provider, source_kind FROM account_sources WHERE account_id = ?1",
@@ -241,12 +254,16 @@ pub(super) fn launch_local_account_login(
             .ok_or_else(not_found)?;
         require(
             source_kind == "local"
-                && (request.provider_key.is_empty() || provider == request.provider_key),
+                && (request.provider_key.is_empty() || source_provider == request.provider_key),
         )?;
+        provider = source_provider;
     }
-    if let Some(name) = request.account_name.as_deref() {
-        require(request.source_id.is_empty())?;
-        crate::routing::accounts::admit_named_login(tx, &request.provider_key, name)?;
+    match request.account_name.as_deref() {
+        Some(name) => {
+            require(request.source_id.is_empty())?;
+            crate::routing::accounts::admit_named_login(tx, &provider, name)?;
+        }
+        None => admit_unnamed_login(tx, &provider)?,
     }
     let session_id = tx.next_id("local-login");
     Ok(Accepted::intent(
@@ -254,3 +271,6 @@ pub(super) fn launch_local_account_login(
         Some(tx.make_ref(crate::routing::accounts::LOGIN_SESSION_KIND, &session_id, 1)),
     ))
 }
+
+#[cfg(all(test, unix))]
+mod tests;

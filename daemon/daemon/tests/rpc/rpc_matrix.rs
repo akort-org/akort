@@ -28,6 +28,7 @@ use akort_client::{GrpcAuth, GrpcTransport};
 use akort_daemon::fixture::ids;
 use akort_daemon::mcp::{McpTokenAuthority, MintTokenSpec};
 use akort_daemon::plan_engine::verify::{MANIFEST_MEDIA_TYPE, VerifyConfig};
+use akort_daemon::routing::accounts::{self, LocalLoginCommand, LocalLoginConfig};
 use akort_daemon::{AkortDaemon, DaemonConfig};
 use common::*;
 use sha2::{Digest, Sha256};
@@ -989,6 +990,7 @@ async fn fetch_artifact_streams_from_the_configured_manifest_root_to_mission_age
         .expect("write manifest");
     let mut config = DaemonConfig::new(dir.path())
         .with_clock(clock())
+        .with_account_providers(akort_daemon::harness::providers::account_port())
         .with_atlas_seed();
     config.verify = VerifyConfig {
         manifest_root: Some(manifest_root.path().to_path_buf()),
@@ -1177,6 +1179,91 @@ async fn design_gate_reads_follow_mission_scope() {
         Code::InvalidArgument,
         "missing entity_id",
     );
+    live.shutdown().await;
+}
+
+/// Counts every open, read or listing of `folder` and its files since the last call.
+#[cfg(target_os = "linux")]
+struct ReadWatch(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl ReadWatch {
+    fn on(folder: &std::path::Path) -> Self {
+        use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
+
+        let watch = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).expect("inotify");
+        add_watch(&watch, folder, WatchFlags::OPEN | WatchFlags::ACCESS).expect("watch");
+        Self(watch)
+    }
+
+    fn reads(&self) -> usize {
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut events = rustix::fs::inotify::Reader::new(&self.0, &mut buffer);
+        let mut seen = 0;
+        loop {
+            match events.next() {
+                Ok(_) => seen += 1,
+                Err(rustix::io::Errno::AGAIN) => return seen,
+                Err(error) => panic!("inotify: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_login_scan_reads_no_file_for_a_device_or_an_agent() {
+    let (dir, user) = (
+        TestDir::new("rpc-matrix-scan"),
+        TestDir::new("rpc-matrix-scan-home"),
+    );
+    let planted = user.path().join(".claude");
+    std::fs::create_dir(&planted).expect("planted folder");
+    std::fs::write(
+        planted.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-planted"}}"#,
+    )
+    .expect("planted login");
+    let config = DaemonConfig::new(dir.path())
+        .with_clock(clock())
+        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_user_home(Some(user.path().to_path_buf()))
+        .with_atlas_seed();
+    let live = Live::start(AkortDaemon::open(config).expect("open daemon")).await;
+    let agent = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let scan = || v1::ListAccountSourcesRequest {
+        window: win(),
+        scan_local_logins: true,
+    };
+
+    live.plan(&agent.caller)
+        .get_design_gate(gate_target(
+            Some(ids::NODE_MAP_VIEW),
+            Some(ids::NODE_MAP_VIEW),
+        ))
+        .await
+        .expect("the agent's token is valid");
+    let watch = ReadWatch::on(&planted);
+    for (who, caller) in [("device", Caller::phone()), ("agent", agent.caller.clone())] {
+        assert_code(
+            live.routing(&caller).list_account_sources(scan()).await,
+            Code::PermissionDenied,
+            &format!("{who} login scan"),
+        );
+        assert_eq!(watch.reads(), 0, "{who}: refused before any read");
+    }
+
+    let listed = live
+        .routing(&live.owner())
+        .list_account_sources(scan())
+        .await
+        .expect("owner scans")
+        .into_inner();
+    let logins = listed.local_logins.expect("the scan ran").logins;
+    assert_eq!(logins.len(), 1, "{logins:?}");
+    assert_eq!(logins[0].provider_key, "claude");
+    assert!(logins[0].source_path.ends_with("/.claude"), "{logins:?}");
+    assert!(watch.reads() > 0, "the watch sees the scan of the owner");
     live.shutdown().await;
 }
 
@@ -2147,7 +2234,22 @@ async fn register_push_token_upserts_redacts_and_unregisters() {
 #[tokio::test]
 async fn launch_local_account_login_is_owner_only_and_requires_a_local_source() {
     let dir = TestDir::new("rpc-matrix-local-login");
+    let tools = TestDir::new("rpc-matrix-local-login-tools");
     let live = Live::start(open_seeded(&dir, clock())).await;
+    let binary = tools.path().join("fake-login-cli");
+    write_program(&binary, "#!/bin/sh\nexit 0\n");
+    let command = LocalLoginCommand {
+        binary,
+        args: Vec::new(),
+    };
+    let commands = ["claude", "codex"].map(|provider| (provider.to_owned(), command.clone()));
+    accounts::set_local_login_config(
+        live.daemon.state_dir(),
+        LocalLoginConfig {
+            commands: BTreeMap::from(commands),
+            timeout: CALL_DEADLINE,
+        },
+    );
     host_sql(
         &live.daemon,
         "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
@@ -2281,6 +2383,7 @@ async fn launch_local_account_login_is_owner_only_and_requires_a_local_source() 
             &format!("{who} LaunchLocalAccountLogin"),
         );
     }
+    accounts::clear_local_login_config(live.daemon.state_dir());
     live.shutdown().await;
 }
 

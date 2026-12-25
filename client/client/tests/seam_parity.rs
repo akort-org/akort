@@ -85,6 +85,7 @@ impl Live {
         let clock = Arc::new(ManualClock::new(epoch_time()));
         // The loopback client authenticates as the same device its store stamps on every command.
         let mut config = DaemonConfig::new(&dir)
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_clock(clock.clone())
             .with_atlas_seed()
             .with_trusted_local_device(Some(common::DEVICE.to_owned()))
@@ -7404,11 +7405,12 @@ struct AccountSourcesObs {
 }
 
 async fn account_sources_scenario(b: Backend) -> AccountSourcesObs {
+    let accounts = b.state_dir().join("accounts").join("codex");
     let mut added = Vec::new();
     for source in [
         custom_source("src-a", "local_v1", "up-a", true),
         custom_source("src-b", "local_v1", "up-b", true),
-        custom_source("src-c", "codex", "up-c", true),
+        local_source("src-c", &accounts.join("src-c")),
     ] {
         added.push(add_source(&b, source).await);
     }
@@ -7521,7 +7523,6 @@ async fn account_sources_scenario(b: Backend) -> AccountSourcesObs {
             source_id: "src-nope".into(),
         })
         .await);
-    let accounts = b.state_dir().join("accounts").join("codex");
     let local_added = add_source(&b, local_source("src-local", &accounts.join("src-local"))).await;
     let local_foreign_home =
         add_source(&b, local_source("src-local-b", &accounts.join("src-local"))).await;

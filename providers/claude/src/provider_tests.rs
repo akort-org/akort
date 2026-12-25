@@ -1,15 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use akort_daemon_containment::containment::ContainmentPolicy;
 use akort_daemon_containment::process::ProcfsHost;
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::usage::{CommandSample, UsageSample};
-use akort_daemon_routing::routing::accounts::{LocalLoginConfig, home_env};
-use akort_daemon_routing::routing::local_import::{
-    MAX_CREDENTIAL_FILE_BYTES, provider_credential_allowlist, validate_provider_auth_json,
-};
-use akort_proto::upstream_identity::claude_account_files;
-use akort_providers::descriptor::{descriptor, low_memory_reason};
 use akort_providers::pool::TurnObserver;
 use akort_providers::registry::ProviderRegistry;
 use akort_providers::shim::McpBridge;
@@ -62,16 +57,19 @@ fn files(login: &[u8]) -> LoginFiles {
 }
 
 #[test]
-fn meta_matches_the_descriptor_table() {
-    let row = descriptor(META.harness_key);
-    assert_eq!(row.adapter_key, META.harness_key);
-    assert_eq!(row.label, META.label);
-    assert_eq!(row.family, META.family);
-    assert_eq!(row.capabilities, META.turn_support);
+fn meta_keeps_its_published_values() {
+    assert_eq!((META.harness_key, META.account_key), ("claude", "claude"));
+    assert_eq!(META.label, "Claude");
+    assert_eq!(META.family, AdapterFamily::NativeCli);
+    assert_eq!(META.turn_support, [S, S, S, S, S, S, S, S, U]);
     assert_eq!(
         META.turn_notes,
-        [("low_memory", low_memory_reason(META.harness_key))]
+        [(
+            "low_memory",
+            "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process."
+        )]
     );
+    assert!(META.seals_agent_bearer);
 }
 
 #[test]
@@ -84,50 +82,64 @@ fn the_registry_derives_the_account_hooks() {
     assert!(entry.capabilities.browser_login());
     assert!(entry.capabilities.isolated_home());
     assert!(!entry.capabilities.endpoint());
-    assert_eq!(
-        entry.home,
-        HomeContract::Env(home_env(META.account_key).unwrap())
-    );
+    assert_eq!(entry.home, HomeContract::Env("CLAUDE_CONFIG_DIR"));
     let provider = registry.by_harness("claude").unwrap();
     assert!(provider.lifecycle().is_none());
 }
 
 #[test]
-fn the_layout_is_the_old_allowlist() {
+fn the_layout_is_one_private_login_file() {
     let names: Vec<_> = LAYOUT.files.iter().map(|file| file.name).collect();
-    assert_eq!(
-        provider_credential_allowlist(META.account_key),
-        Some(&names[..])
-    );
-    assert_eq!(LAYOUT.files[0].max_bytes, MAX_CREDENTIAL_FILE_BYTES);
+    assert_eq!(names, [".credentials.json"]);
+    assert_eq!(LAYOUT.files[0].max_bytes, 1024 * 1024);
     assert_eq!(LAYOUT.folder, None);
 }
 
 #[test]
-fn the_login_check_equals_the_old_one() {
-    let mut verdicts = [0; 2];
-    for login in identity::tests::LOGINS {
-        let verdict = LoginAccount.check(&files(login));
-        assert_eq!(
-            verdict,
-            validate_provider_auth_json(META.account_key, login),
-            "{}",
-            String::from_utf8_lossy(login)
-        );
-        verdicts[usize::from(verdict.is_ok())] += 1;
+fn the_login_check_keeps_its_verdicts() {
+    let mut verdicts = BTreeMap::<_, Vec<usize>>::new();
+    for (index, login) in identity::tests::LOGINS.iter().enumerate() {
+        let verdict = LoginAccount
+            .check(&files(login))
+            .err()
+            .unwrap_or("accepted");
+        verdicts.entry(verdict).or_default().push(index);
     }
-    assert!(verdicts.iter().all(|&count| count > 3), "{verdicts:?}");
+    let expected = [
+        (
+            "accepted",
+            vec![
+                0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 20, 21,
+            ],
+        ),
+        (
+            "claude credentials lack a non-empty OAuth token or API key",
+            vec![4, 16, 17, 19, 22, 24, 27],
+        ),
+        ("credential file contains trailing data", vec![23]),
+        (
+            "credential file must be a valid JSON object",
+            vec![25, 26, 28, 29, 30, 31, 32, 33],
+        ),
+    ];
+    assert_eq!(verdicts, expected.into());
     let empty = LoginFiles::new(Vec::new());
     assert_eq!(LoginAccount.check(&empty), Err(SHAPE.missing));
     assert_eq!(LoginAccount.identify(&empty, None), Ok(Vec::new()));
 }
 
 #[test]
-fn the_side_files_are_the_old_account_files() {
-    for folder in [
-        "/home/me/.claude",
-        "/home/me/.claude-work",
-        "/srv/.claude/work",
+fn the_account_file_is_inside_the_folder_and_beside_a_default_one() {
+    for (folder, expected) in [
+        (
+            "/home/me/.claude",
+            &["/home/me/.claude/.claude.json", "/home/me/.claude.json"][..],
+        ),
+        (
+            "/home/me/.claude-work",
+            &["/home/me/.claude-work/.claude.json"],
+        ),
+        ("/srv/.claude/work", &["/srv/.claude/work/.claude.json"]),
     ] {
         let folder = Path::new(folder);
         let side = LoginAccount.side_files().iter();
@@ -139,7 +151,7 @@ fn the_side_files_are_the_old_account_files() {
                 }
             })
             .collect();
-        assert_eq!(paths, claude_account_files(folder));
+        assert!(paths.iter().eq(expected.iter().map(Path::new)), "{paths:?}");
     }
 }
 
@@ -203,12 +215,9 @@ fn the_sign_in_keeps_the_old_command_and_honours_the_adapter_binary() {
     let login = provider.browser_login().unwrap();
     assert!(login.available().is_ok());
     let command = login.command(&own).unwrap();
-    let old = &LocalLoginConfig::cli_defaults().commands[META.account_key];
-    assert_eq!((command.binary, command.args), (own, old.args.clone()));
-    assert_eq!(
-        META.terminal_command.map(PathBuf::from).as_ref(),
-        Some(&old.binary)
-    );
+    assert_eq!(command.binary, own);
+    assert_eq!(command.args, ["auth", "login"]);
+    assert_eq!(META.terminal_command, Some("claude"));
 }
 
 #[test]

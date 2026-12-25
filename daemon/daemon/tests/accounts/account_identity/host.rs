@@ -7,18 +7,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon::harness::providers::{AccountProviders, account_port};
 use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
 };
 use akort_daemon::v1::client_frame::Frame as Out;
 use akort_daemon::v1::event_stream_service_client::EventStreamServiceClient;
 use akort_daemon::v1::server_frame::Frame as In;
-use akort_daemon::{AkortDaemon, v1};
-use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, named_account};
+use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+use akort_proto::account_name::named_account;
 use base64::Engine as _;
 use tokio_stream::StreamExt;
 
-use crate::common::{self, TestDir, assert_accepted, clock, local, meta, open_plain, owner};
+use crate::browser_sign_in_providers;
+use crate::common::{self, TestDir, assert_accepted, clock, local, meta, owner};
 
 pub const LIMIT: Duration = Duration::from_secs(10);
 
@@ -36,23 +38,42 @@ impl Via {
 #[derive(Clone)]
 pub struct Login {
     pub provider: &'static str,
-    credentials: Option<String>,
+    /// The folder of the files in an account home; `None` is the home itself.
+    folder: Option<&'static str>,
+    files: Vec<(&'static str, String)>,
     account_file: Option<String>,
 }
 
 impl Login {
     fn new(provider: &'static str, credentials: String) -> Self {
+        let name = match provider {
+            "claude" => ".credentials.json",
+            _ => "auth.json",
+        };
         Self {
-            provider,
-            credentials: Some(credentials),
-            account_file: None,
+            files: vec![(name, credentials)],
+            ..Self::nothing(provider)
+        }
+    }
+
+    /// A login of several files in a folder of their own.
+    pub fn in_folder(
+        provider: &'static str,
+        folder: &'static str,
+        files: Vec<(&'static str, String)>,
+    ) -> Self {
+        Self {
+            folder: Some(folder),
+            files,
+            ..Self::nothing(provider)
         }
     }
 
     pub fn nothing(provider: &'static str) -> Self {
         Self {
             provider,
-            credentials: None,
+            folder: None,
+            files: Vec::new(),
             account_file: None,
         }
     }
@@ -113,18 +134,20 @@ impl Login {
         }
     }
 
-    fn file_name(&self) -> &'static str {
-        match self.provider {
-            "claude" => ".credentials.json",
-            _ => "auth.json",
-        }
+    /// Where the files lie when `home` is an account home.
+    pub fn folder_in(&self, home: &Path) -> PathBuf {
+        self.folder
+            .map_or_else(|| home.to_path_buf(), |folder| home.join(folder))
     }
 
     pub fn write_into(&self, home: &Path) {
-        std::fs::create_dir_all(home).unwrap();
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if let Some(credentials) = &self.credentials {
-            std::fs::write(home.join(self.file_name()), credentials).unwrap();
+        let folder = self.folder_in(home);
+        std::fs::create_dir_all(&folder).unwrap();
+        for dir in [home, &folder] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (name, body) in &self.files {
+            std::fs::write(folder.join(name), body).unwrap();
         }
         if let Some(account) = &self.account_file {
             std::fs::write(home.join(".claude.json"), account).unwrap();
@@ -142,6 +165,7 @@ pub struct Host {
     _outbound: tokio::sync::mpsc::Sender<v1::ClientFrame>,
     last: Option<v1::LaunchLocalAccountLoginRequest>,
     link_account_files: bool,
+    signs_in: Vec<&'static str>,
     tools: TestDir,
     state: PathBuf,
     _dir: TestDir,
@@ -149,8 +173,21 @@ pub struct Host {
 
 impl Host {
     pub async fn new(name: &str) -> Self {
+        Self::with_providers(name, account_port(), browser_sign_in_providers()).await
+    }
+
+    /// The fake sign-in CLI stands in for each provider of `signs_in`.
+    pub async fn with_providers(
+        name: &str,
+        providers: Arc<dyn AccountProviders>,
+        signs_in: Vec<&'static str>,
+    ) -> Self {
         let (dir, tools) = (TestDir::new(name), TestDir::new("identity-tools"));
-        let daemon = open_plain(&dir, "env-local", clock());
+        let config = DaemonConfig::new(dir.path())
+            .with_environment("env-local", "env-local")
+            .with_account_providers(providers)
+            .with_clock(clock());
+        let daemon = AkortDaemon::open(config).expect("open daemon");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = daemon.clone();
@@ -188,6 +225,7 @@ impl Host {
             _outbound: outbound,
             last: None,
             link_account_files: false,
+            signs_in,
             tools,
             _dir: dir,
         };
@@ -244,16 +282,28 @@ impl Host {
                 std::os::unix::fs::symlink(&real, &beside).unwrap();
             }
         }
+        self.import_from(name, login.provider, &login.folder_in(&home), identity)
+            .await
+    }
+
+    /// Imports the login in `folder` as it stands.
+    pub async fn import_from(
+        &self,
+        name: &str,
+        provider: &str,
+        folder: &Path,
+        identity: &str,
+    ) -> v1::Receipt {
         let request = v1::AddAccountSourceRequest {
             meta: meta(local(), 0),
             source: Some(v1::AccountSource {
                 r#ref: Some(v1::Ref {
                     kind: "account_sources".into(),
-                    id: source_id(login.provider, name),
+                    id: source_id(provider, name),
                     ..Default::default()
                 }),
                 kind: Some(v1::AccountSourceKind::Local as i32),
-                harness_key: login.provider.into(),
+                harness_key: provider.into(),
                 label: name.into(),
                 enabled: true,
                 upstream_identity: identity.into(),
@@ -261,7 +311,7 @@ impl Host {
                 generation: 1,
                 ..Default::default()
             }),
-            import_source_path: Some(home.to_str().unwrap().to_owned()),
+            import_source_path: Some(folder.to_str().unwrap().to_owned()),
         };
         self.daemon.submit(&owner(), request).await.expect("import")
     }
@@ -292,11 +342,12 @@ impl Host {
             binary,
             args: Vec::new(),
         };
-        let commands = CLI_LOGIN_PROVIDERS.map(|provider| (provider.to_owned(), command.clone()));
+        let commands = self.signs_in.iter();
+        let commands = commands.map(|provider| ((*provider).to_owned(), command.clone()));
         accounts::set_local_login_config(
             self.daemon.state_dir(),
             LocalLoginConfig {
-                commands: BTreeMap::from(commands),
+                commands: commands.collect(),
                 timeout,
             },
         );
@@ -363,6 +414,10 @@ impl Host {
     }
 
     pub async fn identity_of(&self, provider: &str, name: &str) -> String {
+        self.listed(provider, name).await.upstream_identity
+    }
+
+    pub async fn listed(&self, provider: &str, name: &str) -> v1::AccountSource {
         let id = source_id(provider, name);
         let listed = self
             .daemon
@@ -379,7 +434,7 @@ impl Host {
             .rows
             .into_iter()
             .find(|row| row.r#ref.as_ref().is_some_and(|r| r.id == id));
-        row.expect("the account is listed").upstream_identity
+        row.expect("the account is listed")
     }
 
     /// Every file under every account home, with its bytes.

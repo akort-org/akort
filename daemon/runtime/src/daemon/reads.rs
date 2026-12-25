@@ -1,8 +1,13 @@
+use std::path::Path;
+use std::sync::Arc;
+
 use akort_proto::v1;
 use tonic::Status;
 
 use super::{Actor, AkortDaemon};
 use crate::authz::{self, ReadScope};
+use crate::bound::local_logins::scan_local_logins;
+use crate::bound::provider_wire::provider_descriptors;
 use crate::error::DaemonError;
 use crate::state::DaemonState;
 
@@ -175,13 +180,54 @@ impl AkortDaemon {
         request: v1::ListAccountSourcesRequest,
     ) -> Result<v1::ListAccountSourcesResponse, Status> {
         let state_dir = self.state_dir().to_path_buf();
-        self.read_sql_authorized(actor, authz::ReadScope::OwnerOnly, move |sql| {
-            Ok(v1::ListAccountSourcesResponse {
-                accounts_root: crate::routing::accounts::accounts_root(&state_dir),
-                ..crate::routing::accounts::list_account_sources(sql, &request)?
+        let page = request.window.as_ref().and_then(|w| w.page.as_ref());
+        let first_page = page.is_none_or(|page| page.page_token.is_empty());
+        let scan = request.scan_local_logins;
+        let mut listed = self
+            .read_sql_authorized(actor, authz::ReadScope::OwnerOnly, move |sql| {
+                Ok(v1::ListAccountSourcesResponse {
+                    accounts_root: crate::routing::accounts::accounts_root(&state_dir),
+                    ..crate::routing::accounts::list_account_sources(sql, &request)?
+                })
             })
+            .await?;
+        if first_page {
+            (listed.providers, listed.local_logins) = self.read_providers(scan).await?;
+        } else if scan {
+            tracing::warn!(
+                code = "local_login_scan_skipped",
+                "a login scan is honoured on the first page only"
+            );
+        }
+        Ok(listed)
+    }
+
+    /// Unauthorized, and it reads the user's files: only for an owner who already passed.
+    async fn read_providers(
+        &self,
+        scan: bool,
+    ) -> Result<(Vec<v1::ProviderDescriptor>, Option<v1::LocalLoginScan>), Status> {
+        let port = Arc::clone(self.account_providers());
+        let user_home = self.user_home().map(Path::to_path_buf);
+        let state_dir = self.state_dir().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let logins = scan
+                .then(|| scan_local_logins(&*port, user_home.as_deref(), &state_dir))
+                .transpose()?;
+            Ok((provider_descriptors(&*port), logins))
         })
         .await
+        .map_err(|error| {
+            tracing::warn!(
+                code = "provider_listing_failed",
+                panicked = error.is_panic()
+            );
+            Status::internal("reading this host's providers did not finish")
+        })?
+        .map_err(|error: std::io::Error| {
+            tracing::warn!(code = "local_login_scan_failed", %error);
+            Status::internal("this host's logins could not be searched")
+        })
     }
 
     pub async fn read_tab_bindings(

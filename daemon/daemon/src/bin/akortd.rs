@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use akort_daemon::containment::ContainmentPolicy;
 use akort_daemon::containment::egress::EgressPolicy;
-use akort_daemon::harness::adapters::LocalOpenAiV1;
 use akort_daemon::harness::adapters::claude::McpBridge;
-use akort_daemon::harness::adapters::local_v1::EndpointSource;
 use akort_daemon::harness::outage::models_uri;
-use akort_daemon::harness::pool::{AdapterConfigs, RuntimeAdapter};
+use akort_daemon::harness::pool::{RuntimeAdapter, RuntimeTable};
+use akort_daemon::harness::providers::{
+    AccountPort, EndpointSource, ProviderRegistry, ProviderSettings, RuntimeWiring, production,
+};
 use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
 use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
 use akort_daemon::state::{AccountEndpoint, SecretRef};
@@ -77,6 +78,10 @@ struct Args {
     mcp_bridge: Option<McpBridge>,
     shim_binary: Option<PathBuf>,
     adapter_bins: Vec<(String, PathBuf)>,
+    /// The daemon's own `PATH`, where a provider's CLI is looked up.
+    search_path: Option<OsString>,
+    /// Where the login scan looks; `main` fills it in.
+    user_home: Option<PathBuf>,
     route_endpoints: BTreeMap<String, AccountEndpoint>,
     forge_tokens: BTreeMap<String, SecretRef>,
     cgroup_delegated: Option<PathBuf>,
@@ -718,9 +723,9 @@ async fn boot_then_mode2<T>(
 /// Leaves adapters unwrapped: per-agent sockets need Unix sockets or Windows named pipes, and wrapping would fail every prepare (including `local-v1`).
 #[cfg(not(any(unix, windows)))]
 fn wrap_adapters_with_agent_sockets(
-    adapters: akort_daemon::harness::pool::AdapterRegistry,
+    adapters: RuntimeTable,
     agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
-) -> akort_daemon::harness::pool::AdapterRegistry {
+) -> RuntimeTable {
     let _ = agent_sockets;
     adapters
 }
@@ -728,20 +733,15 @@ fn wrap_adapters_with_agent_sockets(
 /// Wraps every registered adapter so its `prepare` ensures the agent's `mcp.sock` and egress proxy before any spawn or resume.
 #[cfg(any(unix, windows))]
 fn wrap_adapters_with_agent_sockets(
-    adapters: akort_daemon::harness::pool::AdapterRegistry,
+    adapters: RuntimeTable,
     agent_sockets: &Arc<akort_daemon::harness::agent_sockets::AgentSockets>,
-) -> akort_daemon::harness::pool::AdapterRegistry {
-    let keys: Vec<&'static str> = adapters.adapter_keys().collect();
-    keys.into_iter()
-        .fold(adapters, |adapters, key| match adapters.get(key) {
-            Some(adapter) => adapters.with(Arc::new(
-                akort_daemon::harness::agent_sockets::WithAgentSockets::new(
-                    adapter,
-                    agent_sockets.clone(),
-                ),
-            )),
-            None => adapters,
-        })
+) -> RuntimeTable {
+    adapters.map(|adapter| {
+        Arc::new(akort_daemon::harness::agent_sockets::WithAgentSockets::new(
+            adapter,
+            agent_sockets.clone(),
+        ))
+    })
 }
 
 /// Drains every task/resource started before boot, mirroring the normal shutdown path.
@@ -1131,52 +1131,25 @@ fn windows_component_refusal(component: &str) -> Option<&'static str> {
     device.then_some("names a reserved DOS device")
 }
 
-/// Production adapter configs rooted at the daemon's absolute state dir; adapters missing required config refuse launches.
-fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
-    let state_dir = &args.state_dir;
-    let mut configs = AdapterConfigs::default();
-    let containment = ContainmentPolicy::new()
-        .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
-    let bridge_path = args.mcp_bridge.as_ref().and_then(|bridge| {
-        let path = PathBuf::from(&bridge.command);
-        (path.components().count() > 1)
-            .then(|| std::path::absolute(path).ok())
-            .flatten()
-    });
-    configs.claude.state_dir = Some(state_dir.clone());
-    configs.claude.mcp_bridge = args.mcp_bridge.clone();
-    configs.claude.containment = containment.clone();
-    configs.claude.egress_proxy = true;
-    configs.claude.bridge_path = bridge_path.clone();
-    configs.claude.shim_binary = args.shim_binary.clone();
-    configs.acp.state_dir = Some(state_dir.clone());
-    configs.acp.mcp_bridge = args.mcp_bridge.clone();
-    configs.codex.state_dir = state_dir.join("codex");
-    configs.codex.daemon_state_dir = Some(state_dir.clone());
-    configs.codex.mcp_bridge = args.mcp_bridge.clone();
-    configs.codex.containment = containment.clone();
-    configs.codex.egress_proxy = true;
-    configs.codex.bridge_path = bridge_path.clone();
-    configs.codex.shim_binary = args.shim_binary.clone();
-    configs.opencode.state_dir = state_dir.join("opencode");
-    configs.opencode.daemon_state_dir = Some(state_dir.clone());
-    configs.opencode.mcp_bridge = args.mcp_bridge.clone();
-    configs.opencode.containment = containment;
-    configs.opencode.egress_proxy = true;
-    configs.opencode.bridge_path = bridge_path;
-    configs.opencode.shim_binary = args.shim_binary.clone();
-    configs.local_v1.state_dir = Some(state_dir.clone());
-    for (adapter, binary) in &args.adapter_bins {
-        let slot = match adapter.as_str() {
-            "claude" => &mut configs.claude.binary,
-            "codex" => &mut configs.codex.binary,
-            "opencode" => &mut configs.opencode.binary,
-            "antigravity" => &mut configs.acp.binary,
-            other => return Err(format!("--adapter-bin: no adapter {other:?} runs a binary")),
-        };
-        *slot = binary.clone();
+/// What the providers are built from; one missing its required settings refuses launches and says why.
+fn provider_settings(args: &Args) -> ProviderSettings {
+    ProviderSettings {
+        state_dir: Some(args.state_dir.clone()),
+        mcp_bridge: args.mcp_bridge.clone(),
+        bridge_path: args.mcp_bridge.as_ref().and_then(|bridge| {
+            let path = PathBuf::from(&bridge.command);
+            (path.components().count() > 1)
+                .then(|| std::path::absolute(path).ok())
+                .flatten()
+        }),
+        shim_binary: args.shim_binary.clone(),
+        containment: ContainmentPolicy::new()
+            .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers),
+        egress_proxy: true,
+        binaries: args.adapter_bins.iter().cloned().collect(),
+        user_home: args.user_home.clone(),
+        search_path: args.search_path.clone(),
     }
-    Ok(configs)
 }
 
 fn workspace_entry(raw: &str, source: &str) -> Result<(String, PathBuf), String> {
@@ -1438,6 +1411,8 @@ fn parse(
         mcp_bridge,
         shim_binary,
         adapter_bins,
+        search_path: env("PATH"),
+        user_home: None,
         route_endpoints,
         forge_tokens,
         cgroup_delegated,
@@ -1498,7 +1473,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (args, adapter_configs) = match parsed
+    let (args, providers) = match parsed
         .and_then(|mut args| {
             if args.mcp_bridge.is_none() {
                 args.mcp_bridge = sibling_bridge(&install_path);
@@ -1508,30 +1483,34 @@ async fn main() -> ExitCode {
             {
                 args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), &install_path)?;
             }
+            args.user_home = akort_daemon_routing::routing::accounts::env_user_home();
             Ok(args)
         })
-        .and_then(|args| adapter_configs(&args).map(|configs| (args, configs)))
-    {
+        .and_then(|args| {
+            let providers = production(&provider_settings(&args))
+                .map_err(|error| format!("akortd: {error}"))?;
+            Ok((args, providers))
+        }) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
-    if adapter_configs.claude.mcp_bridge.is_none() {
+    if args.mcp_bridge.is_none() {
         tracing::warn!(
             "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
         );
     }
     #[cfg(unix)]
-    if adapter_configs.claude.shim_binary.is_none() {
+    if args.shim_binary.is_none() {
         tracing::warn!(
             "no {} and no {} next to akortd: falling back to legacy direct mode without daemon-restart worker continuity",
             akort_shim::ENV_SHIM_BIN,
             akort_shim::BINARY_NAME
         );
     }
-    match run(args, adapter_configs, install_path).await {
+    match run(args, providers, install_path).await {
         Ok(None) => ExitCode::SUCCESS,
         Ok(Some(binary)) => reexec(&binary),
         Err(StartupError::Usage(message)) => {
@@ -2015,7 +1994,7 @@ impl ListenerFailure {
 /// Serves until shutdown; `Some(binary)` asks `main` to re-exec it after an update activation or rollback.
 async fn run(
     args: Args,
-    adapter_configs: AdapterConfigs,
+    providers: Arc<ProviderRegistry>,
     install_path: PathBuf,
 ) -> Result<Option<PathBuf>, StartupError> {
     let coord_config = validate_startup_config(&args)?;
@@ -2045,7 +2024,9 @@ async fn run(
         };
     let mut config = DaemonConfig::new(&args.state_dir)
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers)
-        .with_workspaces(workspaces.clone());
+        .with_workspaces(workspaces.clone())
+        .with_account_providers(Arc::new(AccountPort(providers.clone())))
+        .with_user_home(args.user_home.clone());
     #[cfg(feature = "dev-insecure-plaintext")]
     {
         config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
@@ -2152,31 +2133,21 @@ async fn run(
             )),
         ]));
     let agent_sockets = akort_daemon::harness::agent_sockets::AgentSockets::new(
-        adapter_configs
-            .claude
-            .state_dir
-            .clone()
-            .unwrap_or_else(|| args.state_dir.clone()),
+        args.state_dir.clone(),
         mcp_gateway.clone(),
         Some(egress_policy(&args.egress_trusted)),
     );
-    let local_v1_config = adapter_configs.local_v1.clone();
-    let mut adapters = akort_daemon::harness::pool::AdapterRegistry::production_with(
-        std::sync::Arc::new(akort_daemon::process::ProcfsHost),
-        Some(turn_observer.clone()),
-        adapter_configs,
-    );
-    if !args.route_endpoints.is_empty() {
-        let endpoints = Arc::new(RouteEndpoints {
+    let endpoints = (!args.route_endpoints.is_empty()).then(|| {
+        Arc::new(RouteEndpoints {
             daemon: daemon.clone(),
             routes: args.route_endpoints.clone(),
-        });
-        adapters = adapters.with(Arc::new(
-            LocalOpenAiV1::new(local_v1_config)
-                .with_endpoints(endpoints)
-                .with_observer(turn_observer),
-        ));
-    }
+        }) as Arc<dyn EndpointSource>
+    });
+    let adapters = providers.runtimes(&RuntimeWiring {
+        host: Arc::new(akort_daemon::process::ProcfsHost),
+        observer: Some(turn_observer),
+        endpoints,
+    });
     let adapters = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
     tracing::info!(
         adapters = ?adapters.adapter_keys().collect::<Vec<_>>(),
@@ -2203,6 +2174,7 @@ async fn run(
             std::sync::Arc::new(akort_daemon::process::ProcfsHost),
         )
         .with_registry(&adapters)
+        .with_providers(providers)
         .with_launch_specs(workspaces.clone())
         .with_token_authority(mcp_authority.clone())
         .with_scope_fs(scopes.clone())
@@ -2663,51 +2635,12 @@ mod tests {
         assert!(parse(args(&["--state-dir", S_DIR, "--workspace"]), no_env).is_err());
     }
 
-    #[test]
-    fn production_adapter_configs_are_rooted_at_the_state_dir() {
-        let parsed = parse(
-            args(&[
-                "--state-dir",
-                "/var/akort",
-                "--allow-uncontained-local-workers",
-                "--mcp-bridge",
-                "/usr/bin/akort-mcp",
-                "--mcp-bridge-arg",
-                "--stdio",
-                "--adapter-bin",
-                "antigravity=/opt/ag/bin/antigravity",
-            ]),
-            no_env,
-        )
-        .unwrap();
-        let configs = adapter_configs(&parsed).unwrap();
-        let root = PathBuf::from("/var/akort");
-        assert_eq!(configs.claude.state_dir, Some(root.clone()));
-        assert_eq!(configs.acp.state_dir, Some(root.clone()));
-        assert_eq!(configs.codex.state_dir, root.join("codex"));
-        assert_eq!(configs.opencode.state_dir, root.join("opencode"));
-        assert_eq!(
-            configs.claude.mcp_bridge,
-            Some(McpBridge {
-                command: "/usr/bin/akort-mcp".into(),
-                args: vec!["--stdio".into()],
-            })
-        );
-        assert!(configs.claude.containment.allow_uncontained_local_workers);
-        assert!(
-            configs.claude.egress_proxy,
-            "claude reaches its provider through the agent's egress proxy"
-        );
-        assert_eq!(
-            configs.claude.bridge_path,
-            Some(PathBuf::from("/usr/bin/akort-mcp")),
-            "the egress forwarder is the same bridge binary"
-        );
-        assert_eq!(configs.acp.binary, PathBuf::from("/opt/ag/bin/antigravity"));
+    fn providers_of(args: &Args) -> Arc<ProviderRegistry> {
+        production(&provider_settings(args)).expect("provider registry")
     }
 
     #[test]
-    fn every_adapter_gets_the_bridge_state_dir_and_containment_wiring() {
+    fn every_flag_a_provider_needs_reaches_its_settings() {
         for allow in [false, true] {
             let mut flags = vec![
                 "--state-dir",
@@ -2716,50 +2649,75 @@ mod tests {
                 "/usr/bin/akort-mcp",
                 "--mcp-bridge-arg",
                 "--stdio",
+                "--adapter-bin",
+                "antigravity=/opt/ag/bin/antigravity",
+                "--adapter-bin",
+                "claude=/opt/claude",
             ];
             if allow {
                 flags.push("--allow-uncontained-local-workers");
             }
-            let parsed = parse(args(&flags), no_env).unwrap();
-            let configs = adapter_configs(&parsed).unwrap();
-            let root = PathBuf::from("/var/akort");
-            let bridge = parsed.mcp_bridge.clone();
-            assert!(bridge.is_some());
-            let bridge_path = configs.claude.bridge_path.clone();
-            assert_eq!(bridge_path, Some(PathBuf::from("/usr/bin/akort-mcp")));
-
-            assert_eq!(configs.claude.mcp_bridge, bridge);
-            assert_eq!(configs.acp.mcp_bridge, bridge);
-            assert_eq!(configs.codex.mcp_bridge, bridge);
-            assert_eq!(configs.opencode.mcp_bridge, bridge);
-
+            let mut parsed = parse(args(&flags), env(&[("PATH", "/opt/bin:/usr/bin")])).unwrap();
+            assert_eq!(parsed.user_home, None, "only main reads the user's home");
+            parsed.user_home = Some(PathBuf::from("/home/someone"));
+            let settings = provider_settings(&parsed);
+            assert_eq!(settings.state_dir, Some(PathBuf::from("/var/akort")));
             assert_eq!(
-                configs.claude.containment.allow_uncontained_local_workers,
-                allow
+                settings.mcp_bridge,
+                Some(McpBridge {
+                    command: "/usr/bin/akort-mcp".into(),
+                    args: vec!["--stdio".into()],
+                })
             );
             assert_eq!(
-                configs.codex.containment.allow_uncontained_local_workers,
-                allow
+                settings.bridge_path,
+                Some(PathBuf::from("/usr/bin/akort-mcp")),
+                "the egress forwarder is the same bridge binary"
+            );
+            assert_eq!(settings.containment.allow_uncontained_local_workers, allow);
+            assert!(
+                settings.egress_proxy,
+                "a CLI reaches its provider through the agent's egress proxy"
             );
             assert_eq!(
-                configs.opencode.containment.allow_uncontained_local_workers,
-                allow
+                settings.binaries,
+                BTreeMap::from([
+                    (
+                        "antigravity".into(),
+                        PathBuf::from("/opt/ag/bin/antigravity")
+                    ),
+                    ("claude".into(), PathBuf::from("/opt/claude")),
+                ])
             );
-
-            assert!(configs.claude.egress_proxy);
-            assert!(configs.codex.egress_proxy);
-            assert!(configs.opencode.egress_proxy);
-            assert_eq!(configs.codex.bridge_path, bridge_path);
-            assert_eq!(configs.opencode.bridge_path, bridge_path);
-
-            assert_eq!(configs.claude.state_dir, Some(root.clone()));
-            assert_eq!(configs.acp.state_dir, Some(root.clone()));
-            assert_eq!(configs.local_v1.state_dir, Some(root.clone()));
-            assert_eq!(configs.codex.state_dir, root.join("codex"));
-            assert_eq!(configs.codex.daemon_state_dir, Some(root.clone()));
-            assert_eq!(configs.opencode.state_dir, root.join("opencode"));
-            assert_eq!(configs.opencode.daemon_state_dir, Some(root));
+            assert_eq!(settings.user_home, parsed.user_home);
+            assert_eq!(
+                settings.search_path,
+                Some(OsString::from("/opt/bin:/usr/bin"))
+            );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_finds_its_cli_on_the_daemon_path_and_names_a_missing_path() {
+        use akort_daemon::harness::providers::AccountProviders;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("akortd-path-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("codex");
+        std::fs::write(&cli, b"").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let flags = ["--state-dir", S_DIR];
+        let parsed = parse(args(&flags), env(&[("PATH", dir.to_str().unwrap())])).unwrap();
+        let port = AccountPort(providers_of(&parsed));
+        assert_eq!(port.login_blocker("codex"), None);
+        let command = port.login_command("codex", &dir).unwrap().unwrap();
+        assert_eq!(command.binary, cli);
+
+        let port = AccountPort(providers_of(&parse(args(&flags), no_env).unwrap()));
+        let blocker = port.login_blocker("codex").unwrap();
+        assert!(blocker.contains("akortd has no PATH"), "{blocker}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3255,9 +3213,9 @@ mod tests {
             let mut raw = vec!["--state-dir", state_dir.as_str()];
             raw.extend(extra);
             let parsed = parse(args(&raw), no_env).expect("parse");
-            let configs = adapter_configs(&parsed).expect("adapter configs");
+            let providers = providers_of(&parsed);
             assert!(
-                run(parsed, configs, test_install_path()).await.is_err(),
+                run(parsed, providers, test_install_path()).await.is_err(),
                 "{label}"
             );
             assert!(
@@ -3405,10 +3363,10 @@ mod tests {
             no_env,
         )
         .expect("parse");
-        let configs = adapter_configs(&parsed).expect("adapter configs");
+        let providers = providers_of(&parsed);
         let metrics = tokio::runtime::Handle::current().metrics();
         let alive_before = metrics.num_alive_tasks();
-        let failed = run(parsed, configs, test_install_path()).await;
+        let failed = run(parsed, providers, test_install_path()).await;
         assert!(
             matches!(&failed, Err(StartupError::Failed(message)) if message.contains("cannot listen")),
             "{failed:?}"
@@ -3618,13 +3576,12 @@ mod tests {
         let sibling = normalize_bridge(sibling_bridge(&dir.join("akortd")).unwrap()).unwrap();
         assert_eq!(sibling, normalized);
 
-        let configs = adapter_configs(&Args {
+        let settings = provider_settings(&Args {
             mcp_bridge: Some(normalized.clone()),
             ..explicit
-        })
-        .unwrap();
-        assert_eq!(configs.claude.mcp_bridge, Some(normalized));
-        assert_eq!(configs.claude.bridge_path, Some(canonical));
+        });
+        assert_eq!(settings.mcp_bridge, Some(normalized));
+        assert_eq!(settings.bridge_path, Some(canonical));
 
         let custom = McpBridge {
             command: real.to_string_lossy().into_owned(),
@@ -3754,22 +3711,22 @@ mod tests {
             env(&[(MCP_BRIDGE_ENV, "akort-mcp")]),
         )
         .unwrap();
-        let configs = adapter_configs(&parsed).unwrap();
+        let settings = provider_settings(&parsed);
         assert_eq!(
-            configs.claude.mcp_bridge.map(|bridge| bridge.command),
+            settings.mcp_bridge.map(|bridge| bridge.command),
             Some("akort-mcp".to_owned())
         );
         assert_eq!(
-            configs.claude.bridge_path, None,
+            settings.bridge_path, None,
             "a bare command name is not a path the sandbox can mount"
         );
-        let state_dir = configs.claude.state_dir.unwrap();
+        let state_dir = settings.state_dir.unwrap();
         assert!(state_dir.is_absolute() && state_dir.ends_with("rel/state"));
         assert_eq!(
             state_dir, parsed.state_dir,
             "daemon and adapters share one path"
         );
-        assert!(!configs.claude.containment.allow_uncontained_local_workers);
+        assert!(!settings.containment.allow_uncontained_local_workers);
     }
 
     #[cfg(unix)]
@@ -3803,7 +3760,7 @@ mod tests {
     #[test]
     fn without_a_bridge_claude_stays_unconfigured_and_bad_adapter_flags_fail_startup() {
         let parsed = parse(args(&["--state-dir", S_DIR]), no_env).unwrap();
-        assert_eq!(adapter_configs(&parsed).unwrap().claude.mcp_bridge, None);
+        assert_eq!(provider_settings(&parsed).mcp_bridge, None);
         assert!(
             parse(
                 args(&["--state-dir", S_DIR, "--mcp-bridge-arg", "x"]),
@@ -3816,7 +3773,8 @@ mod tests {
             no_env,
         )
         .unwrap();
-        assert!(adapter_configs(&unknown).is_err());
+        let refused = production(&provider_settings(&unknown)).err().unwrap();
+        assert!(refused.to_string().contains("--adapter-bin"), "{refused}");
     }
 
     #[test]
@@ -3901,8 +3859,8 @@ mod tests {
                 matches!(validate_startup_config(&parsed), Err(StartupError::Usage(message)) if message.contains("overlaps")),
                 "nested={nested}"
             );
-            let configs = adapter_configs(&parsed).expect("adapter configs");
-            assert!(run(parsed, configs, test_install_path()).await.is_err());
+            let providers = providers_of(&parsed);
+            assert!(run(parsed, providers, test_install_path()).await.is_err());
             assert!(
                 !dir.exists(),
                 "an overlapping work root created the state dir or akortd.lock"
@@ -4189,7 +4147,7 @@ mod tests {
         ));
         let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
         let agent_sockets = agent_sockets_for_test(&daemon);
-        let adapters = akort_daemon::harness::pool::AdapterRegistry::production(Arc::new(
+        let adapters = akort_daemon::harness::providers::production_runtimes(Arc::new(
             akort_daemon::process::ProcfsHost,
         ));
         assert_eq!(
@@ -4217,10 +4175,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let daemon = AkortDaemon::open(DaemonConfig::new(dir.join("state"))).unwrap();
         let agent_sockets = agent_sockets_for_test(&daemon);
-        let adapters = PRODUCTION_ADAPTER_KEYS.iter().fold(
-            akort_daemon::harness::pool::AdapterRegistry::empty(),
-            |adapters, key| adapters.with(Arc::new(StubAdapter(key))),
-        );
+        let adapters = PRODUCTION_ADAPTER_KEYS
+            .iter()
+            .fold(RuntimeTable::empty(), |adapters, key| {
+                adapters.with(Arc::new(StubAdapter(key)))
+            });
         let wrapped = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
         let spec = akort_daemon::harness::pool::LaunchSpec {
             cwd: dir.clone(),
@@ -4425,14 +4384,11 @@ mod tests {
         .unwrap();
         let resolved =
             resolve_shim_binary(parsed.shim_binary.as_deref(), &exe_without_sibling).unwrap();
-        let configs = adapter_configs(&Args {
+        let settings = provider_settings(&Args {
             shim_binary: resolved.clone(),
             ..parsed
-        })
-        .unwrap();
-        assert_eq!(configs.claude.shim_binary, resolved);
-        assert_eq!(configs.codex.shim_binary, resolved);
-        assert_eq!(configs.opencode.shim_binary, resolved);
+        });
+        assert_eq!(settings.shim_binary, resolved);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
