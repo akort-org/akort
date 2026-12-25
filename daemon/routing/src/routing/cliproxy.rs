@@ -1333,6 +1333,16 @@ mod tests {
     }
 
     #[test]
+    fn a_base_that_ends_in_v1_keeps_it_in_the_management_url_and_the_identity() {
+        let endpoint = CliProxyEndpoint::parse("https://proxy.example.com/v1").unwrap();
+        assert_eq!(
+            endpoint.uri().to_string(),
+            "https://proxy.example.com/v1/v0/management/auth-files"
+        );
+        assert_eq!(endpoint.origin(), "https://proxy.example.com:443/v1");
+    }
+
+    #[test]
     fn endpoint_rejects_unsafe_urls_without_echoing_them() {
         for base in [
             "https://user:hunter2@proxy.example.com",

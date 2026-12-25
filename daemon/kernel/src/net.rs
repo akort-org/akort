@@ -64,3 +64,56 @@ pub fn route_uri(base: &str, leaf: &str) -> Result<Uri, String> {
         _ => Err("endpoint url must be https:// (http:// only for a loopback host)".into()),
     }
 }
+
+/// [`route_uri`] for a Local /v1 endpoint, whose base may already end in one whole `/v1` segment, as OpenAI-compatible servers print it.
+#[doc(hidden)]
+pub fn local_v1_uri(base: &str, leaf: &str) -> Result<Uri, String> {
+    let has_host = |rest: &&str| {
+        rest.split_once("://")
+            .is_some_and(|(_, host)| !host.is_empty())
+    };
+    let without_v1 = base
+        .trim_end_matches('/')
+        .strip_suffix("/v1")
+        .filter(has_host);
+    route_uri(without_v1.unwrap_or(base), leaf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_v1_base_may_already_end_in_one_v1_segment() {
+        for (base, expected) in [
+            ("https://h.test", "https://h.test/v1/models"),
+            ("https://h.test/", "https://h.test/v1/models"),
+            ("https://h.test/v1", "https://h.test/v1/models"),
+            ("https://h.test/v1/", "https://h.test/v1/models"),
+            ("https://h.test/v1/v1", "https://h.test/v1/v1/models"),
+            ("https://h.test/proxy/v1", "https://h.test/proxy/v1/models"),
+            ("https://h.test/apiv1", "https://h.test/apiv1/v1/models"),
+            ("https://v1", "https://v1/v1/models"),
+            ("https://v1/v1", "https://v1/v1/models"),
+            ("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1/models"),
+        ] {
+            assert_eq!(
+                local_v1_uri(base, "models").map(|uri| uri.to_string()),
+                Ok(expected.to_owned()),
+                "{base}"
+            );
+        }
+        for refused in [
+            "http://h.test/v1",
+            "https://user:pw@h.test/v1",
+            "https://h.test?x=/v1",
+            "https://h.test#/v1",
+            "https://h.test:0/v1",
+            "https:///v1",
+            "/v1",
+        ] {
+            let error = local_v1_uri(refused, "models").expect_err(refused);
+            assert_eq!(Err(error), route_uri(refused, "models"), "{refused}");
+        }
+    }
+}

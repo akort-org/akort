@@ -94,8 +94,7 @@ impl LocalV1Provider {
             None => {
                 tracing::warn!(
                     provider = META.harness_key,
-                    base_url = %self.config.base_url,
-                    "provider_endpoints_missing: every account uses the default endpoint"
+                    "provider_endpoints_missing: every account is refused for want of a route"
                 );
                 adapter
             }

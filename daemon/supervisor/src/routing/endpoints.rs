@@ -8,6 +8,10 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
+use crate::routing::accounts::endpoint::{
+    managed_endpoint_rows, route_endpoint, set_route_endpoint,
+};
+use crate::routing::accounts::rejection;
 use crate::routing::governance;
 use crate::state::AccountEndpoint;
 
@@ -45,13 +49,18 @@ fn existing_source(
 fn sync_account_sources(
     tx: &mut crate::storage::Tx,
     wanted: &BTreeMap<String, AccountEndpoint>,
+    managed: &BTreeSet<String>,
     meta_changed: &BTreeSet<String>,
     accounts: &BTreeSet<String>,
     now_ms: i64,
 ) -> Result<(), Rejection> {
     for account_id in accounts {
         let old = existing_source(tx.sql, account_id)?;
-        match wanted.get(account_id) {
+        // A flag never overwrites the owner's own row, or its address would outlive the flag.
+        match wanted
+            .get(account_id)
+            .filter(|_| !managed.contains(account_id))
+        {
             Some(endpoint) => {
                 let new_secret = governance::endpoint_secret_ref(&endpoint.secret);
                 match old {
@@ -148,7 +157,7 @@ fn sync_account_sources(
     Ok(())
 }
 
-/// Makes every account's stored endpoint match the current flags: sets, replaces and clears, so a retired route is never probed.
+/// Makes every account's stored endpoint match the current flags, else its owner-added local endpoint: sets, replaces and clears, so a retired route is never probed.
 /// Also records the flags so an account connected after boot starts with its route.
 pub async fn reconcile_route_endpoints(
     daemon: &AkortDaemon,
@@ -158,29 +167,32 @@ pub async fn reconcile_route_endpoints(
     daemon
         .host(move |tx| {
             let now_ms = tx.now.timestamp_millis();
+            let mut endpoints = wanted.clone();
+            let mut managed = BTreeSet::new();
+            for row in managed_endpoint_rows(tx.sql).map_err(rejection)? {
+                if let Some(endpoint) = route_endpoint(wanted.get(&row.account_id), &row) {
+                    endpoints.insert(row.account_id.clone(), endpoint);
+                }
+                managed.insert(row.account_id);
+            }
+            let internal = tx.internal();
+            let previous_routes = std::mem::replace(&mut internal.route_endpoints, wanted.clone());
+            let mut accounts: BTreeSet<String> = wanted.keys().cloned().collect();
             let mut meta_changed = BTreeSet::new();
-            for (account, meta) in tx.internal_ref().accounts.iter() {
-                if (meta.endpoint.is_some() || wanted.contains_key(account))
-                    && meta.endpoint != wanted.get(account).cloned()
-                {
+            for (account, meta) in internal.accounts.iter_mut() {
+                if meta.endpoint.is_some() {
+                    accounts.insert(account.clone());
+                }
+                if set_route_endpoint(meta, endpoints.get(account).cloned()) {
                     meta_changed.insert(account.clone());
                 }
             }
             let changed = meta_changed.len();
-            let previous_routes = &tx.internal_ref().route_endpoints;
-            let flag_changed: Vec<String> = previous_routes
+            let flag_changed = previous_routes
                 .keys()
                 .chain(wanted.keys())
-                .filter(|account| previous_routes.get(*account) != wanted.get(*account))
-                .cloned()
-                .collect();
-            meta_changed.extend(flag_changed);
-            let mut accounts: BTreeSet<String> = wanted.keys().cloned().collect();
-            for (account, meta) in tx.internal_ref().accounts.iter() {
-                if meta.endpoint.is_some() {
-                    accounts.insert(account.clone());
-                }
-            }
+                .filter(|account| previous_routes.get(*account) != wanted.get(*account));
+            meta_changed.extend(flag_changed.cloned());
             let routed: Vec<String> = tx
                 .sql
                 .prepare_cached(
@@ -193,16 +205,7 @@ pub async fn reconcile_route_endpoints(
                 })
                 .map_err(sql_rejection)?;
             accounts.extend(routed);
-            {
-                let internal = tx.internal();
-                internal.route_endpoints = wanted.clone();
-                for (account, meta) in internal.accounts.iter_mut() {
-                    if accounts.contains(account) {
-                        meta.endpoint = wanted.get(account).cloned();
-                    }
-                }
-            }
-            sync_account_sources(tx, &wanted, &meta_changed, &accounts, now_ms)?;
+            sync_account_sources(tx, &wanted, &managed, &meta_changed, &accounts, now_ms)?;
             Ok(changed)
         })
         .await

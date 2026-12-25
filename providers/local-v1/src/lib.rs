@@ -1,11 +1,11 @@
 //! In-process OpenAI-compatible `/v1` streaming: a session is daemon state, never a child.
 //!
 //! A session is a message transcript keyed by `external_session_id`. Each turn POSTs the transcript to
-//! `{base_url}/v1/chat/completions` with `stream=true`; HTTP 200 headers are the acceptance point and a
-//! spawned task then reports the SSE stream to the [`TurnObserver`].
+//! `{base_url}/v1/chat/completions` (one `/v1` the base already ends in is not repeated) with `stream=true`;
+//! HTTP 200 headers are the acceptance point and a spawned task then reports the SSE stream to the [`TurnObserver`].
 //!
 //! The endpoint and bearer come from the session account's route ([`EndpointSource`], keyed explicitly by
-//! account); without a source the single `LocalV1Config` endpoint is used. Routes speak `https://` over
+//! account), or from `LocalV1Config` without a source; with neither the launch is refused. Routes speak `https://` over
 //! rustls (ring provider, webpki roots plus `extra_root_certs_der`); `http://` is accepted only for a loopback
 //! host so a bearer never crosses the network in clear. HTTP/1.1 keep-alive is pooled.
 //!
@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 use self::mcp_client::{McpBinding, Toolset, error_content};
 use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
 use akort_daemon_kernel::Io;
-pub(crate) use akort_daemon_kernel::net::{route_uri, tls_client_config};
+pub(crate) use akort_daemon_kernel::net::{local_v1_uri, tls_client_config};
 use akort_daemon_kernel::session::ProviderSignal;
 use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
 use akort_providers::Observed;
@@ -580,8 +580,8 @@ impl ApiKeySource {
 /// Endpoint settings for the in-process `/v1` client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalV1Config {
-    /// Endpoint used only when no [`EndpointSource`] is installed: `https://host[:port]` (or loopback `http://`), optionally with a path prefix; the adapter appends `/v1/chat/completions`.
-    pub base_url: String,
+    /// Endpoint used only when no [`EndpointSource`] is installed; there is no default. `https://host[:port]` (or loopback `http://`), optionally with a path prefix; the adapter appends `/v1/chat/completions`.
+    pub base_url: Option<String>,
     /// Used when the launch spec names no model.
     pub model: String,
     /// Bearer for the `base_url` endpoint; a route's own `secret` replaces it.
@@ -599,7 +599,7 @@ pub struct LocalV1Config {
 impl Default for LocalV1Config {
     fn default() -> Self {
         Self {
-            base_url: "http://127.0.0.1:8000".into(),
+            base_url: None,
             model: "default".into(),
             api_key: None,
             request_timeout: Duration::from_secs(120),
@@ -853,26 +853,24 @@ impl LocalOpenAiV1 {
             .endpoints
             .as_ref()
             .map_or(0, |endpoints| endpoints.route_epoch(account_key));
-        let (base, auth) = match &self.endpoints {
-            Some(endpoints) => {
-                let endpoint = endpoints.endpoint(account_key).ok_or_else(|| {
-                    refused(format!("account {account_key} has no route endpoint"))
-                })?;
+        let found = match &self.endpoints {
+            Some(endpoints) => endpoints.endpoint(account_key).map(|endpoint| {
                 let auth = endpoint.secret.map_or(RouteAuth::Anonymous, RouteAuth::Ref);
                 (endpoint.url, auth)
-            }
-            None => {
-                let auth = self
-                    .config
-                    .api_key
-                    .clone()
-                    .map_or(RouteAuth::Anonymous, RouteAuth::Config);
-                (self.config.base_url.clone(), auth)
-            }
+            }),
+            None => self.config.base_url.clone().map(|base| {
+                let key = self.config.api_key.clone();
+                (base, key.map_or(RouteAuth::Anonymous, RouteAuth::Config))
+            }),
         };
+        let (base, auth) = found.ok_or_else(|| {
+            refused(format!(
+                "account {account_key} has no route endpoint: add one without a key, or start akortd with --route-endpoint"
+            ))
+        })?;
         Ok(Route {
-            completions: route_uri(&base, "chat/completions").map_err(&refused)?,
-            models: route_uri(&base, "models").map_err(&refused)?,
+            completions: local_v1_uri(&base, "chat/completions").map_err(&refused)?,
+            models: local_v1_uri(&base, "models").map_err(&refused)?,
             epoch,
             auth,
         })
@@ -2210,7 +2208,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 if self.tls_error.is_some() {
                     return ProbeOutcome::Unsupported;
                 }
-                return match route_uri(&endpoint.url, "models") {
+                return match local_v1_uri(&endpoint.url, "models") {
                     Ok(models) => self.probe_once(&models, deadline).await,
                     Err(_) => ProbeOutcome::Unsupported,
                 };
@@ -2617,7 +2615,7 @@ mod tests {
         });
 
         let adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config {
-            base_url: format!("http://{addr}/v1"),
+            base_url: Some(format!("http://{addr}/v1")),
             model: "test-model".into(),
             ..LocalV1Config::default()
         }));

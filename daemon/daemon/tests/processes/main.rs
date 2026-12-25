@@ -12,5 +12,7 @@ mod local_ipc;
 mod mcp_gateway;
 mod pipelining_shutdown;
 mod platform_compat;
+#[cfg(unix)]
+mod route_endpoint;
 mod sandbox_bwrap_e2e;
 mod shim_restart_e2e;

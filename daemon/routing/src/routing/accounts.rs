@@ -38,6 +38,8 @@ pub use akort_daemon_kernel::login_files::LocalLoginCommand;
 #[cfg(target_os = "linux")]
 mod browser_launcher;
 #[doc(hidden)]
+pub mod endpoint;
+#[doc(hidden)]
 pub mod identity;
 #[doc(hidden)]
 pub mod login_process;
@@ -3199,11 +3201,8 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
     account.status = Some(status as i32);
     bump(&mut account.r#ref);
     tx.put(account);
-    let endpoint = tx
-        .internal_ref()
-        .route_endpoints
-        .get(&row.account_id)
-        .cloned();
+    let flag = tx.internal_ref().route_endpoints.get(&row.account_id);
+    let endpoint = endpoint::route_endpoint(flag, row);
     let meta = tx
         .internal()
         .accounts
@@ -3211,9 +3210,9 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
         .or_insert_with(|| AccountMeta {
             aimd_window: DEFAULT_ACCOUNT_CAPACITY,
             aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
-            endpoint,
             ..Default::default()
         });
+    endpoint::set_route_endpoint(meta, endpoint);
     if meta.pool_key.is_empty() {
         meta.pool_key = pool_key;
     }

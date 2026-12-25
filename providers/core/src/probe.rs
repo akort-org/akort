@@ -21,7 +21,7 @@ pub fn proves_path(status: u16) -> bool {
 
 /// `{base}/v1/models` under the Local /v1 route policy: no query, fragment or userinfo, cleartext only on loopback.
 pub fn models_uri(base: &str) -> Option<Uri> {
-    akort_daemon_kernel::net::route_uri(base, "models").ok()
+    akort_daemon_kernel::net::local_v1_uri(base, "models").ok()
 }
 
 type ProbeClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;

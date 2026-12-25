@@ -24,6 +24,14 @@ use akort_daemon::state::DaemonState;
 use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use common::TestDir;
 
+/// A local-v1 adapter must name an address before it opens a session; these tests never call it.
+fn unused_endpoint() -> akort_daemon::harness::adapters::local_v1::LocalV1Config {
+    akort_daemon::harness::adapters::local_v1::LocalV1Config {
+        base_url: Some("http://127.0.0.1:9".into()),
+        ..Default::default()
+    }
+}
+
 /// A first launch through the adapter's own `prepare`, as dispatch would make it.
 async fn spawn_fresh(adapter: &dyn RuntimeAdapter, key: &SessionKey) -> SessionLaunch {
     let spec = LaunchSpec::default();
@@ -4713,7 +4721,7 @@ mod owner_live_release {
     async fn h1_local_v1_terminate_checks_exact_binding_token() {
         use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
 
-        let adapter = LocalOpenAiV1::new(LocalV1Config::default());
+        let adapter = LocalOpenAiV1::new(unused_endpoint());
         let session = SessionKey {
             agent_id: "a1".into(),
             harness_key: "local-v1".into(),
@@ -4783,7 +4791,7 @@ mod owner_live_release {
         });
 
         let adapter_a = Arc::new(LocalOpenAiV1::new(LocalV1Config {
-            base_url: format!("http://{stalled_addr}/v1"),
+            base_url: Some(format!("http://{stalled_addr}/v1")),
             request_timeout: std::time::Duration::from_secs(30),
             ..LocalV1Config::default()
         }));
@@ -4893,7 +4901,7 @@ mod owner_live_release {
         let settled = Arc::new(AtomicBool::new(false));
         let adapter_b = Arc::new(
             LocalOpenAiV1::new(LocalV1Config {
-                base_url: format!("http://{stream_addr}/v1"),
+                base_url: Some(format!("http://{stream_addr}/v1")),
                 request_timeout: std::time::Duration::from_secs(30),
                 ..LocalV1Config::default()
             })
@@ -4968,7 +4976,7 @@ mod owner_live_release {
             provider_key: "local".into(),
             account_key: "acct".into(),
         };
-        let owner_adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+        let owner_adapter = Arc::new(LocalOpenAiV1::new(unused_endpoint()));
         let launch = spawn_fresh(owner_adapter.as_ref(), &session).await;
         let attempt = ActiveAttempt {
             intent_key: "send:h1:1".into(),
@@ -5746,7 +5754,7 @@ mod owner_live_release {
                     .with_process(owner_inst.clone()),
             )
             .expect("open drain daemon 1");
-            let adapter1 = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+            let adapter1 = Arc::new(LocalOpenAiV1::new(unused_endpoint()));
             let launch1 = spawn_fresh(adapter1.as_ref(), &session).await;
             let seed1 = ActiveAttempt {
                 intent_key: "restart:h3:drain".into(),
@@ -5938,7 +5946,7 @@ mod owner_live_release {
         let t2_done = Arc::new(AtomicBool::new(false));
         let adapter = Arc::new(
             LocalOpenAiV1::new(LocalV1Config {
-                base_url: format!("http://{addr}/v1"),
+                base_url: Some(format!("http://{addr}/v1")),
                 request_timeout: std::time::Duration::from_secs(30),
                 ..LocalV1Config::default()
             })
@@ -6028,7 +6036,7 @@ mod owner_live_release {
     #[cfg(unix)]
     #[tokio::test]
     async fn h1_owner_recovery_rejects_unbound_proof_for_mismatched_gen_or_bind_token() {
-        use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
+        use akort_daemon::harness::adapters::local_v1::LocalOpenAiV1;
         use akort_daemon::harness::runner::PoolRunner;
         use akort_daemon::harness::settle::TurnLedger;
         use akort_daemon::state::{
@@ -6050,7 +6058,7 @@ mod owner_live_release {
             provider_key: "local".into(),
             account_key: "acct".into(),
         };
-        let adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+        let adapter = Arc::new(LocalOpenAiV1::new(unused_endpoint()));
         let launch = spawn_fresh(adapter.as_ref(), &session).await;
         // Pre-unbind `launch` so `adapter.terminate(&launch)` returns `Ok(Unbound)` from retry history.
         assert_eq!(
@@ -6217,7 +6225,7 @@ mod owner_live_release {
             )
             .expect("open daemon 1");
             // Original adapter still owns the binding; replacement adapter returns NotRunning!
-            let original_adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
+            let original_adapter = Arc::new(LocalOpenAiV1::new(unused_endpoint()));
             let launch = spawn_fresh(original_adapter.as_ref(), &session).await;
             let seed1 = ActiveAttempt {
                 intent_key: "restart:h3:rep-drain".into(),
@@ -6537,7 +6545,7 @@ mod owner_live_release {
             .expect("open d1");
             let adapter = Arc::new(
                 LocalOpenAiV1::new(LocalV1Config {
-                    base_url: format!("http://{addr}/v1"),
+                    base_url: Some(format!("http://{addr}/v1")),
                     request_timeout: std::time::Duration::from_secs(30),
                     ..LocalV1Config::default()
                 })

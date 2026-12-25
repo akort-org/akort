@@ -12,7 +12,7 @@ use akort_daemon::harness::adapters::claude::McpBridge;
 use akort_daemon::harness::outage::models_uri;
 use akort_daemon::harness::pool::{RuntimeAdapter, RuntimeTable};
 use akort_daemon::harness::providers::{
-    AccountPort, EndpointSource, ProviderRegistry, ProviderSettings, RuntimeWiring, production,
+    AccountPort, ProviderRegistry, ProviderSettings, RuntimeWiring, production,
 };
 use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
 use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
@@ -101,28 +101,6 @@ struct Args {
 }
 
 const DEFAULT_UPDATE_CHECK_INTERVAL_SECS: u64 = 21_600;
-
-/// Local /v1 routes from `--route-endpoint`, with the route epoch read from the account's `probe_epoch`.
-struct RouteEndpoints {
-    daemon: Arc<AkortDaemon>,
-    routes: BTreeMap<String, AccountEndpoint>,
-}
-
-impl EndpointSource for RouteEndpoints {
-    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint> {
-        self.routes.get(account_key).cloned()
-    }
-
-    fn route_epoch(&self, account_key: &str) -> u64 {
-        self.daemon.read(|state| {
-            state
-                .internal
-                .accounts
-                .get(account_key)
-                .map_or(0, |meta| meta.probe_epoch)
-        })
-    }
-}
 
 /// The `akort-mcp-bridge` installed next to this executable, run as its stdio MCP server.
 fn sibling_bridge(exe: &std::path::Path) -> Option<McpBridge> {
@@ -2137,16 +2115,14 @@ async fn run(
         mcp_gateway.clone(),
         Some(egress_policy(&args.egress_trusted)),
     );
-    let endpoints = (!args.route_endpoints.is_empty()).then(|| {
-        Arc::new(RouteEndpoints {
-            daemon: daemon.clone(),
-            routes: args.route_endpoints.clone(),
-        }) as Arc<dyn EndpointSource>
-    });
+    let endpoints = akort_daemon::routing::endpoints::RouteEndpoints::new(
+        daemon.clone(),
+        args.route_endpoints.clone(),
+    );
     let adapters = providers.runtimes(&RuntimeWiring {
         host: Arc::new(akort_daemon::process::ProcfsHost),
         observer: Some(turn_observer),
-        endpoints,
+        endpoints: Some(Arc::new(endpoints)),
     });
     let adapters = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
     tracing::info!(
@@ -2219,7 +2195,10 @@ async fn run(
         )
         .await
         .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
-        tracing::info!(reconciled, "route endpoints match the flags");
+        tracing::info!(
+            reconciled,
+            "route endpoints match the flags and the local endpoint rows"
+        );
         if !args.forge_tokens.is_empty() {
             akort_daemon::pr_sync::provision_forge_tokens(&daemon, &args.forge_tokens)
                 .await

@@ -47,7 +47,7 @@ const LEAD: &str = "agent-oa-lead";
 
 fn local_config(base: &str) -> LocalV1Config {
     LocalV1Config {
-        base_url: base.into(),
+        base_url: Some(base.into()),
         model: "test-model".into(),
         request_timeout: std::time::Duration::from_secs(10),
         ..LocalV1Config::default()

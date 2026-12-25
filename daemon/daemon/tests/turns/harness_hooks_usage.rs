@@ -299,7 +299,7 @@ impl Rig {
             Arc::new(Settled(tx)),
         ]);
         let adapter = LocalOpenAiV1::new(LocalV1Config {
-            base_url: serve(script).await,
+            base_url: Some(serve(script).await),
             model: "test-model".into(),
             request_timeout: Duration::from_secs(10),
             ..LocalV1Config::default()
