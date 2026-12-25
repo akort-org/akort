@@ -1,5 +1,7 @@
 //! `codex app-server`: one bubblewrap-contained host per (account, agent), driven over its WebSocket-over-UDS control socket.
 
+pub mod provider;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
 #[cfg(unix)]

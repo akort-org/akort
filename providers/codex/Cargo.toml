@@ -20,6 +20,7 @@ akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
 akort-daemon-routing.workspace = true
+akort-proto.workspace = true
 akort-providers.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -34,7 +35,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 akort-daemon-kernel = { workspace = true, features = ["test-support"] }
-akort-proto.workspace = true
 akort-shim.workspace = true
 rusqlite.workspace = true
 uuid.workspace = true
