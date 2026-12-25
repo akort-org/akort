@@ -26,12 +26,6 @@ pub fn add_account_source(request: &v1::AddAccountSourceRequest) -> Result<(), S
                 "import_source_path is only supported for Local account sources",
             ));
         }
-        if !matches!(source.harness_key.as_str(), "claude" | "codex") {
-            return Err(Status::invalid_argument(format!(
-                "import_source_path is not supported for provider {:?}",
-                source.harness_key
-            )));
-        }
         if raw.contains('\0') || raw.len() > akort_proto::MAX_ACCOUNT_HOME_PATH_BYTES {
             return Err(Status::invalid_argument(
                 "import_source_path must not contain NUL bytes or exceed 4096 bytes",
@@ -156,3 +150,6 @@ pub fn regenerate_mission_title(request: &v1::RegenerateMissionTitleRequest) -> 
 pub fn clear_context(request: &v1::ClearContextRequest) -> Result<(), Status> {
     admitted(akort_proto::validate_clear_context_request(request))
 }
+
+#[cfg(test)]
+mod tests;
