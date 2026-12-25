@@ -1,27 +1,8 @@
 use CapabilitySupport::{Partial as P, Supported as S, Unavailable as U, Unknown as Q};
 use akort_proto::v1::{CapabilitySupport, ErrorClass};
 
+pub use akort_daemon_kernel::provider_catalog::{AdapterFamily, CAPABILITY_KEYS};
 use akort_daemon_kernel::session::{ProviderSignal, QuotaWindowKind};
-
-pub const CAPABILITY_KEYS: [&str; 9] = [
-    "tools",
-    "mcp",
-    "images",
-    "plan",
-    "resume",
-    "subagents",
-    "effort",
-    "cost",
-    "low_memory",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdapterFamily {
-    NativeCli,
-    LocalOpenAiCompatible,
-    CustomAcp,
-    Generic,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AdapterDescriptor {

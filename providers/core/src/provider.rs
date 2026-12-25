@@ -1,0 +1,109 @@
+//! The one trait a provider implements, its optional hooks, and what they are built from.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use akort_daemon_containment::containment::ContainmentPolicy;
+use akort_daemon_containment::process::ProcessHost;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::login_files::{
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
+};
+use akort_daemon_kernel::provider_catalog::{EndpointRules, HomeContract, ProviderMeta};
+use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
+use akort_daemon_kernel::state::AccountEndpoint;
+use akort_proto::upstream_identity::UpstreamIdentity;
+
+use crate::pool::{RuntimeAdapter, TerminateOutcome, TurnObserver};
+use crate::shim::McpBridge;
+
+/// No method has a default body: a new provider does not compile until it answers every hook.
+pub trait Provider: Send + Sync + 'static {
+    fn meta(&self) -> &ProviderMeta;
+    fn home(&self) -> HomeContract;
+    fn runtime(&self, wiring: &RuntimeWiring) -> Arc<dyn RuntimeAdapter>;
+    fn auth_import(&self) -> Option<&dyn AuthImport>;
+    fn identity(&self) -> Option<&dyn IdentityExtractor>;
+    fn browser_login(&self) -> Option<&dyn BrowserLogin>;
+    fn endpoint(&self) -> Option<&dyn EndpointProvider>;
+    fn lifecycle(&self) -> Option<&dyn Lifecycle>;
+}
+
+/// Describes a login that can be copied from a folder; the account engine does the copying.
+pub trait AuthImport: Send + Sync {
+    fn layout(&self) -> &'static LoginLayout;
+    /// Best first.
+    fn candidates(&self) -> &'static [CandidateFolder];
+    /// The reason never quotes file bytes.
+    fn check(&self, files: &LoginFiles) -> Result<(), &'static str>;
+}
+
+pub trait IdentityExtractor: Send + Sync {
+    fn side_files(&self) -> &'static [SideFile];
+    /// Every key, strongest first.
+    fn identify(
+        &self,
+        files: &LoginFiles,
+        side: Option<&[u8]>,
+    ) -> Result<Vec<UpstreamIdentity>, LoginConflict>;
+}
+
+pub trait BrowserLogin: Send + Sync {
+    fn command(&self, home: &Path) -> Result<LocalLoginCommand, ProviderUnavailable>;
+    /// Whether `command` could run here, without a home and without logging a choice.
+    fn available(&self) -> Result<(), ProviderUnavailable>;
+}
+
+pub trait EndpointProvider: Send + Sync {
+    fn rules(&self) -> EndpointRules;
+}
+
+pub trait Lifecycle: Send + Sync {
+    /// Owner-authorized retirement of one exact binding that `reattach` refused with `Mismatch`.
+    fn retire_for_owner<'a>(
+        &'a self,
+        host: &'a dyn ProcessHost,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
+        external_session_id: &'a str,
+    ) -> Io<'a, Result<TerminateOutcome, PoolError>>;
+}
+
+/// Actionable text, shown to the owner.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub struct ProviderUnavailable(pub String);
+
+/// Known before the daemon opens.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderSettings {
+    pub state_dir: Option<PathBuf>,
+    pub mcp_bridge: Option<McpBridge>,
+    pub bridge_path: Option<PathBuf>,
+    pub shim_binary: Option<PathBuf>,
+    pub containment: ContainmentPolicy,
+    pub egress_proxy: bool,
+    /// `--adapter-bin`, by harness key.
+    pub binaries: BTreeMap<String, PathBuf>,
+    pub user_home: Option<PathBuf>,
+    pub search_path: Option<OsString>,
+}
+
+/// Known once the daemon runs.
+pub struct RuntimeWiring {
+    pub host: Arc<dyn ProcessHost>,
+    pub observer: Option<Arc<dyn TurnObserver>>,
+    pub endpoints: Option<Arc<dyn EndpointSource>>,
+}
+
+/// The route endpoint of an account, keyed explicitly by the account; `None` means the account has no route.
+pub trait EndpointSource: Send + Sync {
+    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint>;
+
+    /// Bumped on every route change of `account_key`, so a probe can tell A→B→A from no change; back it with `AccountMeta.probe_epoch` or a route counter.
+    fn route_epoch(&self, _account_key: &str) -> u64 {
+        0
+    }
+}

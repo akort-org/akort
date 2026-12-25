@@ -14,6 +14,7 @@ pub mod import_scope;
 pub mod ipc;
 #[doc(hidden)]
 pub mod ledger;
+pub mod login_files;
 pub mod mesh;
 #[doc(hidden)]
 pub mod net;
@@ -22,6 +23,7 @@ pub mod outbox;
 pub mod paging;
 #[doc(hidden)]
 pub mod pipelining;
+pub mod provider_catalog;
 #[doc(hidden)]
 pub mod redact;
 #[doc(hidden)]

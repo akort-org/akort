@@ -5,6 +5,7 @@ pub mod agent_endpoint;
 pub mod failure;
 pub mod pool;
 pub mod probe;
+pub mod provider;
 #[doc(hidden)]
 pub mod replay;
 pub mod shared_host;
