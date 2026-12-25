@@ -6,6 +6,7 @@ use std::time::Duration;
 use akort_client::{ClientError, NamedLoginOutcome, StoreSnapshot, continue_account_login_request};
 use gpui::Context;
 use tokio::task::{JoinError, JoinHandle};
+use zeroize::Zeroizing;
 
 use super::{Attempt, DesktopSession, NamedSignIn, NamedSignInPhase as Phase, Opened};
 use crate::providers::{descriptor, hooks};
@@ -156,9 +157,10 @@ impl DesktopSession {
         &mut self,
         provider: &str,
         account_id: &str,
-        code: String,
+        code: impl Into<Zeroizing<String>>,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        let code = code.into();
         let sign_in = self.sign_in_for(provider, account_id).ok_or(NOT_RUNNING)?;
         match sign_in.phase(&self.snapshot) {
             Phase::AwaitingCode => {}
@@ -174,7 +176,7 @@ impl DesktopSession {
         if code.is_empty() {
             return Err(NO_CODE);
         }
-        let request = self.login_request(&opened.request_id, Some(code.to_owned()));
+        let request = self.login_request(&opened.request_id, Some(Zeroizing::new(code.to_owned())));
         let asked = self.ask_login(request.map_err(|_| BAD_CODE)?);
         self.set_stage(attempt_id, Stage::Finishing, cx);
         cx.spawn(async move |this, cx| {
@@ -358,7 +360,7 @@ impl DesktopSession {
     fn login_request(
         &self,
         request_id: &str,
-        code: Option<String>,
+        code: Option<Zeroizing<String>>,
     ) -> Result<v1::ContinueAccountLoginRequest, ClientError> {
         let target = v1::Target {
             environment_id: self.store.scope().environment_id.clone(),

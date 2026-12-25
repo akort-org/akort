@@ -22,6 +22,8 @@ const SESSION_VARIABLES: [&str; 6] = [
     "GNOME_KEYRING_CONTROL",
     "KDE_FULL_SESSION",
 ];
+/// Only the owner opens a sign-in page, so whatever the CLI starts as a browser opens nothing.
+const NO_BROWSER: [&str; 3] = ["--setenv", "BROWSER", "false"];
 /// Never created; the CLI is told to look for the bus here.
 const MISSING_BUS: &str = ".no-session-bus";
 
@@ -82,6 +84,7 @@ impl KeyringIsolation {
         args.extend(covers.args()?);
         let bus = missing_bus(account_home)?;
         args.extend(["--setenv".into(), BUS_VARIABLE.into(), bus]);
+        args.extend(NO_BROWSER.map(str::to_owned));
         for name in SESSION_VARIABLES {
             args.extend(["--unsetenv".into(), name.into()]);
         }

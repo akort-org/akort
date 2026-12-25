@@ -84,13 +84,16 @@ impl Dir {
         &self,
         parent: &HashMap<String, OsString>,
         provider: &str,
+        style: Option<LoginStyle>,
     ) -> Result<LoginEnv, AccountError> {
         let parent = |key: &str| parent.get(key).cloned();
-        login_env(&parent, &catalog(), provider, &self.home(), &self.state())
+        let (home, state) = (self.home(), self.state());
+        login_env(&parent, &catalog(), provider, style, &home, &state)
     }
 
     fn login_env(&self, parent: &HashMap<String, OsString>, provider: &str) -> LoginEnv {
-        self.try_login_env(parent, provider).unwrap()
+        self.try_login_env(parent, provider, Some(LoginStyle::OpensBrowser))
+            .unwrap()
     }
 
     fn vars(&self, file: &str) -> HashMap<String, String> {
@@ -242,7 +245,7 @@ async fn an_overridden_login_gets_the_catalogs_home_variable_and_no_secret() {
 #[test]
 fn an_unknown_provider_gets_no_login_environment() {
     let dir = Dir::new();
-    let refused = dir.try_login_env(&dir.daemon_env(), "nobody");
+    let refused = dir.try_login_env(&dir.daemon_env(), "nobody", None);
     assert!(matches!(
         refused,
         Err(AccountError::Invalid {
@@ -251,6 +254,39 @@ fn an_unknown_provider_gets_no_login_environment() {
         })
     ));
     assert!(!dir.state().join("login-browser").exists());
+}
+
+#[test]
+fn a_pasted_code_sign_in_gets_no_desktop_and_no_browser() {
+    let dir = Dir::new();
+    let mut parent = dir.daemon_env();
+    parent.insert("BROWSER".into(), "firefox".into());
+    let env = |style| -> HashMap<_, _> {
+        let env = dir.try_login_env(&parent, "two", style).unwrap();
+        env.into_iter().collect()
+    };
+    let pastes = env(Some(LoginStyle::PasteCode { url_hosts: &[] }));
+    assert_eq!(pastes["BROWSER"], "false");
+    assert!(
+        LOGIN_DISPLAY_ENV
+            .iter()
+            .all(|key| !pastes.contains_key(key))
+    );
+    assert!(!dir.state().join("login-browser").exists());
+
+    let opens = env(Some(LoginStyle::OpensBrowser));
+    assert_eq!(opens, env(None), "an unknown style may need a browser");
+    for key in LOGIN_DISPLAY_ENV {
+        assert_eq!(opens[key], *format!("desktop-{key}"));
+    }
+    let launcher = dir.state().join("login-browser/open-url").into_os_string();
+    let expected = cfg!(target_os = "linux").then_some(&launcher);
+    assert_eq!(opens.get("BROWSER"), expected);
+    let rest = |mut env: HashMap<&'static str, OsString>| {
+        env.retain(|key, _| *key != "BROWSER" && !LOGIN_DISPLAY_ENV.contains(key));
+        env
+    };
+    assert_eq!(rest(pastes), rest(opens));
 }
 
 #[cfg(target_os = "linux")]

@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 use akort_daemon_kernel::login_files::LocalLoginCommand;
 use akort_daemon_routing::routing::accounts::resolve_and_verify_launch_home;
 use akort_providers::pool::{LaunchSpec, PoolError, SessionKey};
+use akort_providers::provider::ProviderUnavailable;
 use parking_lot::Mutex;
 
 use crate::AcpConfig;
-use crate::binary::{BinaryLookup, resolve_binary};
+use crate::binary::{BinaryLookup, find_available, resolve_binary};
 use crate::covers::{Covers, Desktop, text};
 use crate::isolation::KeyringIsolation;
 use crate::login::check_home;
+
+const CLI: &str = "the Antigravity CLI";
 
 /// How a host is started on an account home instead of the user's own login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,16 +37,30 @@ impl ManagedLaunch {
         home: &Path,
         launch: &LaunchPlace,
     ) -> Result<Covers, String> {
-        let user_homes = self.user_homes(config, launch);
-        let covers = Covers::find(&self.desktop, &user_homes)?;
-        if let Some(state_dir) = &config.state_dir {
-            covers.check_visible("Akort's state folder", state_dir)?;
-        }
+        let covers = self.covers_here(config, launch)?;
         covers.check_visible("the account home", home)?;
         if let Some(worktree) = &launch.worktree {
             covers.check_visible("the worktree", worktree)?;
         }
         Ok(covers)
+    }
+
+    /// What `covers` finds before there is an account home.
+    fn covers_here(&self, config: &AcpConfig, launch: &LaunchPlace) -> Result<Covers, String> {
+        let covers = Covers::find(&self.desktop, &self.user_homes(config, launch))?;
+        if let Some(state_dir) = &config.state_dir {
+            covers.check_visible("Akort's state folder", state_dir)?;
+        }
+        Ok(covers)
+    }
+
+    /// Why no sign-in can start here, whatever its home; asked for every account listing, so it logs nothing.
+    pub(crate) fn check_available(&self, config: &AcpConfig) -> Result<(), ProviderUnavailable> {
+        self.keyring.bwrap().map_err(ProviderUnavailable)?;
+        let binary = find_available(&self.lookup)?;
+        self.covers_here(config, &LaunchPlace::default())
+            .and_then(|covers| covers.check_visible(CLI, &binary))
+            .map_err(ProviderUnavailable)
     }
 
     fn user_homes<'a>(&'a self, config: &'a AcpConfig, launch: &'a LaunchPlace) -> Vec<&'a Path> {
@@ -64,7 +81,7 @@ impl ManagedLaunch {
         launch: &LaunchPlace,
     ) -> Result<LocalLoginCommand, String> {
         let covers = self.covers(config, home, launch)?;
-        covers.check_visible("the Antigravity CLI", &binary)?;
+        covers.check_visible(CLI, &binary)?;
         let shown = text(home)?;
         let own = [self.home_flag, &shown, "--app-data-dir", self.app_data];
         let args = config.args.iter().cloned();

@@ -276,6 +276,29 @@ fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
 }
 
 #[test]
+fn a_sign_in_that_could_not_start_is_blocked_with_the_same_reason() {
+    let world = World::new();
+    let blocker = |change: &dyn Fn(&mut AntigravityProvider)| {
+        let mut provider = AntigravityProvider::new(&settings(&world), isolated());
+        provider.launch.desktop = world.desktop();
+        change(&mut provider);
+        let home = world.root.join("new-account");
+        let failed = provider.command(&home).unwrap_err().to_string();
+        assert_eq!(provider.available().unwrap_err().to_string(), failed);
+        failed
+    };
+    let relative = blocker(&|p| p.launch.desktop.runtime_dir = Some("own".into()));
+    assert!(relative.contains("not an absolute path"), "{relative}");
+    let state = blocker(&|p| p.launch.desktop.runtime_dir = Some(world.state_dir()));
+    assert!(state.contains("Akort's state folder"), "{state}");
+    let binary = blocker(&|p| p.launch.desktop.runtime_dir = Some(world.bin()));
+    assert!(binary.contains("the Antigravity CLI"), "{binary}");
+    std::fs::write(world.user_home().join(".gemini"), "").unwrap();
+    let live = blocker(&|_| {});
+    assert!(live.contains("it is not a folder"), "{live}");
+}
+
+#[test]
 fn settings_reach_the_launch() {
     let bridge = McpBridge {
         command: "bridge".into(),

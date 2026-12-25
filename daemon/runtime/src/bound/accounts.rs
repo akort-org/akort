@@ -724,8 +724,9 @@ pub(crate) fn prepare_login(
             (home, None, Some(unnamed))
         }
     };
-    let (command, env) = login_in_home(target, &dir_key, config, &provider, &home)?;
-    let before = match target.providers.login_style(&provider) {
+    let style = target.providers.login_style(&provider);
+    let (command, env) = login_in_home(target, &dir_key, config, &provider, style, &home)?;
+    let before = match style {
         Some(LoginStyle::PasteCode { .. }) => {
             let before = snapshot_home_login(&*target.providers, &provider, &home, owner_uid);
             Some(before.map_err(|error| {
@@ -753,6 +754,7 @@ fn login_in_home(
     dir_key: &Path,
     config: Option<&LocalLoginConfig>,
     provider: &str,
+    style: Option<LoginStyle>,
     home: &Path,
 ) -> Result<(LocalLoginCommand, LoginEnv), LocalLoginOutcome> {
     let refused = |reason: Cow<'static, str>| LocalLoginOutcome::Refused { reason };
@@ -771,12 +773,18 @@ fn login_in_home(
         LocalLoginOutcome::SpawnFailed
     })?;
     let parent = |key: &str| std::env::var_os(key);
-    let env = login_env(&parent, target.providers.catalog(), provider, home, dir_key).map_err(
-        |error| {
-            tracing::warn!(provider, %error, "sign-in refused: it has no environment");
-            refused("sign-in environment unavailable".into())
-        },
-    )?;
+    let env = login_env(
+        &parent,
+        target.providers.catalog(),
+        provider,
+        style,
+        home,
+        dir_key,
+    )
+    .map_err(|error| {
+        tracing::warn!(provider, %error, "sign-in refused: it has no environment");
+        refused("sign-in environment unavailable".into())
+    })?;
     Ok((command, env))
 }
 

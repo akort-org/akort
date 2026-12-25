@@ -54,9 +54,9 @@ pub(crate) fn resolve_binary(lookup: &BinaryLookup) -> Result<PathBuf, ProviderU
     Ok(found.path)
 }
 
-/// The same search without a log line, for asking whether there is a binary at all.
-pub(crate) fn check_available(lookup: &BinaryLookup) -> Result<(), ProviderUnavailable> {
-    find_binary(lookup).map(drop)
+/// The same search without a log line, for asking whether there is a usable binary at all.
+pub(crate) fn find_available(lookup: &BinaryLookup) -> Result<PathBuf, ProviderUnavailable> {
+    find_binary(lookup).map(|found| found.path)
 }
 
 fn find_binary(lookup: &BinaryLookup) -> Result<Found, ProviderUnavailable> {

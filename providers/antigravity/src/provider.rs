@@ -16,7 +16,7 @@ use akort_providers::provider::{
 };
 
 use crate::account_home::{LaunchPlace, ManagedLaunch};
-use crate::binary::{BinaryLookup, check_available, resolve_binary};
+use crate::binary::{BinaryLookup, resolve_binary};
 use crate::covers::Desktop;
 use crate::host_files::HostRoot;
 use crate::isolation::KeyringIsolation;
@@ -176,8 +176,7 @@ impl BrowserLogin for AntigravityProvider {
     }
 
     fn available(&self) -> Result<(), ProviderUnavailable> {
-        self.launch.keyring.bwrap().map_err(ProviderUnavailable)?;
-        check_available(&self.launch.lookup)
+        self.launch.check_available(&self.config)
     }
 }
 

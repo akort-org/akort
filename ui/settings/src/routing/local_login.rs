@@ -83,7 +83,10 @@ pub fn trigger_local_account_login(
     };
     let normalized_provider = normalized_provider.map(normalize_account_harness);
     let Some(normalized_provider) = normalized_provider else {
-        let message = format!("This machine has no account {trimmed_source} any more.");
+        let message = match trimmed_source.as_str() {
+            "" => "No account was chosen.".to_owned(),
+            source => format!("This machine has no account {source} any more."),
+        };
         fail_local_login(trimmed_source, message, cx);
         return;
     };

@@ -20,7 +20,7 @@ fn every_way_to_the_session_is_named_in_the_options() {
         wrapped.args.join(" "),
         format!(
             "--dev-bind / / --tmpfs {} --setenv DBUS_SESSION_BUS_ADDRESS \
-             unix:path=/state/a%20b%2cc%3bd%25/.no-session-bus --unsetenv XDG_RUNTIME_DIR \
+             unix:path=/state/a%20b%2cc%3bd%25/.no-session-bus --setenv BROWSER false --unsetenv XDG_RUNTIME_DIR \
              --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY \
              --unsetenv GNOME_KEYRING_CONTROL --unsetenv KDE_FULL_SESSION -- /bin/x acp",
             world.run_user().display()

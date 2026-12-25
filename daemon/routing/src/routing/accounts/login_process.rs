@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
+use akort_daemon_kernel::login_files::LoginStyle;
 use akort_daemon_kernel::provider_catalog::{HomeContract, ProviderCatalog};
 use tokio::process::{ChildStdin, ChildStdout};
 
@@ -31,6 +32,9 @@ pub(super) const LOGIN_DISPLAY_ENV: &[&str] = if cfg!(target_os = "linux") {
 } else {
     &[]
 };
+
+/// A command that opens nothing; without any `BROWSER`, `xdg-open` would look for one itself.
+const NO_BROWSER: &str = "false";
 
 /// Each XDG base dir a login CLI writes under its isolated home.
 const LOGIN_XDG_DIRS: [(&str, &str); 4] = [
@@ -89,12 +93,13 @@ pub fn login_command(
     }
 }
 
-/// Blocking: on Linux it also writes the browser launcher under `state_dir`, which must be canonical. Refuses a provider the catalog does not name.
+/// Blocking: on Linux it also writes the browser launcher under `state_dir`, which must be canonical. Refuses a provider the catalog does not name; a `PasteCode` sign-in gets no desktop and no browser.
 #[doc(hidden)]
 pub fn login_env(
     parent: ParentEnv<'_>,
     catalog: &ProviderCatalog,
     provider: &str,
+    style: Option<LoginStyle>,
     home: &Path,
     state_dir: &Path,
 ) -> Result<LoginEnv, AccountError> {
@@ -104,9 +109,14 @@ pub fn login_env(
             field: "provider",
             reason: format!("{provider:?} is not a provider of this host"),
         })?;
+    let owner_opens_page = matches!(style, Some(LoginStyle::PasteCode { .. }));
+    let display = match owner_opens_page {
+        true => &[],
+        false => LOGIN_DISPLAY_ENV,
+    };
     let mut env: LoginEnv = LOGIN_ENV_ALLOWLIST
         .iter()
-        .chain(LOGIN_DISPLAY_ENV)
+        .chain(display)
         .filter_map(|key| Some((*key, parent(key)?)))
         .collect();
     env.push(("HOME", home.into()));
@@ -114,6 +124,10 @@ pub fn login_env(
         env.push((name, home.into()));
     }
     env.extend(LOGIN_XDG_DIRS.map(|(key, dir)| (key, home.join(dir).into())));
+    if owner_opens_page {
+        env.push(("BROWSER", NO_BROWSER.into()));
+        return Ok(env);
+    }
     #[cfg(target_os = "linux")]
     env.extend(
         super::browser_launcher::browser(parent, catalog, state_dir).map(|run| ("BROWSER", run)),
