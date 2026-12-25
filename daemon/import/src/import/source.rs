@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Read-only source adapter, run at admission off the writer: strict containment, a bounded walk that never
-//! follows symlinks, a source fingerprint, and inert session transcripts.
+//! Read-only source adapter, run at admission off the writer: strict containment, an O(1) root
+//! identity for repos and directories, a content digest for sessions, and inert session transcripts.
 
-#[cfg(unix)]
-use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::path::Component;
 use std::path::{Path, PathBuf};
 
 use akort_proto::v1::IssueCode;
@@ -34,8 +28,6 @@ pub use crate::fsutil::{
     Uncontained, contained_dir, contained_path, contained_repo, strip_windows_verbatim,
 };
 
-pub(super) const MAX_DEPTH: usize = 32;
-pub(super) const MAX_ENTRIES: usize = 20_000;
 const MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_SESSION_TURNS: usize = 5_000;
 pub(super) const MAX_TURN_BYTES: usize = 64 * 1024;
@@ -126,6 +118,18 @@ pub struct Fingerprint {
     pub digest: String,
 }
 
+impl Fingerprint {
+    /// A live directory's `mtime_ns` and `size` move with every child write, so repos and dirs compare identity only.
+    pub(super) fn same_source(&self, kind: SourceKind, other: &Self) -> bool {
+        match kind {
+            SourceKind::Repo | SourceKind::Dir => {
+                (self.dev, self.ino, &self.digest) == (other.dev, other.ino, &other.digest)
+            }
+            _ => self == other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionTurn {
     pub assistant: bool,
@@ -187,7 +191,7 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
         return Err(invalid());
     }
     let (digest, turns) = match kind {
-        SourceKind::Repo | SourceKind::Dir => (walk(source, &path)?, Vec::new()),
+        SourceKind::Repo | SourceKind::Dir => (root_digest(kind, &source)?, Vec::new()),
         _ => read_session(source, stat.st_size as u64)?,
     };
     Ok(Scan {
@@ -199,14 +203,20 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
     })
 }
 
-/// O(1) writer re-check of the fingerprinted root inode; snapshots defer to their live-safe root check.
+/// O(1) writer re-check of the fingerprinted root identity; snapshots defer to their live-safe root check.
 #[cfg(unix)]
 pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) -> bool {
     if kind.is_snapshot() {
         return super::snapshots::unchanged(kind, Path::new(path), expected);
     }
-    open_source(kind, Path::new(path))
-        .is_ok_and(|(_, stat)| fingerprint(&stat, expected.digest.clone()) == *expected)
+    let Ok((source, stat)) = open_source(kind, Path::new(path)) else {
+        return false;
+    };
+    let digest = match kind {
+        SourceKind::Repo | SourceKind::Dir => root_digest(kind, &source),
+        _ => Ok(expected.digest.clone()),
+    };
+    digest.is_ok_and(|digest| expected.same_source(kind, &fingerprint(&stat, digest)))
 }
 
 /// Opens the source without following a symlink in any component; a repo/dir must be a directory, a session a file.
@@ -256,63 +266,24 @@ fn fingerprint(stat: &Stat, digest: String) -> Fingerprint {
     }
 }
 
-/// Tree-shape digest (paths and entry types, `.git` excluded), walked by fd-relative `openat` without following links.
+/// Identity of a repo's `.git` entry, read through the opened root and never followed; a plain dir has none.
 #[cfg(unix)]
-fn walk(root_fd: OwnedFd, root: &Path) -> Result<String, Rejection> {
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut stack = vec![(root_fd, PathBuf::new(), 0usize)];
-    let mut entries = Vec::new();
-    while let Some((dir, prefix, depth)) = stack.pop() {
-        for entry in rustix::fs::Dir::read_from(&dir).map_err(|_| invalid())? {
-            let entry = entry.map_err(|_| invalid())?;
-            let name = entry.file_name();
-            if name == c"." || name == c".." {
-                continue;
-            }
-            if entries.len() == MAX_ENTRIES {
-                return Err(issue(IssueCode::SliceTooLarge));
-            }
-            let relative = prefix.join(OsStr::from_bytes(name.to_bytes()));
-            let stat =
-                rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| invalid())?;
-            let tag = match FileType::from_raw_mode(stat.st_mode) {
-                FileType::Symlink => {
-                    let target =
-                        rustix::fs::readlinkat(&dir, name, Vec::new()).map_err(|_| invalid())?;
-                    let target = Path::new(OsStr::from_bytes(target.to_bytes()));
-                    if !link_stays_inside(root, &prefix, target) {
-                        return Err(invalid());
-                    }
-                    'l'
-                }
-                FileType::Directory => {
-                    if name == c".git" {
-                        continue;
-                    }
-                    if depth + 1 > MAX_DEPTH {
-                        return Err(issue(IssueCode::SliceTooLarge));
-                    }
-                    let child = rustix::fs::openat(&dir, name, dir_flags, Mode::empty())
-                        .map_err(|_| invalid())?;
-                    stack.push((child, relative.clone(), depth + 1));
-                    'd'
-                }
-                _ => 'f',
-            };
-            entries.push((relative.to_string_lossy().into_owned(), tag));
-        }
+fn root_digest(kind: SourceKind, root: &OwnedFd) -> Result<String, Rejection> {
+    if kind != SourceKind::Repo {
+        return Ok(String::new());
     }
-    Ok(tree_digest(entries))
+    let stat =
+        rustix::fs::statat(root, c".git", AtFlags::SYMLINK_NOFOLLOW).map_err(|_| invalid())?;
+    let tag = match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Symlink => 'l',
+        FileType::Directory => 'd',
+        _ => 'f',
+    };
+    Ok(git_digest(tag, stat_identity(&stat)))
 }
 
-fn tree_digest(mut entries: Vec<(String, char)>) -> String {
-    entries.sort();
-    let mut hasher = Sha256::new();
-    for (path, tag) in &entries {
-        hasher.update(path.as_bytes());
-        hasher.update([0, *tag as u8, b'\n']);
-    }
-    hex::encode(hasher.finalize())
+fn git_digest(tag: char, (dev, ino): (u64, u64)) -> String {
+    format!("git:{tag}:{dev}:{ino}")
 }
 
 /// Portable scan without fd anchoring: links and reparse points are refused outright on open.
@@ -330,7 +301,7 @@ pub fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan, Rejec
     #[cfg(not(windows))]
     let (metadata, (dev, ino)) = (source_metadata(kind, &path)?, (0u64, 0u64));
     let (digest, turns) = match kind {
-        SourceKind::Repo | SourceKind::Dir => (walk_portable(&path)?, Vec::new()),
+        SourceKind::Repo | SourceKind::Dir => (root_digest(kind, &path)?, Vec::new()),
         _ => {
             #[cfg(not(windows))]
             let file = fs::File::open(&path).map_err(|_| invalid())?;
@@ -351,18 +322,21 @@ pub(super) fn unchanged(kind: SourceKind, path: &str, expected: &Fingerprint) ->
     if kind.is_snapshot() {
         return super::snapshots::unchanged(kind, Path::new(path), expected);
     }
+    let path = Path::new(path);
     #[cfg(windows)]
-    {
-        open_source_windows(kind, Path::new(path)).is_ok_and(|(_, meta, (dev, ino))| {
-            portable_fingerprint(&meta, dev, ino, expected.digest.clone()) == *expected
-        })
-    }
+    let opened = open_source_windows(kind, path).map(|(_, meta, identity)| (meta, identity));
     #[cfg(not(windows))]
-    {
-        source_metadata(kind, Path::new(path)).is_ok_and(|meta| {
-            portable_fingerprint(&meta, 0, 0, expected.digest.clone()) == *expected
-        })
-    }
+    let opened = source_metadata(kind, path).map(|meta| (meta, (0u64, 0u64)));
+    let Ok((meta, (dev, ino))) = opened else {
+        return false;
+    };
+    let digest = match kind {
+        SourceKind::Repo | SourceKind::Dir => root_digest(kind, path),
+        _ => Ok(expected.digest.clone()),
+    };
+    digest.is_ok_and(|digest| {
+        expected.same_source(kind, &portable_fingerprint(&meta, dev, ino, digest))
+    })
 }
 
 #[cfg(windows)]
@@ -370,16 +344,8 @@ fn open_source_windows(
     kind: SourceKind,
     path: &Path,
 ) -> Result<(fs::File, fs::Metadata, (u64, u64)), Rejection> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-
     let file = match kind {
-        SourceKind::Repo | SourceKind::Dir => fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path),
+        SourceKind::Repo | SourceKind::Dir => open_entry_no_reparse(path),
         _ => open_no_reparse(path),
     }
     .map_err(|_| invalid())?;
@@ -393,6 +359,19 @@ fn open_source_windows(
     }
     let identity = file_identity(&file).ok_or_else(invalid)?;
     Ok((file, metadata, identity))
+}
+
+/// Opens a file, directory or link itself for metadata only, never traversing a final reparse point.
+#[cfg(windows)]
+fn open_entry_no_reparse(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 /// Opens a file for reading without traversing a final reparse point (symlink or junction).
@@ -461,64 +440,32 @@ fn portable_fingerprint(
     }
 }
 
-/// Same tree-shape digest as the fd walk, but any link or reparse point under the root is refused.
+/// Identity of a repo's `.git` entry, never followed through a link or reparse point; a plain dir has none.
 #[cfg(not(unix))]
-fn walk_portable(root: &Path) -> Result<String, Rejection> {
-    let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
-    let mut entries = Vec::new();
-    while let Some((dir, prefix, depth)) = stack.pop() {
-        for entry in fs::read_dir(&dir).map_err(|_| invalid())? {
-            let entry = entry.map_err(|_| invalid())?;
-            let name = entry.file_name();
-            if entries.len() == MAX_ENTRIES {
-                return Err(issue(IssueCode::SliceTooLarge));
-            }
-            let seg = name.to_string_lossy();
-            let relative = if prefix.is_empty() {
-                seg.into_owned()
-            } else {
-                format!("{prefix}/{seg}")
-            };
-            let metadata = fs::symlink_metadata(entry.path()).map_err(|_| invalid())?;
-            if is_link(&metadata) {
-                return Err(invalid());
-            }
-            let tag = if metadata.is_dir() {
-                if name == ".git" {
-                    continue;
-                }
-                if depth + 1 > MAX_DEPTH {
-                    return Err(issue(IssueCode::SliceTooLarge));
-                }
-                stack.push((entry.path(), relative.clone(), depth + 1));
-                'd'
-            } else {
-                'f'
-            };
-            entries.push((relative, tag));
-        }
+fn root_digest(kind: SourceKind, root: &Path) -> Result<String, Rejection> {
+    if kind != SourceKind::Repo {
+        return Ok(String::new());
     }
-    Ok(tree_digest(entries))
-}
-
-/// Lexically resolves a symlink found under `root/prefix`; it is never followed, only refused if it leaves `root`.
-#[cfg(unix)]
-fn link_stays_inside(root: &Path, prefix: &Path, target: &Path) -> bool {
-    let mut resolved = if target.is_absolute() {
-        PathBuf::new()
-    } else {
-        root.join(prefix)
+    let git = root.join(".git");
+    #[cfg(windows)]
+    let (metadata, identity) = {
+        let file = open_entry_no_reparse(&git).map_err(|_| invalid())?;
+        let metadata = file.metadata().map_err(|_| invalid())?;
+        (metadata, file_identity(&file).ok_or_else(invalid)?)
     };
-    for component in target.components() {
-        match component {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            other => resolved.push(other),
-        }
-    }
-    resolved.starts_with(root)
+    #[cfg(not(windows))]
+    let (metadata, identity) = (
+        fs::symlink_metadata(&git).map_err(|_| invalid())?,
+        (0u64, 0u64),
+    );
+    let tag = if is_link(&metadata) {
+        'l'
+    } else if metadata.is_dir() {
+        'd'
+    } else {
+        'f'
+    };
+    Ok(git_digest(tag, identity))
 }
 
 #[cfg(unix)]
@@ -1600,6 +1547,7 @@ mod tests {
         let parent = TempDir::new("import-race-repo-src");
         let root = fs::canonicalize(&parent.0).unwrap().join("repo");
         fs::create_dir_all(root.join(".git")).unwrap();
+        scan(SourceKind::Repo, root.to_str().unwrap(), &state.0).expect("unswapped root scans");
         let (swapped, moved) = (root.clone(), parent.0.join("moved"));
         hooks::on_before_open(move || {
             fs::rename(&swapped, &moved).unwrap();
@@ -1611,6 +1559,44 @@ mod tests {
             scanned.is_err(),
             "a root replaced after its checks must not be fingerprinted as the checked one"
         );
+    }
+
+    #[test]
+    fn a_root_recheck_ignores_child_writes_but_refuses_a_replaced_root_or_git_entry() {
+        let state = TempDir::new("import-root-state");
+        let parent = TempDir::new("import-root-src");
+        let root = fs::canonicalize(&parent.0).unwrap().join("repo");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let raw = root.to_str().unwrap();
+        for kind in [SourceKind::Repo, SourceKind::Dir] {
+            let before = scan(kind, raw, &state.0).unwrap();
+            for n in 0..200 {
+                fs::write(root.join(format!("{}-{n}", kind.as_str())), "x").unwrap();
+            }
+            assert!(unchanged(kind, &before.path, &before.fingerprint));
+            let after = scan(kind, raw, &state.0).unwrap();
+            assert!(before.fingerprint.same_source(kind, &after.fingerprint));
+        }
+
+        let repo = scan(SourceKind::Repo, raw, &state.0).unwrap();
+        let dir = scan(SourceKind::Dir, raw, &state.0).unwrap();
+        fs::rename(root.join(".git"), root.join("old-git")).unwrap();
+        assert!(!unchanged(SourceKind::Repo, &repo.path, &repo.fingerprint));
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(!unchanged(SourceKind::Repo, &repo.path, &repo.fingerprint));
+        assert!(unchanged(SourceKind::Dir, &dir.path, &dir.fingerprint));
+
+        let moved = parent.0.join("moved");
+        fs::rename(&root, &moved).unwrap();
+        assert!(!unchanged(SourceKind::Dir, &dir.path, &dir.fingerprint));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&moved, &root).unwrap();
+            assert!(!unchanged(SourceKind::Dir, &dir.path, &dir.fingerprint));
+            fs::remove_file(&root).unwrap();
+        }
+        fs::create_dir_all(root.join(".git")).unwrap();
+        assert!(!unchanged(SourceKind::Dir, &dir.path, &dir.fingerprint));
     }
 
     #[test]

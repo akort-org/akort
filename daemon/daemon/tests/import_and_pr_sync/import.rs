@@ -11,6 +11,9 @@ use akort_daemon::{Actor, AkortDaemon, v1};
 
 use crate::common::*;
 
+#[path = "import_live_repo.rs"]
+mod live_repo;
+
 fn seeded(name: &str) -> (TestDir, Arc<AkortDaemon>) {
     let dir = TestDir::new(name);
     let daemon = open_seeded(&dir, clock());
@@ -549,14 +552,22 @@ async fn preview_rejects_sources_outside_strict_containment() {
     std::os::unix::fs::symlink(&path, &linked).expect("root symlink");
     assert_rejected(&preview(&daemon, &linked.to_string_lossy()).await, invalid);
 
-    std::os::unix::fs::symlink(outside.path(), source.path().join("src/escape")).expect("escape");
-    assert_rejected(&preview(&daemon, &path).await, invalid);
-    std::fs::remove_file(source.path().join("src/escape")).expect("unlink escape");
+    make_repo(&link_root.path().join("real/repo"));
     std::os::unix::fs::symlink(
-        source.path().join("src/main.rs"),
-        source.path().join("alias"),
+        link_root.path().join("real"),
+        link_root.path().join("parent-link"),
     )
-    .expect("inner symlink");
+    .expect("ancestor symlink");
+    let through_ancestor = link_root.path().join("parent-link/repo");
+    assert_rejected(
+        &preview(&daemon, &through_ancestor.to_string_lossy()).await,
+        invalid,
+    );
+
+    let bin = source.path().join(".venv/bin");
+    std::fs::create_dir_all(&bin).expect("venv");
+    std::os::unix::fs::symlink(outside.path().join("secret"), bin.join("python"))
+        .expect("external symlink");
     assert_accepted(&preview(&daemon, &path).await);
 
     assert_eq!(imports(&daemon), 1, "rejected previews persist no rows");
@@ -579,11 +590,6 @@ async fn stage_and_commit_refuse_a_source_removed_or_replaced_since_preview() {
     );
     assert_eq!(state(&daemon, &replaced), "previewed");
 
-    let staged = import_id(&preview(&daemon, &path).await);
-    assert_accepted(&stage(&daemon, &staged).await);
-    std::fs::write(root.join("added.rs"), "// new").expect("tree change");
-    assert_rejected(&commit(&daemon, &staged).await, IssueCode::RevisionConflict);
-
     let removed = import_id(&preview(&daemon, &path).await);
     assert_accepted(&stage(&daemon, &removed).await);
     std::fs::remove_dir_all(&root).expect("remove source");
@@ -593,6 +599,13 @@ async fn stage_and_commit_refuse_a_source_removed_or_replaced_since_preview() {
     );
     assert_eq!(state(&daemon, &removed), "staged");
     assert!(projects_at(&daemon, &path).is_empty());
+
+    make_repo(&root);
+    let edited_tree = import_id(&preview(&daemon, &path).await);
+    assert_accepted(&stage(&daemon, &edited_tree).await);
+    std::fs::write(root.join("added.rs"), "// new").expect("tree change");
+    assert_accepted(&commit(&daemon, &edited_tree).await);
+    assert_eq!(projects_at(&daemon, &path).len(), 1);
 
     let session = parent.path().join("session.jsonl");
     std::fs::write(&session, "{\"role\":\"user\",\"content\":\"one\"}\n").expect("session");

@@ -1535,21 +1535,21 @@ fn advance(
     Ok(from)
 }
 
-/// Strict root+digest fence for repo/session imports; live-safe root containment fence for snapshots.
+/// Root-identity fence for repos and dirs, content fence for sessions; live-safe root containment fence for snapshots.
 fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejection> {
     let stale = || revision_conflict(row.record.revision().saturating_sub(1));
     let scan = scan.map_err(|_| stale())?;
+    let Some(expected) = row.record.fingerprint.as_ref() else {
+        return Err(stale());
+    };
     if row.kind.is_snapshot() {
-        let Some(expected) = row.record.fingerprint.as_ref() else {
-            return Err(stale());
-        };
         if scan.path != row.path || !source::unchanged(row.kind, &scan.path, expected) {
             return Err(stale());
         }
         return Ok(scan);
     }
     if scan.path != row.path
-        || row.record.fingerprint.as_ref() != Some(&scan.fingerprint)
+        || !expected.same_source(row.kind, &scan.fingerprint)
         || !source::unchanged(row.kind, &scan.path, &scan.fingerprint)
     {
         return Err(stale());

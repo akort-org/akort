@@ -11,9 +11,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::source::{
-    Fingerprint, MAX_DEPTH, MAX_ENTRIES, MAX_SESSION_TURNS, MAX_TURN_BYTES, Scan, ScannedItem,
-    SourceKind, clip, contained_path, content_text, is_sensitive_key_name, rejected,
-    scrub_session_text,
+    Fingerprint, MAX_SESSION_TURNS, MAX_TURN_BYTES, Scan, ScannedItem, SourceKind, clip,
+    contained_path, content_text, is_sensitive_key_name, rejected, scrub_session_text,
 };
 use crate::error::{Rejection, invalid, unsupported};
 
@@ -27,6 +26,8 @@ pub(crate) const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 #[allow(dead_code)]
 pub(crate) const MAX_SNAPSHOT_TURNS: usize = MAX_SESSION_TURNS;
 pub(crate) const MAX_ITEM_SOURCE_PATH_BYTES: usize = 1536;
+const MAX_DEPTH: usize = 32;
+const MAX_ENTRIES: usize = 20_000;
 const MAX_SNAPSHOT_DB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IMPORT_THREADS: usize = 250;
 const MAX_PREVIEW_CLAUDE_SESSIONS: usize = 150;
