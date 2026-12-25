@@ -19,7 +19,7 @@ use super::actions::{open_add_form, toggle};
 use super::copy::{Stage, StepView, either};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
-    added_pill, failed_actions, provider_mark, row_lead, row_text, sign_in_actions,
+    added_pill, code_form, failed_actions, provider_mark, row_lead, row_text, sign_in_actions,
 };
 use super::state::name_input;
 
@@ -114,7 +114,13 @@ fn trailing(
     })
 }
 
-fn account_row(row: &AccountRow, locked: bool, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+fn account_row(
+    session: &DesktopSession,
+    row: &AccountRow,
+    locked: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     let tick_id = format!("accounts-tick-{}", row.id);
     let selector = tick_id.clone();
     let row_id = row.id.clone();
@@ -168,6 +174,7 @@ fn account_row(row: &AccountRow, locked: bool, bump: f32, cx: &mut Context<Deskt
                 .pr(px(16.0))
                 .pb(px(12.0))
         }))
+        .children(code_form(session, row, bump, cx))
 }
 
 fn add_another(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> Stateful<Div> {
@@ -222,12 +229,17 @@ fn list_card(rows: Vec<AnyElement>) -> Div {
         .children(divided)
 }
 
-pub(super) fn render_accounts(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+pub(super) fn render_accounts(
+    session: &DesktopSession,
+    view: &StepView,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     let locked = view.stage == Stage::Copying;
     let mut rows: Vec<AnyElement> = view
         .rows
         .iter()
-        .map(|row| account_row(row, locked, bump, cx).into_any_element())
+        .map(|row| account_row(session, row, locked, bump, cx).into_any_element())
         .collect();
     if !locked && view.can_add() {
         rows.push(add_another(view, bump, cx).into_any_element());

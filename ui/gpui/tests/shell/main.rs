@@ -12,9 +12,12 @@ mod onboarding_accounts;
 #[path = "onboarding_accounts/host.rs"]
 mod onboarding_host;
 mod onboarding_many;
+mod onboarding_paste_code;
 mod onboarding_providers;
 mod onboarding_redesign;
 mod overlay_focus;
+#[path = "../paste_code_host/mod.rs"]
+mod paste_code_host;
 mod pr_diff_close;
 mod setup_skip;
 mod shell_chrome;

@@ -6,7 +6,8 @@ use super::add_source::with_form;
 use super::*;
 use account_setup::ProviderBinding;
 use akort_ui_kit::components::Tone;
-use akort_ui_session::providers::{descriptor, provider_title};
+use akort_ui_session::paste_code_form::{PasteCodeStep, keep_code_fields, render_paste_code_form};
+use akort_ui_session::providers::{descriptor, hooks, provider_title};
 use akort_ui_session::session::{NamedSignIn, NamedSignInPhase, RefusedAt};
 use gpui::Stateful;
 
@@ -99,6 +100,12 @@ pub(super) fn render_sign_in(
     let form = with_form(cx.entity_id(), |form| form.clone());
     let sign_in = form.sign_in(session);
     let phase = sign_in.map(|sign_in| session.named_sign_in_phase(sign_in));
+    let code_step = phase.as_ref().and_then(PasteCodeStep::of);
+    let waits = sign_in.filter(|_| code_step == Some(PasteCodeStep::AwaitingCode));
+    keep_code_fields(
+        |provider, account| waits.is_some_and(|sign_in| sign_in.is_for(provider, account)),
+        cx,
+    );
     let snapshot = &session.snapshot;
     let title = binding.map(|bound| provider_title(snapshot, &bound.provider));
     let title = title.as_deref();
@@ -106,6 +113,9 @@ pub(super) fn render_sign_in(
     let blocked = blocker.clone().or(blocked);
     let provider = binding.and_then(|bound| descriptor(snapshot, &bound.provider));
     let blocker_notice = provider.and_then(|provider| render_blocker(provider, bump));
+    if let Some((sign_in, step)) = sign_in.zip(code_step) {
+        return render_code_step(session, sign_in, step, bump, cx);
+    }
     if let Some(((sign_in, phase), title)) = sign_in.zip(phase.as_ref()).zip(title) {
         let ended = |message: String, cx: &mut Context<DesktopSession>| {
             col()
@@ -116,10 +126,7 @@ pub(super) fn render_sign_in(
         };
         match phase {
             NamedSignInPhase::Added => return render_connected(sign_in, title, bump, cx),
-            NamedSignInPhase::Open
-            | NamedSignInPhase::Preparing
-            | NamedSignInPhase::AwaitingCode
-            | NamedSignInPhase::Finishing => {
+            NamedSignInPhase::Open => {
                 return render_started(sign_in, title, false, None, bump, cx);
             }
             NamedSignInPhase::AlreadyConnected { label } => {
@@ -135,10 +142,21 @@ pub(super) fn render_sign_in(
                 let refusal = refusal_text(*at, message);
                 return render_started(sign_in, title, false, Some(refusal), bump, cx);
             }
-            NamedSignInPhase::Starting | NamedSignInPhase::Refused { .. } => {}
+            NamedSignInPhase::Starting
+            | NamedSignInPhase::Preparing
+            | NamedSignInPhase::AwaitingCode
+            | NamedSignInPhase::Finishing
+            | NamedSignInPhase::Refused { .. } => {}
         }
     }
+    let takes_code = provider.is_some_and(|provider| hooks(provider).login_paste_code);
     let (text, label) = match title {
+        Some(title) if takes_code => (
+            format!(
+                "Opens {title}'s own sign-in page in your browser. The account appears in your list once it is verified."
+            ),
+            format!("Sign in to {title}"),
+        ),
         Some(title) => (
             format!(
                 "Opens {title}'s own sign-in on {}. The account appears in your list once it is verified.",
@@ -205,6 +223,26 @@ fn again_row(starting: bool, blocked: Option<String>, cx: &mut Context<DesktopSe
         .gap(px(8.0))
         .child(again.debug_selector(|| ID.to_owned()))
         .child(accounts_button("add-account-back", "Back to Accounts", cx))
+}
+
+/// A sign-in that ends with a pasted code; the host refuses a second one while it runs.
+fn render_code_step(
+    session: &DesktopSession,
+    sign_in: &NamedSignIn,
+    step: PasteCodeStep,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let account = &sign_in.account.account_id;
+    let form = (step == PasteCodeStep::AwaitingCode)
+        .then(|| render_paste_code_form(session, &sign_in.provider, account, bump, cx));
+    let selector = format!("add-account-code-step:{}", step.text());
+    col()
+        .debug_selector(|| "add-account-started".to_owned())
+        .gap(px(12.0))
+        .child(line(step.text().to_owned(), bump).debug_selector(move || selector))
+        .children(form)
+        .child(row().child(accounts_button("add-account-back", "Back to Accounts", cx)))
 }
 
 fn render_started(

@@ -9,11 +9,14 @@ mod environments;
 mod environments_support;
 mod model_policy;
 mod named_sign_in;
+#[path = "../paste_code_host/mod.rs"]
+mod paste_code_host;
 mod settings_accounts;
 mod settings_add_account;
 mod settings_app_tools;
 mod settings_machines_usage;
 mod settings_models;
+mod settings_paste_code;
 mod settings_project;
 mod settings_project_revisions;
 mod settings_provider;

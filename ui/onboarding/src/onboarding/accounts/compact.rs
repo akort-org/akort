@@ -20,8 +20,8 @@ use super::actions::{open_add_form, toggle, toggle_all};
 use super::copy::{Stage, StepView};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
-    ButtonLook, added_pill, failed_actions, icon_button, provider_mark, row_lead, row_text,
-    sign_in_actions,
+    ButtonLook, added_pill, code_form, failed_actions, icon_button, provider_mark, row_lead,
+    row_text, sign_in_actions,
 };
 use super::rename::{self, draft_input};
 use super::state::{row_focus, step};
@@ -293,6 +293,7 @@ struct Place {
 }
 
 fn compact_row(
+    session: &DesktopSession,
     row: &AccountRow,
     place: Place,
     locked: bool,
@@ -382,9 +383,15 @@ fn compact_row(
         })
         .child(columns)
         .children(below)
+        .children(code_form(session, row, bump, cx))
 }
 
-pub(super) fn render_compact(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+pub(super) fn render_compact(
+    session: &DesktopSession,
+    view: &StepView,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     let locked = view.stage == Stage::Copying;
     let rows = &view.rows;
     let rows: Vec<Div> = (0..rows.len())
@@ -394,7 +401,7 @@ pub(super) fn render_compact(view: &StepView, bump: f32, cx: &mut Context<Deskto
                 first: at == 0 || rows[at - 1].group() != rows[at].group(),
                 last: at + 1 == rows.len(),
             };
-            compact_row(&rows[at], place, locked, bump, cx)
+            compact_row(session, &rows[at], place, locked, bump, cx)
         })
         .collect();
     let scroll = step(cx).scroll.clone();

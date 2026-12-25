@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use akort_client::{StoreSnapshot, account_provider, v1};
 
+use akort_ui_session::paste_code_form::PasteCodeStep;
 use akort_ui_session::session::{
     AccountCopyFailure, AccountCopyState, AccountsBatch, NamedSignInPhase, RefusedAt,
 };
@@ -121,6 +122,8 @@ pub(super) struct AccountRow {
     pub(super) renaming: bool,
     pub(super) source: RowSource,
     pub(super) state: RowState,
+    /// How far its sign-in is, when that ends with a pasted code.
+    pub(super) code_step: Option<PasteCodeStep>,
 }
 
 impl AccountRow {
@@ -132,6 +135,11 @@ impl AccountRow {
     pub(super) fn group(&self) -> (bool, usize, &str) {
         let open = self.source == RowSource::SignIn && self.state != RowState::Added;
         (open, self.provider.order, &self.provider.key)
+    }
+
+    /// The id of the account a sign-in row is for.
+    pub(super) fn sign_in_account(&self) -> &str {
+        self.id.strip_prefix(SIGN_IN_ROW).unwrap_or(&self.id)
     }
 
     /// The account behind it can be used now.
@@ -272,6 +280,7 @@ pub(super) fn account_rows(
             renaming: row.draft.is_some() && matches!(state, RowState::Ready { .. }),
             source: RowSource::ThisComputer,
             state,
+            code_step: None,
         });
     }
     for sign_in in sign_ins {
@@ -318,6 +327,7 @@ pub(super) fn account_rows(
             renaming: false,
             source: RowSource::SignIn,
             state,
+            code_step: PasteCodeStep::of(&sign_in.phase),
         });
     }
     let own = snapshot
@@ -332,6 +342,7 @@ pub(super) fn account_rows(
         renaming: false,
         source: RowSource::Akort,
         state: RowState::Added,
+        code_step: None,
     }));
     // Open sign-ins come last; the sort is stable, so found rows keep their order before older accounts.
     rows.sort_by(|a, b| a.group().cmp(&b.group()));

@@ -780,6 +780,7 @@ name = "akort-gpui"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-client-core",
  "akort-proto",
  "akort-ui-chat",
  "akort-ui-design",

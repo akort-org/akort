@@ -1,6 +1,8 @@
 //! What the capture harness shows on Step 01. Everything is made up and only the demo host gets it.
 
-use akort_client::shadow::atlas::{HARNESS_CLAUDE as CLAUDE, HARNESS_CODEX as CODEX};
+use akort_client::shadow::atlas::{
+    HARNESS_CLAUDE as CLAUDE, HARNESS_CODEX as CODEX, HARNESS_OPENCODE,
+};
 use akort_client::v1;
 use gpui::Context;
 
@@ -46,7 +48,7 @@ pub(super) fn fill(
         OnboardingCapture::Checking | OnboardingCapture::None => Vec::new(),
         OnboardingCapture::Many => {
             step.issues = vec![v1::LocalLoginIssue {
-                provider_key: "opencode".to_owned(),
+                provider_key: HARNESS_OPENCODE.to_owned(),
                 source_path: "/home/me/.local/share/opencode".to_owned(),
                 reason: "this login was found, but it cannot be copied".to_owned(),
                 uncopyable: true,

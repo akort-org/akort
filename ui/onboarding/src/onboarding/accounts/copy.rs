@@ -280,6 +280,10 @@ fn headline(
             );
             return ("The sign-in did not finish".to_owned(), subtitle);
         }
+        Stage::SigningIn if rows.iter().any(|row| row.code_step.is_some()) => (
+            "Finish signing in",
+            "Akort adds the account once the sign-in is done and its code is checked.",
+        ),
         Stage::SigningIn => (
             "Finish signing in",
             "Akort adds the account once the sign-in in your browser is done.",

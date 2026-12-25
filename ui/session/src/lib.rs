@@ -12,6 +12,8 @@ pub mod mission_lookup;
 #[doc(hidden)]
 pub mod open_chats;
 #[doc(hidden)]
+pub mod paste_code_form;
+#[doc(hidden)]
 pub mod pr_summary;
 #[doc(hidden)]
 pub mod project_index;

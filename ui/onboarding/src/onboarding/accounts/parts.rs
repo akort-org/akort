@@ -8,6 +8,7 @@ use gpui::{
 
 use akort_ui_kit::components;
 use akort_ui_kit::theme::{self, Token};
+use akort_ui_session::paste_code_form::{PasteCodeStep, render_paste_code_form};
 use akort_ui_session::session::DesktopSession;
 
 use super::super::chrome::{
@@ -16,8 +17,11 @@ use super::super::chrome::{
 };
 use super::actions::{change_refused_name, copy_rows, sign_in_instead};
 use super::copy::failure_sentence;
-use super::model::{AccountRow, RowSource, RowState, SIGN_IN_ROW};
+use super::model::{AccountRow, RowSource, RowState};
 use super::provider::ProviderView;
+
+/// Past the padding and the mark of a row; its text starts too far right for a form in the smallest window.
+const FORM_X: f32 = 46.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ButtonLook {
@@ -168,7 +172,10 @@ pub(super) fn row_text(row: &AccountRow) -> (String, String) {
             }
         }
         RowState::SigningIn { opening: true } => "Opening the sign-in…".to_owned(),
-        RowState::SigningIn { opening: false } => "Finish signing in in your browser.".to_owned(),
+        RowState::SigningIn { opening: false } => match row.code_step {
+            Some(step) => step.text().to_owned(),
+            None => "Finish signing in in your browser.".to_owned(),
+        },
         RowState::SignInFailed { reason, .. } => reason.clone(),
     };
     (title, detail)
@@ -197,12 +204,8 @@ pub(super) fn sign_in_actions(
 ) -> Div {
     let (provider, name) = (row.provider.key.clone(), row.name.clone());
     let dismissed = provider.clone();
-    let ended = !matches!(row.state, RowState::SigningIn { .. });
-    let id = row
-        .id
-        .strip_prefix(SIGN_IN_ROW)
-        .unwrap_or(&row.id)
-        .to_owned();
+    let signing_in = matches!(row.state, RowState::SigningIn { .. });
+    let id = row.sign_in_account().to_owned();
     let dismiss = small_button(
         format!("accounts-dismiss-{}", row.id),
         "Dismiss".to_owned(),
@@ -225,6 +228,10 @@ pub(super) fn sign_in_actions(
         }));
         return actions().child(dismiss).child(change);
     }
+    // The host refuses a second sign-in while one waits for its code.
+    if row.code_step.is_some() {
+        return actions().child(dismiss);
+    }
     let again = sign_in_button(
         &row.provider,
         format!("accounts-sign-in-{}", row.id),
@@ -234,10 +241,23 @@ pub(super) fn sign_in_actions(
         cx,
         move |s, cx| s.start_named_sign_in(&provider, &name, cx),
     );
-    actions().when(ended, |el| el.child(dismiss)).when(
+    actions().when(!signing_in, |el| el.child(dismiss)).when(
         !matches!(row.state, RowState::SigningIn { opening: true }),
         |el| el.child(again),
     )
+}
+
+/// Where the code of the row's sign-in is pasted, while it waits for one.
+pub(super) fn code_form(
+    session: &DesktopSession,
+    row: &AccountRow,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<Div> {
+    let (provider, account) = (&row.provider.key, row.sign_in_account());
+    (row.code_step == Some(PasteCodeStep::AwaitingCode))
+        .then(|| render_paste_code_form(session, provider, account, bump, cx))
+        .map(|form| form.pl(px(FORM_X)).pr(px(16.0)).pb(px(16.0)))
 }
 
 /// Starts a sign-in, unless the host cannot open one for `provider` now.

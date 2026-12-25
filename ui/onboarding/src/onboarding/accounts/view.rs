@@ -8,6 +8,7 @@ use gpui::{
 
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
+use akort_ui_session::paste_code_form::{PasteCodeStep, keep_code_fields};
 use akort_ui_session::session::DesktopSession;
 
 use super::super::chrome::{TEXT_MUTED, TEXT_TERTIARY, footer_bar, quiet_cta_btn};
@@ -144,14 +145,25 @@ pub(in crate::onboarding) fn render_step_accounts(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> StepContent {
+    let waiting = view
+        .rows
+        .iter()
+        .filter(|row| view.adding.is_none() && row.code_step == Some(PasteCodeStep::AwaitingCode));
+    keep_code_fields(
+        |provider, account| {
+            let mut waiting = waiting.clone();
+            waiting.any(|row| *row.provider.key == *provider && row.sign_in_account() == account)
+        },
+        cx,
+    );
     if let Some(provider) = &view.adding {
         let mut content = render_add_form(session, view, bump, provider, cx);
         content.head = content.head.child(focus_requests());
         return content;
     }
     let accounts = |cx: &mut Context<DesktopSession>| match view.compact {
-        true => render_compact(view, bump, cx),
-        false => render_accounts(view, bump, cx),
+        true => render_compact(session, view, bump, cx),
+        false => render_accounts(session, view, bump, cx),
     };
     let body = column();
     let notice = view.notice.as_deref();
