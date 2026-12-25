@@ -228,7 +228,7 @@ mod unix {
             home: home.to_path_buf(),
             reason,
         };
-        let plain: std::path::PathBuf = plain_absolute(home, "home_path")?.components().collect();
+        let plain = plain_absolute(home, "home_path")?;
         let dir =
             CheckedDir::open_exact(&plain, uid, FolderRule::OwnedByUser).map_err(|error| {
                 tracing::warn!(code = "login_home_refused", %error, "an isolated home was refused");

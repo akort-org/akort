@@ -279,14 +279,6 @@ impl Scanner<'_> {
                 logins.push(login);
             }
         }
-        for login in &mut logins {
-            if login.keys.len() > MAX_KEYS_PER_LOGIN {
-                let left = login.keys.len() - MAX_KEYS_PER_LOGIN;
-                login.keys.truncate(MAX_KEYS_PER_LOGIN);
-                let reason = format!("{left} more account keys of this login are not listed");
-                self.issue(login.provider, Path::new(&login.source_path), reason);
-            }
-        }
         if logins.len() > MAX_LOGINS {
             let left = logins.len() - MAX_LOGINS;
             logins.truncate(MAX_LOGINS);
@@ -294,6 +286,14 @@ impl Scanner<'_> {
             self.issue("", Path::new(""), reason);
             // First, so that the issue cap cannot hide it.
             self.issues.rotate_right(1);
+        }
+        for login in &mut logins {
+            if login.keys.len() > MAX_KEYS_PER_LOGIN {
+                let left = login.keys.len() - MAX_KEYS_PER_LOGIN;
+                login.keys.truncate(MAX_KEYS_PER_LOGIN);
+                let reason = format!("{left} more account keys of this login are not listed");
+                self.issue(login.provider, Path::new(&login.source_path), reason);
+            }
         }
         if self.issues.len() > MAX_ISSUES {
             let left = self.issues.len() - (MAX_ISSUES - 1);

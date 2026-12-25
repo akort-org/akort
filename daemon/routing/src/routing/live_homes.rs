@@ -46,6 +46,7 @@ mod tests {
     use super::*;
 
     const CHILD_HOME: &str = "AKORT_TEST_LIVE_HOMES_CHILD";
+    const CHILD_DONE: &str = "child checked every entry";
 
     fn under(user_home: &Path, dir: &[&str]) -> PathBuf {
         dir.iter()
@@ -58,6 +59,14 @@ mod tests {
         std::fs::create_dir_all(&isolated).unwrap();
         for dir in LIVE_CLI_DIRS {
             let live = under(user_home, dir);
+            for depth in 0..dir.len() {
+                let above = under(user_home, &dir[..depth]);
+                let refused = verify_isolated_cli_home(&above, extra);
+                assert!(
+                    refused.is_err_and(|reason| reason.contains("overlaps the live CLI home")),
+                    "{above:?} above the absent {live:?}"
+                );
+            }
             let state = live.join("state");
             std::fs::create_dir_all(&state).unwrap();
             let pool = AccountPool::new(&state, given, Arc::new(Shown::default())).unwrap();
@@ -108,33 +117,49 @@ mod tests {
         assert_every_entry_is_refused(&user_home, Some(&user_home));
     }
 
-    // Runs itself again with a temp HOME, so the real one is not involved.
-    #[test]
-    fn live_entries_refuse_a_home_under_the_env_home_without_a_given_one() {
+    /// Runs `test` again in a child with a temp HOME, so the real one is not involved; the child gets that HOME back.
+    fn in_child_with_temp_home(test: &str) -> Option<PathBuf> {
         if let Some(user_home) = std::env::var_os(CHILD_HOME) {
             let user_home = PathBuf::from(user_home);
             assert_eq!(env_user_home().as_deref(), Some(user_home.as_path()));
-            assert_every_entry_is_refused(&user_home, None);
-            println!("child checked every entry");
-            return;
+            return Some(user_home);
         }
         let dir = Dir::new();
         let user_home = dir.0.join("home");
+        let test = format!("routing::live_homes::tests::{test}");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "routing::live_homes::tests::live_entries_refuse_a_home_under_the_env_home_without_a_given_one",
-                "--nocapture",
-            ])
+            .args(["--exact", &test, "--nocapture"])
             .env("HOME", &user_home)
             .env(CHILD_HOME, &user_home)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("child checked every entry"),
+            output.status.success() && stdout.contains(CHILD_DONE),
             "{stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        None
+    }
+
+    #[test]
+    fn live_entries_refuse_a_home_under_the_env_home_without_a_given_one() {
+        let test = "live_entries_refuse_a_home_under_the_env_home_without_a_given_one";
+        if let Some(user_home) = in_child_with_temp_home(test) {
+            assert_every_entry_is_refused(&user_home, None);
+            println!("{CHILD_DONE}");
+        }
+    }
+
+    #[test]
+    fn live_entries_refuse_a_home_under_either_of_two_user_homes() {
+        let test = "live_entries_refuse_a_home_under_either_of_two_user_homes";
+        if let Some(env_home) = in_child_with_temp_home(test) {
+            let given = env_home.with_file_name("given");
+            for user_home in [&env_home, &given] {
+                assert_every_entry_is_refused(user_home, Some(&given));
+            }
+            println!("{CHILD_DONE}");
+        }
     }
 }

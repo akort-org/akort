@@ -144,6 +144,46 @@ fn login_scan_caps_logins_issues_and_keys_with_a_row_each() {
 }
 
 #[test]
+fn login_scan_names_no_missing_keys_of_a_login_it_left_out() {
+    let fix = Fixture::new();
+    let wide = CandidateFolder::EachChild {
+        parent: &["profiles"],
+        max_children: 65,
+        then: &["login"],
+    };
+    let many: Vec<_> = (0..17).map(|n| format!("key={}", key(n))).collect();
+    for n in 0..64 {
+        fix.put(&format!("profiles/{n:02}/login/first"), "ok");
+    }
+    fix.put("profiles/64/login/first", many.join(" "));
+    let found = scan(&fix, &candidates(vec![wide]));
+    assert_eq!(found.logins.len(), MAX_LOGINS);
+    assert_eq!(found.issues.len(), 1);
+    assert!(found.issues[0].reason.starts_with("1 more logins"));
+}
+
+#[test]
+fn login_scan_of_a_linked_home_works_with_and_without_a_trailing_slash() {
+    let fix = Fixture::new();
+    fix.put("best/first", "ok");
+    let linked = fix.user.with_file_name("linked-user");
+    symlink(&fix.user, &linked).unwrap();
+    symlink(fix.user.join("best"), fix.user.join("alias")).unwrap();
+    let port = candidates(vec![
+        CandidateFolder::Fixed(&["best"]),
+        CandidateFolder::Fixed(&["alias"]),
+    ]);
+    for home in [linked.clone(), linked.join("")] {
+        let found = scan_logins(&port, Some(&home), uid());
+        assert_eq!(found.logins.len(), 1);
+        let source = linked.join("best");
+        assert_eq!(found.logins[0].source_path, source.to_str().unwrap());
+        assert_eq!(found.issues.len(), 1);
+        assert_eq!(found.issues[0].reason, "alias must not be a symlink");
+    }
+}
+
+#[test]
 fn login_scan_stops_at_its_byte_budgets_with_a_row() {
     let fix = Fixture::new();
     let files = &["one.json", "two.json"];
@@ -161,12 +201,12 @@ fn login_scan_stops_at_its_byte_budgets_with_a_row() {
         max_bytes: MAX_SIDE_BYTES,
     };
     let port = TestPort::new(vec![EACH], vec![side], vec![trace]);
-    for n in 0..16 {
+    for n in 0..17 {
         let mut body = vec![b' '; MAX_TRACE_FILE_BYTES - 2];
         body.extend(b"{}");
         fix.put(&format!("held/{n:02}/one.json"), body);
     }
-    fix.put("held/16/one.json", "");
+    fix.put("held/17/one.json", "{}");
     for name in ["a", "b"] {
         fix.put(&format!("profiles/{name}/login/first"), "ok");
         let side = vec![b' '; MAX_SIDE_BYTES / 2 + 1];
@@ -177,10 +217,18 @@ fn login_scan_stops_at_its_byte_budgets_with_a_row() {
     let over: Vec<_> = found
         .issues
         .iter()
-        .filter(|issue| issue.reason.contains("reached the limit"))
-        .map(|issue| (issue.provider, issue.source_path.rsplit('/').nth(1)))
+        .map(|issue| {
+            assert!(issue.reason.contains("reached the limit"), "{issue:?}");
+            let path = Path::new(&issue.source_path).strip_prefix(&fix.user);
+            (issue.provider, path.unwrap().to_str().unwrap())
+        })
         .collect();
-    assert_eq!(over, [("two", Some("b")), ("held", Some("held"))]);
+    let expected = [
+        ("two", "profiles/b/login"),
+        ("held", "held/15"),
+        ("held", "held/16"),
+    ];
+    assert_eq!(over, expected);
 }
 
 #[test]
@@ -203,12 +251,11 @@ fn login_scan_mentions_a_login_it_cannot_copy_but_not_an_empty_one() {
         assert_eq!(found.issues[0].reason, "one.json is not a JSON object");
     }
     // `two` has an import hook, so its own traces are never read.
-    let importable = TestPort::new(
-        vec![CandidateFolder::Fixed(&["own"])],
-        Vec::new(),
-        Vec::new(),
-    );
-    assert_eq!(scan(&fix, &importable), LoginScan::default());
+    std::fs::write(&file, r#"{"token":"sekret"}"#).unwrap();
+    let found = scan(&fix, &port);
+    let providers: Vec<_> = found.issues.iter().map(|issue| issue.provider).collect();
+    assert!(port.catalog().entries()[0].meta.uncopyable_traces.len() == 1);
+    assert_eq!(providers, ["held"]);
 }
 
 #[test]

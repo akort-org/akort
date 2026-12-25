@@ -3,14 +3,14 @@
 
 mod folder;
 #[cfg(all(test, unix))]
+mod path_tests;
+#[cfg(all(test, unix))]
 pub(super) mod test_port;
 #[cfg(all(test, unix))]
 mod tests;
 mod write;
 
-use std::path::Path;
-#[cfg(unix)]
-use std::path::{Component, PathBuf};
+use std::path::{Path, PathBuf};
 
 use akort_daemon_kernel::login_files::{LoginConflict, LoginFiles, LoginLayout, SidePlace};
 use akort_proto::upstream_identity::UpstreamIdentity;
@@ -148,10 +148,7 @@ pub fn stage_login(
     let layout = port.login_layout(provider).ok_or_else(|| {
         bad_import("provider runtime does not yet support isolated local credential import")
     })?;
-    // A trailing slash would make every "last component is no link" check follow it.
-    let source: PathBuf = plain_absolute(source, "import_source_path")?
-        .components()
-        .collect();
+    let source = plain_absolute(source, "import_source_path")?;
     let folder = open_source(state_dir, &source, user_home, uid)?;
     let found = FoundLogin::read(provider, layout, folder, &mut { usize::MAX })
         .map_err(bad_import)?
@@ -185,8 +182,9 @@ pub fn read_home_login(
     let Some(layout) = port.login_layout(provider) else {
         return Ok(None);
     };
+    let home = plain_absolute(home, "home_path")?;
     let read = || {
-        let home = CheckedDir::open_exact(home, uid, FolderRule::OwnedByUser)?;
+        let home = CheckedDir::open_exact(&home, uid, FolderRule::OwnedByUser)?;
         match home.open_below(layout.folder.as_slice())? {
             Some(folder) => FoundLogin::read(provider, layout, folder, &mut { usize::MAX }),
             None => Ok(None),
@@ -198,27 +196,11 @@ pub fn read_home_login(
     })
 }
 
-#[cfg(unix)]
-fn plain_absolute<'a>(path: &'a Path, field: &'static str) -> Result<&'a Path, AccountError> {
-    let refused = |reason: &str| {
-        Err(AccountError::Invalid {
-            field,
-            reason: reason.into(),
-        })
-    };
-    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
-        return refused("must be non-empty without NUL bytes");
-    }
-    if !path.is_absolute() {
-        return refused("must be an absolute path");
-    }
-    if path
-        .components()
-        .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
-    {
-        return refused("must not contain `.` or `..` components");
-    }
-    Ok(path)
+fn plain_absolute(path: &Path, field: &'static str) -> Result<PathBuf, AccountError> {
+    folder::plain_absolute(path).map_err(|problem| AccountError::Invalid {
+        field,
+        reason: problem.to_string(),
+    })
 }
 
 /// Opens an import source and proves that the opened folder shares nothing with the state dir.
@@ -280,8 +262,20 @@ fn open_source_folder(
         );
         return CheckedDir::open_exact(source, uid, rule).map_err(bad_import);
     };
-    let real_home = std::fs::canonicalize(home)
-        .map_err(|e| bad_import(format!("the user's home folder does not resolve: {e}")))?;
+    let real_home = match std::fs::canonicalize(home) {
+        Ok(real_home) => real_home,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                code = "login_source_home_missing",
+                "the home folder does not exist, so only the last folder of an import source is checked for links"
+            );
+            return CheckedDir::open_exact(source, uid, rule).map_err(bad_import);
+        }
+        Err(error) => {
+            let reason = format!("the user's home folder does not resolve: {error}");
+            return Err(bad_import(reason));
+        }
+    };
     let below = source
         .strip_prefix(home)
         .or_else(|_| source.strip_prefix(&real_home))

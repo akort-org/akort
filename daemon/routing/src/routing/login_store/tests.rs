@@ -4,21 +4,25 @@ use super::folder::writable_by_others;
 use super::test_port::{Fixture, MAX, TestPort, chmod, key, mode, snapshot, uid};
 use super::*;
 
-const SECRET: &str = "sekret-token";
+pub(super) const SECRET: &str = "sekret-token";
 
-fn stage(fix: &Fixture, port: &TestPort, folder: &str) -> Result<FoundLogin, AccountError> {
+pub(super) fn stage(
+    fix: &Fixture,
+    port: &TestPort,
+    folder: &str,
+) -> Result<FoundLogin, AccountError> {
     let source = fix.user.join(folder);
     stage_login(port, &fix.state, "two", &source, Some(&fix.user), uid())
 }
 
-fn refusal<T: std::fmt::Debug>(result: Result<T, AccountError>) -> String {
+pub(super) fn refusal<T: std::fmt::Debug>(result: Result<T, AccountError>) -> String {
     let error = result.unwrap_err();
     let text = format!("{error} {error:?}");
     assert!(!text.contains(SECRET), "{text}");
     text
 }
 
-fn write(fix: &Fixture, login: &FoundLogin) -> Result<WrittenLogin, AccountError> {
+pub(super) fn write(fix: &Fixture, login: &FoundLogin) -> Result<WrittenLogin, AccountError> {
     write_login(&fix.state, &fix.home, uid(), login)
 }
 
@@ -208,10 +212,45 @@ fn login_source_never_overlaps_the_state_dir() {
         let staged = stage_login(&port, &fix.state, "two", &source, Some(&fix.user), uid());
         assert!(refusal(staged).contains("disjoint"), "{source:?}");
     }
-    for source in ["relative", "", "/a/../b"] {
-        let source = Path::new(source);
-        assert!(stage_login(&port, &fix.state, "two", source, None, uid()).is_err());
+}
+
+#[test]
+fn login_source_is_accepted_without_an_existing_home_only() {
+    let fix = Fixture::new();
+    let outside = fix.user.with_file_name("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("first"), "ok").unwrap();
+    let port = TestPort::plain();
+    let from = |source: &Path, home: &Path| {
+        stage_login(&port, &fix.state, "two", source, Some(home), uid())
+    };
+    let missing = fix.user.join("missing");
+    assert!(from(&outside, &missing).is_ok());
+    let link = fix.user.with_file_name("outside-link");
+    symlink(&outside, &link).unwrap();
+    for source in [link.clone(), link.join("")] {
+        assert!(refusal(from(&source, &missing)).contains("must not be a symlink"));
     }
+    let round = fix.user.join("loop");
+    symlink(&round, &round).unwrap();
+    let under_file = outside.join("first/home");
+    for home in [&round, &under_file] {
+        assert!(refusal(from(&outside, home)).contains("home folder does not resolve"));
+    }
+}
+
+#[test]
+fn login_children_of_an_unknown_type_are_examined() {
+    use rustix::fs::FileType;
+    let fix = Fixture::new();
+    fix.put("folder/file", "x");
+    fix.put("file", "x");
+    symlink(fix.user.join("file"), fix.user.join("link")).unwrap();
+    let dir = CheckedDir::open_base(&fix.user, uid(), FolderRule::OwnedByUser).unwrap();
+    let unknown = |name| dir.may_be_folder(name, FileType::Unknown);
+    assert!(unknown(c"folder") && unknown(c"link") && unknown(c"missing"));
+    assert!(!unknown(c"file"));
+    assert_eq!(dir.children(9).unwrap().names, ["folder", "link"]);
 }
 
 #[test]

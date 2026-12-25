@@ -5,9 +5,7 @@ use std::ffi::OsString;
 use std::fs::{File, Metadata};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::path::Component;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use zeroize::Zeroizing;
 
@@ -36,6 +34,12 @@ pub struct Refused {
 pub enum Problem {
     #[error("is not a single file or folder name")]
     BadName,
+    #[error("must be non-empty without NUL bytes")]
+    EmptyOrNul,
+    #[error("must be an absolute path")]
+    NotAbsolute,
+    #[error("must not contain `.` or `..` components")]
+    DotComponent,
     #[error("must not be a symlink")]
     Link,
     #[error("must be a directory")]
@@ -105,6 +109,24 @@ pub fn open_dir_below(
     CheckedDir::open_base(base, uid, rule)?.open_below(components)
 }
 
+/// Without the trailing slash or `/.` that would make the kernel follow a last component opened with `O_NOFOLLOW`.
+pub(super) fn plain_absolute(path: &Path) -> Result<PathBuf, Problem> {
+    let raw = path.as_os_str();
+    if raw.is_empty() || raw.as_encoded_bytes().contains(&0) {
+        return Err(Problem::EmptyOrNul);
+    }
+    if !path.is_absolute() {
+        return Err(Problem::NotAbsolute);
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return Err(Problem::DotComponent);
+    }
+    Ok(path.components().collect())
+}
+
 #[cfg(unix)]
 pub(super) fn single_name(name: &Path) -> Result<&Path, Refused> {
     let mut parts = name.components();
@@ -170,16 +192,18 @@ impl CheckedDir {
 
     /// `path` may be reached through links, such as a home folder under a linked `/home`.
     pub fn open_base(path: &Path, uid: u32, rule: FolderRule) -> Result<Self, Refused> {
-        let opened = rustix::fs::open(path, DIR_FLAGS, Mode::empty())
-            .map_err(|error| Refused::io(path, error))?;
-        Self::checked(opened, path, path.to_path_buf(), uid, rule)
+        let path = plain_absolute(path).map_err(|problem| Refused::new(path, problem))?;
+        let opened = rustix::fs::open(&path, DIR_FLAGS, Mode::empty())
+            .map_err(|error| Refused::io(&path, error))?;
+        Self::checked(opened, &path, path.clone(), uid, rule)
     }
 
-    /// The last component must not be a link; `path` must not end in a slash.
+    /// The last component must not be a link, however `path` is written.
     pub(super) fn open_exact(path: &Path, uid: u32, rule: FolderRule) -> Result<Self, Refused> {
-        let opened = rustix::fs::open(path, DIR_FLAGS | OFlags::NOFOLLOW, Mode::empty())
-            .map_err(|error| refusal(rustix::fs::CWD, path, error))?;
-        Self::checked(opened, path, path.to_path_buf(), uid, rule)
+        let path = plain_absolute(path).map_err(|problem| Refused::new(path, problem))?;
+        let opened = rustix::fs::open(&path, DIR_FLAGS | OFlags::NOFOLLOW, Mode::empty())
+            .map_err(|error| refusal(rustix::fs::CWD, &path, error))?;
+        Self::checked(opened, &path, path.clone(), uid, rule)
     }
 
     pub fn open_child(&self, name: &Path) -> Result<Option<Self>, Refused> {
@@ -220,16 +244,23 @@ impl CheckedDir {
                 break;
             }
             looked_at += 1;
-            if matches!(
-                entry.file_type(),
-                FileType::Directory | FileType::Symlink | FileType::Unknown
-            ) {
+            if self.may_be_folder(entry.file_name(), entry.file_type()) {
                 use std::os::unix::ffi::OsStringExt;
                 children.names.push(OsString::from_vec(name.to_vec()));
             }
         }
         children.names.sort();
         Ok(children)
+    }
+
+    /// Some file systems list no types; an entry that cannot be examined is kept, so that opening it names the error.
+    pub(super) fn may_be_folder(&self, name: &std::ffi::CStr, listed: FileType) -> bool {
+        let found = match listed {
+            FileType::Unknown => rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|stat| FileType::from_raw_mode(stat.st_mode)),
+            known => Ok(known),
+        };
+        found.is_err() || matches!(found, Ok(FileType::Directory | FileType::Symlink))
     }
 
     /// A regular file that passes this folder's rule, opened read-only; `None` when it does not exist.
