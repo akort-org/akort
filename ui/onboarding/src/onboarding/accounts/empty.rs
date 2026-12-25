@@ -2,10 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
-};
+use gpui::{Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div, px};
 
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
@@ -15,9 +12,8 @@ use super::super::chrome::{BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED};
 use super::actions::sign_in;
 use super::add_form::blocker_line;
 use super::copy::command_text;
-use super::parts::{ButtonLook, provider_mark, sign_in_button, small_button};
+use super::parts::{ButtonLook, check_again_button, provider_mark, sign_in_button};
 use super::provider::ProviderView;
-use super::state::check_again;
 
 fn card() -> Div {
     div()
@@ -95,6 +91,7 @@ pub(super) fn render_choices(
 
 pub(super) fn render_terminal_card(
     commands: &[String],
+    searching: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
@@ -109,6 +106,7 @@ pub(super) fn render_terminal_card(
     line_card(
         "code-xml",
         two_lines(title, Some(how.clone()), bump),
+        searching,
         bump,
         cx,
     )
@@ -116,16 +114,27 @@ pub(super) fn render_terminal_card(
 }
 
 /// Why nothing can be added or was searched, with another try beside it.
-pub(super) fn render_notice(notice: &str, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+pub(super) fn render_notice(
+    notice: &str,
+    searching: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     let selector = format!("accounts-notice:{notice}");
     let text = components::text(theme::size::NODE_TITLE + bump, TEXT_INK, notice.to_owned())
         .line_height(px(18.0 + bump))
         .flex_1()
         .min_w_0();
-    line_card("info", text, bump, cx).debug_selector(move || selector)
+    line_card("info", text, searching, bump, cx).debug_selector(move || selector)
 }
 
-fn line_card(icon: &'static str, text: Div, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+fn line_card(
+    icon: &'static str,
+    text: Div,
+    searching: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     card()
         .flex_row()
         .flex_none()
@@ -135,14 +144,5 @@ fn line_card(icon: &'static str, text: Div, bump: f32, cx: &mut Context<DesktopS
         .py(px(14.0))
         .child(components::icon(icon, 16.0, TEXT_MUTED))
         .child(text)
-        .child(
-            small_button(
-                "accounts-check-again".to_owned(),
-                "Check again".to_owned(),
-                ButtonLook::Raised,
-                bump,
-            )
-            .debug_selector(|| "accounts-check-again".to_owned())
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| check_again(cx))),
-        )
+        .child(check_again_button(searching, bump, cx))
 }

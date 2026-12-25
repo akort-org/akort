@@ -9,7 +9,7 @@ use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, Rpc, connect, v1,
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
-use akort_ui_session::session::{DesktopSession, bootstrap_store};
+use akort_ui_session::session::{DesktopSession, ManagementView, OnboardingStep, bootstrap_store};
 use gpui::{AppContext as _, Context, Entity, TestAppContext};
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
@@ -117,7 +117,7 @@ pub(super) struct Page {
 }
 
 impl Page {
-    /// Step 01 is not shown yet, so nothing was searched.
+    /// Step 01 is the page, but it is not drawn yet, so nothing was searched.
     pub(super) fn open(cx: &mut TestAppContext, host: Host) -> Self {
         // Single-threaded: GPUI's test scheduler rejects wakes from other threads.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -145,7 +145,15 @@ impl Page {
             .new(|cx| DesktopSession::new(rt.clone(), store, None, "test", mission_id, false, cx));
         let page = Self { host, session, rt };
         page.settle(cx);
+        page.go(cx, Some(OnboardingStep::Connect));
         page
+    }
+
+    /// Opens a step of setup, or leaves setup.
+    pub(super) fn go(&self, cx: &mut TestAppContext, step: Option<OnboardingStep>) {
+        let view = step.map(ManagementView::Onboarding);
+        self.update(cx, |s, cx| s.open_management(view, cx));
+        cx.run_until_parked();
     }
 
     pub(super) fn answers(&self, answers: impl IntoIterator<Item = Answer>) {
@@ -185,7 +193,7 @@ impl Page {
     }
 
     pub(super) fn check_again(&self, cx: &mut TestAppContext) -> StepView {
-        self.update(cx, |_, cx| check_again(cx));
+        self.update(cx, |s, cx| check_again(s, cx));
         self.searched(cx)
     }
 }

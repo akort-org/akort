@@ -209,7 +209,7 @@ fn no_login_offers_sign_in_and_checks_again(cx: &mut TestAppContext) {
     setup.check_again(vec![claude_login()]);
     assert!(setup.has(title("Akort found 1 account on this computer")));
     assert!(setup.has(button("Use 1 account")));
-    assert!(!setup.has("accounts-check-again"));
+    assert!(setup.has("accounts-check-again"));
 }
 
 #[gpui::test]

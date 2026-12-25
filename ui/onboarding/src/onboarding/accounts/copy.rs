@@ -60,6 +60,8 @@ pub(in crate::onboarding) struct StepView {
     pub(super) notice: Option<String>,
     pub(super) footer: String,
     pub(super) button: MainButton,
+    /// The host searches now, or will once the copy ends.
+    pub(super) searching: bool,
     /// The provider chosen while another account is being added.
     pub(super) adding: Option<Arc<ProviderView>>,
     /// The providers a sign-in can be started for, in host order.
@@ -409,6 +411,7 @@ impl StepView {
             notice: notice.filter(|_| !busy),
             footer: footer_text(stage, &rows, progress),
             button: main_button(stage, &rows, progress.total),
+            searching: progress.checking,
             adding: None,
             sign_ins,
             commands,
@@ -450,6 +453,12 @@ impl StepView {
             self.stage,
             Stage::Empty | Stage::SigningIn | Stage::NotSearched
         )
+    }
+
+    /// The list has its own "Check again" where no card beside it has one.
+    pub(super) fn list_checks_again(&self) -> bool {
+        self.notice.is_none()
+            && matches!(self.stage, Stage::Failed | Stage::Found | Stage::Returning)
     }
 
     /// Another account can be signed in to from here.

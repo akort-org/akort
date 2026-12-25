@@ -1,7 +1,7 @@
 //! Step 01 with every provider the host lists: what it finds, what it cannot do, and hosts that say nothing.
 
 use akort_client::v1;
-use akort_gpui::session::OnboardingStep as Step;
+use akort_gpui::session::{ManagementView, OnboardingStep as Step};
 use akort_gpui::views::onboarding::{awaits_account_search, found_row_id_at};
 use gpui::TestAppContext;
 use tokio::sync::oneshot;
@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use crate::onboarding_host::{
     Answer, Host, Listing, Setup, claude_login, codex_login, login, two_logins, uncopyable_opencode,
 };
+use crate::paste_code_host::{App, LANDING};
 
 const CLAUDE: &str = "found-claude";
 const CODEX: &str = "found-codex";
@@ -90,11 +91,6 @@ fn a_second_profile_appears_after_a_new_search_and_ticks_and_names_stay(cx: &mut
     setup.click(format!("accounts-tick-{CODEX}"));
     assert!(setup.has("accounts-continue:Use 1 account"));
 
-    *setup.host.listing.lock() = Listing::Denied;
-    setup.refresh();
-    assert!(setup.has(DENIED) && offers_nothing(&mut setup));
-
-    *setup.host.listing.lock() = Listing::Ready;
     let key = "claude-acct:7c1f9a34-5d20-4b8e-a6f3-9e8d7c6b5a41";
     let work = login("claude", ".claude-work", key, v1::LoginKeyStrength::Account);
     setup.check_again(vec![work, claude_login(), codex_login()]);
@@ -234,4 +230,100 @@ fn a_capture_waits_exactly_until_the_search_has_ended(cx: &mut TestAppContext) {
     release.send(()).unwrap();
     setup.settle();
     assert!(!setup.has(looking) && !waits(&mut setup));
+}
+
+/// The next search stays open until the sender is used.
+fn hold_search(setup: &Setup) -> oneshot::Sender<()> {
+    let (release, held) = oneshot::channel();
+    *setup.host.held_search.lock() = Some(held);
+    release
+}
+
+fn is_held(setup: &Setup) -> bool {
+    setup.host.held_search.lock().is_some()
+}
+
+#[gpui::test]
+fn opening_the_step_searches_again_and_nothing_else_does(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, two_logins());
+    let release = hold_search(&setup);
+    setup.resize(700.0, 900.0);
+    setup.resize(1512.0, 960.0);
+    setup.click("accounts-add");
+    setup.click("accounts-add-back");
+    setup.settle();
+    assert!(is_held(&setup), "nothing was opened");
+
+    setup.show(Step::Project);
+    setup.settle();
+    assert!(is_held(&setup), "another step does not search");
+    setup.host.scan.lock().logins = three_logins();
+    setup.show(Step::Connect);
+    setup.settle();
+    assert!(!is_held(&setup));
+    assert!(setup.has("onboarding-title:Akort found 2 accounts on this computer"));
+    assert!(setup.has(format!("accounts-row-{CLAUDE}")) && !setup.has("accounts-checking"));
+    release.send(()).unwrap();
+    setup.settle();
+    assert!(setup.has("onboarding-title:Akort found 3 accounts on this computer"));
+}
+
+#[gpui::test]
+fn both_lists_check_again_once_at_a_time(cx: &mut TestAppContext) {
+    let seven = |at: usize| {
+        let key = format!("claude-acct:0f7d6a52-93d1-4c7b-8e55-1b2c3d4e5f6{at}");
+        let folder = format!(".claude-{at}");
+        login("claude", &folder, &key, v1::LoginKeyStrength::Account)
+    };
+    let many: Vec<_> = (0..7).map(seven).collect();
+    for (logins, list) in [
+        (two_logins(), "accounts-list-roomy"),
+        (many, "accounts-list-compact"),
+    ] {
+        let mut setup = Setup::open(cx, logins);
+        assert!(setup.has(list));
+        let (button, frame) = (setup.bounds("accounts-check-again"), setup.bounds(list));
+        assert!(frame.contains(&button.origin) && frame.contains(&button.bottom_right()));
+        assert!(!button.intersects(&setup.bounds("accounts-add")), "{list}");
+
+        let first = hold_search(&setup);
+        setup.click("accounts-check-again");
+        setup.settle();
+        assert!(setup.has(list), "the rows stay");
+        let second = hold_search(&setup);
+        setup.click("accounts-check-again");
+        first.send(()).unwrap();
+        setup.settle();
+        assert!(is_held(&setup), "{list}: it was off while one ran");
+        setup.click("accounts-check-again");
+        setup.settle();
+        assert!(!is_held(&setup));
+        second.send(()).unwrap();
+        setup.settle();
+        assert!(setup.has(list));
+    }
+}
+
+#[gpui::test]
+fn a_pasted_code_outlives_a_new_search(cx: &mut TestAppContext) {
+    for logins in [Vec::new(), vec![claude_login()]] {
+        let mut app = App::open(cx, logins);
+        app.session.update(&mut app.vcx, |s, cx| {
+            let connect = ManagementView::Onboarding(Step::Connect);
+            s.open_management(Some(connect), cx);
+        });
+        app.settle();
+        app.session.update(&mut app.vcx, |s, cx| {
+            s.start_named_sign_in("antigravity", "Personal", cx);
+        });
+        app.settle();
+        app.page_is_ready();
+        app.paste("paste-code-field-antigravity-personal", LANDING);
+        app.click("accounts-check-again");
+        assert!(app.has("paste-code-field-antigravity-personal"));
+        app.settle();
+        app.click("paste-code-finish-antigravity-personal");
+        app.settle();
+        assert_eq!(*app.host.codes.lock(), [LANDING]);
+    }
 }

@@ -50,15 +50,13 @@ fn opening_the_step_searches_once_and_check_again_searches_anew(cx: &mut TestApp
         "nothing is searched by itself"
     );
 
-    page.update(cx, |_, cx| check_again(cx));
-    assert_eq!(page.view(cx).stage, Stage::Checking);
-    page.update(cx, |_, cx| check_again(cx));
-    page.settle(cx);
-    assert_eq!(
-        page.view(cx).stage,
-        Stage::Checking,
-        "an older answer does not count"
-    );
+    for _ in 0..2 {
+        page.update(cx, |s, cx| check_again(s, cx));
+        assert_eq!(page.view(cx).stage, Stage::Checking);
+    }
+    assert_eq!(page.searched(cx).stage, Stage::Empty);
+    assert_eq!(*page.host.searches.lock(), 2, "one search at a time");
+    page.update(cx, |s, cx| check_again(s, cx));
     let view = page.searched(cx);
     assert_eq!(
         (view.stage, ids(&view)),
@@ -269,26 +267,108 @@ fn a_login_akort_already_has_is_connected_and_not_ticked(cx: &mut TestAppContext
     assert_eq!(view.ticked(), 1);
 }
 
-#[gpui::test]
-fn a_running_copy_survives_check_again(cx: &mut TestAppContext) {
-    let page = Page::open(cx, Host::default());
-    let two = [("claude", "/a", "k1"), ("codex", "/x", "k2")];
-    page.answers([scan(&two), scan(&[("codex", "/y", "k3"), two[0], two[1]])]);
-    page.searched(cx);
-    let batch = AccountsBatch {
+fn copying(row_id: &str) -> AccountsBatch {
+    AccountsBatch {
         running: true,
         copies: vec![AccountCopy {
-            row_id: "found-claude".to_owned(),
+            row_id: row_id.to_owned(),
             state: AccountCopyState::Copying,
         }],
-    };
-    page.update(cx, |s, _| s.onboarding_accounts_batch = batch.clone());
-    let view = page.check_again(cx);
-    let third = path_row_id("codex", "/y", 0);
+    }
+}
+
+#[gpui::test]
+fn no_search_begins_while_a_login_is_copied(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    let claude = [("claude", "/a", "k1")];
+    page.answers([scan(&claude), scan(&[("claude", "/a", "k9")])]);
+    page.searched(cx);
+    page.update(cx, |s, _| {
+        s.onboarding_accounts_batch = copying("found-claude");
+    });
+    page.check_again(cx);
+    page.update(cx, |s, _| s.onboarding_accounts_batch.running = false);
+    assert!(!page.view(cx).searching, "the button asked for nothing");
+
+    page.update(cx, |s, _| s.onboarding_accounts_batch.running = true);
+    page.go(cx, Some(OnboardingStep::Project));
+    page.go(cx, Some(OnboardingStep::Connect));
+    let view = page.searched(cx);
     assert_eq!(view.stage, Stage::Copying);
-    assert_eq!(ids(&view), ["found-claude", "found-codex", &third]);
     assert_eq!(view.rows[0].state, RowState::Copying);
-    page.update(cx, |s, _| assert_eq!(s.onboarding_accounts_batch, batch));
+    assert_eq!(*page.host.searches.lock(), 1);
+
+    page.update(cx, |s, _| s.onboarding_accounts_batch.running = false);
+    let view = page.searched(cx);
+    assert_eq!(*page.host.searches.lock(), 2, "opening is made up for");
+    assert!(view.rows[0].is_ticked(), "another account has no copy yet");
+    page.update(cx, |s, _| {
+        assert!(s.onboarding_accounts_batch.copies.is_empty());
+    });
+}
+
+#[gpui::test]
+fn an_answer_during_a_copy_is_asked_for_again_after_it(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    let codex = [("codex", "/x", "k2")];
+    page.answers([scan(&[("claude", "/a", "k1")]), scan(&codex), scan(&codex)]);
+    page.searched(cx);
+    page.update(cx, |s, cx| check_again(s, cx));
+    let view = page.view(cx);
+    assert!(view.searching && view.stage == Stage::Found);
+    let batch = copying("found-claude");
+    page.update(cx, |s, _| s.onboarding_accounts_batch = batch.clone());
+    page.settle(cx);
+    assert_eq!(ids(&page.view(cx)), ["found-claude"]);
+    page.update(cx, |s, _| {
+        assert_eq!(s.onboarding_accounts_batch, batch);
+        s.onboarding_accounts_batch.running = false;
+    });
+    assert_eq!(ids(&page.searched(cx)), ["found-codex"]);
+    assert_eq!(*page.host.searches.lock(), 3);
+}
+
+#[gpui::test]
+fn a_copy_result_of_before_never_lands_on_a_new_row(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.answers([scan(&[("claude", "/b", "k2")])]);
+    let mut batch = copying("found-claude");
+    batch.running = false;
+    batch.copies[0].state = AccountCopyState::Added {
+        account_id: "claude-gone".to_owned(),
+    };
+    page.update(cx, |s, _| s.onboarding_accounts_batch = batch);
+    assert!(page.searched(cx).rows[0].is_ticked());
+}
+
+#[gpui::test]
+fn every_opening_searches_and_the_rows_stay_meanwhile(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.searched(cx);
+    page.update(cx, |_, cx| {
+        found_mut("found-codex", cx).unwrap().ticked = false;
+    });
+    let searches = || *page.host.searches.lock();
+    let mut expected = 1;
+    for away in [Some(OnboardingStep::Project), None] {
+        page.go(cx, away);
+        if away.is_some() {
+            page.searched(cx);
+        }
+        assert_eq!(searches(), expected, "another page searches nothing");
+        page.go(cx, Some(OnboardingStep::Connect));
+        let view = page.view(cx);
+        assert!(view.searching);
+        assert_eq!((view.stage, view.ticked()), (Stage::Found, 2));
+        assert!(!page.searched(cx).searching);
+        expected += 1;
+        assert_eq!(searches(), expected);
+    }
+    for page_of in [StepPage::AddAccount, StepPage::List] {
+        page.update(cx, |_, cx| step(cx).page = page_of);
+        page.searched(cx);
+    }
+    assert_eq!(searches(), expected, "Add account is inside the step");
 }
 
 #[gpui::test]

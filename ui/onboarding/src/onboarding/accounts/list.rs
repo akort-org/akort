@@ -19,7 +19,8 @@ use super::actions::{open_add_form, toggle};
 use super::copy::{Stage, StepView, either};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
-    added_pill, code_form, failed_actions, provider_mark, row_lead, row_text, sign_in_actions,
+    added_pill, check_again_button, code_form, failed_actions, provider_mark, row_lead, row_text,
+    sign_in_actions,
 };
 use super::state::name_input;
 
@@ -212,6 +213,18 @@ fn add_another(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> 
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| open_add_form(cx)))
 }
 
+/// The row that adds an account, with another search beside it.
+fn last_row(add: Option<Stateful<Div>>, check: Option<Stateful<Div>>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .min_h(px(ROW_H))
+        .children(add.map(|add| add.flex_1().min_w_0()))
+        .children(check.map(|check| div().flex_none().px(px(16.0)).child(check)))
+}
+
 fn list_card(rows: Vec<AnyElement>) -> Div {
     let divided = rows.into_iter().enumerate().map(|(at, row)| {
         div()
@@ -241,8 +254,12 @@ pub(super) fn render_accounts(
         .iter()
         .map(|row| account_row(session, row, locked, bump, cx).into_any_element())
         .collect();
-    if !locked && view.can_add() {
-        rows.push(add_another(view, bump, cx).into_any_element());
+    let add = (!locked && view.can_add()).then(|| add_another(view, bump, cx));
+    let check = view
+        .list_checks_again()
+        .then(|| check_again_button(view.searching, bump, cx));
+    if add.is_some() || check.is_some() {
+        rows.push(last_row(add, check).into_any_element());
     }
     list_card(rows).debug_selector(|| "accounts-list-roomy".to_owned())
 }

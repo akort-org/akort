@@ -133,8 +133,8 @@ fn render_signing_in(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let below = match &view.notice {
-        Some(text) => render_notice(text, bump, cx),
-        None => render_terminal_card(&view.commands, bump, cx),
+        Some(text) => render_notice(text, view.searching, bump, cx),
+        None => render_terminal_card(&view.commands, view.searching, bump, cx),
     };
     column().child(accounts).child(below)
 }
@@ -169,16 +169,22 @@ pub(in crate::onboarding) fn render_step_accounts(
     let notice = view.notice.as_deref();
     let body = match view.stage {
         Stage::Checking => body.child(render_placeholders()),
-        Stage::Empty => body
-            .child(render_choices(&view.sign_ins, bump, cx))
-            .child(render_terminal_card(&view.commands, bump, cx)),
+        Stage::Empty => {
+            body.child(render_choices(&view.sign_ins, bump, cx))
+                .child(render_terminal_card(
+                    &view.commands,
+                    view.searching,
+                    bump,
+                    cx,
+                ))
+        }
         Stage::SigningIn => render_signing_in(view, accounts(cx), bump, cx),
         Stage::NotSearched => body
-            .children(notice.map(|text| render_notice(text, bump, cx)))
+            .children(notice.map(|text| render_notice(text, view.searching, bump, cx)))
             .child(render_choices(&view.sign_ins, bump, cx)),
         Stage::Copying | Stage::Failed | Stage::Found | Stage::Returning | Stage::Blocked => body
             .when(!view.rows.is_empty(), |el| el.child(accounts(cx)))
-            .children(notice.map(|text| render_notice(text, bump, cx))),
+            .children(notice.map(|text| render_notice(text, view.searching, bump, cx))),
     };
     let own_scroll = view.compact && view.stage != Stage::Checking;
     StepContent {

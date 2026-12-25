@@ -20,8 +20,8 @@ use super::actions::{open_add_form, toggle, toggle_all};
 use super::copy::{Stage, StepView};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
-    ButtonLook, added_pill, code_form, failed_actions, icon_button, provider_mark, row_lead,
-    row_text, sign_in_actions,
+    ButtonLook, added_pill, check_again_button, code_form, failed_actions, icon_button,
+    provider_mark, row_lead, row_text, sign_in_actions,
 };
 use super::rename::{self, draft_input};
 use super::state::{row_focus, step};
@@ -139,6 +139,10 @@ fn header(view: &StepView, locked: bool, bump: f32, cx: &mut Context<DesktopSess
                 .debug_selector(move || selector)
                 .flex_1()
                 .min_w_0(),
+        )
+        .children(
+            view.list_checks_again()
+                .then(|| check_again_button(view.searching, bump, cx)),
         )
         .children((!locked && view.can_add()).then(|| {
             icon_button(

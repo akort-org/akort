@@ -19,6 +19,7 @@ use super::actions::{change_refused_name, copy_rows, sign_in_instead};
 use super::copy::failure_sentence;
 use super::model::{AccountRow, RowSource, RowState};
 use super::provider::ProviderView;
+use super::state::check_again;
 
 /// Past the padding and the mark of a row; its text starts too far right for a form in the smallest window.
 const FORM_X: f32 = 46.0;
@@ -281,6 +282,22 @@ pub(super) fn sign_in_button(
             }
         },
     ))
+}
+
+/// Asks for a new search; off while one runs.
+pub(super) fn check_again_button(
+    searching: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Stateful<Div> {
+    let look = match searching {
+        true => ButtonLook::Off,
+        false => ButtonLook::Raised,
+    };
+    let (id, label) = ("accounts-check-again", "Check again");
+    small_button(id.to_owned(), label.to_owned(), look, bump).when(!searching, |el| {
+        el.on_click(cx.listener(|s, _: &ClickEvent, _, cx| check_again(s, cx)))
+    })
 }
 
 fn actions() -> Div {
