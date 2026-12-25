@@ -1476,6 +1476,10 @@ service! {
             let ctx = conn_ctx(&request);
             mesh::service::issue_read_challenge(&self.daemon, &actor, &ctx, verdict, request.into_inner()).await.map(Response::new)
         }
+        async fn continue_account_login(&self, request: Request<v1::ContinueAccountLoginRequest>) -> Result<Response<v1::ContinueAccountLoginResponse>, Status> {
+            let (actor, _) = self.authorize(&request, Rpc::ExistingCommand).await?;
+            self.daemon.continue_account_login(&actor, request.into_inner()).await.map(Response::new)
+        }
         async fn deliver_peer_message(&self, request: Request<v1::DeliverPeerMessageRequest>) -> Result<Response<v1::Receipt>, Status> {
             self.daemon.refuse_while_updating()?;
             let (actor, _) = self.authorize(&request, Rpc::DeliverPeerMessage).await?;

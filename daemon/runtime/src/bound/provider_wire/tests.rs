@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
+    SideFile,
 };
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, EndpointRules, HomeContract, ProviderBadge, ProviderCapabilities,
@@ -69,6 +70,13 @@ impl AccountProviders for Listed {
     ) -> Result<Vec<UpstreamIdentity>, LoginConflict> {
         Ok(Vec::new())
     }
+    fn login_style(&self, provider: &str) -> Option<LoginStyle> {
+        match provider {
+            "pasted" => Some(LoginStyle::PasteCode { url_hosts: &[] }),
+            "second" => Some(LoginStyle::OpensBrowser),
+            _ => None,
+        }
+    }
     fn login_command(&self, _: &str, _: &Path) -> Option<Result<LocalLoginCommand, String>> {
         None
     }
@@ -106,7 +114,7 @@ fn every_fact_of_an_entry_reaches_its_descriptor() {
     full.endpoint = Some(EndpointRules {
         accepts_stored_key: true,
     });
-    let rows = list(vec![full, entry("second")], None);
+    let rows = list(vec![full, entry("second"), entry("pasted")], None);
     let row = &rows[0];
     assert_eq!(
         (row.provider_key.as_str(), row.harness_key.as_str()),
@@ -151,6 +159,8 @@ fn every_fact_of_an_entry_reaches_its_descriptor() {
         ..Default::default()
     };
     assert_eq!(rows[1].hooks, Some(hooks));
+    let pasted = rows[2].hooks.as_ref().unwrap();
+    assert!(pasted.browser_login && pasted.login_paste_code);
 }
 
 #[test]

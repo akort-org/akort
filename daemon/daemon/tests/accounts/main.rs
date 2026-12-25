@@ -17,7 +17,10 @@ fn browser_sign_in_providers() -> Vec<&'static str> {
     let port = akort_daemon::harness::providers::account_port();
     let entries = port.catalog().entries().iter();
     entries
-        .filter(|entry| entry.capabilities.browser_login())
         .map(|entry| entry.meta.account_key)
+        .filter(|provider| {
+            port.login_style(provider)
+                == Some(akort_daemon::harness::providers::LoginStyle::OpensBrowser)
+        })
         .collect()
 }

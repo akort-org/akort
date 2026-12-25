@@ -1,0 +1,198 @@
+//! The process a host was started as. Under bubblewrap that is not the agent but its parent, which ends with it.
+
+use std::path::Path;
+use std::time::Duration;
+
+use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
+use akort_providers::pool::PoolError;
+use akort_providers::shared_host::HostProof;
+use tokio::process::{Child, Command};
+
+#[cfg(unix)]
+type InfoPipe = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+type InfoPipe = std::convert::Infallible;
+
+/// Where bubblewrap writes which process the agent is.
+#[cfg(unix)]
+const INFO_FD: i32 = 3;
+const MAX_INFO_BYTES: u64 = 4096;
+const MAX_REASON_CHARS: usize = 512;
+
+pub(crate) struct AgentProcess {
+    child: Child,
+    /// `child` is bubblewrap, and signals to it would not reach the agent.
+    wrapped: bool,
+    info: Option<InfoPipe>,
+}
+
+impl AgentProcess {
+    pub(crate) fn spawn(mut command: Command) -> std::io::Result<Self> {
+        Ok(Self {
+            child: command.spawn()?,
+            wrapped: false,
+            info: None,
+        })
+    }
+
+    /// `args` start with bubblewrap's own options.
+    #[cfg(unix)]
+    pub(crate) fn spawn_wrapped(mut command: Command, args: &[String]) -> std::io::Result<Self> {
+        use command_fds::{CommandFdExt, FdMapping};
+
+        let (info, parent_fd) = std::io::pipe()?;
+        command
+            .arg("--info-fd")
+            .arg(INFO_FD.to_string())
+            .args(args)
+            .fd_mappings(vec![FdMapping {
+                parent_fd: parent_fd.into(),
+                child_fd: INFO_FD,
+            }])
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            child: command.spawn()?,
+            wrapped: true,
+            info: Some(info.into()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn spawn_wrapped(_command: Command, _args: &[String]) -> std::io::Result<Self> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    /// The agent's own pid and start identity.
+    pub(crate) async fn identify(&mut self, timeout: Duration) -> Result<(u32, String), PoolError> {
+        let pid = match self.info.take() {
+            Some(info) => tokio::time::timeout(timeout, wrapped_pid(info))
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+                .map(Some)
+                .map_err(|error| {
+                    PoolError::LaunchRefused(format!("acp: bubblewrap named no agent: {error}"))
+                })?,
+            None => self.child.id(),
+        };
+        pid.and_then(|pid| Some((pid, ProcfsHost::start_identity(pid)?)))
+            .ok_or_else(|| PoolError::Launch("acp: host has no start identity".into()))
+    }
+
+    /// Kills a host that failed to start; a complaint of bubblewrap in `stderr` replaces `error`.
+    pub(crate) async fn abort(mut self, error: PoolError, stderr: &Path) -> PoolError {
+        self.kill_all();
+        let _ = self.child.wait().await;
+        match self.wrapped.then(|| bwrap_complaint(stderr)).flatten() {
+            Some(reason) => PoolError::LaunchRefused(format!(
+                "acp: the agent could not be kept away from the keyring: {reason}"
+            )),
+            None => error,
+        }
+    }
+
+    /// The child is not reaped yet, so its pid still names its own group, which the wrapped agent shares.
+    fn kill_all(&mut self) {
+        #[cfg(unix)]
+        if self.wrapped
+            && let Some(group) = self.child.id().and_then(typed_pid)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+        let _ = self.child.start_kill();
+    }
+
+    pub(crate) fn is_running(
+        &mut self,
+        host: &dyn ProcessHost,
+        pid: u32,
+        start_identity: &str,
+    ) -> bool {
+        let child = self.child.try_wait();
+        match self.wrapped {
+            true => host.inspect(pid, start_identity) == Liveness::Alive,
+            false => matches!(child, Ok(None)),
+        }
+    }
+
+    /// Whether the agent, which was already asked to end, is gone; one that outlives `agent.grace` is killed.
+    pub(crate) async fn stop(mut self, agent: HostProof) -> bool {
+        if !self.wrapped {
+            return match tokio::time::timeout(agent.grace, self.child.wait()).await {
+                Ok(waited) => waited.is_ok(),
+                Err(_) => {
+                    let _ = self.child.start_kill();
+                    self.child.wait().await.is_ok()
+                }
+            };
+        }
+        if !agent.exited().await {
+            kill_verified(&agent);
+            if !agent.exited().await {
+                return false;
+            }
+        }
+        if tokio::time::timeout(agent.grace, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
+        true
+    }
+}
+
+#[cfg(unix)]
+fn typed_pid(pid: u32) -> Option<rustix::process::Pid> {
+    rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn kill_verified(agent: &HostProof) {
+    use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    let Some(pidfd) =
+        typed_pid(agent.pid).and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok())
+    else {
+        return;
+    };
+    // Checked after opening, so the pidfd cannot name a process that took over the pid.
+    if agent.host.inspect(agent.pid, &agent.start_identity) == Liveness::Alive {
+        let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_verified(_agent: &HostProof) {}
+
+#[cfg(unix)]
+async fn wrapped_pid(info: InfoPipe) -> std::io::Result<u32> {
+    use tokio::io::AsyncReadExt;
+
+    let mut text = Vec::new();
+    tokio::net::unix::pipe::Receiver::from_owned_fd(info)?
+        .take(MAX_INFO_BYTES)
+        .read_to_end(&mut text)
+        .await?;
+    serde_json::from_slice::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|info| u32::try_from(info["child-pid"].as_u64()?).ok())
+        .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(not(unix))]
+async fn wrapped_pid(info: InfoPipe) -> std::io::Result<u32> {
+    match info {}
+}
+
+/// Only bubblewrap's own first line: anything else there comes from the agent and may be private.
+fn bwrap_complaint(stderr: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut start = Vec::new();
+    let file = std::fs::File::open(stderr).ok()?;
+    file.take(MAX_INFO_BYTES).read_to_end(&mut start).ok()?;
+    let line = String::from_utf8_lossy(&start).lines().next()?.to_owned();
+    line.starts_with("bwrap: ")
+        .then(|| line.chars().take(MAX_REASON_CHARS).collect())
+}

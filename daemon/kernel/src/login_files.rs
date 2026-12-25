@@ -87,6 +87,15 @@ impl std::fmt::Debug for LoginFiles {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginConflict(pub &'static str);
 
+/// How the owner finishes a sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStyle {
+    /// The CLI opens the browser and hears back from it by itself.
+    OpensBrowser,
+    /// The CLI prints a link on one of `url_hosts` and reads one pasted code.
+    PasteCode { url_hosts: &'static [&'static str] },
+}
+
 /// The official CLI a local login runs, in its isolated home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalLoginCommand {

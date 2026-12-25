@@ -24,7 +24,8 @@ const ME: &str = "me@x.test";
 const YOU: &str = "you@x.test";
 
 async fn host(name: &str) -> Host {
-    let provider = AntigravityProvider::new(&ProviderSettings::default(), KeyringIsolation::Proven);
+    let bwrap = KeyringIsolation::Bwrap("/usr/bin/bwrap".into());
+    let provider = AntigravityProvider::new(&ProviderSettings::default(), bwrap);
     let registry = ProviderRegistry::from_providers(vec![Arc::new(provider)]).unwrap();
     let port = Arc::new(AccountPort(Arc::new(registry)));
     Host::with_providers(name, port, vec![PROVIDER]).await

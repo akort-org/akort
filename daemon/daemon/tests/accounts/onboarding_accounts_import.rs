@@ -147,7 +147,10 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
         ("claude", Some(vec![".credentials.json"])),
         ("codex", Some(vec!["auth.json"])),
         ("opencode", None),
-        ("antigravity", None),
+        (
+            "antigravity",
+            Some(vec!["antigravity-oauth-token", "acp_token.json"]),
+        ),
     ] {
         let layout = port.login_layout(prov);
         let copied = layout.map(|layout| layout.files.iter().map(|file| file.name).collect());

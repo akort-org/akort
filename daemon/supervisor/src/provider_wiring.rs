@@ -4,32 +4,29 @@ use std::path::Path;
 use std::sync::Arc;
 
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
+    SideFile,
 };
 use akort_daemon_kernel::provider_catalog::ProviderCatalog;
 use akort_daemon_routing::routing::live_homes::LIVE_CLI_DIRS;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use akort_proto::ACCOUNT_PROVIDERS;
 use akort_proto::upstream_identity::UpstreamIdentity;
-use akort_provider_antigravity::KeyringIsolation;
 use akort_provider_antigravity::provider::AntigravityProvider;
 use akort_provider_claude::provider::ClaudeProvider;
 use akort_provider_codex::provider::CodexProvider;
 use akort_provider_local_v1::provider::LocalV1Provider;
 use akort_provider_opencode::provider::OpenCodeProvider;
-use akort_providers::provider::{AuthImport, Provider, ProviderSettings, ProviderUnavailable};
+use akort_providers::provider::{
+    AuthImport, BrowserLogin, Provider, ProviderSettings, ProviderUnavailable,
+};
 use akort_providers::registry::{ProviderBuildError, ProviderFactory, ProviderRegistry};
 
 /// In display order.
 pub const PRODUCTION: [ProviderFactory; 5] = [
     |settings| Ok(Arc::new(ClaudeProvider::new(settings))),
     |settings| Ok(Arc::new(CodexProvider::new(settings))),
-    |settings| {
-        Ok(Arc::new(AntigravityProvider::new(
-            settings,
-            KeyringIsolation::Unproven,
-        )))
-    },
+    |settings| Ok(Arc::new(AntigravityProvider::detected(settings))),
     |settings| Ok(Arc::new(OpenCodeProvider::new(settings))),
     |settings| Ok(Arc::new(LocalV1Provider::new(settings))),
 ];
@@ -55,7 +52,14 @@ pub enum ProviderWiringError {
 pub fn production(
     settings: &ProviderSettings,
 ) -> Result<Arc<ProviderRegistry>, ProviderWiringError> {
-    let registry = ProviderRegistry::build(settings, &PRODUCTION)?;
+    assemble(settings, &PRODUCTION)
+}
+
+pub fn assemble(
+    settings: &ProviderSettings,
+    factories: &[ProviderFactory],
+) -> Result<Arc<ProviderRegistry>, ProviderWiringError> {
+    let registry = ProviderRegistry::build(settings, factories)?;
     check_account_rules(&registry)?;
     Ok(Arc::new(registry))
 }
@@ -141,6 +145,12 @@ impl AccountProviders for AccountPort {
                 "logins of this provider cannot be told apart",
             ))?
             .identify(files, side)
+    }
+
+    fn login_style(&self, provider: &str) -> Option<LoginStyle> {
+        self.provider(provider)?
+            .browser_login()
+            .map(BrowserLogin::style)
     }
 
     fn login_command(

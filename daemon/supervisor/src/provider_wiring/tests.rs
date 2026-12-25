@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use akort_daemon_routing::routing::accounts::{harness_for_provider, provider_for_harness};
 
+use akort_provider_antigravity::KeyringIsolation;
+
 use super::test_support::FakeProvider;
 use super::*;
 
@@ -72,8 +74,10 @@ fn an_import_folder_outside_the_live_home_guard_fails_startup() {
 
 #[test]
 fn antigravity_import_folders_are_guarded_before_the_hook_opens() {
-    let antigravity =
-        AntigravityProvider::new(&ProviderSettings::default(), KeyringIsolation::Proven);
+    let antigravity = AntigravityProvider::new(
+        &ProviderSettings::default(),
+        KeyringIsolation::Bwrap("/nonexistent/bwrap".into()),
+    );
     assert!(antigravity.auth_import().is_some());
     let registry = ProviderRegistry::from_providers(vec![Arc::new(antigravity)]).unwrap();
     assert_eq!(check_account_rules(&registry), Ok(()));
@@ -118,16 +122,30 @@ fn a_long_blocker_is_cut_between_characters() {
 
 #[test]
 fn a_missing_hook_or_provider_is_refused() {
-    let port = port(&ProviderSettings::default());
-    for provider in ["antigravity", "opencode", "local_v1", "local-v1", "nobody"] {
+    let held = AntigravityProvider::new(
+        &ProviderSettings::default(),
+        KeyringIsolation::Unavailable("no bubblewrap here".into()),
+    );
+    let held = AccountPort(Arc::new(
+        ProviderRegistry::from_providers(vec![Arc::new(held)]).unwrap(),
+    ));
+    let installed = port(&ProviderSettings::default());
+    for (port, provider) in [
+        (&held, "antigravity"),
+        (&installed, "opencode"),
+        (&installed, "local_v1"),
+        (&installed, "local-v1"),
+        (&installed, "nobody"),
+    ] {
+        assert!(port.login_style(provider).is_none(), "{provider}");
         assert!(port.login_layout(provider).is_none(), "{provider}");
         assert!(port.login_candidates(provider).is_empty(), "{provider}");
         assert!(port.check_login(provider, &no_files()).is_err());
         assert!(port.login_command(provider, Path::new("/h")).is_none());
         assert!(port.login_blocker(provider).is_none(), "{provider}");
     }
-    assert!(port.identify("opencode", &no_files(), None).is_err());
-    assert!(port.identify("nobody", &no_files(), None).is_err());
+    assert!(installed.identify("opencode", &no_files(), None).is_err());
+    assert!(installed.identify("nobody", &no_files(), None).is_err());
 }
 
 #[test]

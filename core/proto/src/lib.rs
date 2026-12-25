@@ -46,6 +46,7 @@ pub enum ConversionError {
 pub mod chat_ux;
 pub use chat_ux::*;
 
+mod account_login;
 pub mod account_name;
 pub mod onboarding;
 pub mod upstream_identity;

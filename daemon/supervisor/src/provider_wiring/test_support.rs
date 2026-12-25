@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
+    SideFile,
 };
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
@@ -131,6 +132,9 @@ impl IdentityExtractor for FakeProvider {
 }
 
 impl BrowserLogin for FakeProvider {
+    fn style(&self) -> LoginStyle {
+        LoginStyle::OpensBrowser
+    }
     fn command(&self, _: &Path) -> Result<LocalLoginCommand, ProviderUnavailable> {
         Err(ProviderUnavailable(
             self.blocker.clone().expect("the login hook is on"),

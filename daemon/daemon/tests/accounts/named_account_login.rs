@@ -343,7 +343,7 @@ async fn hostile_names_are_refused_with_a_reason_and_touch_no_disk() {
     };
     let refused = host.daemon.submit(&owner(), both).await.expect_err("both");
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-    for provider in ["antigravity", "local_v1"] {
+    for provider in ["opencode", "local_v1"] {
         let refused = host.sign_in(provider, Some("Work")).await;
         assert_rejected(&refused, v1::IssueCode::Unsupported);
     }
@@ -502,11 +502,11 @@ async fn an_imported_account_keeps_its_custom_name() {
 #[tokio::test]
 async fn only_a_provider_with_a_browser_login_offers_a_sign_in() {
     let host = Host::new("named-offered", "exit 0");
-    let offered = browser_sign_in_providers();
-    assert_eq!(offered, ["claude", "codex"]);
+    let port = akort_daemon::harness::providers::account_port();
+    assert_eq!(browser_sign_in_providers(), ["claude", "codex"]);
     accounts::clear_local_login_config(host.daemon.state_dir());
     for provider in akort_proto::ACCOUNT_PROVIDERS {
-        if !offered.contains(&provider) {
+        if port.login_style(provider).is_none() {
             let refused = host.sign_in(provider, Some("Work")).await;
             assert_rejected(&refused, v1::IssueCode::Unsupported);
         }

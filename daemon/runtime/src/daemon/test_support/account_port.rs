@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFile, LoginFiles, LoginLayout, SideFile,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFile, LoginFiles, LoginLayout,
+    LoginStyle, SideFile,
 };
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, CatalogEntry, EndpointRules, HomeContract, ProviderBadge, ProviderCapabilities,
@@ -151,6 +152,10 @@ impl AccountProviders for FakeAccountPort {
             strength: IdentityStrength::Account,
         });
         Ok(named.collect())
+    }
+
+    fn login_style(&self, provider: &str) -> Option<LoginStyle> {
+        (provider == "claude").then_some(LoginStyle::OpensBrowser)
     }
 
     fn login_command(&self, provider: &str, _: &Path) -> Option<Result<LocalLoginCommand, String>> {

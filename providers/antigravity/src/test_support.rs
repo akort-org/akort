@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_containment::containment::{ContainmentPolicy, DEFAULT_BWRAP_BINARY};
 use akort_daemon_containment::process::ProcfsHost;
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::storage::{DATABASE_FILE, migrate_through};
@@ -19,6 +20,7 @@ use akort_providers::pool::{
 
 use crate::{
     AcpConfig, AcpRuntime, BinaryLookup, HOST_FILE, HostRecord, KeyringIsolation, ManagedLaunch,
+    host_files,
 };
 
 pub(crate) const ACCOUNT: &str = "acct-1";
@@ -26,6 +28,8 @@ pub(crate) const ACCOUNT: &str = "acct-1";
 /// Answers `initialize` and `session/new`, and writes its arguments next to itself.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > "$0.args"
+echo "$$" > "$0.pid"
+PREAMBLE
 sessions=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
@@ -57,8 +61,10 @@ pub(crate) struct World {
 
 impl World {
     pub(crate) fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("akag-{}", uuid::Uuid::now_v7().simple()));
-        for dir in ["home", "state", "bin", "work"] {
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        // Short, because socket paths are limited to about 100 bytes.
+        let root = std::env::temp_dir().join(format!("akag-{}", &id[id.len() - 10..]));
+        for dir in ["home", "state", "bin", "work", "run"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let world = Self { root };
@@ -72,6 +78,11 @@ impl World {
         self.root.join("home")
     }
 
+    /// Stands in for `/run/user/<uid>`.
+    pub(crate) fn run_user(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
     pub(crate) fn state_dir(&self) -> PathBuf {
         self.root.join("state")
     }
@@ -81,8 +92,15 @@ impl World {
     }
 
     pub(crate) fn agent(&self, multiplex: bool) -> PathBuf {
+        self.agent_that(multiplex, "")
+    }
+
+    /// The fake agent, running `preamble` first.
+    pub(crate) fn agent_that(&self, multiplex: bool, preamble: &str) -> PathBuf {
         let path = self.bin().join("fake-agent");
-        let body = FAKE_AGENT.replace("MULTIPLEX", &multiplex.to_string());
+        let body = FAKE_AGENT
+            .replace("MULTIPLEX", &multiplex.to_string())
+            .replace("PREAMBLE", preamble);
         write_executable(&path, &body);
         path
     }
@@ -93,11 +111,18 @@ impl World {
         Some(args.lines().map(str::to_owned).collect())
     }
 
+    /// The pid the fake agent knows itself by.
+    pub(crate) fn agent_pid(&self) -> u32 {
+        let pid = std::fs::read_to_string(self.bin().join("fake-agent.pid")).unwrap();
+        pid.trim().parse().unwrap()
+    }
+
     pub(crate) fn config(&self) -> AcpConfig {
         AcpConfig {
             binary: PathBuf::from("/nonexistent/must-not-run"),
             state_dir: Some(self.state_dir()),
             request_timeout: Duration::from_secs(20),
+            term_grace: Duration::from_secs(2),
             ..AcpConfig::default()
         }
     }
@@ -111,7 +136,8 @@ impl World {
             },
             home_flag: "--gemini-dir",
             app_data: "antigravity-acp",
-            keyring: KeyringIsolation::Proven,
+            keyring: KeyringIsolation::Bwrap(DEFAULT_BWRAP_BINARY.into()),
+            run_user: self.run_user(),
         }
     }
 
@@ -173,6 +199,7 @@ impl World {
             .register(&self.ledger(), &account, 1)
             .await
             .unwrap();
+        sign_in(&home_path, OAUTH_LOGIN);
         home_path
     }
 
@@ -189,7 +216,7 @@ impl World {
 
     fn hosts(&self) -> Vec<HostRecord> {
         let mut found = Vec::new();
-        let mut open = vec![self.state_dir().join(crate::HOSTS_DIR)];
+        let mut open = vec![self.state_dir().join(host_files::HOSTS_DIR)];
         while let Some(dir) = open.pop() {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -219,12 +246,42 @@ impl Drop for World {
     }
 }
 
+/// The folder a host's binding names, without any check.
+pub(crate) fn dir_of(binding: &SessionBinding) -> PathBuf {
+    let uri = binding.control_channel_uri.as_deref().unwrap();
+    uri.strip_prefix("acp-fifo://").unwrap().into()
+}
+
+pub(crate) fn host_record(binding: &SessionBinding) -> HostRecord {
+    serde_json::from_slice(&std::fs::read(dir_of(binding).join(HOST_FILE)).unwrap()).unwrap()
+}
+
 pub(crate) fn key(agent_id: &str) -> SessionKey {
     SessionKey {
         agent_id: agent_id.into(),
         harness_key: "antigravity".into(),
         provider_key: "antigravity".into(),
         account_key: ACCOUNT.into(),
+    }
+}
+
+pub(crate) const OAUTH_LOGIN: &str = r#"{"token":{"access_token":"a","refresh_token":"r","token_type":"Bearer","expiry":"x"},"auth_method":"consumer"}"#;
+
+pub(crate) fn sign_in(home: &Path, body: &str) {
+    let folder = home.join("antigravity-acp");
+    std::fs::create_dir_all(&folder).unwrap();
+    chmod(&folder, 0o700);
+    std::fs::write(folder.join("antigravity-oauth-token"), body).unwrap();
+}
+
+/// Whether bubblewrap works here; a test that needs it says so when it is skipped.
+pub(crate) fn has_bwrap() -> bool {
+    match KeyringIsolation::detect(&ContainmentPolicy::new()) {
+        KeyringIsolation::Bwrap(_) => true,
+        KeyringIsolation::Unavailable(reason) => {
+            eprintln!("SKIPPED: this test needs a working bubblewrap: {reason}");
+            false
+        }
     }
 }
 

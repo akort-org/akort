@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
-    UncopyableTrace,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
+    SideFile, UncopyableTrace,
 };
 use akort_daemon_kernel::provider_catalog::ProviderCatalog;
 use akort_daemon_routing::routing::provider_port::NoAccountProviders;
@@ -100,6 +100,9 @@ impl AccountProviders for Port {
                 strength,
             });
         Ok(named.collect())
+    }
+    fn login_style(&self, _: &str) -> Option<LoginStyle> {
+        None
     }
     fn login_command(&self, _: &str, _: &Path) -> Option<Result<LocalLoginCommand, String>> {
         None

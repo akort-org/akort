@@ -81,7 +81,7 @@ fn a_junk_top_level_id_token_does_not_hide_the_nested_one() {
     let valid = jwt(r#"{"email":"me@x.test","sub":"s"}"#);
     let expected = keys(&[&format!(r#"{{"token":{{"id_token":"{valid}"}}}}"#)]);
     assert_eq!(kinds(&expected), ["antigravity-email", "antigravity-sub"]);
-    for junk in ["junk", "a.b.c", "a.!!.c"] {
+    for junk in ["junk", "a.b.c", "a.!!.c", &jwt("{}")] {
         let body = format!(r#"{{"id_token":"{junk}","token":{{"id_token":"{valid}"}}}}"#);
         assert_eq!(keys(&[&body]), expected, "{junk}");
     }

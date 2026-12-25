@@ -7,6 +7,8 @@ use akort_daemon_containment::exec_path::is_executable_file;
 use akort_daemon_routing::routing::login_store::{FolderRule, Refused, open_dir_below};
 use akort_providers::provider::ProviderUnavailable;
 
+use crate::host_files::current_uid;
+
 const COMMANDS: [&str; 2] = ["antigravity", "agy"];
 const T3_TOOL: [&str; 3] = [".t3", "tools", "antigravity-acp"];
 const T3_VERSIONS: &str = "versions";
@@ -52,6 +54,11 @@ pub(crate) fn resolve_binary(lookup: &BinaryLookup) -> Result<PathBuf, ProviderU
     Ok(found.path)
 }
 
+/// The same search without a log line, for asking whether there is a binary at all.
+pub(crate) fn check_available(lookup: &BinaryLookup) -> Result<(), ProviderUnavailable> {
+    find_binary(lookup).map(drop)
+}
+
 fn find_binary(lookup: &BinaryLookup) -> Result<Found, ProviderUnavailable> {
     let found = |path, source, skipped| Found {
         path,
@@ -91,6 +98,11 @@ fn not_found(skipped: &[String]) -> ProviderUnavailable {
 }
 
 fn explicit_binary(explicit: &Path, lookup: &BinaryLookup) -> Result<PathBuf, ProviderUnavailable> {
+    if explicit.as_os_str().is_empty() {
+        return Err(ProviderUnavailable(
+            "--adapter-bin antigravity= names no file. Give it a path, or leave it out to search for the Antigravity CLI.".into(),
+        ));
+    }
     let mut parts = explicit.components();
     let bare_name = matches!(
         (parts.next(), parts.next()),
@@ -129,13 +141,6 @@ fn check_runnable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn current_uid() -> u32 {
-    #[cfg(unix)]
-    return rustix::process::geteuid().as_raw();
-    #[cfg(not(unix))]
-    0
-}
-
 /// The name T3 gives this platform's folder.
 fn os_arch() -> String {
     let os = match std::env::consts::OS {
@@ -159,7 +164,6 @@ struct T3Search {
 /// The newest version T3 installed that nobody but `uid` can have changed.
 fn search_t3(user_home: &Path, uid: u32) -> T3Search {
     let mut search = T3Search::default();
-    let tool = user_home.join(T3_TOOL.iter().collect::<PathBuf>());
     let at = |dir: &Path, refused: Refused| format!("{}: {refused}", dir.display());
     let platform = os_arch();
     let [t3, tools, name] = T3_TOOL;
@@ -168,14 +172,16 @@ fn search_t3(user_home: &Path, uid: u32) -> T3Search {
         Ok(Some(versions)) => versions,
         Ok(None) => return search,
         Err(refused) => {
-            search.skipped.push(at(&tool, refused));
+            search
+                .skipped
+                .push(refused_on_the_way(user_home, &below, &refused));
             return search;
         }
     };
     let children = match versions.children(MAX_VERSIONS) {
         Ok(children) => children,
         Err(refused) => {
-            search.skipped.push(at(versions.path(), refused));
+            search.skipped.push(refused.to_string());
             return search;
         }
     };
@@ -216,6 +222,17 @@ fn search_t3(user_home: &Path, uid: u32) -> T3Search {
     }
     search.newest = usable.into_iter().max().map(|(_, path)| path);
     search
+}
+
+/// Names the one folder that was refused; a refusal of `base` already carries its whole path.
+fn refused_on_the_way(base: &Path, below: &[&str], refused: &Refused) -> String {
+    match below.iter().position(|name| *name == refused.name) {
+        Some(at) => {
+            let path = base.join(below[..=at].iter().collect::<PathBuf>());
+            format!("{} {}", path.display(), refused.problem)
+        }
+        None => refused.to_string(),
+    }
 }
 
 fn owner_may_run(meta: &std::fs::Metadata) -> bool {
