@@ -1,6 +1,7 @@
 //! Provider runtime core: the adapter trait, turn types, harness pool and shared-host supervision.
 
 pub mod agent_endpoint;
+pub mod cli_login;
 #[doc(hidden)]
 pub mod failure;
 pub mod pool;
