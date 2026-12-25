@@ -28,6 +28,7 @@ use crate::plan_engine::pipelining;
 use crate::state::{DaemonState, TableEntity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
+mod incoming;
 mod transcript_page;
 
 pub const ACTOR_HEADER: &str = "x-akort-actor";
@@ -1775,7 +1776,7 @@ pub async fn serve_with_shutdown(
 ) -> Result<(), crate::DaemonError> {
     daemon.check_plaintext_listener(listener.local_addr()?)?;
     let scoped_worker = daemon.try_spawn_configured_outbox_worker();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let incoming = incoming::nodelay(listener);
     let served = crate::router(daemon)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;

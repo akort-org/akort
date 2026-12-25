@@ -760,25 +760,25 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
 }
 
 pub(super) fn tool_definition(tool: McpTool, access: Access) -> ToolDefinition {
-    ToolDefinition {
-        name: tool.name().to_owned(),
-        description: description(tool, access).to_owned(),
-        input_schema: input_schema(tool, access),
-    }
+    ToolDefinition::new(
+        tool.name().to_owned(),
+        description(tool, access).to_owned(),
+        input_schema(tool, access),
+    )
 }
 
 pub(super) fn delegate_custom_definition(custom_roles: &[String]) -> ToolDefinition {
-    ToolDefinition {
-        name: DELEGATE_CUSTOM_TOOL_NAME.to_owned(),
-        description: "Spawn an owner-configured custom role.".to_owned(),
-        input_schema: object(
+    ToolDefinition::new(
+        DELEGATE_CUSTOM_TOOL_NAME.to_owned(),
+        "Spawn an owner-configured custom role.".to_owned(),
+        object(
             &["role_key", "task"],
             json!({
                 "role_key": { "type": "string", "enum": custom_roles },
                 "task": string()
             }),
         ),
-    }
+    )
 }
 
 #[cfg(test)]

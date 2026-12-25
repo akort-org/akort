@@ -6,5 +6,6 @@ pub mod mode2;
 pub mod noise;
 pub mod pake;
 pub mod sealed;
+pub mod tcp;
 pub mod tls;
 pub mod tunnel;

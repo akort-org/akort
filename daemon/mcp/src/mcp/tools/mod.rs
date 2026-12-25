@@ -45,12 +45,25 @@ pub const SPILL_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_WORKER_SCHEMA_TOKENS: usize = 1_500;
 pub const MAX_COORDINATOR_SCHEMA_TOKENS: usize = 2_800;
 
+/// Fields stay alphabetical, the order a sorted `serde_json` map gives them on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDefinition {
-    pub name: String,
     pub description: String,
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    pub name: String,
+}
+
+impl ToolDefinition {
+    /// Sorts the schema's keys, so the model reads the same bytes with or without `serde_json/preserve_order`.
+    pub fn new(name: String, description: String, mut input_schema: Value) -> Self {
+        input_schema.sort_all_objects();
+        Self {
+            description,
+            input_schema,
+            name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -166,6 +166,65 @@ async fn rolled_back_savepoints_never_apply_their_mesh_effects() {
 }
 
 #[tokio::test]
+async fn boot_reconcile_replaces_the_registry_only_when_its_tx_commits() {
+    let mesh = crate::mesh::MeshRuntime::default();
+    let (dir, store) = savepoint_store_with("boot-reconcile", "env-savepoint", mesh.clone());
+    mesh.apply_for_test(crate::mesh::MeshEffect::Grant(device_grant("stale")));
+    let reconcile = |tx: &mut Tx| {
+        crate::mesh::insert_device_key(tx, &device_grant("phone"), b"cert", 0)?;
+        crate::mesh::boot_reconcile(tx)
+    };
+    let untouched = || mesh.device_grant("stale").is_some() && mesh.device_grant("phone").is_none();
+
+    let rejected = store
+        .run(move |w| {
+            w.internal(|tx| {
+                reconcile(tx)?;
+                Err::<(), _>(crate::error::issue(v1::IssueCode::Unsupported))
+            })
+        })
+        .await
+        .expect("run")
+        .expect("no storage error");
+    assert!(rejected.is_err());
+    assert!(untouched(), "a rejected boot tx leaves the registry alone");
+
+    let failed = store
+        .run(move |w| {
+            w.internal(|tx| {
+                tx.put(agent("bad-row"));
+                reconcile(tx)
+            })
+        })
+        .await
+        .expect("run");
+    assert!(failed.is_err(), "SQLite refuses the row: {failed:?}");
+    assert!(untouched(), "a failed flush leaves the registry alone");
+
+    let seen_inside = mesh.clone();
+    let report = store
+        .run(move |w| {
+            w.internal(|tx| {
+                let report = reconcile(tx)?;
+                assert!(seen_inside.device_grant("phone").is_none(), "not committed");
+                Ok(report)
+            })
+        })
+        .await
+        .expect("run")
+        .expect("commit")
+        .expect("decided");
+    assert_eq!(report.device_grants, 1);
+    assert_eq!(
+        *mesh.device_grant("phone").expect("phone"),
+        device_grant("phone")
+    );
+    assert!(mesh.device_grant("stale").is_none(), "no row backs it");
+    store.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_file_lock_flushed_by_a_savepoint_still_meets_the_interlock() {
     let (dir, store) = savepoint_store("savepoint-interlock");
     let head_before = store.head();

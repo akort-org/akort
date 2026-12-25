@@ -160,7 +160,7 @@ async fn connect_direct(target: &DialTarget, address: &str) -> Result<MeshIo, Da
 /// TCP connect is the only dial stage that yields [`DaemonError::Io`], timeouts included,
 /// so [`is_unreachable`] can classify by type.
 async fn connect_tcp(address: &str, timeout: Duration) -> Result<TcpStream, DaemonError> {
-    match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
+    match tokio::time::timeout(timeout, akort_mesh::tcp::connect(address)).await {
         Ok(connected) => Ok(connected?),
         Err(_) => Err(DaemonError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -224,6 +224,31 @@ mod tests {
 
     fn noise_pub(runtime: &MeshHost) -> [u8; 32] {
         runtime.host_keys().expect("keys").noise.public
+    }
+
+    #[tokio::test]
+    async fn dialed_and_accepted_mesh_sockets_have_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr").to_string();
+        let dialed = connect_tcp(&address, CONNECT_TIMEOUT).await.expect("dial");
+        assert!(dialed.nodelay().expect("nodelay"));
+
+        let (accepted, _) = listener.accept().await.expect("accept");
+        let accepted = accepted.into_std().expect("std");
+        let same_socket = accepted.try_clone().expect("clone");
+        assert!(!same_socket.nodelay().expect("nodelay"));
+        drop(dialed);
+        let runtime = runtime_with_keys();
+        let keys = runtime.host_keys().expect("keys");
+        let refused = accept_connection(
+            TcpStream::from_std(accepted).expect("tokio"),
+            &acceptor(&keys).expect("acceptor"),
+            &keys,
+            &runtime,
+        )
+        .await;
+        assert!(refused.is_err(), "the client hung up before TLS");
+        assert!(same_socket.nodelay().expect("nodelay"));
     }
 
     struct Peer {

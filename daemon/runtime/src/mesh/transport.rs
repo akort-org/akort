@@ -203,6 +203,7 @@ pub async fn accept_connection(
     keys: &HostKeys,
     runtime: &MeshHost,
 ) -> Result<MeshIo, DaemonError> {
+    akort_mesh::tcp::disable_nagle(&tcp);
     let remote_addr = tcp.peer_addr().ok();
     let handshake = async {
         let tls = acceptor.accept(tcp).await?;
