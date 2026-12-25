@@ -148,7 +148,7 @@ fn what_the_search_could_not_do_is_told_with_its_reason(cx: &mut TestAppContext)
     assert!(setup.has(
         "accounts-note:Akort could not check Codex in ~/.codex completely: auth.json is too large."
     ));
-    assert!(setup.has("accounts-note:OpenCode is signed in here too. Akort cannot copy that login yet: this login was found, but it cannot be copied."));
+    assert!(setup.has("accounts-note:OpenCode is signed in here too. Akort cannot copy that login yet: OpenCode logins only work inside OpenCode for now."));
     assert!(!setup.has("accounts-row-found-opencode"), "it is no choice");
     assert!(setup.has("accounts-continue:Use 1 account"));
 }

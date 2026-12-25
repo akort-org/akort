@@ -4,7 +4,7 @@ use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
-    SideFile,
+    SideFile, UncopyableTrace,
 };
 use akort_daemon_kernel::provider_catalog::{EndpointRules, ProviderBadge, ProviderMeta};
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey, SessionLaunch};
@@ -378,6 +378,30 @@ fn malformed_display_facts_are_refused() {
     for notes in [&[("Cost", "")][..], &[("cost", ""), ("memory", "")]] {
         let field = refused(&|meta| meta.turn_notes = notes);
         assert_eq!(field, Some("turn_notes"));
+    }
+}
+
+#[test]
+fn every_uncopyable_trace_needs_a_reason_the_owner_can_be_shown() {
+    let with_reasons = |reasons: &[&'static str]| {
+        let trace = |reason: &&'static str| UncopyableTrace {
+            folder: CandidateFolder::Fixed(&["held"]),
+            files: &["auth.json"],
+            reason,
+        };
+        let traces: Vec<_> = reasons.iter().map(trace).collect();
+        let mut provider = fake("quill", "quill");
+        provider.meta.uncopyable_traces = traces.leak();
+        provider
+    };
+    assert_eq!(refusal(with_reasons(&["it is held", long(512)])), None);
+    for reason in ["", " ", long(513)] {
+        let invalid = ProviderBuildError::InvalidMeta {
+            provider: "quill",
+            field: "uncopyable_traces",
+        };
+        let refused = refusal(with_reasons(&["it is held", reason]));
+        assert_eq!(refused, Some(invalid), "{reason:?}");
     }
 }
 

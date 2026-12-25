@@ -76,7 +76,7 @@ fn the_demo_host_has_three_logins_found_and_ticked(cx: &mut TestAppContext) {
     assert_eq!((view.ticked(), view.selected()), (3, (3, 3)));
     let labels: Vec<&str> = view.sign_ins.iter().map(|p| p.label.as_str()).collect();
     assert_eq!(labels, ["Claude", "Codex", "Antigravity"]);
-    let note = "OpenCode is signed in here too. Akort cannot copy that login yet: this login was found, but it cannot be copied.";
+    let note = "OpenCode is signed in here too. Akort cannot copy that login yet: OpenCode logins only work inside OpenCode for now.";
     assert_eq!(view.notes, [note]);
     assert_eq!(view.notice, None);
 }
@@ -191,17 +191,18 @@ fn issues_and_uncopyable_logins_are_told_with_their_reason(cx: &mut TestAppConte
         reason: reason.to_owned(),
         uncopyable,
     };
+    let keyring = "this computer cannot keep it apart from the login in its keyring";
     page.answers([Answer::Scan(v1::LocalLoginScan {
         logins: vec![login("claude", "/a", "k1")],
         issues: vec![
             issue("codex", "auth.json is too large", false),
-            issue("opencode", "it cannot be copied", true),
+            issue("antigravity", keyring, true),
         ],
     })]);
     assert_eq!(
         page.searched(cx).notes,
         [
-            "OpenCode is signed in here too. Akort cannot copy that login yet: it cannot be copied.",
+            "Antigravity is signed in here too. Akort cannot copy that login yet: this computer cannot keep it apart from the login in its keyring.",
             "Akort could not check Codex in ~/.codex completely: auth.json is too large.",
         ]
     );

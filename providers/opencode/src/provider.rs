@@ -40,13 +40,17 @@ pub static META: ProviderMeta = ProviderMeta {
         UncopyableTrace {
             folder: CandidateFolder::Fixed(&[".local", "share", "opencode"]),
             files: &["auth.json"],
+            reason: UNCOPYABLE,
         },
         UncopyableTrace {
             folder: CandidateFolder::Fixed(&[".config", "opencode"]),
             files: &["auth.json"],
+            reason: UNCOPYABLE,
         },
     ],
 };
+
+const UNCOPYABLE: &str = "OpenCode logins only work inside OpenCode for now";
 
 pub struct OpenCodeProvider {
     config: OpenCodeConfig,

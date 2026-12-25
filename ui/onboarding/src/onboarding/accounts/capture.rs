@@ -50,7 +50,7 @@ pub(super) fn fill(
             step.issues = vec![v1::LocalLoginIssue {
                 provider_key: HARNESS_OPENCODE.to_owned(),
                 source_path: "/home/me/.local/share/opencode".to_owned(),
-                reason: "this login was found, but it cannot be copied".to_owned(),
+                reason: "OpenCode logins only work inside OpenCode for now".to_owned(),
                 uncopyable: true,
             }];
             many(session)

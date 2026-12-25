@@ -132,6 +132,10 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         .turn_notes
         .iter()
         .all(|(key, _)| CAPABILITY_KEYS.contains(key));
+    let traces_have_reasons = meta
+        .uncopyable_traces
+        .iter()
+        .all(|trace| is_reason(trace.reason));
     for (field, valid) in [
         ("home", home_is_valid),
         ("harness_key", is_provider_key(meta.harness_key)),
@@ -140,6 +144,7 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         ("account_label", is_label(meta.account_label)),
         ("badge", meta.badge.letters.chars().count() == 2),
         ("turn_notes", notes_are_known),
+        ("uncopyable_traces", traces_have_reasons),
     ] {
         if !valid {
             return invalid(field);
@@ -185,6 +190,10 @@ fn is_provider_key(key: &str) -> bool {
 
 fn is_label(label: &str) -> bool {
     !label.trim().is_empty() && label.len() <= 256
+}
+
+fn is_reason(reason: &str) -> bool {
+    !reason.trim().is_empty() && reason.len() <= 512
 }
 
 /// Open table of runtimes by harness key.

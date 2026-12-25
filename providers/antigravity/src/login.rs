@@ -35,6 +35,7 @@ const fn trace(folder: CandidateFolder) -> UncopyableTrace {
     UncopyableTrace {
         folder,
         files: &[OAUTH_FILE, ACP_FILE, "auth.json", "credentials.json"],
+        reason: "this computer cannot keep it apart from the login in its keyring",
     }
 }
 

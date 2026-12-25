@@ -281,7 +281,7 @@ pub(crate) fn login_scan() -> v1::LocalLoginScan {
         issues: vec![v1::LocalLoginIssue {
             provider_key: "opencode".to_owned(),
             source_path: below_home(&[".local", "share", "opencode"]),
-            reason: "this login was found, but it cannot be copied".to_owned(),
+            reason: "OpenCode logins only work inside OpenCode for now".to_owned(),
             uncopyable: true,
         }],
     }

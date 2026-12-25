@@ -30,11 +30,12 @@ fn candidates(folders: Vec<CandidateFolder>) -> TestPort {
 
 fn traces(folder: CandidateFolder) -> TestPort {
     let files = &["one.json", "two.json"];
-    TestPort::new(
-        Vec::new(),
-        Vec::new(),
-        vec![UncopyableTrace { folder, files }],
-    )
+    let trace = UncopyableTrace {
+        folder,
+        files,
+        reason: "it lives elsewhere",
+    };
+    TestPort::new(Vec::new(), Vec::new(), vec![trace])
 }
 
 #[test]
@@ -194,6 +195,7 @@ fn login_scan_stops_at_its_byte_budgets_with_a_row() {
             then: &[],
         },
         files,
+        reason: "it lives elsewhere",
     };
     let side = SideFile {
         place: SidePlace::InsideFolder,
@@ -242,6 +244,7 @@ fn login_scan_mentions_a_login_it_cannot_copy_but_not_an_empty_one() {
     assert_eq!(found.logins, []);
     assert_eq!(found.issues.len(), 1);
     assert!(found.issues[0].uncopyable);
+    assert_eq!(found.issues[0].reason, "it lives elsewhere");
     assert_eq!(found.issues[0].provider, "held");
     for broken in ["", "[1]", "sekret", r#"{"a":1} sekret"#] {
         std::fs::write(&file, broken).unwrap();

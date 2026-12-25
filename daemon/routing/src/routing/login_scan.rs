@@ -251,10 +251,7 @@ impl Scanner<'_> {
                 }
             };
             match signed_in {
-                Ok(true) => {
-                    let reason = "this login was found, but it cannot be copied";
-                    return self.push_issue(provider, folder.path(), reason, true);
-                }
+                Ok(true) => return self.push_issue(provider, folder.path(), trace.reason, true),
                 // A signed-out CLI leaves `{}`.
                 Ok(false) => {}
                 Err(_) => {
