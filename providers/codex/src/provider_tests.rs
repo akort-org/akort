@@ -97,9 +97,9 @@ fn the_layout_is_one_private_login_file() {
 #[test]
 fn the_login_check_keeps_its_verdicts() {
     let mut verdicts = BTreeMap::<_, Vec<usize>>::new();
-    for (index, login) in identity::tests::logins().iter().enumerate() {
+    for (index, login) in identity::tests::logins().enumerate() {
         let verdict = LoginAccount
-            .check(&files(login))
+            .check(&files(&login))
             .err()
             .unwrap_or("accepted");
         verdicts.entry(verdict).or_default().push(index);
@@ -107,7 +107,7 @@ fn the_login_check_keeps_its_verdicts() {
     let expected = [
         (
             "accepted",
-            [0, 3, 4, 5, 6, 12].into_iter().chain(24..44).collect(),
+            [0, 3, 4, 5, 6, 12].into_iter().chain(24..46).collect(),
         ),
         (
             "codex auth.json lacks a non-empty OPENAI_API_KEY or complete OAuth tokens",

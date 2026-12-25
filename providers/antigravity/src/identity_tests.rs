@@ -1,9 +1,27 @@
-use akort_proto::upstream_identity::upstream_identity_keys;
+use akort_proto::upstream_identity::IdentityStrength::{self, Account, Token};
+use akort_proto::upstream_identity::{is_derived_identity, is_placeholder_identity};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use zeroize::Zeroizing;
 
 use super::*;
+
+type Key = (&'static str, IdentityStrength);
+
+// Stored in databases: these bytes must never change.
+const EMAIL_A: Key = (
+    "antigravity-email:70ca2b7c06d895e31dc04a3b308817c6",
+    Account,
+);
+const EMAIL_B: Key = (
+    "antigravity-email:80043a37f6c9a6b32eef29da07b0e143",
+    Account,
+);
+const SUB: Key = ("antigravity-sub:8414dc083cd750198651697572ad6299", Account);
+const REFRESH: Key = ("antigravity-token:ff19746eb002e83b5d4306feb99862ea", Token);
+const REFRESH_2: Key = ("antigravity-token:39cf06a55510ef7d8556165663c758bd", Token);
+const ACCESS_A: Key = ("antigravity-token:e80851224df71e5be797148bd0d18150", Token);
+const ACCESS: Key = ("antigravity-token:adaec757253f2a7af1334a3b5d698ce1", Token);
 
 fn files(bodies: &[&str]) -> LoginFiles {
     let names = ["antigravity-oauth-token", "acp_token.json"];
@@ -51,28 +69,83 @@ fn both_shapes_give_the_same_four_keys_strongest_first() {
 }
 
 #[test]
-fn keys_equal_the_shared_parser_for_every_single_file() {
+fn every_single_file_keeps_its_stored_keys() {
     let id_token = jwt(r#"{"email":"a@x.test","sub":"s"}"#);
-    let bodies = [
-        format!(r#"{{"id_token_email":"B@x.test","token":{{"id_token":"{id_token}"}}}}"#),
-        format!(r#"{{"id_token":"{id_token}","token":{{"refresh_token":"r"}}}}"#),
-        r#"{"refresh_token":"r","token":{"refresh_token":"r2","access_token":"a"}}"#.into(),
-        r#"{"token":{"id_token_email":" a@x.test ","access_token":" "}}"#.into(),
-        r#"{"token":"text","access_token":7,"refresh_token":"r"}"#.into(),
-        r#"{"id_token":"not.a","refresh_token":"r"}"#.into(),
-        r#"{"refresh_token":"r"} trailing"#.into(),
-        "{}".into(),
-        "[]".into(),
-        "null".into(),
-        "{".into(),
-        String::new(),
+    let spaced = jwt(r#"{"email":" A@x.test","sub":" s "}"#);
+    let fields = format!(r#""id_token":"{spaced}","access_token":"t","refresh_token":"r""#);
+    let cases: Vec<(String, &[Key])> = vec![
+        (
+            format!(r#"{{"id_token_email":"B@x.test","token":{{"id_token":"{id_token}"}}}}"#),
+            &[EMAIL_B, SUB],
+        ),
+        (
+            format!(r#"{{"id_token":"{id_token}","token":{{"refresh_token":"r"}}}}"#),
+            &[EMAIL_A, SUB, REFRESH],
+        ),
+        (format!("{{{fields}}}"), &[EMAIL_A, SUB, REFRESH, ACCESS]),
+        (
+            format!(r#"{{"token":{{{fields}}}}}"#),
+            &[EMAIL_A, SUB, REFRESH, ACCESS],
+        ),
+        (
+            format!(r#"{{"token":{{{fields}}},"refresh_token":7,"id_token":null}}"#),
+            &[EMAIL_A, SUB, REFRESH, ACCESS],
+        ),
+        (
+            format!(r#"{{"id_token_email":"b@x.test","token":{{{fields}}}}}"#),
+            &[EMAIL_B, SUB, REFRESH, ACCESS],
+        ),
+        (
+            r#"{"refresh_token":"r","token":{"refresh_token":"r2","access_token":"a"}}"#.into(),
+            &[REFRESH, REFRESH_2, ACCESS_A],
+        ),
+        (
+            r#"{"id_token_email":"A@x.test ","token":{"access_token":"t"}}"#.into(),
+            &[EMAIL_A, ACCESS],
+        ),
+        (
+            r#"{"token":{"id_token_email":" a@x.test ","access_token":" "}}"#.into(),
+            &[EMAIL_A],
+        ),
+        (
+            r#"{"id_token_email":"a@x.test","token":{"id_token_email":"b@x.test"}}"#.into(),
+            &[EMAIL_A],
+        ),
+        (r#"{"token":{"access_token":"t"}}"#.into(), &[ACCESS]),
+        (
+            r#"{"token":"text","access_token":7,"refresh_token":"r"}"#.into(),
+            &[REFRESH],
+        ),
+        (
+            r#"{"id_token":"not.a","refresh_token":"r"}"#.into(),
+            &[REFRESH],
+        ),
+        (r#"{"token":"t"}"#.into(), &[]),
+        (r#"{"refresh_token":"r"} trailing"#.into(), &[]),
+        ("{}".into(), &[]),
+        ("[]".into(), &[]),
+        ("null".into(), &[]),
+        ("7".into(), &[]),
+        (r#""text""#.into(), &[]),
+        ("{".into(), &[]),
+        ("\0".into(), &[]),
+        (String::new(), &[]),
     ];
-    for body in &bodies {
-        assert_eq!(
-            login_keys(&files(&[body])).unwrap(),
-            upstream_identity_keys("antigravity", body.as_bytes(), None),
-            "{body}"
-        );
+    let bodies = cases.iter().map(|(body, keys)| (body.as_bytes(), *keys));
+    for (body, expected) in bodies.chain([(&b"\xff\xfe"[..], &[][..])]) {
+        let files = LoginFiles::new(vec![("antigravity-oauth-token", body.to_vec().into())]);
+        let found = login_keys(&files).unwrap();
+        let keys: Vec<_> = found
+            .iter()
+            .map(|id| (id.key.as_str(), id.strength))
+            .collect();
+        assert_eq!(keys, expected, "{}", String::from_utf8_lossy(body));
+        for (key, _) in keys {
+            assert!(
+                is_derived_identity(key) && !is_placeholder_identity(key),
+                "{key}"
+            );
+        }
     }
 }
 

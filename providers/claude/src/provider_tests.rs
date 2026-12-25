@@ -98,7 +98,7 @@ fn the_layout_is_one_private_login_file() {
 #[test]
 fn the_login_check_keeps_its_verdicts() {
     let mut verdicts = BTreeMap::<_, Vec<usize>>::new();
-    for (index, login) in identity::tests::LOGINS.iter().enumerate() {
+    for (index, login) in identity::tests::logins().enumerate() {
         let verdict = LoginAccount
             .check(&files(login))
             .err()
@@ -114,7 +114,7 @@ fn the_login_check_keeps_its_verdicts() {
         ),
         (
             "claude credentials lack a non-empty OAuth token or API key",
-            vec![4, 16, 17, 19, 22, 24, 27],
+            vec![4, 16, 17, 19, 22, 24, 27, 34],
         ),
         ("credential file contains trailing data", vec![23]),
         (

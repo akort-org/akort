@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Which person or key a signed-in CLI home belongs to, so one login is never added twice; shared by the host and the UI.
+//! The keys that say which person or key a login belongs to, so one login is never added twice; shared by the host and the UI.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -11,7 +10,6 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use sha2::{Digest, Sha256};
 
-const CLAUDE_ACCOUNT_FILE: &str = ".claude.json";
 const MAX_WORKSPACE_ID_BYTES: usize = 128;
 const HASH_HEX_DIGITS: usize = 32;
 
@@ -28,45 +26,6 @@ pub enum IdentityStrength {
 pub struct UpstreamIdentity {
     pub key: String,
     pub strength: IdentityStrength,
-}
-
-/// The strongest identity behind a CLI login: the first of [`upstream_identity_keys`].
-pub fn upstream_identity(
-    provider: &str,
-    credentials: &[u8],
-    account_file: Option<&[u8]>,
-) -> Option<UpstreamIdentity> {
-    upstream_identity_keys(provider, credentials, account_file)
-        .into_iter()
-        .next()
-}
-
-/// Every key a CLI login yields, strongest first; two logins that share any key are the same one.
-/// `credentials` is `.credentials.json`, `auth.json` or `antigravity-oauth-token`; `account_file` is Claude's
-/// `.claude.json`. The JWT signature is not checked: this finds duplicates, it grants no trust.
-pub fn upstream_identity_keys(
-    provider: &str,
-    credentials: &[u8],
-    account_file: Option<&[u8]>,
-) -> Vec<UpstreamIdentity> {
-    let keys = match provider {
-        "claude" => claude(credentials, account_file),
-        "codex" => codex(credentials),
-        "antigravity" => antigravity(credentials),
-        _ => None,
-    };
-    keys.map(LoginKeys::into_vec).unwrap_or_default()
-}
-
-/// The Claude account file candidates for a config folder, in order; the default `~/.claude` keeps its file next to it.
-pub fn claude_account_files(config_dir: &Path) -> Vec<PathBuf> {
-    let mut files = vec![config_dir.join(CLAUDE_ACCOUNT_FILE)];
-    if config_dir.file_name().is_some_and(|name| name == ".claude")
-        && let Some(parent) = config_dir.parent()
-    {
-        files.push(parent.join(CLAUDE_ACCOUNT_FILE));
-    }
-    files
 }
 
 /// Whether `key` is the `local:<provider>:<slug>` stand-in of an account whose real identity was not known.
@@ -224,196 +183,12 @@ fn text<'f>(field: &'f Field<'_>) -> Option<&'f str> {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ClaudeAccount<'a> {
-    #[serde(borrow)]
-    account_uuid: Field<'a>,
-    #[serde(borrow)]
-    email_address: Field<'a>,
-}
-
-impl ClaudeAccount<'_> {
-    fn uuid(&self) -> Option<String> {
-        Form::Uuid.encode("claude", text(&self.account_uuid)?)
-    }
-
-    fn email(&self) -> Option<String> {
-        text(&self.email_address).map(str::to_lowercase)
-    }
-
-    /// Whether both name an account and it is not the same one.
-    fn is_someone_else(&self, other: &ClaudeAccount<'_>) -> bool {
-        match (self.uuid(), other.uuid()) {
-            (Some(own), Some(other)) => own != other,
-            _ => self
-                .email()
-                .zip(other.email())
-                .is_some_and(|(own, other)| own != other),
-        }
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ClaudeTokens<'a> {
-    #[serde(borrow)]
-    api_key: Field<'a>,
-    #[serde(borrow)]
-    refresh_token: Field<'a>,
-    #[serde(borrow)]
-    access_token: Field<'a>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ClaudeCredentials<'a> {
-    #[serde(borrow)]
-    claude_ai_oauth: Lenient<ClaudeLogin<'a>>,
-    #[serde(borrow, flatten)]
-    top: ClaudeTokens<'a>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ClaudeLogin<'a> {
-    #[serde(borrow, flatten)]
-    account: ClaudeAccount<'a>,
-    #[serde(borrow, flatten)]
-    tokens: ClaudeTokens<'a>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ClaudeAccountFile<'a> {
-    #[serde(borrow)]
-    oauth_account: Lenient<ClaudeAccount<'a>>,
-}
-
-fn claude(credentials: &[u8], account_file: Option<&[u8]>) -> Option<LoginKeys> {
-    let credentials: ClaudeCredentials = serde_json::from_slice(credentials).ok()?;
-    let file: ClaudeAccountFile = account_file
-        .and_then(|bytes| serde_json::from_slice(bytes).ok())
-        .unwrap_or_default();
-    let login = credentials.claude_ai_oauth.get();
-    let own = login.map(|login| &login.account);
-    // Left over from another sign-in when it names someone else.
-    let from_file = file
-        .oauth_account
-        .get()
-        .filter(|file| own.is_none_or(|own| !own.is_someone_else(file)));
-    let accounts = [own, from_file];
-    let accounts = || accounts.into_iter().flatten();
-    let tokens = [login.map(|login| &login.tokens), Some(&credentials.top)];
-    let tokens = || tokens.into_iter().flatten();
-
-    let mut keys = LoginKeys::new("claude");
-    keys.add("acct", accounts().find_map(ClaudeAccount::uuid).as_deref());
-    keys.add(
-        "email",
-        accounts().find_map(ClaudeAccount::email).as_deref(),
-    );
-    tokens().for_each(|tokens| keys.add("key", text(&tokens.api_key)));
-    tokens().for_each(|tokens| keys.add("token", text(&tokens.refresh_token)));
-    tokens().for_each(|tokens| keys.add("token", text(&tokens.access_token)));
-    Some(keys)
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct CodexTokens<'a> {
-    #[serde(borrow)]
-    id_token: Field<'a>,
-    #[serde(borrow)]
-    account_id: Field<'a>,
-    #[serde(borrow)]
-    refresh_token: Field<'a>,
-    #[serde(borrow)]
-    access_token: Field<'a>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct CodexAuth<'a> {
-    #[serde(borrow)]
-    tokens: Lenient<CodexTokens<'a>>,
-    #[serde(borrow, rename = "OPENAI_API_KEY")]
-    api_key: Field<'a>,
-}
-
-#[derive(Default, Deserialize)]
 #[serde(default)]
 struct IdClaims<'a> {
     #[serde(borrow)]
     email: Field<'a>,
     #[serde(borrow)]
     sub: Field<'a>,
-}
-
-fn codex(credentials: &[u8]) -> Option<LoginKeys> {
-    let auth: CodexAuth = serde_json::from_slice(credentials).ok()?;
-    let tokens = auth.tokens.get();
-    let claims = tokens
-        .and_then(|tokens| text(&tokens.id_token))
-        .and_then(jwt_claims)
-        .unwrap_or_default();
-
-    let mut keys = LoginKeys::new("codex");
-    keys.add("email", claims.email.as_deref());
-    keys.add("sub", claims.sub.as_deref());
-    // Several people share a workspace, so it only counts when nothing names the person.
-    if keys.is_empty() {
-        keys.add("acct", tokens.and_then(|tokens| text(&tokens.account_id)));
-    }
-    keys.add("key", text(&auth.api_key));
-    keys.add(
-        "token",
-        tokens.and_then(|tokens| text(&tokens.refresh_token)),
-    );
-    keys.add(
-        "token",
-        tokens.and_then(|tokens| text(&tokens.access_token)),
-    );
-    Some(keys)
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct AntigravityTokens<'a> {
-    #[serde(borrow)]
-    id_token_email: Field<'a>,
-    #[serde(borrow)]
-    id_token: Field<'a>,
-    #[serde(borrow)]
-    refresh_token: Field<'a>,
-    #[serde(borrow)]
-    access_token: Field<'a>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct AntigravityLogin<'a> {
-    #[serde(borrow)]
-    token: Lenient<AntigravityTokens<'a>>,
-    #[serde(borrow, flatten)]
-    top: AntigravityTokens<'a>,
-}
-
-fn antigravity(credentials: &[u8]) -> Option<LoginKeys> {
-    let login: AntigravityLogin = serde_json::from_slice(credentials).ok()?;
-    let tokens = [Some(&login.top), login.token.get()];
-    let tokens = || tokens.into_iter().flatten();
-    let claims = tokens()
-        .find_map(|tokens| text(&tokens.id_token))
-        .and_then(jwt_claims)
-        .unwrap_or_default();
-    let email = tokens().find_map(|tokens| text(&tokens.id_token_email));
-
-    let mut keys = LoginKeys::new("antigravity");
-    keys.add("email", email.or(claims.email.as_deref()));
-    keys.add("sub", claims.sub.as_deref());
-    tokens().for_each(|tokens| keys.add("token", text(&tokens.refresh_token)));
-    tokens().for_each(|tokens| keys.add("token", text(&tokens.access_token)));
-    Some(keys)
 }
 
 /// Who an ID token names, trimmed; no `Debug`, because the email is private.

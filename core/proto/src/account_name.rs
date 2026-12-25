@@ -8,9 +8,6 @@ use crate::onboarding::{
 
 pub const MAX_ACCOUNT_NAME_CHARS: usize = 64;
 
-/// The account providers whose own CLI has a sign-in the host can run.
-pub const CLI_LOGIN_PROVIDERS: [&str; 3] = ["claude", "codex", "opencode"];
-
 /// A new account as its typed name defines it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedAccount {

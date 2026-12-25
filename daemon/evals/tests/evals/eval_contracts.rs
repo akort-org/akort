@@ -13,7 +13,7 @@ use akort_daemon::mcp::{
 };
 use akort_daemon::{AkortDaemon, DaemonConfig, v1};
 use akort_evals::{
-    ADAPTERS, EXPECTED_COUNTS, is_coordinator, listed_tool_names, listed_tools, role_tools_case,
+    EXPECTED_COUNTS, adapters, is_coordinator, listed_tool_names, listed_tools, role_tools_case,
     schema_token_cap, schema_tokens,
 };
 
@@ -25,7 +25,7 @@ const DOC_BODY_SENTINEL: &str = "ARCHITECTURE-DOC-BODY-SENTINEL-";
 fn tools_list_matches_the_hand_transcribed_list_for_every_role_and_adapter() {
     let expected = role_tools_case();
     assert_eq!(expected.len(), CanonicalRole::ALL.len());
-    for adapter in ADAPTERS {
+    for adapter in adapters() {
         for (role, count) in CanonicalRole::ALL.into_iter().zip(EXPECTED_COUNTS) {
             let want: BTreeSet<String> = expected
                 .get(role.as_str())
@@ -65,7 +65,7 @@ fn every_instruction_section_is_under_the_hard_byte_limit() {
         interaction_mode: None,
         stages: vec![],
     };
-    for adapter in ADAPTERS {
+    for adapter in adapters() {
         for role in CanonicalRole::ALL {
             let instructions = build_role_instructions(role, &[adapter]).with_session_context(&ctx);
             instructions.verify_bounds().expect("bounds");
@@ -200,7 +200,7 @@ fn turn_one_header_carries_no_doc_bodies() {
         interaction_mode: None,
         stages: vec![],
     };
-    for adapter in ADAPTERS {
+    for adapter in adapters() {
         for role in CanonicalRole::ALL {
             let instructions = build_role_instructions(role, &[adapter])
                 .with_session_context(&ctx)
@@ -307,7 +307,7 @@ async fn turn_one_launch_prompt_points_at_seeded_docs_without_their_bodies() {
         interaction_mode: None,
         stages: vec![],
     };
-    for adapter in ADAPTERS {
+    for adapter in adapters() {
         for role in CanonicalRole::ALL {
             let instructions =
                 build_role_instructions(role, &[adapter]).for_turn_one(&ctx, &source);
