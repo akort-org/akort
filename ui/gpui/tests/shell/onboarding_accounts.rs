@@ -5,7 +5,9 @@ use akort_gpui::session::OnboardingStep as Step;
 use gpui::{TestAppContext, px};
 use tokio::sync::oneshot;
 
-use crate::onboarding_host::{Answer, Setup, UUID, home::Home};
+use crate::onboarding_host::{
+    Answer, Host, Setup, UUID, claude_login, two_logins, uncopyable_opencode,
+};
 
 const CLAUDE: &str = "found-claude";
 const CODEX: &str = "found-codex";
@@ -20,8 +22,7 @@ fn button(label: &str) -> String {
 
 #[gpui::test]
 fn two_found_logins_are_added_with_one_click(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     assert_eq!(setup.step(), Some(Step::Connect));
     assert!(setup.has(title("Akort found 2 accounts on this computer")));
     assert!(setup.has("onboarding-step-pill:Step 1 of 4"));
@@ -39,7 +40,7 @@ fn two_found_logins_are_added_with_one_click(cx: &mut TestAppContext) {
             (id, source.label.as_str(), copy.import_source_path.clone())
         })
         .collect();
-    let folder = |name: &str| Some(home.path().join(name).to_string_lossy().into_owned());
+    let folder = |name: &str| Some(format!("/home/me/{name}"));
     assert_eq!(
         sent,
         [
@@ -61,8 +62,7 @@ fn two_found_logins_are_added_with_one_click(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn copying_shows_each_row_and_holds_the_step(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     let (release, released) = oneshot::channel();
     setup
         .host
@@ -86,8 +86,7 @@ fn copying_shows_each_row_and_holds_the_step(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_unticked_login_is_not_sent(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     setup.click(format!("accounts-tick-{CLAUDE}"));
     setup.click(button("Use 1 account"));
     setup.settle();
@@ -105,8 +104,7 @@ fn an_unticked_login_is_not_sent(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_login_akort_already_has_cannot_be_sent(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     setup.has_account("claude-work", "Work", &format!("claude-acct:{UUID}"));
     assert!(setup.has(format!(
         "accounts-detail-{CLAUDE}:Already connected as Work"
@@ -125,8 +123,7 @@ fn a_login_akort_already_has_cannot_be_sent(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn one_failed_copy_can_be_tried_again_alone(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     let refuse = || Some(Answer::Refuse(IssueCode::InvalidArgument));
     setup.host.copy_answers.lock().extend([None, refuse()]);
     setup.click("accounts-continue");
@@ -156,8 +153,7 @@ fn one_failed_copy_can_be_tried_again_alone(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn setup_goes_on_with_what_worked_and_names_what_did_not(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     let refuse = Some(Answer::Refuse(IssueCode::InvalidArgument));
     setup.host.copy_answers.lock().extend([None, refuse]);
     setup.click("accounts-continue");
@@ -172,8 +168,7 @@ fn setup_goes_on_with_what_worked_and_names_what_did_not(cx: &mut TestAppContext
 
 #[gpui::test]
 fn a_duplicate_only_the_host_can_see_says_which_account_it_is(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     setup.has_account("claude-old", "Old", "local:claude:old");
     let duplicate = Some(Answer::AlreadyIs("claude-old"));
     setup.host.copy_answers.lock().push_back(duplicate);
@@ -188,9 +183,7 @@ fn a_duplicate_only_the_host_can_see_says_which_account_it_is(cx: &mut TestAppCo
 
 #[gpui::test]
 fn a_name_the_host_has_seen_before_can_be_changed(cx: &mut TestAppContext) {
-    let home = Home::empty();
-    home.sign_in_claude();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, vec![claude_login()]);
     let taken = Some(Answer::Refuse(IssueCode::RevisionConflict));
     setup.host.copy_answers.lock().push_back(taken);
     setup.click(button("Use 1 account"));
@@ -210,13 +203,10 @@ fn a_name_the_host_has_seen_before_can_be_changed(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn no_login_offers_sign_in_and_checks_again(cx: &mut TestAppContext) {
-    let home = Home::empty();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, Vec::new());
     assert!(setup.has(title("Connect your first account")));
     assert!(setup.has("accounts-sign-in-claude") && setup.has("accounts-sign-in-codex"));
-    home.sign_in_claude();
-    setup.click("accounts-check-again");
-    setup.settle();
+    setup.check_again(vec![claude_login()]);
     assert!(setup.has(title("Akort found 1 account on this computer")));
     assert!(setup.has(button("Use 1 account")));
     assert!(!setup.has("accounts-check-again"));
@@ -224,8 +214,7 @@ fn no_login_offers_sign_in_and_checks_again(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn setup_can_go_on_without_an_account(cx: &mut TestAppContext) {
-    let home = Home::empty();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, Vec::new());
     setup.click(button("Continue without one"));
     assert_eq!(setup.step(), Some(Step::Project));
     assert!(setup.host.copies.lock().is_empty() && setup.host.sign_ins.lock().is_empty());
@@ -233,8 +222,7 @@ fn setup_can_go_on_without_an_account(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_open_sign_in_can_be_started_again_and_blocks_nothing(cx: &mut TestAppContext) {
-    let home = Home::empty();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, Vec::new());
     for _ in 0..2 {
         setup.host.sign_in_answers.lock().push_back(Answer::Accept);
     }
@@ -261,9 +249,7 @@ fn an_open_sign_in_can_be_started_again_and_blocks_nothing(cx: &mut TestAppConte
 
 #[gpui::test]
 fn a_failed_copy_can_become_a_sign_in_and_back(cx: &mut TestAppContext) {
-    let home = Home::empty();
-    home.sign_in_claude();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, vec![claude_login()]);
     let refuse = Some(Answer::Refuse(IssueCode::InvalidArgument));
     setup.host.copy_answers.lock().push_back(refuse);
     let unsupported = Answer::Refuse(IssueCode::Unsupported);
@@ -283,8 +269,7 @@ fn a_failed_copy_can_become_a_sign_in_and_back(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn add_another_opens_inside_the_step_and_keeps_the_choices(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     setup.click(format!("accounts-tick-{CLAUDE}"));
     setup.rename(CODEX, "Client work");
     setup.click("accounts-add");
@@ -301,9 +286,9 @@ fn add_another_opens_inside_the_step_and_keeps_the_choices(cx: &mut TestAppConte
 
 #[gpui::test]
 fn the_buttons_stay_in_the_window_and_only_the_list_scrolls(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    home.put(".config/opencode/auth.json", r#"{"key":"ok"}"#);
-    let mut setup = Setup::open(cx, home.path());
+    let host = Host::with(two_logins());
+    host.scan.lock().issues.push(uncopyable_opencode());
+    let mut setup = Setup::on(cx, host);
     for at in 0..8 {
         setup.has_account(
             &format!("claude-{at}"),

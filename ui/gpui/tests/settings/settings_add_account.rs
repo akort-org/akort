@@ -278,19 +278,99 @@ fn two_names_sign_in_side_by_side(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_provider_without_its_own_sign_in_opens_the_form_that_fits(cx: &mut TestAppContext) {
+fn antigravity_signs_in_like_the_others(cx: &mut TestAppContext) {
     let mut page = open(cx, Some("antigravity"));
-    assert!(page.has("add-account-no-sign-in") && !page.has(SIGN_IN));
-    assert!(page.has("add-source-submit-folder") && !page.has("add-source-submit-custom"));
+    assert!(page.has(SIGN_IN) && !page.has("add-account-no-sign-in"));
+    page.write(NAME, "Client work");
+    let path = "add-account-path:~/.akort/accounts/antigravity/antigravity-client-work";
+    assert!(page.has(path));
+    page.host.answers.lock().push_back(Answer::Open);
+    page.click(SIGN_IN);
+    page.settle();
+    assert!(page.has("add-account-started"));
+    assert_eq!(page.host.sign_ins.lock()[0].provider_key, "antigravity");
+    page.verify("antigravity", "Client work");
+    page.until("the account", |s| {
+        s.accounts.contains_key("antigravity-client-work")
+    });
+    assert!(page.has(CONNECTED));
+}
+
+#[gpui::test]
+fn only_a_provider_with_an_endpoint_has_the_form_for_one_and_it_asks_for_no_key(
+    cx: &mut TestAppContext,
+) {
+    let mut page = open(cx, Some("claude"));
+    for key in ["claude", "codex", "antigravity"] {
+        page.show(Some(key));
+        assert!(page.has(SIGN_IN) && page.has("add-way-folder"), "{key}");
+        assert!(!page.has("add-way-custom"), "{key} has no endpoint");
+        assert!(!page.has("add-source-submit-folder"), "closed until asked");
+    }
+    assert!(!page.has("add-account-provider-opencode"));
+
     page.click("add-account-provider-local_v1");
-    assert!(page.has("add-account-no-sign-in"));
-    assert!(page.has("add-source-submit-custom") && !page.has("add-source-submit-folder"));
-    page.click("add-account-provider-codex");
-    assert!(page.has(SIGN_IN));
-    assert!(
-        !page.has("add-source-submit-custom"),
-        "closed until asked for"
-    );
+    assert!(page.has("add-account-no-sign-in") && !page.has(SIGN_IN));
+    assert!(page.has("add-source-submit-custom") && !page.has("add-way-folder"));
+    for field in ["secret", "keychain", "vault"] {
+        assert!(!page.has(format!("add-custom-{field}")), "{field}");
+    }
+    page.write(NAME, "Own gateway");
+    page.write("add-custom-address", "http://127.0.0.1:8080/v1");
+    page.click("add-source-submit-custom");
+    page.settle();
+    assert!(page.has("add-way-added:Own gateway is added."));
+    let added = page.host.added.lock().clone();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].kind, Some(v1::AccountSourceKind::Custom as i32));
+    let address = Some("http://127.0.0.1:8080/v1");
+    assert_eq!(added[0].base_url.as_deref(), address);
+    assert_eq!(added[0].secret_ref, None);
+}
+
+#[gpui::test]
+fn a_blocked_sign_in_says_why_and_the_other_ways_stay_open(cx: &mut TestAppContext) {
+    let mut page = open(cx, Some("codex"));
+    page.write(NAME, "Client work");
+    page.list_providers(|providers| {
+        let mut own = providers.iter_mut();
+        let codex = own.find(|provider| provider.provider_key == "codex");
+        codex.expect("codex").login_blocker = "No browser can be opened here.".to_owned();
+    });
+    let blocker = "add-account-blocker:No browser can be opened here.";
+    assert!(page.has(blocker));
+    page.click(SIGN_IN);
+    page.settle();
+    assert!(page.host.sign_ins.lock().is_empty());
+
+    page.click("add-way-folder");
+    page.write("add-folder-signed-in-as", "me@example.com");
+    page.click("add-source-submit-folder");
+    page.settle();
+    assert!(page.has("add-way-added:Client work is added."));
+
+    page.show(Some("claude"));
+    assert!(page.has(SIGN_IN) && !page.has(blocker));
+}
+
+#[gpui::test]
+fn a_host_that_lists_no_providers_says_so_and_adds_nothing(cx: &mut TestAppContext) {
+    let mut page = open(cx, Some("codex"));
+    page.write(NAME, "Client work");
+    page.list_providers(Vec::clear);
+    assert!(page.has("provider-listing:This host runs an older Akort that does not list its providers. Update it to add accounts."));
+    for key in ["claude", "codex", "antigravity", "local_v1"] {
+        assert!(!page.has(format!("add-account-provider-{key}")), "{key}");
+    }
+    page.click(SIGN_IN);
+    page.settle();
+    assert!(page.host.sign_ins.lock().is_empty());
+
+    page.list_providers(|_| {});
+    assert!(page.has("add-account-provider-codex"));
+    page.click(SIGN_IN);
+    page.settle();
+    assert_eq!(page.host.sign_ins.lock().len(), 1);
 }
 
 #[gpui::test]
@@ -332,43 +412,38 @@ fn a_sign_in_folder_is_added_under_the_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_proxy_and_a_custom_endpoint_keep_the_name_and_never_echo_a_secret(cx: &mut TestAppContext) {
+fn a_proxy_keeps_the_name_and_never_echoes_a_secret(cx: &mut TestAppContext) {
     const RAW: &str = "sk-live-abc123";
     let mut page = open(cx, Some("claude"));
     let session_id = page.session.entity_id();
-    for (way, name, id) in [
-        ("proxy", "Office proxy", "claude-office-proxy"),
-        ("custom", "Own gateway", "claude-own-gateway"),
-    ] {
-        page.write(NAME, name);
-        page.click(&format!("add-way-{way}"));
-        page.write(&format!("add-{way}-address"), "https://gateway.example/v1");
-        page.write(&format!("add-{way}-secret"), RAW);
-        let submit = format!("add-source-submit-{way}");
-        page.click(&submit);
-        match add_source_submission_state(session_id) {
-            AddSourceSubmissionState::Failed { message } => {
-                assert!(!message.contains(RAW) && message.contains("keychain:"));
-                assert!(page.has(format!("add-way-failed:{message}")));
-            }
-            other => panic!("a raw token was not refused: {other:?}"),
+    let id = "claude-office-proxy";
+    page.write(NAME, "Office proxy");
+    page.click("add-way-proxy");
+    page.write("add-proxy-address", "https://gateway.example/v1");
+    page.write("add-proxy-secret", RAW);
+    page.click("add-source-submit-proxy");
+    match add_source_submission_state(session_id) {
+        AddSourceSubmissionState::Failed { message } => {
+            assert!(!message.contains(RAW) && message.contains("keychain:"));
+            assert!(page.has(format!("add-way-failed:{message}")));
         }
-        assert!(!page.stored().account_sources.contains_key(id));
-
-        page.click(&format!("add-source-clear-{way}"));
-        page.write(&format!("add-{way}-address"), "https://gateway.example/v1");
-        page.click(&format!("add-{way}-keychain"));
-        page.click(&submit);
-        page.settle();
-        assert!(page.has(format!("add-way-added:{name} is added.")));
-        let source = page.stored().account_sources[id].clone();
-        assert_eq!(source.label, name);
-        assert_eq!(
-            source.secret_ref,
-            Some(format!("keychain:akort/account/claude/{id}/api-key"))
-        );
+        other => panic!("a raw token was not refused: {other:?}"),
     }
-    assert_eq!(page.host.added.lock().len(), 2);
+    assert!(!page.stored().account_sources.contains_key(id));
+
+    page.click("add-source-clear-proxy");
+    page.write("add-proxy-address", "https://gateway.example/v1");
+    page.click("add-proxy-keychain");
+    page.click("add-source-submit-proxy");
+    page.settle();
+    assert!(page.has("add-way-added:Office proxy is added."));
+    let source = page.stored().account_sources[id].clone();
+    assert_eq!(source.label, "Office proxy");
+    assert_eq!(
+        source.secret_ref,
+        Some(format!("keychain:akort/account/claude/{id}/api-key"))
+    );
+    assert_eq!(page.host.added.lock().len(), 1);
 }
 
 #[gpui::test]
@@ -390,28 +465,9 @@ fn cancel_returns_to_accounts_and_keeps_the_draft(cx: &mut TestAppContext) {
     assert_eq!(added.base_url.as_deref(), Some("https://proxy.example"));
 }
 
-#[gpui::test]
-fn the_footer_leads_to_the_other_providers_and_nothing_is_cut_off(cx: &mut TestAppContext) {
-    let mut page = open(cx, Some("codex"));
-    page.write(NAME, "Client work");
-    let footer = "add-account-footer:Looking for Cursor, Grok, Kiro or another one? Akort can see them but cannot connect them yet.";
-    assert!(page.has(footer));
-    page.click("add-way-folder");
-    page.click("add-way-custom");
-    page.resize(620.0, 2400.0);
+fn stay_in_the_column(page: &mut Page, ids: &[&str]) {
     let column = page.bounds("settings-scroll");
-    for id in [
-        "add-account-provider-claude",
-        "add-account-provider-local_v1",
-        NAME,
-        "add-account-path:~/.akort/accounts/codex/codex-client-work",
-        "add-folder-id",
-        "add-folder-signed-in-as",
-        "add-folder-home",
-        "add-custom-secret",
-        "add-account-cancel",
-        "add-account-other-providers",
-    ] {
+    for &id in ids {
         let bounds = page.bounds(id);
         assert!(
             bounds.left() >= column.left() + px(24.0)
@@ -419,6 +475,32 @@ fn the_footer_leads_to_the_other_providers_and_nothing_is_cut_off(cx: &mut TestA
             "{id}: {bounds:?} in {column:?}"
         );
     }
+}
+
+#[gpui::test]
+fn the_footer_leads_to_the_other_providers_and_nothing_is_cut_off(cx: &mut TestAppContext) {
+    let mut page = open(cx, Some("codex"));
+    page.write(NAME, "Client work");
+    let footer = "add-account-footer:Looking for Cursor, Grok, Kiro or another one? Akort can see them but cannot connect them yet.";
+    assert!(page.has(footer));
+    page.click("add-way-folder");
+    page.click("add-way-proxy");
+    page.resize(620.0, 2400.0);
+    stay_in_the_column(
+        &mut page,
+        &[
+            "add-account-provider-claude",
+            "add-account-provider-local_v1",
+            NAME,
+            "add-account-path:~/.akort/accounts/codex/codex-client-work",
+            "add-folder-id",
+            "add-folder-signed-in-as",
+            "add-folder-home",
+            "add-proxy-secret",
+            "add-account-cancel",
+            "add-account-other-providers",
+        ],
+    );
     let first = page.bounds("add-account-provider-claude");
     let last = page.bounds("add-account-provider-local_v1");
     assert!(last.top() >= first.bottom(), "the cards wrap");
@@ -427,6 +509,11 @@ fn the_footer_leads_to_the_other_providers_and_nothing_is_cut_off(cx: &mut TestA
         third.top(),
         first.top(),
         "three cards fit beside each other"
+    );
+    page.show(Some("local_v1"));
+    stay_in_the_column(
+        &mut page,
+        &["add-custom-address", "add-source-submit-custom"],
     );
     page.click("add-account-other-providers");
     assert_eq!(page.page(), Some(SettingsPage::OtherProviders));

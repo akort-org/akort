@@ -12,6 +12,7 @@ mod onboarding_accounts;
 #[path = "onboarding_accounts/host.rs"]
 mod onboarding_host;
 mod onboarding_many;
+mod onboarding_providers;
 mod onboarding_redesign;
 mod overlay_focus;
 mod pr_diff_close;

@@ -144,6 +144,14 @@ impl Shell {
     }
 }
 
+/// Takes away the accounts of the one provider that then has none.
+fn without_antigravity_accounts(shell: &mut Shell) {
+    shell.edit(|snapshot| {
+        Arc::make_mut(&mut snapshot.accounts).remove(ACCOUNT_ANTIGRAVITY_MAIN);
+        Arc::make_mut(&mut snapshot.account_sources).remove(ACCOUNT_ANTIGRAVITY_MAIN);
+    });
+}
+
 fn leak(id: String) -> &'static str {
     Box::leak(id.into_boxed_str())
 }
@@ -161,7 +169,10 @@ fn the_table_groups_accounts_and_says_what_each_one_has_left(cx: &mut TestAppCon
         assert!(row.top() >= last, "{id} stands with its provider");
         last = row.bottom();
     }
-    assert!(shell.bounds("accounts-provider-opencode").top() >= last);
+    assert!(
+        !shell.has("accounts-provider-opencode"),
+        "it takes no accounts"
+    );
     for cell in [
         "accounts-quota-codex-north:38% used",
         "accounts-quota-codex-studio:100% used",
@@ -175,6 +186,11 @@ fn the_table_groups_accounts_and_says_what_each_one_has_left(cx: &mut TestAppCon
     ] {
         assert!(shell.has(cell), "{cell}");
     }
+
+    without_antigravity_accounts(&mut shell);
+    let last = shell.bounds(format!("accounts-row-{ACCOUNT_STUDIO_GPU}"));
+    let empty = shell.bounds("accounts-provider-antigravity");
+    assert!(empty.top() >= last.bottom(), "providers without one follow");
 }
 
 #[gpui::test]
@@ -218,19 +234,20 @@ fn adding_starts_open_or_with_the_provider_that_has_no_accounts(cx: &mut TestApp
     shell.click("accounts-add");
     assert_eq!(shell.page(), Some(SettingsPage::AddAccount(None)));
     shell.show(SettingsPage::Accounts);
-    shell.click("accounts-add-opencode");
+    without_antigravity_accounts(&mut shell);
+    shell.click("accounts-add-antigravity");
     assert_eq!(
         shell.page(),
-        Some(SettingsPage::AddAccount(Some("opencode".to_owned())))
+        Some(SettingsPage::AddAccount(Some("antigravity".to_owned())))
     );
     shell.show(SettingsPage::Accounts);
-    let row = shell.bounds("accounts-provider-opencode");
+    let row = shell.bounds("accounts-provider-antigravity");
     let beside_the_button = point(row.left() + px(40.0), row.center().y);
     shell
         .vcx
         .simulate_click(beside_the_button, Modifiers::none());
     shell.vcx.run_until_parked();
-    assert_eq!(shell.page(), Some(provider("opencode")));
+    assert_eq!(shell.page(), Some(provider("antigravity")));
 }
 
 #[gpui::test]
@@ -338,6 +355,7 @@ fn other_providers_lists_what_the_table_leaves_out(cx: &mut TestAppContext) {
 #[gpui::test]
 fn narrow_windows_drop_resets_then_stack_quota(cx: &mut TestAppContext) {
     let mut shell = Shell::open(cx, SettingsPage::Accounts);
+    without_antigravity_accounts(&mut shell);
     assert!(shell.has("accounts-head-resets"));
     let quota = format!("accounts-quota-{ACCOUNT_CODEX_STUDIO}:100% used");
     let pill = format!("accounts-state-{ACCOUNT_CODEX_STUDIO}:Out of quota");
@@ -359,7 +377,7 @@ fn narrow_windows_drop_resets_then_stack_quota(cx: &mut TestAppContext) {
             pill.clone(),
             row.clone(),
             "accounts-add".to_owned(),
-            "accounts-add-opencode".to_owned(),
+            "accounts-add-antigravity".to_owned(),
         ] {
             shell.assert_inside_the_page(id);
         }

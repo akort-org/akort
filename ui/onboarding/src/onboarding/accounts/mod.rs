@@ -21,6 +21,8 @@ mod view;
 #[doc(hidden)]
 pub use actions::dismiss_inside_step;
 pub(super) use copy::StepView;
+#[doc(hidden)]
+pub use state::awaits_account_search;
 pub(super) use state::step_view;
 pub(super) use view::render_step_accounts;
 

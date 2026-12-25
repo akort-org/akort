@@ -10,11 +10,13 @@ use akort_ui_kit::text_input::{
     TextInput, TextInputConfig, TextInputEvent, input_for, prune_text_inputs,
 };
 use akort_ui_kit::theme;
-use akort_ui_session::session::{DesktopSession, OnboardingCapture};
+use akort_ui_session::session::{
+    DesktopSession, ManagementView, OnboardingCapture, OnboardingStep,
+};
 
 use super::add_form::AddForm;
 use super::capture;
-use super::copy::{Progress, StepView};
+use super::copy::{Progress, Stage, StepView};
 use super::found::{AccountName, FoundLogin, merge_logins};
 use super::model::{SignIn, account_rows, settle_default_names};
 use super::notes::{SearchEnd, Sources};
@@ -153,6 +155,14 @@ pub(in crate::onboarding) fn step_view(
         return view_now(session, cx);
     }
     view
+}
+
+/// Step 01 is open and its search has not ended; the board that shows a running search is never waited for.
+pub fn awaits_account_search(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> bool {
+    let connect = ManagementView::Onboarding(OnboardingStep::Connect);
+    session.active_management == Some(connect)
+        && session.onboarding_capture() != Some(OnboardingCapture::Checking)
+        && step_view(session, cx).stage == Stage::Checking
 }
 
 fn view_now(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> StepView {

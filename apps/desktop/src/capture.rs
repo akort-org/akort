@@ -4,17 +4,18 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use akort_gpui::RootView;
-use gpui::{App, Task, Window, WindowHandle};
+use akort_gpui::views::onboarding::awaits_account_search;
+use gpui::{App, Context, Task, Window, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-/// Exit codes: 0 ok, 5 no frame / no window, 6 capture tool failed, 7 wrong or invalid PNG.
+/// Exit codes: 0 ok, 5 no window, page not ready or no frame in time, 6 capture tool failed, 7 wrong or invalid PNG.
 pub const EXIT_NO_FRAME: u8 = 5;
 pub const EXIT_CAPTURE: u8 = 6;
 pub const EXIT_INVALID_PNG: u8 = 7;
-const FRAME_DEADLINE: Duration = Duration::from_secs(60);
+const CAPTURE_DEADLINE: Duration = Duration::from_secs(60);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// gpui_platform_linux 0.3.0 creates X11 windows at `origin.x + 2`; capture cancels it so the client fills a screen-sized Xvfb.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -22,18 +23,32 @@ pub const X11_CREATE_X_SHIFT: f32 = 2.0;
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub const X11_CREATE_X_SHIFT: f32 = 0.0;
 
-/// Waits for the window, two presented frames and the capture, then quits with the outcome in `exit`.
+/// What the page still waits for before it shows what it was opened for.
+fn still_loading(root: &RootView, cx: &mut Context<RootView>) -> Option<&'static str> {
+    let session = root.session().clone();
+    if !session.read(cx).is_active_transcript_ready() {
+        return Some("the active transcript");
+    }
+    session
+        .update(cx, |session, cx| awaits_account_search(session, cx))
+        .then_some("the search for accounts in Step 01")
+}
+
+/// Waits for the window, a loaded page, two presented frames and the capture, then quits with the outcome in `exit`.
 pub fn capture_after_open(
     task: Task<gpui::Result<WindowHandle<RootView>>>,
     path: PathBuf,
     exit: Rc<Cell<u8>>,
     cx: &mut App,
 ) {
-    let deadline = cx.background_executor().timer(FRAME_DEADLINE);
+    let deadline = cx.background_executor().timer(CAPTURE_DEADLINE);
+    let waiting = Rc::new(Cell::new("the window"));
+    let watchdog_waiting = waiting.clone();
     let watchdog_exit = exit.clone();
     cx.spawn(async move |cx| {
         deadline.await;
-        eprintln!("capture: no presented frame within {FRAME_DEADLINE:?}");
+        let what = watchdog_waiting.get();
+        eprintln!("capture: gave up after {CAPTURE_DEADLINE:?} waiting for {what}");
         watchdog_exit.set(EXIT_NO_FRAME);
         cx.update(|cx| cx.quit());
     })
@@ -51,26 +66,21 @@ pub fn capture_after_open(
                 return finish(EXIT_NO_FRAME, cx);
             }
         };
-        let ready_deadline = Instant::now() + FRAME_DEADLINE;
         loop {
-            let ready = handle.update(cx, |root, _, cx| {
-                root.session().read(cx).is_active_transcript_ready()
-            });
-            match ready {
-                Ok(true) => break,
-                Ok(false) => {
-                    if Instant::now() >= ready_deadline {
-                        eprintln!("capture: active transcript not ready within {FRAME_DEADLINE:?}");
-                        return finish(EXIT_NO_FRAME, cx);
-                    }
+            match handle.update(cx, |root, _, cx| still_loading(root, cx)) {
+                Ok(None) => break,
+                Ok(Some(what)) => {
+                    waiting.set(what);
                     cx.background_executor().timer(READY_POLL_INTERVAL).await;
                 }
                 Err(_) => {
-                    eprintln!("capture: window closed before transcript became ready");
+                    let what = waiting.get();
+                    eprintln!("capture: window closed while waiting for {what}");
                     return finish(EXIT_NO_FRAME, cx);
                 }
             }
         }
+        waiting.set("a presented frame");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let scheduled = handle.update(cx, |_, window, _| {
             window.on_next_frame(move |window, _| {
@@ -96,6 +106,7 @@ pub fn capture_after_open(
                 return finish(EXIT_NO_FRAME, cx);
             }
         };
+        waiting.set("the screenshot");
         let output = path.clone();
         let grabbed = cx
             .background_executor()
