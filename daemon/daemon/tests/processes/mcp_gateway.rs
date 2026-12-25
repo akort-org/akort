@@ -1581,9 +1581,9 @@ mod pin_bearer {
     use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
     use akort_daemon::harness::memory::FakeSampler;
     use akort_daemon::harness::pool::{
-        AdapterRegistry, CancelOutcome, FakeAdapter, LaunchSpec, PoolError, Prepared,
-        ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
-        SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnReconcile, TurnRequest,
+        CancelOutcome, FakeAdapter, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
+        RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding, SessionKey, SessionLaunch,
+        TerminateOutcome, TurnAccepted, TurnAttempt, TurnReconcile, TurnRequest,
     };
     use akort_daemon::harness::runner::PoolRunner;
     use akort_daemon::harness::session_store as store;
@@ -1795,7 +1795,7 @@ mod pin_bearer {
             )),
             envs: parking_lot::Mutex::new(Vec::new()),
         });
-        let registry = AdapterRegistry::empty().with(recorder.clone());
+        let registry = RuntimeTable::empty().with(recorder.clone());
         let hibernator = Arc::new(
             Hibernator::new(
                 daemon.clone(),

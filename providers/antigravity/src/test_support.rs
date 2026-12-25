@@ -19,7 +19,8 @@ use akort_providers::pool::{
 };
 
 use crate::{
-    AcpConfig, AcpRuntime, BinaryLookup, HOST_FILE, HostRecord, KeyringIsolation, ManagedLaunch,
+    AcpConfig, AcpRuntime, BinaryLookup, Desktop, HOST_FILE, HostRecord, KeyringIsolation,
+    ManagedLaunch, host_files,
 };
 
 pub(crate) const ACCOUNT: &str = "acct-1";
@@ -77,9 +78,17 @@ impl World {
         self.root.join("home")
     }
 
-    /// Stands in for `/run/user/<uid>`.
+    /// Stands in for `/run/user`.
     pub(crate) fn run_user(&self) -> PathBuf {
         self.root.join("run")
+    }
+
+    /// Nothing of the real desktop session.
+    pub(crate) fn desktop(&self) -> Desktop {
+        Desktop {
+            run_user: self.run_user(),
+            ..Desktop::default()
+        }
     }
 
     pub(crate) fn state_dir(&self) -> PathBuf {
@@ -136,7 +145,7 @@ impl World {
             home_flag: "--gemini-dir",
             app_data: "antigravity-acp",
             keyring: KeyringIsolation::Bwrap(DEFAULT_BWRAP_BINARY.into()),
-            run_user: self.run_user(),
+            desktop: self.desktop(),
         }
     }
 
@@ -215,7 +224,7 @@ impl World {
 
     fn hosts(&self) -> Vec<HostRecord> {
         let mut found = Vec::new();
-        let mut open = vec![self.state_dir().join(crate::HOSTS_DIR)];
+        let mut open = vec![self.state_dir().join(host_files::HOSTS_DIR)];
         while let Some(dir) = open.pop() {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -243,6 +252,16 @@ impl Drop for World {
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// The folder a host's binding names, without any check.
+pub(crate) fn dir_of(binding: &SessionBinding) -> PathBuf {
+    let uri = binding.control_channel_uri.as_deref().unwrap();
+    uri.strip_prefix("acp-fifo://").unwrap().into()
+}
+
+pub(crate) fn host_record(binding: &SessionBinding) -> HostRecord {
+    serde_json::from_slice(&std::fs::read(dir_of(binding).join(HOST_FILE)).unwrap()).unwrap()
 }
 
 pub(crate) fn key(agent_id: &str) -> SessionKey {

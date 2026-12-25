@@ -7,7 +7,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, LaunchSpec, PoolError, Prepared, RuntimeAdapter, RuntimeClass,
+    FakeAdapter, LaunchSpec, PoolError, Prepared, RuntimeAdapter, RuntimeClass, RuntimeTable,
     SessionBinding, SessionKey, SessionLaunch, TurnAttempt, TurnRequest,
 };
 use akort_daemon::harness::runner::PoolRunner;
@@ -120,7 +120,7 @@ async fn rig(label: &str) -> Rig {
     })
     .await
     .expect("seed lead session");
-    let registry = AdapterRegistry::empty().with(fake.clone() as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(fake.clone() as Arc<dyn RuntimeAdapter>);
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),
@@ -1028,7 +1028,7 @@ async fn boot_reconciles_a_held_session_after_stop_releases_its_pin() {
     .await
     .expect("hold then unpin");
     let fake = Arc::new(FakeAdapter::new("claude", RuntimeClass::InProcess));
-    let registry = AdapterRegistry::empty().with(fake as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(fake as Arc<dyn RuntimeAdapter>);
     let hibernator = Hibernator::new(
         t.daemon.clone(),
         Arc::new(FakeSampler::new(10.0)),
@@ -1195,7 +1195,7 @@ async fn boot_reads_a_verified_native_checkpoint_with_a_pending_discard() {
         .await
         .expect("crash after checkpoint recorded");
         let fake = Arc::new(FakeAdapter::new("claude", RuntimeClass::InProcess));
-        let registry = AdapterRegistry::empty().with(fake as Arc<dyn RuntimeAdapter>);
+        let registry = RuntimeTable::empty().with(fake as Arc<dyn RuntimeAdapter>);
         let hibernator = Hibernator::new(
             t.daemon.clone(),
             Arc::new(FakeSampler::new(10.0)),

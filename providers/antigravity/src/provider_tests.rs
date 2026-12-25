@@ -2,8 +2,7 @@ use std::path::PathBuf;
 
 use akort_daemon_containment::process::ProcfsHost;
 use akort_daemon_kernel::login_files::{CandidateFolder, LoginFiles};
-use akort_providers::descriptor::{descriptor, low_memory_reason};
-use akort_providers::pool::{PoolError, SessionBinding};
+use akort_providers::pool::{PoolError, ReattachRefused, SessionBinding, TerminateOutcome};
 use akort_providers::registry::ProviderRegistry;
 use akort_providers::shim::McpBridge;
 use zeroize::Zeroizing;
@@ -49,16 +48,22 @@ fn files(named: &[(&'static str, &str)]) -> LoginFiles {
 }
 
 #[test]
-fn meta_matches_the_descriptor_table() {
-    let row = descriptor(META.harness_key);
-    assert_eq!(row.adapter_key, META.harness_key);
-    assert_eq!(row.label, META.label);
-    assert_eq!(row.family, META.family);
-    assert_eq!(row.capabilities, META.turn_support);
+fn meta_keeps_its_published_values() {
+    assert_eq!(
+        (META.harness_key, META.account_key),
+        ("antigravity", "antigravity")
+    );
+    assert_eq!(META.label, "Antigravity");
+    assert_eq!(META.family, AdapterFamily::NativeCli);
+    assert_eq!(META.turn_support, [S, S, S, S, P, S, S, P, S]);
     assert_eq!(
         META.turn_notes,
-        [("low_memory", low_memory_reason(META.harness_key))]
+        [(
+            "low_memory",
+            "Single shared ACP server per account multiplexes concurrent sessions."
+        )]
     );
+    assert!(META.seals_agent_bearer);
 }
 
 #[test]
@@ -111,7 +116,9 @@ fn an_import_needs_the_file_the_cli_reads() {
     }
     let alone = check(&[(ACP_FILE, acp)]).unwrap_err();
     assert!(alone.starts_with("acp_token.json alone"), "{alone}");
-    assert!(check(&[]).unwrap_err().starts_with(OAUTH_FILE));
+    for unknown in [&[][..], &[("auth.json", OAUTH_LOGIN)]] {
+        assert!(check(unknown).unwrap_err().starts_with(OAUTH_FILE));
+    }
     for body in [
         "",
         "{}",
@@ -165,7 +172,7 @@ async fn an_isolated_provider_launches_on_the_account_home() {
     let world = World::new();
     let home = world.register(ACCOUNT).await;
     let mut provider = AntigravityProvider::detected(&settings(&world));
-    provider.launch.run_user = world.run_user();
+    provider.launch.desktop = world.desktop();
     let runtime = provider.runtime(&wiring());
     let prepared = runtime.prepare(&key("a"), &world.spec()).await.unwrap();
     let binding = SessionBinding::fresh(prepared);
@@ -187,12 +194,42 @@ async fn an_isolated_provider_launches_on_the_account_home() {
     );
 }
 
+#[tokio::test]
+async fn a_held_provider_adopts_no_host_but_lets_the_owner_free_it() {
+    if !has_bwrap() {
+        return;
+    }
+    let world = World::new();
+    world.register(ACCOUNT).await;
+    let first = world.managed(world.agent(true));
+    let (binding, session) = world.start(&first, &key("a")).await.unwrap();
+    drop(first);
+
+    let provider = AntigravityProvider::new(&settings(&world), held());
+    let runtime = provider.runtime(&wiring());
+    let refused = runtime.reattach(&key("a"), &binding).await;
+    assert!(matches!(refused, Err(ReattachRefused::Mismatch)));
+    let usable = AntigravityProvider::new(&settings(&world), isolated());
+    let runtime = usable.runtime(&wiring());
+    let adopted = runtime.reattach(&key("a"), &binding).await;
+    assert!(adopted.is_ok(), "the host itself is fine");
+
+    let retire = async |provider: &AntigravityProvider| {
+        let hook = provider.lifecycle().unwrap();
+        hook.retire_for_owner(&ProcfsHost, &key("a"), &binding, &session)
+            .await
+    };
+    let in_use = retire(&usable).await;
+    assert!(matches!(in_use, Err(PoolError::BindingMismatch(_))));
+    let freed = retire(&provider).await.unwrap();
+    assert_eq!(freed, TerminateOutcome::NotRunning);
+}
+
 #[test]
 fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
     let world = World::new();
     let mut provider = AntigravityProvider::new(&settings(&world), isolated());
-    provider.launch.run_user = world.run_user();
-    std::fs::write(world.run_user().join("bus"), "").unwrap();
+    provider.launch.desktop = world.desktop();
     let home = world.root.join("new-account");
     let login = provider.browser_login().unwrap();
     assert!(login.available().is_ok());
@@ -206,9 +243,13 @@ fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
     let (isolation, agent) = command
         .args
         .split_at(command.args.iter().position(|arg| arg == "--").unwrap());
-    let bus = world.run_user().join("bus").display().to_string();
-    assert!(isolation.ends_with(&["--unsetenv".into(), "GNOME_KEYRING_CONTROL".into()]));
-    assert!(isolation.windows(2).any(|pair| pair == ["/dev/null", &bus]));
+    let run_user = world.run_user().display().to_string();
+    assert!(
+        isolation
+            .windows(2)
+            .any(|pair| pair == ["--tmpfs", &run_user])
+    );
+    assert!(isolation.contains(&"DBUS_SESSION_BUS_ADDRESS".to_owned()));
     assert_eq!(
         agent[1..],
         [
@@ -228,6 +269,8 @@ fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
     provider.launch.keyring = held();
     assert!(provider.browser_login().is_none());
     let refused = provider.available().unwrap_err().to_string();
+    assert!(refused.ends_with("bubblewrap is missing"), "{refused}");
+    let refused = provider.command(&home).unwrap_err().to_string();
     assert!(refused.ends_with("bubblewrap is missing"), "{refused}");
 }
 

@@ -3,7 +3,7 @@
 
 pub mod accounts;
 
-pub(crate) use akort_daemon_routing::routing::{cliproxy, local_import};
+pub(crate) use akort_daemon_routing::routing::cliproxy;
 
 pub(crate) mod governance {
     pub(crate) use akort_daemon_mission::model_approval::{approve_model, deny_model};

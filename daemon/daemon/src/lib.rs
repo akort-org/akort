@@ -36,8 +36,8 @@ use akort_daemon_mission::usage_record;
 use akort_daemon_runtime::bound;
 pub use akort_daemon_runtime::{mesh_router, router, router_with};
 use akort_daemon_supervisor::{
-    adapter_registry, cliproxy_refresh, docs_watch, observers, pr_poller, process_effects,
-    rotation_sink, schedule_loop, update_check, watchers,
+    cliproxy_refresh, docs_watch, observers, pr_poller, process_effects, rotation_sink,
+    schedule_loop, update_check, watchers,
 };
 pub use akort_proto::v1;
 pub use authz::ActorKind;

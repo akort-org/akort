@@ -72,7 +72,11 @@ impl Login<'_> {
 
     fn claims(&self) -> JwtClaims {
         self.tokens()
-            .find_map(|tokens| text(&tokens.id_token).and_then(jwt_claims))
+            .find_map(|tokens| {
+                text(&tokens.id_token)
+                    .and_then(jwt_claims)
+                    .filter(|claims| claims.email.is_some() || claims.sub.is_some())
+            })
             .unwrap_or_default()
     }
 }

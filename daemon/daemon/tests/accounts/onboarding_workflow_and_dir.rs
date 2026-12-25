@@ -420,9 +420,23 @@ async fn create_mission_materializes_workflow_stages_and_persists_interaction_mo
     daemon.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
-fn validate_provider_auth_json_enforces_strict_provider_schemas() {
-    use akort_daemon::routing::local_import::validate_provider_auth_json;
+fn an_import_stages_only_logins_that_fit_the_strict_provider_schemas() {
+    use std::os::unix::fs::MetadataExt;
+
+    use akort_daemon_routing::routing::login_store::stage_login;
+
+    let (state, user) = (
+        TestDir::new("auth-schema-state"),
+        TestDir::new("auth-schema-user"),
+    );
+    let (state, user) = (
+        std::fs::canonicalize(state.path()).unwrap(),
+        std::fs::canonicalize(user.path()).unwrap(),
+    );
+    let uid = std::fs::symlink_metadata(&state).unwrap().uid();
+    let port = akort_daemon::harness::providers::account_port();
 
     let cases: &[(&str, &[u8], bool)] = &[
         (
@@ -469,9 +483,15 @@ fn validate_provider_auth_json_enforces_strict_provider_schemas() {
         ("claude", br#"{"apiKey":"sk-1"} trailing"#, false),
         ("opencode", br#"{"apiKey":"sk-1"}"#, false),
     ];
-    for &(provider, body, expected_ok) in cases {
+    for (at, &(provider, body, expected_ok)) in cases.iter().enumerate() {
+        let source = user.join(at.to_string());
+        std::fs::create_dir(&source).unwrap();
+        for name in [".credentials.json", "auth.json"] {
+            std::fs::write(source.join(name), body).unwrap();
+        }
+        let staged = stage_login(&*port, &state, provider, &source, None, uid);
         assert_eq!(
-            validate_provider_auth_json(provider, body).is_ok(),
+            staged.is_ok(),
             expected_ok,
             "provider={provider} body={}",
             String::from_utf8_lossy(body)

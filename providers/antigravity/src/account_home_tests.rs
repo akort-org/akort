@@ -35,7 +35,7 @@ async fn a_registered_account_launches_on_its_own_home() {
             "antigravity-acp"
         ]
     );
-    let root = world.state_dir().join("acp-hosts/antigravity-isolated");
+    let root = world.state_dir().join("acp-hosts/antigravity-sealed");
     let uri = binding.control_channel_uri.unwrap();
     assert!(uri.starts_with(&format!("acp-fifo://{}/", root.display())));
 }
@@ -132,7 +132,7 @@ async fn a_refusal_withdraws_the_home_an_earlier_launch_left() {
     world.register(ACCOUNT).await;
     let hosts = super::ManagedHosts::new(world.managed_launch(world.agent(true)));
     let admit = || hosts.admit("slot", &world.config(), &key("a"), &world.spec());
-    let command = || hosts.command("slot", &[]);
+    let command = || hosts.command("slot", &world.config());
     let absent = |result: Result<_, PoolError>| match result {
         Err(PoolError::LaunchRefused(reason)) => reason.contains("no verified account home"),
         Err(_) | Ok(_) => false,
@@ -146,6 +146,26 @@ async fn a_refusal_withdraws_the_home_an_earlier_launch_left() {
         .unwrap();
     admit().unwrap_err();
     assert!(absent(command()));
+}
+
+#[tokio::test]
+async fn an_account_disabled_after_it_was_admitted_is_refused_at_the_start_itself() {
+    let world = World::new();
+    world.register(ACCOUNT).await;
+    let hosts = super::ManagedHosts::new(world.managed_launch(world.agent(true)));
+    hosts
+        .admit("slot", &world.config(), &key("a"), &world.spec())
+        .unwrap();
+    world
+        .ledger()
+        .execute("UPDATE account_sources SET enabled = 0", [])
+        .unwrap();
+    for expected in ["is disabled", "no verified account home"] {
+        match hosts.command("slot", &world.config()) {
+            Err(PoolError::LaunchRefused(reason)) => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -179,7 +199,7 @@ async fn an_unisolated_host_of_an_older_build_is_never_adopted() {
     assert!(same.reattach(&key("a"), &old).await.is_ok(), "still alive");
 
     let runtime = world.managed(agent);
-    let isolated = world.state_dir().join("acp-hosts/antigravity-isolated");
+    let isolated = world.state_dir().join("acp-hosts/antigravity-sealed");
     let mut detour = old.clone();
     detour.control_channel_uri = old.control_channel_uri.as_ref().map(|uri| {
         let (_, below) = uri.split_once("acp-hosts/antigravity/").unwrap();

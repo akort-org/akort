@@ -4699,7 +4699,7 @@ async fn migrated_thread_continues_on_send_and_delivers_handoff_replay_to_harnes
     use akort_daemon::harness::hibernation::Hibernator;
     use akort_daemon::harness::memory::FakeSampler;
     use akort_daemon::harness::pool::{
-        AdapterRegistry, FakeAdapter, RuntimeAdapter, RuntimeClass, TurnObserver, TurnOutcome,
+        FakeAdapter, RuntimeAdapter, RuntimeClass, RuntimeTable, TurnObserver, TurnOutcome,
     };
     use akort_daemon::harness::runner::PoolRunner;
     use akort_daemon::harness::settle::{SettlementBridge, TurnLedger};
@@ -4826,7 +4826,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
         other => panic!("unexpected seeded harness key: {other}"),
     };
     let fake = Arc::new(FakeAdapter::new(static_harness, RuntimeClass::Multiplexed));
-    let registry = AdapterRegistry::empty().with(fake.clone() as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(fake.clone() as Arc<dyn RuntimeAdapter>);
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),

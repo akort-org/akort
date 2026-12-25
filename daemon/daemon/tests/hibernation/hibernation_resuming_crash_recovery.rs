@@ -1662,7 +1662,7 @@ mod retire {
                 .await
                 .expect("resume");
             common::assert_accepted(&resumed);
-            let registry = akort_daemon::harness::pool::AdapterRegistry::empty()
+            let registry = akort_daemon::harness::pool::RuntimeTable::empty()
                 .with(self.adapter.clone() as Arc<dyn RuntimeAdapter>);
             let runner = akort_daemon::harness::runner::PoolRunner::new(
                 self.daemon.clone(),

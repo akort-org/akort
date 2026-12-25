@@ -6,7 +6,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, FakeCall, LaunchSpec, RuntimeClass, SessionKey, TurnAttempt,
+    FakeAdapter, FakeCall, LaunchSpec, RuntimeClass, RuntimeTable, SessionKey, TurnAttempt,
     TurnObserver, TurnOutcome,
 };
 use akort_daemon::harness::runner::PoolRunner;
@@ -499,7 +499,7 @@ async fn clear_context_retires_native_session_and_suppresses_migrated_replay() {
     let adapter = Arc::new(
         FakeAdapter::new(ids::HARNESS_CLAUDE, RuntimeClass::Multiplexed).with_observer(bridge),
     );
-    let registry = AdapterRegistry::empty().with(adapter.clone());
+    let registry = RuntimeTable::empty().with(adapter.clone());
     let sampler = Arc::new(FakeSampler::new(10.0));
     let hib = Arc::new(
         Hibernator::new(d.clone(), sampler, clock(), Arc::new(AliveHost))

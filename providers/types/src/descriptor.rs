@@ -1,87 +1,67 @@
-use CapabilitySupport::{Partial as P, Supported as S, Unavailable as U, Unknown as Q};
+use CapabilitySupport::{Partial as P, Supported as S, Unknown as Q};
 use akort_proto::v1::{CapabilitySupport, ErrorClass};
 
+use akort_daemon_kernel::provider_catalog::ProviderCatalog;
 pub use akort_daemon_kernel::provider_catalog::{AdapterFamily, CAPABILITY_KEYS};
 use akort_daemon_kernel::session::{ProviderSignal, QuotaWindowKind};
 
-#[derive(Debug, Clone, Copy)]
+/// One kind of harness: an installed provider, a custom ACP agent, or an adapter nobody described.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdapterDescriptor {
     pub adapter_key: &'static str,
     pub label: &'static str,
     pub family: AdapterFamily,
+    /// In the order of [`CAPABILITY_KEYS`].
     pub capabilities: [CapabilitySupport; 9],
+    /// Capability key and the reason for its support level.
+    pub notes: &'static [(&'static str, &'static str)],
 }
 
-pub const LAUNCH_ADAPTERS: [AdapterDescriptor; 4] = [
-    AdapterDescriptor {
-        adapter_key: "claude",
-        label: "Claude",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, S, S, S, S, U],
-    },
-    AdapterDescriptor {
-        adapter_key: "antigravity",
-        label: "Antigravity",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, P, S, S, P, S],
-    },
-    AdapterDescriptor {
-        adapter_key: "opencode",
-        label: "OpenCode",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, P, S, S, P, P, P, S],
-    },
-    AdapterDescriptor {
-        adapter_key: "codex",
-        label: "Codex",
-        family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, S, S, S, S, S],
-    },
-];
-
-pub const LOCAL_V1: AdapterDescriptor = AdapterDescriptor {
-    adapter_key: "local-v1",
-    label: "Local /v1",
-    family: AdapterFamily::LocalOpenAiCompatible,
-    capabilities: [S, S, P, P, P, S, U, P, S],
-};
+impl AdapterDescriptor {
+    /// The reason for `capability_key`'s support level, empty when the adapter gives none.
+    pub fn note(&self, capability_key: &str) -> &'static str {
+        self.notes
+            .iter()
+            .find(|(key, _)| *key == capability_key)
+            .map_or("", |(_, note)| note)
+    }
+}
 
 pub const CUSTOM_ACP: AdapterDescriptor = AdapterDescriptor {
     adapter_key: "acp",
     label: "Custom ACP",
     family: AdapterFamily::CustomAcp,
     capabilities: [S, P, Q, P, P, Q, Q, Q, P],
+    notes: &[(
+        "low_memory",
+        "Depends on whether the custom ACP binary multiplexes sessions.",
+    )],
 };
 
-pub fn descriptor(adapter_key: &str) -> AdapterDescriptor {
-    LAUNCH_ADAPTERS
-        .iter()
-        .chain([&LOCAL_V1, &CUSTOM_ACP])
-        .find(|d| d.adapter_key == adapter_key)
-        .copied()
-        .unwrap_or(AdapterDescriptor {
-            adapter_key: "generic",
-            label: "Adapter",
-            family: AdapterFamily::Generic,
-            capabilities: [Q; 9],
-        })
-}
+const GENERIC: AdapterDescriptor = AdapterDescriptor {
+    adapter_key: "generic",
+    label: "Adapter",
+    family: AdapterFamily::Generic,
+    capabilities: [Q; 9],
+    notes: &[],
+};
 
-#[doc(hidden)]
-pub fn low_memory_reason(adapter_key: &str) -> &'static str {
-    match adapter_key {
-        "claude" => {
-            "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process."
-        }
-        "codex" => "Single shared codex app-server multiplexes concurrent threads in one process.",
-        "opencode" => "Single shared opencode serve daemon serves unlimited concurrent sessions.",
-        "antigravity" => "Single shared ACP server per account multiplexes concurrent sessions.",
-        "local-v1" => {
-            "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess)."
-        }
-        "acp" => "Depends on whether the custom ACP binary multiplexes sessions.",
-        _ => "",
+/// What `adapter_key` names: an installed provider, else the custom ACP kind, else the generic row.
+pub fn describe(providers: &ProviderCatalog, adapter_key: &str) -> AdapterDescriptor {
+    if let Some(entry) = providers.by_harness(adapter_key) {
+        let meta = &entry.meta;
+        return AdapterDescriptor {
+            adapter_key: meta.harness_key,
+            label: meta.label,
+            family: meta.family,
+            capabilities: meta.turn_support,
+            notes: meta.turn_notes,
+        };
     }
+    if adapter_key == CUSTOM_ACP.adapter_key {
+        return CUSTOM_ACP;
+    }
+    GENERIC
 }
 
 /// A supplied but malformed or oversized wait: no deadline can be derived, so a timer hold on it is Owner-only.
@@ -105,5 +85,47 @@ pub fn classify(signal: &ProviderSignal) -> ErrorClass {
         Some(401 | 403) => ErrorClass::FatalConfig,
         Some(status) if (500..600).contains(&status) || status == 529 => ErrorClass::ProviderOutage,
         _ => ErrorClass::TransientNetwork,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use akort_daemon_kernel::test_support::two_made_up_providers;
+
+    use super::*;
+
+    #[test]
+    fn an_installed_provider_is_described_by_its_own_meta() {
+        let providers = two_made_up_providers();
+        for entry in providers.entries() {
+            let described = describe(&providers, entry.meta.harness_key);
+            assert_eq!(described.adapter_key, entry.meta.harness_key);
+            assert_eq!(described.label, entry.meta.label);
+            assert_eq!(described.family, entry.meta.family);
+            assert_eq!(described.capabilities, entry.meta.turn_support);
+            assert_eq!(described.notes, entry.meta.turn_notes);
+        }
+        let sable = describe(&providers, "sable-1");
+        assert_eq!(sable.note("cost"), "Sable reports no cost.");
+        assert_eq!(sable.note("low_memory"), "");
+    }
+
+    #[test]
+    fn kinds_that_are_no_provider_need_no_catalog_entry() {
+        let providers = two_made_up_providers();
+        let acp = describe(&providers, "acp");
+        assert_eq!(
+            (acp.label, acp.family),
+            ("Custom ACP", AdapterFamily::CustomAcp)
+        );
+        assert_eq!(acp.capabilities, [S, P, Q, P, P, Q, Q, Q, P]);
+        assert_eq!(
+            acp.note("low_memory"),
+            "Depends on whether the custom ACP binary multiplexes sessions."
+        );
+        for unknown in ["claude", "sable_1", "generic", ""] {
+            assert_eq!(describe(&providers, unknown), GENERIC, "{unknown}");
+        }
+        assert_eq!((GENERIC.label, GENERIC.capabilities), ("Adapter", [Q; 9]));
     }
 }

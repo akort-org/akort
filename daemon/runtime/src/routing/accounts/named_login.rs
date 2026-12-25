@@ -9,11 +9,12 @@ use akort_proto::account_name::{NamedAccount, named_account};
 use rusqlite::{Connection, params};
 
 use super::identity::{self, LoginIdentity};
+use super::login_process::offers_login;
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::{
     AccountError, AccountPool, AccountSource, Binding, LocalLoginOutcome, NewAccount, ProxyReads,
-    atomic, get, load, local_logins, login_config, open_login_database, rejection,
-    sync_routable_account_in_tx, verify_isolated_cli_home, write_label, writer_read,
+    atomic, get, load, local_logins, open_login_database, rejection, sync_routable_account_in_tx,
+    write_label, writer_read,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
@@ -36,7 +37,7 @@ pub(crate) fn admit_named_login(tx: &Tx, provider: &str, name: &str) -> Result<(
     let state_dir = crate::scheduler::tx_state_dir(tx)
         .map(cache_dir_key)
         .ok_or_else(invalid)?;
-    if !login_config(&state_dir).commands.contains_key(provider) {
+    if !offers_login(&state_dir, &tx.state().providers, provider) {
         return Err(issue(v1::IssueCode::Unsupported));
     }
     ensure_id_free(tx, &account.account_id)?;
@@ -136,17 +137,14 @@ impl NamedLogin {
         if !created {
             tracing::warn!(home = %home.display(), "signing in to a folder an unfinished sign-in left behind");
         }
-        let home = NamedHome {
+        Ok(NamedHome {
             pool: Arc::new(pool),
             account: self.account.clone(),
             daemon: self.daemon.clone(),
             provider: provider.to_owned(),
             home,
             remove_on_drop: created,
-        };
-        verify_isolated_cli_home(home.path(), &[])
-            .map_err(|_| refused("isolated home overlaps a live CLI home"))?;
-        Ok(home)
+        })
     }
 }
 
@@ -198,6 +196,10 @@ impl NamedHome {
         let _provider = identity::lock_provider(&self.provider).await;
         let active = match self.identify(&daemon, &mut new).await {
             Ok(active) => active,
+            Err(error @ AccountError::LoginConflict { .. }) => {
+                tracing::warn!(account_id = %new.account_id, %error, "signed-in account refused");
+                return refused(error.to_string(), LoginEnd::Refused(rejection(error)));
+            }
             Err(error) => {
                 tracing::warn!(account_id = %new.account_id, %error, "signed-in account not checked for a duplicate; not added");
                 return refused(NOT_ADDED, LoginEnd::failed());
@@ -242,8 +244,9 @@ impl NamedHome {
         };
         let owner_uid = self.pool.owner_uid();
         let (provider, home) = (self.provider.clone(), self.home.clone());
-        let read = move || identity::identify_home(&provider, &home, owner_uid);
-        let login = tokio::task::spawn_blocking(read).await.map_err(failed)?;
+        let providers = Arc::clone(daemon.account_providers());
+        let read = move || identity::identify_home(&*providers, &provider, &home, owner_uid);
+        let login = tokio::task::spawn_blocking(read).await.map_err(failed)??;
         LoginIdentity::apply(login.as_ref(), account);
         let Some(login) = login else {
             return Ok(None);
@@ -252,7 +255,9 @@ impl NamedHome {
         let accounts =
             writer_read(daemon, move |sql| identity::active_accounts(sql, &provider)).await?;
         let provider = self.provider.clone();
-        let find = move || identity::find_same_login(&provider, &login, accounts, owner_uid);
+        let providers = Arc::clone(daemon.account_providers());
+        let find =
+            move || identity::find_same_login(&*providers, &provider, &login, accounts, owner_uid);
         tokio::task::spawn_blocking(find).await.map_err(failed)
     }
 

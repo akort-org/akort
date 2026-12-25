@@ -13,6 +13,8 @@ use crate::harness::adapters::codex::test_support::{
 use crate::harness::adapters::codex::{CodexAppServer, CodexConfig};
 use crate::harness::pool::{SessionKey, TerminateOutcome};
 use crate::process::ProcfsHost;
+use crate::provider_wiring::production;
+use crate::providers::core::provider::ProviderSettings;
 
 #[cfg(target_os = "linux")]
 /// The Owner's recovery request for `key`'s current hold, then its pass.
@@ -77,7 +79,8 @@ async fn pre_upgrade_warm_session_recovers_from_hold_after_owner_retirement() {
         clock,
         Arc::new(ProcfsHost),
     )
-    .with_adapter("codex", codex.clone());
+    .with_adapter("codex", codex.clone())
+    .with_providers(production(&ProviderSettings::default()).unwrap());
 
     let mut exited = LegacyHost::spawn();
     let mut running = LegacyHost::spawn();
@@ -193,7 +196,8 @@ async fn ordinary_owner_recovery_retires_live_pre_upgrade_codex_host_and_refuses
             clock,
             Arc::new(ProcfsHost),
         )
-        .with_adapter("codex", codex.clone());
+        .with_adapter("codex", codex.clone())
+        .with_providers(production(&ProviderSettings::default()).unwrap());
 
         let host = LegacyHost::spawn();
         let instance = dir.0.join("codex").join(agent);

@@ -15,10 +15,12 @@ use akort_providers::provider::{
     ProviderSettings, ProviderUnavailable, RuntimeWiring,
 };
 
-use crate::account_home::ManagedLaunch;
+use crate::account_home::{LaunchPlace, ManagedLaunch};
 use crate::binary::{BinaryLookup, check_available, resolve_binary};
-use crate::isolation::{KeyringIsolation, default_run_user};
-use crate::lifecycle::UnisolatedHosts;
+use crate::covers::Desktop;
+use crate::host_files::HostRoot;
+use crate::isolation::KeyringIsolation;
+use crate::lifecycle::AbandonedHosts;
 use crate::login::{APP_DATA, LoginAccount, TRACES};
 use crate::{AcpConfig, AcpRuntime};
 
@@ -49,7 +51,7 @@ pub static META: ProviderMeta = ProviderMeta {
 pub struct AntigravityProvider {
     config: AcpConfig,
     launch: ManagedLaunch,
-    old_hosts: UnisolatedHosts,
+    abandoned: AbandonedHosts,
 }
 
 impl AntigravityProvider {
@@ -82,13 +84,21 @@ impl AntigravityProvider {
             home_flag: HOME_FLAG,
             app_data: APP_DATA,
             keyring,
-            run_user: default_run_user(),
+            desktop: Desktop::of_this_process(),
         };
-        let old_hosts = UnisolatedHosts::new(settings.state_dir.as_deref(), META.harness_key);
+        let mut roots = Vec::new();
+        if let Some(state_dir) = &settings.state_dir {
+            roots.push(HostRoot::open(state_dir, META.harness_key));
+            // A held runtime adopts none of its own hosts either, so the owner must be able to free those too.
+            if launch.keyring.bwrap().is_err() {
+                roots.push(HostRoot::sealed(state_dir, META.harness_key));
+            }
+        }
+        let abandoned = AbandonedHosts::new(roots, config.term_grace);
         Self {
             config,
             launch,
-            old_hosts,
+            abandoned,
         }
     }
 
@@ -138,7 +148,7 @@ impl Provider for AntigravityProvider {
     }
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
-        Some(&self.old_hosts)
+        Some(&self.abandoned)
     }
 }
 
@@ -151,10 +161,11 @@ impl BrowserLogin for AntigravityProvider {
     }
 
     fn command(&self, home: &Path) -> Result<LocalLoginCommand, ProviderUnavailable> {
+        self.launch.keyring.bwrap().map_err(ProviderUnavailable)?;
         let binary = resolve_binary(&self.launch.lookup)?;
         let mut command = self
             .launch
-            .agent_on(binary, &self.config.args, home)
+            .agent_on(binary, &self.config, home, &LaunchPlace::default())
             .map_err(ProviderUnavailable)?;
         command.args.push("--login".into());
         Ok(command)

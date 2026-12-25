@@ -11,11 +11,12 @@ use akort_daemon::fixture::{at, ids};
 use akort_daemon::harness::adapters::claude::McpBridge;
 use akort_daemon::harness::agent_sockets::{AgentSockets, WithAgentSockets, agent_mcp_endpoint};
 use akort_daemon::harness::pool::{
-    AcpConfig, AdapterRegistry, AntigravityAcp, CancelOutcome, HandoffReplay, LaunchSpec,
-    PoolError, Prepared, ReattachRefused, ReplayMessage, ReplayRole, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAttempt,
-    TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, new_bind_token, terminate_verified,
+    AcpConfig, AntigravityAcp, CancelOutcome, HandoffReplay, LaunchSpec, PoolError, Prepared,
+    ReattachRefused, ReplayMessage, ReplayRole, RuntimeAdapter, RuntimeClass, SessionBinding,
+    SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAttempt, TurnObserver,
+    TurnOutcome, TurnReconcile, TurnRequest, new_bind_token, terminate_verified,
 };
+use akort_daemon::harness::providers::production_runtimes;
 use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::mcp::auth::next_pin_generation;
@@ -30,7 +31,7 @@ const ACCOUNT: &str = "acct-acp";
 
 #[test]
 fn registered_in_production() {
-    let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
+    let registry = production_runtimes(Arc::new(ProcfsHost));
     let adapter = registry
         .get("antigravity")
         .expect("antigravity adapter registered");

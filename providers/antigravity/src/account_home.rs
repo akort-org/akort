@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 
 use crate::AcpConfig;
 use crate::binary::{BinaryLookup, resolve_binary};
+use crate::covers::{Covers, Desktop, text};
 use crate::isolation::KeyringIsolation;
 use crate::login::check_home;
 
@@ -22,47 +23,84 @@ pub struct ManagedLaunch {
     /// The folder below the home that holds the login, passed as `--app-data-dir`.
     pub app_data: &'static str,
     pub keyring: KeyringIsolation,
-    /// The folder with this user's session bus.
-    pub run_user: PathBuf,
+    pub desktop: Desktop,
 }
 
 impl ManagedLaunch {
+    /// What to cover for a launch on `home`; refused when that would hide something the launch needs.
+    pub(crate) fn covers(
+        &self,
+        config: &AcpConfig,
+        home: &Path,
+        launch: &LaunchPlace,
+    ) -> Result<Covers, String> {
+        let user_homes = self.user_homes(config, launch);
+        let covers = Covers::find(&self.desktop, &user_homes)?;
+        if let Some(state_dir) = &config.state_dir {
+            covers.check_visible("Akort's state folder", state_dir)?;
+        }
+        covers.check_visible("the account home", home)?;
+        if let Some(worktree) = &launch.worktree {
+            covers.check_visible("the worktree", worktree)?;
+        }
+        Ok(covers)
+    }
+
+    fn user_homes<'a>(&'a self, config: &'a AcpConfig, launch: &'a LaunchPlace) -> Vec<&'a Path> {
+        let launch_home = launch.home.as_deref();
+        launch_home
+            .into_iter()
+            .chain(config.env.get("HOME").map(Path::new))
+            .chain(self.lookup.user_home.as_deref())
+            .collect()
+    }
+
     /// `binary` on the account's home, and out of reach of the keyring.
     pub(crate) fn agent_on(
         &self,
         binary: PathBuf,
-        agent_args: &[String],
+        config: &AcpConfig,
         home: &Path,
+        launch: &LaunchPlace,
     ) -> Result<LocalLoginCommand, String> {
-        let shown = home
-            .to_str()
-            .ok_or_else(|| format!("account home {} is not a UTF-8 path", home.display()))?;
-        let own = [self.home_flag, shown, "--app-data-dir", self.app_data];
-        let args = agent_args.iter().cloned();
+        let covers = self.covers(config, home, launch)?;
+        covers.check_visible("the Antigravity CLI", &binary)?;
+        let shown = text(home)?;
+        let own = [self.home_flag, &shown, "--app-data-dir", self.app_data];
+        let args = config.args.iter().cloned();
         let command = LocalLoginCommand {
             binary,
             args: args.chain(own.map(str::to_owned)).collect(),
         };
-        self.keyring.wrap(command, home, &self.run_user)
+        self.keyring.wrap(command, home, &covers)
     }
 }
 
-/// Apart from the hosts of older builds, which run on the user's own login and must never be adopted.
-pub(crate) fn isolated_root(hosts: &Path, adapter_key: &str) -> PathBuf {
-    hosts.join(format!("{adapter_key}-isolated"))
+/// Where the launch itself runs, apart from the account.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LaunchPlace {
+    /// Its `HOME`, whose live CLI folders the account home must not overlap.
+    home: Option<PathBuf>,
+    worktree: Option<PathBuf>,
 }
 
 pub(crate) struct ManagedHosts {
     launch: ManagedLaunch,
-    /// The verified home a slot's next host starts on.
-    homes: Mutex<BTreeMap<String, PathBuf>>,
+    /// Whose home a slot's next host starts on; the home itself is verified again for every start.
+    admitted: Mutex<BTreeMap<String, Admitted>>,
+}
+
+#[derive(Clone)]
+struct Admitted {
+    account_key: String,
+    place: LaunchPlace,
 }
 
 impl ManagedHosts {
     pub(crate) fn new(launch: ManagedLaunch) -> Self {
         Self {
             launch,
-            homes: Mutex::default(),
+            admitted: Mutex::default(),
         }
     }
 
@@ -70,7 +108,15 @@ impl ManagedHosts {
         &self.launch
     }
 
-    /// Verifies the account's home for `slot`; a refusal also withdraws the home an earlier call left there.
+    pub(crate) fn check_isolation(&self) -> Result<(), PoolError> {
+        self.launch
+            .keyring
+            .bwrap()
+            .map(drop)
+            .map_err(PoolError::LaunchRefused)
+    }
+
+    /// Refuses at once what `command` would refuse, even while a host already runs in `slot`.
     pub(crate) fn admit(
         &self,
         slot: &str,
@@ -78,42 +124,40 @@ impl ManagedHosts {
         key: &SessionKey,
         spec: &LaunchSpec,
     ) -> Result<(), PoolError> {
-        let verified = self.verified_home(config, key, spec);
-        let mut homes = self.homes.lock();
-        match verified {
-            Ok(home) => {
-                homes.insert(slot.to_owned(), home);
-                Ok(())
-            }
-            Err(refused) => {
-                homes.remove(slot);
-                Err(refused)
-            }
-        }
+        let admitted = Admitted {
+            account_key: key.account_key.clone(),
+            place: LaunchPlace {
+                home: spec.env.get("HOME").map(PathBuf::from),
+                worktree: Some(spec.cwd.clone()).filter(|cwd| cwd.is_absolute()),
+            },
+        };
+        self.verify(slot, config, &admitted)?;
+        self.admitted.lock().insert(slot.to_owned(), admitted);
+        Ok(())
     }
 
-    fn verified_home(
+    /// A refusal withdraws the slot, so that nothing starts there before the next successful `admit`.
+    fn verify(
         &self,
+        slot: &str,
         config: &AcpConfig,
-        key: &SessionKey,
-        spec: &LaunchSpec,
+        admitted: &Admitted,
     ) -> Result<PathBuf, PoolError> {
-        self.launch
-            .keyring
-            .bwrap()
-            .map_err(PoolError::LaunchRefused)?;
+        self.verified_home(config, admitted).inspect_err(|_| {
+            self.admitted.lock().remove(slot);
+        })
+    }
+
+    fn verified_home(&self, config: &AcpConfig, admitted: &Admitted) -> Result<PathBuf, PoolError> {
+        self.check_isolation()?;
         let provider = config.adapter_key;
         let refused = |reason: String| PoolError::LaunchRefused(format!("{provider}: {reason}"));
         let state_dir = config
             .state_dir
             .as_deref()
             .ok_or_else(|| refused("state_dir is not configured".into()))?;
-        let user_homes: Vec<&Path> = [&spec.env, &config.env]
-            .into_iter()
-            .filter_map(|env| env.get("HOME").map(Path::new))
-            .chain(self.launch.lookup.user_home.as_deref())
-            .collect();
-        let account = &key.account_key;
+        let user_homes = self.launch.user_homes(config, &admitted.place);
+        let account = &admitted.account_key;
         let home = resolve_and_verify_launch_home(state_dir, provider, account, None, &user_homes)
             .map_err(refused)?
             .ok_or_else(|| {
@@ -126,22 +170,27 @@ impl ManagedHosts {
                 "account {account} is not signed in: {problem}; add this account again in Settings, Accounts"
             ))
         })?;
+        self.launch
+            .covers(config, &home, &admitted.place)
+            .map_err(refused)?;
         Ok(home)
     }
 
-    /// The wrapped agent to start for `slot`; bubblewrap's own options come first.
+    /// The wrapped agent to start for `slot`, bubblewrap's own options first.
+    /// Called under the slot's lock right before the start, so an account disabled since `admit` is refused.
     pub(crate) fn command(
         &self,
         slot: &str,
-        agent_args: &[String],
+        config: &AcpConfig,
     ) -> Result<LocalLoginCommand, PoolError> {
-        let home = self.homes.lock().get(slot).cloned().ok_or_else(|| {
+        let admitted = self.admitted.lock().get(slot).cloned().ok_or_else(|| {
             PoolError::LaunchRefused(format!("acp: no verified account home for host {slot}"))
         })?;
+        let home = self.verify(slot, config, &admitted)?;
         let binary = resolve_binary(&self.launch.lookup)
             .map_err(|missing| PoolError::LaunchRefused(missing.0))?;
         self.launch
-            .agent_on(binary, agent_args, &home)
+            .agent_on(binary, config, &home, &admitted.place)
             .map_err(PoolError::LaunchRefused)
     }
 }

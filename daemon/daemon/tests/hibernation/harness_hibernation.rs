@@ -3503,7 +3503,7 @@ mod dispatch_runner {
 
     use akort_daemon::fixture::ids;
     use akort_daemon::harness::hibernation::{DispatchGate, Hibernator};
-    use akort_daemon::harness::pool::AdapterRegistry;
+    use akort_daemon::harness::pool::RuntimeTable;
     use akort_daemon::harness::runner::{self, PoolRunner};
     use akort_daemon::harness::session_store as store;
     use akort_daemon::harness::workspace::WorkspaceResolver;
@@ -3694,8 +3694,10 @@ mod dispatch_runner {
         ))
     }
 
-    fn production(daemon: &Arc<AkortDaemon>) -> (AdapterRegistry, Arc<Hibernator>) {
-        let registry = AdapterRegistry::production(Arc::new(akort_daemon::process::ProcfsHost));
+    fn production(daemon: &Arc<AkortDaemon>) -> (RuntimeTable, Arc<Hibernator>) {
+        let registry = akort_daemon::harness::providers::production_runtimes(Arc::new(
+            akort_daemon::process::ProcfsHost,
+        ));
         let hibernator = Arc::new(
             Hibernator::new(
                 daemon.clone(),
@@ -3997,7 +3999,7 @@ async fn a_held_account_fences_every_launch_of_another_account_until_its_release
 mod owner_live_release {
     use akort_daemon::fixture::ids;
     use akort_daemon::harness::hibernation::{DispatchGate, DispatchGateDecision, DispatchPoll};
-    use akort_daemon::harness::pool::AdapterRegistry;
+    use akort_daemon::harness::pool::RuntimeTable;
     use akort_daemon::harness::runner::PoolRunner;
     use akort_daemon::harness::settle::TurnLedger;
     use akort_daemon::mission::{AgentRunner, HeldRecovery};
@@ -4097,8 +4099,7 @@ mod owner_live_release {
             .await
             .expect("idle coordinator");
             let adapter = Arc::new(FakeAdapter::new("codex", RuntimeClass::Multiplexed));
-            let registry =
-                AdapterRegistry::empty().with(adapter.clone() as Arc<dyn RuntimeAdapter>);
+            let registry = RuntimeTable::empty().with(adapter.clone() as Arc<dyn RuntimeAdapter>);
             let hibernator = Arc::new(
                 Hibernator::new(
                     daemon.clone(),
@@ -4107,6 +4108,10 @@ mod owner_live_release {
                     Arc::new(UnknownHost),
                 )
                 .with_registry(&registry)
+                .with_providers(
+                    akort_daemon::harness::providers::production(&Default::default())
+                        .expect("installed providers"),
+                )
                 .with_launch_specs(test_specs()),
             );
             let runner = PoolRunner::new(
@@ -4536,7 +4541,7 @@ mod owner_live_release {
             fake: rig.adapter.clone(),
             daemon: rig.daemon.clone(),
         });
-        let registry = AdapterRegistry::empty().with(hooked as Arc<dyn RuntimeAdapter>);
+        let registry = RuntimeTable::empty().with(hooked as Arc<dyn RuntimeAdapter>);
         let hibernator = Arc::new(
             Hibernator::new(
                 rig.daemon.clone(),
@@ -5043,7 +5048,7 @@ mod owner_live_release {
         // Replacement LocalOpenAiV1 does NOT own `launch`: its `NotRunning` must NEVER prove exit!
         let replacement = Arc::new(LocalOpenAiV1::new(LocalV1Config::default()));
         let rep_registry =
-            akort_daemon::harness::pool::AdapterRegistry::empty().with(replacement.clone());
+            akort_daemon::harness::pool::RuntimeTable::empty().with(replacement.clone());
         let rep_hib = Arc::new(
             Hibernator::new(
                 daemon.clone(),
@@ -5086,7 +5091,7 @@ mod owner_live_release {
 
         // Now run with the OWNING LocalOpenAiV1 adapter: it proves termination via `Unbound`!
         let own_registry =
-            akort_daemon::harness::pool::AdapterRegistry::empty().with(owner_adapter.clone());
+            akort_daemon::harness::pool::RuntimeTable::empty().with(owner_adapter.clone());
         let own_hib = Arc::new(
             Hibernator::new(
                 daemon.clone(),
@@ -6114,7 +6119,7 @@ mod owner_live_release {
             .expect("owner resume");
         common::assert_accepted(&resumed);
 
-        let registry = akort_daemon::harness::pool::AdapterRegistry::empty().with(adapter.clone());
+        let registry = akort_daemon::harness::pool::RuntimeTable::empty().with(adapter.clone());
         let hib = Arc::new(
             Hibernator::new(
                 daemon.clone(),

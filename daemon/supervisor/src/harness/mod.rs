@@ -13,8 +13,8 @@ pub mod transcript;
 pub(crate) use akort_daemon_mission::harness::*;
 
 pub(crate) mod pool {
-    pub(crate) use crate::adapter_registry::AdapterRegistry;
     pub(crate) use akort_providers::pool::*;
+    pub(crate) use akort_providers::registry::RuntimeTable;
 }
 pub(crate) mod session_store {
     #[cfg(test)]

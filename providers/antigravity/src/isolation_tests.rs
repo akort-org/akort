@@ -1,124 +1,33 @@
-use std::os::unix::net::UnixListener;
-use std::process::Command;
-
 use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
 use akort_providers::pool::{PoolError, RuntimeAdapter, TerminateOutcome};
 
 use super::*;
-use crate::test_support::{ACCOUNT, World, has_bwrap, key, write_executable};
-use crate::{AcpRuntime, HOST_FILE, HostRecord, dir_of};
-
-/// Tries every socket it is given, then shows what it was started with.
-const PROBE: &str = r#"#!/usr/bin/env python3
-import json, os, socket, sys
-def reach(path):
-    try:
-        socket.socket(socket.AF_UNIX).connect(path)
-        return True
-    except OSError:
-        return False
-print(json.dumps({
-    "reached": [reach(path) for path in sys.argv[2:]],
-    "keyring": os.listdir(sys.argv[1]),
-    "bus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
-    "control": os.environ.get("GNOME_KEYRING_CONTROL"),
-    "cwd": os.getcwd(),
-}))
-"#;
-
-fn isolation() -> KeyringIsolation {
-    KeyringIsolation::Bwrap("/usr/bin/bwrap".into())
-}
-
-fn command(binary: &Path, args: &[&Path]) -> LocalLoginCommand {
-    LocalLoginCommand {
-        binary: binary.to_path_buf(),
-        args: args.iter().map(|arg| arg.display().to_string()).collect(),
-    }
-}
+use crate::test_support::{ACCOUNT, World, has_bwrap, host_record, key, write_executable};
+use crate::{AcpRuntime, HostRecord};
 
 #[test]
-fn the_bus_and_the_keyring_are_out_of_reach_but_other_sockets_are_not() {
-    if !has_bwrap() {
-        return;
-    }
+fn every_way_to_the_session_is_named_in_the_options() {
     let world = World::new();
-    let (run, home) = (world.run_user(), world.user_home());
-    let keyring = run.join("keyring");
-    std::fs::create_dir(&keyring).unwrap();
-    let paths = [run.join("bus"), keyring.join("control"), run.join("agent")];
-    let _open = paths
-        .each_ref()
-        .map(|path| UnixListener::bind(path).unwrap());
-    let probe = world.bin().join("probe");
-    write_executable(&probe, PROBE);
-    let args = [&keyring, &paths[0], &paths[1], &paths[2]].map(PathBuf::as_path);
-    let bare = command(&probe, &args);
-    let wrapped = isolation().wrap(bare.clone(), &home, &run).unwrap();
-    let run = |command: &LocalLoginCommand| -> serde_json::Value {
-        let output = Command::new(&command.binary)
-            .args(&command.args)
-            .env(BUS_VARIABLE, format!("unix:path={}", paths[0].display()))
-            .env(KEYRING_VARIABLE, &keyring)
-            .current_dir(world.root.join("work"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        serde_json::from_slice(&output.stdout).unwrap()
+    let covers = Covers::find(&world.desktop(), &[&world.user_home()]).unwrap();
+    let command = LocalLoginCommand {
+        binary: "/bin/x".into(),
+        args: vec!["acp".into()],
     };
-    let open = run(&bare);
-    assert_eq!(open["reached"], serde_json::json!([true, true, true]));
-    let closed = run(&wrapped);
-    assert_eq!(closed["reached"], serde_json::json!([false, false, true]));
-    assert_eq!(closed["keyring"], serde_json::json!([]));
-    assert_eq!(closed["control"], serde_json::Value::Null);
-    assert_eq!(closed["cwd"], open["cwd"]);
-    let missing = home.join(MISSING_BUS);
-    assert_eq!(closed["bus"], format!("unix:path={}", missing.display()));
-    assert!(!missing.exists());
-}
-
-#[test]
-fn the_variable_is_set_even_where_there_is_nothing_to_cover() {
-    let world = World::new();
-    let home = Path::new("/state/a b,c;d%");
-    let wrapped = isolation()
-        .wrap(command(Path::new("/bin/x"), &[]), home, &world.run_user())
-        .unwrap();
+    let wrap =
+        |home: &Path| KeyringIsolation::Bwrap("/b".into()).wrap(command.clone(), home, &covers);
+    let wrapped = wrap(Path::new("/state/a b,c;d%")).unwrap();
     assert_eq!(
-        wrapped.args,
-        [
-            "--dev-bind",
-            "/",
-            "/",
-            "--setenv",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/state/a%20b%2cc%3bd%25/.no-session-bus",
-            "--unsetenv",
-            "GNOME_KEYRING_CONTROL",
-            "--",
-            "/bin/x"
-        ]
+        wrapped.args.join(" "),
+        format!(
+            "--dev-bind / / --tmpfs {} --setenv DBUS_SESSION_BUS_ADDRESS \
+             unix:path=/state/a%20b%2cc%3bd%25/.no-session-bus --unsetenv XDG_RUNTIME_DIR \
+             --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY \
+             --unsetenv GNOME_KEYRING_CONTROL --unsetenv KDE_FULL_SESSION -- /bin/x acp",
+            world.run_user().display()
+        )
     );
-}
-
-#[test]
-fn what_cannot_be_covered_for_certain_is_refused() {
-    let world = World::new();
-    let (run, home) = (world.run_user(), world.user_home());
-    let refused = || {
-        let bare = command(Path::new("/bin/x"), &[]);
-        isolation().wrap(bare, &home, &run).unwrap_err()
-    };
-    let bus = run.join("bus");
-    std::os::unix::fs::symlink(world.root.join("elsewhere"), &bus).unwrap();
-    assert!(refused().contains("bus cannot be closed off"));
-    std::fs::remove_file(&bus).unwrap();
-    std::fs::write(run.join("keyring"), "").unwrap();
-    assert!(refused().contains("keyring cannot be closed off"));
-    std::fs::remove_file(run.join("keyring")).unwrap();
-    std::fs::write(home.join(MISSING_BUS), "").unwrap();
-    assert!(refused().contains("must not exist"));
+    std::fs::write(world.root.join(MISSING_BUS), "").unwrap();
+    assert!(wrap(&world.root).unwrap_err().contains("must not exist"));
 }
 
 #[test]
@@ -167,11 +76,6 @@ async fn a_bubblewrap_that_fails_at_launch_starts_nothing() {
     }
 }
 
-fn record(uri: Option<&str>) -> HostRecord {
-    let dir = dir_of(uri.unwrap()).unwrap();
-    serde_json::from_slice(&std::fs::read(dir.join(HOST_FILE)).unwrap()).unwrap()
-}
-
 fn liveness(record: &HostRecord) -> Liveness {
     ProcfsHost.inspect(record.pid, &record.start_identity)
 }
@@ -195,7 +99,7 @@ async fn the_recorded_process_is_the_agent_and_sigterm_ends_it() {
         let prepared = runtime.prepare(&key("a"), &spec).await.unwrap();
         let binding = akort_providers::pool::SessionBinding::fresh(prepared);
         let launch = runtime.spawn(&key("a"), &spec, &binding).await.unwrap();
-        let host = record(binding.control_channel_uri.as_deref());
+        let host = host_record(&binding);
         assert_eq!(host.pid, world.agent_pid());
         let identity = ProcfsHost::start_identity(host.pid);
         assert_eq!(identity.as_ref(), Some(&host.start_identity));
@@ -217,7 +121,7 @@ async fn an_agent_survives_its_parent_and_is_found_again() {
     let agent = world.agent(true);
     let first = world.managed(agent.clone());
     let (binding, _) = world.start(&first, &key("a")).await.unwrap();
-    let host = record(binding.control_channel_uri.as_deref());
+    let host = host_record(&binding);
     let parent = i32::try_from(parent_of(host.pid)).unwrap();
     let parent = rustix::process::Pid::from_raw(parent).unwrap();
     rustix::process::kill_process(parent, rustix::process::Signal::KILL).unwrap();
@@ -225,4 +129,43 @@ async fn an_agent_survives_its_parent_and_is_found_again() {
     let second = world.managed(agent);
     second.reattach(&key("a"), &binding).await.unwrap();
     assert_eq!(liveness(&host), Liveness::Alive);
+}
+
+/// Leaves its process group, then answers the handshake with a version nobody speaks.
+const LONER: &str = r#"[ -n "$ALONE" ] || ALONE=1 exec setsid "$0" "$@"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+printf '{"id":"%s","result":{"protocolVersion":99}}\n' "$id""#;
+
+#[tokio::test]
+async fn an_agent_that_left_its_group_is_killed_when_its_start_fails() {
+    if !has_bwrap() {
+        return;
+    }
+    let world = World::new();
+    world.register(ACCOUNT).await;
+    let runtime = world.managed(world.agent_that(true, LONER));
+    let refused = runtime.prepare(&key("a"), &world.spec()).await;
+    assert!(
+        matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.contains("99")),
+        "{refused:?}"
+    );
+    let stat = format!("/proc/{}/stat", world.agent_pid());
+    let gone = || {
+        std::fs::read_to_string(&stat).map_or(true, |stat| {
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z'))
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !gone() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let was_killed = gone();
+    if !was_killed {
+        let pid = rustix::process::Pid::from_raw(world.agent_pid().cast_signed()).unwrap();
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+    assert!(was_killed, "the agent outlived its failed start");
 }

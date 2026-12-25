@@ -9,7 +9,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, LaunchSpec, RuntimeAdapter, RuntimeClass, SessionBinding,
+    FakeAdapter, LaunchSpec, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding,
     SessionKey, TurnAttempt, TurnOutcome,
 };
 use akort_daemon::harness::runner::PoolRunner;
@@ -2257,7 +2257,7 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
         "claude",
         RuntimeClass::PerSessionSubprocess,
     ));
-    let registry = AdapterRegistry::empty().with(adapter.clone());
+    let registry = RuntimeTable::empty().with(adapter.clone());
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),
@@ -2786,7 +2786,7 @@ impl GovRig {
             "claude",
             RuntimeClass::PerSessionSubprocess,
         ));
-        let registry = AdapterRegistry::empty().with(adapter.clone());
+        let registry = RuntimeTable::empty().with(adapter.clone());
         let hibernator = Arc::new(
             Hibernator::new(
                 daemon.clone(),
@@ -3613,7 +3613,7 @@ async fn f561_retired_local_v1_endpoint_refuses_delivery_for_existing_pin() {
         ids::HARNESS_LOCAL_V1,
         RuntimeClass::PerSessionSubprocess,
     ));
-    let registry = AdapterRegistry::empty().with(adapter.clone());
+    let registry = RuntimeTable::empty().with(adapter.clone());
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),

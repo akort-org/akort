@@ -6,7 +6,7 @@ use akort_daemon::Actor;
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, LaunchSpec, RuntimeClass, SessionKey,
+    FakeAdapter, LaunchSpec, RuntimeClass, RuntimeTable, SessionKey,
 };
 use akort_daemon::harness::runner::PoolRunner;
 use akort_daemon::harness::settle::TurnLedger;
@@ -486,7 +486,7 @@ async fn routable_fresh_schedule_delivers_prompt_through_pool_runner() {
         adapter_key,
         RuntimeClass::PerSessionSubprocess,
     ));
-    let registry = AdapterRegistry::empty().with(adapter.clone());
+    let registry = RuntimeTable::empty().with(adapter.clone());
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),

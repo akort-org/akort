@@ -12,10 +12,11 @@ use akort_daemon::harness::adapters::opencode::{
     HostPid, OpenCodeConfig, OpenCodeServe, ServeBackend,
 };
 use akort_daemon::harness::pool::{
-    AdapterRegistry, CancelOutcome, LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+    CancelOutcome, LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
+    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAttempt,
+    TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
 };
+use akort_daemon::harness::providers::production_runtimes;
 use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::process::ProcfsHost;
@@ -34,7 +35,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 #[test]
 fn registered_in_production() {
-    let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
+    let registry = production_runtimes(Arc::new(ProcfsHost));
     let adapter = registry
         .get("opencode")
         .expect("opencode adapter registered");
@@ -42,7 +43,7 @@ fn registered_in_production() {
     assert_eq!(adapter.runtime_class(), RuntimeClass::Multiplexed);
     assert!(adapter.reconnectable());
     assert_eq!(
-        adapter.low_memory(),
+        super::low_memory_support("opencode"),
         akort_proto::v1::CapabilitySupport::Supported
     );
 }

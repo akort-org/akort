@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::accounts::harness_for_provider;
 use crate::authz::CanonicalRole;
 use crate::error::{GuardrailEvent, GuardrailKind, Rejection};
 use crate::state::{AccountEndpoint, DaemonState, SecretRef};
@@ -1515,10 +1516,9 @@ pub fn ensure_legacy_account_source(
         return Ok(None);
     };
     let meta = state.internal.accounts.get(account_id);
-    let provider = match account.harness_key.as_str() {
-        "claude" | "codex" | "antigravity" | "opencode" => account.harness_key.as_str(),
-        LOCAL_V1_ADAPTER => "local_v1",
-        _ => return Ok(None),
+    let mut providers = akort_proto::ACCOUNT_PROVIDERS.into_iter();
+    let Some(provider) = providers.find(|p| harness_for_provider(p) == account.harness_key) else {
+        return Ok(None);
     };
     if provider == "local_v1" {
         let Some(endpoint) = meta

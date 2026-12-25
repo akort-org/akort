@@ -6,7 +6,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, FakeCall, LaunchSpec, RuntimeClass, SessionKey, TurnAttempt,
+    FakeAdapter, FakeCall, LaunchSpec, RuntimeClass, RuntimeTable, SessionKey, TurnAttempt,
     TurnObserver, TurnOutcome,
 };
 use akort_daemon::harness::runner::PoolRunner;
@@ -164,7 +164,7 @@ fn rig(
     let adapter = Arc::new(
         FakeAdapter::new(ids::HARNESS_CLAUDE, RuntimeClass::Multiplexed).with_observer(bridge),
     );
-    let registry = AdapterRegistry::empty().with(adapter.clone());
+    let registry = RuntimeTable::empty().with(adapter.clone());
     let hib = Arc::new(
         Hibernator::new(
             d.clone(),

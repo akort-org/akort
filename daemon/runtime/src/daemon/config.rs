@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_routing::routing::provider_port::{AccountProviders, NoAccountProviders};
+
 use super::{
     DEFAULT_IDLE_HIBERNATE_SECS, DEFAULT_RAM_HIGH_WATERMARK_PCT, DEFAULT_RAM_LOW_WATERMARK_PCT,
     DaemonInstance,
@@ -26,6 +28,9 @@ pub struct DaemonConfig {
     pub allow_insecure_plaintext_remote: bool,
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     pub title_generator: Arc<dyn mission::title::TitleGenerator>,
+    pub account_providers: Arc<dyn AccountProviders>,
+    /// Where the login scan looks; `None` scans nothing, so a test never reaches the real home.
+    pub user_home: Option<PathBuf>,
     pub verify: plan_engine::verify::VerifyConfig,
     pub maintenance_interval: std::time::Duration,
     /// The OS process this daemon runs in; tests name another to model a daemon in a separate process.
@@ -56,6 +61,8 @@ impl DaemonConfig {
             allow_insecure_plaintext_remote: false,
             agent_runner: None,
             title_generator: Arc::new(mission::title::LocalIntentTitleGenerator),
+            account_providers: Arc::new(NoAccountProviders),
+            user_home: None,
             verify: plan_engine::verify::VerifyConfig::default(),
             maintenance_interval: maintenance::DEFAULT_MAINTENANCE_INTERVAL,
             process: None,
@@ -82,6 +89,16 @@ impl DaemonConfig {
         generator: Arc<dyn mission::title::TitleGenerator>,
     ) -> Self {
         self.title_generator = generator;
+        self
+    }
+
+    pub fn with_account_providers(mut self, providers: Arc<dyn AccountProviders>) -> Self {
+        self.account_providers = providers;
+        self
+    }
+
+    pub fn with_user_home(mut self, home: Option<PathBuf>) -> Self {
+        self.user_home = home;
         self
     }
 

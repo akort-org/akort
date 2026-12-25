@@ -12,8 +12,8 @@ use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::outage::{HealthBridge, Supervisor, due_set};
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, LaunchSpec, ProbeOutcome, RuntimeAdapter, RuntimeClass,
-    SessionKey, TurnAttempt, TurnObserver, TurnOutcome,
+    FakeAdapter, LaunchSpec, ProbeOutcome, RuntimeAdapter, RuntimeClass, RuntimeTable, SessionKey,
+    TurnAttempt, TurnObserver, TurnOutcome,
 };
 use akort_daemon::harness::runner::PoolRunner;
 use akort_daemon::harness::session_store::{self as store, HandleState};
@@ -828,7 +828,7 @@ async fn held_rig(label: &str, class: RuntimeClass) -> HeldRig {
         .unwrap()
         .unwrap();
     let adapter = Arc::new(FakeAdapter::new(HARNESS, class));
-    let registry = AdapterRegistry::empty().with(adapter.clone() as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(adapter.clone() as Arc<dyn RuntimeAdapter>);
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),
@@ -1353,7 +1353,7 @@ async fn drop_hold_restore_auto_resume() {
         settled.clone(),
     ]));
     let adapter = Arc::new(LocalOpenAiV1::new(local_config(&base)).with_observer(observer));
-    let registry = AdapterRegistry::empty().with(adapter.clone() as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(adapter.clone() as Arc<dyn RuntimeAdapter>);
     let hibernator = Arc::new(
         Hibernator::new(
             daemon.clone(),
@@ -2146,7 +2146,7 @@ async fn a_late_hold_at_reservation_requeues_the_claim_durably() {
     );
     assert_eq!(rig.agent_meta().active_attempt, None, "nothing reserved");
     // A restarted runner has no in-memory record of the attempt.
-    let registry = AdapterRegistry::empty().with(rig.adapter.clone() as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(rig.adapter.clone() as Arc<dyn RuntimeAdapter>);
     let fresh = PoolRunner::new(
         rig.daemon.clone(),
         &registry,
@@ -2411,7 +2411,7 @@ async fn a_claim_refused_before_its_reservation_survives_a_restart_as_not_execut
     })
     .await
     .unwrap();
-    let registry = AdapterRegistry::empty().with(rig.adapter.clone() as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(rig.adapter.clone() as Arc<dyn RuntimeAdapter>);
     let fresh = PoolRunner::new(
         rig.daemon.clone(),
         &registry,
@@ -2471,7 +2471,7 @@ async fn reconcile_unrecorded(
     intent_key: &str,
 ) -> akort_daemon::mission::ReconcileOutcome {
     use akort_daemon::mission::AgentRunner;
-    let registry = AdapterRegistry::empty().with(rig.adapter.clone() as Arc<dyn RuntimeAdapter>);
+    let registry = RuntimeTable::empty().with(rig.adapter.clone() as Arc<dyn RuntimeAdapter>);
     let fresh = PoolRunner::new(
         rig.daemon.clone(),
         &registry,

@@ -146,7 +146,7 @@ fn holds_native_session(handle: &SessionHandle) -> bool {
 
 /// A warm session whose launch bearer is bound to the pin generation being replaced; only a relaunch mints it a current one.
 fn holds_stale_bearer(tx: &Tx, key: &SessionKey) -> Result<bool, Rejection> {
-    if !crate::harness::pool::harness_seals_agent_bearer(&key.harness_key) {
+    if !tx.state().providers.seals_agent_bearer(&key.harness_key) {
         return Ok(false);
     }
     Ok(load_handle(tx, key)?.is_some_and(|handle| handle.state == HandleState::Warm))
@@ -865,6 +865,9 @@ fn render_packet(
     }
     Ok(text)
 }
+
+#[cfg(test)]
+mod bearer_tests;
 
 #[cfg(test)]
 mod tests {

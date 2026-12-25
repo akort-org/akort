@@ -57,12 +57,21 @@ pub fn create(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub fn open_sender(path: &Path) -> io::Result<Sender> {
-    tokio::net::unix::pipe::OpenOptions::new().open_sender(path)
+    Sender::from_owned_fd(open_no_follow(path, rustix::fs::OFlags::WRONLY)?)
 }
 
 #[cfg(unix)]
 pub fn open_receiver(path: &Path) -> io::Result<Receiver> {
-    tokio::net::unix::pipe::OpenOptions::new().open_receiver(path)
+    Receiver::from_owned_fd(open_no_follow(path, rustix::fs::OFlags::RDONLY)?)
+}
+
+/// A link could lead to the pipe of a host that must not be reached.
+#[cfg(unix)]
+fn open_no_follow(path: &Path, access: rustix::fs::OFlags) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::OFlags;
+
+    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, rustix::fs::Mode::empty())?)
 }
 
 #[cfg(not(unix))]

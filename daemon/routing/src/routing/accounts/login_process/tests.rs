@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use super::super::{clear_local_login_config, set_local_login_config};
 use super::*;
+use crate::routing::login_store::test_port::TestPort;
+use crate::routing::provider_port::NoAccountProviders;
 
 const SECRET: &str = "secret-value-never-passed";
 const SECRET_VARS: [&str; 6] = [
@@ -14,6 +17,16 @@ const SECRET_VARS: [&str; 6] = [
     "GH_TOKEN",
     "SSH_AUTH_SOCK",
 ];
+
+/// The made-up providers of the test port, and `more` with a second home variable.
+fn catalog() -> ProviderCatalog {
+    let mut entries = TestPort::plain().catalog().entries().to_vec();
+    let mut more = entries[0].clone();
+    (more.meta.harness_key, more.meta.account_key) = ("more", "more");
+    more.home = HomeContract::Env("MORE_HOME");
+    entries.push(more);
+    ProviderCatalog::new(entries).unwrap()
+}
 
 struct Dir(PathBuf);
 
@@ -58,10 +71,26 @@ impl Dir {
         env.insert("PATH".into(), path.into());
         env.insert("HOME".into(), self.0.join("real home").into());
         env.insert("XDG_CONFIG_HOME".into(), "/it's/config".into());
+        for name in ["TWO_HOME", "MORE_HOME"] {
+            env.insert(name.into(), "/the/users/own/cli".into());
+        }
         for key in LOGIN_DISPLAY_ENV {
             env.insert((*key).into(), format!("desktop-{key}").into());
         }
         env
+    }
+
+    fn try_login_env(
+        &self,
+        parent: &HashMap<String, OsString>,
+        provider: &str,
+    ) -> Result<LoginEnv, AccountError> {
+        let parent = |key: &str| parent.get(key).cloned();
+        login_env(&parent, &catalog(), provider, &self.home(), &self.state())
+    }
+
+    fn login_env(&self, parent: &HashMap<String, OsString>, provider: &str) -> LoginEnv {
+        self.try_login_env(parent, provider).unwrap()
     }
 
     fn vars(&self, file: &str) -> HashMap<String, String> {
@@ -91,12 +120,7 @@ async fn p1_6_the_login_cli_sees_only_its_isolated_home_and_allowlisted_env() {
     let dir = Dir::new();
     let home = dir.home();
     let parent = dir.daemon_env();
-    let env = login_env(
-        &|key| parent.get(key).cloned(),
-        "claude",
-        &home,
-        &dir.state(),
-    );
+    let env = dir.login_env(&parent, "two");
     let command = LocalLoginCommand {
         binary: "/bin/sh".into(),
         args: vec![
@@ -119,14 +143,14 @@ async fn p1_6_the_login_cli_sees_only_its_isolated_home_and_allowlisted_env() {
     let vars = dir.vars("cli.env");
     let shown = |path: PathBuf| path.to_str().unwrap().to_owned();
     assert_eq!(vars["HOME"], shown(home.clone()));
-    assert_eq!(vars["CLAUDE_CONFIG_DIR"], shown(home.clone()));
+    assert_eq!(vars["TWO_HOME"], shown(home.clone()));
     assert_eq!(vars["XDG_CONFIG_HOME"], shown(home.join(".xdg/config")));
     for key in LOGIN_DISPLAY_ENV {
         assert_eq!(vars[*key], format!("desktop-{key}"));
     }
     let own = [
         "HOME",
-        "CLAUDE_CONFIG_DIR",
+        "TWO_HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
@@ -146,6 +170,89 @@ async fn p1_6_the_login_cli_sees_only_its_isolated_home_and_allowlisted_env() {
     assert!(leaked.is_empty(), "the login CLI inherited {leaked:?}");
 }
 
+#[test]
+fn an_override_decides_alone_and_without_one_the_provider_does() {
+    let dir = Dir::new();
+    let (port, home) = (TestPort::plain(), dir.home());
+    let offered = || ["two", "held", "nobody"].map(|p| offers_login(&dir.state(), &catalog(), p));
+    let command = |provider| {
+        let config = login_config(&dir.state());
+        login_command(config.as_ref(), &port, provider, &home)
+    };
+    let own = LocalLoginCommand {
+        binary: "two-cli".into(),
+        args: vec!["login".into(), home.to_str().unwrap().into()],
+    };
+    assert_eq!(offered(), [true, false, false]);
+    assert_eq!(command("two"), Some(Ok(own)));
+    assert_eq!(command("held"), None);
+    let refused = login_command(None, &NoAccountProviders, "two", &home);
+    assert!(matches!(refused, Some(Err(_))), "{refused:?}");
+
+    let fake = LocalLoginCommand {
+        binary: "fake".into(),
+        args: Vec::new(),
+    };
+    let config = LocalLoginConfig {
+        commands: [("held".to_owned(), fake.clone())].into(),
+        timeout: Duration::from_secs(1),
+    };
+    set_local_login_config(&dir.state(), config);
+    assert_eq!(offered(), [false, true, false]);
+    assert_eq!(command("held"), Some(Ok(fake)));
+    assert_eq!(command("two"), None);
+    clear_local_login_config(&dir.state());
+    assert_eq!(offered(), [true, false, false]);
+}
+
+#[tokio::test]
+async fn an_overridden_login_gets_the_catalogs_home_variable_and_no_secret() {
+    let dir = Dir::new();
+    let seen = dir.0.join("cli.env");
+    let fake = LocalLoginCommand {
+        binary: dir.tool("fake-cli", &format!("env > '{}'", seen.display())),
+        args: Vec::new(),
+    };
+    let commands = ["two", "held"].map(|provider| (provider.to_owned(), fake.clone()));
+    let config = LocalLoginConfig {
+        commands: commands.into(),
+        timeout: Duration::from_secs(1),
+    };
+    set_local_login_config(&dir.state(), config);
+    let (parent, home) = (dir.daemon_env(), dir.home());
+    for (provider, own_home) in [("two", home.to_str()), ("held", None)] {
+        let config = login_config(&dir.state());
+        let command = login_command(config.as_ref(), &NoAccountProviders, provider, &home);
+        let env = dir.login_env(&parent, provider);
+        let outcome = run(&command.unwrap().unwrap(), env, &home).await;
+        assert_eq!(outcome, LocalLoginOutcome::Succeeded);
+        let vars = dir.vars("cli.env");
+        assert_eq!(vars.get("TWO_HOME").map(String::as_str), own_home);
+        assert!(!vars.contains_key("MORE_HOME"));
+        assert_eq!(vars["HOME"], home.to_str().unwrap());
+        for key in LOGIN_DISPLAY_ENV {
+            assert_eq!(vars[*key], format!("desktop-{key}"));
+        }
+        assert!(SECRET_VARS.iter().all(|key| !vars.contains_key(*key)));
+        assert!(vars.values().all(|value| value != SECRET));
+    }
+    clear_local_login_config(&dir.state());
+}
+
+#[test]
+fn an_unknown_provider_gets_no_login_environment() {
+    let dir = Dir::new();
+    let refused = dir.try_login_env(&dir.daemon_env(), "nobody");
+    assert!(matches!(
+        refused,
+        Err(AccountError::Invalid {
+            field: "provider",
+            ..
+        })
+    ));
+    assert!(!dir.state().join("login-browser").exists());
+}
+
 #[cfg(target_os = "linux")]
 mod browser {
     use std::os::unix::fs::PermissionsExt;
@@ -162,14 +269,8 @@ read -r _ _ _ _ _ session _ < /proc/$$/stat
 exit 0"#;
 
     fn launcher(dir: &Dir, parent: &HashMap<String, OsString>) -> Option<OsString> {
-        let home = dir.home();
-        let env = login_env(
-            &|key| parent.get(key).cloned(),
-            "claude",
-            &home,
-            &dir.state(),
-        );
-        env.into_iter()
+        dir.login_env(parent, "two")
+            .into_iter()
             .find_map(|(key, value)| (key == "BROWSER").then_some(value))
     }
 
@@ -203,12 +304,7 @@ exit 0"#;
         let parent = dir.daemon_env();
         let home = dir.home();
         make_login_dirs(&home).unwrap();
-        let env = login_env(
-            &|key| parent.get(key).cloned(),
-            "claude",
-            &home,
-            &dir.state(),
-        );
+        let env = dir.login_env(&parent, "two");
         let outcome = run(&command, env, &home).await;
         assert_eq!(outcome, LocalLoginOutcome::Succeeded);
 
@@ -217,7 +313,7 @@ exit 0"#;
         assert_eq!(browser["HOME"], dir.0.join("real home").to_str().unwrap());
         assert_eq!(browser["XDG_CONFIG_HOME"], "/it's/config");
         assert_eq!(browser["DISPLAY"], "desktop-DISPLAY");
-        for unset in ["XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "BROWSER"] {
+        for unset in ["XDG_DATA_HOME", "TWO_HOME", "MORE_HOME", "BROWSER"] {
             assert!(!browser.contains_key(unset), "{unset}");
         }
         assert!(
@@ -300,7 +396,7 @@ exit 0"#;
 async fn p1_6_a_timed_out_login_kills_its_whole_process_group() {
     let dir = Dir::new();
     let home = dir.home();
-    let env = login_env(&|key| std::env::var_os(key), "codex", &home, &dir.state());
+    let env = dir.login_env(&dir.daemon_env(), "two");
     let fifo = dir.0.join("held");
     let made = std::process::Command::new("mkfifo")
         .arg(&fifo)

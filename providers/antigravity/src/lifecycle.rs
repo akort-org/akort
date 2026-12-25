@@ -1,23 +1,20 @@
-//! Lets the owner free a session of an older build, whose host ran on the user's own login and is never adopted again.
+//! Lets the owner free a session whose host is never adopted again, such as one an older build ran on the user's own login.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
+use std::time::Duration;
 
-use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
+use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 use akort_providers::pool::{
     PoolError, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, in_process_launch,
     terminate_verified,
 };
 use akort_providers::provider::Lifecycle;
-use akort_providers::shared_host::HostProof;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    AcpConfig, BINDINGS_FILE, BindingRecord, HOST_FILE, HOSTS_DIR, HostRecord, dir_of,
-    session_slot, shared_slot, write_durably,
-};
+use crate::host_files::{self, BINDINGS_FILE, HOST_FILE, HostFolder, HostRoot, write_durably};
+use crate::{BindingRecord, HostRecord, session_slot, shared_slot};
 
 /// A retired record is marked, not deleted, so a retirement cut off by a crash can be repeated.
 #[derive(Serialize, Deserialize)]
@@ -28,30 +25,36 @@ struct OldBinding {
     retired: bool,
 }
 
-pub(crate) struct UnisolatedHosts {
-    /// `None` without a state dir, where no host can exist.
-    root: Option<PathBuf>,
+pub(crate) struct AbandonedHosts {
+    /// Only roots whose hosts no runtime uses: both sides would rewrite the same binding file.
+    roots: Vec<HostRoot>,
     /// One retirement at a time: each rewrites the host's whole binding file.
     retiring: tokio::sync::Mutex<()>,
+    /// How long a host may take to exit after SIGTERM.
+    grace: Duration,
 }
 
-impl UnisolatedHosts {
-    pub(crate) fn new(state_dir: Option<&Path>, adapter_key: &str) -> Self {
+impl AbandonedHosts {
+    pub(crate) fn new(roots: Vec<HostRoot>, grace: Duration) -> Self {
         Self {
-            root: state_dir.map(|dir| dir.join(HOSTS_DIR).join(adapter_key)),
+            roots,
             retiring: tokio::sync::Mutex::new(()),
+            grace,
         }
     }
 
-    /// The host folder `binding` names, only when it is an unisolated one that `key` may own.
-    fn host_dir(&self, key: &SessionKey, binding: &SessionBinding) -> Option<PathBuf> {
-        let dir = dir_of(binding.control_channel_uri.as_deref()?)?;
-        let root = self.root.as_ref()?;
-        [shared_slot(&key.account_key), session_slot(key)]
+    /// The host folder `binding` names, only when it is an abandoned one that `key` may own.
+    fn host_folder(
+        &self,
+        key: &SessionKey,
+        binding: &SessionBinding,
+    ) -> Option<(&HostRoot, HostFolder)> {
+        let uri = binding.control_channel_uri.as_deref()?;
+        let own = [shared_slot(&key.account_key), session_slot(key)];
+        self.roots
             .iter()
-            .filter_map(|slot| dir.strip_prefix(root.join(slot)).ok())
-            .any(|instance| instance.components().count() == 1)
-            .then_some(dir)
+            .find_map(|root| Some((root, root.parse(uri)?)))
+            .filter(|(_, folder)| own.contains(&folder.slot))
     }
 
     async fn retire(
@@ -66,10 +69,12 @@ impl UnisolatedHosts {
                 "antigravity: {detail}; refusing to retire the session"
             ))
         };
-        let dir = self
-            .host_dir(key, binding)
-            .ok_or_else(|| mismatch("the binding names no unisolated host of this account"))?;
+        let (root, folder) = self
+            .host_folder(key, binding)
+            .ok_or_else(|| mismatch("the binding names no abandoned host of this account"))?;
         let _one_at_a_time = self.retiring.lock().await;
+        root.check(&folder)?;
+        let dir = folder.path;
         let process: HostRecord = read(&dir.join(HOST_FILE))?
             .ok_or_else(|| PoolError::Unverified("antigravity: the host has no record".into()))?;
         let bindings_path = dir.join(BINDINGS_FILE);
@@ -111,7 +116,7 @@ impl UnisolatedHosts {
         if bindings.iter().any(|held| !held.retired) {
             return Ok(TerminateOutcome::Unbound);
         }
-        stop(host, process, binding).await
+        stop(host, process, binding, self.grace).await
     }
 }
 
@@ -120,6 +125,7 @@ async fn stop(
     host: &dyn ProcessHost,
     process: HostRecord,
     binding: &SessionBinding,
+    grace: Duration,
 ) -> Result<TerminateOutcome, PoolError> {
     let launch = SessionLaunch {
         pid: Some(process.pid),
@@ -129,13 +135,7 @@ async fn stop(
     if terminate_verified(host, &launch)? == TerminateOutcome::NotRunning {
         return Ok(TerminateOutcome::NotRunning);
     }
-    let proof = HostProof {
-        host: Arc::new(ProcfsHost),
-        pid: process.pid,
-        start_identity: process.start_identity,
-        grace: AcpConfig::default().term_grace,
-    };
-    if proof.exited().await {
+    if exited(host, &process, grace).await {
         return Ok(TerminateOutcome::NotRunning);
     }
     Err(PoolError::Unverified(format!(
@@ -144,10 +144,41 @@ async fn stop(
     )))
 }
 
+/// `HostProof::exited` for a borrowed host, which alone says what the process is.
+async fn exited(host: &dyn ProcessHost, process: &HostRecord, grace: Duration) -> bool {
+    let inspect = || host.inspect(process.pid, &process.start_identity);
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        use tokio::io::{Interest, unix::AsyncFd};
+
+        let pidfd = i32::try_from(process.pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+        // Checked after opening, so the pidfd cannot name a process that took over the pid.
+        if let Some(pidfd) = pidfd
+            && inspect() == Liveness::Alive
+        {
+            #[allow(deprecated)]
+            let Ok(watch) = AsyncFd::with_interest(pidfd, Interest::READABLE) else {
+                return false;
+            };
+            return matches!(
+                tokio::time::timeout(grace, watch.readable()).await,
+                Ok(Ok(_))
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = grace;
+    matches!(inspect(), Liveness::Exited | Liveness::Reused)
+}
+
 fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, PoolError> {
     let failed =
         |error: String| PoolError::Launch(format!("antigravity: read {}: {error}", path.display()));
-    match std::fs::read(path) {
+    match host_files::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| failed(error.to_string())),
@@ -156,7 +187,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, PoolError> {
     }
 }
 
-impl Lifecycle for UnisolatedHosts {
+impl Lifecycle for AbandonedHosts {
     fn retire_for_owner<'a>(
         &'a self,
         host: &'a dyn ProcessHost,

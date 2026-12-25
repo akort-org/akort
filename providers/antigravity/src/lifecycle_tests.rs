@@ -1,18 +1,12 @@
 use akort_providers::pool::RuntimeAdapter;
 
 use super::*;
-use crate::test_support::{ACCOUNT, World, has_bwrap, key};
+use crate::test_support::{ACCOUNT, World, dir_of, has_bwrap, host_record, key};
+use akort_daemon_containment::process::ProcfsHost;
 
-fn old_hosts(world: &World) -> UnisolatedHosts {
-    UnisolatedHosts::new(Some(&world.state_dir()), "antigravity")
-}
-
-fn host_dir(binding: &SessionBinding) -> PathBuf {
-    dir_of(binding.control_channel_uri.as_deref().unwrap()).unwrap()
-}
-
-fn record(binding: &SessionBinding) -> HostRecord {
-    read(&host_dir(binding).join(HOST_FILE)).unwrap().unwrap()
+fn old_hosts(world: &World) -> AbandonedHosts {
+    let root = HostRoot::open(&world.state_dir(), "antigravity");
+    AbandonedHosts::new(vec![root], Duration::from_secs(1))
 }
 
 fn alive(record: &HostRecord) -> bool {
@@ -20,7 +14,7 @@ fn alive(record: &HostRecord) -> bool {
 }
 
 async fn retire(
-    hosts: &UnisolatedHosts,
+    hosts: &AbandonedHosts,
     agent: &str,
     (binding, session): &(SessionBinding, String),
 ) -> Result<TerminateOutcome, PoolError> {
@@ -35,13 +29,13 @@ async fn a_shared_host_stops_with_its_last_binding_and_every_step_can_be_repeate
     let runtime = world.unisolated(world.agent(true));
     let first = world.start(&runtime, &key("a")).await.unwrap();
     let second = world.start(&runtime, &key("b")).await.unwrap();
-    assert_eq!(host_dir(&first.0), host_dir(&second.0));
+    assert_eq!(dir_of(&first.0), dir_of(&second.0));
 
     for _ in 0..2 {
         let hosts = old_hosts(&world);
         let outcome = retire(&hosts, "a", &first).await.unwrap();
         assert_eq!(outcome, TerminateOutcome::Unbound);
-        assert!(alive(&record(&first.0)));
+        assert!(alive(&host_record(&first.0)));
     }
     for _ in 0..2 {
         let hosts = old_hosts(&world);
@@ -74,7 +68,7 @@ async fn anything_but_the_exact_binding_is_refused_and_changes_nothing() {
     world.register(ACCOUNT).await;
     let runtime = world.unisolated(world.agent(true));
     let held = world.start(&runtime, &key("a")).await.unwrap();
-    let bindings = || std::fs::read(host_dir(&held.0).join(BINDINGS_FILE)).unwrap();
+    let bindings = || std::fs::read(dir_of(&held.0).join(BINDINGS_FILE)).unwrap();
     let before = bindings();
     let hosts = old_hosts(&world);
 
@@ -119,7 +113,7 @@ async fn anything_but_the_exact_binding_is_refused_and_changes_nothing() {
     assert!(matches!(refused, Err(PoolError::Unverified(_))));
 
     assert_eq!(bindings(), before);
-    assert!(alive(&record(&held.0)) && alive(&record(&isolated.0)));
+    assert!(alive(&host_record(&held.0)) && alive(&host_record(&isolated.0)));
 }
 
 #[tokio::test]
@@ -127,10 +121,10 @@ async fn a_reused_pid_is_not_signalled() {
     let world = World::new();
     let runtime = world.unisolated(world.agent(true));
     let held = world.start(&runtime, &key("a")).await.unwrap();
-    let real = record(&held.0);
+    let real = host_record(&held.0);
     let mut forged = real.clone();
     forged.start_identity.push('9');
-    let path = host_dir(&held.0).join(HOST_FILE);
+    let path = dir_of(&held.0).join(HOST_FILE);
     std::fs::write(&path, serde_json::to_vec(&forged).unwrap()).unwrap();
     let outcome = retire(&old_hosts(&world), "a", &held).await;
     std::fs::write(&path, serde_json::to_vec(&real).unwrap()).unwrap();
@@ -157,4 +151,65 @@ async fn an_unproven_process_is_left_alone() {
         .await;
     assert!(matches!(refused, Err(PoolError::Unverified(_))));
     assert!(runtime.reattach(&key("a"), &binding).await.is_ok());
+}
+
+/// Vouches for the process twice, up to the signal, and then loses sight of it.
+struct Blinded(std::sync::atomic::AtomicU32);
+
+impl ProcessHost for Blinded {
+    fn inspect(&self, pid: u32, start_identity: &str) -> Liveness {
+        match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 | 1 => ProcfsHost.inspect(pid, start_identity),
+            _ => Liveness::Unknown,
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_exit_is_proven_by_the_given_process_host_only() {
+    let world = World::new();
+    let runtime = world.unisolated(world.agent(true));
+    let (binding, session) = world.start(&runtime, &key("a")).await.unwrap();
+    let blinded = Blinded(0.into());
+    let refused = old_hosts(&world)
+        .retire_for_owner(&blinded, &key("a"), &binding, &session)
+        .await;
+    assert!(
+        matches!(refused, Err(PoolError::Unverified(_))),
+        "{refused:?}"
+    );
+    assert!(blinded.0.into_inner() > 2, "asked again after the signal");
+}
+
+#[tokio::test]
+async fn a_host_that_ignores_sigterm_is_not_reported_as_gone() {
+    let world = World::new();
+    let runtime = world.unisolated(world.agent_that(true, "trap '' TERM"));
+    let held = world.start(&runtime, &key("a")).await.unwrap();
+    let host = host_record(&held.0);
+    let refused = retire(&old_hosts(&world), "a", &held).await;
+    let still_alive = alive(&host);
+    let pid = rustix::process::Pid::from_raw(host.pid.cast_signed()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    assert!(
+        matches!(refused, Err(PoolError::Unverified(_))),
+        "{refused:?}"
+    );
+    assert!(still_alive);
+}
+
+#[tokio::test]
+async fn a_retirement_cut_off_before_the_stop_is_finished_by_the_next_one() {
+    let world = World::new();
+    let runtime = world.unisolated(world.agent(true));
+    let held = world.start(&runtime, &key("a")).await.unwrap();
+    let path = dir_of(&held.0).join(BINDINGS_FILE);
+    let mut bindings: Vec<OldBinding> = read(&path).unwrap().unwrap();
+    bindings
+        .iter_mut()
+        .for_each(|binding| binding.retired = true);
+    std::fs::write(&path, serde_json::to_vec(&bindings).unwrap()).unwrap();
+    assert!(alive(&host_record(&held.0)));
+    let outcome = retire(&old_hosts(&world), "a", &held).await.unwrap();
+    assert_eq!(outcome, TerminateOutcome::NotRunning);
 }

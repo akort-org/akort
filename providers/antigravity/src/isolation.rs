@@ -9,9 +9,19 @@ use akort_daemon_containment::containment::{
 };
 use akort_daemon_kernel::login_files::LocalLoginCommand;
 
+use crate::covers::{Covers, text};
+
 /// Without this variable the CLI looks for the bus in the run-user folder by itself.
 const BUS_VARIABLE: &str = "DBUS_SESSION_BUS_ADDRESS";
-const KEYRING_VARIABLE: &str = "GNOME_KEYRING_CONTROL";
+/// Each of them leads to the user's desktop session, where a bus or a keyring can be found.
+const SESSION_VARIABLES: [&str; 6] = [
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "GNOME_KEYRING_CONTROL",
+    "KDE_FULL_SESSION",
+];
 /// Never created; the CLI is told to look for the bus here.
 const MISSING_BUS: &str = ".no-session-bus";
 
@@ -43,62 +53,29 @@ impl KeyringIsolation {
         }
     }
 
-    /// `command` with today's view of the disk, but no way to the session bus or the keyring's own folder.
+    /// `command` with today's view of the disk, except that everything in `covers` is empty.
     /// The result starts bubblewrap, which stays as the parent of the CLI in the same process group.
-    pub fn wrap(
+    /// Abstract sockets and the kernel keyring stay within reach of a process that looks for them.
+    pub(crate) fn wrap(
         &self,
         command: LocalLoginCommand,
         account_home: &Path,
-        run_user: &Path,
+        covers: &Covers,
     ) -> Result<LocalLoginCommand, String> {
         let bwrap = self.bwrap()?.to_path_buf();
         let mut args = vec!["--dev-bind".to_owned(), "/".into(), "/".into()];
-        let bus = run_user.join("bus");
-        if exists(&bus, false)? {
-            args.extend(["--ro-bind".into(), "/dev/null".into(), text(&bus)?]);
+        args.extend(covers.args()?);
+        let bus = missing_bus(account_home)?;
+        args.extend(["--setenv".into(), BUS_VARIABLE.into(), bus]);
+        for name in SESSION_VARIABLES {
+            args.extend(["--unsetenv".into(), name.into()]);
         }
-        let keyring = run_user.join("keyring");
-        if exists(&keyring, true)? {
-            args.extend(["--tmpfs".into(), text(&keyring)?]);
-        }
-        args.extend([
-            "--setenv".into(),
-            BUS_VARIABLE.into(),
-            missing_bus(account_home)?,
-        ]);
-        args.extend(["--unsetenv".into(), KEYRING_VARIABLE.into(), "--".into()]);
-        args.push(text(&command.binary)?);
+        args.extend(["--".into(), text(&command.binary)?]);
         args.extend(command.args);
         Ok(LocalLoginCommand {
             binary: bwrap,
             args,
         })
-    }
-}
-
-/// Where this user's session bus and keyring sockets are.
-pub(crate) fn default_run_user() -> PathBuf {
-    #[cfg(unix)]
-    let uid = rustix::process::geteuid().as_raw();
-    #[cfg(not(unix))]
-    let uid = 0;
-    PathBuf::from(format!("/run/user/{uid}"))
-}
-
-/// Whether there is something to cover; anything that cannot be covered for certain is an error.
-fn exists(path: &Path, is_folder: bool) -> Result<bool, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_symlink() && meta.is_dir() == is_folder => Ok(true),
-        Ok(_) => Err(format!(
-            "{} cannot be closed off, because it is not what it should be",
-            path.display()
-        )),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!(
-            "{} cannot be closed off: {}",
-            path.display(),
-            error.kind()
-        )),
     }
 }
 
@@ -123,12 +100,6 @@ fn missing_bus(account_home: &Path) -> Result<String, String> {
         }
     }
     Ok(address)
-}
-
-fn text(path: &Path) -> Result<String, String> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{} is not a UTF-8 path", path.display()))
 }
 
 #[cfg(all(test, target_os = "linux"))]

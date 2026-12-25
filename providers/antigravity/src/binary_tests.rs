@@ -90,7 +90,6 @@ fn a_broken_explicit_binary_never_falls_through() {
         "bin/antigravity".into(),
         "./antigravity".into(),
         "other".into(),
-        PathBuf::new(),
     ] {
         let mut lookup = lookup(&world);
         lookup.explicit = Some(explicit.clone());
@@ -98,6 +97,9 @@ fn a_broken_explicit_binary_never_falls_through() {
         let named = format!("--adapter-bin antigravity={}", explicit.display());
         assert!(text.contains(&named), "{text}");
     }
+    let mut lookup = lookup(&world);
+    lookup.explicit = Some(PathBuf::new());
+    assert!(missing(&lookup).contains("names no file"));
 }
 
 #[test]
@@ -107,20 +109,33 @@ fn relative_empty_and_unusable_path_entries_are_skipped() {
     let entries = |lookup: &mut BinaryLookup, text: String| lookup.search_path = Some(text.into());
     std::fs::write(world.bin().join("antigravity"), SCRIPT).unwrap();
     std::fs::create_dir(world.bin().join("agy")).unwrap();
+    // Root may run a file with any execute bit.
+    let mode = if rustix::process::geteuid().is_root() {
+        0o600
+    } else {
+        0o611
+    };
     let others_only = world.root.join("others-only");
     std::fs::create_dir(&others_only).unwrap();
     write_executable(&others_only.join("agy"), SCRIPT);
-    chmod(&others_only.join("agy"), 0o611);
+    chmod(&others_only.join("agy"), mode);
     entries(
         &mut lookup,
         format!(":.:src:{}:{}", world.bin().display(), others_only.display()),
     );
     assert!(missing(&lookup).starts_with("No Antigravity CLI found."));
 
-    let relative = Path::new("src/binary.rs");
-    assert!(relative.exists(), "a relative entry would find this folder");
-    entries(&mut lookup, "src".into());
-    assert_eq!(on_search_path(&lookup, Path::new("binary.rs")), None);
+    let runnable = world.root.join("runnable");
+    std::fs::create_dir(&runnable).unwrap();
+    write_executable(&runnable.join("antigravity"), SCRIPT);
+    let working_folder = std::env::current_dir().unwrap();
+    let up: PathBuf = working_folder.components().skip(1).map(|_| "..").collect();
+    let target = std::fs::canonicalize(&runnable).unwrap();
+    let relative = up.join(target.strip_prefix("/").unwrap());
+    assert!(relative.is_relative());
+    assert_eq!(check_runnable(&relative.join("antigravity")), Ok(()));
+    entries(&mut lookup, relative.display().to_string());
+    assert!(missing(&lookup).starts_with("No Antigravity CLI found."));
 }
 
 #[test]
@@ -173,10 +188,8 @@ fn a_foreign_linked_or_open_folder_on_the_way_is_refused() {
     let tools = world.user_home().join(".t3/tools");
     chmod(&tools, 0o777);
     let text = missing(&lookup(&world));
-    assert!(
-        text.contains("tools can be changed by other users"),
-        "{text}"
-    );
+    let named = format!("Not used: {} can be changed", tools.display());
+    assert!(text.contains(&named), "{text}");
     chmod(&tools, 0o755);
     assert!(find_binary(&lookup(&world)).is_ok());
 

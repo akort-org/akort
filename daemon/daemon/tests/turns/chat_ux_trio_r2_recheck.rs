@@ -70,7 +70,7 @@ impl Rig {
         let obs = Arc::new(SettlementBridge::new(ledger.clone()));
         let ad = FakeAdapter::new(ids::HARNESS_CLAUDE, RuntimeClass::Multiplexed);
         let adapter = Arc::new(ad.with_observer(obs));
-        let reg = AdapterRegistry::empty().with(adapter.clone());
+        let reg = RuntimeTable::empty().with(adapter.clone());
         let env = Arc::new(HarnessEnv);
         let samp = Arc::new(FakeSampler::new(10.0));
         let hib = Hibernator::new(d.clone(), samp, clock(), env.clone())

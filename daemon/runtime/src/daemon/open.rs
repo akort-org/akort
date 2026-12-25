@@ -83,6 +83,7 @@ impl AkortDaemon {
             .map(|root| check_mesh_work_root(&state_dir, root))
             .transpose()?;
         let (boot_state_dir, boot_work_root) = (state_dir.clone(), mesh_work_root.clone());
+        let catalog = Arc::clone(config.account_providers.catalog());
         mesh::host_keys::load_or_create_and_install(&state_dir, &mesh)?;
         mesh::credentials::install_at_boot(&state_dir, &mesh, &config.credentials)?;
         let store = Store::open(
@@ -96,6 +97,7 @@ impl AkortDaemon {
             move |writer| {
                 writer
                     .internal(|tx| {
+                        tx.install_providers(catalog);
                         remote::register_self(tx, &name)?;
                         storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
@@ -155,6 +157,8 @@ impl AkortDaemon {
             active_outbox_workers: Arc::new(AtomicUsize::new(0)),
             agent_runner: config.agent_runner,
             title_generator: config.title_generator,
+            account_providers: config.account_providers,
+            user_home: config.user_home,
             active_title_jobs: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             self_weak: std::sync::OnceLock::new(),
             state_dir,
