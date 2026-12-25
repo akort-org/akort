@@ -180,8 +180,11 @@ impl AccountProviders for AccountPort {
     }
 
     fn login_blocker(&self, provider: &str) -> Option<String> {
-        let login = self.provider(provider)?.browser_login()?;
-        let ProviderUnavailable(mut reason) = login.available().err()?;
+        let provider = self.provider(provider)?;
+        let mut reason = match provider.held() {
+            Some(held) => held.to_owned(),
+            None => provider.browser_login()?.available().err()?.0,
+        };
         reason.truncate(reason.floor_char_boundary(MAX_BLOCKER_BYTES));
         Some(reason)
     }

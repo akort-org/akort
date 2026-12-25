@@ -15,7 +15,7 @@ use super::host::PROVIDER;
 use crate::common::{TestDir, assert_rejected, clock, local, meta, owner};
 
 #[tokio::test]
-async fn without_bubblewrap_antigravity_offers_nothing_and_a_launch_says_why() {
+async fn without_bubblewrap_antigravity_offers_nothing_and_says_why() {
     let dir = TestDir::new("pasted-held");
     let missing = dir.path().join("no-bwrap");
     let settings = ProviderSettings {
@@ -46,14 +46,23 @@ async fn without_bubblewrap_antigravity_offers_nothing_and_a_launch_says_why() {
     let Err(PoolError::LaunchRefused(reason)) = refused else {
         panic!("{refused:?}");
     };
-    assert!(reason.contains("another account's login"), "{reason}");
-    assert!(reason.contains(missing.to_str().unwrap()), "{reason}");
+    assert!(reason.contains("bubblewrap (bwrap)"), "{reason}");
+    assert!(!reason.contains(missing.to_str().unwrap()), "{reason}");
 
     let config = DaemonConfig::new(dir.path())
         .with_environment("env-local", "env-local")
         .with_account_providers(port)
         .with_clock(clock());
     let daemon = AkortDaemon::open(config).expect("open daemon");
+    let request = v1::ListAccountSourcesRequest::default();
+    let listed = daemon.read_account_sources(&owner(), request).await;
+    let providers = listed.expect("the sources are listed").providers;
+    let mut providers = providers.into_iter();
+    let row = providers.find(|row| row.provider_key == PROVIDER).unwrap();
+    let hooks = row.hooks.expect("hooks");
+    assert!(!hooks.auth_import && !hooks.browser_login && !hooks.login_paste_code);
+    assert_eq!(row.login_blocker, reason);
+
     let request = v1::LaunchLocalAccountLoginRequest {
         meta: meta(local(), 0),
         provider_key: PROVIDER.into(),

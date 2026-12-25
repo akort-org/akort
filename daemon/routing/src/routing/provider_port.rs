@@ -32,7 +32,7 @@ pub trait AccountProviders: Send + Sync + 'static {
         provider: &str,
         home: &Path,
     ) -> Option<Result<LocalLoginCommand, String>>;
-    /// Why the browser login cannot run on this machine, at most 1024 bytes.
+    /// Why this machine cannot use the provider's accounts or run its browser login, at most 1024 bytes.
     fn login_blocker(&self, provider: &str) -> Option<String>;
 }
 

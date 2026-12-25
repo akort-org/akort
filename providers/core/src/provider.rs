@@ -30,6 +30,8 @@ pub trait Provider: Send + Sync + 'static {
     fn browser_login(&self) -> Option<&dyn BrowserLogin>;
     fn endpoint(&self) -> Option<&dyn EndpointProvider>;
     fn lifecycle(&self) -> Option<&dyn Lifecycle>;
+    /// Why this machine cannot use the provider's accounts, in words for the owner; `None` when it can.
+    fn held(&self) -> Option<&str>;
 }
 
 /// Describes a login that can be copied from a folder; the account engine does the copying.

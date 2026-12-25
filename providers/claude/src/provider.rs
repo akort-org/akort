@@ -183,6 +183,10 @@ impl Provider for ClaudeProvider {
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
         None
     }
+
+    fn held(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[cfg(test)]

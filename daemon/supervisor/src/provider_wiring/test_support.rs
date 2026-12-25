@@ -30,6 +30,7 @@ pub(crate) struct FakeProvider {
     pub(crate) candidates: Option<&'static [CandidateFolder]>,
     /// What the browser login says is wrong with this machine.
     pub(crate) blocker: Option<String>,
+    pub(crate) held: Option<String>,
     pub(crate) retirement: Option<Result<TerminateOutcome, PoolError>>,
     retired: Arc<AtomicUsize>,
 }
@@ -58,6 +59,7 @@ impl FakeProvider {
             },
             candidates: None,
             blocker: None,
+            held: None,
             retirement: None,
             retired: Arc::default(),
         }
@@ -100,6 +102,9 @@ impl Provider for FakeProvider {
     }
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
         self.retirement.is_some().then_some(self as _)
+    }
+    fn held(&self) -> Option<&str> {
+        self.held.as_deref()
     }
 }
 

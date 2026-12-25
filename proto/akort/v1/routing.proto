@@ -652,7 +652,7 @@ message ProviderDescriptor {
   ProviderBadge badge = 7;
   ProviderHooks hooks = 8;
   repeated Capability turn_support = 9;
-  // Why the sign-in cannot run on this machine; empty when it can.
+  // Why this machine cannot use the provider's accounts or run its sign-in; empty when nothing here stops them.
   string login_blocker = 10;
 }
 

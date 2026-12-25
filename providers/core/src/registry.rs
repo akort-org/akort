@@ -21,6 +21,8 @@ pub enum ProviderBuildError {
     LoginWithoutHome(&'static str),
     #[error("provider {0:?} offers a login but cannot tell whose it is")]
     LoginWithoutIdentity(&'static str),
+    #[error("provider {0:?} is held on this machine but still offers an import or a sign-in")]
+    HeldWithLogin(&'static str),
     #[error("--adapter-bin: no adapter {0:?} runs a binary")]
     UnknownBinary(String),
     #[error("provider {provider:?} has an invalid {field}")]
@@ -123,6 +125,7 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         AdapterFamily::NativeCli | AdapterFamily::LocalOpenAiCompatible => {}
         AdapterFamily::CustomAcp | AdapterFamily::Generic => return invalid("family"),
     }
+    let held = provider.held();
     let home_is_valid = match home {
         HomeContract::None => true,
         HomeContract::Env(_) => home.is_shell_safe(),
@@ -145,12 +148,16 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         ("badge", meta.badge.letters.chars().count() == 2),
         ("turn_notes", notes_are_known),
         ("uncopyable_traces", traces_have_reasons),
+        ("held", held.is_none_or(|reason| !reason.trim().is_empty())),
     ] {
         if !valid {
             return invalid(field);
         }
     }
     if capabilities.auth_import() || capabilities.browser_login() {
+        if held.is_some() {
+            return Err(ProviderBuildError::HeldWithLogin(key));
+        }
         if !capabilities.isolated_home() {
             return Err(ProviderBuildError::LoginWithoutHome(key));
         }

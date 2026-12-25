@@ -111,13 +111,17 @@ fn without_a_path_every_cli_sign_in_names_what_is_missing() {
 
 #[test]
 fn a_long_blocker_is_cut_between_characters() {
-    let mut provider = FakeProvider::new("claude", "claude");
-    provider.blocker = Some(format!("a{}", "é".repeat(MAX_BLOCKER_BYTES)));
-    let blocker = AccountPort(provider.registry())
-        .login_blocker("claude")
-        .unwrap();
-    assert_eq!(blocker.len(), MAX_BLOCKER_BYTES - 1);
-    assert!(blocker.ends_with('é'));
+    let long = Some(format!("a{}", "é".repeat(MAX_BLOCKER_BYTES)));
+    let mut signs_in = FakeProvider::new("claude", "claude");
+    signs_in.blocker = long.clone();
+    let mut held = FakeProvider::new("claude", "claude");
+    held.held = long;
+    for provider in [signs_in, held] {
+        let port = AccountPort(provider.registry());
+        let blocker = port.login_blocker("claude").unwrap();
+        assert_eq!(blocker.len(), MAX_BLOCKER_BYTES - 1);
+        assert!(blocker.ends_with('é'));
+    }
 }
 
 #[test]
@@ -126,6 +130,8 @@ fn a_missing_hook_or_provider_is_refused() {
         &ProviderSettings::default(),
         KeyringIsolation::Unavailable("no bubblewrap here".into()),
     );
+    let reason = held.held().map(str::to_owned);
+    assert!(reason.is_some());
     let held = AccountPort(Arc::new(
         ProviderRegistry::from_providers(vec![Arc::new(held)]).unwrap(),
     ));
@@ -142,7 +148,8 @@ fn a_missing_hook_or_provider_is_refused() {
         assert!(port.login_candidates(provider).is_empty(), "{provider}");
         assert!(port.check_login(provider, &no_files()).is_err());
         assert!(port.login_command(provider, Path::new("/h")).is_none());
-        assert!(port.login_blocker(provider).is_none(), "{provider}");
+        let blocker = reason.clone().filter(|_| provider == "antigravity");
+        assert_eq!(port.login_blocker(provider), blocker, "{provider}");
     }
     assert!(installed.identify("opencode", &no_files(), None).is_err());
     assert!(installed.identify("nobody", &no_files(), None).is_err());
