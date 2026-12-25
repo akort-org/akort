@@ -1988,16 +1988,12 @@ impl ExternalMcpPool {
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object" }));
-            raw_defs.push(ToolDefinition {
-                name: raw_name.to_owned(),
-                description: description.clone(),
-                input_schema: input_schema.clone(),
-            });
+            let raw = ToolDefinition::new(raw_name.to_owned(), description, input_schema);
             defs.push(ToolDefinition {
                 name: namespaced,
-                description,
-                input_schema,
+                ..raw.clone()
             });
+            raw_defs.push(raw);
         }
         raw_defs.sort_by(|a, b| a.name.cmp(&b.name));
         defs.sort_by(|a, b| a.name.cmp(&b.name));

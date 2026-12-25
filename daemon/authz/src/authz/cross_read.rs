@@ -9,7 +9,7 @@ use prost::Message;
 use std::ops::Range;
 
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tonic::Status;
 
 use super::{
@@ -437,7 +437,7 @@ pub fn render_transcript_page(
         break;
     }
     let next_after_ordinal = page_next_after(&json_items, window.newest);
-    let mcp_payload = page_value(&window.thread_id, json_items, window.newest);
+    let mcp_payload = page_value(&window.thread_id, &json_items, window.newest);
     Ok(BoundedTranscriptPage {
         thread_id: window.thread_id.clone(),
         rows: typed_items,
@@ -459,17 +459,12 @@ fn page_next_after(items: &[Value], newest: Option<u64>) -> Option<u64> {
 /// All fields emitted here (`items`, `next_after_ordinal`, `thread_id`) and every field on each
 /// element of `items` count toward `max_tokens`. Outer MCP gateway fields (`next_step`, spill
 /// metadata, `CallToolResult` / JSON-RPC envelope) are added after sizing.
-fn page_value(thread_id: &str, items: Vec<Value>, newest: Option<u64>) -> Value {
-    let next = page_next_after(&items, newest);
-    json!({
-        "thread_id": thread_id,
-        "items": items,
-        "next_after_ordinal": next,
-    })
+fn page_value(thread_id: &str, items: &[Value], newest: Option<u64>) -> Value {
+    serde_json::to_value(PageView::new(thread_id, items, newest))
+        .expect("a page of JSON values serializes")
 }
 
-/// Borrowed mirror of [`page_value`] with identical alphabetical key order so budget checks avoid
-/// cloning `items` while matching the serialized MCP payload JSON byte-for-byte.
+/// The one page shape; its fields stay alphabetical so every `serde_json` map order yields the same bytes.
 #[derive(Serialize)]
 struct PageView<'a> {
     items: &'a [Value],
@@ -477,13 +472,19 @@ struct PageView<'a> {
     thread_id: &'a str,
 }
 
+impl<'a> PageView<'a> {
+    fn new(thread_id: &'a str, items: &'a [Value], newest: Option<u64>) -> Self {
+        Self {
+            items,
+            next_after_ordinal: page_next_after(items, newest),
+            thread_id,
+        }
+    }
+}
+
 fn page_tokens_for(thread_id: &str, items: &[Value], newest: Option<u64>) -> usize {
-    let view = PageView {
-        items,
-        next_after_ordinal: page_next_after(items, newest),
-        thread_id,
-    };
-    let serialized = serde_json::to_string(&view).unwrap_or_default();
+    let serialized = serde_json::to_string(&PageView::new(thread_id, items, newest))
+        .expect("a page of JSON values serializes");
     estimate_tokens(&serialized)
 }
 
@@ -1323,6 +1324,8 @@ pub mod test_support;
 #[cfg(test)]
 mod tests {
     use super::test_support::{import_author, imported_item};
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -1364,7 +1367,8 @@ mod tests {
         ];
         let budget = MIN_TRANSCRIPT_READ_TOKENS as usize;
         let thread_id = format!("thread-agent-{}", uuid::Uuid::now_v7());
-        let page = |item: &Value| page_value(&thread_id, vec![item.clone()], Some(u64::MAX));
+        let page =
+            |item: &Value| page_value(&thread_id, std::slice::from_ref(item), Some(u64::MAX));
         for body in bodies {
             let item = v1::TranscriptItem {
                 ordinal: u64::MAX - 1,
@@ -1532,14 +1536,21 @@ mod tests {
             json!({ "ordinal": 1, "kind": "text", "turn_id": "t1", "author_id": "a1", "text": "hello" }),
             json!({ "ordinal": 2, "kind": "tool", "turn_id": "t1", "tool_key": "bash", "text": "ok" }),
         ];
-        for newest in [None, Some(2), Some(5)] {
-            let expected = page_value("thread-1", items.clone(), newest).to_string();
-            let view = PageView {
-                items: &items,
-                next_after_ordinal: page_next_after(&items, newest),
-                thread_id: "thread-1",
-            };
-            assert_eq!(serde_json::to_string(&view).expect("serialize"), expected);
+        for (newest, next) in [(None, None), (Some(2), None), (Some(5), Some(2))] {
+            let page = page_value("thread-1", &items, newest);
+            assert_eq!(
+                page,
+                json!({ "thread_id": "thread-1", "next_after_ordinal": next, "items": items })
+            );
+            let expected = page.to_string();
+            assert_eq!(
+                expected,
+                format!(
+                    r#"{{"items":{},"next_after_ordinal":{},"thread_id":"thread-1"}}"#,
+                    Value::from(items.clone()),
+                    json!(next)
+                )
+            );
             assert_eq!(
                 page_tokens_for("thread-1", &items, newest),
                 estimate_tokens(&expected)
