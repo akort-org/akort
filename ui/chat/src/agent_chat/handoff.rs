@@ -114,7 +114,7 @@ fn handoff_account_label(snapshot: &StoreSnapshot, account_key: &str) -> Option<
     )
 }
 
-/// The route's model without the provider's name in front of it.
+/// The route's model without the provider's name in front of it, unless only "default" would be left.
 fn short_route_model_label(snapshot: &StoreSnapshot, route: &v1::RouteTarget) -> Option<String> {
     let label = route_model_label(snapshot, route)?;
     let provider = harness_display(snapshot, &route.harness_key);
@@ -122,8 +122,9 @@ fn short_route_model_label(snapshot: &StoreSnapshot, route: &v1::RouteTarget) ->
         .strip_prefix(provider.as_str())
         .filter(|_| !provider.is_empty())
         .and_then(|rest| rest.strip_prefix(" · ").or_else(|| rest.strip_prefix(' ')))
-        .unwrap_or(&label)
-        .trim();
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty() && !rest.eq_ignore_ascii_case("default"))
+        .unwrap_or(label.trim());
     Some(match short {
         "Qwen4-35B-A3B" => "Qwen4-35B".to_owned(),
         other => other.to_owned(),
@@ -407,5 +408,31 @@ mod tests {
                 ("Cache", "Warm cache preserved".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_short_label_keeps_the_provider_when_only_default_would_be_left() {
+        let mut snapshot = StoreSnapshot::default();
+        let harness = v1::Harness {
+            harness_key: "made-up".to_owned(),
+            label: "Made Up".to_owned(),
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut snapshot.harnesses).insert("made-up".to_owned(), harness);
+        for (model, short) in [
+            ("Made Up default", "Made Up default"),
+            ("Made Up", "Made Up"),
+            ("Made Up Large", "Large"),
+        ] {
+            let route = v1::RouteTarget {
+                harness_key: "made-up".to_owned(),
+                model_key: model.to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                short_route_model_label(&snapshot, &route).as_deref(),
+                Some(short)
+            );
+        }
     }
 }
