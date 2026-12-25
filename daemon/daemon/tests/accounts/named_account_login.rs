@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common;
+use crate::{browser_sign_in_providers, common};
 use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus,
 };
 use akort_daemon::{AkortDaemon, v1};
-use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path};
+use akort_proto::account_name::account_home_path;
 use common::{TestDir, assert_accepted, assert_rejected, clock, open_plain, owner, write_program};
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -49,11 +49,12 @@ impl Host {
             binary: cli,
             args: Vec::new(),
         };
-        let commands = CLI_LOGIN_PROVIDERS.map(|provider| (provider.to_owned(), command.clone()));
+        let commands = browser_sign_in_providers().into_iter();
+        let commands = commands.map(|provider| (provider.to_owned(), command.clone()));
         accounts::set_local_login_config(
             self.daemon.state_dir(),
             LocalLoginConfig {
-                commands: BTreeMap::from(commands),
+                commands: commands.collect(),
                 timeout,
             },
         );
@@ -498,14 +499,17 @@ async fn an_imported_account_keeps_its_custom_name() {
     assert_eq!(account.label, "Client work");
 }
 
-#[test]
-fn the_shared_provider_list_is_the_one_with_a_login_cli() {
-    let commands = LocalLoginConfig::cli_defaults().commands;
+#[tokio::test]
+async fn only_a_provider_with_a_browser_login_offers_a_sign_in() {
+    let host = Host::new("named-offered", "exit 0");
+    let offered = browser_sign_in_providers();
+    assert_eq!(offered, ["claude", "codex"]);
+    accounts::clear_local_login_config(host.daemon.state_dir());
     for provider in akort_proto::ACCOUNT_PROVIDERS {
-        assert_eq!(
-            commands.contains_key(provider),
-            CLI_LOGIN_PROVIDERS.contains(&provider),
-            "{provider}"
-        );
+        if !offered.contains(&provider) {
+            let refused = host.sign_in(provider, Some("Work")).await;
+            assert_rejected(&refused, v1::IssueCode::Unsupported);
+        }
     }
+    assert!(!host.state.join("accounts").exists());
 }

@@ -7,14 +7,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use akort_daemon::routing::local_import::MAX_CREDENTIAL_FILE_BYTES;
-#[cfg(unix)]
-use akort_daemon::routing::local_import::{
-    copy_detected_credentials_non_destructively, provider_credential_allowlist,
-};
+use akort_daemon::harness::providers::account_port;
 use akort_daemon::server::AkortService;
 use akort_daemon::v1::mission_service_server::MissionService;
 use akort_daemon::{AkortDaemon, v1};
+#[cfg(unix)]
+use akort_daemon_routing::routing::login_store::{stage_login, write_login};
 
 use crate::common::*;
 
@@ -144,13 +142,16 @@ async fn multi_subscription_derived_isolated_homes_and_invalid_component_guards(
 #[cfg(unix)]
 #[tokio::test]
 async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_never_overwrites() {
+    let port = account_port();
     for (prov, expected) in [
-        ("claude", Some(&[".credentials.json"][..])),
-        ("codex", Some(&["auth.json"][..])),
+        ("claude", Some(vec![".credentials.json"])),
+        ("codex", Some(vec!["auth.json"])),
         ("opencode", None),
         ("antigravity", None),
     ] {
-        assert_eq!(provider_credential_allowlist(prov), expected);
+        let layout = port.login_layout(prov);
+        let copied = layout.map(|layout| layout.files.iter().map(|file| file.name).collect());
+        assert_eq!(copied, expected, "{prov}");
     }
 
     let (dir, src) = (
@@ -233,16 +234,21 @@ async fn non_destructive_auth_only_import_skips_configs_preserves_source_and_nev
     let receipt = daemon.submit(&owner(), req).await.expect("rejected");
     assert_rejected(&receipt, v1::IssueCode::InvalidArgument);
     assert_eq!(fs::read(existing.join(".credentials.json")).unwrap(), orig);
-    assert!(copy_detected_credentials_non_destructively(&state, "codex", &d_x, &x_src).is_err());
+    let uid = fs::symlink_metadata(&state).unwrap().uid();
+    let x_src = fs::canonicalize(&x_src).unwrap();
+    let staged = stage_login(&*port, &state, "codex", &x_src, None, uid).unwrap();
+    let refused = write_login(&state, &d_x, uid, &staged).expect_err("a login is there");
+    assert!(refused.to_string().contains("already contains credentials"));
     assert_eq!(fs::read(d_x.join("auth.json")).unwrap(), x_auth);
 
     let fresh = state.join("accounts/codex/direct-fresh");
     mk_private_dir(&fresh);
-    assert_eq!(
-        copy_detected_credentials_non_destructively(&state, "codex", &fresh, &x_src).unwrap(),
-        1
-    );
-    assert!(!fresh.join("config.toml").exists());
+    let _written = write_login(&state, &fresh, uid, &staged).unwrap();
+    let copied: Vec<_> = fs::read_dir(&fresh)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(copied, ["auth.json"]);
     daemon.shutdown();
 }
 
@@ -266,16 +272,17 @@ async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_clos
     );
     fs::create_dir_all(&empty_dir).unwrap();
     fs::create_dir_all(&inside).unwrap();
-    seed_file(
-        &big,
-        ".credentials.json",
-        &vec![b'a'; MAX_CREDENTIAL_FILE_BYTES + 1],
-    );
+    let layout = account_port().login_layout("claude").unwrap();
+    let limit = layout.files[0].max_bytes;
+    assert_eq!(limit, 1024 * 1024);
+    seed_file(&big, ".credentials.json", &vec![b'a'; limit + 1]);
     let mut bad_paths = vec![
         ("claude", "inside-state", canon(&inside)),
         ("claude", "parent-of-state", canon(state.parent().unwrap())),
         ("claude", "oversized", canon(&big)),
         ("claude", "empty-dir", canon(&empty_dir)),
+        ("opencode", "imp", canon(&real)),
+        ("antigravity", "imp", canon(&real)),
     ];
     for (prov, tag, fname, body) in [
         ("claude", "empty-json", ".credentials.json", &b"{}"[..]),
@@ -313,8 +320,6 @@ async fn security_empty_unsupported_provider_and_outer_commit_rollback_fail_clos
             "claude",
             format!("{}/../real-claude", canon(&real)),
         ),
-        ("opencode-imp", "opencode", canon(&real)),
-        ("antigravity-imp", "antigravity", canon(&real)),
     ] {
         let id = format!("wire-{tag}");
         let err = daemon

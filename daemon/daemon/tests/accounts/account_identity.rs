@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 #[path = "account_identity/host.rs"]
-mod host;
+pub mod host;
 
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -34,7 +34,7 @@ fn logins_of_one_person() -> [(Login, Login); 3] {
     ]
 }
 
-fn assert_blocked_by(receipt: &akort_daemon::v1::Receipt, account_id: &str) {
+pub fn assert_blocked_by(receipt: &akort_daemon::v1::Receipt, account_id: &str) {
     assert_rejected(receipt, IssueCode::GateBlocked);
     assert_eq!(blocker_count(receipt), 1);
     let blocker = receipt.issue.as_ref().unwrap().blockers.as_ref().unwrap();

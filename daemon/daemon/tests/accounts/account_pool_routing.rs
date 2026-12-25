@@ -877,6 +877,7 @@ exit 0
         let daemon = AkortDaemon::open(
             DaemonConfig::new(&state)
                 .with_environment("env-local", "env-local")
+                .with_account_providers(akort_daemon::harness::providers::account_port())
                 .with_clock(super::clock()),
         )
         .expect("open daemon");
@@ -1042,6 +1043,7 @@ async fn p1_5_cliproxy_quota_telemetry_and_0ms_all_in_cooldown_failover() {
     let daemon = AkortDaemon::open(
         DaemonConfig::new(&state)
             .with_clock(clock.clone())
+            .with_account_providers(akort_daemon::harness::providers::account_port())
             .with_atlas_seed()
             .with_credentials(CredentialConfig {
                 vault: Some(provider_vault),
