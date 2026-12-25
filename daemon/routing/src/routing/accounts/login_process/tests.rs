@@ -257,6 +257,7 @@ fn an_unknown_provider_gets_no_login_environment() {
 mod browser {
     use std::os::unix::fs::PermissionsExt;
 
+    use super::super::super::browser_launcher;
     use super::*;
 
     const URL: &str = "https://login.test/authorize?a=1&b=2;c=$(id)&d='x y'&e=*";
@@ -326,6 +327,22 @@ exit 0"#;
             assert!(SECRET_VARS.iter().all(|key| !vars.contains_key(*key)));
             assert!(vars.values().all(|value| value != SECRET));
         }
+    }
+
+    #[test]
+    fn a_home_variable_that_is_no_shell_name_gets_no_launcher() {
+        let dir = Dir::new();
+        let mut parent = dir.daemon_env();
+        parent.insert("BROWSER".into(), "firefox".into());
+        let parent = |key: &str| parent.get(key).cloned();
+        for name in ["", "1HOME", "A B", "A;touch x", "A\nB", "HOMÉ"] {
+            let mut entries = catalog().entries().to_vec();
+            entries[0].home = HomeContract::Env(name);
+            let catalog = ProviderCatalog::new(entries).unwrap();
+            let browser = browser_launcher::browser(&parent, &catalog, &dir.state());
+            assert_eq!(browser, Some("firefox".into()), "{name:?}");
+        }
+        assert!(!dir.state().join("login-browser").exists());
     }
 
     #[test]

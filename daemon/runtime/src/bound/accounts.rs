@@ -14,7 +14,7 @@ use crate::routing::accounts::identity::{
     lock_provider,
 };
 use crate::routing::accounts::login_process::{
-    LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login, spawn_login,
+    LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with, spawn_login,
 };
 use crate::routing::accounts::login_receipt::{LoginEnd, LoginReceipt};
 use crate::routing::accounts::named_login::{NamedHome, NamedLogin, login_pending};
@@ -624,7 +624,7 @@ pub(crate) fn prepare_login(
         .map_or(&target.provider, |(row, _)| &row.provider)
         .clone();
     let dir_key = cache_dir_key(&target.state_dir);
-    if !offers_login(&dir_key, target.providers.catalog(), &provider) {
+    if !offers_login_with(config, target.providers.catalog(), &provider) {
         return Err(refused(NO_CLI_LOGIN));
     }
     let pool = AccountPool::open(

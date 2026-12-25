@@ -30,16 +30,28 @@ impl Host {
         let root = std::fs::canonicalize(&dir.0).unwrap();
         let (state, user) = (root.join("state"), root.join("user"));
         std::fs::create_dir_all(&user).unwrap();
-        let config = DaemonConfig::new(&state)
-            .with_environment(ids::ENV_LOCAL, "Local")
-            .with_account_providers(Arc::new(port))
-            .with_user_home(Some(user.clone()));
         Self {
-            daemon: AkortDaemon::open(config).expect("open daemon"),
+            daemon: Self::open(&state, &user, port),
             state,
             user,
             _dir: dir,
         }
+    }
+
+    fn open(state: &Path, user: &Path, port: FakeAccountPort) -> Arc<AkortDaemon> {
+        let config = DaemonConfig::new(state)
+            .with_environment(ids::ENV_LOCAL, "Local")
+            .with_account_providers(Arc::new(port))
+            .with_user_home(Some(user.to_path_buf()));
+        AkortDaemon::open(config).expect("open daemon")
+    }
+
+    fn receipt(&self) -> LoginReceipt {
+        let accepted = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Accepted as i32),
+            ..Default::default()
+        };
+        LoginReceipt::new(Arc::downgrade(&self.daemon), &Actor::owner(), &accepted)
     }
 
     fn home(&self, id: &str) -> PathBuf {
@@ -79,11 +91,7 @@ impl Host {
     }
 
     async fn sign_in(&self, name: &str) -> (LocalLoginOutcome, LoginEnd) {
-        let accepted = v1::Receipt {
-            phase: Some(v1::ReceiptPhase::Accepted as i32),
-            ..Default::default()
-        };
-        let receipt = LoginReceipt::new(Arc::downgrade(&self.daemon), &Actor::owner(), &accepted);
+        let receipt = self.receipt();
         let status = LocalLoginStatus {
             session_id: "s1".into(),
             source_id: String::new(),
@@ -167,14 +175,24 @@ fn reason<T>(prepared: Result<T, LocalLoginOutcome>) -> String {
 
 #[tokio::test]
 async fn boot_installs_the_ports_catalog() {
-    let host = Host::new(port());
-    let keys = host.daemon.read(|state| {
-        let entries = state.providers.entries().iter();
-        entries
-            .map(|entry| entry.meta.account_key)
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(keys, ["claude", "opencode", "local_v1"]);
+    let mut host = Host::new(port());
+    let keys = |daemon: &AkortDaemon| {
+        daemon.read(|state| {
+            let entries = state.providers.entries().iter();
+            entries
+                .map(|entry| entry.meta.account_key)
+                .collect::<Vec<_>>()
+        })
+    };
+    let installed = ["claude", "opencode", "local_v1"];
+    assert_eq!(keys(&host.daemon), installed);
+    host.daemon.shutdown();
+    host.daemon = Host::open(&host.state, &host.user, port());
+    assert_eq!(
+        keys(&host.daemon),
+        installed,
+        "also over an existing ledger"
+    );
     assert_eq!(host.daemon.user_home(), Some(host.user.as_path()));
 }
 
@@ -332,6 +350,55 @@ async fn a_signed_in_home_is_added_unless_its_files_name_two_accounts() {
     assert!(matches!(end, LoginEnd::Settled));
     let row = host.row("claude-work").await.unwrap();
     assert_eq!(row.provider_account_id, ACCOUNT);
+}
+
+/// Leaves `name=text` in the home of `id`, as an unfinished sign-in would.
+fn leave(host: &Host, id: &str, name: &str, text: &str) {
+    let pool = daemon_pool(&host.daemon, daemon_reader(&host.daemon), true).unwrap();
+    let kept = pool.create_local_home("claude", id).unwrap().0.join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::set_permissions(&kept, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(kept.join(name), text).unwrap();
+}
+
+#[tokio::test]
+async fn a_conflict_with_a_leftover_file_removes_the_folder_so_a_retry_works() {
+    let script =
+        format!("umask 077; mkdir -p \"$HOME/kept\"; echo key={ACCOUNT} > \"$HOME/kept/first\"");
+    let host = Host::new(FakeAccountPort::signing_in(&script));
+    leave(&host, "claude-work", "second", &format!("key={OTHER}"));
+    let (outcome, end) = host.sign_in("Work").await;
+    assert!(reason::<()>(Err(outcome)).contains("name two accounts"));
+    assert!(matches!(end, LoginEnd::Refused(_)));
+    assert!(!host.home("claude-work").exists());
+
+    let (outcome, _) = host.sign_in("Work").await;
+    assert_eq!(outcome, LocalLoginOutcome::Succeeded);
+    let row = host.row("claude-work").await.unwrap();
+    assert_eq!(row.provider_account_id, ACCOUNT);
+}
+
+#[tokio::test]
+async fn a_conflict_never_removes_the_home_of_an_account() {
+    for leftover in [false, true] {
+        let host = Host::new(port());
+        if leftover {
+            leave(&host, "claude-work", "first", "token");
+        }
+        let prepared = prepare_login(&host.target("claude", Some("Work")), "s1", None);
+        let named = prepared.ok().and_then(|login| login.named).unwrap();
+        // The running sign-in would refuse this add; here it slips in between.
+        let added = host.add(add_request("claude", "claude-work", None)).await;
+        assert_eq!(added.phase, Some(v1::ReceiptPhase::Completed as i32));
+        leave(&host, "claude-work", "first", &format!("key={ACCOUNT}"));
+        leave(&host, "claude-work", "second", &format!("key={OTHER}"));
+
+        let settled = named.settle(LocalLoginOutcome::Succeeded, host.receipt());
+        let (outcome, _) = tokio::time::timeout(LIMIT, settled).await.unwrap();
+        assert!(reason::<()>(Err(outcome)).contains("name two accounts"));
+        assert!(host.home("claude-work").join("kept/second").is_file());
+        assert!(host.row("claude-work").await.is_some());
+    }
 }
 
 #[tokio::test]

@@ -19,7 +19,7 @@ use super::{
     sync_routable_account_in_tx, write_label, writer_read,
 };
 use crate::bound::login_code;
-use crate::daemon::{Actor, AkortDaemon, Command as _};
+use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
 use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Tx, lookup_receipt};
@@ -54,6 +54,7 @@ pub(crate) fn admit_named_login(tx: &Tx, provider: &str, name: &str) -> Result<(
 const REPLACE_LIMIT: Duration = Duration::from_secs(15);
 
 /// Keeps other launches and adds of the same account out until the writer has decided on this one.
+#[derive(Default)]
 pub(crate) struct LoginAdmission {
     _account: Option<OwnedMutexGuard<()>>,
 }
@@ -66,8 +67,8 @@ pub(crate) async fn admit_login(
 ) -> LoginAdmission {
     let name = request.account_name.as_deref();
     let account = name.and_then(|name| named_account(&request.provider_key, name).ok());
-    let Some(account) = account.filter(|_| request.validate().is_ok()) else {
-        return LoginAdmission { _account: None };
+    let Some(account) = account else {
+        return LoginAdmission::default();
     };
     let guard = account_admission_locks().lock(&account.account_id).await;
     let meta = request.meta.as_ref();
@@ -255,6 +256,7 @@ impl NamedHome {
             Ok(active) => active,
             Err(error @ AccountError::LoginConflict { .. }) => {
                 tracing::warn!(account_id = %new.account_id, %error, "signed-in account refused");
+                self.forget_conflicting_home(&daemon).await;
                 return refused(error.to_string(), LoginEnd::Refused(rejection(error)));
             }
             Err(error) => {
@@ -285,6 +287,29 @@ impl NamedHome {
             Err(status) => {
                 tracing::warn!(account_id = %self.account.account_id, %status, "signed-in account not confirmed; its home is kept");
                 refused(NOT_ADDED, LoginEnd::failed())
+            }
+        }
+    }
+
+    /// Removes the home even when an earlier sign-in left it, or every retry would meet the same files; never one that an account uses.
+    async fn forget_conflicting_home(&mut self, daemon: &AkortDaemon) {
+        let account_id = self.account.account_id.clone();
+        let home = self.home.to_string_lossy().into_owned();
+        // The pending sign-in keeps its id from being added until the home is gone.
+        let used = move |sql: &Connection| {
+            sql.query_row(
+                "SELECT EXISTS (SELECT 1 FROM account_sources
+                 WHERE account_id = ?1 COLLATE NOCASE OR home_path = ?2)",
+                params![account_id, home],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(AccountError::from)
+        };
+        match writer_read(daemon, used).await {
+            Ok(used) => self.remove_on_drop = !used,
+            Err(error) => {
+                self.remove_on_drop = false;
+                tracing::warn!(home = %self.home.display(), %error, "not known whether an account uses this home; it is kept");
             }
         }
     }

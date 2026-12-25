@@ -125,7 +125,7 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
     }
     let home_is_valid = match home {
         HomeContract::None => true,
-        HomeContract::Env(name) => is_shell_name(name),
+        HomeContract::Env(_) => home.is_shell_safe(),
         HomeContract::Argument(flag) => is_long_flag(flag),
     };
     let notes_are_known = meta
@@ -164,13 +164,6 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         home,
         endpoint,
     })
-}
-
-/// The name is written into a shell script, so only `[A-Za-z_][A-Za-z0-9_]*` passes.
-fn is_shell_name(name: &str) -> bool {
-    !name.starts_with(|c: char| c.is_ascii_digit())
-        && !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// `--` and then letters, digits and dashes, not starting with a dash.

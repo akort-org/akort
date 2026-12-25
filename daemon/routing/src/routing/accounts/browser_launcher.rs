@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use akort_daemon_kernel::provider_catalog::{HomeContract, ProviderCatalog};
+use akort_daemon_kernel::provider_catalog::{CatalogEntry, HomeContract, ProviderCatalog};
 
 use super::login_process::ParentEnv;
 use crate::containment::{DirChainMode, open_private_dir_chain};
@@ -86,6 +86,13 @@ fn write_launcher(
     }
     if parent("HOME").is_none_or(|home| home.is_empty()) {
         return Err("the daemon has no HOME to restore".into());
+    }
+    let unsafe_home = |entry: &&CatalogEntry| !entry.home.is_shell_safe();
+    if let Some(entry) = catalog.entries().iter().find(unsafe_home) {
+        let provider = entry.meta.account_key;
+        return Err(format!(
+            "the home variable of {provider} is not a plain shell name"
+        ));
     }
     open_private_dir_chain(
         state_dir,

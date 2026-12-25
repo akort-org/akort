@@ -57,7 +57,17 @@ pub fn make_login_dirs(home: &Path) -> std::io::Result<()> {
 /// Whether `provider` has a sign-in on the daemon at `dir_key`; an override set there decides alone.
 #[doc(hidden)]
 pub fn offers_login(dir_key: &Path, catalog: &ProviderCatalog, provider: &str) -> bool {
-    match login_config(dir_key) {
+    offers_login_with(login_config(dir_key).as_ref(), catalog, provider)
+}
+
+/// [`offers_login`] for an override that was read already.
+#[doc(hidden)]
+pub fn offers_login_with(
+    config: Option<&LocalLoginConfig>,
+    catalog: &ProviderCatalog,
+    provider: &str,
+) -> bool {
+    match config {
         Some(config) => config.commands.contains_key(provider),
         None => catalog
             .by_account(provider)

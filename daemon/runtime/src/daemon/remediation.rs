@@ -1,8 +1,10 @@
 use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
 
+use super::{Actor, AkortDaemon, Command as _};
 use crate::error::{Rejection, invalid, issue, not_found};
 use crate::routing::accounts::login_process::offers_login;
+use crate::routing::accounts::{LoginAdmission, admit_login};
 use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -222,11 +224,8 @@ fn admit_unnamed_login(tx: &Tx, provider: &str) -> Result<(), Rejection> {
     Ok(())
 }
 
-pub(super) fn launch_local_account_login(
-    tx: &mut Tx,
-    request: &v1::LaunchLocalAccountLoginRequest,
-    _admission: crate::routing::accounts::LoginAdmission,
-) -> Decision {
+/// What a launch must look like, whatever the ledger holds.
+fn check_launch(request: &v1::LaunchLocalAccountLoginRequest) -> Result<(), Rejection> {
     let profile = request.login_profile.as_deref().unwrap_or_default();
     let callback = request.callback_uri.as_deref().unwrap_or_default();
     require(
@@ -240,7 +239,27 @@ pub(super) fn launch_local_account_login(
         request.provider_key.is_empty()
             || akort_proto::ACCOUNT_PROVIDERS.contains(&request.provider_key.as_str()),
     )?;
-    require(callback.is_empty() || is_valid_callback_uri(callback))?;
+    require(callback.is_empty() || is_valid_callback_uri(callback))
+}
+
+/// A launch that will be refused for its own fields must not end a sign-in that still waits.
+pub(super) async fn admit_local_account_login(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::LaunchLocalAccountLoginRequest,
+) -> LoginAdmission {
+    match request.validate().is_ok() && check_launch(request).is_ok() {
+        true => admit_login(daemon, actor, request).await,
+        false => LoginAdmission::default(),
+    }
+}
+
+pub(super) fn launch_local_account_login(
+    tx: &mut Tx,
+    request: &v1::LaunchLocalAccountLoginRequest,
+    _admission: LoginAdmission,
+) -> Decision {
+    check_launch(request)?;
     let mut provider = request.provider_key.clone();
     if !request.source_id.is_empty() {
         let (source_provider, source_kind): (String, String) = tx

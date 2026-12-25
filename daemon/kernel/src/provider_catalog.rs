@@ -41,6 +41,18 @@ pub enum HomeContract {
     Argument(&'static str),
 }
 
+impl HomeContract {
+    /// Whether an `Env` name can go into a shell script as it is: only `[A-Za-z_][A-Za-z0-9_]*` can.
+    pub fn is_shell_safe(&self) -> bool {
+        let Self::Env(name) = self else {
+            return true;
+        };
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderMeta {
     /// `Harness.adapter_key`, e.g. "local-v1".

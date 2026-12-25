@@ -10,7 +10,7 @@ use akort_daemon::{Actor, v1};
 use super::host::{ALREADY_ENDED, CODE, Host, LIMIT, Launched, SIGNS_IN};
 use super::{ME, early, refused};
 use crate::account_identity::assert_blocked_by;
-use crate::common::{owner, phase};
+use crate::common::{assert_rejected, local, meta, owner, phase};
 
 const REPLACED: &str = "A newer sign-in with this name took its place.";
 
@@ -120,6 +120,15 @@ async fn a_sign_in_that_has_its_code_or_is_of_someone_else_keeps_its_name() {
         let now = host.ask(login.id(), None).await.unwrap();
         assert_eq!(now.state(), S::AwaitingCode);
     }
+    let invalid = v1::LaunchLocalAccountLoginRequest {
+        meta: meta(local(), 0),
+        callback_uri: Some("not a uri".into()),
+        ..login.request.clone()
+    };
+    let refused = host.daemon.submit(&owner(), invalid).await.unwrap();
+    assert_rejected(&refused, v1::IssueCode::InvalidArgument);
+    let now = host.ask(login.id(), None).await.unwrap();
+    assert_eq!(now.state(), S::AwaitingCode, "a bad launch ends nothing");
     host.paste(login.id(), CODE).await;
     let refused = host.start_as(&owner(), "Work").await;
     assert_blocked_by(&refused, "antigravity-work");
