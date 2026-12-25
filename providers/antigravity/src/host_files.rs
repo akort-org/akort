@@ -52,10 +52,15 @@ impl HostRoot {
 
     /// Makes the folder of a new host, unless something on the way leads elsewhere.
     pub(crate) fn create(&self, folder: &HostFolder) -> Result<(), PoolError> {
-        std::fs::create_dir_all(&folder.path).map_err(|error| {
-            let shown = folder.path.display();
-            PoolError::Launch(format!("acp: create host dir {shown}: {error}"))
-        })?;
+        let make = |dir: &Path| {
+            std::fs::create_dir_all(dir).map_err(|error| {
+                PoolError::Launch(format!("acp: create host dir {}: {error}", dir.display()))
+            })
+        };
+        make(&self.state_dir)?;
+        // What exists is checked first, so nothing is ever made behind a link.
+        self.walk(folder)?;
+        make(&folder.path)?;
         self.check(folder)
     }
 
@@ -72,30 +77,33 @@ impl HostRoot {
             .then(|| self.folder(slot, instance))
     }
 
-    /// Refuses a host folder that is reached through a link or belongs to another user.
+    /// Refuses a host folder that is missing, reached through a link or owned by another user.
     pub(crate) fn check(&self, folder: &HostFolder) -> Result<(), PoolError> {
-        let refused = |problem: String| {
-            PoolError::Launch(format!(
-                "acp: host folder {}: {problem}",
-                folder.path.display()
-            ))
-        };
+        match self.walk(folder)? {
+            true => Ok(()),
+            false => Err(refused(folder, "does not exist")),
+        }
+    }
+
+    /// Whether the whole way exists; every part that does must be the user's own folder and no link.
+    fn walk(&self, folder: &HostFolder) -> Result<bool, PoolError> {
         let below = folder
             .path
             .strip_prefix(&self.state_dir)
-            .map_err(|error| refused(error.to_string()))?;
+            .map_err(|error| refused(folder, error))?;
         let below: Vec<_> = below.components().collect();
-        match open_dir_below(
-            &self.state_dir,
-            &below,
-            current_uid(),
-            FolderRule::OwnedByUser,
-        ) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(refused("does not exist".into())),
-            Err(error) => Err(refused(error.to_string())),
-        }
+        let rule = FolderRule::OwnedByUser;
+        open_dir_below(&self.state_dir, &below, current_uid(), rule)
+            .map(|found| found.is_some())
+            .map_err(|error| refused(folder, error))
     }
+}
+
+fn refused(folder: &HostFolder, problem: impl std::fmt::Display) -> PoolError {
+    PoolError::Launch(format!(
+        "acp: host folder {}: {problem}",
+        folder.path.display()
+    ))
 }
 
 pub(crate) fn uri_of(dir: &Path) -> String {

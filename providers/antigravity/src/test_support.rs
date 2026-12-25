@@ -19,8 +19,8 @@ use akort_providers::pool::{
 };
 
 use crate::{
-    AcpConfig, AcpRuntime, BinaryLookup, HOST_FILE, HostRecord, KeyringIsolation, ManagedLaunch,
-    host_files,
+    AcpConfig, AcpRuntime, BinaryLookup, Desktop, HOST_FILE, HostRecord, KeyringIsolation,
+    ManagedLaunch, host_files,
 };
 
 pub(crate) const ACCOUNT: &str = "acct-1";
@@ -78,9 +78,17 @@ impl World {
         self.root.join("home")
     }
 
-    /// Stands in for `/run/user/<uid>`.
+    /// Stands in for `/run/user`.
     pub(crate) fn run_user(&self) -> PathBuf {
         self.root.join("run")
+    }
+
+    /// Nothing of the real desktop session.
+    pub(crate) fn desktop(&self) -> Desktop {
+        Desktop {
+            run_user: self.run_user(),
+            ..Desktop::default()
+        }
     }
 
     pub(crate) fn state_dir(&self) -> PathBuf {
@@ -137,7 +145,7 @@ impl World {
             home_flag: "--gemini-dir",
             app_data: "antigravity-acp",
             keyring: KeyringIsolation::Bwrap(DEFAULT_BWRAP_BINARY.into()),
-            run_user: self.run_user(),
+            desktop: self.desktop(),
         }
     }
 

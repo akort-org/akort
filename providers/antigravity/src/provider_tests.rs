@@ -172,7 +172,7 @@ async fn an_isolated_provider_launches_on_the_account_home() {
     let world = World::new();
     let home = world.register(ACCOUNT).await;
     let mut provider = AntigravityProvider::detected(&settings(&world));
-    provider.launch.run_user = world.run_user();
+    provider.launch.desktop = world.desktop();
     let runtime = provider.runtime(&wiring());
     let prepared = runtime.prepare(&key("a"), &world.spec()).await.unwrap();
     let binding = SessionBinding::fresh(prepared);
@@ -229,8 +229,7 @@ async fn a_held_provider_adopts_no_host_but_lets_the_owner_free_it() {
 fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
     let world = World::new();
     let mut provider = AntigravityProvider::new(&settings(&world), isolated());
-    provider.launch.run_user = world.run_user();
-    std::fs::write(world.run_user().join("bus"), "").unwrap();
+    provider.launch.desktop = world.desktop();
     let home = world.root.join("new-account");
     let login = provider.browser_login().unwrap();
     assert!(login.available().is_ok());
@@ -244,9 +243,13 @@ fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
     let (isolation, agent) = command
         .args
         .split_at(command.args.iter().position(|arg| arg == "--").unwrap());
-    let bus = world.run_user().join("bus").display().to_string();
-    assert!(isolation.ends_with(&["--unsetenv".into(), "GNOME_KEYRING_CONTROL".into()]));
-    assert!(isolation.windows(2).any(|pair| pair == ["/dev/null", &bus]));
+    let run_user = world.run_user().display().to_string();
+    assert!(
+        isolation
+            .windows(2)
+            .any(|pair| pair == ["--tmpfs", &run_user])
+    );
+    assert!(isolation.contains(&"DBUS_SESSION_BUS_ADDRESS".to_owned()));
     assert_eq!(
         agent[1..],
         [
@@ -266,6 +269,8 @@ fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
     provider.launch.keyring = held();
     assert!(provider.browser_login().is_none());
     let refused = provider.available().unwrap_err().to_string();
+    assert!(refused.ends_with("bubblewrap is missing"), "{refused}");
+    let refused = provider.command(&home).unwrap_err().to_string();
     assert!(refused.ends_with("bubblewrap is missing"), "{refused}");
 }
 
