@@ -4,22 +4,25 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use akort_proto::account_name::{NamedAccount, named_account};
 use rusqlite::{Connection, params};
+use tokio::sync::OwnedMutexGuard;
 
 use super::identity::{self, LoginIdentity};
 use super::login_process::offers_login;
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::{
     AccountError, AccountPool, AccountSource, Binding, LocalLoginOutcome, NewAccount, ProxyReads,
-    atomic, get, load, local_logins, open_login_database, rejection, sync_routable_account_in_tx,
-    write_label, writer_read,
+    account_admission_locks, atomic, get, load, local_logins, open_login_database, rejection,
+    sync_routable_account_in_tx, write_label, writer_read,
 };
-use crate::daemon::AkortDaemon;
+use crate::bound::login_code;
+use crate::daemon::{Actor, AkortDaemon, Command as _};
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
 use crate::routing::cliproxy::cache_dir_key;
-use crate::storage::Tx;
+use crate::storage::{Tx, lookup_receipt};
 use crate::v1;
 
 fn source_ref(account_id: &str) -> v1::Ref {
@@ -45,6 +48,60 @@ pub(crate) fn admit_named_login(tx: &Tx, provider: &str, name: &str) -> Result<(
         return Err(sign_in_running(&account.account_id));
     }
     Ok(())
+}
+
+/// How long a new sign-in waits for the one it replaces; the writer refuses it if that one still runs.
+const REPLACE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Keeps other launches and adds of the same account out until the writer has decided on this one.
+pub(crate) struct LoginAdmission {
+    _account: Option<OwnedMutexGuard<()>>,
+}
+
+/// Ends the pasted-code sign-in that `actor` left waiting under the same name, so this one can take its place.
+pub(crate) async fn admit_login(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::LaunchLocalAccountLoginRequest,
+) -> LoginAdmission {
+    let name = request.account_name.as_deref();
+    let account = name.and_then(|name| named_account(&request.provider_key, name).ok());
+    let Some(account) = account.filter(|_| request.validate().is_ok()) else {
+        return LoginAdmission { _account: None };
+    };
+    let guard = account_admission_locks().lock(&account.account_id).await;
+    let meta = request.meta.as_ref();
+    let request_id = meta.map_or_else(String::new, |meta| meta.client_request_id.clone());
+    let (actor, env) = (actor.clone(), daemon.environment_id().to_owned());
+    let dir_key = cache_dir_key(daemon.state_dir());
+    let replace = move |sql: &Connection| {
+        let (principal, device) = (&actor.principal, &actor.device);
+        // A replay starts nothing, so it must not end anything either.
+        let replay = lookup_receipt(sql, principal, device, &env, &request_id)?.is_some();
+        Ok(match replay {
+            true => None,
+            false => login_code::replace(&dir_key, &actor, &account.account_id),
+        })
+    };
+    // On the writer thread, so that a launch decided before this one has its session open already.
+    match writer_read(daemon, replace).await {
+        Ok(Some(outgoing)) => {
+            let ended = tokio::time::timeout(REPLACE_LIMIT, outgoing.ended()).await;
+            if ended.is_err() {
+                tracing::warn!(
+                    code = "login_replace_timeout",
+                    "the replaced sign-in did not end in time"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(code = "login_replace_failed", %error, "no earlier sign-in was replaced");
+        }
+    }
+    LoginAdmission {
+        _account: Some(guard),
+    }
 }
 
 pub(crate) fn sign_in_running(account_id: &str) -> Rejection {

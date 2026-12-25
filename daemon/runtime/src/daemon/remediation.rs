@@ -225,6 +225,7 @@ fn admit_unnamed_login(tx: &Tx, provider: &str) -> Result<(), Rejection> {
 pub(super) fn launch_local_account_login(
     tx: &mut Tx,
     request: &v1::LaunchLocalAccountLoginRequest,
+    _admission: crate::routing::accounts::LoginAdmission,
 ) -> Decision {
     let profile = request.login_profile.as_deref().unwrap_or_default();
     let callback = request.callback_uri.as_deref().unwrap_or_default();

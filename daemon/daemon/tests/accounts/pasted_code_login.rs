@@ -3,6 +3,7 @@
 
 mod held;
 mod host;
+mod replace;
 mod silence;
 
 use std::path::PathBuf;

@@ -466,7 +466,13 @@ pub(crate) fn local_login_settled(
         };
         let session_id = status.session_id.clone();
         if claim_login(dir_key.clone(), status.clone()) {
-            let code = LoginCode::open(&dir_key, &actor, &receipt.client_request_id, &session_id);
+            let code = LoginCode::open(
+                &dir_key,
+                &actor,
+                &receipt.client_request_id,
+                &session_id,
+                target.named.as_ref().map(NamedLogin::account_id),
+            );
             if !target.provider.is_empty() {
                 code.link_hosts(target.providers.login_style(&target.provider));
             }
@@ -564,7 +570,11 @@ async fn finish_local_login(
         talk,
     )
     .await;
-    code.finish();
+    if let Err(reason) = code.finish() {
+        outcome = LocalLoginOutcome::Refused {
+            reason: reason.into(),
+        };
+    }
     if hosts.is_some() && outcome == LocalLoginOutcome::Succeeded {
         let (provider, home) = (status.provider.clone(), status.isolated_home.clone());
         let uid = prepared.owner_uid;

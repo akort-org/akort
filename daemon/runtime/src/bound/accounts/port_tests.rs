@@ -93,7 +93,7 @@ impl Host {
         };
         let target = self.target("claude", Some(name));
         let request_id = akort_proto::new_request_id();
-        let code = LoginCode::open(&self.state, &Actor::owner(), &request_id, "s1");
+        let code = LoginCode::open(&self.state, &Actor::owner(), &request_id, "s1", None);
         let code = Arc::new(code);
         let login = finish_local_login(self.state.clone(), target, status, Some(receipt), code);
         tokio::time::timeout(LIMIT, login).await.expect("bounded")

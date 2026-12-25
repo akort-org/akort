@@ -14,6 +14,7 @@ const HOSTS: &[&str] = &["accounts.test"];
 const PASTES: Option<LoginStyle> = Some(LoginStyle::PasteCode { url_hosts: HOSTS });
 const LINK: &str = "https://accounts.test/auth?state=x";
 const CODE: &str = "4/a code";
+const ACCOUNT: &str = "claude-work";
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// A sign-in of the owner under a state dir that no other test uses.
@@ -46,7 +47,13 @@ impl SignIn {
 
     fn open(&self) -> LoginCode {
         assert!(self.claim(&self.session));
-        LoginCode::open(&self.dir, &Actor::owner(), &self.request, &self.session)
+        LoginCode::open(
+            &self.dir,
+            &Actor::owner(),
+            &self.request,
+            &self.session,
+            Some(ACCOUNT),
+        )
     }
 
     fn ask(&self, code: Option<&str>) -> Result<v1::ContinueAccountLoginResponse, Status> {
@@ -151,9 +158,10 @@ async fn one_code_goes_from_the_starter_to_the_cli() {
         .await
         .unwrap();
     drop(stdout);
-    assert_eq!(within(talk).await.unwrap(), Ok(()));
+    talk.abort();
+    assert!(within(talk).await.unwrap_err().is_cancelled());
 
-    code.finish();
+    code.finish().unwrap();
     assert_eq!(sign_in.state(), (S::Finishing, String::new()));
     drop(code);
     assert_eq!(sign_in.state(), (S::Ended, String::new()));
@@ -170,7 +178,7 @@ async fn the_end_takes_the_link_and_the_place_of_the_code_away() {
         .await
         .unwrap();
     within(sign_in.reaches(v1::AccountLoginState::AwaitingCode)).await;
-    code.finish();
+    code.finish().unwrap();
     let (state, link) = sign_in.state();
     assert_eq!(state, v1::AccountLoginState::Finishing);
     assert_eq!(link, "");
@@ -178,8 +186,7 @@ async fn the_end_takes_the_link_and_the_place_of_the_code_away() {
     let mut got = Vec::new();
     within(stdin.read_to_end(&mut got)).await.unwrap();
     assert!(got.is_empty());
-    drop(stdout);
-    within(talk).await.unwrap().unwrap();
+    talk.abort();
 }
 
 #[tokio::test]
@@ -193,8 +200,10 @@ async fn too_much_output_without_a_link_fails_and_a_closed_one_waits_for_the_exi
 
     let (mut stdin, stdout, talk) = talking(&code);
     drop(stdout);
-    assert_eq!(within(talk).await.unwrap(), Ok(()));
     assert_eq!(within(stdin.read(&mut [0; 8])).await.unwrap(), 0);
+    assert!(!talk.is_finished());
+    assert!(replace(&sign_in.dir, &Actor::owner(), ACCOUNT).is_some());
+    assert_eq!(within(talk).await.unwrap(), Err(REPLACED));
 }
 
 #[test]
@@ -224,7 +233,7 @@ fn a_stranger_a_wrong_id_and_a_browser_sign_in_get_one_answer() {
     assert_eq!(code.link_hosts(Some(LoginStyle::OpensBrowser)), None);
     assert_eq!(sign_in.refusal(None), gone());
     assert_eq!(sign_in.refusal(Some(CODE)), gone());
-    code.finish();
+    code.finish().unwrap();
     drop(code);
     assert_eq!(sign_in.refusal(None), gone(), "also after its end");
 }
@@ -275,4 +284,72 @@ fn a_saved_login_must_be_one_its_provider_can_use() {
     std::fs::remove_file(folder.join("first")).unwrap();
     std::fs::write(folder.join("first"), "key=x").unwrap();
     assert_eq!(check(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_replaced_sign_in_takes_no_code_and_ends_before_the_next_one() {
+    let sign_in = SignIn::new();
+    let owner = Actor::owner();
+    let code = Arc::new(sign_in.open());
+    let (mut stdin, mut stdout, talk) = talking(&code);
+    let text = format!("{LINK}\n");
+    stdout.write_all(text.as_bytes()).await.unwrap();
+    within(sign_in.reaches(v1::AccountLoginState::AwaitingCode)).await;
+
+    for other in [
+        Actor::owner_with("owner", "another-device"),
+        Actor::owner_with("another-owner", "desktop-local"),
+    ] {
+        assert!(replace(&sign_in.dir, &other, ACCOUNT).is_none());
+    }
+    assert!(replace(&sign_in.dir, &owner, "claude-private").is_none());
+    let outgoing = replace(&sign_in.dir, &owner, ACCOUNT).expect("it still waits");
+    assert_eq!(sign_in.refusal(Some(CODE)), refused(ALREADY_ENDED));
+    let (state, link) = sign_in.state();
+    assert_eq!(
+        (state, link.as_str()),
+        (v1::AccountLoginState::Finishing, "")
+    );
+    assert_eq!(within(talk).await.unwrap(), Err(REPLACED));
+    let mut got = Vec::new();
+    within(stdin.read_to_end(&mut got)).await.unwrap();
+    assert!(got.is_empty());
+    assert_eq!(
+        code.finish(),
+        Err(REPLACED),
+        "even when the CLI just succeeded"
+    );
+
+    let ended = outgoing.ended();
+    tokio::pin!(ended);
+    let early = tokio::time::timeout(Duration::from_millis(20), ended.as_mut()).await;
+    assert!(early.is_err(), "not before the old one is settled");
+    drop(code);
+    within(ended).await;
+    assert_eq!(sign_in.state().0, v1::AccountLoginState::Ended);
+    assert!(replace(&sign_in.dir, &owner, ACCOUNT).is_none());
+}
+
+#[tokio::test]
+async fn a_sign_in_with_its_code_or_without_a_need_for_one_is_not_replaced() {
+    let owner = Actor::owner();
+    let sign_in = SignIn::new();
+    let code = Arc::new(sign_in.open());
+    let (_stdin, mut stdout, talk) = talking(&code);
+    let text = format!("{LINK}\n");
+    stdout.write_all(text.as_bytes()).await.unwrap();
+    within(sign_in.reaches(v1::AccountLoginState::AwaitingCode)).await;
+    sign_in.ask(Some(CODE)).unwrap();
+    assert!(replace(&sign_in.dir, &owner, ACCOUNT).is_none());
+    talk.abort();
+
+    let exited = SignIn::new();
+    let code = exited.open();
+    code.finish().unwrap();
+    assert!(replace(&exited.dir, &owner, ACCOUNT).is_none());
+
+    let browser = SignIn::new();
+    let code = browser.open();
+    code.link_hosts(Some(LoginStyle::OpensBrowser));
+    assert!(replace(&browser.dir, &owner, ACCOUNT).is_none());
 }

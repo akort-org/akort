@@ -12,7 +12,7 @@ use akort_daemon_routing::routing::provider_port::AccountProviders;
 use akort_proto::v1;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tonic::Status;
 use zeroize::Zeroizing;
 
@@ -33,6 +33,8 @@ pub(crate) const ALREADY_ENDED: &str = "This sign-in has already ended. Start ag
 
 pub(crate) const NO_LINK: &str = "The sign-in printed too much text without a sign-in link.";
 pub(crate) const NOTHING_SAVED: &str = "The sign-in finished but saved no login for this account.";
+
+pub(crate) const REPLACED: &str = "A newer sign-in with this name took its place.";
 
 const READ_BYTES: usize = 8 * 1024;
 
@@ -63,44 +65,64 @@ enum State {
         code: oneshot::Sender<Zeroizing<Vec<u8>>>,
     },
     Finishing,
+    /// A newer sign-in of its starter waits until this one has ended.
+    Replaced,
     Ended,
     /// Its CLI hears back from the browser by itself.
     TakesNoCode,
 }
 
-struct Entry {
-    session_id: String,
-    state: Arc<Mutex<State>>,
+struct Session {
+    id: String,
+    /// The account a named sign-in will add.
+    account_id: Option<String>,
+    state: Mutex<State>,
+    changed: Notify,
 }
 
-static ENTRIES: LazyLock<Mutex<HashMap<Starter, Entry>>> = LazyLock::new(Default::default);
+impl Session {
+    async fn reaches(&self, wanted: impl Fn(&State) -> bool) {
+        loop {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if wanted(&self.state.lock()) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+static ENTRIES: LazyLock<Mutex<HashMap<Starter, Arc<Session>>>> = LazyLock::new(Default::default);
 
 /// The running side of a sign-in; dropping it wipes the link and leaves only the fact that it ended.
-pub(crate) struct LoginCode {
-    session_id: String,
-    state: Arc<Mutex<State>>,
-}
+pub(crate) struct LoginCode(Arc<Session>);
 
 impl LoginCode {
     /// For a session that was just claimed. An ended one is forgotten once `LocalLogins` no longer keeps its session.
-    pub(crate) fn open(dir_key: &Path, actor: &Actor, request_id: &str, session_id: &str) -> Self {
-        let state = Arc::new(Mutex::new(State::Starting));
-        let entry = Entry {
-            session_id: session_id.to_owned(),
-            state: Arc::clone(&state),
-        };
+    pub(crate) fn open(
+        dir_key: &Path,
+        actor: &Actor,
+        request_id: &str,
+        session_id: &str,
+        account_id: Option<&str>,
+    ) -> Self {
+        let session = Arc::new(Session {
+            id: session_id.to_owned(),
+            account_id: account_id.map(str::to_owned),
+            state: Mutex::new(State::Starting),
+            changed: Notify::new(),
+        });
         let mut entries = ENTRIES.lock();
         let logins = local_logins().0.lock();
-        entries.retain(|starter, entry| {
-            let over = matches!(*entry.state.lock(), State::Ended | State::TakesNoCode);
-            let session = (starter.dir_key.clone(), entry.session_id.clone());
-            !over || logins.statuses.contains_key(&session)
+        entries.retain(|starter, session| {
+            let over = matches!(*session.state.lock(), State::Ended | State::TakesNoCode);
+            let key = (starter.dir_key.clone(), session.id.clone());
+            !over || logins.statuses.contains_key(&key)
         });
-        entries.insert(Starter::new(dir_key, actor, request_id), entry);
-        Self {
-            session_id: session_id.to_owned(),
-            state,
-        }
+        let starter = Starter::new(dir_key, actor, request_id);
+        entries.insert(starter, Arc::clone(&session));
+        Self(session)
     }
 
     /// The hosts the link may be on; `None` for a sign-in that takes no code, which then answers like an unknown one.
@@ -108,20 +130,39 @@ impl LoginCode {
         match style {
             Some(LoginStyle::PasteCode { url_hosts }) => Some(url_hosts),
             Some(LoginStyle::OpensBrowser) | None => {
-                *self.state.lock() = State::TakesNoCode;
+                *self.0.state.lock() = State::TakesNoCode;
                 None
             }
         }
     }
 
-    /// Offers the link the CLI prints on `from`, hands it the one code on `to` and closes that; nothing else it prints is kept.
+    /// [`Self::converse`] until the CLI exits; an error as soon as a newer sign-in replaces this one.
     pub(crate) async fn talk(
+        &self,
+        hosts: &'static [&'static str],
+        to: impl AsyncWrite + Unpin,
+        from: impl AsyncRead + Unpin,
+    ) -> Result<(), &'static str> {
+        let replaced = self.0.reaches(|state| matches!(state, State::Replaced));
+        let talk = async {
+            self.converse(hosts, to, from).await?;
+            std::future::pending().await
+        };
+        tokio::select! {
+            biased;
+            () = replaced => Err(REPLACED),
+            failed = talk => failed,
+        }
+    }
+
+    /// Offers the link the CLI prints on `from`, hands it the one code on `to` and closes that; nothing else it prints is kept.
+    async fn converse(
         &self,
         hosts: &'static [&'static str],
         mut to: impl AsyncWrite + Unpin,
         mut from: impl AsyncRead + Unpin,
     ) -> Result<(), &'static str> {
-        let session_id = &self.session_id;
+        let session_id = &self.0.id;
         let mut chunk = Zeroizing::new(vec![0; READ_BYTES]);
         let mut search = LinkSearch::new(hosts);
         let link = loop {
@@ -141,7 +182,13 @@ impl LoginCode {
         };
         drop(search);
         let (code, pasted) = oneshot::channel();
-        *self.state.lock() = State::AwaitingCode { link, code };
+        {
+            let mut state = self.0.state.lock();
+            if !matches!(*state, State::Starting) {
+                return Ok(());
+            }
+            *state = State::AwaitingCode { link, code };
+        }
         tracing::info!(%session_id, "the sign-in waits for a pasted code");
         let answer = async move {
             if let Ok(line) = pasted.await
@@ -155,22 +202,62 @@ impl LoginCode {
         Ok(())
     }
 
-    /// The CLI is gone, so its link and an unsent code are of no more use.
-    pub(crate) fn finish(&self) {
-        let mut state = self.state.lock();
-        if !matches!(*state, State::TakesNoCode) {
-            *state = State::Finishing;
+    /// The CLI is gone, so its link is of no more use. From here on nothing replaces the sign-in; an error when something did.
+    pub(crate) fn finish(&self) -> Result<(), &'static str> {
+        let mut state = self.0.state.lock();
+        match *state {
+            State::TakesNoCode => {}
+            State::Replaced => return Err(REPLACED),
+            _ => *state = State::Finishing,
         }
+        Ok(())
     }
 }
 
 impl Drop for LoginCode {
     fn drop(&mut self) {
-        let mut state = self.state.lock();
+        let mut state = self.0.state.lock();
         if !matches!(*state, State::TakesNoCode) {
             *state = State::Ended;
         }
+        drop(state);
+        self.0.changed.notify_waiters();
     }
+}
+
+/// A sign-in that gave way to a newer one and is on its way out.
+pub(crate) struct Outgoing(Arc<Session>);
+
+impl Outgoing {
+    /// Its process is stopped, its home removed and its receipt settled.
+    pub(crate) async fn ended(&self) {
+        let ended = |state: &State| matches!(state, State::Ended);
+        self.0.reaches(ended).await;
+    }
+}
+
+/// Stops the sign-in that `actor` started for `account_id`, unless it has its code already. A code that comes later is refused.
+pub(crate) fn replace(dir_key: &Path, actor: &Actor, account_id: &str) -> Option<Outgoing> {
+    let entries = ENTRIES.lock();
+    let session = entries.iter().find_map(|(starter, session)| {
+        let same = starter.dir_key == dir_key
+            && starter.principal == actor.principal
+            && starter.device == actor.device
+            && session.account_id.as_deref() == Some(account_id);
+        if !same {
+            return None;
+        }
+        let mut state = session.state.lock();
+        match *state {
+            State::Starting | State::AwaitingCode { .. } => *state = State::Replaced,
+            State::Replaced => {}
+            State::Finishing | State::Ended | State::TakesNoCode => return None,
+        }
+        Some(Arc::clone(session))
+    })?;
+    tracing::info!(session_id = %session.id, "a sign-in gives way to a newer one with its name");
+    session.changed.notify_waiters();
+    Some(Outgoing(session))
 }
 
 async fn read(from: &mut (impl AsyncRead + Unpin), chunk: &mut [u8]) -> usize {
@@ -190,19 +277,19 @@ pub(crate) fn answer(
     use v1::AccountLoginState as Wire;
 
     let starter = Starter::new(dir_key, actor, request_id);
-    let entry = ENTRIES.lock().get(&starter).map(|e| Arc::clone(&e.state));
-    let entry = entry.ok_or_else(|| Status::not_found(NOT_YOURS))?;
-    let mut state = entry.lock();
+    let session = ENTRIES.lock().get(&starter).cloned();
+    let session = session.ok_or_else(|| Status::not_found(NOT_YOURS))?;
+    let mut state = session.state.lock();
     let refused = Status::failed_precondition;
     let (now, link) = match (&*state, code) {
         (State::TakesNoCode, _) => return Err(Status::not_found(NOT_YOURS)),
         (State::Starting, None) => (Wire::Starting, String::new()),
         (State::AwaitingCode { link, .. }, None) => (Wire::AwaitingCode, link.to_string()),
-        (State::Finishing, None) => (Wire::Finishing, String::new()),
+        (State::Finishing | State::Replaced, None) => (Wire::Finishing, String::new()),
         (State::Ended, None) => (Wire::Ended, String::new()),
         (State::Starting, Some(_)) => return Err(refused(TOO_EARLY)),
         (State::Finishing, Some(_)) => return Err(refused(CODE_USED)),
-        (State::Ended, Some(_)) => return Err(refused(ALREADY_ENDED)),
+        (State::Replaced | State::Ended, Some(_)) => return Err(refused(ALREADY_ENDED)),
         (State::AwaitingCode { .. }, Some(text)) => {
             if let State::AwaitingCode { code, .. } =
                 std::mem::replace(&mut *state, State::Finishing)

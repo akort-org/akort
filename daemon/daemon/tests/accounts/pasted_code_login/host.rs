@@ -111,7 +111,7 @@ impl Host {
         let login = own.join("login");
         std::fs::create_dir_all(&login).unwrap();
         let body = format!(
-            r#"{{"token":{{"access_token":"a","refresh_token":"r-{email}","token_type":"Bearer","expiry":"2030-01-01T00:00:00Z"}},"auth_method":"consumer","id_token_email":"{email}"}}"#
+            r#"{{"token":{{"access_token":"a-{email}","refresh_token":"r-{email}","token_type":"Bearer","expiry":"2030-01-01T00:00:00Z"}},"auth_method":"consumer","id_token_email":"{email}"}}"#
         );
         let file = login.join("antigravity-oauth-token");
         std::fs::write(&file, body).unwrap();
@@ -144,6 +144,19 @@ impl Host {
             ..Default::default()
         })
         .await
+    }
+
+    /// What a sign-in as `name` is answered when `actor` asks for it.
+    pub async fn start_as(&self, actor: &Actor, name: &str) -> v1::Receipt {
+        let mut meta = meta(local(), 0);
+        meta.as_mut().unwrap().device_id = actor.device.clone();
+        let request = v1::LaunchLocalAccountLoginRequest {
+            meta,
+            provider_key: PROVIDER.into(),
+            account_name: Some(name.into()),
+            ..Default::default()
+        };
+        self.daemon.submit(actor, request).await.unwrap()
     }
 
     pub async fn launch(&self, request: v1::LaunchLocalAccountLoginRequest) -> Launched {
