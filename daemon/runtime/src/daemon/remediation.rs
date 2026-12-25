@@ -3,9 +3,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{Actor, AkortDaemon, Command as _};
 use crate::error::{Rejection, invalid, issue, not_found};
-use crate::routing::accounts::login_process::offers_login;
-use crate::routing::accounts::{LoginAdmission, admit_login};
-use crate::routing::cliproxy::cache_dir_key;
+use crate::routing::accounts::{LoginAdmission, admit_login, ensure_login_offered};
 use crate::storage::{Accepted, Decision, Tx};
 
 const MAX_ID_BYTES: usize = 256;
@@ -215,13 +213,7 @@ pub(super) fn register_push_token(
 }
 
 fn admit_unnamed_login(tx: &Tx, provider: &str) -> Result<(), Rejection> {
-    let state_dir = crate::scheduler::tx_state_dir(tx)
-        .map(cache_dir_key)
-        .ok_or_else(invalid)?;
-    if !offers_login(&state_dir, &tx.state().providers, provider) {
-        return Err(issue(v1::IssueCode::Unsupported));
-    }
-    Ok(())
+    ensure_login_offered(tx, provider).map(drop)
 }
 
 /// What a launch must look like, whatever the ledger holds.

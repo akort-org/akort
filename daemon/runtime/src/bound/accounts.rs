@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use akort_daemon_kernel::login_files::LoginStyle;
 use akort_daemon_routing::routing::login_store::{stage_login, write_login};
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use rusqlite::Connection;
@@ -443,7 +444,9 @@ pub(crate) fn local_login_settled(
         providers: Arc::clone(daemon.account_providers()),
         user_home: daemon.user_home().map(Path::to_path_buf),
     };
+    let style = expected_style(daemon, &target);
     let actor = actor.clone();
+    let shutdown = daemon.shutdown_receiver();
     Some(Box::new(move |receipt| {
         // A named sign-in that already ended replays its settled receipt, which names no session to run.
         let Some(session_id) = login_receipt::open_session(receipt) else {
@@ -472,10 +475,9 @@ pub(crate) fn local_login_settled(
                 &receipt.client_request_id,
                 &session_id,
                 target.named.as_ref().map(NamedLogin::account_id),
+                shutdown,
             );
-            if !target.provider.is_empty() {
-                code.link_hosts(target.providers.login_style(&target.provider));
-            }
+            code.link_hosts(style);
             runtime.spawn(run_local_login(dir_key, target, status, pending, code));
         } else if local_logins()
             .0
@@ -491,6 +493,19 @@ pub(crate) fn local_login_settled(
             }
         }
     }))
+}
+
+/// How the sign-in will finish, as far as memory tells; one by source alone may not name its provider. `prepare_login` confirms it.
+fn expected_style(daemon: &AkortDaemon, target: &LoginTarget) -> Option<LoginStyle> {
+    if !target.provider.is_empty() {
+        return target.providers.login_style(&target.provider);
+    }
+    let account = daemon.read(|state| state.get::<v1::Account>(&target.source_id).cloned())?;
+    let entry = target
+        .providers
+        .catalog()
+        .by_harness(&account.harness_key)?;
+    target.providers.login_style(entry.meta.account_key)
 }
 
 async fn run_local_login(

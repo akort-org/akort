@@ -22,6 +22,7 @@ struct SignIn {
     dir: PathBuf,
     request: String,
     session: String,
+    shutdown: watch::Sender<bool>,
 }
 
 impl SignIn {
@@ -31,6 +32,7 @@ impl SignIn {
             dir: PathBuf::from(format!("/no-such-state/{request}")),
             session: format!("s-{request}"),
             request,
+            shutdown: watch::channel(false).0,
         }
     }
 
@@ -46,6 +48,12 @@ impl SignIn {
     }
 
     fn open(&self) -> LoginCode {
+        let code = self.open_unconfirmed();
+        assert_eq!(code.link_hosts(PASTES), Some(HOSTS));
+        code
+    }
+
+    fn open_unconfirmed(&self) -> LoginCode {
         assert!(self.claim(&self.session));
         LoginCode::open(
             &self.dir,
@@ -53,6 +61,7 @@ impl SignIn {
             &self.request,
             &self.session,
             Some(ACCOUNT),
+            self.shutdown.subscribe(),
         )
     }
 
@@ -123,7 +132,6 @@ async fn one_code_goes_from_the_starter_to_the_cli() {
 
     let sign_in = SignIn::new();
     let code = Arc::new(sign_in.open());
-    assert_eq!(code.link_hosts(PASTES), Some(HOSTS));
     assert_eq!(sign_in.state(), (S::Starting, String::new()));
     assert_eq!(sign_in.refusal(Some(CODE)), refused(TOO_EARLY));
     assert_eq!(
@@ -209,7 +217,7 @@ async fn too_much_output_without_a_link_fails_and_a_closed_one_waits_for_the_exi
 #[test]
 fn a_stranger_a_wrong_id_and_a_browser_sign_in_get_one_answer() {
     let sign_in = SignIn::new();
-    let code = sign_in.open();
+    let _code = sign_in.open();
     let others = [
         Actor::owner_with("owner", "another-device"),
         Actor::owner_with("another-owner", "desktop-local"),
@@ -230,6 +238,9 @@ fn a_stranger_a_wrong_id_and_a_browser_sign_in_get_one_answer() {
     );
     assert_eq!(elsewhere.unwrap_err().code(), Code::NotFound);
 
+    let sign_in = SignIn::new();
+    let code = sign_in.open_unconfirmed();
+    assert_eq!(sign_in.refusal(None), gone(), "its style is not known yet");
     assert_eq!(code.link_hosts(Some(LoginStyle::OpensBrowser)), None);
     assert_eq!(sign_in.refusal(None), gone());
     assert_eq!(sign_in.refusal(Some(CODE)), gone());
@@ -349,7 +360,57 @@ async fn a_sign_in_with_its_code_or_without_a_need_for_one_is_not_replaced() {
     assert!(replace(&exited.dir, &owner, ACCOUNT).is_none());
 
     let browser = SignIn::new();
-    let code = browser.open();
+    let code = browser.open_unconfirmed();
     code.link_hosts(Some(LoginStyle::OpensBrowser));
     assert!(replace(&browser.dir, &owner, ACCOUNT).is_none());
+}
+
+#[test]
+fn a_replacement_takes_the_waiting_sign_in_and_not_one_that_is_leaving() {
+    // The order of the entries is random, so one round could pass by luck.
+    for _ in 0..32 {
+        let leaving = SignIn::new();
+        let _leaving = leaving.open();
+        assert!(replace(&leaving.dir, &Actor::owner(), ACCOUNT).is_some());
+        let live = SignIn {
+            dir: leaving.dir.clone(),
+            ..SignIn::new()
+        };
+        let live_code = live.open();
+        let outgoing = replace(&live.dir, &Actor::owner(), ACCOUNT).expect("it waits");
+        assert!(Arc::ptr_eq(&outgoing.0, &live_code.session));
+        assert!(
+            replace(&live.dir, &Actor::owner(), ACCOUNT).is_some(),
+            "both leave"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_stops_the_talk_and_forgets_the_sign_in() {
+    for signalled in [true, false] {
+        let mut sign_in = SignIn::new();
+        let code = Arc::new(sign_in.open());
+        let (mut stdin, mut stdout, talk) = talking(&code);
+        let text = format!("{LINK}\n");
+        stdout.write_all(text.as_bytes()).await.unwrap();
+        within(sign_in.reaches(v1::AccountLoginState::AwaitingCode)).await;
+        match signalled {
+            true => drop(sign_in.shutdown.send_replace(true)),
+            false => sign_in.shutdown = watch::channel(false).0,
+        }
+        assert_eq!(within(talk).await.unwrap(), Err(STOPPED));
+        assert_eq!(within(stdin.read(&mut [0; 8])).await.unwrap(), 0);
+        code.finish().unwrap();
+        assert_eq!(sign_in.state().1, "", "the link is gone");
+
+        let dir = sign_in.dir.clone();
+        let drained = tokio::spawn(async move { drain(&dir).await });
+        tokio::task::yield_now().await;
+        assert!(!drained.is_finished());
+        drop(code);
+        within(drained).await.unwrap();
+        assert_eq!(sign_in.refusal(None), gone());
+        assert_eq!(sign_in.refusal(Some(CODE)), gone());
+    }
 }

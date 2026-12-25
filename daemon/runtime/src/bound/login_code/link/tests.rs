@@ -79,6 +79,40 @@ fn a_link_is_reported_only_once_it_is_whole() {
 }
 
 #[test]
+fn styling_around_a_link_does_not_hide_it() {
+    for (before, after) in [
+        ("\u{1b}[4m", "\u{1b}[0m"),
+        ("\u{1b}[1;38;5;12m\u{1b}[4m", "\u{1b}[m"),
+        ("\u{1b}(B\u{1b}[m", "\u{1b}(B"),
+        ("\u{1b}7\u{1b}[?25l", "\u{1b}8"),
+        ("\u{1b}]0;title\u{7}", "\u{7}"),
+        ("\u{1b}]0;title\u{1b}\\", "\u{1b}\\"),
+        ("\u{1b}]8;id=1;", "\u{7}here\u{1b}]8;;\u{7}"),
+        ("Open:\u{1b}[4m", "\u{1b}[0m."),
+        // Sequences that never end.
+        ("\u{1b}[\n", "\n"),
+        ("\u{1b}[12;\n", "\n"),
+        ("\u{1b}]0;title ", "\n"),
+        ("\u{1b}P1 ", "\n"),
+        ("\u{1b}\u{1b}\n", "\n"),
+    ] {
+        let text = format!("{before}{LINK}{after}");
+        let bytes = text.as_bytes();
+        assert_eq!(searched(&[bytes]).as_deref(), Some(LINK), "{text:?}");
+        for cut in 1..bytes.len() {
+            let (first, rest) = bytes.split_at(cut);
+            assert_eq!(
+                searched(&[first, rest]).as_deref(),
+                Some(LINK),
+                "{text:?} {cut}"
+            );
+        }
+    }
+    let foreign = "\u{1b}[4mhttps://evil.test/\u{1b}[0m\n";
+    assert_eq!(searched(&[foreign.as_bytes()]), None);
+}
+
+#[test]
 fn an_oversized_link_is_passed_over() {
     let of = |length: usize| {
         let start = "https://accounts.test/";

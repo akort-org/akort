@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
+use crate::bound::login_code;
 use crate::daemon::test_support::account_port::FakeAccountPort;
 use crate::daemon::{Actor, DaemonConfig};
 use crate::error::{Rejection, invalid};
 use crate::fixture::ids;
-use crate::routing::accounts::{clear_local_login_config, set_local_login_config};
+use crate::routing::accounts::{admit_login, clear_local_login_config, set_local_login_config};
 use crate::test_support::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -101,7 +102,14 @@ impl Host {
         };
         let target = self.target("claude", Some(name));
         let request_id = akort_proto::new_request_id();
-        let code = LoginCode::open(&self.state, &Actor::owner(), &request_id, "s1", None);
+        let code = LoginCode::open(
+            &self.state,
+            &Actor::owner(),
+            &request_id,
+            "s1",
+            None,
+            self.daemon.shutdown_receiver(),
+        );
         let code = Arc::new(code);
         let login = finish_local_login(self.state.clone(), target, status, Some(receipt), code);
         tokio::time::timeout(LIMIT, login).await.expect("bounded")
@@ -412,4 +420,107 @@ async fn no_home_is_made_below_a_live_cli_folder_of_the_given_user_home() {
         "isolated home unavailable"
     );
     assert!(!target.state_dir.join("accounts/claude/s1").exists());
+}
+
+/// The state its starter sees of a sign-in that waits as `claude-work`.
+fn seen(host: &Host, id: &str) -> v1::AccountLoginState {
+    let answer = login_code::answer(&host.state, &Actor::owner(), id, None);
+    answer.expect("a pasted-code sign-in").state()
+}
+
+#[tokio::test]
+async fn a_launch_that_will_be_refused_ends_no_waiting_sign_in() {
+    use v1::AccountLoginState::{Finishing, Starting};
+
+    let host = Host::new(port());
+    let waiting = akort_proto::new_request_id();
+    let status = LocalLoginStatus {
+        session_id: "waiting".into(),
+        source_id: "claude-work".into(),
+        provider: "claude".into(),
+        isolated_home: PathBuf::new(),
+        outcome: LocalLoginOutcome::Running,
+    };
+    assert!(claim_login(host.state.clone(), status));
+    let (owner, stop) = (Actor::owner(), host.daemon.shutdown_receiver());
+    let account = Some("claude-work");
+    let code = LoginCode::open(&host.state, &owner, &waiting, "waiting", account, stop);
+    code.link_hosts(Some(LoginStyle::PasteCode { url_hosts: &[] }));
+    let launch = || v1::LaunchLocalAccountLoginRequest {
+        meta: meta(),
+        provider_key: "claude".into(),
+        account_name: Some("Work".into()),
+        ..Default::default()
+    };
+
+    let long_profile = v1::LaunchLocalAccountLoginRequest {
+        login_profile: Some("p".repeat(4096)),
+        ..launch()
+    };
+    let bad_callback = v1::LaunchLocalAccountLoginRequest {
+        callback_uri: Some("ftp://elsewhere".into()),
+        ..launch()
+    };
+    for bad in [long_profile, bad_callback] {
+        let refused = host.daemon.submit(&owner, bad).await.unwrap();
+        let code = refused.issue.expect("refused").code();
+        assert_eq!(code, v1::IssueCode::InvalidArgument);
+        assert_eq!(seen(&host, &waiting), Starting);
+    }
+
+    // Past the check at the door, as when the update begins right behind it.
+    host.daemon.set_draining_for_update(true);
+    drop(admit_login(&host.daemon, &owner, &launch()).await);
+    assert_eq!(seen(&host, &waiting), Starting);
+    host.daemon.set_draining_for_update(false);
+
+    let nothing = LocalLoginConfig {
+        commands: BTreeMap::new(),
+        timeout: LIMIT,
+    };
+    set_local_login_config(&host.state, nothing);
+    let refused = host.daemon.submit(&owner, launch()).await.unwrap();
+    let issue = refused.issue.expect("refused").code();
+    assert_eq!(issue, v1::IssueCode::Unsupported);
+    assert_eq!(seen(&host, &waiting), Starting);
+    clear_local_login_config(&host.state);
+
+    let good = launch();
+    let ends = async {
+        while seen(&host, &waiting) == Starting {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(seen(&host, &waiting), Finishing);
+        drop(code);
+    };
+    let both = async { tokio::join!(admit_login(&host.daemon, &owner, &good), ends) };
+    tokio::time::timeout(LIMIT, both).await.expect("replaced");
+}
+
+#[tokio::test]
+async fn signing_in_again_by_source_alone_through_a_browser_answers_like_an_unknown_one() {
+    let host = Host::new(FakeAccountPort::signing_in("sleep 0.2"));
+    let added = host.add(add_request("claude", "a1", None)).await;
+    assert_eq!(added.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let request = v1::LaunchLocalAccountLoginRequest {
+        meta: meta(),
+        source_id: "a1".into(),
+        ..Default::default()
+    };
+    let id = request.meta.as_ref().unwrap().client_request_id.clone();
+    let accepted = host.daemon.submit(&Actor::owner(), request).await.unwrap();
+    let session = accepted.result.expect("a session").id;
+    let ask = || login_code::answer(&host.state, &Actor::owner(), &id, None).unwrap_err();
+    let ended = async {
+        loop {
+            assert_eq!(ask().message(), login_code::NOT_YOURS);
+            let status = crate::routing::accounts::local_login_status(&host.state, &session);
+            if status.unwrap().outcome != LocalLoginOutcome::Running {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(LIMIT, ended).await.expect("it ends");
+    assert_eq!(ask().message(), login_code::NOT_YOURS);
 }

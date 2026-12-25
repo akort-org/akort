@@ -15,7 +15,7 @@ use crate::common::{assert_rejected, local, meta, owner, phase};
 const REPLACED: &str = "A newer sign-in with this name took its place.";
 
 /// Runs `script` with a helper process beside it; both pids and a half-made file show what was left behind.
-fn traced(host: &Host, script: &str) -> String {
+pub(super) fn traced(host: &Host, script: &str) -> String {
     let pids = host.state.join("pids");
     format!(
         "sleep 60 & echo $$ $! >> '{}'\necho half > \"$HOME/half-$$\"\n{script}",
@@ -24,13 +24,23 @@ fn traced(host: &Host, script: &str) -> String {
 }
 
 /// The process groups that `traced` scripts started, as `[script, helper]`.
-fn pids(host: &Host) -> Vec<Vec<String>> {
+pub(super) fn pids(host: &Host) -> Vec<Vec<String>> {
     let text = std::fs::read_to_string(host.state.join("pids")).unwrap_or_default();
     let pids = |line: &str| line.split_whitespace().map(str::to_owned).collect();
     text.lines().map(pids).collect()
 }
 
-fn runs(pid: &str) -> bool {
+pub(super) async fn cli_started(host: &Host) {
+    let started = async {
+        while pids(host).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let started = tokio::time::timeout(LIMIT, started).await;
+    started.expect("the CLI runs");
+}
+
+pub(super) fn runs(pid: &str) -> bool {
     let stat = std::fs::read_to_string(Path::new("/proc").join(pid).join("stat"));
     stat.is_ok_and(|stat| {
         !stat
@@ -67,14 +77,7 @@ async fn a_new_sign_in_replaces_one_that_waits_for_its_code_or_has_no_link_yet()
         host.cli_runs(&traced(&host, script), ME, LIMIT);
         let old = host.start("Work").await;
         host.reaches(old.id(), reached).await;
-        let started = async {
-            while pids(&host).is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        };
-        tokio::time::timeout(LIMIT, started)
-            .await
-            .expect("the CLI runs");
+        cli_started(&host).await;
 
         host.cli_runs(SIGNS_IN, ME, LIMIT);
         let new = host.start(" WORK ").await;

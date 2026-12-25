@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use akort_daemon_kernel::login_files::LoginStyle;
 use akort_daemon_routing::routing::accounts::local_logins;
@@ -12,7 +13,7 @@ use akort_daemon_routing::routing::provider_port::AccountProviders;
 use akort_proto::v1;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tonic::Status;
 use zeroize::Zeroizing;
 
@@ -35,6 +36,11 @@ pub(crate) const NO_LINK: &str = "The sign-in printed too much text without a si
 pub(crate) const NOTHING_SAVED: &str = "The sign-in finished but saved no login for this account.";
 
 pub(crate) const REPLACED: &str = "A newer sign-in with this name took its place.";
+
+pub(crate) const STOPPED: &str = "Akort is shutting down.";
+
+/// How long a shutdown waits for the sign-ins it stops.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 const READ_BYTES: usize = 8 * 1024;
 
@@ -68,7 +74,7 @@ enum State {
     /// A newer sign-in of its starter waits until this one has ended.
     Replaced,
     Ended,
-    /// Its CLI hears back from the browser by itself.
+    /// Its CLI hears back from the browser by itself, or that is not known yet.
     TakesNoCode,
 }
 
@@ -81,6 +87,10 @@ struct Session {
 }
 
 impl Session {
+    async fn ended(&self) {
+        self.reaches(|state| matches!(state, State::Ended)).await;
+    }
+
     async fn reaches(&self, wanted: impl Fn(&State) -> bool) {
         loop {
             let mut changed = std::pin::pin!(self.changed.notified());
@@ -96,21 +106,25 @@ impl Session {
 static ENTRIES: LazyLock<Mutex<HashMap<Starter, Arc<Session>>>> = LazyLock::new(Default::default);
 
 /// The running side of a sign-in; dropping it wipes the link and leaves only the fact that it ended.
-pub(crate) struct LoginCode(Arc<Session>);
+pub(crate) struct LoginCode {
+    session: Arc<Session>,
+    shutdown: watch::Receiver<bool>,
+}
 
 impl LoginCode {
-    /// For a session that was just claimed. An ended one is forgotten once `LocalLogins` no longer keeps its session.
+    /// For a session that was just claimed; it takes no code until `link_hosts` confirms that. An ended one is forgotten once `LocalLogins` no longer keeps its session.
     pub(crate) fn open(
         dir_key: &Path,
         actor: &Actor,
         request_id: &str,
         session_id: &str,
         account_id: Option<&str>,
+        shutdown: watch::Receiver<bool>,
     ) -> Self {
         let session = Arc::new(Session {
             id: session_id.to_owned(),
             account_id: account_id.map(str::to_owned),
-            state: Mutex::new(State::Starting),
+            state: Mutex::new(State::TakesNoCode),
             changed: Notify::new(),
         });
         let mut entries = ENTRIES.lock();
@@ -122,28 +136,34 @@ impl LoginCode {
         });
         let starter = Starter::new(dir_key, actor, request_id);
         entries.insert(starter, Arc::clone(&session));
-        Self(session)
+        Self { session, shutdown }
     }
 
     /// The hosts the link may be on; `None` for a sign-in that takes no code, which then answers like an unknown one.
     pub(crate) fn link_hosts(&self, style: Option<LoginStyle>) -> Option<&'static [&'static str]> {
         match style {
-            Some(LoginStyle::PasteCode { url_hosts }) => Some(url_hosts),
-            Some(LoginStyle::OpensBrowser) | None => {
-                *self.0.state.lock() = State::TakesNoCode;
-                None
+            Some(LoginStyle::PasteCode { url_hosts }) => {
+                let mut state = self.session.state.lock();
+                if matches!(*state, State::TakesNoCode) {
+                    *state = State::Starting;
+                }
+                Some(url_hosts)
             }
+            Some(LoginStyle::OpensBrowser) | None => None,
         }
     }
 
-    /// [`Self::converse`] until the CLI exits; an error as soon as a newer sign-in replaces this one.
+    /// [`Self::converse`] until the CLI exits; an error as soon as a newer sign-in replaces this one or the daemon stops.
     pub(crate) async fn talk(
         &self,
         hosts: &'static [&'static str],
         to: impl AsyncWrite + Unpin,
         from: impl AsyncRead + Unpin,
     ) -> Result<(), &'static str> {
-        let replaced = self.0.reaches(|state| matches!(state, State::Replaced));
+        let replaced = self
+            .session
+            .reaches(|state| matches!(state, State::Replaced));
+        let mut shutdown = self.shutdown.clone();
         let talk = async {
             self.converse(hosts, to, from).await?;
             std::future::pending().await
@@ -151,6 +171,8 @@ impl LoginCode {
         tokio::select! {
             biased;
             () = replaced => Err(REPLACED),
+            // Also when the daemon is gone without a signal.
+            _ = shutdown.wait_for(|stop| *stop) => Err(STOPPED),
             failed = talk => failed,
         }
     }
@@ -162,7 +184,7 @@ impl LoginCode {
         mut to: impl AsyncWrite + Unpin,
         mut from: impl AsyncRead + Unpin,
     ) -> Result<(), &'static str> {
-        let session_id = &self.0.id;
+        let session_id = &self.session.id;
         let mut chunk = Zeroizing::new(vec![0; READ_BYTES]);
         let mut search = LinkSearch::new(hosts);
         let link = loop {
@@ -183,7 +205,7 @@ impl LoginCode {
         drop(search);
         let (code, pasted) = oneshot::channel();
         {
-            let mut state = self.0.state.lock();
+            let mut state = self.session.state.lock();
             if !matches!(*state, State::Starting) {
                 return Ok(());
             }
@@ -204,7 +226,7 @@ impl LoginCode {
 
     /// The CLI is gone, so its link is of no more use. From here on nothing replaces the sign-in; an error when something did.
     pub(crate) fn finish(&self) -> Result<(), &'static str> {
-        let mut state = self.0.state.lock();
+        let mut state = self.session.state.lock();
         match *state {
             State::TakesNoCode => {}
             State::Replaced => return Err(REPLACED),
@@ -216,12 +238,17 @@ impl LoginCode {
 
 impl Drop for LoginCode {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock();
+        if *self.shutdown.borrow() || self.shutdown.has_changed().is_err() {
+            // The next daemon on this ledger knows nothing of the sign-in.
+            let mut entries = ENTRIES.lock();
+            entries.retain(|_, session| !Arc::ptr_eq(session, &self.session));
+        }
+        let mut state = self.session.state.lock();
         if !matches!(*state, State::TakesNoCode) {
             *state = State::Ended;
         }
         drop(state);
-        self.0.changed.notify_waiters();
+        self.session.changed.notify_waiters();
     }
 }
 
@@ -231,30 +258,58 @@ pub(crate) struct Outgoing(Arc<Session>);
 impl Outgoing {
     /// Its process is stopped, its home removed and its receipt settled.
     pub(crate) async fn ended(&self) {
-        let ended = |state: &State| matches!(state, State::Ended);
-        self.0.reaches(ended).await;
+        self.0.ended().await;
+    }
+}
+
+/// Waits until every pasted-code sign-in of the daemon at `dir_key` has ended, once its shutdown was signalled.
+pub(crate) async fn drain(dir_key: &Path) {
+    let running: Vec<_> = {
+        let entries = ENTRIES.lock();
+        let here = entries
+            .iter()
+            .filter(|(starter, _)| starter.dir_key == dir_key);
+        here.filter(|(_, session)| {
+            !matches!(*session.state.lock(), State::Ended | State::TakesNoCode)
+        })
+        .map(|(_, session)| Arc::clone(session))
+        .collect()
+    };
+    let ended = async {
+        for session in running {
+            session.ended().await;
+        }
+    };
+    if tokio::time::timeout(DRAIN_LIMIT, ended).await.is_err() {
+        tracing::warn!(
+            code = "login_drain_timeout",
+            "a sign-in did not end before the shutdown; its receipt may stay open"
+        );
     }
 }
 
 /// Stops the sign-in that `actor` started for `account_id`, unless it has its code already. A code that comes later is refused.
 pub(crate) fn replace(dir_key: &Path, actor: &Actor, account_id: &str) -> Option<Outgoing> {
     let entries = ENTRIES.lock();
-    let session = entries.iter().find_map(|(starter, session)| {
-        let same = starter.dir_key == dir_key
+    let mut same = entries.iter().filter_map(|(starter, session)| {
+        (starter.dir_key == dir_key
             && starter.principal == actor.principal
             && starter.device == actor.device
-            && session.account_id.as_deref() == Some(account_id);
-        if !same {
-            return None;
-        }
+            && session.account_id.as_deref() == Some(account_id))
+        .then_some(session)
+    });
+    let stop = |session: &&Arc<Session>| {
         let mut state = session.state.lock();
-        match *state {
-            State::Starting | State::AwaitingCode { .. } => *state = State::Replaced,
-            State::Replaced => {}
-            State::Finishing | State::Ended | State::TakesNoCode => return None,
+        let waits = matches!(*state, State::Starting | State::AwaitingCode { .. });
+        if waits {
+            *state = State::Replaced;
         }
-        Some(Arc::clone(session))
-    })?;
+        waits
+    };
+    let leaving = |session: &&Arc<Session>| matches!(*session.state.lock(), State::Replaced);
+    // One that is on its way out already only counts when no other one waits.
+    let session = same.clone().find(stop).or_else(|| same.find(leaving))?;
+    let session = Arc::clone(session);
     tracing::info!(session_id = %session.id, "a sign-in gives way to a newer one with its name");
     session.changed.notify_waiters();
     Some(Outgoing(session))

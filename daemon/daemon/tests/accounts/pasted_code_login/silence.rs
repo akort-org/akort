@@ -48,7 +48,14 @@ fn holds(bytes: &[u8], needle: &str) -> bool {
 
 /// Each secret as text, as hex and as the list of numbers that `Debug` makes of bytes.
 fn secrets() -> Vec<String> {
-    let texts = [CODE, "AbPastedCode", "WrongPasted", "LinkStateToken91"];
+    let texts = [
+        CODE,
+        "AbPastedCode",
+        "WrongPasted",
+        "BadForm55",
+        "LinkStateToken91",
+        "OnlyNoise66",
+    ];
     let shown = |text: &str| {
         let numbers = format!("{:?}", text.as_bytes());
         let numbers = numbers.trim_matches(['[', ']']).to_owned();
@@ -96,6 +103,21 @@ async fn a_code_and_a_link_leave_no_trace_outside_the_account_home() {
         let kept = format!("{late:?} {receipt:?} {status:?}");
         assert_silent("what is kept", kept.as_bytes());
     }
+    // Refused for its form, on its way through the server.
+    let id = akort_proto::new_request_id();
+    let refused = host.refusal(&id, Some("4/BadForm55\nCode")).await;
+    assert_eq!(refused.0, tonic::Code::InvalidArgument);
+    assert_silent("a refusal", refused.1.as_bytes());
+    host.cli_runs(
+        "echo OnlyNoise66; echo OnlyNoise66 >&2; exit 1",
+        "me@x.test",
+        LIMIT,
+    );
+    let login = host.start("Noise").await;
+    let ended = host.ended(&login).await;
+    assert_eq!(ended.0, LocalLoginOutcome::Failed { exit_code: Some(1) });
+    assert_silent("what is kept", format!("{ended:?}").as_bytes());
+    assert_disk_silent(&host, login.id());
     host.daemon.shutdown();
     for (path, bytes) in files_outside_accounts(&host.state) {
         assert_silent(&path.display().to_string(), &bytes);

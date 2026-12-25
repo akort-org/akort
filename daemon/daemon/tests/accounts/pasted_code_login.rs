@@ -4,6 +4,8 @@
 mod held;
 mod host;
 mod replace;
+#[cfg(target_os = "linux")]
+mod shutdown;
 mod silence;
 
 use std::path::PathBuf;
@@ -63,6 +65,8 @@ async fn a_pasted_code_adds_the_account() {
         ..Default::default()
     };
     let relogin = host.launch(relogin).await;
+    let known = host.ask(relogin.id(), None).await;
+    known.expect("known at once, although only the source was named");
     host.paste(relogin.id(), "wrong").await;
     let (outcome, _) = host.ended(&relogin).await;
     assert_eq!(outcome, LocalLoginOutcome::Failed { exit_code: Some(1) });
@@ -198,6 +202,12 @@ head -c 200000 /dev/zero | tr '\0' x
 IFS= read -r code; save"#;
     host.cli_runs(&format!("{foreign}{split}"), ME, LIMIT);
     let login = host.start("Work").await;
+    host.paste(login.id(), CODE).await;
+    assert_eq!(host.ended(&login).await.0, LocalLoginOutcome::Succeeded);
+
+    let styled = r#"printf '\033[4m%s\033[0m\n' "$LINK"; IFS= read -r code; save"#;
+    host.cli_runs(styled, "styled@x.test", LIMIT);
+    let login = host.start("Styled").await;
     host.paste(login.id(), CODE).await;
     assert_eq!(host.ended(&login).await.0, LocalLoginOutcome::Succeeded);
 

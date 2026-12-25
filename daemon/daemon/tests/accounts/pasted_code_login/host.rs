@@ -63,20 +63,13 @@ pub struct Host {
     pub state: PathBuf,
     client: EnvironmentServiceClient<InterceptedService<Channel, OwnerAuth>>,
     tools: TestDir,
-    _dir: TestDir,
+    dir: TestDir,
 }
 
 impl Host {
     pub async fn new(name: &str) -> Self {
-        let bwrap = KeyringIsolation::Bwrap("/usr/bin/bwrap".into());
-        let provider = AntigravityProvider::new(&ProviderSettings::default(), bwrap);
-        let registry = ProviderRegistry::from_providers(vec![Arc::new(provider)]).unwrap();
         let (dir, tools) = (TestDir::new(name), TestDir::new("pasted-tools"));
-        let config = DaemonConfig::new(dir.path())
-            .with_environment("env-local", "env-local")
-            .with_account_providers(Arc::new(AccountPort(Arc::new(registry))))
-            .with_clock(clock());
-        let daemon = AkortDaemon::open(config).expect("open daemon");
+        let daemon = open(dir.path());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(akort_daemon::serve_with_shutdown(
@@ -92,8 +85,13 @@ impl Host {
             client: EnvironmentServiceClient::with_interceptor(channel, auth),
             daemon,
             tools,
-            _dir: dir,
+            dir,
         }
+    }
+
+    /// The next daemon on the same ledger; only direct calls reach it.
+    pub fn restart(&mut self) {
+        self.daemon = open(self.dir.path());
     }
 
     pub fn home(&self, name: &str) -> PathBuf {
@@ -241,6 +239,17 @@ impl Drop for Host {
         accounts::clear_local_login_config(self.daemon.state_dir());
         self.daemon.shutdown();
     }
+}
+
+fn open(dir: &Path) -> Arc<AkortDaemon> {
+    let bwrap = KeyringIsolation::Bwrap("/usr/bin/bwrap".into());
+    let provider = AntigravityProvider::new(&ProviderSettings::default(), bwrap);
+    let registry = ProviderRegistry::from_providers(vec![Arc::new(provider)]).unwrap();
+    let config = DaemonConfig::new(dir)
+        .with_environment("env-local", "env-local")
+        .with_account_providers(Arc::new(AccountPort(Arc::new(registry))))
+        .with_clock(clock());
+    AkortDaemon::open(config).expect("open daemon")
 }
 
 fn request(id: &str, code: Option<&str>) -> v1::ContinueAccountLoginRequest {

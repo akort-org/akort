@@ -13,11 +13,23 @@ pub(super) enum Searched {
     Full,
 }
 
+const ESC: u8 = 0x1b;
+
+/// Where in a terminal control sequence the output stands.
+#[derive(Clone, Copy)]
+enum Sequence {
+    /// After `ESC` and any intermediate bytes.
+    Escape,
+    /// After `ESC [`.
+    Csi,
+}
+
 /// Reads word by word, so a link that is still being written is never reported.
 pub(super) struct LinkSearch {
     hosts: &'static [&'static str],
     printed: Zeroizing<Vec<u8>>,
     word: usize,
+    sequence: Option<Sequence>,
 }
 
 impl LinkSearch {
@@ -27,6 +39,7 @@ impl LinkSearch {
             // Never grows, because that would leave copies behind.
             printed: Zeroizing::new(Vec::with_capacity(MAX_SEARCHED_BYTES)),
             word: 0,
+            sequence: None,
         }
     }
 
@@ -36,6 +49,10 @@ impl LinkSearch {
                 return Searched::Full;
             }
             self.printed.push(byte);
+            if self.is_control(byte) {
+                self.word = self.printed.len();
+                continue;
+            }
             if is_link_byte(byte) {
                 continue;
             }
@@ -47,6 +64,22 @@ impl LinkSearch {
             }
         }
         Searched::Nothing
+    }
+
+    /// Whether `byte` belongs to a control sequence behind its `ESC`, which itself ends a word. A byte that fits no sequence is text again,
+    /// and so is what an OSC sequence holds, so an unfinished one hides nothing.
+    fn is_control(&mut self, byte: u8) -> bool {
+        let (next, inside) = match (self.sequence, byte) {
+            (_, ESC) => (Some(Sequence::Escape), false),
+            (Some(Sequence::Escape), b'[') => (Some(Sequence::Csi), true),
+            (Some(Sequence::Escape), b' '..=b'/') => (Some(Sequence::Escape), true),
+            (Some(Sequence::Escape), b'0'..=b'~') => (None, true),
+            (Some(Sequence::Csi), b' '..=b'?') => (Some(Sequence::Csi), true),
+            (Some(Sequence::Csi), b'@'..=b'~') => (None, true),
+            _ => (None, false),
+        };
+        self.sequence = next;
+        inside
     }
 }
 

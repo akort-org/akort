@@ -37,7 +37,7 @@ pub const CREDENTIAL_HEADER: &str = "x-akort-credential";
 
 #[derive(Clone)]
 pub struct AkortService {
-    daemon: Arc<AkortDaemon>,
+    pub(crate) daemon: Arc<AkortDaemon>,
 }
 
 /// Only for a request with no `ConnCtx`: listeners we serve insert one (TLS/Noise) or carry
@@ -1477,8 +1477,7 @@ service! {
             mesh::service::issue_read_challenge(&self.daemon, &actor, &ctx, verdict, request.into_inner()).await.map(Response::new)
         }
         async fn continue_account_login(&self, request: Request<v1::ContinueAccountLoginRequest>) -> Result<Response<v1::ContinueAccountLoginResponse>, Status> {
-            let (actor, _) = self.authorize(&request, Rpc::ExistingCommand).await?;
-            self.daemon.continue_account_login(&actor, request.into_inner()).await.map(Response::new)
+            self.finish_account_login(request).await
         }
         async fn deliver_peer_message(&self, request: Request<v1::DeliverPeerMessageRequest>) -> Result<Response<v1::Receipt>, Status> {
             self.daemon.refuse_while_updating()?;

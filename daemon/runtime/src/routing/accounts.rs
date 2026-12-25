@@ -16,4 +16,6 @@ pub mod login_receipt;
 #[doc(hidden)]
 pub mod named_login;
 pub(crate) use login_receipt::LOGIN_SESSION_KIND;
-pub(crate) use named_login::{LoginAdmission, admit_login, admit_named_login};
+pub(crate) use named_login::{
+    LoginAdmission, admit_login, admit_named_login, ensure_login_offered,
+};

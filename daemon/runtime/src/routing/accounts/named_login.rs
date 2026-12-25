@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use super::{
     sync_routable_account_in_tx, write_label, writer_read,
 };
 use crate::bound::login_code;
-use crate::daemon::{Actor, AkortDaemon};
+use crate::daemon::{Actor, AkortDaemon, Command, admitted_while_draining};
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
 use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Tx, lookup_receipt};
@@ -36,19 +37,33 @@ fn source_ref(account_id: &str) -> v1::Ref {
 /// Refuses a named sign-in the host cannot run, one whose id any account has, and one already signing in.
 /// The writer runs this and claims each login right after its commit, so two sign-ins never pass together.
 pub(crate) fn admit_named_login(tx: &Tx, provider: &str, name: &str) -> Result<(), Rejection> {
-    let account = named_account(provider, name).map_err(|_| invalid())?;
-    let state_dir = crate::scheduler::tx_state_dir(tx)
-        .map(cache_dir_key)
-        .ok_or_else(invalid)?;
-    if !offers_login(&state_dir, &tx.state().providers, provider) {
-        return Err(issue(v1::IssueCode::Unsupported));
-    }
-    ensure_id_free(tx, &account.account_id)?;
-    if login_pending(&state_dir, &account.account_id) {
-        return Err(sign_in_running(&account.account_id));
+    let (state_dir, account_id) = ensure_name_usable(tx, provider, name)?;
+    if login_pending(&state_dir, &account_id) {
+        return Err(sign_in_running(&account_id));
     }
     Ok(())
 }
+
+/// The canonical state dir of a host that has a sign-in for `provider`.
+pub(crate) fn ensure_login_offered(tx: &Tx, provider: &str) -> Result<PathBuf, Rejection> {
+    let state_dir = crate::scheduler::tx_state_dir(tx)
+        .map(cache_dir_key)
+        .ok_or_else(invalid)?;
+    match offers_login(&state_dir, &tx.state().providers, provider) {
+        true => Ok(state_dir),
+        false => Err(issue(v1::IssueCode::Unsupported)),
+    }
+}
+
+/// Everything a named sign-in needs besides that none is running under its name.
+fn ensure_name_usable(tx: &Tx, provider: &str, name: &str) -> Result<(PathBuf, String), Rejection> {
+    let account = named_account(provider, name).map_err(|_| invalid())?;
+    let state_dir = ensure_login_offered(tx, provider)?;
+    ensure_id_free(tx, &account.account_id)?;
+    Ok((state_dir, account.account_id))
+}
+
+const METHOD: &str = <v1::LaunchLocalAccountLoginRequest as Command>::METHOD;
 
 /// How long a new sign-in waits for the one it replaces; the writer refuses it if that one still runs.
 const REPLACE_LIMIT: Duration = Duration::from_secs(15);
@@ -60,33 +75,42 @@ pub(crate) struct LoginAdmission {
 }
 
 /// Ends the pasted-code sign-in that `actor` left waiting under the same name, so this one can take its place.
+/// A launch the writer would refuse ends nothing. Only what changes while the old one ends can still refuse it:
+/// an update that starts to drain, a revoked caller, a changed login override, or a shutdown.
 pub(crate) async fn admit_login(
     daemon: &AkortDaemon,
     actor: &Actor,
     request: &v1::LaunchLocalAccountLoginRequest,
 ) -> LoginAdmission {
-    let name = request.account_name.as_deref();
-    let account = name.and_then(|name| named_account(&request.provider_key, name).ok());
-    let Some(account) = account else {
+    let Some(name) = request.account_name.clone() else {
+        return LoginAdmission::default();
+    };
+    let provider = request.provider_key.clone();
+    let Ok(account) = named_account(&provider, &name) else {
         return LoginAdmission::default();
     };
     let guard = account_admission_locks().lock(&account.account_id).await;
     let meta = request.meta.as_ref();
     let request_id = meta.map_or_else(String::new, |meta| meta.client_request_id.clone());
-    let (actor, env) = (actor.clone(), daemon.environment_id().to_owned());
-    let dir_key = cache_dir_key(daemon.state_dir());
-    let replace = move |sql: &Connection| {
+    let actor = actor.clone();
+    let draining = daemon.draining_flag();
+    let replace = move |tx: &mut Tx| {
         let (principal, device) = (&actor.principal, &actor.device);
+        let known = lookup_receipt(tx.sql, principal, device, tx.env, &request_id)
+            .map_err(|error| rejection(error.into()))?;
+        let refused = draining.load(Ordering::Acquire) && !admitted_while_draining(METHOD, &actor);
         // A replay starts nothing, so it must not end anything either.
-        let replay = lookup_receipt(sql, principal, device, &env, &request_id)?.is_some();
-        Ok(match replay {
-            true => None,
-            false => login_code::replace(&dir_key, &actor, &account.account_id),
-        })
+        if known.is_some() || refused {
+            return Ok(None);
+        }
+        let Ok((state_dir, account_id)) = ensure_name_usable(tx, &provider, &name) else {
+            return Ok(None);
+        };
+        Ok(login_code::replace(&state_dir, &actor, &account_id))
     };
     // On the writer thread, so that a launch decided before this one has its session open already.
-    match writer_read(daemon, replace).await {
-        Ok(Some(outgoing)) => {
+    match daemon.host(replace).await {
+        Ok(Ok(Some(outgoing))) => {
             let ended = tokio::time::timeout(REPLACE_LIMIT, outgoing.ended()).await;
             if ended.is_err() {
                 tracing::warn!(
@@ -95,9 +119,12 @@ pub(crate) async fn admit_login(
                 );
             }
         }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(code = "login_replace_failed", %error, "no earlier sign-in was replaced");
+        Ok(Ok(None)) => {}
+        Ok(Err(refused)) => {
+            tracing::warn!(code = "login_replace_failed", issue = ?refused.issue(), "no earlier sign-in was replaced");
+        }
+        Err(status) => {
+            tracing::warn!(code = "login_replace_failed", %status, "no earlier sign-in was replaced");
         }
     }
     LoginAdmission {

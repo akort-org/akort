@@ -2504,6 +2504,7 @@ async fn run(
         ("maintenance", maintenance_task),
     ];
     join_lane_movers(lane_movers, LANE_MOVE_DRAIN).await;
+    daemon.drain_pasted_logins().await;
     daemon.shutdown();
     let _ = tokio::join!(verify_worker, revocation_worker, pr_sync_task);
     if let Some(auto_check) = auto_check_task {
