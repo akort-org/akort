@@ -76,6 +76,19 @@ For each `RecoveryLeadOutcome { lead_id, status, error_class?, detail }` remove 
 
 **Accounts.** Submit `SetAccountStatusRequest { harness_id, account_id, status, drain_policy, idempotency_key }`. Render confirmed `AccountLifecycleStatus` and pending destination. Only healthy `ACCOUNT_STATUS_ACTIVE` admits spawns. `ACCOUNT_STATUS_DRAINING` keeps existing pins, `ACCOUNT_STATUS_COOLDOWN` waits for reset and probe, `ACCOUNT_STATUS_DISABLED` permits verified re-enable and `ACCOUNT_STATUS_DISCONNECTED` requires reconnect. For disconnect, `AccountDrainPolicy` value `ACCOUNT_DRAIN_KEEP_PINS` waits in DRAINING until zero pins and reservations. Explicit `ACCOUNT_DRAIN_FORCE_MIGRATE_PINS` reconciles each pin and emits one deterministic rollover or scoped stop per old generation before disconnect. Resolve an uncertain status change via GetReceipt using the original key as client_request_id. Never automatically reissue forced disconnect.
 
+**Providers.** The host describes its providers; the client has no list of its own. The first page of `ListAccountSources` carries one `ProviderDescriptor` per provider, in display order: keys, labels, badge, hooks, turn support and `login_blocker`, the reason why this machine cannot use its accounts or run its sign-in. The store checks the rows and keeps them in the snapshot as `ProviderListing`.
+
+| `ProviderListing` | Meaning |
+| --- | --- |
+| `Unloaded` | No answer yet. |
+| `HostTooOld` | The host sends no descriptors. The UI asks the owner to update the host. No built-in list is used. |
+| `Denied` | This device may not manage accounts on the host. |
+| `Ready { providers, dropped }` | The usable rows, and how many malformed rows were left out. |
+
+`scan_local_logins` on the same request makes the host look for CLI logins on its own disk. The answer holds public ids and hashes, never a secret. The client never reads login files. The call is owner only.
+
+A sign-in starts with `LaunchLocalAccountLogin`. When `hooks.login_paste_code` is set, the client asks `ContinueAccountLogin` for the link and sends the pasted code with it. This call bypasses `submit` and the outbox, so the code is never stored on the device. `ShadowBackend` implements the same descriptors, scan and pasted-code sign-in, and the parity tests compare them with the daemon.
+
 Use open string keys for harness, model and account. `FallbackPolicy` edits show the effective mission override, role or harness pool. Page the `FallbackChain` of ordered `FallbackEntry` routes. Validate `FallbackTrigger` fields `on_macro_quota`, `on_provider_outage_after_secs`, `on_model_error` and `on_offline_use_local`. Tier 1 preserves one sticky account per agent until macro exhaustion or configured sustained outage. Tier 2 can cross models and harnesses under the [daemon rules](02-backend-daemon.md). `FailbackPolicy` defaults to `FAILBACK_NEW_AGENTS_IMMEDIATELY` on green while active replacements stay pinned. `FAILBACK_NEXT_TURN` waits for safe settlement. `FAILBACK_MANUAL` requires a confirmed switch. Render the service trace, never choose an account in the reducer.
 
 Read `RouteExecutionMode` from each `FallbackEntry` via its `RouteTarget`. `ROUTE_EXECUTION_MODE_LOCAL_EXECUTION` requires the same host. `ROUTE_EXECUTION_MODE_REMOTE_INFERENCE_LOCAL_EXECUTION` lets Studio vLLM serve inference and reserve/release only `inference_slot_lease_id`. On fallback and failback the origin retains execution authority, tool calls, worktree ownership and the SQLite WAL effect ledger. Never retarget pending commands or change the owner badge on pin updates. Only explicit `HandoffMission` transfers authority with a higher monotonic `handoff_fence`.

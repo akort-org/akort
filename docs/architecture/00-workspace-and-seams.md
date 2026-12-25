@@ -12,25 +12,26 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | --- | --- |
 | `proto/akort/v1/` | `common.proto` plus `mission.proto`, `tree.proto`, `plan.proto`, `pr.proto`, `routing.proto`, `environment.proto`, `search.proto`, `events.proto`. One package, `akort.v1`. |
 | `core/proto` | `build.rs` compiles the nine inputs into OUT_DIR. `src/lib.rs` exports `v1`, descriptors, checked ID/time conversions and generated tonic stubs. No persistence, policy, hand-maintained DTOs or UI. |
-| `daemon/kernel` | SQLite store, writer and `migrations/`, projected state, local IPC, clock, transcripts and telemetry rows, and the mesh connection registry. Depends on akort-proto. |
+| `daemon/kernel` | SQLite store, writer and `migrations/`, projected state, local IPC, clock, transcripts and telemetry rows, the mesh connection registry, and the plain provider data (`provider_catalog.rs`, `login_files.rs`). Depends on akort-proto. |
 | `daemon/containment` | Worker sandbox, egress proxy, process identity, leases and cgroup scopes. Depends on akort-proto and daemon/kernel. |
 | `daemon/authz` | Service-layer authorization, read scopes, agent tokens and the MCP server config types. Depends on akort-proto and daemon/kernel. |
 | `daemon/updater` | Signed update manifest, staging, activation and rollback. Depends on akort-proto and daemon/kernel. |
-| `daemon/routing` | Account pool, model governance and credential import. Depends on akort-proto and daemon/{kernel,containment,authz}. |
+| `daemon/routing` | Account pool, model governance, credential import and login scan, and the `AccountProviders` port. Depends on akort-proto and daemon/{kernel,containment,authz}, never on providers/core. |
 | `daemon/lanes` | Lane processes, contained git, bundles, quarantine, worktree pool and the credential vault. Depends on akort-proto, akort-mesh and daemon/{kernel,containment}. |
-| `providers/types` | Plain adapter data: descriptors, launch specs and launch environment. Depends on akort-proto and daemon/{kernel,containment,authz}. |
-| `providers/core` | `akort-providers`: the `RuntimeAdapter` trait, session pool, shared host and shim launch. Depends on providers/types, akort-proto, akort-shim and daemon/{kernel,containment,authz}. |
-| `providers/claude` | Claude Code adapter. Depends on providers/core, akort-shim and daemon/{kernel,containment,authz,routing}. |
-| `providers/codex` | Codex adapter. Depends on providers/core and daemon/{kernel,containment,authz,routing}. |
-| `providers/antigravity`, `providers/local-v1` | Antigravity ACP and Local /v1 adapters. Each depends on providers/core and daemon/{kernel,containment}. |
-| `providers/opencode` | OpenCode adapter. Depends on providers/core and daemon/{kernel,containment,authz}. |
+| `providers/types` | Plain adapter data: harness descriptors, launch specs and launch environment. Depends on akort-proto and daemon/{kernel,containment,authz}. |
+| `providers/core` | `akort-providers`: the `Provider` trait and its hooks, `ProviderRegistry`, the `RuntimeAdapter` trait, session pool, shared host and shim launch. Depends on providers/types, akort-proto, akort-shim and daemon/{kernel,containment,authz}. |
+| `providers/claude` | Claude Code provider. Depends on providers/core, akort-proto, akort-shim and daemon/{kernel,containment,authz,routing}. |
+| `providers/codex` | Codex provider. Depends on providers/core, akort-proto and daemon/{kernel,containment,authz,routing}. |
+| `providers/antigravity` | Antigravity ACP provider and its keyring isolation. Depends on providers/core, akort-proto and daemon/{kernel,containment,routing}. |
+| `providers/local-v1` | Local /v1 provider. Depends on providers/core, akort-proto and daemon/{kernel,containment}. |
+| `providers/opencode` | OpenCode provider. Depends on providers/core, akort-proto and daemon/{kernel,containment,authz}. |
 | `daemon/workspace` | Projects, project docs index, artifacts and the design engine. Depends on akort-proto, providers/types and daemon/{kernel,containment,authz}. |
 | `daemon/import` | Import of existing repos and sessions. Depends on akort-proto and daemon/{kernel,authz,workspace}. |
 | `daemon/mission` | Mission, scheduler, handoff, session-handle and scheduled-task decisions. Depends on akort-proto, akort-mesh, providers/types and daemon/{kernel,containment,authz,routing,workspace}. |
 | `daemon/plan-engine` | Plan gates, scope, commit DAG, lane verification and PR sync decisions. Depends on akort-proto and daemon/{kernel,containment,authz,routing,lanes,workspace,mission}. |
 | `daemon/runtime` | `AkortDaemon`, its command table and reads, the tonic server, event streams, the mesh host and the Atlas fixture. Depends on akort-proto, akort-mesh and every daemon crate above. |
 | `daemon/mcp` | MCP gateway, tool catalog, preamble and external server pool. Depends on akort-proto, providers/types and daemon/{kernel,containment,authz,workspace,mission,plan-engine,runtime}. |
-| `daemon/supervisor` | Adapter registry, dispatch runner, hibernation, outage recovery and the background workers. Depends on akort-proto, all `providers/` crates and every daemon crate above except daemon/lanes and daemon/import. |
+| `daemon/supervisor` | `provider_wiring.rs`, the only list of the installed providers, plus the dispatch runner, hibernation, outage recovery and the background workers. Depends on akort-proto, all `providers/` crates and every daemon crate above except daemon/lanes and daemon/import. |
 | `daemon/daemon` | Facade: `src/lib.rs` re-exports the public API of the crates above item by item. `src/bin/akortd.rs` owns boot and shutdown. Holds the integration tests. Depends on akort-proto, akort-mesh, akort-shim, providers/core and every daemon crate above. Adapter logs use the targets `akort_provider*`, so `RUST_LOG=akort_daemon=debug,akort_provider=debug` covers the daemon and its adapters. |
 | `daemon/evals` | Model-facing evals. Depends on daemon/daemon alone. |
 | `client/core` | The `AkortClient` trait, `Command`, the `AkortStore` reducer, sync, outbox, device identity and pure pairing. Depends on akort-proto and akort-mesh. No transport. |
@@ -47,6 +48,74 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | `apps/landing` | Independent Vite + React/TS OLED site for akort.dev. No daemon transport, provider sessions or access to client data. |
 
 Central dependency versions are `tonic = "0.14.10"`, `tonic-prost = "0.14.10"`, `tonic-prost-build = "0.14.10"` (build only), `prost = "0.14.6"`, `prost-types = "0.14.6"`, `tokio = "1.54"`, `tokio-stream = "0.1"`, `rusqlite = { version = "0.44", features = ["bundled"] }`, `serde`, `serde_json`, `thiserror`, `tracing`, `uuid` with v7, `chrono` and `parking_lot = "0.12"`. Resolve the specified patches in the lockfile. Use official `gpui = "0.3.0"` and `gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }` on Linux. Exclude `gpui-component` because it brings an incompatible fork. `uniffi = "0.33.0"` uses proc macros. Cargo tests require no external binding CLI.
+
+## Providers
+
+A provider is one crate that implements `Provider` (`providers/core/src/provider.rs`). The provider describes; the account engine in `daemon/routing` does all credential file work. No provider crate copies or deletes a login.
+
+`Provider` has these methods. None has a default body, so a new provider does not compile until it answers all of them.
+
+| Method | Answers |
+| --- | --- |
+| `meta` | Keys, labels, badge, turn support and notes, as `ProviderMeta`. |
+| `home` | How a runtime is pointed at an account home: an environment variable, an argument, or not at all. |
+| `runtime` | Builds the `RuntimeAdapter`, once the daemon runs. |
+| `auth_import` | Which login files can be copied, where they are found and how they are checked. |
+| `identity` | Whose login it is, as stored keys. |
+| `browser_login` | The CLI command that signs in, and whether the owner has to paste a code. |
+| `endpoint` | Whether the owner can add an endpoint, and whether it takes a stored key. |
+| `lifecycle` | Retires an old session binding on the owner's order. |
+| `held` | Why this machine cannot use the provider's accounts, or `None`. |
+
+**Capabilities are derived.** The five hooks from `auth_import` to `lifecycle` return `Option`. `ProviderRegistry` reads the account capabilities from the hooks and `home`; a provider cannot state them. The registry refuses to start with a login hook that has no isolated home or no `identity`, with a held provider that still offers a login, and with a repeated key.
+
+**Two phases.** `akortd` builds the registry before it opens the daemon, because the daemon needs the account rules at boot. It builds the runtimes afterwards.
+
+**Two views for the crates below.** `daemon/{routing,workspace,mission,plan-engine,lanes,runtime,mcp}` must not depend on `providers/core`. The provider crates use the account ledger in routing, so the edge would be a cycle for routing, and a change to a provider trait would rebuild the whole daemon. These crates read two things instead:
+
+- `ProviderCatalog` in `daemon/kernel` holds the plain facts, in display order.
+- `AccountProviders` in `daemon/routing` is the port the account engine asks about login files, identities and sign-in commands. `AccountPort` in `daemon/supervisor` answers it from the registry. Without a registry, `NoAccountProviders` refuses every call and logs `provider_registry_missing`.
+
+This check must print nothing:
+
+```sh
+for c in routing workspace mission plan-engine lanes runtime mcp; do cargo tree -p akort-daemon-$c --offline --prefix none | grep -E '^akort-providers ' && echo "BAD $c"; done
+```
+
+### Pasted-code sign-in
+
+`BrowserLogin::style` is `OpensBrowser` or `PasteCode`. With `PasteCode` the CLI prints a link and reads one line. The daemon takes the first link whose host the provider allows. The UI shows the link and a code field.
+
+- `EnvironmentService.ContinueAccountLogin` reports the state and the link, and hands over the code. Only the owner's device that started the sign-in can use it.
+- Each sign-in takes one code. If it fails, the owner starts again.
+- The code, the link and the CLI's output are never logged or stored. The call is not a command, so it leaves no receipt and no digest.
+- A sign-in succeeds only if the CLI also saved a usable login in the account home.
+
+### Antigravity isolation
+
+The Antigravity CLI looks for a login in the desktop keyring first, so an account home alone does not separate accounts. Every Antigravity host and sign-in therefore runs through bubblewrap:
+
+- `/run/user`, `$XDG_RUNTIME_DIR` and the live login folders (`~/.gemini`, `~/.antigravity`, `~/.config/antigravity`, T3 profiles, `~/.dbus`) are covered by empty folders. A safe SSH agent socket is put back.
+- The session bus address points to a path that does not exist. The variables that lead to the desktop session are removed.
+- A launch is refused when a cover would hide the state folder, the account home, the worktree or the CLI. It is also refused when the account home has no usable `antigravity-oauth-token`. `--allow-uncontained-local-workers` does not change this.
+
+Limits:
+
+- It works only on Linux with a working bubblewrap. Elsewhere the provider is held: no import, no sign-in and no launch, and the owner sees the reason.
+- Abstract sockets and the kernel keyring stay reachable for a process that looks for them.
+- A live login folder created after a launch is not covered in that launch. A `/run/user` that did not exist at launch is not covered either; the launch logs `antigravity_no_run_user`.
+- This keeps logins apart. It is not a sandbox: the CLI still sees the rest of the disk and the network.
+
+### Adding a provider
+
+1. Create `providers/<name>` and implement `Provider`. Return `None` for every hook that does not work end to end.
+2. Add its factory to `daemon/supervisor/src/provider_wiring.rs`.
+3. Add its account key to `ACCOUNT_PROVIDERS` in `core/proto/src/limits.rs`, and add a migration that extends the `account_sources.provider` CHECK. If the harness key is spelled differently, extend the two key mappings in `daemon/routing/src/routing/accounts.rs` and the one in `client/core/src/store/snapshot/selectors.rs`.
+4. With an `identity` hook, add its key kinds to `KINDS` in `core/proto/src/upstream_identity.rs`. Keys are stored, so a kind never changes afterwards. Test them against literal keys.
+5. With an `auth_import` hook, add its live folders to `LIVE_CLI_DIRS` in `daemon/routing/src/routing/live_homes.rs`. Startup fails without this.
+6. Add its model family to `daemon/routing/src/families.rs` if cross-family review should know it.
+7. Add its demo descriptor to `client/shadow/src/providers.rs`. The parity tests compare it with the daemon's.
+8. Run the edge check above. The UI needs no change: it draws providers from their descriptors.
 
 ## One execution path
 
