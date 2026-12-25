@@ -102,9 +102,23 @@ pub struct RuntimeWiring {
     pub endpoints: Option<Arc<dyn EndpointSource>>,
 }
 
+/// The account's endpoint is not the one the dispatch gate admitted the turn to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("its endpoint changed after the turn was admitted; not sent")]
+pub struct RouteMoved;
+
 /// The route endpoint of an account, keyed explicitly by the account; `None` means the account has no route.
 pub trait EndpointSource: Send + Sync {
     fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint>;
+
+    /// The endpoint one delivery may use; a source that knows what the dispatch gate admitted `intent_key` to refuses any other.
+    fn admitted_endpoint(
+        &self,
+        account_key: &str,
+        _intent_key: &str,
+    ) -> Result<Option<AccountEndpoint>, RouteMoved> {
+        Ok(self.endpoint(account_key))
+    }
 
     /// What to do about an account without an endpoint, when the source knows more than that it has none.
     fn refusal(&self, _account_key: &str) -> Option<&'static str> {

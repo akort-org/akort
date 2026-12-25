@@ -1,9 +1,9 @@
 //! The route endpoint an account is reached at: a `--route-endpoint` flag, else the address of an owner-added keyless local endpoint.
 
 use akort_proto::endpoint_uri::local_v1_uri;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
-use super::{AccountError, AccountSource, Binding, NewAccount, is_managed_source, list};
+use super::{AccountError, AccountSource, Binding, NewAccount, get, is_managed_source, list};
 use crate::error::{Rejection, issue};
 use crate::state::{AccountEndpoint, AccountMeta};
 use crate::v1::IssueCode;
@@ -19,16 +19,11 @@ pub fn managed_endpoint_rows(sql: &Connection) -> Result<Vec<AccountSource>, Acc
 
 /// Whether the owner added the row, so no flag may write its address or key into it.
 pub fn is_owner_added(sql: &Connection, account_id: &str) -> Result<bool, Rejection> {
-    sql.query_row(
-        "SELECT EXISTS (SELECT 1 FROM account_sources
-           WHERE account_id = ?1 AND provider_account_id <> 'legacy:' || account_id)",
-        params![account_id],
-        |row| row.get(0),
-    )
-    .map_err(|error| {
+    let row = get(sql, account_id).map_err(|error| {
         tracing::error!(%error, "account source owner read failed");
         issue(IssueCode::Unsupported)
-    })
+    })?;
+    Ok(row.as_ref().is_some_and(is_managed_source))
 }
 
 /// Refuses a new or changed local endpoint address that could never route; `was` is the stored binding of an update.

@@ -7,18 +7,21 @@ use std::sync::Arc;
 use akort_daemon::fixture::ids;
 use akort_daemon::harness::adapters::local_v1::{LocalOpenAiV1, LocalV1Config};
 use akort_daemon::harness::pool::{
-    LaunchSpec, PoolError, Prepared, RuntimeAdapter, SessionBinding, SessionKey, TurnAttempt,
-    TurnRequest,
+    LaunchSpec, PoolError, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
 };
+use akort_daemon::harness::settle::TurnLedger;
 use akort_daemon::routing::accounts::{SecretScheme, account_secret_ref};
 use akort_daemon::routing::endpoints::{RouteEndpoints, reconcile_route_endpoints};
 use akort_daemon::routing::governance::{self, ApprovalScope, ApprovalTuple};
-use akort_daemon::state::AccountEndpoint;
+use akort_daemon::state::{AccountEndpoint, SecretRef};
 use akort_daemon::{AkortDaemon, v1};
 use axum::{Router, routing::post};
 use parking_lot::Mutex;
 
 use crate::common::{self, TestDir, assert_accepted, assert_rejected, owner};
+
+mod delivery;
+mod owner_rows;
 
 const ACCOUNT: &str = "gpu-own";
 const GPU: &str = "https://gpu.example/v1";
@@ -33,6 +36,17 @@ fn flags(url: &str) -> Flags {
         secret: None,
     };
     BTreeMap::from([(ACCOUNT.to_owned(), endpoint)])
+}
+
+fn local_route() -> v1::RouteTarget {
+    v1::RouteTarget {
+        environment_id: ids::ENV_LOCAL.into(),
+        harness_key: ids::HARNESS_LOCAL_V1.into(),
+        model_key: ids::MODEL_QWEN.into(),
+        pool_key: ids::POOL_STUDIO_GPU.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    }
 }
 
 struct Host {
@@ -125,13 +139,14 @@ impl Host {
         })
     }
 
-    fn adapter(&self, flags: &Flags) -> LocalOpenAiV1 {
-        let source = RouteEndpoints::new(self.daemon.clone(), flags.clone());
+    fn adapter_with(&self, flags: &Flags, ledger: Arc<TurnLedger>) -> LocalOpenAiV1 {
+        let source = RouteEndpoints::new(self.daemon.clone(), flags.clone(), ledger);
         LocalOpenAiV1::new(LocalV1Config::default()).with_endpoints(Arc::new(source))
     }
 
     async fn refusal(&self) -> String {
-        match turn(&self.adapter(&Flags::new()), ACCOUNT).await {
+        let ledger = Arc::new(TurnLedger::manual(self.daemon.clone()));
+        match open_session(&self.adapter_with(&Flags::new(), ledger)).await {
             Err(PoolError::LaunchRefused(message)) => message,
             other => panic!("expected a refused launch, got {other:?}"),
         }
@@ -143,14 +158,7 @@ impl Host {
             tx.put(v1::FallbackPolicy {
                 r#ref: Some(tx.make_ref("policies", "policy-implementer", 1)),
                 scope: Some(v1::fallback_policy::Scope::RoleKey("implementer".into())),
-                primary: Some(v1::RouteTarget {
-                    environment_id: ids::ENV_LOCAL.into(),
-                    harness_key: ids::HARNESS_LOCAL_V1.into(),
-                    model_key: ids::MODEL_QWEN.into(),
-                    pool_key: ids::POOL_STUDIO_GPU.into(),
-                    effort_key: None,
-                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
-                }),
+                primary: Some(local_route()),
                 ..Default::default()
             });
             let now_ms = tx.now.timestamp_millis();
@@ -200,6 +208,35 @@ impl Host {
         (child, card)
     }
 
+    /// The owner's standing approval of what the card asked.
+    async fn grant(&self, binding: v1::ModelApprovalBinding, scope: ApprovalScope) {
+        let granted = self.daemon.host(move |tx| {
+            let refused = |_| akort_daemon::error::issue(v1::IssueCode::Unsupported);
+            let tuple = ApprovalTuple::from_binding(&binding).map_err(refused)?;
+            let approval_id: String = tx
+                .sql
+                .query_row(
+                    "SELECT approval_id FROM model_approval_bindings WHERE state = 'pending' AND route_spec = ?1",
+                    [&binding.route_spec],
+                    |row| row.get(0),
+                )
+                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::NotFound))?;
+            governance::decide_approval_with_scope(
+                tx.sql,
+                "implementer",
+                &approval_id,
+                &tuple,
+                true,
+                scope,
+                "owner",
+                tx.now.timestamp_millis(),
+            )
+            .map_err(refused)
+        });
+        let grant = granted.await.expect("host").expect("grant");
+        assert!(grant.is_some());
+    }
+
     async fn approve(&self, card: &(String, v1::ModelApprovalBinding)) -> v1::Receipt {
         let request = v1::ApproveModelRequest {
             meta: common::meta(common::local(), 0),
@@ -213,29 +250,17 @@ impl Host {
     }
 }
 
-/// Opens a session of `account` and sends one turn.
-async fn turn(adapter: &LocalOpenAiV1, account: &str) -> Result<(), PoolError> {
+/// Opens a session of the owner's account.
+async fn open_session(adapter: &LocalOpenAiV1) -> Result<(), PoolError> {
     let key = SessionKey {
         agent_id: "agent-1".into(),
         harness_key: ids::HARNESS_LOCAL_V1.into(),
         provider_key: "local".into(),
-        account_key: account.into(),
+        account_key: ACCOUNT.into(),
     };
     let binding = SessionBinding::fresh(Prepared::default());
-    let launch = adapter
-        .spawn(&key, &LaunchSpec::default(), &binding)
-        .await?;
-    let request = TurnRequest {
-        attempt: TurnAttempt {
-            intent_key: "intent-1".into(),
-            turn_id: "turn-1".into(),
-            turn_generation: 1,
-        },
-        thread_id: "thread".into(),
-        text: "hello".into(),
-        replay: None,
-    };
-    adapter.deliver_turn(&launch, &request).await.map(drop)
+    let opened = adapter.spawn(&key, &LaunchSpec::default(), &binding).await;
+    opened.map(drop)
 }
 
 /// A server that answers only `/v1/chat/completions` and records which `name` was called.
@@ -272,8 +297,7 @@ async fn an_endpoint_added_in_the_app_is_dispatched_to_and_called() {
     });
     assert_eq!(pinned, ACCOUNT);
 
-    let adapter = host.adapter(&Flags::new());
-    turn(&adapter, &pinned).await.expect("a delivered turn");
+    host.deliver(&Flags::new()).await;
     assert_eq!(*calls.lock(), ["own"]);
     host.daemon.shutdown();
 }
@@ -284,13 +308,12 @@ async fn a_changed_address_moves_the_calls_and_the_probe_epoch() {
     let calls = Arc::default();
     let (first, second) = (serve("first", &calls).await, serve("second", &calls).await);
     host.add(&first, None).await;
-    let adapter = host.adapter(&Flags::new());
-    turn(&adapter, ACCOUNT).await.expect("first address");
+    host.deliver(&Flags::new()).await;
     host.update(|row| row.label = "Renamed".into()).await;
     assert_eq!(host.stored(), (Some(first), 1), "a label moves nothing");
     host.update(|row| row.base_url = Some(second.clone())).await;
     assert_eq!(host.stored(), (Some(second), 2));
-    turn(&adapter, ACCOUNT).await.expect("second address");
+    host.deliver(&Flags::new()).await;
     assert_eq!(*calls.lock(), ["first", "second"]);
     host.daemon.shutdown();
 }
@@ -308,31 +331,7 @@ async fn a_changed_address_invalidates_an_open_card_and_a_standing_grant() {
 
     let (_, card) = host.spawned().await;
     let (_, binding) = card.expect("the new address asks again");
-    let granted = host.daemon.host(move |tx| {
-        let refused = |_| akort_daemon::error::issue(v1::IssueCode::Unsupported);
-        let tuple = ApprovalTuple::from_binding(&binding).map_err(refused)?;
-        let approval_id: String = tx
-            .sql
-            .query_row(
-                "SELECT approval_id FROM model_approval_bindings WHERE state = 'pending' AND route_spec = ?1",
-                [&binding.route_spec],
-                |row| row.get(0),
-            )
-            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::NotFound))?;
-        governance::decide_approval_with_scope(
-            tx.sql,
-            "implementer",
-            &approval_id,
-            &tuple,
-            true,
-            ApprovalScope::Mission,
-            "owner",
-            tx.now.timestamp_millis(),
-        )
-        .map_err(refused)
-    });
-    let grant = granted.await.expect("host").expect("grant");
-    assert!(grant.is_some());
+    host.grant(binding, ApprovalScope::Mission).await;
     let (_, card) = host.spawned().await;
     assert!(card.is_none(), "the mission grant covers this address");
 
@@ -404,13 +403,11 @@ async fn a_flag_wins_and_the_owners_address_returns_without_it() {
     assert_eq!(row.generation, generation + 1, "old approvals are stale");
     host.update(|row| row.label = "Renamed".into()).await;
     assert_eq!(host.stored().0, Some(flagged), "a sync keeps the flag");
-    let adapter = host.adapter(&flag);
-    turn(&adapter, ACCOUNT).await.expect("the flag's address");
+    host.deliver(&flag).await;
 
     let host = host.restarted(&Flags::new()).await;
     assert_eq!(host.stored().0, Some(own));
-    let adapter = host.adapter(&Flags::new());
-    turn(&adapter, ACCOUNT).await.expect("the owner's address");
+    host.deliver(&Flags::new()).await;
     assert_eq!(*calls.lock(), ["flag", "own"]);
     host.daemon.shutdown();
 }
@@ -514,7 +511,7 @@ async fn without_any_route_there_is_a_refusal_and_no_default_port() {
     let refused = host.refusal().await;
     assert!(refused.contains("no route endpoint"), "{refused}");
     let bare = LocalOpenAiV1::new(LocalV1Config::default());
-    let refused = turn(&bare, ACCOUNT).await;
+    let refused = open_session(&bare).await;
     assert!(
         matches!(&refused, Err(PoolError::LaunchRefused(message)) if message.contains("no route endpoint")),
         "{refused:?}"

@@ -2133,6 +2133,7 @@ async fn run(
     let endpoints = akort_daemon::routing::endpoints::RouteEndpoints::new(
         daemon.clone(),
         args.route_endpoints.clone(),
+        turn_ledger.clone(),
     );
     let adapters = providers.runtimes(&RuntimeWiring {
         host: Arc::new(akort_daemon::process::ProcfsHost),

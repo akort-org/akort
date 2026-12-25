@@ -249,9 +249,9 @@ mod tests {
         };
         let adapter = provider.adapter(&wiring);
         assert!(adapter.observer().is_some());
-        let route = adapter.route("known").expect("a wired route");
-        assert_eq!(route.models.port_u16(), Some(9));
-        assert!(adapter.route("unknown").is_err());
+        let route = adapter.route("known", None).expect("a wired route");
+        assert_eq!(route.completions.port_u16(), Some(9));
+        assert!(adapter.route("unknown", None).is_err());
 
         let runtime = provider.runtime(&wiring);
         assert_eq!(runtime.adapter_key(), META.harness_key);

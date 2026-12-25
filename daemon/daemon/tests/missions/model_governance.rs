@@ -4165,8 +4165,8 @@ async fn f524_reconcile_preserves_disabled_and_unrelated_sources() {
                     "INSERT INTO account_sources (account_id, provider, provider_account_id,
                        source_kind, priority, enabled, refresh_owner, home_path, base_url, secret_ref,
                        generation, created_at_ms, updated_at_ms)
-                     VALUES ('acct-disabled', 'codex', 'legacy:acct-disabled', 'custom', 100,
-                             0, 'none', NULL, 'https://old.example/v1', NULL, 2, 0, 0)",
+                     VALUES ('acct-disabled', 'codex', 'legacy:acct-disabled', 'local', 100, 0,
+                             'local_harness', '/legacy/accounts/acct-disabled', NULL, NULL, 2, 0, 0)",
                     [],
                 )
                 .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;

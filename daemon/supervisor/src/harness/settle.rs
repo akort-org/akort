@@ -19,7 +19,9 @@ use crate::routing::governance::{
     self, ApprovalRequester, ChainEntry, DispatchKind, EffectivePolicy, GovernanceError,
     GovernanceInput,
 };
-use crate::state::{ActiveAttempt, AgentHold, AttemptKey, AttemptKind, AttemptPhase, HoldReason};
+use crate::state::{
+    AccountEndpoint, ActiveAttempt, AgentHold, AttemptKey, AttemptKind, AttemptPhase, HoldReason,
+};
 use crate::storage::Tx;
 pub use crate::turns::OutageClose;
 pub(crate) use crate::turns::{accept_attempt_in_tx, clear_attempt_in_tx, record_usage_in_tx};
@@ -418,6 +420,13 @@ impl TurnLedger {
             .governance
             .get(intent_key)
             .cloned()
+    }
+
+    /// Whether the dispatch gate admitted `intent_key` to exactly `endpoint`; false for a turn it never admitted.
+    pub(crate) fn admitted_to(&self, intent_key: &str, endpoint: Option<&AccountEndpoint>) -> bool {
+        self.dispatched_governance(intent_key).is_some_and(|gov| {
+            gov.endpoint_fingerprint == endpoint.map(governance::endpoint_fingerprint)
+        })
     }
 
     pub(crate) fn forget_governance(&self, intent_key: &str) {

@@ -40,6 +40,7 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use self::mcp_client::{McpBinding, Toolset, error_content};
+use self::route::Route;
 use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
 use akort_daemon_kernel::Io;
 pub(crate) use akort_daemon_kernel::net::tls_client_config;
@@ -57,11 +58,12 @@ use akort_providers::pool::{
 };
 
 pub mod provider;
+mod route;
 
 pub mod secret_ref {
     pub use akort_daemon_kernel::secret_ref::{Stat, check_stat, read_file, resolve};
 }
-use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
+use akort_daemon_kernel::state::AccountEndpoint;
 
 const ACCEPTED_INTENTS_KEPT: usize = 256;
 const TOOL_RESULT_PLACEHOLDER: &str =
@@ -613,37 +615,6 @@ impl Default for LocalV1Config {
 
 type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-/// The URLs and bearer source one account's turns use.
-struct Route {
-    completions: Uri,
-    models: Uri,
-    epoch: u64,
-    auth: RouteAuth,
-}
-
-enum RouteAuth {
-    Anonymous,
-    Config(ApiKeySource),
-    Ref(SecretRef),
-}
-
-impl RouteAuth {
-    /// The bearer, re-read on every call so rotation needs no restart.
-    async fn bearer(&self) -> Result<Option<Zeroizing<String>>, String> {
-        match self {
-            Self::Anonymous => Ok(None),
-            Self::Config(source) => source.resolve(),
-            Self::Ref(secret @ SecretRef::Env(_)) => secret_ref::resolve(secret).map(Some),
-            Self::Ref(secret @ SecretRef::File(_)) => {
-                let secret = secret.clone();
-                tokio::task::spawn_blocking(move || secret_ref::resolve(&secret).map(Some))
-                    .await
-                    .map_err(|err| format!("secret read aborted: {err}"))?
-            }
-        }
-    }
-}
-
 struct SessionState {
     transcript: Vec<Value>,
     accepted: VecDeque<(String, TurnAccepted)>,
@@ -845,35 +816,6 @@ impl LocalOpenAiV1 {
         self.observer.as_ref()
     }
 
-    fn route(&self, account_key: &str) -> Result<Route, PoolError> {
-        let refused = |message: String| PoolError::LaunchRefused(format!("local-v1 {message}"));
-        if let Some(message) = &self.tls_error {
-            return Err(refused(message.clone()));
-        }
-        let epoch = self
-            .endpoints
-            .as_ref()
-            .map_or(0, |endpoints| endpoints.route_epoch(account_key));
-        let found = match &self.endpoints {
-            Some(endpoints) => endpoints.endpoint(account_key).map(|endpoint| {
-                let auth = endpoint.secret.map_or(RouteAuth::Anonymous, RouteAuth::Ref);
-                (endpoint.url, auth)
-            }),
-            None => self.config.base_url.clone().map(|base| {
-                let key = self.config.api_key.clone();
-                (base, key.map_or(RouteAuth::Anonymous, RouteAuth::Config))
-            }),
-        };
-        let (base, auth) = found
-            .ok_or_else(|| refused(provider::no_route(self.endpoints.as_deref(), account_key)))?;
-        Ok(Route {
-            completions: local_v1_uri(&base, "chat/completions").map_err(&refused)?,
-            models: local_v1_uri(&base, "models").map_err(&refused)?,
-            epoch,
-            auth,
-        })
-    }
-
     fn session(&self, external_session_id: &str) -> Result<Arc<Session>, PoolError> {
         self.sessions
             .lock()
@@ -893,7 +835,7 @@ impl LocalOpenAiV1 {
         keep_existing: bool,
     ) -> Result<SessionLaunch, PoolError> {
         let mcp_target = self.mcp_target(key, spec)?;
-        self.route(&key.account_key)?
+        self.route(&key.account_key, None)?
             .auth
             .bearer()
             .await
@@ -2001,7 +1943,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                     launch.external_session_id
                 )));
             }
-            let route = self.route(&session.account_key)?;
+            let route = self.route(&session.account_key, Some(&attempt.intent_key))?;
             let mut state = session.state.lock().await;
             if *session.terminated.borrow() {
                 return Err(PoolError::TurnRejected(format!(
@@ -2211,11 +2153,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                     Err(_) => ProbeOutcome::Unsupported,
                 };
             }
-            let target = || {
-                self.route(account_key)
-                    .ok()
-                    .map(|route| (route.models, route.epoch))
-            };
+            let target = || self.probe_route(account_key);
             for _ in 0..PROBE_ROUNDS {
                 let Some(before) = target() else {
                     return ProbeOutcome::Unsupported;
