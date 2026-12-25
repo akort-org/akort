@@ -100,7 +100,7 @@ impl AkortDaemon {
                         storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
                         remote::backfill_reservations(tx)?;
-                        let report = mesh::boot_reconcile(tx, &mesh_boot)?;
+                        let report = mesh::boot_reconcile(tx)?;
                         mesh::host_keys::converge_rotation(tx, &mesh_boot)?;
                         // Sync local/fence phase; the async CLIProxy probe + transactional settle runs in akortd boot before Mode 2 / live refreshes.
                         crate::routing::accounts::recover_moves_at_boot(tx)?;

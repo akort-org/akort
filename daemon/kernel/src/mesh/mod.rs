@@ -408,10 +408,12 @@ pub enum MeshEffect {
     DeviceRevoked(String),
     Pin(PeerPin),
     PeerRevoked(String),
+    /// Replaces the whole registry with the rows read at boot.
+    Reconcile(Registry),
 }
 
-#[derive(Default)]
-struct Registry {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registry {
     grants: HashMap<String, Arc<DeviceGrant>>,
     grant_by_static: HashMap<[u8; 32], String>,
     pins: HashMap<String, PeerPin>,
@@ -572,6 +574,10 @@ impl MeshRuntime {
                             pin.revoked = true;
                         }
                         Some(format!("{PEER_DEVICE_PREFIX}{env_id}"))
+                    }
+                    MeshEffect::Reconcile(rows) => {
+                        *registry = rows;
+                        None
                     }
                 }
             };
@@ -861,12 +867,12 @@ fn load_registry(sql: &rusqlite::Connection) -> Result<Registry, Rejection> {
     Ok(registry)
 }
 
-/// Mirrors grants and pins into the runtime and lists reserved promotions B6 must settle (S7/S8).
-pub fn boot_reconcile(tx: &mut Tx, runtime: &MeshRuntime) -> Result<BootReport, Rejection> {
+/// Mirrors grants and pins into the runtime once `tx` commits; lists reserved promotions B6 must settle (S7/S8).
+pub fn boot_reconcile(tx: &mut Tx) -> Result<BootReport, Rejection> {
     let registry = load_registry(tx.sql())?;
     let device_grants = registry.grants.len();
     let peer_pins = registry.pins.len();
-    *runtime.inner.registry.write() = registry;
+    tx.after_commit(MeshEffect::Reconcile(registry));
     let reserved_promotions = tx
         .sql()
         .prepare(
