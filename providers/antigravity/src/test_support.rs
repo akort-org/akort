@@ -17,7 +17,9 @@ use akort_providers::pool::{
     terminate_verified,
 };
 
-use crate::{AcpConfig, AcpRuntime, BinaryLookup, HOST_FILE, HostRecord, ManagedLaunch};
+use crate::{
+    AcpConfig, AcpRuntime, BinaryLookup, HOST_FILE, HostRecord, KeyringIsolation, ManagedLaunch,
+};
 
 pub(crate) const ACCOUNT: &str = "acct-1";
 
@@ -109,6 +111,7 @@ impl World {
             },
             home_flag: "--gemini-dir",
             app_data: "antigravity-acp",
+            keyring: KeyringIsolation::Proven,
         }
     }
 

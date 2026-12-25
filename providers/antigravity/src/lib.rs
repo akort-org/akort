@@ -3,6 +3,9 @@
 mod account_home;
 mod binary;
 mod fifo;
+mod identity;
+mod lifecycle;
+pub mod provider;
 #[cfg(all(test, unix))]
 mod test_support;
 
@@ -44,7 +47,7 @@ use akort_providers::shared_host::{
 use akort_providers::shim::McpBridge;
 
 use account_home::ManagedHosts;
-pub use account_home::ManagedLaunch;
+pub use account_home::{KeyringIsolation, ManagedLaunch};
 pub use binary::BinaryLookup;
 
 const PROTOCOL_VERSION: u64 = 1;

@@ -11,6 +11,16 @@ use parking_lot::Mutex;
 use crate::AcpConfig;
 use crate::binary::{BinaryLookup, resolve_binary};
 
+const KEYRING_HELD: &str = "Akort cannot yet keep Antigravity away from this computer's keyring, so it could run on another account's login.";
+
+/// Whether a launch is known to be unable to reach a login in the user's keyring, which no account home shuts out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringIsolation {
+    /// Every launch is refused before anything is started.
+    Unproven,
+    Proven,
+}
+
 /// How a host is started on an account home instead of the user's own login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedLaunch {
@@ -19,6 +29,7 @@ pub struct ManagedLaunch {
     pub home_flag: &'static str,
     /// The folder below the home that holds the login, passed as `--app-data-dir`.
     pub app_data: &'static str,
+    pub keyring: KeyringIsolation,
 }
 
 /// Apart from the hosts of older builds, which run on the user's own login and must never be adopted.
@@ -72,6 +83,9 @@ impl ManagedHosts {
         key: &SessionKey,
         spec: &LaunchSpec,
     ) -> Result<PathBuf, PoolError> {
+        if self.launch.keyring == KeyringIsolation::Unproven {
+            return Err(PoolError::LaunchRefused(KEYRING_HELD.into()));
+        }
         let provider = config.adapter_key;
         let refused = |reason: String| PoolError::LaunchRefused(format!("{provider}: {reason}"));
         let state_dir = config
