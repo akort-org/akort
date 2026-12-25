@@ -39,14 +39,16 @@ pub enum NamedSignInPhase {
 /// A sign-in the host opened.
 #[derive(Debug, Clone)]
 struct Opened {
+    attempt_id: u64,
     request_id: String,
     /// Why it could not finish, once it failed and the host said so.
     blocker: Option<String>,
 }
 
 impl Opened {
-    fn new(request_id: String) -> Self {
+    fn new(attempt_id: u64, request_id: String) -> Self {
         Self {
+            attempt_id,
             request_id,
             blocker: None,
         }
@@ -277,6 +279,12 @@ impl DesktopSession {
         attempt_id
     }
 
+    /// `None` once the sign-in was dismissed or replaced.
+    fn opened_as(&mut self, request_id: &str) -> Option<&mut Opened> {
+        let mut shown = self.named_sign_ins.iter_mut();
+        shown.find_map(|sign_in| sign_in.opened_as(request_id))
+    }
+
     /// `answer` is the request id of a sign-in the host opened.
     fn named_sign_in_answered(
         &mut self,
@@ -298,7 +306,7 @@ impl DesktopSession {
         };
         match answer {
             Ok(request_id) if sign_in.attempt_id == attempt_id => {
-                sign_in.attempt = Attempt::Open(Opened::new(request_id));
+                sign_in.attempt = Attempt::Open(Opened::new(attempt_id, request_id));
                 sign_in.earlier = None;
             }
             Err(refusal) if sign_in.attempt_id == attempt_id => {
@@ -322,7 +330,10 @@ impl DesktopSession {
             }
             // The host runs one sign-in per account, so an open newer attempt means this one is over.
             Ok(request_id) if !matches!(sign_in.attempt, Attempt::Open(_)) => {
-                sign_in.earlier = Some(Opened::new(request_id));
+                let shown = sign_in.earlier.as_ref().map(|opened| opened.attempt_id);
+                if shown.is_none_or(|shown| shown < attempt_id) {
+                    sign_in.earlier = Some(Opened::new(attempt_id, request_id));
+                }
             }
             Ok(_) | Err(_) => {}
         }
@@ -357,10 +368,11 @@ impl DesktopSession {
                 tracing::warn!(%provider, duplicate, "a sign-in ended without a new account");
                 if !duplicate {
                     this.update(cx, |session, cx| {
+                        if session.opened_as(&request_id).is_none() {
+                            return;
+                        }
                         session.read_login_blocker(&provider, cx, move |session, blocker| {
-                            let mut shown = session.named_sign_ins.iter_mut();
-                            let opened = shown.find_map(|one| one.opened_as(&request_id))?;
-                            opened.blocker = Some(blocker);
+                            session.opened_as(&request_id)?.blocker = Some(blocker);
                             Some(())
                         });
                     })

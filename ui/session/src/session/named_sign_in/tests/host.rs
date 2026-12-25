@@ -44,6 +44,8 @@ fn receipt(request_id: &str, (phase, code): Settled) -> v1::Receipt {
 pub(super) struct Host {
     /// Answers to the next sign-ins; without one the demo host answers.
     pub(super) answers: Mutex<VecDeque<Settled>>,
+    /// The next sign-in's answer waits until the sender is used.
+    held_answer: Mutex<Option<oneshot::Receiver<()>>>,
     /// Request ids of the sign-ins asked for.
     asked: Mutex<Vec<String>>,
     /// The `login_blocker` of every provider.
@@ -76,7 +78,13 @@ impl Host {
             self.asked.lock().push(meta.client_request_id.clone());
             if let Some(settled) = self.answers.lock().pop_front() {
                 let answer = as_answer(receipt(&meta.client_request_id, settled)).expect("receipt");
-                return Box::pin(async { Ok(answer) });
+                let held = self.held_answer.lock().take();
+                return Box::pin(async move {
+                    if let Some(held) = held {
+                        held.await.expect("the test lets the answer go");
+                    }
+                    Ok(answer)
+                });
             }
         }
         if !request.is::<v1::ListAccountSourcesRequest>() {
@@ -214,6 +222,20 @@ impl Page {
         self.session.update(cx, |s, cx| {
             s.start_named_sign_in(provider, "Work", cx);
         });
+    }
+
+    /// Starts a sign-in whose answer waits for the sender.
+    pub(super) fn start_held(
+        &self,
+        cx: &mut TestAppContext,
+        provider: &str,
+        answer: Settled,
+    ) -> oneshot::Sender<()> {
+        let (release, held) = oneshot::channel();
+        *self.host.held_answer.lock() = Some(held);
+        self.start(cx, provider, answer);
+        self.settle(cx);
+        release
     }
 
     /// The host settles the sign-in it was asked for as the `index`th.

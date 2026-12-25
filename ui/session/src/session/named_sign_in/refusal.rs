@@ -80,11 +80,10 @@ fn refusal_of(title: &str, name: &str, receipt: &v1::Receipt) -> Option<Refusal>
         ),
         _ => (RefusedAt::SignIn, format!("{detail}.")),
     };
-    let is_specific = at == RefusedAt::Name
-        || matches!(
-            code,
-            Some(v1::IssueCode::GateBlocked | v1::IssueCode::PermissionDenied)
-        );
+    let is_generic = matches!(
+        code,
+        None | Some(v1::IssueCode::Unsupported | v1::IssueCode::ProviderFailure)
+    );
     tracing::warn!(
         provider = title,
         ?at,
@@ -94,7 +93,7 @@ fn refusal_of(title: &str, name: &str, receipt: &v1::Receipt) -> Option<Refusal>
     Some(Refusal {
         at,
         message,
-        is_generic: !is_specific,
+        is_generic,
     })
 }
 
@@ -137,5 +136,13 @@ mod tests {
         assert_eq!(denied.at, RefusedAt::SignIn);
         assert!(denied.message.contains("permission denied"));
         assert!(!denied.is_generic);
+        assert!(of(Some(v1::IssueCode::ProviderFailure)).is_generic);
+        for code in [
+            v1::IssueCode::IdempotencyConflict,
+            v1::IssueCode::NotFound,
+            v1::IssueCode::StaleTurn,
+        ] {
+            assert!(!of(Some(code)).is_generic, "{code:?}");
+        }
     }
 }

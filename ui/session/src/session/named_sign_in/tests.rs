@@ -101,6 +101,11 @@ fn a_specific_sign_in_refusal_is_not_replaced_by_a_blocker(cx: &mut TestAppConte
             "This machine does not accept that name. Choose another one.",
         ),
         (IssueCode::GateBlocked, RefusedAt::SignIn, still_open),
+        (
+            IssueCode::NotFound,
+            RefusedAt::SignIn,
+            "Sign-in did not start: target not found.",
+        ),
     ] {
         page.start(cx, "codex", refused(code));
         page.settle(cx);
@@ -149,6 +154,40 @@ fn a_replaced_sign_ins_failure_does_not_change_the_newer_one(cx: &mut TestAppCon
     page.settle(cx);
     assert_eq!(page.phase(cx), Phase::Open);
     *page.host.blocker.lock() = "";
+    page.end(cx, 1, FAILED);
+    page.settle(cx);
+    assert_eq!(page.phase(cx), failure(NOT_FINISHED));
+}
+
+#[gpui::test]
+fn a_sign_in_that_is_not_shown_any_more_asks_for_no_blocker(cx: &mut TestAppContext) {
+    let page = Page::open(cx);
+    *page.host.blocker.lock() = BLOCKER;
+    page.start(cx, "codex", OPENED);
+    page.settle(cx);
+    page.start(cx, "codex", OPENED);
+    page.settle(cx);
+    let before = page.listings();
+    page.end(cx, 0, FAILED);
+    page.settle(cx);
+    page.session.update(cx, |s, cx| {
+        s.dismiss_named_sign_in("codex", "codex-work", cx);
+    });
+    page.end(cx, 1, FAILED);
+    page.settle(cx);
+    assert_eq!(page.listings(), before);
+}
+
+#[gpui::test]
+fn a_late_answer_does_not_hide_a_newer_earlier_sign_in(cx: &mut TestAppContext) {
+    let page = Page::open(cx);
+    let first = page.start_held(cx, "codex", OPENED);
+    let second = page.start_held(cx, "codex", OPENED);
+    let third = page.start_held(cx, "codex", refused(IssueCode::GateBlocked));
+    for release in [second, first, third] {
+        release.send(()).expect("still asked");
+        page.settle(cx);
+    }
     page.end(cx, 1, FAILED);
     page.settle(cx);
     assert_eq!(page.phase(cx), failure(NOT_FINISHED));
