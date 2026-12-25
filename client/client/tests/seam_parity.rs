@@ -1,6 +1,8 @@
 //! Shadow ↔ loopback gRPC seam parity: each scenario runs the same `AkortStore` code on both `BackendMode`s and compares observations.
 
 mod common;
+#[path = "seam_parity/providers.rs"]
+mod providers;
 
 use std::fmt::Debug;
 use std::future::Future;
