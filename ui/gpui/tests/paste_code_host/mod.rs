@@ -1,13 +1,14 @@
-//! The app over the in-memory host, whose sign-ins wait for a pasted code; the right one adds the account.
+//! The app over the demo host, whose found logins a test sets and whose pasted codes it can read.
 
 use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
+pub use akort_client::shadow::atlas::{REJECTED_SIGN_IN_CODE, SIGN_IN_URL};
 use akort_client::{
-    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, MemoryDeviceStorage,
-    Rpc, connect, v1,
+    AkortClient, AkortStore, BackendMode, DeviceScope, Inbound, MemoryDeviceStorage, Rpc, connect,
+    v1,
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use akort_gpui::RootView;
@@ -22,7 +23,6 @@ use gpui::{
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 
-pub const LINK: &str = "https://accounts.google.com/o/oauth2/auth?state=l1nk";
 /// The whole address the sign-in ends on.
 pub const LANDING: &str = "https://antigravity.example/done?code=4/c0de&scope=a%20b";
 
@@ -30,13 +30,7 @@ pub const LANDING: &str = "https://antigravity.example/done?code=4/c0de&scope=a%
 pub struct Host {
     /// What a search of the host's computer finds.
     logins: Vec<v1::DetectedLogin>,
-    launched: Mutex<Option<v1::LaunchLocalAccountLoginRequest>>,
     pub codes: Mutex<Vec<String>>,
-}
-
-fn cast<R: 'static>(value: impl Any) -> R {
-    let value: Box<dyn Any> = Box::new(value);
-    *value.downcast().expect("the answer of this call")
 }
 
 struct ScriptedClient {
@@ -46,18 +40,8 @@ struct ScriptedClient {
 
 impl ScriptedClient {
     fn answer<R: Send + 'static>(&self, request: &dyn Any, ask: impl FnOnce() -> Rpc<R>) -> Rpc<R> {
-        if let Some(launch) = request.downcast_ref::<v1::LaunchLocalAccountLoginRequest>() {
-            *self.host.launched.lock() = Some(launch.clone());
-            let receipt = v1::Receipt {
-                client_request_id: launch.meta.clone().unwrap_or_default().client_request_id,
-                phase: Some(v1::ReceiptPhase::Accepted as i32),
-                ..Default::default()
-            };
-            return Box::pin(async { Ok(cast(receipt)) });
-        }
         if let Some(call) = request.downcast_ref::<v1::ContinueAccountLoginRequest>() {
-            let told = self.told(call.code.as_deref());
-            return Box::pin(async move { told.await.map(cast) });
+            self.host.codes.lock().extend(call.code.clone());
         }
         let listed = ask();
         if !request.is::<v1::ListAccountSourcesRequest>() {
@@ -73,26 +57,6 @@ impl ScriptedClient {
                 ..Default::default()
             });
             Ok(page)
-        })
-    }
-
-    fn told(&self, code: Option<&str>) -> Rpc<v1::ContinueAccountLoginResponse> {
-        let state = |state: v1::AccountLoginState, link: &str| v1::ContinueAccountLoginResponse {
-            state: Some(state as i32),
-            sign_in_url: link.to_owned(),
-        };
-        let Some(code) = code else {
-            return Box::pin(async move { Ok(state(v1::AccountLoginState::AwaitingCode, LINK)) });
-        };
-        self.host.codes.lock().push(code.to_owned());
-        if code != LANDING {
-            return Box::pin(async { Err(ClientError::Conflict("ended".into())) });
-        }
-        let launch = self.host.launched.lock().take().expect("a sign-in");
-        let added = self.inner.launch_local_account_login(launch);
-        Box::pin(async move {
-            added.await?;
-            Ok(state(v1::AccountLoginState::Finishing, ""))
         })
     }
 }

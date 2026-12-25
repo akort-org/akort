@@ -1,34 +1,61 @@
-//! The demo host's named sign-in: the provider's login succeeds at once, so the account is there when its receipt completes.
+//! The demo host's named sign-in: a browser one succeeds at once, one with a pasted code waits in `account_login`.
 
-use akort_proto::account_name::{account_home_path, named_account};
+use akort_proto::account_name::{NamedAccount, account_home_path, named_account};
 
-use super::{ACCOUNTS_ROOT, Binding, SOURCE_REF_KIND, stored_source};
-use crate::providers;
-use crate::v1;
+use super::{
+    ACCOUNTS_ROOT, Binding, SOURCE_REF_KIND, account_login, alias_conflict, stored_source,
+};
 use crate::world::World;
-use crate::{Rejection, issue};
+use crate::{Ctx, Rejection, issue, providers, receipt_key, v1};
 
-/// The daemon's `admit_named_login` and `add_in_tx` in one step; the result is the new account source.
-pub(crate) fn add_named_account(
+/// The daemon's `admit_login` and `admit_named_login`, then the start of the sign-in.
+pub(crate) fn launch_named_login(
     w: &mut World,
+    ctx: &Ctx,
     provider: &str,
     name: &str,
-) -> Result<v1::Ref, Rejection> {
-    let named = named_account(provider, name).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
-    if !providers::hooks(provider).is_some_and(|hooks| hooks.browser_login) {
-        return Err(issue(v1::IssueCode::Unsupported));
+) -> Result<(), Rejection> {
+    let account =
+        named_account(provider, name).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+    let hooks = providers::hooks(provider).filter(|hooks| hooks.browser_login);
+    let hooks = hooks.ok_or_else(|| issue(v1::IssueCode::Unsupported))?;
+    ensure_id_free(w, &account.account_id)?;
+    account_login::replace(w, &ctx.device_id, &account.account_id);
+    if account_login::is_pending(w, &account.account_id) {
+        return Err(alias_conflict(account.account_id));
     }
-    let id = named.account_id;
+    if hooks.login_paste_code {
+        account_login::open(w, ctx, provider, account);
+        return Ok(());
+    }
+    let source = add_named_account(w, provider, account)?;
+    let key = receipt_key(&ctx.device_id, &ctx.request_id);
+    w.acked_receipts.push((key, source.revision, Some(source)));
+    Ok(())
+}
+
+fn ensure_id_free(w: &World, id: &str) -> Result<(), Rejection> {
     let mut taken = w.governance.sources.keys().chain(w.accounts.keys());
-    if taken.any(|other| other.eq_ignore_ascii_case(&id)) {
+    if taken.any(|other| other.eq_ignore_ascii_case(id)) {
         let mut rejection = issue(v1::IssueCode::RevisionConflict);
         rejection.winner = Some(v1::Ref {
             kind: SOURCE_REF_KIND.into(),
-            id,
+            id: id.to_owned(),
             ..Default::default()
         });
         return Err(rejection);
     }
+    Ok(())
+}
+
+/// The daemon's `add_in_tx`; the result is the new account source.
+pub(super) fn add_named_account(
+    w: &mut World,
+    provider: &str,
+    named: NamedAccount,
+) -> Result<v1::Ref, Rejection> {
+    let id = named.account_id;
+    ensure_id_free(w, &id)?;
     let of_provider = w
         .governance
         .sources

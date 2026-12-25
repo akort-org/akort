@@ -80,11 +80,11 @@ impl DesktopSession {
             return;
         }
         self.onboarding_capture = Some(capture);
-        self.seed_onboarding_capture(capture);
+        self.seed_onboarding_capture(stem, capture);
     }
 
     /// Copies and sign-ins, which the session keeps; the step fills in the rest itself.
-    fn seed_onboarding_capture(&mut self, capture: OnboardingCapture) {
+    fn seed_onboarding_capture(&mut self, stem: &str, capture: OnboardingCapture) {
         let added = |provider: &str| AccountCopyState::Added {
             account_id: format!("{provider}-personal"),
         };
@@ -113,11 +113,11 @@ impl DesktopSession {
         }
         let (provider, name, phase) = match capture {
             OnboardingCapture::SigningIn => (HARNESS_CODEX, CAPTURED_NAME, NamedSignInPhase::Open),
-            OnboardingCapture::PasteCode => (
-                HARNESS_ANTIGRAVITY,
-                PASTE_CODE_NAME,
-                NamedSignInPhase::AwaitingCode,
-            ),
+            OnboardingCapture::PasteCode => {
+                let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
+                self.capture_waiting_sign_in(stem, provider, PASTE_CODE_NAME);
+                return;
+            }
             OnboardingCapture::Duplicate => {
                 let label = "Personal".to_owned();
                 let phase = NamedSignInPhase::AlreadyConnected { label };

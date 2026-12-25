@@ -80,7 +80,7 @@ fn current_caller_device_id() -> String {
 type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 pub(crate) struct Shared {
-    pub(crate) world: Mutex<World>,
+    pub(crate) world: Arc<Mutex<World>>,
     pub(crate) mesh: mesh::MeshHost,
     pub(crate) project_list_gate: Mutex<Option<Gate>>,
 }
@@ -174,7 +174,7 @@ impl ShadowBackend {
         let mut world = World::default();
         atlas::seed(&mut world);
         let shared = Arc::new(Shared {
-            world: Mutex::new(world),
+            world: Arc::new(Mutex::new(world)),
             mesh: mesh::MeshHost::new(),
             project_list_gate: Mutex::new(None),
         });

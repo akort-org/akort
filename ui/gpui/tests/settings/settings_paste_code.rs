@@ -3,7 +3,7 @@
 use akort_gpui::session::SettingsPage;
 use gpui::TestAppContext;
 
-use crate::paste_code_host::{App, LANDING, LINK};
+use crate::paste_code_host::{App, LANDING, REJECTED_SIGN_IN_CODE, SIGN_IN_URL};
 
 const WORK: &str = "antigravity-work";
 const OPEN: &str = "paste-code-open-antigravity-work";
@@ -34,7 +34,7 @@ fn a_pasted_landing_address_adds_the_account(cx: &mut TestAppContext) {
     app.page_is_ready();
     assert_eq!(cx.opened_url(), None, "only the user opens the page");
     app.click(OPEN);
-    assert_eq!(cx.opened_url().as_deref(), Some(LINK));
+    assert_eq!(cx.opened_url().as_deref(), Some(SIGN_IN_URL));
 
     app.click(FINISH);
     assert!(app.has(FIELD), "nothing to send yet");
@@ -51,7 +51,7 @@ fn a_pasted_landing_address_adds_the_account(cx: &mut TestAppContext) {
 fn a_failed_sign_in_starts_again_with_an_empty_field(cx: &mut TestAppContext) {
     let mut app = started(cx);
     app.page_is_ready();
-    app.paste(FIELD, "4/wrong");
+    app.paste(FIELD, REJECTED_SIGN_IN_CODE);
     app.click(FINISH);
     app.settle();
     assert!(app.has(ENDED));
@@ -64,7 +64,7 @@ fn a_failed_sign_in_starts_again_with_an_empty_field(cx: &mut TestAppContext) {
     app.settle();
     assert_eq!(
         *app.host.codes.lock(),
-        ["4/wrong"],
+        [REJECTED_SIGN_IN_CODE],
         "the new field is empty"
     );
     app.paste(FIELD, LANDING);

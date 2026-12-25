@@ -5,6 +5,11 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use super::world::{AccountRec, AgentRec, FallbackState, MissionRec, NodeRec, World, rref, ts};
 use crate::v1;
 
+/// The one pasted code the demo host's sign-in page refuses; any other valid one signs in.
+pub const REJECTED_SIGN_IN_CODE: &str = "4/wrong-code";
+/// Where the demo host sends every sign-in that ends with a pasted code.
+pub const SIGN_IN_URL: &str = "https://accounts.google.com/";
+
 pub const ENV_LOCAL: &str = "env-local";
 pub const ENV_STUDIO: &str = "env-studio";
 pub const ENV_LAB: &str = "env-lab";

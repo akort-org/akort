@@ -2,10 +2,10 @@
 
 use akort_client::v1;
 use akort_gpui::session::{ManagementView, OnboardingStep};
-use gpui::TestAppContext;
+use gpui::{ScrollDelta, ScrollEvent, TestAppContext, point, px};
 
 use crate::onboarding_host::login;
-use crate::paste_code_host::{App, LANDING, LINK};
+use crate::paste_code_host::{App, LANDING, REJECTED_SIGN_IN_CODE, SIGN_IN_URL};
 
 const ACCOUNT: &str = "antigravity-personal";
 const ROW: &str = "accounts-row-sign-in-antigravity-personal";
@@ -47,7 +47,7 @@ fn a_pasted_landing_address_adds_the_account(cx: &mut TestAppContext) {
     app.page_is_ready();
     assert_eq!(cx.opened_url(), None, "only the user opens the page");
     app.click(OPEN);
-    assert_eq!(cx.opened_url().as_deref(), Some(LINK));
+    assert_eq!(cx.opened_url().as_deref(), Some(SIGN_IN_URL));
     assert!(
         app.has("accounts-continue:Use 1 account"),
         "nobody has to wait"
@@ -71,7 +71,7 @@ fn a_pasted_landing_address_adds_the_account(cx: &mut TestAppContext) {
 fn a_failed_sign_in_starts_again_with_an_empty_field(cx: &mut TestAppContext) {
     let mut app = started(cx, 1);
     app.page_is_ready();
-    app.paste(FIELD, "4/wrong");
+    app.paste(FIELD, REJECTED_SIGN_IN_CODE);
     app.vcx.simulate_keystrokes("enter");
     app.settle();
     assert!(app.has(&format!("{DETAIL}:The sign-in to Antigravity did not finish, so no account was added. Start again to get a new page.")));
@@ -84,7 +84,7 @@ fn a_failed_sign_in_starts_again_with_an_empty_field(cx: &mut TestAppContext) {
     app.settle();
     assert_eq!(
         *app.host.codes.lock(),
-        ["4/wrong"],
+        [REJECTED_SIGN_IN_CODE],
         "the new field is empty"
     );
     app.click(DISMISS);
@@ -114,4 +114,30 @@ fn the_capture_shows_the_form_with_an_empty_field(cx: &mut TestAppContext) {
         &format!("paste-code-field-{account}"),
         &format!("paste-code-finish-{account}"),
     );
+}
+
+/// The list area only scrolls: at its end the last line is whole, and the button below never moves.
+#[gpui::test]
+fn the_last_line_can_be_scrolled_into_view(cx: &mut TestAppContext) {
+    const AREA: &str = "accounts-scroll";
+    const NOTE: &str = "accounts-note:You do not have to wait. Work appears in Settings, Accounts once it is signed in.";
+    let mut app = App::capture(cx, "w2-onboarding-connect-paste-code");
+    for (width, height) in [(1512.0, 960.0), (640.0, 480.0)] {
+        app.resize(width, height);
+        app.settle();
+        let (area, button) = (app.bounds(AREA), app.bounds("accounts-continue"));
+        assert!(area.bottom() <= button.top(), "{area:?} {button:?}");
+        app.vcx.simulate_event(ScrollEvent {
+            position: area.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),
+            ..Default::default()
+        });
+        app.vcx.run_until_parked();
+        let note = app.bounds(NOTE);
+        assert!(
+            note.top() >= area.top() && note.bottom() <= area.bottom(),
+            "{width}x{height}: {note:?} is not inside {area:?}"
+        );
+        assert_eq!(app.bounds("accounts-continue"), button);
+    }
 }

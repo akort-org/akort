@@ -9,6 +9,7 @@ use gpui::Context;
 use super::DesktopSession;
 use crate::providers::provider_title;
 
+mod board;
 mod paste_code;
 mod refusal;
 #[cfg(test)]
@@ -53,6 +54,8 @@ struct Opened {
     blocker: Option<String>,
     /// Only for a provider whose sign-in takes a pasted code.
     stage: Option<Stage>,
+    /// Started for a capture, which takes it along when it goes.
+    for_board: bool,
     /// How the store says it ended; the session's snapshot can still be older.
     ended: Option<NamedLoginOutcome>,
 }
@@ -64,6 +67,7 @@ impl Opened {
             request_id,
             blocker: None,
             stage: None,
+            for_board: false,
             ended: None,
         }
     }
@@ -261,21 +265,6 @@ impl DesktopSession {
         if self.named_sign_ins.len() != before {
             cx.notify();
         }
-    }
-
-    /// Shows a capture a sign-in that stands at `phase`; the host is not asked for one.
-    pub(crate) fn capture_named_sign_in(
-        &mut self,
-        provider: Arc<str>,
-        account: NamedAccount,
-        phase: NamedSignInPhase,
-    ) {
-        self.put_named_sign_in(provider, account, Attempt::Shown(phase));
-    }
-
-    pub(super) fn drop_captured_sign_ins(&mut self) {
-        self.named_sign_ins
-            .retain(|sign_in| !matches!(sign_in.attempt, Attempt::Shown(_)));
     }
 
     fn put_named_sign_in(

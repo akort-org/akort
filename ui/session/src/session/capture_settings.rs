@@ -82,9 +82,9 @@ impl DesktopSession {
                 self.capture_open_sign_in(provider, ACCOUNT_NAME, NamedSignInPhase::Open);
             }
             "settings-add-account-paste-code" => {
+                self.capture_settings_state = Some(CaptureSettings::AccountName(PASTE_CODE_NAME));
                 let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
-                let phase = NamedSignInPhase::AwaitingCode;
-                self.capture_open_sign_in(provider, PASTE_CODE_NAME, phase);
+                self.capture_waiting_sign_in(stem, provider, PASTE_CODE_NAME);
             }
             _ => self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME)),
         }
@@ -108,22 +108,23 @@ impl DesktopSession {
         self.capture_named_sign_in(provider, account, phase);
     }
 
-    fn read_from_host(
+    /// `None` when the board stays without what the host was asked for.
+    pub(super) fn read_from_host<T>(
         &mut self,
         stem: &str,
-        read: impl AsyncFnOnce(&AkortStore) -> Result<(), ClientError>,
-    ) {
+        read: impl AsyncFnOnce(&AkortStore) -> Result<T, ClientError>,
+    ) -> Option<T> {
         if tokio::runtime::Handle::try_current().is_ok() {
             tracing::warn!(
                 stem,
                 "a board's data cannot be read from inside the runtime"
             );
-            return;
+            return None;
         }
         let store = self.store.clone();
-        if let Err(error) = self.rt.block_on(read(&store)) {
-            tracing::warn!(stem, %error, "the board's data was not read");
-        }
+        let read = self.rt.block_on(read(&store));
         self.snapshot = self.store.snapshot();
+        read.inspect_err(|error| tracing::warn!(stem, %error, "the board's data was not read"))
+            .ok()
     }
 }

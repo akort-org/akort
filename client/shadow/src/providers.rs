@@ -458,35 +458,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_antigravity_sign_in_adds_an_account() {
-        let (client, _controls) = ShadowBackend::atlas();
-        let receipt = sign_in(&client, "antigravity", "Client work").await;
-        assert_eq!(receipt.issue, None);
-        let rows = page(&client, 0, "", false).await.rows;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].harness_key, "antigravity");
-        assert_eq!(rows[0].label, "Client work");
-    }
-
-    #[tokio::test]
-    async fn an_antigravity_account_can_be_renamed() {
-        let (client, _controls) = ShadowBackend::atlas();
-        sign_in(&client, "antigravity", "Client work").await;
-        let mut row = page(&client, 0, "", false).await.rows.remove(0);
-        row.label = "Studio".into();
-        let receipt = client
-            .update_account_source(v1::UpdateAccountSourceRequest {
-                meta: meta(&client),
-                source: Some(row),
-            })
-            .await
-            .expect("renamed");
-        assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
-        let rows = page(&client, 0, "", false).await.rows;
-        assert_eq!(rows[0].label, "Studio");
-    }
-
-    #[tokio::test]
     async fn providers_without_a_browser_login_refuse_a_named_sign_in() {
         let (client, _controls) = ShadowBackend::atlas();
         for provider in ["opencode", "local_v1"] {

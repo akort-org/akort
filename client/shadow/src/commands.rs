@@ -3268,9 +3268,7 @@ impl Shared {
                     provider = source_provider;
                 }
                 if let Some(name) = req.account_name.as_deref() {
-                    let source = super::wave4_governance::add_named_account(w, provider, name)?;
-                    let key = super::receipt_key(&ctx.device_id, &ctx.request_id);
-                    w.acked_receipts.push((key, source.revision, Some(source)));
+                    super::wave4_governance::launch_named_login(w, ctx, provider, name)?;
                 } else {
                     super::providers::admit_unnamed_login(provider)?;
                 }
