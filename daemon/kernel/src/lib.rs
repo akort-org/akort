@@ -15,6 +15,7 @@ pub mod ipc;
 #[doc(hidden)]
 pub mod ledger;
 pub mod login_files;
+pub mod login_shape;
 pub mod mesh;
 #[doc(hidden)]
 pub mod net;

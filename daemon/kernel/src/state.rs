@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::DaemonError;
+use crate::provider_catalog::ProviderCatalog;
 use crate::storage::Tx;
 
 mod agents;
@@ -1223,6 +1225,8 @@ pub struct PairingCode {
 pub struct DaemonState {
     pub tables: Tables,
     pub internal: InternalState,
+    /// Set once at boot; neither persisted nor rolled back.
+    pub providers: Arc<ProviderCatalog>,
 }
 
 impl DaemonState {

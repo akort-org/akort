@@ -1,5 +1,7 @@
 //! The decision-scoped transaction: staged rows, events, effects and nested savepoints.
 
+use std::sync::Arc;
+
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use chrono::{DateTime, Utc};
@@ -10,6 +12,7 @@ use super::events::change_identity;
 use super::flush::{flush, persist_snapshot};
 use super::staged::{Flushed, Staged};
 use crate::error::DaemonError;
+use crate::provider_catalog::ProviderCatalog;
 use crate::state::{DaemonState, Entity, InternalState, TableEntity, Tables};
 use crate::stream::{EventScope, event_scope};
 use crate::transcript::Transcripts;
@@ -264,6 +267,11 @@ impl<'a> Tx<'a> {
 
     pub fn internal_ref(&self) -> &InternalState {
         &self.state.internal
+    }
+
+    /// Names the installed providers; host configuration, so it outlives a rolled-back transaction.
+    pub fn install_providers(&mut self, providers: Arc<ProviderCatalog>) {
+        self.state.providers = providers;
     }
 
     pub fn sql(&self) -> &Connection {
@@ -554,5 +562,84 @@ impl<'a> Tx<'a> {
             mesh_effects: self.mesh_effects,
             rollback_hooks: self.rollback_hooks,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::storage::{OpenOptions, Store};
+    use crate::test_support::{TempDir, two_made_up_providers};
+
+    fn agent() -> v1::Agent {
+        v1::Agent {
+            r#ref: Some(v1::Ref {
+                kind: "agents".into(),
+                id: "a1".into(),
+                revision: 1,
+                environment_id: "env".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn installed_providers_survive_a_rolled_back_tx() {
+        let dir = TempDir::new("tx-providers");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir.0,
+                environment_id: Some("env"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
+            },
+            |_| Ok(()),
+        )
+        .expect("open store");
+        assert!(store.state.read().providers.entries().is_empty());
+
+        let providers = two_made_up_providers();
+        let installed = providers.clone();
+        let decided = store
+            .run(move |writer| {
+                writer.internal(|tx| {
+                    tx.install_providers(installed);
+                    tx.next_id("x");
+                    tx.put(agent());
+                    Err::<(), _>(crate::error::invalid())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("no storage error");
+        assert!(decided.is_err());
+
+        let state = store.state.read();
+        assert!(Arc::ptr_eq(&state.providers, &providers));
+        assert!(state.tables.agents.is_empty(), "the rows rolled back");
+        assert_eq!(state.internal.sequence, 0, "the counters rolled back");
+    }
+
+    #[test]
+    fn installed_providers_survive_a_rolled_back_savepoint() {
+        let providers = two_made_up_providers();
+        let mut state = DaemonState::default();
+        super::super::store::run_detached(&mut state, "env", Utc::now(), |tx| {
+            let segment = tx.savepoint(|tx| {
+                tx.install_providers(providers.clone());
+                tx.put(agent());
+                Err::<(), _>(DaemonError::Invalid("refused".into()))
+            });
+            assert!(segment.expect("the savepoint rolled back").is_err());
+            assert!(Arc::ptr_eq(&tx.state().providers, &providers));
+            Ok(())
+        })
+        .expect("no storage error")
+        .expect("accepted");
+        assert!(Arc::ptr_eq(&state.providers, &providers));
+        assert!(state.tables.agents.is_empty(), "the row rolled back");
     }
 }
