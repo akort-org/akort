@@ -68,6 +68,7 @@ impl AgentProcess {
 
     /// The agent's own pid and start identity.
     pub(crate) async fn identify(&mut self, timeout: Duration) -> Result<(u32, String), PoolError> {
+        #[cfg(unix)]
         let pid = match self.info.take() {
             Some(info) => tokio::time::timeout(timeout, wrapped_pid(info))
                 .await
@@ -77,6 +78,12 @@ impl AgentProcess {
                     PoolError::LaunchRefused(format!("acp: bubblewrap named no agent: {error}"))
                 })?,
             None => self.child.id(),
+        };
+        #[cfg(not(unix))]
+        let pid = {
+            let _ = timeout;
+            let _ = self.info.take();
+            self.child.id()
         };
         self.agent = pid.and_then(|pid| Some((pid, ProcfsHost::start_identity(pid)?)));
         self.agent
@@ -188,11 +195,6 @@ async fn wrapped_pid(info: InfoPipe) -> std::io::Result<u32> {
         .ok()
         .and_then(|info| u32::try_from(info["child-pid"].as_u64()?).ok())
         .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
-}
-
-#[cfg(not(unix))]
-async fn wrapped_pid(info: InfoPipe) -> std::io::Result<u32> {
-    match info {}
 }
 
 /// Only bubblewrap's own first line: anything else there comes from the agent and may be private.

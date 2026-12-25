@@ -275,9 +275,9 @@ fn root_digest(kind: SourceKind, root: &OwnedFd) -> Result<String, Rejection> {
     let stat =
         rustix::fs::statat(root, c".git", AtFlags::SYMLINK_NOFOLLOW).map_err(|_| invalid())?;
     let tag = match FileType::from_raw_mode(stat.st_mode) {
-        FileType::Symlink => 'l',
         FileType::Directory => 'd',
-        _ => 'f',
+        FileType::RegularFile => 'f',
+        _ => return Err(invalid()),
     };
     Ok(git_digest(tag, stat_identity(&stat)))
 }
@@ -458,12 +458,15 @@ fn root_digest(kind: SourceKind, root: &Path) -> Result<String, Rejection> {
         fs::symlink_metadata(&git).map_err(|_| invalid())?,
         (0u64, 0u64),
     );
-    let tag = if is_link(&metadata) {
-        'l'
-    } else if metadata.is_dir() {
+    if is_link(&metadata) {
+        return Err(invalid());
+    }
+    let tag = if metadata.is_dir() {
         'd'
-    } else {
+    } else if metadata.is_file() {
         'f'
+    } else {
+        return Err(invalid());
     };
     Ok(git_digest(tag, identity))
 }
@@ -1597,6 +1600,24 @@ mod tests {
         }
         fs::create_dir_all(root.join(".git")).unwrap();
         assert!(!unchanged(SourceKind::Dir, &dir.path, &dir.fingerprint));
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new("import-git-outside");
+            fs::create_dir_all(outside.0.join("real-git")).unwrap();
+            let linked_git_repo = fs::canonicalize(&parent.0).unwrap().join("linked-git");
+            fs::create_dir_all(&linked_git_repo).unwrap();
+            std::os::unix::fs::symlink(outside.0.join("real-git"), linked_git_repo.join(".git"))
+                .unwrap();
+            assert!(
+                scan(
+                    SourceKind::Repo,
+                    linked_git_repo.to_str().unwrap(),
+                    &state.0
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
