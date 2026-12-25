@@ -14,6 +14,7 @@ mod paste_code_host;
 mod settings_accounts;
 mod settings_add_account;
 mod settings_app_tools;
+mod settings_held_provider;
 mod settings_machines_usage;
 mod settings_models;
 mod settings_paste_code;

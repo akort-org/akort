@@ -187,6 +187,9 @@ pub(in crate::onboarding) fn render_step_accounts(
             .children(notice.map(|text| render_notice(text, view.searching, bump, cx))),
     };
     let own_scroll = view.compact && view.stage != Stage::Checking;
+    // The form for a code leaves the note under the list no room at the usual distance.
+    let holds_form = !view.compact && waiting.clone().next().is_some();
+    let body = body.when(holds_form, |el| el.gap(px(12.0)));
     StepContent {
         head: step_head(&view.title, &view.subtitle, bump).child(focus_requests()),
         body: body

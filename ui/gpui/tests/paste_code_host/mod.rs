@@ -242,4 +242,58 @@ impl App {
             assert!(fits, "{id} at {part:?} is not inside {around:?}");
         }
     }
+
+    /// The card of a provider this machine cannot use: all of the reason is in it at every size, and nothing picks it.
+    pub fn assert_held(&mut self, card: &str, around: &str) {
+        let blocker = self.session.read_with(&self.vcx, |s, _| {
+            let mut providers = s.snapshot.provider_listing.providers().iter();
+            let held = providers.find(|provider| provider.provider_key == "antigravity");
+            held.expect("listed").login_blocker.clone()
+        });
+        assert!(blocker.contains("Install bubblewrap"), "{blocker}");
+        let reason = format!("{card}:{blocker}");
+        for (width, height) in [(1512.0, 960.0), (640.0, 480.0), (320.0, 640.0)] {
+            self.resize(width, height);
+            self.settle();
+            let (outer, text, area) =
+                (self.bounds(card), self.bounds(&reason), self.bounds(around));
+            let inside = text.left() >= outer.left()
+                && text.right() <= outer.right()
+                && text.top() >= outer.top()
+                && text.bottom() <= outer.bottom()
+                && outer.left() >= area.left()
+                && outer.right() <= area.right()
+                && outer.right() <= px(width);
+            assert!(inside, "{width}: {text:?} in {outer:?} in {area:?}");
+            // A letter is wider than 5 px, so fewer lines than this would be cut off.
+            let lines = f32::from(text.size.height) / 18.0;
+            let room = f32::from(text.size.width) / 5.0 * lines;
+            assert!(room >= blocker.len() as f32, "{width}: {text:?}");
+        }
+        self.resize(1512.0, 1600.0);
+        self.vcx.simulate_accessibility_activation();
+        self.settle();
+        let tree = self.vcx.update(|window, _| {
+            window.refresh();
+            window.debug_a11y_tree_json()
+        });
+        let tree = tree.expect("a tree");
+        assert!(tree.contains(r#""label": "Antigravity""#), "{tree}");
+        assert!(tree.contains("Install bubblewrap"), "{tree}");
+        assert!(!tree.contains("on_action"), "nothing can be done: {tree}");
+        self.click(card);
+        for key in [
+            "tab",
+            "tab",
+            "enter",
+            "down",
+            "right",
+            "space",
+            "shift-tab",
+            "enter",
+        ] {
+            self.vcx.simulate_keystrokes(key);
+        }
+        self.settle();
+    }
 }

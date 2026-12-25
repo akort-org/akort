@@ -1243,8 +1243,12 @@ impl Shared {
             rows: out,
             at: None,
             accounts_root: Some(ACCOUNTS_ROOT.to_owned()),
-            providers: first_page.then(providers::descriptors).unwrap_or_default(),
-            local_logins: (first_page && request.scan_local_logins).then(providers::login_scan),
+            providers: match first_page {
+                true => providers::descriptors(&w),
+                false => Vec::new(),
+            },
+            local_logins: (first_page && request.scan_local_logins)
+                .then(|| providers::login_scan(&w)),
         })
     }
 
@@ -1287,7 +1291,7 @@ impl Shared {
                     .source
                     .as_ref()
                     .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-                providers::admit_new_source(source, request.import_source_path.is_some())?;
+                providers::admit_new_source(w, source, request.import_source_path.is_some())?;
                 let id = match source_id(source) {
                     "" => uuid::Uuid::now_v7().to_string(),
                     id => id.to_owned(),

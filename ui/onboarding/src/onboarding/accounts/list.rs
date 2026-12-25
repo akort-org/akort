@@ -19,8 +19,7 @@ use super::actions::{open_add_form, toggle};
 use super::copy::{Stage, StepView, either};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
-    added_pill, check_again_button, code_form, failed_actions, provider_mark, row_lead, row_text,
-    sign_in_actions,
+    added_pill, check_again_button, code_form, failed_actions, row_lead, row_text, sign_in_actions,
 };
 use super::state::name_input;
 
@@ -136,7 +135,7 @@ fn account_row(
         .h_full()
         .gap(px(12.0))
         .child(row_lead(&row.state, row.source))
-        .child(provider_mark(&row.provider, 32.0, bump))
+        .child(row.provider.mark.render(32.0, bump))
         .child(row_copy(row, bump))
         .when(tickable, |el| {
             el.debug_selector(move || selector)

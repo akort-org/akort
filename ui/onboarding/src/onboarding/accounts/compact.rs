@@ -20,8 +20,8 @@ use super::actions::{open_add_form, toggle, toggle_all};
 use super::copy::{Stage, StepView};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
-    ButtonLook, added_pill, check_again_button, code_form, failed_actions, icon_button,
-    provider_mark, row_lead, row_text, sign_in_actions,
+    ButtonLook, added_pill, check_again_button, code_form, failed_actions, icon_button, row_lead,
+    row_text, sign_in_actions,
 };
 use super::rename::{self, draft_input};
 use super::state::{row_focus, step};
@@ -197,7 +197,7 @@ fn provider_cell(row: &AccountRow, first: bool, bump: f32) -> Div {
     }
     let selector = format!("accounts-group-{}", row.id);
     cell.debug_selector(move || selector)
-        .child(provider_mark(&row.provider, 24.0, bump))
+        .child(row.provider.mark.render(24.0, bump))
         .child(
             components::text(
                 theme::size::NODE_TITLE + bump,

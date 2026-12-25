@@ -7,6 +7,7 @@ mod accounts_model;
 mod accounts_table;
 #[doc(hidden)]
 pub mod add_account;
+pub mod add_account_card;
 mod add_account_sign_in;
 mod add_account_ways;
 mod add_source;

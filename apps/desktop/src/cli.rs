@@ -500,7 +500,7 @@ mod tests {
     fn accepts_inline_agent_chat_and_all_view_stems() {
         let inline = args(&["--view", "131-inline-agent-chat"]).unwrap();
         assert_eq!(inline.view.as_deref(), Some("131-inline-agent-chat"));
-        assert_eq!(VIEW_STEMS.len(), 70);
+        assert_eq!(VIEW_STEMS.len(), 72);
         assert!(VIEW_STEMS.contains(&"imports"));
         for w2 in [
             "w2-tree",
@@ -516,6 +516,7 @@ mod tests {
             "w2-onboarding-connect-failed",
             "w2-onboarding-connect-none",
             "w2-onboarding-connect-add",
+            "w2-onboarding-connect-add-held",
             "w2-onboarding-connect-signing-in",
             "w2-onboarding-connect-paste-code",
             "w2-onboarding-connect-returning",
@@ -531,6 +532,7 @@ mod tests {
             "w2-schedules",
             "w2-docs",
             "w2-inspector",
+            "settings-add-account-held",
             "settings-add-account-paste-code",
         ] {
             assert!(VIEW_STEMS.contains(&w2), "missing stem `{w2}`");

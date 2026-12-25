@@ -63,7 +63,7 @@ pub(super) fn fill(
                 .collect()
         }
     };
-    if capture == OnboardingCapture::Add {
+    if matches!(capture, OnboardingCapture::Add | OnboardingCapture::AddHeld) {
         step.page = StepPage::AddAccount;
         step.form = AddForm {
             provider: Some(login(session, CODEX, "").provider),

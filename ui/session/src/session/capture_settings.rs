@@ -40,6 +40,7 @@ impl DesktopSession {
             "settings-provider"
                 | "settings-project"
                 | "settings-add-account"
+                | "settings-add-account-held"
                 | "settings-add-account-pending"
                 | "settings-add-account-paste-code"
         ) {
@@ -77,6 +78,10 @@ impl DesktopSession {
                     color: ProjectColor::Violet,
                 });
             }
+            "settings-add-account-held" => {
+                self.capture_held_provider(stem);
+                self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME));
+            }
             "settings-add-account-pending" => {
                 let provider = self.demo_provider(HARNESS_CODEX);
                 self.capture_open_sign_in(provider, ACCOUNT_NAME, NamedSignInPhase::Open);
@@ -88,6 +93,19 @@ impl DesktopSession {
             }
             _ => self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME)),
         }
+    }
+
+    /// Makes the simulated machine one that cannot use Antigravity.
+    pub(super) fn capture_held_provider(&mut self, stem: &str) {
+        let held = self.shadow.as_ref();
+        if !held.is_some_and(|shadow| shadow.hold_provider(HARNESS_ANTIGRAVITY)) {
+            tracing::warn!(
+                stem,
+                "the simulated host has no reason to hold this provider"
+            );
+            return;
+        }
+        self.read_from_host(stem, async |store| store.refresh_account_sources().await);
     }
 
     /// Shows a sign-in that is open and not finished; the host is not asked for one.

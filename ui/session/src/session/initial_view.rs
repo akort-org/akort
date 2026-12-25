@@ -215,7 +215,7 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
     Some(match stem {
         "settings-accounts" => SettingsPage::Accounts,
         "settings-provider" | "105-pools" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
-        "settings-add-account" | "settings-add-account-pending" => {
+        "settings-add-account" | "settings-add-account-held" | "settings-add-account-pending" => {
             SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned()))
         }
         "settings-add-account-paste-code" => {

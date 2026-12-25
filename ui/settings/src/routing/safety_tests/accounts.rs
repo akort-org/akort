@@ -457,6 +457,43 @@ fn add_account_says_what_blocks_a_sign_in_and_keeps_the_folder(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn add_account_shows_a_provider_this_machine_cannot_use_without_offering_it(
+    cx: &mut TestAppContext,
+) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, add_account("antigravity"));
+    let name = input(&mut h, Field::Name);
+    name.update(&mut h.vcx, |input, cx| input.set_text("Work", cx));
+    // The page reads a list with a blocker again, so the host holds it too.
+    assert!(h.controls.hold_provider("antigravity"));
+    let mut providers = five_providers();
+    providers[2].hooks = Some(v1::ProviderHooks {
+        identity: true,
+        isolated_home: true,
+        ..NO_HOOKS
+    });
+    providers[2].login_blocker = "Needs a tool. Install it.".to_owned();
+    list(&mut h, listing(providers));
+    assert!(h.shows("add-account-provider-antigravity:Needs a tool. Install it."));
+    assert!(
+        !h.shows("add-account-blocker:Needs a tool. Install it."),
+        "said once"
+    );
+    assert!(!h.shows("add-account-provider-opencode"));
+    let binding = |h: &Harness| add_source::with_form(h.session.entity_id(), |f| f.binding());
+    assert_eq!(binding(&h), None, "it is not chosen any more");
+    h.click("add-account-provider-antigravity");
+    h.click("add-account-sign-in");
+    h.drive();
+    assert_eq!(h.sent("launch_local_account_login"), 0);
+    assert_eq!(binding(&h), None);
+
+    list(&mut h, listing(five_providers()));
+    assert!(binding(&h).is_some(), "its page is still open");
+}
+
+#[gpui::test]
 fn add_account_and_accounts_say_why_no_provider_is_listed(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);

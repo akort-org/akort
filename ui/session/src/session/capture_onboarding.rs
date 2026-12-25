@@ -32,6 +32,8 @@ pub enum OnboardingCapture {
     Failed,
     None,
     Add,
+    /// Like `Add`, on a machine that cannot use Antigravity.
+    AddHeld,
     SigningIn,
     PasteCode,
     Returning,
@@ -47,6 +49,7 @@ impl OnboardingCapture {
             "failed" => Self::Failed,
             "none" => Self::None,
             "add" => Self::Add,
+            "add-held" => Self::AddHeld,
             "signing-in" => Self::SigningIn,
             "paste-code" => Self::PasteCode,
             "returning" => Self::Returning,
@@ -113,6 +116,10 @@ impl DesktopSession {
         }
         let (provider, name, phase) = match capture {
             OnboardingCapture::SigningIn => (HARNESS_CODEX, CAPTURED_NAME, NamedSignInPhase::Open),
+            OnboardingCapture::AddHeld => {
+                self.capture_held_provider(stem);
+                return;
+            }
             OnboardingCapture::PasteCode => {
                 let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
                 self.capture_waiting_sign_in(stem, provider, PASTE_CODE_NAME);

@@ -17,7 +17,7 @@ pub(crate) fn launch_named_login(
 ) -> Result<(), Rejection> {
     let account =
         named_account(provider, name).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
-    let hooks = providers::hooks(provider).filter(|hooks| hooks.browser_login);
+    let hooks = providers::hooks(w, provider).filter(|hooks| hooks.browser_login);
     let hooks = hooks.ok_or_else(|| issue(v1::IssueCode::Unsupported))?;
     ensure_id_free(w, &account.account_id)?;
     account_login::replace(w, &ctx.device_id, &account.account_id);
@@ -40,7 +40,7 @@ pub(crate) fn launch_unnamed_login(
     provider: &str,
     source_id: &str,
 ) -> Result<(), Rejection> {
-    let hooks = providers::hooks(provider).filter(|hooks| hooks.browser_login);
+    let hooks = providers::hooks(w, provider).filter(|hooks| hooks.browser_login);
     let hooks = hooks.ok_or_else(|| issue(v1::IssueCode::Unsupported))?;
     if hooks.login_paste_code {
         account_login::open(w, ctx, provider, source_id, None);

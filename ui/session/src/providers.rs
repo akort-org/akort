@@ -54,6 +54,20 @@ pub fn takes_accounts(d: &v1::ProviderDescriptor) -> bool {
     hooks.auth_import || hooks.browser_login || hooks.endpoint
 }
 
+/// Why this machine cannot use the provider's accounts, in the host's words; `None` for one that takes accounts or gives no reason.
+#[doc(hidden)]
+pub fn held_reason(d: &v1::ProviderDescriptor) -> Option<&str> {
+    let reason = d.login_blocker.as_str();
+    (!takes_accounts(d) && !reason.trim().is_empty()).then_some(reason)
+}
+
+/// The providers this machine cannot use, in host order; they are shown and never offered.
+#[doc(hidden)]
+pub fn held_providers(snapshot: &StoreSnapshot) -> impl Iterator<Item = &v1::ProviderDescriptor> {
+    let providers = snapshot.provider_listing.providers().iter();
+    providers.filter(|provider| held_reason(provider).is_some())
+}
+
 /// The providers that take accounts, in host order.
 #[doc(hidden)]
 pub fn account_providers(
@@ -184,6 +198,40 @@ mod tests {
         assert_eq!(keys, ["endpoint", "login", "import"]);
         let silent = descriptor(&snapshot, "silent").expect("listed");
         assert_eq!(hooks(silent), v1::ProviderHooks::default());
+    }
+
+    #[test]
+    fn only_a_provider_that_takes_no_accounts_and_says_why_is_held() {
+        let hooks = |edit: fn(&mut v1::ProviderHooks)| {
+            let mut hooks = v1::ProviderHooks {
+                identity: true,
+                isolated_home: true,
+                ..Default::default()
+            };
+            edit(&mut hooks);
+            Some(hooks)
+        };
+        let blocked = |key: &str, hooks, reason: &str| v1::ProviderDescriptor {
+            login_blocker: reason.to_owned(),
+            ..provider(key, key, hooks)
+        };
+        let reason = "Needs a tool. Install it.";
+        let snapshot = ready(
+            vec![
+                blocked("login", hooks(|h| h.browser_login = true), reason),
+                blocked("held", hooks(|_| {}), reason),
+                blocked("import", hooks(|h| h.auth_import = true), reason),
+                blocked("endpoint", hooks(|h| h.endpoint = true), reason),
+                blocked("silent", hooks(|_| {}), " "),
+                blocked("bare", None, reason),
+            ],
+            0,
+        );
+        let held: Vec<_> = held_providers(&snapshot)
+            .map(|provider| (provider.provider_key.as_str(), held_reason(provider)))
+            .collect();
+        assert_eq!(held, [("held", Some(reason)), ("bare", Some(reason))]);
+        assert!(account_providers(&snapshot).all(|provider| held_reason(provider).is_none()));
     }
 
     #[test]

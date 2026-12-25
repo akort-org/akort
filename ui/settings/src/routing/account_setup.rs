@@ -6,7 +6,8 @@ use super::*;
 use crate::settings::page::first_time;
 use akort_ui_kit::components::Tone;
 use akort_ui_session::providers::{
-    ListingNotice, account_providers, descriptor, dropped_notice, listing_notice, takes_accounts,
+    ListingNotice, account_providers, descriptor, dropped_notice, held_providers, listing_notice,
+    takes_accounts,
 };
 
 /// The provider an account action is for, fixed when the user chose it.
@@ -97,6 +98,14 @@ pub(super) fn setup_choices(snapshot: &StoreSnapshot) -> Vec<ProviderBinding> {
         .filter(|provider| !registry_row(snapshot, &provider.provider_key).is_some_and(turned_off))
         .map(|provider| ProviderBinding::to(snapshot, provider))
         .collect()
+}
+
+/// The providers this machine cannot use, unless they are turned off anyway.
+pub(super) fn held_choices(
+    snapshot: &StoreSnapshot,
+) -> impl Iterator<Item = &v1::ProviderDescriptor> {
+    held_providers(snapshot)
+        .filter(|provider| !registry_row(snapshot, &provider.provider_key).is_some_and(turned_off))
 }
 
 /// Why no provider can be offered, or how many the host lists that could not be read.

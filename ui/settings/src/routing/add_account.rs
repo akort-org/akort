@@ -3,6 +3,7 @@
 use akort_proto::account_name::{account_home_path, account_slug};
 
 use super::accounts_model::{ProviderRows, now_unix_secs, table_rows};
+use super::add_account_card::{held_provider_card, provider_card};
 use super::add_account_sign_in::{render_blocker, render_sign_in};
 use super::add_source::{Field, Way, text_input, with_form};
 use super::*;
@@ -11,7 +12,9 @@ use crate::settings::parts::page_title;
 use account_setup::ProviderBinding;
 use akort_ui_kit::components::Tone;
 use akort_ui_kit::form::input_frame;
-use akort_ui_session::providers::{descriptor, listing_notice, provider_title, takes_accounts};
+use akort_ui_session::providers::{
+    descriptor, held_reason, listing_notice, provider_title, takes_accounts,
+};
 use akort_ui_session::session::{CaptureSettings, NamedSignIn, NamedSignInPhase, RefusedAt};
 
 const STEP_INSET: f32 = 40.0;
@@ -44,6 +47,8 @@ pub(crate) fn render_add_account(
     let rows = table_rows(snapshot, now_unix_secs(session, cx));
     let refusal = match (bound, provider) {
         (Some(bound), _) => bound.refusal(snapshot),
+        // Its card gives the reason.
+        (None, Some(key)) if descriptor(snapshot, key).and_then(held_reason).is_some() => None,
         (None, Some(key)) if missing.is_none() => Some(format!(
             "{}.",
             pools::unsupported_reason(&providers::provider_label(snapshot, key))
@@ -144,60 +149,6 @@ pub fn step(number: &'static str, title: &'static str, body: Div, bump: f32) -> 
     )
 }
 
-/// The card that picks the provider called `title`; its width and what a click does are the caller's.
-#[doc(hidden)]
-pub fn provider_card(
-    id: String,
-    title: impl Into<SharedString>,
-    accounts: usize,
-    active: bool,
-    bump: f32,
-) -> gpui::Stateful<Div> {
-    let selector = id.clone();
-    let card = col()
-        .id(SharedString::from(id))
-        .debug_selector(move || selector)
-        .justify_center()
-        .min_h(px(64.0))
-        .gap(px(4.0))
-        .px(px(12.0))
-        .py(px(9.0))
-        .rounded(px(theme::radius::INPUT))
-        .border_1()
-        .child(
-            row()
-                .gap(px(6.0))
-                .child(
-                    components::title(theme::size::NODE_TITLE + bump, title)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
-                .children(
-                    active.then(|| components::icon("circle-check", 14.0, theme::WAITING_DOT)),
-                ),
-        )
-        .child(components::metadata(
-            theme::size::CHROME_SMALL + bump,
-            count_text(accounts),
-        ));
-    if active {
-        return card.bg(theme::TINT).border_color(theme::BORDER_PRIMARY);
-    }
-    card.bg(theme::PANEL)
-        .border_color(theme::CARD_EDGE)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
-}
-
-fn count_text(accounts: usize) -> String {
-    match accounts {
-        0 => "No accounts".to_owned(),
-        1 => "1 account".to_owned(),
-        n => format!("{n} accounts"),
-    }
-}
-
 /// Cards of one width, as many beside each other as fit.
 fn render_cards(
     snapshot: &StoreSnapshot,
@@ -238,7 +189,15 @@ fn render_cards(
             accounts::open_add_account(s, Some(&choice.provider), cx);
         }))
     });
-    row().flex_wrap().gap(px(CARD_GAP)).children(cards)
+    let held = account_setup::held_choices(snapshot).map(|provider| {
+        let id = format!("add-account-provider-{}", provider.provider_key);
+        held_provider_card(id, provider, bump).flex_none().w_full()
+    });
+    row()
+        .flex_wrap()
+        .gap(px(CARD_GAP))
+        .children(cards)
+        .children(held)
 }
 
 #[doc(hidden)]
@@ -416,7 +375,10 @@ fn unconnectable(snapshot: &StoreSnapshot) -> Vec<String> {
     build_matrix_rows(snapshot, &HashMap::new())
         .into_iter()
         .filter(|row| row.group == MatrixFilter::Available)
-        .filter(|row| !descriptor(snapshot, &row.harness_key).is_some_and(takes_accounts))
+        .filter(|row| {
+            let provider = descriptor(snapshot, &row.harness_key);
+            !provider.is_some_and(|one| takes_accounts(one) || held_reason(one).is_some())
+        })
         .map(|row| row.label)
         .collect()
 }

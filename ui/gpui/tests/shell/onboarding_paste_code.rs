@@ -116,9 +116,9 @@ fn the_capture_shows_the_form_with_an_empty_field(cx: &mut TestAppContext) {
     );
 }
 
-/// The list area only scrolls: at its end the last line is whole, and the button below never moves.
+/// At the usual size the last line is whole at once; in a small window it is after scrolling, and the button never moves.
 #[gpui::test]
-fn the_last_line_can_be_scrolled_into_view(cx: &mut TestAppContext) {
+fn the_last_line_is_never_cut_off(cx: &mut TestAppContext) {
     const AREA: &str = "accounts-scroll";
     const NOTE: &str = "accounts-note:You do not have to wait. Work appears in Settings, Accounts once it is signed in.";
     let mut app = App::capture(cx, "w2-onboarding-connect-paste-code");
@@ -127,6 +127,10 @@ fn the_last_line_can_be_scrolled_into_view(cx: &mut TestAppContext) {
         app.settle();
         let (area, button) = (app.bounds(AREA), app.bounds("accounts-continue"));
         assert!(area.bottom() <= button.top(), "{area:?} {button:?}");
+        if height > 900.0 {
+            let note = app.bounds(NOTE);
+            assert!(note.bottom() <= area.bottom(), "{note:?} {area:?}");
+        }
         app.vcx.simulate_event(ScrollEvent {
             position: area.center(),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),

@@ -13,10 +13,10 @@ use akort_ui_kit::components;
 use akort_ui_kit::form::input_frame;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme;
+use akort_ui_session::providers::{descriptor, held_providers, held_reason};
 use akort_ui_session::session::{DesktopSession, NamedSignInPhase, RefusedAt};
-use akort_ui_settings::routing::add_account::{
-    name_taken_text, provider_card, provider_refusal, step,
-};
+use akort_ui_settings::routing::add_account::{name_taken_text, provider_refusal, step};
+use akort_ui_settings::routing::add_account_card::{held_provider_card, provider_card};
 use akort_ui_settings::routing::id_taken;
 
 use super::super::chrome::{BG_SIDEBAR, STATE_ROSE, TEXT_MUTED, footer_bar};
@@ -42,13 +42,14 @@ pub(super) struct AddForm {
 }
 
 impl AddForm {
-    /// The provider on screen; a picked one stays when the host stops listing it.
+    /// The provider on screen; a picked one stays when the host stops listing it, but not when this machine cannot use it.
     pub(super) fn chosen(
         &self,
         sign_ins: &[Arc<ProviderView>],
         snapshot: &StoreSnapshot,
     ) -> Option<Arc<ProviderView>> {
-        if let Some(key) = &self.provider {
+        let held = |key: &str| descriptor(snapshot, key).and_then(held_reason).is_some();
+        if let Some(key) = self.provider.as_ref().filter(|key| !held(key)) {
             return Some(ProviderView::of(snapshot, key));
         }
         let mut open = sign_ins.iter().filter(|provider| provider.can_sign_in());
@@ -157,6 +158,7 @@ pub(super) fn name_input(bump: f32, cx: &mut Context<DesktopSession>) -> Entity<
 
 fn render_providers(
     view: &StepView,
+    snapshot: &StoreSnapshot,
     chosen: &ProviderView,
     refusal: Option<String>,
     bump: f32,
@@ -190,6 +192,12 @@ fn render_providers(
                 })
         })
         .collect();
+    let held = held_providers(snapshot).map(|provider| {
+        let id = format!("accounts-add-provider-{}", provider.provider_key);
+        held_provider_card(id, provider, bump)
+            .w_full()
+            .bg(BG_SIDEBAR)
+    });
     div()
         .flex()
         .flex_col()
@@ -200,7 +208,8 @@ fn render_providers(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .children(cards),
+                .children(cards)
+                .children(held),
         )
         .children(refusal.map(|text| wrong_line("accounts-add-refusal", text, bump)))
 }
@@ -347,7 +356,7 @@ pub(super) fn render_add_form(
             .child(step(
                 "1",
                 "Provider",
-                render_providers(view, provider, refusal, bump, cx),
+                render_providers(view, &session.snapshot, provider, refusal, bump, cx),
                 bump,
             ))
             .child(step(
@@ -419,6 +428,16 @@ mod tests {
         let picked = form.chosen(&sign_ins, &snapshot).expect("a provider");
         assert!(!picked.can_sign_in());
         assert_eq!(picked.login_blocker.as_deref(), Some("No browser."));
+
+        let mut unusable = descriptor("claude", "Claude");
+        unusable.login_blocker = "Needs a tool.".to_owned();
+        unusable.hooks = None;
+        let held = listing(vec![unusable, descriptor("codex", "Codex")]);
+        let other = form.chosen(&sign_in_providers(&held), &held);
+        assert_eq!(
+            other.map(|provider| provider.key.to_string()).as_deref(),
+            Some("codex")
+        );
 
         form.provider = Some("gone".into());
         let gone = form.chosen(&sign_ins, &snapshot).expect("it stays");

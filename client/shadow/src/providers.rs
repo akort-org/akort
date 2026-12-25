@@ -3,7 +3,8 @@
 use akort_proto::upstream_identity::{IdentityStrength, LoginKeys};
 
 use crate::v1::CapabilitySupport::{self, Partial as P, Supported as S, Unavailable as U};
-use crate::{Rejection, issue, v1};
+use crate::world::World;
+use crate::{Rejection, ShadowControls, issue, v1};
 
 const HOME: &str = if cfg!(windows) {
     r"C:\Users\me"
@@ -48,6 +49,14 @@ const CLI_ACCOUNT: v1::ProviderHooks = v1::ProviderHooks {
     ..NO_HOOKS
 };
 
+/// What a machine that cannot use the provider's accounts says; the texts are the daemon's on Linux.
+struct Held {
+    /// Shown to the owner as the provider's `login_blocker`.
+    reason: &'static str,
+    /// Why a login that a search finds cannot be copied.
+    login: &'static str,
+}
+
 struct DemoProvider {
     provider_key: &'static str,
     harness_key: &'static str,
@@ -59,6 +68,8 @@ struct DemoProvider {
     /// Fill, edge and text colour.
     rgb: [u32; 3],
     hooks: v1::ProviderHooks,
+    /// `None` for a provider that every machine can use.
+    held: Option<Held>,
     turn_support: [CapabilitySupport; 9],
     turn_notes: &'static [(&'static str, &'static str)],
 }
@@ -75,6 +86,7 @@ static PROVIDERS: [DemoProvider; 5] = [
         letters: "Cl",
         rgb: [0x2E2311, 0x4D3A1B, 0xFCD34D],
         hooks: CLI_ACCOUNT,
+        held: None,
         turn_support: [S, S, S, S, S, S, S, S, U],
         turn_notes: &[(
             "low_memory",
@@ -91,6 +103,7 @@ static PROVIDERS: [DemoProvider; 5] = [
         letters: "Cx",
         rgb: [0x11342C, 0x1D5245, 0x6EE7B7],
         hooks: CLI_ACCOUNT,
+        held: None,
         turn_support: [S, S, S, S, S, S, S, S, S],
         turn_notes: &[(
             "low_memory",
@@ -110,6 +123,10 @@ static PROVIDERS: [DemoProvider; 5] = [
             login_paste_code: true,
             ..CLI_ACCOUNT
         },
+        held: Some(Held {
+            reason: "Akort needs a working bubblewrap (bwrap) to keep Antigravity apart from the login in this computer's keyring. Install bubblewrap, then start Akort again. If it is already installed, Akort's log says why it does not work.",
+            login: "this computer cannot keep it apart from the login in its keyring",
+        }),
         turn_support: [S, S, S, S, P, S, S, P, S],
         turn_notes: &[(
             "low_memory",
@@ -126,6 +143,7 @@ static PROVIDERS: [DemoProvider; 5] = [
         letters: "Oc",
         rgb: [0x162B4D, 0x4B7BF5, 0x93C5FD],
         hooks: NO_HOOKS,
+        held: None,
         turn_support: [S, S, P, S, S, P, P, P, S],
         turn_notes: &[(
             "low_memory",
@@ -145,6 +163,7 @@ static PROVIDERS: [DemoProvider; 5] = [
             endpoint: true,
             ..NO_HOOKS
         },
+        held: None,
         turn_support: [S, S, P, P, P, S, U, P, S],
         turn_notes: &[
             ("tools", "Reported by the local server."),
@@ -179,7 +198,25 @@ static PROVIDERS: [DemoProvider; 5] = [
 ];
 
 impl DemoProvider {
-    fn descriptor(&self) -> v1::ProviderDescriptor {
+    fn held_in(&self, w: &World) -> Option<&Held> {
+        let held = self.held.as_ref()?;
+        (w.held_provider.as_deref() == Some(self.provider_key)).then_some(held)
+    }
+
+    /// A provider this machine cannot use has neither an import nor a sign-in.
+    fn hooks_in(&self, w: &World) -> v1::ProviderHooks {
+        match self.held_in(w) {
+            Some(_) => v1::ProviderHooks {
+                auth_import: false,
+                browser_login: false,
+                login_paste_code: false,
+                ..self.hooks
+            },
+            None => self.hooks,
+        }
+    }
+
+    fn descriptor(&self, w: &World) -> v1::ProviderDescriptor {
         let [fill_rgb, edge_rgb, text_rgb] = self.rgb;
         let note = |key| self.turn_notes.iter().find(|(noted, _)| *noted == key);
         let turn_support = CAPABILITY_KEYS.iter().zip(self.turn_support);
@@ -196,7 +233,7 @@ impl DemoProvider {
                 edge_rgb,
                 text_rgb,
             }),
-            hooks: Some(self.hooks),
+            hooks: Some(self.hooks_in(w)),
             turn_support: turn_support
                 .map(|(&key, support)| v1::Capability {
                     key: key.to_owned(),
@@ -205,25 +242,44 @@ impl DemoProvider {
                     ..Default::default()
                 })
                 .collect(),
-            login_blocker: String::new(),
+            login_blocker: self
+                .held_in(w)
+                .map_or_else(String::new, |held| held.reason.to_owned()),
         }
     }
 }
 
-pub(crate) fn descriptors() -> Vec<v1::ProviderDescriptor> {
-    PROVIDERS.iter().map(DemoProvider::descriptor).collect()
+pub(crate) fn descriptors(w: &World) -> Vec<v1::ProviderDescriptor> {
+    let providers = PROVIDERS.iter();
+    providers.map(|provider| provider.descriptor(w)).collect()
+}
+
+impl ShadowControls {
+    /// Makes this a machine that cannot use the provider's accounts; `false` when the demo has no reason to give for it.
+    pub fn hold_provider(&self, provider_key: &str) -> bool {
+        let mut providers = PROVIDERS.iter();
+        let known = providers.any(|p| p.provider_key == provider_key && p.held.is_some());
+        if known {
+            self.shared.world.lock().held_provider = Some(provider_key.to_owned());
+        }
+        known
+    }
 }
 
 /// `None` for a provider the demo host does not have.
-pub(crate) fn hooks(provider_key: &str) -> Option<v1::ProviderHooks> {
+pub(crate) fn hooks(w: &World, provider_key: &str) -> Option<v1::ProviderHooks> {
     let mut providers = PROVIDERS.iter();
     let found = providers.find(|provider| provider.provider_key == provider_key)?;
-    Some(found.hooks)
+    Some(found.hooks_in(w))
 }
 
 /// The daemon's hook checks for a new source: a `Custom` one is an endpoint, and an import copies a login.
-pub(crate) fn admit_new_source(source: &v1::AccountSource, imports: bool) -> Result<(), Rejection> {
-    let hooks = hooks(&source.harness_key).unwrap_or(NO_HOOKS);
+pub(crate) fn admit_new_source(
+    w: &World,
+    source: &v1::AccountSource,
+    imports: bool,
+) -> Result<(), Rejection> {
+    let hooks = hooks(w, &source.harness_key).unwrap_or(NO_HOOKS);
     let is_custom = source.kind == Some(v1::AccountSourceKind::Custom as i32);
     if (is_custom && !hooks.endpoint) || (imports && !hooks.auth_import) {
         return Err(issue(v1::IssueCode::InvalidArgument));
@@ -232,7 +288,7 @@ pub(crate) fn admit_new_source(source: &v1::AccountSource, imports: bool) -> Res
 }
 
 /// The logins the demo host's computer holds; no file is read.
-pub(crate) fn login_scan() -> v1::LocalLoginScan {
+pub(crate) fn login_scan(w: &World) -> v1::LocalLoginScan {
     let below_home = |folder: &[&str]| {
         let separator = if cfg!(windows) { "\\" } else { "/" };
         [&[HOME], folder].concat().join(separator)
@@ -254,30 +310,47 @@ pub(crate) fn login_scan() -> v1::LocalLoginScan {
                 .collect(),
         }
     };
-    v1::LocalLoginScan {
-        logins: vec![
-            login(
-                "claude",
-                &[".claude"],
-                &[
-                    ("acct", "5b0c7e1a-3f42-4d86-9a17-c2d4e6f80b13"),
-                    ("email", "me@example.com"),
-                ],
-            ),
-            login("codex", &[".codex"], &[("email", "me@example.com")]),
-            login(
-                "antigravity",
-                &[".gemini", "antigravity-acp"],
-                &[("email", "me@example.com")],
-            ),
-        ],
-        issues: vec![v1::LocalLoginIssue {
-            provider_key: "opencode".to_owned(),
-            source_path: below_home(&[".local", "share", "opencode"]),
-            reason: "OpenCode logins only work inside OpenCode for now".to_owned(),
-            uncopyable: true,
-        }],
+    let found = [
+        login(
+            "claude",
+            &[".claude"],
+            &[
+                ("acct", "5b0c7e1a-3f42-4d86-9a17-c2d4e6f80b13"),
+                ("email", "me@example.com"),
+            ],
+        ),
+        login("codex", &[".codex"], &[("email", "me@example.com")]),
+        login(
+            "antigravity",
+            &[".gemini", "antigravity-acp"],
+            &[("email", "me@example.com")],
+        ),
+    ];
+    let uncopyable = |provider: &str, source_path, reason: &str| v1::LocalLoginIssue {
+        provider_key: provider.to_owned(),
+        source_path,
+        reason: reason.to_owned(),
+        uncopyable: true,
+    };
+    let (mut logins, mut issues) = (Vec::new(), Vec::new());
+    for login in found {
+        let mut providers = PROVIDERS.iter();
+        let provider = providers.find(|provider| provider.provider_key == login.provider_key);
+        match provider.and_then(|provider| provider.held_in(w)) {
+            Some(held) => issues.push(uncopyable(
+                &login.provider_key,
+                login.source_path,
+                held.login,
+            )),
+            None => logins.push(login),
+        }
     }
+    issues.push(uncopyable(
+        "opencode",
+        below_home(&[".local", "share", "opencode"]),
+        "OpenCode logins only work inside OpenCode for now",
+    ));
+    v1::LocalLoginScan { logins, issues }
 }
 
 fn wire_strength(strength: IdentityStrength) -> v1::LoginKeyStrength {
@@ -368,10 +441,10 @@ mod tests {
         let (client, controls) = ShadowBackend::atlas();
         controls.seed_account_homes(HARNESS_CODEX);
         let first = page(&client, 1, "", false).await;
-        assert_eq!(first.providers, descriptors());
+        assert_eq!(first.providers, descriptors(&World::default()));
         assert_eq!(first.local_logins, None);
         let scanned = page(&client, 1, "", true).await;
-        assert_eq!(scanned.local_logins, Some(login_scan()));
+        assert_eq!(scanned.local_logins, Some(login_scan(&World::default())));
 
         let token = first.page.expect("page").next_page_token;
         assert!(!token.is_empty());
@@ -383,7 +456,7 @@ mod tests {
 
     #[test]
     fn the_five_descriptors_are_valid_and_in_display_order() {
-        let listed = descriptors();
+        let listed = descriptors(&World::default());
         let keys: Vec<_> = listed.iter().map(|p| p.provider_key.as_str()).collect();
         assert_eq!(keys, akort_proto::ACCOUNT_PROVIDERS);
         for provider in &listed {
@@ -434,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn every_found_login_can_be_imported() {
         let (client, _controls) = ShadowBackend::atlas();
-        for login in login_scan().logins {
+        for login in login_scan(&World::default()).logins {
             let provider = &login.provider_key;
             let id = format!("{provider}-imported");
             let receipt = client

@@ -20,6 +20,8 @@ pub mod project_index;
 #[doc(hidden)]
 pub mod projects_cache;
 #[doc(hidden)]
+pub mod provider_mark;
+#[doc(hidden)]
 pub mod providers;
 #[doc(hidden)]
 pub mod request_text;
