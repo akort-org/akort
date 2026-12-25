@@ -284,10 +284,16 @@ mod tests {
     #[test]
     fn long_and_repeated_account_names_stay_apart() {
         let mut snapshot = StoreSnapshot::default();
+        let harness = v1::Harness {
+            harness_key: "claude".to_owned(),
+            label: "Claude".to_owned(),
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut snapshot.harnesses).insert("claude".to_owned(), harness);
         let long = "work account of the whole infrastructure team in Istanbul";
         for (key, label) in [("a", long), ("b", long), ("c", "Max")] {
             let account = v1::Account {
-                harness_key: HARNESS_CLAUDE.to_owned(),
+                harness_key: "claude".to_owned(),
                 label: label.to_owned(),
                 ..Default::default()
             };

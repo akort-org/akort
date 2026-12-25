@@ -6,34 +6,52 @@ use super::*;
 use crate::settings::page::content_width;
 use crate::settings::parts::{link_row, page_title};
 use akort_ui_kit::form::section;
+use akort_ui_session::providers::provider_title;
 
 /// First-time setup: the user picks a provider, so nothing is preselected for them.
-pub(super) fn render_provider_choice(
+fn render_first_account(
     snapshot: &StoreSnapshot,
-    title: &'static str,
-    body: &'static str,
+    bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let choices = account_setup::setup_choices(snapshot)
-        .into_iter()
-        .map(|choice| {
-            let selector = format!("first-account-{}", choice.provider);
-            components::secondary_button(
-                SharedString::from(selector.clone()),
-                providers::provider_label(snapshot, choice.provider),
-            )
-            .debug_selector(move || selector)
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                open_add_account(s, Some(choice.provider), cx);
-            }))
-        });
+    let choices = account_setup::setup_choices(snapshot);
+    let listing = account_setup::render_listing_notice(snapshot, bump);
+    let (title, body) = if !choices.is_empty() {
+        (
+            "Add your first account",
+            "Pick a provider to connect an account for. You can add others later.",
+        )
+    } else if listing.is_some() {
+        ("Add your first account", "No provider can be picked yet.")
+    } else {
+        (
+            "No provider takes accounts",
+            "No provider that is turned on takes accounts on this machine.",
+        )
+    };
+    let choices = choices.into_iter().map(|choice| {
+        let selector = format!("first-account-{}", choice.provider);
+        components::secondary_button(
+            SharedString::from(selector.clone()),
+            provider_title(snapshot, &choice.provider),
+        )
+        .debug_selector(move || selector)
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            open_add_account(s, Some(&choice.provider), cx);
+        }))
+    });
     let choices = row()
         .flex_wrap()
         .justify_center()
         .gap(px(8.0))
         .mt(px(8.0))
         .children(choices);
-    components::card().child(components::empty_state("user-round", title, body).child(choices))
+    let empty = components::empty_state("user-round", title, body)
+        .child(choices)
+        .children(listing);
+    components::card()
+        .debug_selector(|| "accounts-empty".to_owned())
+        .child(empty)
 }
 
 pub(super) fn open_add_account(
@@ -121,21 +139,6 @@ fn render_more(
     section("MORE", links)
 }
 
-fn render_first_account(snapshot: &StoreSnapshot, cx: &mut Context<DesktopSession>) -> Div {
-    let (title, body) = if account_setup::setup_choices(snapshot).is_empty() {
-        (
-            "No provider takes accounts",
-            "Every provider that takes accounts is turned off on this machine.",
-        )
-    } else {
-        (
-            "Add your first account",
-            "Pick a provider to connect an account for. You can add others later.",
-        )
-    };
-    render_provider_choice(snapshot, title, body, cx).debug_selector(|| "accounts-empty".to_owned())
-}
-
 pub(crate) fn render_accounts(
     session: &DesktopSession,
     layout: &LayoutRects,
@@ -144,6 +147,7 @@ pub(crate) fn render_accounts(
     let bump = layout.type_bump;
     let snapshot = &session.snapshot;
     let now = now_unix_secs(session, cx);
+    account_setup::ensure_listing(session, cx);
     let rows = table_rows(snapshot, now);
     ensure_cooldown_ticker(counts_down(&rows, now), cx);
     let subtitle = summary(&rows, now);
@@ -154,10 +158,13 @@ pub(crate) fn render_accounts(
         .child(components::icon("plus", 12.0, theme::ON_PRIMARY))
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_add_account(s, None, cx)));
     let list = if subtitle.is_none() {
-        render_first_account(snapshot, cx)
+        render_first_account(snapshot, bump, cx)
     } else {
         let columns = Columns::for_width(content_width(layout));
-        render_table(&rows, columns, now, bump, cx)
+        col()
+            .gap(px(12.0))
+            .children(account_setup::render_listing_notice(snapshot, bump))
+            .child(render_table(&rows, columns, now, bump, cx))
     };
     col()
         .gap(px(24.0))

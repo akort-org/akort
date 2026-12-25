@@ -267,7 +267,7 @@ pub(super) fn table_rows(snapshot: &StoreSnapshot, now: i64) -> Vec<ProviderRows
     let can_add = |key: &str| {
         addable
             .iter()
-            .any(|choice| providers::same_provider(choice.provider, key))
+            .any(|choice| providers::same_provider(&choice.provider, key))
     };
     let mut keys: Vec<String> = build_matrix_rows(snapshot, &HashMap::new())
         .into_iter()
@@ -277,9 +277,9 @@ pub(super) fn table_rows(snapshot: &StoreSnapshot, now: i64) -> Vec<ProviderRows
     for choice in &addable {
         if !keys
             .iter()
-            .any(|key| providers::same_provider(key, choice.provider))
+            .any(|key| providers::same_provider(key, &choice.provider))
         {
-            keys.push(choice.provider.to_owned());
+            keys.push(choice.provider.to_string());
         }
     }
     let mut rows: Vec<ProviderRows> = keys

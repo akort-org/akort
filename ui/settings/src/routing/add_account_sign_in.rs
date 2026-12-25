@@ -1,9 +1,12 @@
 //! Add account, step 3: the provider's own sign-in for the name on screen, and how it stands.
 
+use std::sync::Arc;
+
 use super::add_source::with_form;
 use super::*;
 use account_setup::ProviderBinding;
 use akort_ui_kit::components::Tone;
+use akort_ui_session::providers::{descriptor, provider_title};
 use akort_ui_session::session::{NamedSignIn, NamedSignInPhase, RefusedAt};
 use gpui::Stateful;
 
@@ -18,11 +21,24 @@ fn start(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
         last.is_some_and(|last| session.named_sign_in_phase(last) == NamedSignInPhase::Starting);
     if starting
         || binding.refusal(&session.snapshot).is_some()
+        || blocker(&session.snapshot, &binding).is_some()
         || add_source::id_taken(&session.snapshot, &account.account_id)
     {
         return;
     }
-    session.start_named_sign_in(binding.provider, &account.label, cx);
+    session.start_named_sign_in(&binding.provider, &account.label, cx);
+}
+
+/// Why the sign-in cannot run on the host, in its words.
+fn blocker(snapshot: &StoreSnapshot, binding: &ProviderBinding) -> Option<String> {
+    let provider = descriptor(snapshot, &binding.provider)?;
+    (!provider.login_blocker.is_empty()).then(|| provider.login_blocker.clone())
+}
+
+pub(super) fn render_blocker(provider: &v1::ProviderDescriptor, bump: f32) -> Option<Div> {
+    let text = provider.login_blocker.clone();
+    let selector = format!("add-account-blocker:{text}");
+    (!text.is_empty()).then(|| notice(Tone::Warn, text, bump).debug_selector(move || selector))
 }
 
 /// The machine whose host opens the sign-in.
@@ -75,7 +91,7 @@ fn refusal_text(at: RefusedAt, message: &str) -> String {
 /// `blocked` says what is still missing before a sign-in can start.
 pub(super) fn render_sign_in(
     session: &DesktopSession,
-    binding: Option<ProviderBinding>,
+    binding: Option<&ProviderBinding>,
     blocked: Option<String>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -83,7 +99,13 @@ pub(super) fn render_sign_in(
     let form = with_form(cx.entity_id(), |form| form.clone());
     let sign_in = form.sign_in(session);
     let phase = sign_in.map(|sign_in| session.named_sign_in_phase(sign_in));
-    let title = binding.and_then(|bound| account_setup::provider_title(bound.provider));
+    let snapshot = &session.snapshot;
+    let title = binding.map(|bound| provider_title(snapshot, &bound.provider));
+    let title = title.as_deref();
+    let blocker = binding.and_then(|bound| blocker(snapshot, bound));
+    let blocked = blocker.clone().or(blocked);
+    let provider = binding.and_then(|bound| descriptor(snapshot, &bound.provider));
+    let blocker_notice = provider.and_then(|provider| render_blocker(provider, bump));
     if let Some(((sign_in, phase), title)) = sign_in.zip(phase.as_ref()).zip(title) {
         let ended = |message: String, cx: &mut Context<DesktopSession>| {
             col()
@@ -144,12 +166,13 @@ pub(super) fn render_sign_in(
         Some(NamedSignInPhase::Refused {
             at: at @ (RefusedAt::SignIn | RefusedAt::Machine),
             message,
-        }) => Some(refusal_text(at, &message)),
+        }) if blocker.as_ref() != Some(&message) => Some(refusal_text(at, &message)),
         _ => None,
     };
     col()
         .gap(px(12.0))
         .child(line(text, bump))
+        .children(blocker_notice)
         .children(refused.map(|message| refusal_notice(message, bump)))
         .child(
             row()
@@ -218,14 +241,14 @@ fn render_connected(
             row()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(open_provider_button(sign_in.provider, title, cx))
+                .child(open_provider_button(sign_in.provider.clone(), title, cx))
                 .child(accounts_button("add-account-back", "Back to Accounts", cx)),
         )
 }
 
 /// Opens the provider under the key its page and accounts use.
 pub(super) fn open_provider_button(
-    provider: &'static str,
+    provider: Arc<str>,
     title: &str,
     cx: &mut Context<DesktopSession>,
 ) -> Stateful<Div> {
@@ -234,9 +257,9 @@ pub(super) fn open_provider_button(
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             let mut keys = s.snapshot.harnesses.keys();
             let key = keys
-                .find(|key| providers::same_provider(key, provider))
+                .find(|key| providers::same_provider(key, &provider))
                 .cloned();
-            let key = key.unwrap_or_else(|| provider.to_owned());
+            let key = key.unwrap_or_else(|| provider.to_string());
             s.open_settings(SettingsPage::Provider(key), cx);
         }))
 }

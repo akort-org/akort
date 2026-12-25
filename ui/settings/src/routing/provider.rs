@@ -30,9 +30,9 @@ pub(super) fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// Registered, in use, or one the host takes accounts for without a registry row.
+/// Described by the host, registered, or in use.
 fn is_known(snapshot: &StoreSnapshot, key: &str) -> bool {
-    account_setup::supported_provider(key).is_some()
+    akort_ui_session::providers::descriptor(snapshot, key).is_some()
         || snapshot
             .harnesses
             .values()
@@ -41,6 +41,10 @@ fn is_known(snapshot: &StoreSnapshot, key: &str) -> bool {
             .accounts
             .values()
             .any(|a| providers::same_provider(&a.harness_key, key))
+        || snapshot
+            .account_sources
+            .values()
+            .any(|s| providers::same_provider(&s.harness_key, key))
 }
 
 pub(crate) fn render_provider(
@@ -167,7 +171,7 @@ fn render_header(
     ) {
         subtitle.push_str(" Agents move to the next account when one runs out.");
     }
-    let add = target.binding.map(|binding| {
+    let add = target.binding.clone().map(|binding| {
         named("pools-add-source", |id| {
             components::primary_button(id, "Add account")
                 .flex_row_reverse()
@@ -175,7 +179,7 @@ fn render_header(
                 .child(components::icon("plus", 12.0, theme::ON_PRIMARY))
         })
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            accounts::open_add_account(s, Some(binding.provider), cx);
+            accounts::open_add_account(s, Some(&binding.provider), cx);
         }))
         .into_any_element()
     });

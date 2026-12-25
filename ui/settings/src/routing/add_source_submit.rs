@@ -58,7 +58,9 @@ pub fn submit_add_account_source(
     cx: &mut Context<DesktopSession>,
 ) {
     let session_id = cx.entity_id();
-    match build_new_account_source(&draft, next_priority) {
+    let source = account_setup::account_provider(&session.snapshot, &draft.harness_key)
+        .and_then(|_| build_new_account_source(&draft, next_priority));
+    match source {
         Ok(source) => {
             let source_id = source
                 .r#ref
@@ -105,8 +107,7 @@ pub fn submit_add_account_source(
                                         message: format!("{} is added.", draft.label.trim()),
                                     };
                                 }
-                                let root = session.snapshot.accounts_root.clone();
-                                add_source::clear_sent_draft(&draft, root.as_deref(), cx);
+                                add_source::clear_sent_draft(&draft, &session.snapshot, cx);
                                 session.refresh_account_sources(cx);
                             }
                             ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {

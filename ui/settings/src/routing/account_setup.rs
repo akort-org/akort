@@ -1,15 +1,19 @@
 //! Which providers take accounts, and the provider an account form is bound to.
 
-use akort_proto::ACCOUNT_PROVIDERS;
+use std::sync::Arc;
 
 use super::*;
-pub(super) use akort_ui_session::providers::{provider_title, supported_provider};
+use crate::settings::page::first_time;
+use akort_ui_kit::components::Tone;
+use akort_ui_session::providers::{
+    ListingNotice, account_providers, descriptor, dropped_notice, listing_notice, takes_accounts,
+};
 
 /// The provider an account action is for, fixed when the user chose it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProviderBinding {
     /// Key the host takes for its accounts.
-    pub(super) provider: &'static str,
+    pub(super) provider: Arc<str>,
     /// Whether the registry listed it at that moment; the host also takes accounts without a row.
     registered: bool,
 }
@@ -21,11 +25,25 @@ pub(super) struct AccountTarget {
     pub(super) binding: Option<ProviderBinding>,
 }
 
+/// The host's descriptor of a provider that takes accounts, or why none can be added for `key`.
+pub(super) fn account_provider<'a>(
+    snapshot: &'a StoreSnapshot,
+    key: &str,
+) -> Result<&'a v1::ProviderDescriptor, String> {
+    if let Some(notice) = listing_notice(&snapshot.provider_listing) {
+        return Err(notice.text().to_owned());
+    }
+    descriptor(snapshot, key)
+        .filter(|provider| takes_accounts(provider))
+        .ok_or_else(|| "Accounts for this provider cannot be added from Akort.".to_owned())
+}
+
 fn registry_row<'a>(snapshot: &'a StoreSnapshot, provider: &str) -> Option<&'a v1::Harness> {
-    snapshot
-        .harnesses
-        .values()
-        .find(|h| normalize_account_harness(&h.harness_key) == provider)
+    let harness = descriptor(snapshot, provider).map(|provider| provider.harness_key.as_str());
+    snapshot.harnesses.values().find(|h| {
+        providers::same_provider(&h.harness_key, provider)
+            || harness == Some(h.harness_key.as_str())
+    })
 }
 
 fn turned_off(harness: &v1::Harness) -> bool {
@@ -43,17 +61,24 @@ impl AccountTarget {
 
 impl ProviderBinding {
     pub(super) fn new(snapshot: &StoreSnapshot, harness_key: &str) -> Option<Self> {
-        let provider = supported_provider(harness_key)?;
-        Some(Self {
-            provider,
-            registered: registry_row(snapshot, provider).is_some(),
-        })
+        let provider = account_provider(snapshot, harness_key).ok()?;
+        Some(Self::to(snapshot, provider))
+    }
+
+    fn to(snapshot: &StoreSnapshot, provider: &v1::ProviderDescriptor) -> Self {
+        Self {
+            provider: provider.provider_key.as_str().into(),
+            registered: registry_row(snapshot, &provider.provider_key).is_some(),
+        }
     }
 
     /// Why nothing can be sent for this provider right now.
-    pub(super) fn refusal(self, snapshot: &StoreSnapshot) -> Option<String> {
-        let label = || providers::provider_label(snapshot, self.provider);
-        match registry_row(snapshot, self.provider) {
+    pub(super) fn refusal(&self, snapshot: &StoreSnapshot) -> Option<String> {
+        if let Err(reason) = account_provider(snapshot, &self.provider) {
+            return Some(reason);
+        }
+        let label = || providers::provider_label(snapshot, &self.provider);
+        match registry_row(snapshot, &self.provider) {
             Some(row) if turned_off(row) => {
                 Some(format!("{} is turned off on this machine.", label()))
             }
@@ -66,21 +91,45 @@ impl ProviderBinding {
     }
 }
 
-/// Registered providers that take accounts; with none, every one the host supports without a row.
+/// The providers that take accounts and are not turned off, in the host's order.
 pub(super) fn setup_choices(snapshot: &StoreSnapshot) -> Vec<ProviderBinding> {
-    let registered: Vec<ProviderBinding> = ACCOUNT_PROVIDERS
-        .into_iter()
-        .filter(|provider| registry_row(snapshot, provider).is_some_and(|row| !turned_off(row)))
-        .filter_map(|provider| ProviderBinding::new(snapshot, provider))
-        .collect();
-    if !registered.is_empty() {
-        return registered;
-    }
-    ACCOUNT_PROVIDERS
-        .into_iter()
-        .filter(|provider| registry_row(snapshot, provider).is_none())
-        .filter_map(|provider| ProviderBinding::new(snapshot, provider))
+    account_providers(snapshot)
+        .filter(|provider| !registry_row(snapshot, &provider.provider_key).is_some_and(turned_off))
+        .map(|provider| ProviderBinding::to(snapshot, provider))
         .collect()
+}
+
+/// Why no provider can be offered, or how many the host lists that could not be read.
+pub(super) fn listing_text(snapshot: &StoreSnapshot) -> Option<(Tone, String)> {
+    let listing = &snapshot.provider_listing;
+    match listing_notice(listing) {
+        Some(ListingNotice::Loading) => Some((Tone::Info, ListingNotice::Loading.text().into())),
+        Some(notice) => Some((Tone::Warn, notice.text().to_owned())),
+        None => dropped_notice(listing).map(|text| (Tone::Warn, text)),
+    }
+}
+
+pub(super) fn render_listing_notice(snapshot: &StoreSnapshot, bump: f32) -> Option<Div> {
+    let (tone, text) = listing_text(snapshot)?;
+    let selector = format!("provider-listing:{text}");
+    Some(notice(tone, text, bump).debug_selector(move || selector))
+}
+
+/// Reads the list again once per visit while it is not loaded or says a sign-in is blocked.
+pub(super) fn ensure_listing(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let listing = &session.snapshot.provider_listing;
+    let mut providers = listing.providers().iter();
+    let settled = listing_notice(listing) != Some(ListingNotice::Loading)
+        && providers.all(|provider| provider.login_blocker.is_empty());
+    let seq = session.settings_visit_seq();
+    if settled || !first_time(session.entity_id, seq, "provider-listing", cx) {
+        return;
+    }
+    let this = cx.weak_entity();
+    cx.defer(move |cx| {
+        this.update(cx, |session, cx| session.refresh_account_sources(cx))
+            .ok();
+    });
 }
 
 /// Refuses a provider the host takes no accounts for, or a source that belongs to another one.
@@ -92,11 +141,9 @@ pub(super) fn check_login(
     if provider_key.is_empty() && !source_id.is_empty() {
         return Ok(());
     }
-    let Some(provider) = supported_provider(provider_key) else {
-        return Err("Accounts for this provider cannot be added from Akort.".to_owned());
-    };
+    let provider = &account_provider(snapshot, provider_key)?.provider_key;
     match snapshot.account_sources.get(source_id) {
-        Some(source) if source.harness_key != provider => Err(format!(
+        Some(source) if !providers::same_provider(&source.harness_key, provider) => Err(format!(
             "That short id already belongs to a {} account. Choose another one.",
             providers::provider_label(snapshot, &source.harness_key)
         )),
