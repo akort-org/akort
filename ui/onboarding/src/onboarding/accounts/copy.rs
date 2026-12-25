@@ -78,15 +78,21 @@ pub(super) struct Progress {
     pub(super) total: usize,
 }
 
-pub(super) fn failure_sentence(failure: AccountCopyFailure) -> &'static str {
-    match failure {
-        AccountCopyFailure::NoLogin => "No login was found when Akort tried to copy it.",
+pub(super) fn failure_sentence(failure: AccountCopyFailure, provider: &ProviderView) -> String {
+    let sentence = match failure {
+        AccountCopyFailure::Unsupported => {
+            return format!("This host cannot copy a login for {}.", provider.label);
+        }
+        // Any argument the host refuses ends here, so the text names only what was sent.
+        AccountCopyFailure::NoLogin => {
+            "The host did not accept this login folder or name. Check them and try again."
+        }
         AccountCopyFailure::NameTaken => "Another account already has this name.",
         AccountCopyFailure::NotAllowed => "This device is not allowed to add accounts.",
-        AccountCopyFailure::Unsupported => "Akort cannot copy this login on this computer.",
         AccountCopyFailure::NoAnswer => "Akort did not get an answer in time. Try again.",
         AccountCopyFailure::Unknown => "Akort could not copy this login.",
-    }
+    };
+    sentence.to_owned()
 }
 
 fn accounts(n: usize) -> String {
@@ -511,7 +517,7 @@ impl StepView {
                 RowState::Failed(failure) => Some(format!(
                     "{} was not added. {}",
                     short_name(row, &rows),
-                    failure_sentence(failure)
+                    failure_sentence(failure, &row.provider)
                 )),
                 _ => None,
             })

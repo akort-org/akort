@@ -130,7 +130,7 @@ fn one_failed_copy_can_be_tried_again_alone(cx: &mut TestAppContext) {
     setup.settle();
     assert_eq!(setup.step(), Some(Step::Connect));
     assert!(setup.has(title("Claude was added. Codex was not")));
-    let reason = "No login was found when Akort tried to copy it.";
+    let reason = "The host did not accept this login folder or name. Check them and try again.";
     assert!(setup.has(format!("accounts-detail-{CODEX}:{reason}")));
     assert!(setup.has(button("Continue with Claude")));
 
@@ -162,7 +162,7 @@ fn setup_goes_on_with_what_worked_and_names_what_did_not(cx: &mut TestAppContext
     assert_eq!(setup.step(), Some(Step::Project));
     setup.show(Step::Launch);
     assert!(setup.has("onboard-summary-accounts:Claude was added. Codex was not"));
-    let reason = "Codex was not added. No login was found when Akort tried to copy it.";
+    let reason = "Codex was not added. The host did not accept this login folder or name. Check them and try again.";
     assert!(setup.has(format!("onboard-start-failures:{reason}")));
 }
 

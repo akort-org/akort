@@ -183,7 +183,7 @@ fn a_failed_copy_leaves_the_rest_usable() {
         "You can add Codex later in Settings, Accounts."
     );
     assert_eq!(button(&view), ("Continue with Claude", ButtonKind::Primary));
-    let detail = "No login was found when Akort tried to copy it.";
+    let detail = "The host did not accept this login folder or name. Check them and try again.";
     assert_eq!(row_text(&view.rows[1]).1, detail);
     assert_eq!(view.summary(), "Claude was added. Codex was not");
     assert_eq!(view.failures(), [format!("Codex was not added. {detail}")]);
@@ -329,9 +329,10 @@ fn no_text_uses_a_word_from_the_inside() {
         AccountCopyFailure::NoAnswer,
         AccountCopyFailure::Unknown,
     ];
+    let provider = ProviderView::of(&saved(&[]), "codex");
     let mut said: Vec<String> = failures
         .iter()
-        .map(|failure| failure_sentence(*failure).to_owned())
+        .map(|failure| failure_sentence(*failure, &provider))
         .collect();
     let mut cases = vec![Case::new(Vec::new()), Case::new(found_two())];
     let mut one_failed = Case::new(found_two());
@@ -508,6 +509,16 @@ fn a_blocked_sign_in_is_named_at_the_failed_copy_it_could_replace() {
     let detail = row_text(&case.view().rows[1]).1;
     assert_eq!(
         detail,
-        "No login was found when Akort tried to copy it. Install a browser first."
+        "The host did not accept this login folder or name. Check them and try again. Install a browser first."
     );
+}
+
+#[test]
+fn a_login_the_host_cannot_copy_names_its_provider() {
+    let mut case = Case::new(found_two());
+    case.batch = batch(&[("found-codex", failed(AccountCopyFailure::Unsupported))]);
+    let view = case.view();
+    let detail = "This host cannot copy a login for Codex.";
+    assert_eq!(row_text(&view.rows[1]).1, detail);
+    assert_eq!(view.failures(), [format!("Codex was not added. {detail}")]);
 }

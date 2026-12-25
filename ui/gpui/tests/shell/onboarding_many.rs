@@ -182,7 +182,7 @@ fn every_kind_of_row_works_in_the_compact_list(cx: &mut TestAppContext) {
     setup.host.copy_answers.lock().extend([None, refuse]);
     setup.click("accounts-continue");
     setup.settle();
-    let reason = "No login was found when Akort tried to copy it.";
+    let reason = "The host did not accept this login folder or name. Check them and try again.";
     assert!(setup.has(format!("accounts-detail-{CODEX}:{reason}")));
     assert!(setup.has("accounts-selected:7 accounts") && !setup.has("accounts-select-all"));
     setup.host.sign_in_answers.lock().push_back(Answer::Accept);

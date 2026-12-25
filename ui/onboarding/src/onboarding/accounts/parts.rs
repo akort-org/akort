@@ -156,11 +156,9 @@ pub(super) fn row_text(row: &AccountRow) -> (String, String) {
         RowState::Ready { .. } => "Signed in on this computer".to_owned(),
         RowState::Copying | RowState::Added => row.name.clone(),
         RowState::Failed(failure) => {
-            let failure = failure_sentence(*failure);
+            let failure = failure_sentence(*failure, &row.provider);
             let blocker = row.provider.login_blocker.iter();
-            blocker.fold(failure.to_owned(), |text, blocker| {
-                format!("{text} {blocker}")
-            })
+            blocker.fold(failure, |text, blocker| format!("{text} {blocker}"))
         }
         RowState::AlreadyConnected { label } => {
             let connected = match label {
