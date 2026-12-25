@@ -70,6 +70,7 @@ fn meta_keeps_its_published_values() {
 fn hooks_follow_the_keyring_proof() {
     for (keyring, isolated) in [(held(), false), (isolated(), true)] {
         let provider = AntigravityProvider::new(&ProviderSettings::default(), keyring);
+        assert_eq!(provider.held().is_none(), isolated);
         let runtime = provider.runtime(&wiring());
         assert_eq!(runtime.adapter_key(), META.harness_key);
         assert_eq!(runtime.seals_agent_bearer(), META.seals_agent_bearer);
@@ -154,7 +155,7 @@ async fn a_held_provider_refuses_before_anything_is_spawned() {
         let runtime = provider.runtime(&wiring());
         let refused = runtime.prepare(&key("a"), &world.spec()).await;
         assert!(
-            matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.ends_with("another account's login: bubblewrap is missing")),
+            matches!(&refused, Err(PoolError::LaunchRefused(reason)) if provider.held() == Some(reason)),
             "{refused:?}"
         );
     }
@@ -269,9 +270,9 @@ fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
     provider.launch.keyring = held();
     assert!(provider.browser_login().is_none());
     let refused = provider.available().unwrap_err().to_string();
-    assert!(refused.ends_with("bubblewrap is missing"), "{refused}");
+    assert_eq!(provider.held(), Some(refused.as_str()));
     let refused = provider.command(&home).unwrap_err().to_string();
-    assert!(refused.ends_with("bubblewrap is missing"), "{refused}");
+    assert_eq!(provider.held(), Some(refused.as_str()));
 }
 
 #[test]

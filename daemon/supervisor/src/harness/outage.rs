@@ -647,8 +647,9 @@ mod tests {
         let rig = OutageRig::new("outage-wire-429-overflow", 1).await;
         let agent = &rig.agents[0];
         let adapter = LocalOpenAiV1::new(LocalV1Config {
-            base_url: serve_status("429 Too Many Requests\r\nRetry-After: 18446744073709551616")
-                .await,
+            base_url: Some(
+                serve_status("429 Too Many Requests\r\nRetry-After: 18446744073709551616").await,
+            ),
             ..LocalV1Config::default()
         });
         let key = SessionKey {

@@ -198,10 +198,11 @@ fn write_private(home: &std::path::Path, file: &str, text: &str) {
     opened.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
 }
 
-/// The daemon searches a made-up home that holds what the demo host claims to hold.
+/// What the daemon lists after it searched a made-up home that holds what the demo host claims to hold, and that home.
 #[cfg(unix)]
-#[tokio::test]
-async fn provider_scan_of_the_demo_equals_a_real_scan_of_the_same_logins() {
+async fn real_listing(
+    providers: Arc<dyn akort_daemon::harness::providers::AccountProviders>,
+) -> (v1::ListAccountSourcesResponse, String) {
     let root = std::env::temp_dir().join(format!("akort-seam-scan-{}", uuid::Uuid::now_v7()));
     let home = root.join("home");
     for (file, text) in [
@@ -226,39 +227,95 @@ async fn provider_scan_of_the_demo_equals_a_real_scan_of_the_same_logins() {
         write_private(&home, file, text);
     }
     let config = DaemonConfig::new(root.join("state"))
-        .with_account_providers(akort_daemon::harness::providers::account_port())
+        .with_account_providers(providers)
         .with_user_home(Some(home.clone()));
     let daemon = AkortDaemon::open(config).expect("open daemon");
-    let request = || v1::ListAccountSourcesRequest {
-        scan_local_logins: true,
-        ..Default::default()
-    };
     let owner = akort_daemon::Actor::owner();
-    let real = within(daemon.read_account_sources(&owner, request())).await;
+    let real = within(daemon.read_account_sources(&owner, searching())).await;
     daemon.shutdown();
     std::fs::remove_dir_all(&root).expect("clean up");
-    let real = real.expect("listed").local_logins.expect("scan");
-    let (shadow, _controls) = common::shadow();
-    let demo = within(shadow.list_account_sources(request())).await;
-    let demo = demo.expect("listed").local_logins.expect("scan");
+    (
+        real.expect("listed"),
+        home.to_str().expect("utf8").to_owned(),
+    )
+}
 
-    // The demo leaves out the token keys, which every real login has as its weakest ones.
+fn searching() -> v1::ListAccountSourcesRequest {
+    v1::ListAccountSourcesRequest {
+        scan_local_logins: true,
+        ..Default::default()
+    }
+}
+
+/// A search with its paths below `home`. The demo leaves out the token keys, which every real login has as its weakest ones.
+#[cfg(unix)]
+fn seen_scan(
+    listed: v1::ListAccountSourcesResponse,
+    home: &str,
+) -> (Vec<v1::DetectedLogin>, Vec<v1::LocalLoginIssue>) {
+    let scan = listed.local_logins.expect("scan");
     let token = Some(v1::LoginKeyStrength::Token as i32);
-    let seen = |scan: v1::LocalLoginScan, home: &str| {
-        let below = |path: String| path.strip_prefix(home).expect("below home").to_owned();
-        let logins = scan.logins.into_iter().map(|mut login| {
-            login.keys.retain(|key| key.strength != token);
-            login.source_path = below(login.source_path);
-            login
-        });
-        let logins: Vec<_> = logins.collect();
-        let issues = scan.issues.into_iter().map(|mut issue| {
-            issue.source_path = below(issue.source_path);
-            issue
-        });
-        (logins, issues.collect::<Vec<_>>())
-    };
-    let real = seen(real, home.to_str().expect("utf8"));
+    let below = |path: String| path.strip_prefix(home).expect("below home").to_owned();
+    let logins = scan.logins.into_iter().map(|mut login| {
+        login.keys.retain(|key| key.strength != token);
+        login.source_path = below(login.source_path);
+        login
+    });
+    let logins = logins.collect();
+    let issues = scan.issues.into_iter().map(|mut issue| {
+        issue.source_path = below(issue.source_path);
+        issue
+    });
+    (logins, issues.collect())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_scan_of_the_demo_equals_a_real_scan_of_the_same_logins() {
+    let (real, home) = real_listing(akort_daemon::harness::providers::account_port()).await;
+    let (shadow, _controls) = common::shadow();
+    let demo = within(shadow.list_account_sources(searching())).await;
+    let real = seen_scan(real, &home);
     assert_eq!((real.0.len(), real.1.len()), (3, 1));
-    assert_eq!(seen(demo, "/Users/me"), real);
+    assert_eq!(seen_scan(demo.expect("listed"), "/Users/me"), real);
+}
+
+/// The daemon runs without bubblewrap, so it cannot use Antigravity; the demo is told to act like that.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn provider_this_machine_cannot_use_looks_the_same_on_both_hosts() {
+    use akort_daemon::harness::providers::{AccountPort, ProviderSettings, production};
+    let missing = std::path::Path::new("/nonexistent/akort-seam-bwrap");
+    let settings = ProviderSettings {
+        containment: akort_daemon::containment::ContainmentPolicy::new().with_bwrap_binary(missing),
+        ..ProviderSettings::default()
+    };
+    let registry = production(&settings).expect("the other providers still work");
+    let (real, home) = real_listing(Arc::new(AccountPort(registry))).await;
+
+    let (shadow, controls) = common::shadow();
+    assert!(!controls.hold_provider("codex"), "it has no reason to give");
+    assert!(controls.hold_provider("antigravity"));
+    let demo = within(shadow.list_account_sources(searching())).await;
+    let demo = demo.expect("listed");
+    let held = |listed: &v1::ListAccountSourcesResponse| {
+        let mut providers = listed.providers.iter();
+        let held = providers.find(|provider| provider.provider_key == "antigravity");
+        held.expect("listed").clone()
+    };
+    assert_eq!(held(&demo), held(&real));
+    let hooks = held(&demo).hooks.expect("hooks");
+    assert!(!hooks.browser_login && !hooks.auth_import && !held(&demo).login_blocker.is_empty());
+    let demo = seen_scan(demo, "/Users/me");
+    assert_eq!((demo.0.len(), demo.1.len()), (2, 2), "only mentioned");
+    assert_eq!(demo, seen_scan(real, &home));
+
+    let request = v1::LaunchLocalAccountLoginRequest {
+        meta: m(env(), 0),
+        provider_key: "antigravity".into(),
+        account_name: Some("Work".into()),
+        ..Default::default()
+    };
+    let refused = w4(within(shadow.launch_local_account_login(request)).await);
+    assert_eq!(refused.expect("a receipt").issue, UNSUPPORTED);
 }

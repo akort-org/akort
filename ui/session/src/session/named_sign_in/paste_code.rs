@@ -42,8 +42,11 @@ pub(super) enum Failure {
 }
 
 impl Failure {
-    pub(super) fn text(self, title: &str) -> String {
+    pub(super) fn text(self, title: &str, renews: bool) -> String {
         match self {
+            Self::NotFinished if renews => {
+                format!("The sign-in to {title} did not finish. Start again to get a new page.")
+            }
             Self::NotFinished => format!(
                 "The sign-in to {title} did not finish, so no account was added. Start again to get a new page."
             ),
@@ -96,19 +99,6 @@ pub(super) enum Stage {
     AwaitingCode(SignInLink),
     Finishing,
     Failed(Failure),
-}
-
-impl Stage {
-    pub(super) fn phase(&self, title: impl FnOnce() -> String) -> Phase {
-        match self {
-            Self::Preparing | Self::EndedEarly => Phase::Preparing,
-            Self::AwaitingCode(_) => Phase::AwaitingCode,
-            Self::Finishing => Phase::Finishing,
-            Self::Failed(why) => Phase::Failed {
-                message: why.text(&title()),
-            },
-        }
-    }
 }
 
 /// What the host said, without any text of its own.
@@ -254,7 +244,7 @@ impl DesktopSession {
         snapshot: &StoreSnapshot,
         cx: &mut Context<Self>,
     ) {
-        for sign_in in &mut self.named_sign_ins {
+        for sign_in in self.sign_ins_mut() {
             let ended = match &sign_in.attempt {
                 Attempt::Open(opened) if opened.request_id == request_id => {
                     sign_in.outcome(snapshot, opened)
@@ -387,13 +377,13 @@ impl DesktopSession {
     }
 
     fn sign_in_for(&self, provider: &str, account_id: &str) -> Option<&NamedSignIn> {
-        let mut shown = self.named_sign_ins.iter();
-        shown.find(|sign_in| sign_in.is_for(provider, account_id))
+        self.sign_ins()
+            .find(|sign_in| sign_in.is_for(provider, account_id))
     }
 
     fn sign_in_of(&self, attempt_id: u64) -> Option<&NamedSignIn> {
-        let mut shown = self.named_sign_ins.iter();
-        shown.find(|sign_in| sign_in.attempt_id == attempt_id)
+        self.sign_ins()
+            .find(|sign_in| sign_in.attempt_id == attempt_id)
     }
 
     /// `None` once it ended, or was dismissed or replaced.
@@ -407,8 +397,9 @@ impl DesktopSession {
     }
 
     fn set_stage(&mut self, attempt_id: u64, stage: Stage, cx: &mut Context<Self>) {
-        let mut shown = self.named_sign_ins.iter_mut();
-        let sign_in = shown.find(|sign_in| sign_in.attempt_id == attempt_id);
+        let sign_in = self
+            .sign_ins_mut()
+            .find(|sign_in| sign_in.attempt_id == attempt_id);
         if let Some(Attempt::Open(opened)) = sign_in.map(|sign_in| &mut sign_in.attempt) {
             opened.stage = Some(stage);
             cx.notify();

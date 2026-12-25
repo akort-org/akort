@@ -25,14 +25,14 @@ use crate::{
 
 pub(crate) const ACCOUNT: &str = "acct-1";
 
-/// Answers `initialize` and `session/new`, and writes its arguments next to itself.
+/// Answers `initialize` and `session/new`, whatever order the keys come in, and writes its arguments next to itself.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > "$0.args"
 echo "$$" > "$0.pid"
 PREAMBLE
 sessions=0
 while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+  id=$(printf '%s' "$line" | sed -n 's/.*[{,]"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
       printf '{"id":"%s","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"multiplexSessions":MULTIPLEX}}}}\n' "$id" ;;

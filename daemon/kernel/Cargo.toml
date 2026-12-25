@@ -21,7 +21,6 @@ akort-proto.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true
-http.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
 prost-types.workspace = true

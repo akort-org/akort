@@ -21,6 +21,8 @@ pub enum ProviderBuildError {
     LoginWithoutHome(&'static str),
     #[error("provider {0:?} offers a login but cannot tell whose it is")]
     LoginWithoutIdentity(&'static str),
+    #[error("provider {0:?} is held on this machine but still offers an import or a sign-in")]
+    HeldWithLogin(&'static str),
     #[error("--adapter-bin: no adapter {0:?} runs a binary")]
     UnknownBinary(String),
     #[error("provider {provider:?} has an invalid {field}")]
@@ -123,15 +125,20 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         AdapterFamily::NativeCli | AdapterFamily::LocalOpenAiCompatible => {}
         AdapterFamily::CustomAcp | AdapterFamily::Generic => return invalid("family"),
     }
+    let held = provider.held();
     let home_is_valid = match home {
         HomeContract::None => true,
-        HomeContract::Env(name) => is_shell_name(name),
+        HomeContract::Env(_) => home.is_shell_safe(),
         HomeContract::Argument(flag) => is_long_flag(flag),
     };
     let notes_are_known = meta
         .turn_notes
         .iter()
         .all(|(key, _)| CAPABILITY_KEYS.contains(key));
+    let traces_have_reasons = meta
+        .uncopyable_traces
+        .iter()
+        .all(|trace| is_reason(trace.reason));
     for (field, valid) in [
         ("home", home_is_valid),
         ("harness_key", is_provider_key(meta.harness_key)),
@@ -140,12 +147,17 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         ("account_label", is_label(meta.account_label)),
         ("badge", meta.badge.letters.chars().count() == 2),
         ("turn_notes", notes_are_known),
+        ("uncopyable_traces", traces_have_reasons),
+        ("held", held.is_none_or(|reason| !reason.trim().is_empty())),
     ] {
         if !valid {
             return invalid(field);
         }
     }
     if capabilities.auth_import() || capabilities.browser_login() {
+        if held.is_some() {
+            return Err(ProviderBuildError::HeldWithLogin(key));
+        }
         if !capabilities.isolated_home() {
             return Err(ProviderBuildError::LoginWithoutHome(key));
         }
@@ -159,13 +171,6 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         home,
         endpoint,
     })
-}
-
-/// The name is written into a shell script, so only `[A-Za-z_][A-Za-z0-9_]*` passes.
-fn is_shell_name(name: &str) -> bool {
-    !name.starts_with(|c: char| c.is_ascii_digit())
-        && !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// `--` and then letters, digits and dashes, not starting with a dash.
@@ -185,6 +190,10 @@ fn is_provider_key(key: &str) -> bool {
 
 fn is_label(label: &str) -> bool {
     !label.trim().is_empty() && label.len() <= 256
+}
+
+fn is_reason(reason: &str) -> bool {
+    !reason.trim().is_empty() && reason.len() <= 512
 }
 
 /// Open table of runtimes by harness key.

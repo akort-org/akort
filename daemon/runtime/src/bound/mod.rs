@@ -13,6 +13,7 @@ pub mod forge_outbox;
 pub mod harness;
 pub(crate) mod import;
 pub(crate) mod local_logins;
+pub(crate) mod login_code;
 pub(crate) mod mission;
 pub(crate) mod outbox_worker;
 #[doc(hidden)]

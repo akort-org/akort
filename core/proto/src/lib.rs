@@ -48,6 +48,7 @@ pub use chat_ux::*;
 
 mod account_login;
 pub mod account_name;
+pub mod endpoint_uri;
 pub mod onboarding;
 pub mod upstream_identity;
 

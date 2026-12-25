@@ -12,7 +12,7 @@ use super::super::chrome::{BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED};
 use super::actions::sign_in;
 use super::add_form::blocker_line;
 use super::copy::command_text;
-use super::parts::{ButtonLook, check_again_button, provider_mark, sign_in_button};
+use super::parts::{ButtonLook, check_again_button, sign_in_button};
 use super::provider::ProviderView;
 
 fn card() -> Div {
@@ -66,7 +66,7 @@ pub(super) fn render_choices(
                     .flex_row()
                     .items_center()
                     .gap(px(12.0))
-                    .child(provider_mark(provider, 32.0, bump))
+                    .child(provider.mark.render(32.0, bump))
                     .child(two_lines(title, paid, bump)),
             )
             .children(blocker_line(provider, bump))

@@ -3,23 +3,27 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use akort_proto::account_name::{NamedAccount, named_account};
 use rusqlite::{Connection, params};
+use tokio::sync::OwnedMutexGuard;
 
 use super::identity::{self, LoginIdentity};
 use super::login_process::offers_login;
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::{
     AccountError, AccountPool, AccountSource, Binding, LocalLoginOutcome, NewAccount, ProxyReads,
-    atomic, get, load, local_logins, open_login_database, rejection, sync_routable_account_in_tx,
-    write_label, writer_read,
+    account_admission_locks, atomic, get, load, login_pending, open_login_database, rejection,
+    relogin_row, renewal, sync_routable_account_in_tx, write_label, writer_read,
 };
-use crate::daemon::AkortDaemon;
+use crate::bound::login_code;
+use crate::daemon::{Actor, AkortDaemon, Command, admitted_while_draining};
 use crate::error::{Rejection, conflict_with, gate_blocked, invalid, issue};
 use crate::routing::cliproxy::cache_dir_key;
-use crate::storage::Tx;
+use crate::storage::{Tx, lookup_receipt};
 use crate::v1;
 
 fn source_ref(account_id: &str) -> v1::Ref {
@@ -33,32 +37,110 @@ fn source_ref(account_id: &str) -> v1::Ref {
 /// Refuses a named sign-in the host cannot run, one whose id any account has, and one already signing in.
 /// The writer runs this and claims each login right after its commit, so two sign-ins never pass together.
 pub(crate) fn admit_named_login(tx: &Tx, provider: &str, name: &str) -> Result<(), Rejection> {
-    let account = named_account(provider, name).map_err(|_| invalid())?;
-    let state_dir = crate::scheduler::tx_state_dir(tx)
-        .map(cache_dir_key)
-        .ok_or_else(invalid)?;
-    if !offers_login(&state_dir, &tx.state().providers, provider) {
-        return Err(issue(v1::IssueCode::Unsupported));
-    }
-    ensure_id_free(tx, &account.account_id)?;
-    if login_pending(&state_dir, &account.account_id) {
-        return Err(sign_in_running(&account.account_id));
+    let (state_dir, account_id) = ensure_name_usable(tx, provider, name)?;
+    if login_pending(&state_dir, &account_id) {
+        return Err(sign_in_running(&account_id));
     }
     Ok(())
 }
 
-pub(crate) fn sign_in_running(account_id: &str) -> Rejection {
-    gate_blocked(source_ref(account_id), 1)
+/// The canonical state dir of a host that has a sign-in for `provider`.
+pub(crate) fn ensure_login_offered(tx: &Tx, provider: &str) -> Result<PathBuf, Rejection> {
+    let state_dir = crate::scheduler::tx_state_dir(tx)
+        .map(cache_dir_key)
+        .ok_or_else(invalid)?;
+    match offers_login(&state_dir, &tx.state().providers, provider) {
+        true => Ok(state_dir),
+        false => Err(issue(v1::IssueCode::Unsupported)),
+    }
 }
 
-/// Whether a login that is still running owns `account_id`. `state_dir` is canonical.
-pub(crate) fn login_pending(state_dir: &Path, account_id: &str) -> bool {
-    let logins = local_logins().0.lock();
-    logins.statuses.iter().any(|((dir, _), status)| {
-        dir == state_dir
-            && status.outcome == LocalLoginOutcome::Running
-            && status.source_id.eq_ignore_ascii_case(account_id)
-    })
+/// Everything a named sign-in needs besides that none is running under its name.
+fn ensure_name_usable(tx: &Tx, provider: &str, name: &str) -> Result<(PathBuf, String), Rejection> {
+    let account = named_account(provider, name).map_err(|_| invalid())?;
+    let state_dir = ensure_login_offered(tx, provider)?;
+    ensure_id_free(tx, &account.account_id)?;
+    Ok((state_dir, account.account_id))
+}
+
+const METHOD: &str = <v1::LaunchLocalAccountLoginRequest as Command>::METHOD;
+
+/// How long a new sign-in waits for the one it replaces; the writer refuses it if that one still runs.
+const REPLACE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Keeps other launches and adds of the same account out until the writer has decided on this one.
+#[derive(Default)]
+pub(crate) struct LoginAdmission {
+    _account: Option<OwnedMutexGuard<()>>,
+}
+
+/// Ends the pasted-code sign-in that `actor` left waiting under the same name or for the same account, so this one can take its place.
+/// A launch the writer would refuse ends nothing. Only what changes while the old one ends can still refuse it:
+/// an update that starts to drain, a revoked caller, a changed login override, or a shutdown.
+pub(crate) async fn admit_login(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::LaunchLocalAccountLoginRequest,
+) -> LoginAdmission {
+    let account_id = match request.account_name.as_deref() {
+        Some(name) => named_account(&request.provider_key, name).map(|account| account.account_id),
+        None => Ok(request.source_id.clone()),
+    };
+    let Some(account_id) = account_id.ok().filter(|id| !id.is_empty()) else {
+        return LoginAdmission::default();
+    };
+    let guard = account_admission_locks().lock(&account_id).await;
+    let meta = request.meta.as_ref();
+    let request_id = meta.map_or_else(String::new, |meta| meta.client_request_id.clone());
+    let (actor, request) = (actor.clone(), request.clone());
+    let draining = daemon.draining_flag();
+    let replace = move |tx: &mut Tx| {
+        let (principal, device) = (&actor.principal, &actor.device);
+        let known = lookup_receipt(tx.sql, principal, device, tx.env, &request_id)
+            .map_err(|error| rejection(error.into()))?;
+        let refused = draining.load(Ordering::Acquire) && !admitted_while_draining(METHOD, &actor);
+        // A replay starts nothing, so it must not end anything either.
+        if known.is_some() || refused {
+            return Ok(None);
+        }
+        let usable = match request.account_name.as_deref() {
+            Some(name) => ensure_name_usable(tx, &request.provider_key, name),
+            None => renewal::ensure_renewable(tx, &request),
+        };
+        let Ok((state_dir, _)) = usable else {
+            return Ok(None);
+        };
+        if request.account_name.is_none() && relogin_row(tx.sql, &account_id).is_err() {
+            return Ok(None);
+        }
+        Ok(login_code::replace(&state_dir, &actor, &account_id))
+    };
+    // On the writer thread, so that a launch decided before this one has its session open already.
+    match daemon.host(replace).await {
+        Ok(Ok(Some(outgoing))) => {
+            let ended = tokio::time::timeout(REPLACE_LIMIT, outgoing.ended()).await;
+            if ended.is_err() {
+                tracing::warn!(
+                    code = "login_replace_timeout",
+                    "the replaced sign-in did not end in time"
+                );
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(refused)) => {
+            tracing::warn!(code = "login_replace_failed", issue = ?refused.issue(), "no earlier sign-in was replaced");
+        }
+        Err(status) => {
+            tracing::warn!(code = "login_replace_failed", %status, "no earlier sign-in was replaced");
+        }
+    }
+    LoginAdmission {
+        _account: Some(guard),
+    }
+}
+
+pub(crate) fn sign_in_running(account_id: &str) -> Rejection {
+    gate_blocked(source_ref(account_id), 1)
 }
 
 /// Ids are compared without case, because their homes share one folder on a case-insensitive disk.
@@ -103,10 +185,6 @@ impl NamedLogin {
 
     pub(crate) fn account_id(&self) -> &str {
         &self.account.account_id
-    }
-
-    pub(crate) fn daemon(&self) -> Weak<AkortDaemon> {
-        self.daemon.clone()
     }
 
     /// Blocking: checks the id again, as a replayed request can outlive the account it added, then makes the home.
@@ -198,6 +276,7 @@ impl NamedHome {
             Ok(active) => active,
             Err(error @ AccountError::LoginConflict { .. }) => {
                 tracing::warn!(account_id = %new.account_id, %error, "signed-in account refused");
+                self.forget_conflicting_home(&daemon).await;
                 return refused(error.to_string(), LoginEnd::Refused(rejection(error)));
             }
             Err(error) => {
@@ -232,33 +311,39 @@ impl NamedHome {
         }
     }
 
+    /// Removes the home even when an earlier sign-in left it, or every retry would meet the same files; never one that an account uses.
+    async fn forget_conflicting_home(&mut self, daemon: &AkortDaemon) {
+        let account_id = self.account.account_id.clone();
+        let home = self.home.to_string_lossy().into_owned();
+        // The pending sign-in keeps its id from being added until the home is gone.
+        let used = move |sql: &Connection| {
+            sql.query_row(
+                "SELECT EXISTS (SELECT 1 FROM account_sources
+                 WHERE account_id = ?1 COLLATE NOCASE OR home_path = ?2)",
+                params![account_id, home],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(AccountError::from)
+        };
+        match writer_read(daemon, used).await {
+            Ok(used) => self.remove_on_drop = !used,
+            Err(error) => {
+                self.remove_on_drop = false;
+                tracing::warn!(home = %self.home.display(), %error, "not known whether an account uses this home; it is kept");
+            }
+        }
+    }
+
     /// Gives `account` the identity its new home proves, and finds the account that already holds that login.
     async fn identify(
         &self,
         daemon: &AkortDaemon,
         account: &mut NewAccount,
     ) -> Result<Option<String>, AccountError> {
-        let failed = |error: tokio::task::JoinError| AccountError::Invalid {
-            field: "home_path",
-            reason: format!("reading the signed-in home failed: {error}"),
-        };
-        let owner_uid = self.pool.owner_uid();
-        let (provider, home) = (self.provider.clone(), self.home.clone());
-        let providers = Arc::clone(daemon.account_providers());
-        let read = move || identity::identify_home(&*providers, &provider, &home, owner_uid);
-        let login = tokio::task::spawn_blocking(read).await.map_err(failed)??;
-        LoginIdentity::apply(login.as_ref(), account);
-        let Some(login) = login else {
-            return Ok(None);
-        };
-        let provider = self.provider.clone();
-        let accounts =
-            writer_read(daemon, move |sql| identity::active_accounts(sql, &provider)).await?;
-        let provider = self.provider.clone();
-        let providers = Arc::clone(daemon.account_providers());
-        let find =
-            move || identity::find_same_login(&*providers, &provider, &login, accounts, owner_uid);
-        tokio::task::spawn_blocking(find).await.map_err(failed)
+        let uid = self.pool.owner_uid();
+        let (login, active) = same_login(daemon, &self.provider, &self.home, uid, None).await?;
+        LoginIdentity::apply(login.as_deref(), account);
+        Ok(active)
     }
 
     fn remove(&self) -> Result<(), AccountError> {
@@ -277,8 +362,59 @@ impl Drop for NamedHome {
     }
 }
 
+/// The login in `home`, and the enabled account other than `except` that already holds it.
+pub(super) async fn same_login(
+    daemon: &AkortDaemon,
+    provider: &str,
+    home: &Path,
+    owner_uid: u32,
+    except: Option<&str>,
+) -> Result<(Option<Arc<LoginIdentity>>, Option<String>), AccountError> {
+    let failed = |error: tokio::task::JoinError| AccountError::Invalid {
+        field: "home_path",
+        reason: format!("reading the signed-in home failed: {error}"),
+    };
+    let (of, home) = (provider.to_owned(), home.to_path_buf());
+    let providers = Arc::clone(daemon.account_providers());
+    let read = move || identity::identify_home(&*providers, &of, &home, owner_uid);
+    let login = tokio::task::spawn_blocking(read).await.map_err(failed)??;
+    let Some(login) = login.map(Arc::new) else {
+        return Ok((None, None));
+    };
+    let of = provider.to_owned();
+    let mut accounts = writer_read(daemon, move |sql| identity::active_accounts(sql, &of)).await?;
+    accounts.retain(|account| !except.is_some_and(|id| account.is(id)));
+    let (of, held) = (provider.to_owned(), Arc::clone(&login));
+    let providers = Arc::clone(daemon.account_providers());
+    let find = move || identity::find_same_login(&*providers, &of, &held, accounts, owner_uid);
+    let active = tokio::task::spawn_blocking(find).await.map_err(failed)?;
+    Ok((Some(login), active))
+}
+
+/// Keeps every other sign-in, add and enable of this provider out until the caller has committed, and refuses `account` when
+/// another enabled account holds the login in its home. A home without a readable login refuses nothing.
+pub(crate) async fn admit_enabling(
+    daemon: &AkortDaemon,
+    owner_uid: u32,
+    account: &NewAccount,
+) -> Result<OwnedMutexGuard<()>, AccountError> {
+    let guard = identity::lock_provider(&account.provider).await;
+    let Binding::Local { home_path } = &account.binding else {
+        return Ok(guard);
+    };
+    let found = tokio::fs::symlink_metadata(home_path).await;
+    if found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(guard);
+    }
+    let own = Some(account.account_id.as_str());
+    match same_login(daemon, &account.provider, home_path, owner_uid, own).await? {
+        (_, Some(active)) => Err(identity::already_active(account, active)),
+        (_, None) => Ok(guard),
+    }
+}
+
 /// The label of an account, or its id when it has none.
-async fn account_name(daemon: &AkortDaemon, account_id: String) -> String {
+pub(super) async fn account_name(daemon: &AkortDaemon, account_id: String) -> String {
     let id = account_id.clone();
     match writer_read(daemon, move |sql| get(sql, &id)).await {
         Ok(Some(row)) if !row.label.is_empty() => row.label,

@@ -40,6 +40,8 @@ impl DesktopSession {
             "settings-provider"
                 | "settings-project"
                 | "settings-add-account"
+                | "settings-renew-paste-code"
+                | "settings-add-account-held"
                 | "settings-add-account-pending"
                 | "settings-add-account-paste-code"
         ) {
@@ -77,16 +79,54 @@ impl DesktopSession {
                     color: ProjectColor::Violet,
                 });
             }
+            "settings-renew-paste-code" => {
+                shadow.seed_account_homes(HARNESS_ANTIGRAVITY);
+                self.read_from_host(stem, async |store| store.refresh_account_sources().await);
+                let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
+                let sources = self.account_sources_for_harness(&provider);
+                let source_id = sources
+                    .into_iter()
+                    .find_map(|source| Some(source.r#ref.as_ref()?.id.clone()));
+                match source_id {
+                    Some(id) => self.capture_waiting_renewal(stem, provider, &id),
+                    None => tracing::warn!(stem, "the demo has no account to renew"),
+                }
+            }
+            "settings-add-account-held" => {
+                self.capture_held_provider(stem);
+                self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME));
+            }
             "settings-add-account-pending" => {
                 let provider = self.demo_provider(HARNESS_CODEX);
                 self.capture_open_sign_in(provider, ACCOUNT_NAME, NamedSignInPhase::Open);
             }
             "settings-add-account-paste-code" => {
+                self.capture_settings_state = Some(CaptureSettings::AccountName(PASTE_CODE_NAME));
                 let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
-                let phase = NamedSignInPhase::AwaitingCode;
-                self.capture_open_sign_in(provider, PASTE_CODE_NAME, phase);
+                self.capture_waiting_sign_in(stem, provider, PASTE_CODE_NAME);
             }
             _ => self.capture_settings_state = Some(CaptureSettings::AccountName(ACCOUNT_NAME)),
+        }
+    }
+
+    /// Makes the simulated machine one that cannot use Antigravity.
+    pub(super) fn capture_held_provider(&mut self, stem: &str) {
+        let held = self.shadow.as_ref();
+        if !held.is_some_and(|shadow| shadow.hold_provider(HARNESS_ANTIGRAVITY)) {
+            tracing::warn!(
+                stem,
+                "the simulated host has no reason to hold this provider"
+            );
+            return;
+        }
+        self.read_from_host(stem, async |store| store.refresh_account_sources().await);
+    }
+
+    /// The board before this one may have left the simulated machine without Antigravity.
+    pub(super) fn release_held_provider(&mut self, stem: &str) {
+        let released = self.shadow.as_ref();
+        if released.is_some_and(|shadow| shadow.release_provider()) {
+            self.read_from_host(stem, async |store| store.refresh_account_sources().await);
         }
     }
 
@@ -108,22 +148,23 @@ impl DesktopSession {
         self.capture_named_sign_in(provider, account, phase);
     }
 
-    fn read_from_host(
+    /// `None` when the board stays without what the host was asked for.
+    pub(super) fn read_from_host<T>(
         &mut self,
         stem: &str,
-        read: impl AsyncFnOnce(&AkortStore) -> Result<(), ClientError>,
-    ) {
+        read: impl AsyncFnOnce(&AkortStore) -> Result<T, ClientError>,
+    ) -> Option<T> {
         if tokio::runtime::Handle::try_current().is_ok() {
             tracing::warn!(
                 stem,
                 "a board's data cannot be read from inside the runtime"
             );
-            return;
+            return None;
         }
         let store = self.store.clone();
-        if let Err(error) = self.rt.block_on(read(&store)) {
-            tracing::warn!(stem, %error, "the board's data was not read");
-        }
+        let read = self.rt.block_on(read(&store));
         self.snapshot = self.store.snapshot();
+        read.inspect_err(|error| tracing::warn!(stem, %error, "the board's data was not read"))
+            .ok()
     }
 }

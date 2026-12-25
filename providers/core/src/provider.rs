@@ -30,6 +30,8 @@ pub trait Provider: Send + Sync + 'static {
     fn browser_login(&self) -> Option<&dyn BrowserLogin>;
     fn endpoint(&self) -> Option<&dyn EndpointProvider>;
     fn lifecycle(&self) -> Option<&dyn Lifecycle>;
+    /// Why this machine cannot use the provider's accounts, in words for the owner; `None` when it can.
+    fn held(&self) -> Option<&str>;
 }
 
 /// Describes a login that can be copied from a folder; the account engine does the copying.
@@ -100,9 +102,28 @@ pub struct RuntimeWiring {
     pub endpoints: Option<Arc<dyn EndpointSource>>,
 }
 
+/// The account's endpoint is not the one the dispatch gate admitted the turn to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("its endpoint changed after the turn was admitted; not sent")]
+pub struct RouteMoved;
+
 /// The route endpoint of an account, keyed explicitly by the account; `None` means the account has no route.
 pub trait EndpointSource: Send + Sync {
     fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint>;
+
+    /// The endpoint one delivery may use; a source that knows what the dispatch gate admitted `intent_key` to refuses any other.
+    fn admitted_endpoint(
+        &self,
+        account_key: &str,
+        _intent_key: &str,
+    ) -> Result<Option<AccountEndpoint>, RouteMoved> {
+        Ok(self.endpoint(account_key))
+    }
+
+    /// What to do about an account without an endpoint, when the source knows more than that it has none.
+    fn refusal(&self, _account_key: &str) -> Option<&'static str> {
+        None
+    }
 
     /// Bumped on every route change of `account_key`, so a probe can tell A→B→A from no change; back it with `AccountMeta.probe_epoch` or a route counter.
     fn route_epoch(&self, _account_key: &str) -> u64 {

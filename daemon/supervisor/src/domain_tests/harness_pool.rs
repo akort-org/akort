@@ -10,6 +10,7 @@ use crate::harness::adapters::claude::test_support::{
 };
 use crate::harness::adapters::claude::{claude_disallowed_tools, claude_disallowed_tools_arg};
 use crate::harness::adapters::codex::codex_disabled_features;
+use crate::harness::adapters::local_v1::StaticEndpoints;
 use crate::harness::adapters::opencode::opencode_disabled_tools;
 use crate::harness::adapters::opencode::test_support::{
     OPENCODE_COMPETING_ORCHESTRATION_TOOLS, OPENCODE_WRITE_TOOLS,
@@ -22,6 +23,7 @@ use crate::provider_wiring::production;
 use crate::providers::core::provider::{ProviderSettings, RuntimeWiring};
 use crate::providers::core::registry::ProviderRegistry;
 use crate::providers::types::descriptor::CAPABILITY_KEYS;
+use crate::state::AccountEndpoint;
 use crate::usage::UsageSample;
 
 fn registry() -> Arc<ProviderRegistry> {
@@ -29,10 +31,16 @@ fn registry() -> Arc<ProviderRegistry> {
 }
 
 fn adapters() -> RuntimeTable {
+    let endpoint = AccountEndpoint {
+        url: "http://127.0.0.1:9".into(),
+        secret: None,
+    };
     registry().runtimes(&RuntimeWiring {
         host: Arc::new(ProcfsHost),
         observer: None,
-        endpoints: None,
+        endpoints: Some(Arc::new(StaticEndpoints(
+            [("a".to_owned(), endpoint)].into(),
+        ))),
     })
 }
 

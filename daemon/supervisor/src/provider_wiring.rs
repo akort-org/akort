@@ -22,14 +22,19 @@ use akort_providers::provider::{
 };
 use akort_providers::registry::{ProviderBuildError, ProviderFactory, ProviderRegistry};
 
+pub const PRODUCTION: [ProviderFactory; 5] =
+    factories(|settings| Ok(Arc::new(AntigravityProvider::detected(settings))));
+
 /// In display order.
-pub const PRODUCTION: [ProviderFactory; 5] = [
-    |settings| Ok(Arc::new(ClaudeProvider::new(settings))),
-    |settings| Ok(Arc::new(CodexProvider::new(settings))),
-    |settings| Ok(Arc::new(AntigravityProvider::detected(settings))),
-    |settings| Ok(Arc::new(OpenCodeProvider::new(settings))),
-    |settings| Ok(Arc::new(LocalV1Provider::new(settings))),
-];
+const fn factories(antigravity: ProviderFactory) -> [ProviderFactory; 5] {
+    [
+        |settings| Ok(Arc::new(ClaudeProvider::new(settings))),
+        |settings| Ok(Arc::new(CodexProvider::new(settings))),
+        antigravity,
+        |settings| Ok(Arc::new(OpenCodeProvider::new(settings))),
+        |settings| Ok(Arc::new(LocalV1Provider::new(settings))),
+    ]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderWiringError {
@@ -55,7 +60,15 @@ pub fn production(
     assemble(settings, &PRODUCTION)
 }
 
-pub fn assemble(
+/// `production` with an Antigravity whose isolation is given, not detected on this machine.
+pub fn production_with_antigravity(
+    settings: &ProviderSettings,
+    antigravity: ProviderFactory,
+) -> Result<Arc<ProviderRegistry>, ProviderWiringError> {
+    assemble(settings, &factories(antigravity))
+}
+
+fn assemble(
     settings: &ProviderSettings,
     factories: &[ProviderFactory],
 ) -> Result<Arc<ProviderRegistry>, ProviderWiringError> {
@@ -167,8 +180,11 @@ impl AccountProviders for AccountPort {
     }
 
     fn login_blocker(&self, provider: &str) -> Option<String> {
-        let login = self.provider(provider)?.browser_login()?;
-        let ProviderUnavailable(mut reason) = login.available().err()?;
+        let provider = self.provider(provider)?;
+        let mut reason = match provider.held() {
+            Some(held) => held.to_owned(),
+            None => provider.browser_login()?.available().err()?.0,
+        };
         reason.truncate(reason.floor_char_boundary(MAX_BLOCKER_BYTES));
         Some(reason)
     }

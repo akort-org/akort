@@ -22,9 +22,10 @@ use zeroize::Zeroizing;
 
 use super::accounts::secret_key;
 use crate::Io;
-use crate::harness::adapters::local_v1::{route_uri, tls_client_config};
+use crate::harness::adapters::local_v1::tls_client_config;
 use crate::harness::pool::QuotaWindowSample;
 use crate::mesh::SecretVault;
+use akort_proto::endpoint_uri::route_uri;
 
 /// The only path this client ever requests.
 pub const MANAGEMENT_AUTH_FILES_PATH: &str = "/v0/management/auth-files";
@@ -93,7 +94,7 @@ pub struct CliProxyEndpoint {
 }
 
 impl CliProxyEndpoint {
-    /// Applies the Local /v1 route policy (`local_v1::route_uri`): https, or http on a loopback IP literal, with no userinfo, query or fragment.
+    /// Applies the Local /v1 route policy (`route_uri`): https, or http on a loopback IP literal, with no userinfo, query or fragment.
     pub fn parse(base_url: &str) -> Result<Self, CliProxyError> {
         if base_url.len() > MAX_BASE_URL_BYTES {
             return Err(CliProxyError::InvalidBaseUrl);
@@ -1330,6 +1331,16 @@ mod tests {
             let endpoint = CliProxyEndpoint::parse(base).unwrap_or_else(|_| panic!("{base}"));
             assert_eq!(endpoint.uri().to_string(), want);
         }
+    }
+
+    #[test]
+    fn a_base_that_ends_in_v1_keeps_it_in_the_management_url_and_the_identity() {
+        let endpoint = CliProxyEndpoint::parse("https://proxy.example.com/v1").unwrap();
+        assert_eq!(
+            endpoint.uri().to_string(),
+            "https://proxy.example.com/v1/v0/management/auth-files"
+        );
+        assert_eq!(endpoint.origin(), "https://proxy.example.com:443/v1");
     }
 
     #[test]

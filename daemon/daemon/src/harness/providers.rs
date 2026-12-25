@@ -10,19 +10,17 @@ pub use akort_daemon_routing::routing::provider_port::AccountProviders;
 pub use akort_daemon_supervisor::harness::adapters::acp::KeyringIsolation;
 pub use akort_daemon_supervisor::harness::adapters::acp::provider::AntigravityProvider;
 pub use akort_daemon_supervisor::provider_wiring::{
-    AccountPort, PRODUCTION, ProviderWiringError, assemble, production,
+    AccountPort, PRODUCTION, ProviderWiringError, production, production_with_antigravity,
 };
 pub use akort_providers::provider::{EndpointSource, Provider, ProviderSettings, RuntimeWiring};
 pub use akort_providers::registry::{ProviderBuildError, ProviderRegistry};
 
 /// Antigravity's hooks must not depend on whether the test machine has bubblewrap, so nothing is detected here.
 fn default_registry() -> Arc<ProviderRegistry> {
-    let mut factories = PRODUCTION;
-    factories[2] = |settings| {
+    let registry = production_with_antigravity(&ProviderSettings::default(), |settings| {
         let bwrap = KeyringIsolation::Bwrap("/usr/bin/bwrap".into());
         Ok(Arc::new(AntigravityProvider::new(settings, bwrap)))
-    };
-    let registry = assemble(&ProviderSettings::default(), &factories);
+    });
     registry.expect("the default settings name no binary")
 }
 

@@ -408,7 +408,6 @@ dependencies = [
  "bytes",
  "chrono",
  "hex",
- "http",
  "parking_lot",
  "prost",
  "prost-types",
@@ -868,6 +867,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "http",
  "prost",
  "prost-types",
  "serde",

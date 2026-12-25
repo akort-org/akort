@@ -2,8 +2,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
+    ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
 use akort_ui_kit::components;
@@ -98,24 +98,6 @@ fn button_frame(id: String, look: ButtonLook) -> Stateful<Div> {
         ButtonLook::Ghost => base.hover(|s| s.bg(BG_ELEVATED)),
         ButtonLook::Off => base.bg(BG_ELEVATED),
     }
-}
-
-pub(super) fn provider_mark(provider: &ProviderView, size: f32, bump: f32) -> Div {
-    let mark = &provider.mark;
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(size))
-        .rounded(px(if size < 32.0 { 6.0 } else { 8.0 }))
-        .bg(mark.fill)
-        .border_1()
-        .border_color(mark.edge)
-        .child(
-            components::mono(12.0 + bump, mark.text, mark.letters.clone())
-                .font_weight(FontWeight::MEDIUM),
-        )
 }
 
 fn lead(child: impl IntoElement) -> Div {

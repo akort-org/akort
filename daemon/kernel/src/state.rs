@@ -931,7 +931,7 @@ pub struct AccountMeta {
     pub drain_request: Option<String>,
     #[serde(default)]
     pub in_flight_reservations: u32,
-    /// Per-account route endpoint from `--route-endpoint <account_key>=...`; this map's key is the account.
+    /// Where the account is reached: its `--route-endpoint` flag, else its enabled keyless owner-added local endpoint; rebuilt on every account sync and start.
     #[serde(default)]
     pub endpoint: Option<AccountEndpoint>,
     /// Bumped whenever a hold is recorded for the account; a probe result carrying an older epoch is stale.

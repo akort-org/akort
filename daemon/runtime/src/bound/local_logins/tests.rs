@@ -36,6 +36,7 @@ static CANDIDATES: [CandidateFolder; 2] = [
 static TRACES: [UncopyableTrace; 1] = [UncopyableTrace {
     folder: CandidateFolder::Fixed(&["held"]),
     files: &["token.json"],
+    reason: "it lives elsewhere",
 }];
 
 /// `claude` is copyable and `held` can only be mentioned; every `key=<k>` word in a file is a key.

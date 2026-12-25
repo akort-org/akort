@@ -321,6 +321,9 @@ pub(crate) struct World {
     pub labels: BTreeMap<String, String>,
     pub blocker_sets: BTreeMap<String, Vec<v1::Blocker>>,
     pub governance: super::wave4_governance::GovernanceState,
+    /// Key of a provider this simulated machine cannot use.
+    pub held_provider: Option<String>,
+    pub sign_ins: super::wave4_governance::account_login::SignIns,
     pub plan_w4: super::wave4_plan::PlanWave4State,
     pub scheduled_tasks: BTreeMap<String, v1::ScheduledTask>,
 }

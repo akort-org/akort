@@ -198,6 +198,10 @@ impl Provider for CodexProvider {
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
         Some(&UnverifiedHosts)
     }
+
+    fn held(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[cfg(test)]

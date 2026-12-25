@@ -90,7 +90,7 @@ use interests::{
     open_coordinator_thread_interests, open_mission_tree_interest,
 };
 pub use interests::{bootstrap_store, settled, sync_mission_interests};
-pub use named_sign_in::{NamedSignIn, NamedSignInPhase, RefusedAt};
+pub use named_sign_in::{NamedSignIn, NamedSignInPhase, RefusedAt, turned_off};
 pub use pr_guides::GuideLoad;
 #[doc(hidden)]
 pub use request_answers::AnswerNotice;
@@ -131,6 +131,8 @@ pub struct DesktopSession {
     pub onboarding_workspaces_batch: OnboardingBatchState,
     onboarding_accounts_batch_seq: u64,
     named_sign_ins: Vec<NamedSignIn>,
+    /// New sign-ins to accounts that are there already.
+    renewals: Vec<NamedSignIn>,
     named_sign_in_seq: u64,
     onboarding_workspaces_batch_seq: u64,
     pub default_interaction_mode: v1::InteractionMode,

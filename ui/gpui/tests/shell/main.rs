@@ -9,6 +9,7 @@ mod inbox_selection;
 mod keyboard;
 mod layout;
 mod onboarding_accounts;
+mod onboarding_held_provider;
 #[path = "onboarding_accounts/host.rs"]
 mod onboarding_host;
 mod onboarding_many;

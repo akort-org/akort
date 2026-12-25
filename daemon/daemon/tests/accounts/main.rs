@@ -8,6 +8,8 @@ mod onboarding_accounts_import;
 mod onboarding_restage_confirm;
 mod onboarding_workflow_and_dir;
 #[cfg(unix)]
+mod pasted_code_login;
+#[cfg(unix)]
 mod two_file_login;
 mod unified_accounts_pool;
 

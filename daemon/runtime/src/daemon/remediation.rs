@@ -1,9 +1,11 @@
 use akort_proto::v1;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
+use super::{Actor, AkortDaemon, Command as _};
 use crate::error::{Rejection, invalid, issue, not_found};
-use crate::routing::accounts::login_process::offers_login;
-use crate::routing::cliproxy::cache_dir_key;
+use crate::routing::accounts::{
+    LoginAdmission, admit_login, admit_named_login, admit_renewal, ensure_login_offered,
+};
 use crate::storage::{Accepted, Decision, Tx};
 
 const MAX_ID_BYTES: usize = 256;
@@ -212,20 +214,8 @@ pub(super) fn register_push_token(
     Ok(Accepted::completed(1, result))
 }
 
-fn admit_unnamed_login(tx: &Tx, provider: &str) -> Result<(), Rejection> {
-    let state_dir = crate::scheduler::tx_state_dir(tx)
-        .map(cache_dir_key)
-        .ok_or_else(invalid)?;
-    if !offers_login(&state_dir, &tx.state().providers, provider) {
-        return Err(issue(v1::IssueCode::Unsupported));
-    }
-    Ok(())
-}
-
-pub(super) fn launch_local_account_login(
-    tx: &mut Tx,
-    request: &v1::LaunchLocalAccountLoginRequest,
-) -> Decision {
+/// What a launch must look like, whatever the ledger holds.
+fn check_launch(request: &v1::LaunchLocalAccountLoginRequest) -> Result<(), Rejection> {
     let profile = request.login_profile.as_deref().unwrap_or_default();
     let callback = request.callback_uri.as_deref().unwrap_or_default();
     require(
@@ -239,31 +229,35 @@ pub(super) fn launch_local_account_login(
         request.provider_key.is_empty()
             || akort_proto::ACCOUNT_PROVIDERS.contains(&request.provider_key.as_str()),
     )?;
-    require(callback.is_empty() || is_valid_callback_uri(callback))?;
-    let mut provider = request.provider_key.clone();
-    if !request.source_id.is_empty() {
-        let (source_provider, source_kind): (String, String) = tx
-            .sql()
-            .query_row(
-                "SELECT provider, source_kind FROM account_sources WHERE account_id = ?1",
-                params![request.source_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_failed)?
-            .ok_or_else(not_found)?;
-        require(
-            source_kind == "local"
-                && (request.provider_key.is_empty() || source_provider == request.provider_key),
-        )?;
-        provider = source_provider;
+    require(callback.is_empty() || is_valid_callback_uri(callback))
+}
+
+/// A launch that will be refused for its own fields must not end a sign-in that still waits.
+pub(super) async fn admit_local_account_login(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::LaunchLocalAccountLoginRequest,
+) -> LoginAdmission {
+    match request.validate().is_ok() && check_launch(request).is_ok() {
+        true => admit_login(daemon, actor, request).await,
+        false => LoginAdmission::default(),
     }
-    match request.account_name.as_deref() {
-        Some(name) => {
-            require(request.source_id.is_empty())?;
-            crate::routing::accounts::admit_named_login(tx, &provider, name)?;
-        }
-        None => admit_unnamed_login(tx, &provider)?,
+}
+
+pub(super) fn launch_local_account_login(
+    tx: &mut Tx,
+    request: &v1::LaunchLocalAccountLoginRequest,
+    _admission: LoginAdmission,
+) -> Decision {
+    check_launch(request)?;
+    match (
+        request.account_name.as_deref(),
+        request.source_id.is_empty(),
+    ) {
+        (Some(name), true) => admit_named_login(tx, &request.provider_key, name)?,
+        (Some(_), false) => return Err(invalid()),
+        (None, true) => ensure_login_offered(tx, &request.provider_key).map(drop)?,
+        (None, false) => admit_renewal(tx, request)?,
     }
     let session_id = tx.next_id("local-login");
     Ok(Accepted::intent(

@@ -1,13 +1,14 @@
-//! The app over the in-memory host, whose sign-ins wait for a pasted code; the right one adds the account.
+//! The app over the demo host, whose found logins a test sets and whose pasted codes it can read.
 
 use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
+pub use akort_client::shadow::atlas::{REJECTED_SIGN_IN_CODE, SIGN_IN_URL};
 use akort_client::{
-    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, MemoryDeviceStorage,
-    Rpc, connect, v1,
+    AkortClient, AkortStore, BackendMode, DeviceScope, Inbound, MemoryDeviceStorage, Rpc, connect,
+    v1,
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use akort_gpui::RootView;
@@ -22,7 +23,6 @@ use gpui::{
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 
-pub const LINK: &str = "https://accounts.google.com/o/oauth2/auth?state=l1nk";
 /// The whole address the sign-in ends on.
 pub const LANDING: &str = "https://antigravity.example/done?code=4/c0de&scope=a%20b";
 
@@ -30,13 +30,7 @@ pub const LANDING: &str = "https://antigravity.example/done?code=4/c0de&scope=a%
 pub struct Host {
     /// What a search of the host's computer finds.
     logins: Vec<v1::DetectedLogin>,
-    launched: Mutex<Option<v1::LaunchLocalAccountLoginRequest>>,
     pub codes: Mutex<Vec<String>>,
-}
-
-fn cast<R: 'static>(value: impl Any) -> R {
-    let value: Box<dyn Any> = Box::new(value);
-    *value.downcast().expect("the answer of this call")
 }
 
 struct ScriptedClient {
@@ -46,18 +40,8 @@ struct ScriptedClient {
 
 impl ScriptedClient {
     fn answer<R: Send + 'static>(&self, request: &dyn Any, ask: impl FnOnce() -> Rpc<R>) -> Rpc<R> {
-        if let Some(launch) = request.downcast_ref::<v1::LaunchLocalAccountLoginRequest>() {
-            *self.host.launched.lock() = Some(launch.clone());
-            let receipt = v1::Receipt {
-                client_request_id: launch.meta.clone().unwrap_or_default().client_request_id,
-                phase: Some(v1::ReceiptPhase::Accepted as i32),
-                ..Default::default()
-            };
-            return Box::pin(async { Ok(cast(receipt)) });
-        }
         if let Some(call) = request.downcast_ref::<v1::ContinueAccountLoginRequest>() {
-            let told = self.told(call.code.as_deref());
-            return Box::pin(async move { told.await.map(cast) });
+            self.host.codes.lock().extend(call.code.clone());
         }
         let listed = ask();
         if !request.is::<v1::ListAccountSourcesRequest>() {
@@ -73,26 +57,6 @@ impl ScriptedClient {
                 ..Default::default()
             });
             Ok(page)
-        })
-    }
-
-    fn told(&self, code: Option<&str>) -> Rpc<v1::ContinueAccountLoginResponse> {
-        let state = |state: v1::AccountLoginState, link: &str| v1::ContinueAccountLoginResponse {
-            state: Some(state as i32),
-            sign_in_url: link.to_owned(),
-        };
-        let Some(code) = code else {
-            return Box::pin(async move { Ok(state(v1::AccountLoginState::AwaitingCode, LINK)) });
-        };
-        self.host.codes.lock().push(code.to_owned());
-        if code != LANDING {
-            return Box::pin(async { Err(ClientError::Conflict("ended".into())) });
-        }
-        let launch = self.host.launched.lock().take().expect("a sign-in");
-        let added = self.inner.launch_local_account_login(launch);
-        Box::pin(async move {
-            added.await?;
-            Ok(state(v1::AccountLoginState::Finishing, ""))
         })
     }
 }
@@ -277,5 +241,79 @@ impl App {
                 && part.right() <= around.right().min(width);
             assert!(fits, "{id} at {part:?} is not inside {around:?}");
         }
+    }
+
+    /// What a screen reader is told about the element called `label`.
+    fn aria(&mut self, label: &str) -> serde_json::Value {
+        fn find(node: &serde_json::Value, label: &str) -> Option<serde_json::Value> {
+            let aria = node.get("aria").filter(|aria| aria["label"] == label);
+            aria.cloned().or_else(|| match node {
+                serde_json::Value::Object(fields) => fields.values().find_map(|n| find(n, label)),
+                serde_json::Value::Array(items) => items.iter().find_map(|n| find(n, label)),
+                _ => None,
+            })
+        }
+        self.vcx.simulate_accessibility_activation();
+        self.settle();
+        let tree = self.vcx.update(|window, _| {
+            window.refresh();
+            window.debug_a11y_tree_json()
+        });
+        let tree = serde_json::from_str(&tree.expect("a tree")).expect("json");
+        find(&tree, label).unwrap_or_else(|| panic!("no {label} in {tree:#}"))
+    }
+
+    /// The card of a provider this machine cannot use: all of the reason is in it at every size, and nothing picks it.
+    pub fn assert_held(&mut self, card: &str, around: &str) {
+        let blocker = self.session.read_with(&self.vcx, |s, _| {
+            let mut providers = s.snapshot.provider_listing.providers().iter();
+            let held = providers.find(|provider| provider.provider_key == "antigravity");
+            held.expect("listed").login_blocker.clone()
+        });
+        assert!(blocker.contains("Install bubblewrap"), "{blocker}");
+        let reason = format!("{card}:{blocker}");
+        for (width, height) in [(1512.0, 960.0), (640.0, 480.0), (320.0, 640.0)] {
+            self.resize(width, height);
+            self.settle();
+            let (outer, text, area) =
+                (self.bounds(card), self.bounds(&reason), self.bounds(around));
+            let inside = text.left() >= outer.left()
+                && text.right() <= outer.right()
+                && text.top() >= outer.top()
+                && text.bottom() <= outer.bottom()
+                && outer.left() >= area.left()
+                && outer.right() <= area.right()
+                && outer.right() <= px(width);
+            assert!(inside, "{width}: {text:?} in {outer:?} in {area:?}");
+            // A letter is wider than 5 px, so fewer lines than this would be cut off.
+            let lines = f32::from(text.size.height) / 18.0;
+            let room = f32::from(text.size.width) / 5.0 * lines;
+            assert!(room >= blocker.len() as f32, "{width}: {text:?}");
+        }
+        self.resize(1512.0, 1600.0);
+        let held = self.aria("Antigravity");
+        assert_eq!(held["role"], "RadioButton");
+        assert_eq!(held["description"], blocker);
+        let nothing = held.get("on_action").is_none() && held.get("toggled").is_none();
+        assert!(nothing, "it cannot be picked: {held}");
+        for (label, chosen) in [("Codex", "True"), ("Claude", "False")] {
+            let card = self.aria(label);
+            assert_eq!(card["role"], "RadioButton");
+            assert_eq!(card["toggled"], chosen, "{label}");
+        }
+        self.click(card);
+        for key in [
+            "tab",
+            "tab",
+            "enter",
+            "down",
+            "right",
+            "space",
+            "shift-tab",
+            "enter",
+        ] {
+            self.vcx.simulate_keystrokes(key);
+        }
+        self.settle();
     }
 }

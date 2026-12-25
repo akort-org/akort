@@ -62,7 +62,7 @@ pub fn uncopyable_opencode() -> v1::LocalLoginIssue {
     v1::LocalLoginIssue {
         provider_key: "opencode".to_owned(),
         source_path: "/home/me/.local/share/opencode".to_owned(),
-        reason: "this login was found, but it cannot be copied".to_owned(),
+        reason: "OpenCode logins only work inside OpenCode for now".to_owned(),
         uncopyable: true,
     }
 }

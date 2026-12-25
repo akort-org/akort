@@ -90,7 +90,7 @@ impl AntigravityProvider {
         if let Some(state_dir) = &settings.state_dir {
             roots.push(HostRoot::open(state_dir, META.harness_key));
             // A held runtime adopts none of its own hosts either, so the owner must be able to free those too.
-            if launch.keyring.bwrap().is_err() {
+            if launch.keyring.held().is_some() {
                 roots.push(HostRoot::sealed(state_dir, META.harness_key));
             }
         }
@@ -149,6 +149,10 @@ impl Provider for AntigravityProvider {
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
         Some(&self.abandoned)
+    }
+
+    fn held(&self) -> Option<&str> {
+        self.launch.keyring.held()
     }
 }
 

@@ -2,10 +2,14 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use akort_daemon_routing::routing::login_store::{stage_login, write_login};
+use akort_daemon_kernel::login_files::LoginStyle;
+use akort_daemon_routing::routing::login_store::{
+    LoginSnapshot, snapshot_home_login, stage_login, write_login,
+};
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use rusqlite::Connection;
 
+use crate::bound::login_code::{LoginCode, check_saved};
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 use crate::routing::accounts::identity::{
@@ -13,19 +17,21 @@ use crate::routing::accounts::identity::{
     lock_provider,
 };
 use crate::routing::accounts::login_process::{
-    LoginEnv, login_command, login_env, make_login_dirs, offers_login, spawn_login,
+    LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with, spawn_login,
 };
 use crate::routing::accounts::login_receipt::{LoginEnd, LoginReceipt};
-use crate::routing::accounts::named_login::{NamedHome, NamedLogin, login_pending};
+use crate::routing::accounts::named_login::{NamedHome, NamedLogin};
+use crate::routing::accounts::renewal::{FENCE_LIMIT, Renewed};
 use crate::routing::accounts::{
     AccountError, AccountPool, AccountSource, Admitted, AdmittedAccountOp, Binding,
     LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus, NewAccount,
-    NoVaultProxyReader, ProxyReads, account_admission_locks, as_source, atomic, claim_login,
-    disable, end_login, ensure_insertable, env_user_home, get, harness_for_provider, identity,
-    load, local_logins, login_config, login_receipt, named_login, new_account_from_wire,
-    new_account_from_wire_with_pool, proxy_targets, record_cliproxy_snapshot_in_tx, rejection,
-    relogin_home, relogin_source, set_priority, source_ref, sync_routable_account_in_tx,
-    update_login, validate_label, verify_isolated_cli_home, wire_source, write_label,
+    NoVaultProxyReader, ProxyReads, account_admission_locks, admit_enabling, as_new, as_source,
+    atomic, claim_login, disable, end_login, ensure_insertable, env_user_home, get,
+    harness_for_provider, identity, load, local_logins, login_config, login_pending, login_receipt,
+    named_login, new_account_from_wire, new_account_from_wire_with_pool, proxy_targets,
+    record_cliproxy_snapshot_in_tx, rejection, relogin_home, relogin_source, set_priority,
+    source_ref, sync_routable_account_in_tx, update_login, validate_label,
+    verify_isolated_cli_home, wire_source, write_label,
 };
 use crate::routing::cliproxy::{CliProxyLimits, ProxyReader, VaultProxyReader, cache_dir_key};
 use crate::storage::{Accepted, Decision, Tx};
@@ -122,6 +128,10 @@ async fn admit_add(
         true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
         false => ProxyReads::none(),
     };
+    let provider = match source.enabled && import.is_none() {
+        true => Some(admit_enabling(daemon, pool.owner_uid(), &account).await?),
+        false => None,
+    };
     Ok(Admitted::Add {
         pool,
         account,
@@ -131,6 +141,7 @@ async fn admit_add(
         import,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
+        _provider: provider,
     })
 }
 
@@ -173,6 +184,7 @@ pub(crate) fn add_account_source(
         import,
         state_dir,
         _admission,
+        _provider,
     } = admitted.admitted()?
     else {
         return Err(crate::error::invalid());
@@ -250,12 +262,18 @@ async fn admit_update(
         .await?
         .ok_or_else(|| AccountError::NotFound(wanted.account_id.clone()))?;
     let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
-    let reads = match source.enabled && !current.enabled {
+    let enables = source.enabled && !current.enabled;
+    let reads = match enables {
         true => admission_reads(daemon, &pool, &current).await?,
         false => ProxyReads::none(),
     };
+    let enabling = match enables {
+        true => Some(admit_enabling(daemon, pool.owner_uid(), &as_new(&current)).await?),
+        false => None,
+    };
     Ok(Admitted::Update {
         pool,
+        enabling,
         reads,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
@@ -269,6 +287,7 @@ pub(crate) fn update_account_source(
 ) -> Decision {
     let Admitted::Update {
         pool,
+        enabling,
         reads,
         state_dir,
         _admission,
@@ -301,6 +320,11 @@ pub(crate) fn update_account_source(
             set_priority(sql, &wanted.account_id, wanted.priority, now_ms)?;
         }
         let row = match (current.enabled, source.enabled) {
+            (false, true) if enabling.is_none() => {
+                return Err(AccountError::MoveTokenMismatch(
+                    "the account was disabled meanwhile",
+                ));
+            }
             (false, true) => pool.enable_with_reads(sql, &wanted.account_id, &reads, now_ms)?,
             (true, false) => disable(sql, &wanted.account_id, now_ms)?,
             _ => load(sql, &wanted.account_id)?,
@@ -381,12 +405,51 @@ pub(crate) struct LoginTarget {
     pub(crate) user_home: Option<PathBuf>,
 }
 
+impl LoginTarget {
+    /// The account a named sign-in will add, or the one that signs in again.
+    fn account_id(&self) -> Option<&str> {
+        let source = Some(self.source_id.as_str()).filter(|id| !id.is_empty());
+        self.named.as_ref().map(NamedLogin::account_id).or(source)
+    }
+}
+
 pub(crate) struct PreparedLogin {
     pub(crate) provider: String,
     pub(crate) home: PathBuf,
     pub(crate) command: LocalLoginCommand,
     env: LoginEnv,
     named: Option<NamedHome>,
+    /// The new home of a sign-in without a name, until that is known to have worked.
+    unnamed: Option<UnnamedHome>,
+    owner_uid: u32,
+    /// What the home held before; only for a sign-in with a pasted code.
+    before: Option<LoginSnapshot>,
+}
+
+/// Dropping it removes a home that its sign-in created; `keep` leaves it.
+struct UnnamedHome {
+    pool: AccountPool,
+    provider: String,
+    session_id: String,
+    remove_on_drop: bool,
+}
+
+impl UnnamedHome {
+    fn keep(mut self) {
+        self.remove_on_drop = false;
+    }
+}
+
+impl Drop for UnnamedHome {
+    fn drop(&mut self) {
+        if self.remove_on_drop
+            && let Err(error) = self
+                .pool
+                .remove_unfinished_home(&self.provider, &self.session_id)
+        {
+            tracing::warn!(session_id = %self.session_id, %error, "failed to remove the home of an unfinished sign-in");
+        }
+    }
 }
 
 /// P1-6: once a `LaunchLocalAccountLogin` commits, runs the provider's official login CLI in an isolated home.
@@ -413,16 +476,17 @@ pub(crate) fn local_login_settled(
         providers: Arc::clone(daemon.account_providers()),
         user_home: daemon.user_home().map(Path::to_path_buf),
     };
+    let style = expected_style(daemon, &target);
     let actor = actor.clone();
+    let (shutdown, this) = (daemon.shutdown_receiver(), daemon.self_weak());
     Some(Box::new(move |receipt| {
         // A named sign-in that already ended replays its settled receipt, which names no session to run.
         let Some(session_id) = login_receipt::open_session(receipt) else {
             return;
         };
-        let pending = target
-            .named
-            .as_ref()
-            .map(|named| LoginReceipt::new(named.daemon(), &actor, receipt));
+        let pending = this
+            .filter(|_| target.named.is_some() || !target.source_id.is_empty())
+            .map(|daemon| LoginReceipt::new(daemon, &actor, receipt));
         let status = LocalLoginStatus {
             source_id: match (&target.named, target.source_id.is_empty()) {
                 (Some(named), _) => named.account_id().to_owned(),
@@ -436,7 +500,16 @@ pub(crate) fn local_login_settled(
         };
         let session_id = status.session_id.clone();
         if claim_login(dir_key.clone(), status.clone()) {
-            runtime.spawn(run_local_login(dir_key, target, status, pending));
+            let code = LoginCode::open(
+                &dir_key,
+                &actor,
+                &receipt.client_request_id,
+                &session_id,
+                target.account_id(),
+                shutdown,
+            );
+            code.link_hosts(style);
+            runtime.spawn(run_local_login(dir_key, target, status, pending, code));
         } else if local_logins()
             .0
             .lock()
@@ -446,11 +519,33 @@ pub(crate) fn local_login_settled(
             tracing::debug!(%session_id, "local login already claimed; not relaunched");
         } else {
             tracing::warn!(%session_id, "too many sign-ins are running; not started");
-            if let Some(pending) = pending {
+            let pastes = matches!(style, Some(LoginStyle::PasteCode { .. }));
+            if let Some(pending) = pending.filter(|_| target.named.is_some() || pastes) {
                 runtime.spawn(async move { pending.settle(LoginEnd::failed()).await });
             }
         }
     }))
+}
+
+/// How the sign-in will finish; one by source alone does not name its provider. `prepare_login` confirms it.
+fn expected_style(daemon: &AkortDaemon, target: &LoginTarget) -> Option<LoginStyle> {
+    if !target.provider.is_empty() {
+        return target.providers.login_style(&target.provider);
+    }
+    let row = daemon
+        .store
+        .read_sql_blocking(|sql| Ok(get(sql, &target.source_id)));
+    match row {
+        Ok(Ok(row)) => target.providers.login_style(&row?.provider),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the account to sign in to again was not read");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the account to sign in to again was not read");
+            None
+        }
+    }
 }
 
 async fn run_local_login(
@@ -458,14 +553,18 @@ async fn run_local_login(
     target: LoginTarget,
     status: LocalLoginStatus,
     pending: Option<LoginReceipt>,
+    code: LoginCode,
 ) {
     let session_id = status.session_id.clone();
+    let named = target.named.is_some();
+    let code = Arc::new(code);
     // Its own task, so a panic anywhere in it still ends the session and settles the receipt.
     let login = tokio::spawn(finish_local_login(
         dir_key.clone(),
         target,
         status,
         pending.clone(),
+        Arc::clone(&code),
     ));
     let (outcome, end) = login.await.unwrap_or_else(|error| {
         tracing::warn!(%session_id, panicked = error.is_panic(), "sign-in stopped unexpectedly");
@@ -474,9 +573,12 @@ async fn run_local_login(
     });
     // The session ends first: a client that retries on the receipt must find the name free.
     end_login(&dir_key, &session_id, outcome);
-    if let Some(pending) = pending {
+    // The receipt of a browser sign-in into an existing account stays open.
+    if let Some(pending) = pending.filter(|_| named || code.takes_code()) {
         pending.settle(end).await;
     }
+    // Last: whoever learns that the sign-in ended finds its receipt settled.
+    drop(code);
 }
 
 async fn finish_local_login(
@@ -484,12 +586,15 @@ async fn finish_local_login(
     target: LoginTarget,
     mut status: LocalLoginStatus,
     pending: Option<LoginReceipt>,
+    code: Arc<LoginCode>,
 ) -> (LocalLoginOutcome, LoginEnd) {
     let config = login_config(&dir_key);
     let timeout = config
         .as_ref()
         .map_or(LocalLoginConfig::DEFAULT_TIMEOUT, |config| config.timeout);
     let session_id = status.session_id.clone();
+    let providers = Arc::clone(&target.providers);
+    let source_id = target.source_id.clone();
     let prepared =
         tokio::task::spawn_blocking(move || prepare_login(&target, &session_id, config.as_ref()))
             .await
@@ -504,15 +609,68 @@ async fn finish_local_login(
     status.provider = prepared.provider;
     status.isolated_home = prepared.home;
     update_login(&dir_key, status.clone());
-    let outcome = spawn_login(
+    let hosts = code.link_hosts(providers.login_style(&status.provider));
+    let mut unnamed = prepared.unnamed;
+    if hosts.is_none()
+        && let Some(home) = unnamed.take()
+    {
+        home.keep();
+    }
+    let talk = hosts.map(|hosts| -> LoginTalk<'_> {
+        let code = &code;
+        Box::new(move |to, from| Box::pin(code.talk(hosts, to, from)))
+    });
+    let mut outcome = spawn_login(
         &prepared.command,
         prepared.env,
         &status.isolated_home,
         timeout,
+        talk,
     )
     .await;
+    if let Err(reason) = code.finish() {
+        outcome = LocalLoginOutcome::Refused {
+            reason: reason.into(),
+        };
+    }
+    if let Some(before) = prepared.before
+        && outcome == LocalLoginOutcome::Succeeded
+    {
+        let (provider, home) = (status.provider.clone(), status.isolated_home.clone());
+        let uid = prepared.owner_uid;
+        let check = move || check_saved(&*providers, &provider, &home, uid, &before);
+        outcome = match tokio::task::spawn_blocking(check).await {
+            Ok(Ok(())) => LocalLoginOutcome::Succeeded,
+            Ok(Err(reason)) => LocalLoginOutcome::Refused {
+                reason: reason.into(),
+            },
+            Err(error) => {
+                tracing::warn!(%error, "the saved login was not checked");
+                LocalLoginOutcome::Refused {
+                    reason: "the saved login could not be checked".into(),
+                }
+            }
+        };
+    }
+    if let Some(home) = unnamed {
+        if outcome == LocalLoginOutcome::Succeeded {
+            home.keep();
+        } else if let Err(error) = tokio::task::spawn_blocking(move || drop(home)).await {
+            tracing::warn!(%error, "sign-in cleanup did not finish");
+        }
+    }
     match (prepared.named, pending) {
         (Some(named), Some(pending)) => named.settle(outcome, pending).await,
+        (None, Some(pending)) if hosts.is_some() && outcome == LocalLoginOutcome::Succeeded => {
+            let renewed = Renewed {
+                account_id: &source_id,
+                provider: &status.provider,
+                home: &status.isolated_home,
+                owner_uid: prepared.owner_uid,
+                fence_limit: FENCE_LIMIT,
+            };
+            renewed.settle(pending).await
+        }
         _ => (outcome, LoginEnd::failed()),
     }
 }
@@ -536,7 +694,7 @@ pub(crate) fn prepare_login(
         .map_or(&target.provider, |(row, _)| &row.provider)
         .clone();
     let dir_key = cache_dir_key(&target.state_dir);
-    if !offers_login(&dir_key, target.providers.catalog(), &provider) {
+    if !offers_login_with(config, target.providers.catalog(), &provider) {
         return Err(refused(NO_CLI_LOGIN));
     }
     let pool = AccountPool::open(
@@ -546,6 +704,7 @@ pub(crate) fn prepare_login(
         relogin.is_none(),
     )
     .map_err(|_| refused("account pool unavailable"))?;
+    let owner_uid = pool.owner_uid();
     let (home, named, unnamed) = match (&relogin, &target.named) {
         (Some((row, sql)), _) => (relogin_home(&pool, sql, row)?, None, None),
         (None, Some(login)) => {
@@ -556,26 +715,36 @@ pub(crate) fn prepare_login(
             let (home, created) = pool
                 .create_local_home(&provider, session_id)
                 .map_err(|_| refused("isolated home unavailable"))?;
-            (home, None, created.then_some(pool))
+            let unnamed = UnnamedHome {
+                pool,
+                provider: provider.clone(),
+                session_id: session_id.to_owned(),
+                remove_on_drop: created,
+            };
+            (home, None, Some(unnamed))
         }
     };
-    match login_in_home(target, &dir_key, config, &provider, &home) {
-        Ok((command, env)) => Ok(PreparedLogin {
-            provider,
-            home,
-            command,
-            env,
-            named,
-        }),
-        Err(outcome) => {
-            if let Some(pool) = unnamed
-                && let Err(error) = pool.remove_unfinished_home(&provider, session_id)
-            {
-                tracing::warn!(home = %home.display(), %error, "failed to remove the home of a refused sign-in");
-            }
-            Err(outcome)
+    let (command, env) = login_in_home(target, &dir_key, config, &provider, &home)?;
+    let before = match target.providers.login_style(&provider) {
+        Some(LoginStyle::PasteCode { .. }) => {
+            let before = snapshot_home_login(&*target.providers, &provider, &home, owner_uid);
+            Some(before.map_err(|error| {
+                tracing::warn!(provider, %error, "sign-in refused: the login files in its home are not readable");
+                refused("the login files in the account's folder cannot be read")
+            })?)
         }
-    }
+        Some(LoginStyle::OpensBrowser) | None => None,
+    };
+    Ok(PreparedLogin {
+        provider,
+        home,
+        command,
+        env,
+        named,
+        unnamed,
+        owner_uid,
+        before,
+    })
 }
 
 /// The command and environment of a login that writes into `home`, once that home proves isolated.

@@ -12,10 +12,10 @@ use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
 
 mod account_homes;
-mod account_login;
+pub(super) mod account_login;
 mod named_login;
 pub(super) use account_homes::seed_account_homes;
-pub(super) use named_login::add_named_account;
+pub(super) use named_login::{launch_named_login, launch_unnamed_login};
 
 type R<T> = Result<T, ClientError>;
 
@@ -1172,6 +1172,7 @@ impl Shared {
         &self,
         request: v1::ListAccountSourcesRequest,
     ) -> R<v1::ListAccountSourcesResponse> {
+        self.require_owner_read()?;
         let w = self.world.lock();
         let window = request.window.as_ref();
         serves(&w, window.and_then(|w| w.target.as_ref()))?;
@@ -1243,8 +1244,12 @@ impl Shared {
             rows: out,
             at: None,
             accounts_root: Some(ACCOUNTS_ROOT.to_owned()),
-            providers: first_page.then(providers::descriptors).unwrap_or_default(),
-            local_logins: (first_page && request.scan_local_logins).then(providers::login_scan),
+            providers: match first_page {
+                true => providers::descriptors(&w),
+                false => Vec::new(),
+            },
+            local_logins: (first_page && request.scan_local_logins)
+                .then(|| providers::login_scan(&w)),
         })
     }
 
@@ -1252,6 +1257,7 @@ impl Shared {
         &self,
         request: v1::AddAccountSourceRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("AddAccountSourceRequest")?;
         let source = present(&request.source, "source")?;
         let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
         let needs_shadow_home = is_local && source.home_path.as_deref().is_none_or(str::is_empty);
@@ -1287,19 +1293,12 @@ impl Shared {
                     .source
                     .as_ref()
                     .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-                providers::admit_new_source(source, request.import_source_path.is_some())?;
+                providers::admit_new_source(w, source, request.import_source_path.is_some())?;
                 let id = match source_id(source) {
                     "" => uuid::Uuid::now_v7().to_string(),
                     id => id.to_owned(),
                 };
-                if w.governance.sources.contains_key(&id) {
-                    return Err(issue(v1::IssueCode::RevisionConflict));
-                }
-                if source.enabled
-                    && let Some(active) = w.governance.active_alias(source, &id)
-                {
-                    return Err(alias_conflict(active));
-                }
+                named_login::admit_added_source(w, source, &id)?;
                 let effective = if needs_shadow_home {
                     let mut derived = source.clone();
                     derived.home_path =
@@ -1321,6 +1320,7 @@ impl Shared {
         &self,
         request: v1::UpdateAccountSourceRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("UpdateAccountSourceRequest")?;
         present(&request.source, "source").and_then(akort_proto::validate_account_source)?;
         self.command(
             "update_account_source",
@@ -1350,17 +1350,7 @@ impl Shared {
                 }
                 let was = Binding::from_wire(current)?;
                 let binding = Binding::checked(wanted, &id)?;
-                if binding.kind() != was.kind() {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                if let (
-                    Binding::Cliproxy { base_url: from, .. },
-                    Binding::Cliproxy { base_url, .. },
-                ) = (&was, &binding)
-                    && from != base_url
-                {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
+                crate::source_rules::admit_update(wanted, current)?;
                 if wanted.enabled
                     && !current.enabled
                     && let Some(active) = w.governance.active_alias(current, &id)
@@ -1382,6 +1372,7 @@ impl Shared {
         &self,
         request: v1::RemoveAccountSourceRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("RemoveAccountSourceRequest")?;
         self.command(
             "remove_account_source",
             &request,
@@ -1405,6 +1396,7 @@ impl Shared {
         &self,
         request: v1::ReorderAccountSourcesRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("ReorderAccountSourcesRequest")?;
         self.command(
             "reorder_account_sources",
             &request,

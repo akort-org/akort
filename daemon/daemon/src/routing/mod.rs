@@ -14,5 +14,6 @@ pub mod cliproxy {
 }
 
 pub mod endpoints {
+    pub use akort_daemon_supervisor::routing::endpoint_source::RouteEndpoints;
     pub use akort_daemon_supervisor::routing::endpoints::reconcile_route_endpoints;
 }

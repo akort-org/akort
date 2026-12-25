@@ -22,6 +22,7 @@ impl DesktopSession {
         let mut management = None;
         self.release_inline_agent();
         self.leave_settings();
+        self.release_held_provider(view_stem);
         self.drawer_open = false;
         self.set_new_thread_popover_open(false);
         self.new_thread_submitting = false;
@@ -215,12 +216,13 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
     Some(match stem {
         "settings-accounts" => SettingsPage::Accounts,
         "settings-provider" | "105-pools" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
-        "settings-add-account" | "settings-add-account-pending" => {
+        "settings-add-account" | "settings-add-account-held" | "settings-add-account-pending" => {
             SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned()))
         }
         "settings-add-account-paste-code" => {
             SettingsPage::AddAccount(Some(HARNESS_ANTIGRAVITY.to_owned()))
         }
+        "settings-renew-paste-code" => SettingsPage::Provider(HARNESS_ANTIGRAVITY.to_owned()),
         "106-matrix" => SettingsPage::CompareProviders,
         "124-registry" => SettingsPage::OtherProviders,
         "126-role-routing" => SettingsPage::Models,

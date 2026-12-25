@@ -12,7 +12,7 @@ use akort_daemon::harness::adapters::claude::McpBridge;
 use akort_daemon::harness::outage::models_uri;
 use akort_daemon::harness::pool::{RuntimeAdapter, RuntimeTable};
 use akort_daemon::harness::providers::{
-    AccountPort, EndpointSource, ProviderRegistry, ProviderSettings, RuntimeWiring, production,
+    AccountPort, ProviderRegistry, ProviderSettings, RuntimeWiring, production,
 };
 use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
 use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
@@ -101,28 +101,6 @@ struct Args {
 }
 
 const DEFAULT_UPDATE_CHECK_INTERVAL_SECS: u64 = 21_600;
-
-/// Local /v1 routes from `--route-endpoint`, with the route epoch read from the account's `probe_epoch`.
-struct RouteEndpoints {
-    daemon: Arc<AkortDaemon>,
-    routes: BTreeMap<String, AccountEndpoint>,
-}
-
-impl EndpointSource for RouteEndpoints {
-    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint> {
-        self.routes.get(account_key).cloned()
-    }
-
-    fn route_epoch(&self, account_key: &str) -> u64 {
-        self.daemon.read(|state| {
-            state
-                .internal
-                .accounts
-                .get(account_key)
-                .map_or(0, |meta| meta.probe_epoch)
-        })
-    }
-}
 
 /// The `akort-mcp-bridge` installed next to this executable, run as its stdio MCP server.
 fn sibling_bridge(exe: &std::path::Path) -> Option<McpBridge> {
@@ -1428,6 +1406,20 @@ fn parse(
     })
 }
 
+/// The providers' view of the user's home; an empty or relative one would be taken below the daemon's working folder.
+fn absolute_user_home(home: Option<PathBuf>) -> Option<PathBuf> {
+    let home = home?;
+    if home.is_absolute() {
+        return Some(home);
+    }
+    tracing::warn!(
+        code = "user_home_ignored",
+        empty = home.as_os_str().is_empty(),
+        "HOME is not an absolute path; providers run as if it were not set"
+    );
+    None
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
@@ -1483,7 +1475,8 @@ async fn main() -> ExitCode {
             {
                 args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), &install_path)?;
             }
-            args.user_home = akort_daemon_routing::routing::accounts::env_user_home();
+            args.user_home =
+                absolute_user_home(akort_daemon_routing::routing::accounts::env_user_home());
             Ok(args)
         })
         .and_then(|args| {
@@ -2137,16 +2130,15 @@ async fn run(
         mcp_gateway.clone(),
         Some(egress_policy(&args.egress_trusted)),
     );
-    let endpoints = (!args.route_endpoints.is_empty()).then(|| {
-        Arc::new(RouteEndpoints {
-            daemon: daemon.clone(),
-            routes: args.route_endpoints.clone(),
-        }) as Arc<dyn EndpointSource>
-    });
+    let endpoints = akort_daemon::routing::endpoints::RouteEndpoints::new(
+        daemon.clone(),
+        args.route_endpoints.clone(),
+        turn_ledger.clone(),
+    );
     let adapters = providers.runtimes(&RuntimeWiring {
         host: Arc::new(akort_daemon::process::ProcfsHost),
         observer: Some(turn_observer),
-        endpoints,
+        endpoints: Some(Arc::new(endpoints)),
     });
     let adapters = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
     tracing::info!(
@@ -2219,7 +2211,10 @@ async fn run(
         )
         .await
         .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
-        tracing::info!(reconciled, "route endpoints match the flags");
+        tracing::info!(
+            reconciled,
+            "route endpoints match the flags and the local endpoint rows"
+        );
         if !args.forge_tokens.is_empty() {
             akort_daemon::pr_sync::provision_forge_tokens(&daemon, &args.forge_tokens)
                 .await
@@ -2510,6 +2505,7 @@ async fn run(
         ("maintenance", maintenance_task),
     ];
     join_lane_movers(lane_movers, LANE_MOVE_DRAIN).await;
+    daemon.drain_pasted_logins().await;
     daemon.shutdown();
     let _ = tokio::join!(verify_worker, revocation_worker, pr_sync_task);
     if let Some(auto_check) = auto_check_task {
@@ -3522,6 +3518,17 @@ mod tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_an_absolute_user_home_is_kept() {
+        let kept = |home: &str| absolute_user_home(Some(PathBuf::from(home)));
+        for dropped in ["", ".", "home/me", "./me", "../me"] {
+            assert_eq!(kept(dropped), None, "{dropped:?}");
+        }
+        assert_eq!(absolute_user_home(None), None);
+        let absolute = std::env::temp_dir();
+        assert_eq!(absolute_user_home(Some(absolute.clone())), Some(absolute));
     }
 
     #[test]

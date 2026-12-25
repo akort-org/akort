@@ -4095,7 +4095,13 @@ pub fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) -> Deci
         now_ms(tx),
     )
     .map_err(crate::mcp::tools::spawn::governance_rejection)?;
-    if let Some(endpoint) = endpoint {
+    if let Some(endpoint) = endpoint
+        && !crate::routing::accounts::endpoint::is_owner_added(tx.sql, &entity)?
+    {
+        let update_failed = |error: rusqlite::Error| {
+            tracing::error!(%error, "connect_account account source update failed");
+            issue(IssueCode::Unsupported)
+        };
         let new_secret = crate::routing::governance::endpoint_secret_ref(&endpoint.secret);
         let old = tx
             .sql
@@ -4134,10 +4140,7 @@ pub fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) -> Deci
                     .and_then(|mut statement| {
                         statement.execute(params![entity, endpoint.url, new_secret, now_ms(tx)])
                     })
-                    .map_err(|error| {
-                        tracing::error!(%error, "connect_account account source update failed");
-                        issue(IssueCode::Unsupported)
-                    })?;
+                    .map_err(update_failed)?;
             } else {
                 tx.sql
                     .prepare_cached(
@@ -4149,10 +4152,7 @@ pub fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) -> Deci
                     .and_then(|mut statement| {
                         statement.execute(params![entity, endpoint.url, new_secret, now_ms(tx)])
                     })
-                    .map_err(|error| {
-                        tracing::error!(%error, "connect_account account source update failed");
-                        issue(IssueCode::Unsupported)
-                    })?;
+                    .map_err(update_failed)?;
             }
         }
     }

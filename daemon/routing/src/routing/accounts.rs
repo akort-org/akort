@@ -38,6 +38,8 @@ pub use akort_daemon_kernel::login_files::LocalLoginCommand;
 #[cfg(target_os = "linux")]
 mod browser_launcher;
 #[doc(hidden)]
+pub mod endpoint;
+#[doc(hidden)]
 pub mod identity;
 #[doc(hidden)]
 pub mod login_process;
@@ -1151,6 +1153,8 @@ impl AccountPool {
         now_ms: i64,
     ) -> Result<(), AccountError> {
         ensure_insertable(sql, account, enabled)?;
+        endpoint::ensure_usable_address(account, None)?;
+        endpoint::ensure_not_mirror_identity(account)?;
         let (binding, pin) = self.checked_binding(account)?;
         if enabled {
             let candidate = as_source(account, &binding);
@@ -1274,13 +1278,12 @@ impl AccountPool {
                     "a source kind change goes through begin_move",
                 ));
             }
-            let binding = self.checked_row_binding(
-                sql,
-                &NewAccount {
-                    binding,
-                    ..as_new(&current)
-                },
-            )?;
+            let wanted = NewAccount {
+                binding,
+                ..as_new(&current)
+            };
+            endpoint::ensure_usable_address(&wanted, Some(&current.binding))?;
+            let binding = self.checked_row_binding(sql, &wanted)?;
             write_binding(sql, &current, &binding, now_ms)?;
             load(sql, account_id)
         })
@@ -1359,6 +1362,15 @@ impl AccountPool {
                 ));
             }
             ensure_unfenced(sql, &source.provider, &source.provider_account_id)?;
+            let state_dir = cache_dir_key(&self.state_dir);
+            if [from_account_id, &target.account_id]
+                .iter()
+                .any(|id| login_pending(&state_dir, id))
+            {
+                return Err(AccountError::InvalidMove(
+                    "a sign-in of the account is running",
+                ));
+            }
             self.stage_target(sql, target, now_ms)?;
             let attempt_id = uuid::Uuid::now_v7().to_string();
             sql.execute(
@@ -1548,6 +1560,7 @@ impl AccountPool {
         target: &NewAccount,
         now_ms: i64,
     ) -> Result<(), AccountError> {
+        endpoint::ensure_usable_address(target, None)?;
         let Some(existing) = get(sql, &target.account_id)? else {
             let (binding, pin) = self.checked_binding(target)?;
             return insert(sql, target, &binding, pin.as_ref(), false, now_ms);
@@ -2520,7 +2533,8 @@ pub fn as_source(account: &NewAccount, binding: &Binding) -> AccountSource {
     }
 }
 
-fn as_new(account: &AccountSource) -> NewAccount {
+#[doc(hidden)]
+pub fn as_new(account: &AccountSource) -> NewAccount {
     NewAccount {
         account_id: account.account_id.clone(),
         provider: account.provider.clone(),
@@ -2731,9 +2745,13 @@ pub enum Admitted {
         import: Option<Box<identity::AdmittedImport>>,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
+        /// Held when the row is enabled without an import, which brings its own.
+        _provider: Option<OwnedMutexGuard<()>>,
     },
     Update {
         pool: AccountPool,
+        /// Held only by an update that found the row disabled; no other one may enable it.
+        enabling: Option<OwnedMutexGuard<()>>,
         reads: ProxyReads,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
@@ -3199,11 +3217,8 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
     account.status = Some(status as i32);
     bump(&mut account.r#ref);
     tx.put(account);
-    let endpoint = tx
-        .internal_ref()
-        .route_endpoints
-        .get(&row.account_id)
-        .cloned();
+    let flag = tx.internal_ref().route_endpoints.get(&row.account_id);
+    let endpoint = endpoint::route_endpoint(flag, row);
     let meta = tx
         .internal()
         .accounts
@@ -3211,9 +3226,9 @@ pub fn sync_routable_account_in_tx(tx: &mut Tx, row: &AccountSource) {
         .or_insert_with(|| AccountMeta {
             aimd_window: DEFAULT_ACCOUNT_CAPACITY,
             aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
-            endpoint,
             ..Default::default()
         });
+    endpoint::set_route_endpoint(meta, endpoint);
     if meta.pool_key.is_empty() {
         meta.pool_key = pool_key;
     }
@@ -3499,6 +3514,21 @@ pub fn local_logins() -> &'static (parking_lot::Mutex<LocalLogins>, tokio::sync:
     LOGINS.get_or_init(Default::default)
 }
 
+/// Whether a login that is still running owns `account_id`. `state_dir` is canonical.
+#[doc(hidden)]
+pub fn login_pending(state_dir: &Path, account_id: &str) -> bool {
+    local_logins()
+        .0
+        .lock()
+        .statuses
+        .iter()
+        .any(|((dir, _), status)| {
+            dir == state_dir
+                && status.outcome == LocalLoginOutcome::Running
+                && status.source_id.eq_ignore_ascii_case(account_id)
+        })
+}
+
 /// Overrides the login CLIs of the daemon at `state_dir`; without one, each provider's own browser login applies.
 pub fn set_local_login_config(state_dir: &Path, config: LocalLoginConfig) {
     let key = cache_dir_key(state_dir);
@@ -3590,20 +3620,27 @@ pub fn open_login_database(database: &Path) -> rusqlite::Result<Connection> {
     Ok(sql)
 }
 
+fn lookup_failed(error: &dyn std::fmt::Display) -> LocalLoginOutcome {
+    tracing::warn!(%error, "local relogin lookup failed");
+    LocalLoginOutcome::Refused {
+        reason: "relogin lookup failed".into(),
+    }
+}
+
 /// The relogin's Local source, read on its own read-only connection; a source under a pending move is refused.
 #[doc(hidden)]
 pub fn relogin_source(
     database: &Path,
     source_id: &str,
 ) -> Result<(AccountSource, Connection), LocalLoginOutcome> {
-    let lookup_failed = |error: &dyn std::fmt::Display| {
-        tracing::warn!(%error, "local relogin lookup failed");
-        LocalLoginOutcome::Refused {
-            reason: "relogin lookup failed".into(),
-        }
-    };
     let sql = open_login_database(database).map_err(|e| lookup_failed(&e))?;
-    let row = match get(&sql, source_id) {
+    relogin_row(&sql, source_id).map(|row| (row, sql))
+}
+
+/// The Local source a relogin may write into now.
+#[doc(hidden)]
+pub fn relogin_row(sql: &Connection, source_id: &str) -> Result<AccountSource, LocalLoginOutcome> {
+    let row = match get(sql, source_id) {
         Ok(Some(row)) if matches!(row.binding, Binding::Local { .. }) => row,
         Err(error @ AccountError::Sql(_)) => return Err(lookup_failed(&error)),
         Ok(_) | Err(_) => {
@@ -3612,10 +3649,10 @@ pub fn relogin_source(
             });
         }
     };
-    let fenced = ensure_not_moving(&sql, &row)
-        .and_then(|()| ensure_no_pending_move(&sql, &row.provider, &row.provider_account_id));
+    let fenced = ensure_not_moving(sql, &row)
+        .and_then(|()| ensure_no_pending_move(sql, &row.provider, &row.provider_account_id));
     match fenced {
-        Ok(()) => Ok((row, sql)),
+        Ok(()) => Ok(row),
         Err(AccountError::MoveInProgress { .. }) => Err(LocalLoginOutcome::Refused {
             reason: "account source has a pending move".into(),
         }),

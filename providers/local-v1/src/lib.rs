@@ -1,11 +1,11 @@
 //! In-process OpenAI-compatible `/v1` streaming: a session is daemon state, never a child.
 //!
 //! A session is a message transcript keyed by `external_session_id`. Each turn POSTs the transcript to
-//! `{base_url}/v1/chat/completions` with `stream=true`; HTTP 200 headers are the acceptance point and a
-//! spawned task then reports the SSE stream to the [`TurnObserver`].
+//! `{base_url}/v1/chat/completions` (one `/v1` the base already ends in is not repeated) with `stream=true`;
+//! HTTP 200 headers are the acceptance point and a spawned task then reports the SSE stream to the [`TurnObserver`].
 //!
 //! The endpoint and bearer come from the session account's route ([`EndpointSource`], keyed explicitly by
-//! account); without a source the single `LocalV1Config` endpoint is used. Routes speak `https://` over
+//! account), or from `LocalV1Config` without a source; with neither the launch is refused. Routes speak `https://` over
 //! rustls (ring provider, webpki roots plus `extra_root_certs_der`); `http://` is accepted only for a loopback
 //! host so a bearer never crosses the network in clear. HTTP/1.1 keep-alive is pooled.
 //!
@@ -40,11 +40,13 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use self::mcp_client::{McpBinding, Toolset, error_content};
+use self::route::Route;
 use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
 use akort_daemon_kernel::Io;
-pub(crate) use akort_daemon_kernel::net::{route_uri, tls_client_config};
+pub(crate) use akort_daemon_kernel::net::tls_client_config;
 use akort_daemon_kernel::session::ProviderSignal;
 use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
+use akort_proto::endpoint_uri::local_v1_uri;
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::agent_mcp_endpoint;
 use akort_providers::descriptor::UNUSABLE_RETRY_AFTER_MS;
@@ -56,11 +58,12 @@ use akort_providers::pool::{
 };
 
 pub mod provider;
+mod route;
 
 pub mod secret_ref {
     pub use akort_daemon_kernel::secret_ref::{Stat, check_stat, read_file, resolve};
 }
-use akort_daemon_kernel::state::{AccountEndpoint, SecretRef};
+use akort_daemon_kernel::state::AccountEndpoint;
 
 const ACCEPTED_INTENTS_KEPT: usize = 256;
 const TOOL_RESULT_PLACEHOLDER: &str =
@@ -580,8 +583,8 @@ impl ApiKeySource {
 /// Endpoint settings for the in-process `/v1` client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalV1Config {
-    /// Endpoint used only when no [`EndpointSource`] is installed: `https://host[:port]` (or loopback `http://`), optionally with a path prefix; the adapter appends `/v1/chat/completions`.
-    pub base_url: String,
+    /// Endpoint used only when no [`EndpointSource`] is installed; there is no default. `https://host[:port]` (or loopback `http://`), optionally with a path prefix; the adapter appends `/v1/chat/completions`.
+    pub base_url: Option<String>,
     /// Used when the launch spec names no model.
     pub model: String,
     /// Bearer for the `base_url` endpoint; a route's own `secret` replaces it.
@@ -599,7 +602,7 @@ pub struct LocalV1Config {
 impl Default for LocalV1Config {
     fn default() -> Self {
         Self {
-            base_url: "http://127.0.0.1:8000".into(),
+            base_url: None,
             model: "default".into(),
             api_key: None,
             request_timeout: Duration::from_secs(120),
@@ -611,37 +614,6 @@ impl Default for LocalV1Config {
 }
 
 type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
-
-/// The URLs and bearer source one account's turns use.
-struct Route {
-    completions: Uri,
-    models: Uri,
-    epoch: u64,
-    auth: RouteAuth,
-}
-
-enum RouteAuth {
-    Anonymous,
-    Config(ApiKeySource),
-    Ref(SecretRef),
-}
-
-impl RouteAuth {
-    /// The bearer, re-read on every call so rotation needs no restart.
-    async fn bearer(&self) -> Result<Option<Zeroizing<String>>, String> {
-        match self {
-            Self::Anonymous => Ok(None),
-            Self::Config(source) => source.resolve(),
-            Self::Ref(secret @ SecretRef::Env(_)) => secret_ref::resolve(secret).map(Some),
-            Self::Ref(secret @ SecretRef::File(_)) => {
-                let secret = secret.clone();
-                tokio::task::spawn_blocking(move || secret_ref::resolve(&secret).map(Some))
-                    .await
-                    .map_err(|err| format!("secret read aborted: {err}"))?
-            }
-        }
-    }
-}
 
 struct SessionState {
     transcript: Vec<Value>,
@@ -844,40 +816,6 @@ impl LocalOpenAiV1 {
         self.observer.as_ref()
     }
 
-    fn route(&self, account_key: &str) -> Result<Route, PoolError> {
-        let refused = |message: String| PoolError::LaunchRefused(format!("local-v1 {message}"));
-        if let Some(message) = &self.tls_error {
-            return Err(refused(message.clone()));
-        }
-        let epoch = self
-            .endpoints
-            .as_ref()
-            .map_or(0, |endpoints| endpoints.route_epoch(account_key));
-        let (base, auth) = match &self.endpoints {
-            Some(endpoints) => {
-                let endpoint = endpoints.endpoint(account_key).ok_or_else(|| {
-                    refused(format!("account {account_key} has no route endpoint"))
-                })?;
-                let auth = endpoint.secret.map_or(RouteAuth::Anonymous, RouteAuth::Ref);
-                (endpoint.url, auth)
-            }
-            None => {
-                let auth = self
-                    .config
-                    .api_key
-                    .clone()
-                    .map_or(RouteAuth::Anonymous, RouteAuth::Config);
-                (self.config.base_url.clone(), auth)
-            }
-        };
-        Ok(Route {
-            completions: route_uri(&base, "chat/completions").map_err(&refused)?,
-            models: route_uri(&base, "models").map_err(&refused)?,
-            epoch,
-            auth,
-        })
-    }
-
     fn session(&self, external_session_id: &str) -> Result<Arc<Session>, PoolError> {
         self.sessions
             .lock()
@@ -897,7 +835,7 @@ impl LocalOpenAiV1 {
         keep_existing: bool,
     ) -> Result<SessionLaunch, PoolError> {
         let mcp_target = self.mcp_target(key, spec)?;
-        self.route(&key.account_key)?
+        self.route(&key.account_key, None)?
             .auth
             .bearer()
             .await
@@ -2005,7 +1943,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                     launch.external_session_id
                 )));
             }
-            let route = self.route(&session.account_key)?;
+            let route = self.route(&session.account_key, Some(&attempt.intent_key))?;
             let mut state = session.state.lock().await;
             if *session.terminated.borrow() {
                 return Err(PoolError::TurnRejected(format!(
@@ -2210,16 +2148,12 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 if self.tls_error.is_some() {
                     return ProbeOutcome::Unsupported;
                 }
-                return match route_uri(&endpoint.url, "models") {
+                return match local_v1_uri(&endpoint.url, "models") {
                     Ok(models) => self.probe_once(&models, deadline).await,
                     Err(_) => ProbeOutcome::Unsupported,
                 };
             }
-            let target = || {
-                self.route(account_key)
-                    .ok()
-                    .map(|route| (route.models, route.epoch))
-            };
+            let target = || self.probe_route(account_key);
             for _ in 0..PROBE_ROUNDS {
                 let Some(before) = target() else {
                     return ProbeOutcome::Unsupported;
@@ -2617,7 +2551,7 @@ mod tests {
         });
 
         let adapter = Arc::new(LocalOpenAiV1::new(LocalV1Config {
-            base_url: format!("http://{addr}/v1"),
+            base_url: Some(format!("http://{addr}/v1")),
             model: "test-model".into(),
             ..LocalV1Config::default()
         }));

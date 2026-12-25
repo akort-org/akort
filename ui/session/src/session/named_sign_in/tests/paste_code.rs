@@ -439,8 +439,8 @@ fn paste_code_and_link_are_never_logged_or_kept(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn paste_code_boards_wait_for_the_code(cx: &mut TestAppContext) {
-    let (_rt, _store, session) = crate::test_support::shadow_session(cx);
+fn paste_code_boards_wait_on_the_demo_host(cx: &mut TestAppContext) {
+    let (rt, _store, session) = crate::test_support::shadow_session(cx);
     session.update(cx, |s, cx| {
         for view in [
             "w2-onboarding-connect-paste-code",
@@ -452,8 +452,19 @@ fn paste_code_boards_wait_for_the_code(cx: &mut TestAppContext) {
             };
             assert!(shown.is_for(PROVIDER, ACCOUNT));
             assert_eq!(s.named_sign_in_phase(shown), Phase::AwaitingCode);
-            let taken = s.finish_named_sign_in(PROVIDER, ACCOUNT, CODE.to_owned(), cx);
-            assert!(taken.is_err());
         }
+        for (view, left) in [
+            ("w2-onboarding-connect-paste-code", 1),
+            ("w2-onboarding-connect", 0),
+            ("w2-onboarding-connect-paste-code", 1),
+        ] {
+            s.apply_initial_view(view).expect("a known view");
+            assert_eq!(s.named_sign_ins().len(), left, "it goes with its board");
+        }
+        let taken = s.finish_named_sign_in(PROVIDER, ACCOUNT, CODE.to_owned(), cx);
+        assert_eq!(taken, Ok(()), "the host waits for it");
+    });
+    crate::test_support::wait_until(cx, &rt, &session, |s| {
+        s.named_sign_in_phase(&s.named_sign_ins()[0]) == Phase::Added
     });
 }

@@ -3,17 +3,8 @@
 use std::sync::Arc;
 
 use akort_client::{StoreSnapshot, account_provider, v1};
-use akort_ui_kit::theme::Token;
+use akort_ui_session::provider_mark::ProviderMark;
 use akort_ui_session::providers::{account_title, descriptor, hooks, provider_title};
-
-/// Fill, edge and text of the two-letter mark.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Mark {
-    pub(super) letters: String,
-    pub(super) fill: Token,
-    pub(super) edge: Token,
-    pub(super) text: Token,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProviderView {
@@ -24,7 +15,7 @@ pub(super) struct ProviderView {
     /// What a person pays for to use it; empty when the host does not say.
     pub(super) subscription: String,
     pub(super) terminal_command: String,
-    pub(super) mark: Mark,
+    pub(super) mark: ProviderMark,
     pub(super) hooks: v1::ProviderHooks,
     /// Why its sign-in cannot run on the host.
     pub(super) login_blocker: Option<String>,
@@ -52,7 +43,7 @@ impl ProviderView {
             subscription: listed.map_or_else(String::new, |p| p.subscription.trim().to_owned()),
             terminal_command: listed
                 .map_or_else(String::new, |p| p.terminal_command.trim().to_owned()),
-            mark: badge.map_or_else(Mark::neutral, Mark::of),
+            mark: ProviderMark::of(badge),
             hooks: listed.map(hooks).unwrap_or_default(),
             login_blocker: listed.and_then(|provider| given(&provider.login_blocker)),
             order: place.unwrap_or(usize::MAX),
@@ -62,26 +53,6 @@ impl ProviderView {
     /// The host can open its own sign-in now.
     pub(super) fn can_sign_in(&self) -> bool {
         self.hooks.browser_login && self.login_blocker.is_none()
-    }
-}
-
-impl Mark {
-    fn of(badge: &v1::ProviderBadge) -> Self {
-        Self {
-            letters: badge.letters.clone(),
-            fill: Token(badge.fill_rgb),
-            edge: Token(badge.edge_rgb),
-            text: Token(badge.text_rgb),
-        }
-    }
-
-    fn neutral() -> Self {
-        Self {
-            letters: "··".to_owned(),
-            fill: Token(0x1E222D),
-            edge: Token(0x32394B),
-            text: Token(0xD5D9E4),
-        }
     }
 }
 

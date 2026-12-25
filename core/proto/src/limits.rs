@@ -25,9 +25,6 @@ pub const MAX_SECRET_REF_BYTES: usize = 512;
 pub const MAX_ACCOUNT_BASE_URL_BYTES: usize = 2_048;
 /// A pasted sign-in code, or the whole landing URL that carries it.
 pub const MAX_ACCOUNT_LOGIN_CODE_BYTES: usize = 2_048;
-/// Refusal of `ContinueAccountLogin`, shared by the daemon and its shadow.
-pub const CONTINUE_ACCOUNT_LOGIN_UNSUPPORTED: &str =
-    "this host cannot finish a sign-in with a pasted code yet; update Akort on it";
 pub const MAX_ACCOUNT_HOME_PATH_BYTES: usize = 4_096;
 pub const MAX_PROVIDER_ACCOUNT_ID_BYTES: usize = 256;
 /// The `account_sources.provider` values; `AccountSource.harness_key` names one of them.

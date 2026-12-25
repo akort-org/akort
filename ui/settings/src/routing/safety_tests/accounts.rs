@@ -242,6 +242,145 @@ fn a_draft_whose_provider_vanished_is_kept_but_not_sent(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn a_renewal_of_a_provider_that_becomes_unusable_starts_nothing_else(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, false);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.apply_initial_view("settings-renew-paste-code")
+            .expect("a known stem");
+        cx.notify();
+    });
+    let id = h
+        .session
+        .read_with(&h.vcx, |s, _| s.renewals()[0].account.account_id.clone());
+    let sent = h.sent("launch_local_account_login");
+    assert!(h.controls.hold_provider("antigravity"));
+    h.session
+        .update(&mut h.vcx, |s, cx| s.refresh_account_sources(cx));
+    h.drive();
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, &id, "antigravity", None, None, cx);
+    });
+    h.drive();
+    assert_eq!(h.sent("launch_local_account_login"), sent);
+    h.session.read_with(&h.vcx, |s, _| {
+        let [renewal] = s.renewals() else {
+            panic!("one renewal");
+        };
+        assert!(renewal.is_for("antigravity", &id));
+        assert!(s.named_sign_ins().is_empty());
+    });
+}
+
+#[gpui::test]
+fn sign_in_again_without_a_provider_takes_the_one_of_the_account(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    let session_id = h.session.entity_id();
+    h.controls.seed_account_homes("antigravity");
+    h.session
+        .update(&mut h.vcx, |s, cx| s.refresh_account_sources(cx));
+    h.drive();
+    let id = h.session.read_with(&h.vcx, |s, _| {
+        s.snapshot.account_sources.keys().next().cloned()
+    });
+    let id = id.expect("the seeded account");
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, &id, "", None, None, cx);
+    });
+    h.drive();
+    assert_eq!(local_login_state(session_id), LocalLoginUiState::Idle);
+    h.session.read_with(&h.vcx, |s, _| {
+        let [renewal] = s.renewals() else {
+            panic!("one renewal");
+        };
+        assert!(renewal.is_for("antigravity", &id));
+    });
+
+    let sent = h.sent("launch_local_account_login");
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, "gone", "", None, None, cx);
+    });
+    h.drive();
+    assert_eq!(h.sent("launch_local_account_login"), sent);
+    assert!(matches!(
+        local_login_state(session_id),
+        LocalLoginUiState::Failed { message, .. }
+            if message == "This machine has no account gone any more."
+    ));
+}
+
+#[gpui::test]
+fn sign_in_again_says_why_this_machine_cannot_use_the_provider(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    let session_id = h.session.entity_id();
+    let general = "Accounts for this provider cannot be added from Akort.";
+    for (blocker, text) in [("Needs a tool. ", "Needs a tool. "), ("", general)] {
+        let mut providers = five_providers();
+        providers[2].hooks = Some(NO_HOOKS);
+        providers[2].login_blocker = blocker.to_owned();
+        list(&mut h, listing(providers));
+        h.session.update(&mut h.vcx, |s, cx| {
+            trigger_local_account_login(s, "antigravity-main", "antigravity", None, None, cx);
+        });
+        assert!(matches!(
+            local_login_state(session_id),
+            LocalLoginUiState::Failed { message, .. } if message == text
+        ));
+    }
+    assert_eq!(h.sent("launch_local_account_login"), 0);
+}
+
+#[gpui::test]
+fn a_renewal_with_someone_elses_login_names_that_account_and_the_way_out(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, false);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.apply_initial_view("settings-renew-paste-code")
+            .expect("a known stem");
+        cx.notify();
+    });
+    h.vcx.run_until_parked();
+    let (id, name) = h.session.read_with(&h.vcx, |s, _| {
+        let account = &s.renewals()[0].account;
+        (account.account_id.clone(), account.label.clone())
+    });
+    let request = h
+        .store
+        .snapshot()
+        .receipts
+        .iter()
+        .find_map(|(request, receipt)| {
+            let session = receipt.result.as_ref()?;
+            (session.kind == "local_account_login").then(|| request.clone())
+        });
+    let request = request.expect("the renewal's receipt");
+    h.edit_snapshot(|snapshot| {
+        let mut other = snapshot.account_sources[&id].clone();
+        other.label = "Other".to_owned();
+        Arc::make_mut(&mut snapshot.account_sources).insert("other".to_owned(), other);
+        let receipts = Arc::make_mut(&mut snapshot.receipts);
+        let receipt = receipts.get_mut(&request).expect("it is there");
+        receipt.phase = Some(v1::ReceiptPhase::Rejected as i32);
+        receipt.issue = Some(v1::Issue {
+            code: Some(v1::IssueCode::GateBlocked as i32),
+            blockers: Some(v1::Ref {
+                kind: "account_sources".to_owned(),
+                id: "other".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    });
+    let text = format!(
+        "renewal-{id}:Already connected as Other. The account {name} was turned off. Sign in again with the right person, then turn it on."
+    );
+    assert!(h.shows(text.leak()));
+    assert!(h.shows(format!("renewal-again-{id}").leak()));
+}
+
+#[gpui::test]
 fn the_first_account_can_be_added_with_an_empty_registry(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);
@@ -454,6 +593,45 @@ fn add_account_says_what_blocks_a_sign_in_and_keeps_the_folder(cx: &mut TestAppC
     h.click("add-account-sign-in");
     h.drive();
     assert_eq!(h.sent("launch_local_account_login"), 1);
+}
+
+#[gpui::test]
+fn add_account_shows_a_provider_this_machine_cannot_use_without_offering_it(
+    cx: &mut TestAppContext,
+) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    show(&mut h, add_account("antigravity"));
+    let name = input(&mut h, Field::Name);
+    name.update(&mut h.vcx, |input, cx| input.set_text("Work", cx));
+    // The page reads a list with a blocker again, so the host holds it too.
+    assert!(h.controls.hold_provider("antigravity"));
+    let mut providers = five_providers();
+    providers[2].hooks = Some(v1::ProviderHooks {
+        identity: true,
+        isolated_home: true,
+        ..NO_HOOKS
+    });
+    providers[2].login_blocker = "Needs a tool. Install it.".to_owned();
+    list(&mut h, listing(providers));
+    assert!(h.shows("add-account-provider-antigravity:Needs a tool. Install it."));
+    assert!(
+        !h.shows("add-account-blocker:Needs a tool. Install it."),
+        "said once"
+    );
+    assert!(!h.shows("add-account-provider-opencode"));
+    let binding = |h: &Harness| add_source::with_form(h.session.entity_id(), |f| f.binding());
+    assert_eq!(binding(&h), None, "it is not chosen any more");
+    let typed = |h: &Harness| add_source::with_form(h.session.entity_id(), |f| f.name.clone());
+    assert_eq!(typed(&h), "Work", "what was typed stays");
+    h.click("add-account-provider-antigravity");
+    h.click("add-account-sign-in");
+    h.drive();
+    assert_eq!(h.sent("launch_local_account_login"), 0);
+    assert_eq!(binding(&h), None);
+
+    list(&mut h, listing(five_providers()));
+    assert!(binding(&h).is_some(), "its page is still open");
 }
 
 #[gpui::test]

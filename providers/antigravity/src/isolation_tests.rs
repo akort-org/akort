@@ -49,6 +49,19 @@ fn a_missing_or_broken_bubblewrap_is_unavailable_whatever_the_owner_allows() {
     }
 }
 
+#[test]
+fn the_owner_is_told_what_helps_and_the_probe_detail_stays_out() {
+    let held = KeyringIsolation::Unavailable("sekret detail".into());
+    let reason = "Akort needs a working bubblewrap (bwrap) to keep Antigravity apart from the login in this computer's keyring. Install bubblewrap, then start Akort again. If it is already installed, Akort's log says why it does not work.";
+    assert_eq!(held.held(), Some(reason));
+    assert_eq!(held.bwrap(), Err(reason.to_owned()));
+    assert_eq!(
+        HELD_ELSEWHERE,
+        "Antigravity accounts are not supported on this system yet."
+    );
+    assert_eq!(KeyringIsolation::Bwrap("/b".into()).held(), None);
+}
+
 #[tokio::test]
 async fn a_bubblewrap_that_fails_at_launch_starts_nothing() {
     let world = World::new();
@@ -134,7 +147,7 @@ async fn an_agent_survives_its_parent_and_is_found_again() {
 /// Leaves its process group, then answers the handshake with a version nobody speaks.
 const LONER: &str = r#"[ -n "$ALONE" ] || ALONE=1 exec setsid "$0" "$@"
 IFS= read -r line
-id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+id=$(printf '%s' "$line" | sed -n 's/.*[{,]"id":"\([^"]*\)".*/\1/p')
 printf '{"id":"%s","result":{"protocolVersion":99}}\n' "$id""#;
 
 #[tokio::test]

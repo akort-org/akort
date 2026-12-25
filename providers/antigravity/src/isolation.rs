@@ -25,12 +25,21 @@ const SESSION_VARIABLES: [&str; 6] = [
 /// Never created; the CLI is told to look for the bus here.
 const MISSING_BUS: &str = ".no-session-bus";
 
+const HELD_ON_LINUX: &str = "Akort needs a working bubblewrap (bwrap) to keep Antigravity apart from the login in this computer's keyring. Install bubblewrap, then start Akort again. If it is already installed, Akort's log says why it does not work.";
+const HELD_ELSEWHERE: &str = "Antigravity accounts are not supported on this system yet.";
+/// Shown to the owner; what the probe found goes only to the log.
+const HELD: &str = if cfg!(target_os = "linux") {
+    HELD_ON_LINUX
+} else {
+    HELD_ELSEWHERE
+};
+
 /// Whether this machine can keep a process away from the keyring; found out once, at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyringIsolation {
     /// The bubblewrap that every host and sign-in runs through.
     Bwrap(PathBuf),
-    /// Why there is none; every launch is refused with it.
+    /// What the probe found, for the log; the owner is told `held` instead.
     Unavailable(String),
 }
 
@@ -44,12 +53,18 @@ impl KeyringIsolation {
         }
     }
 
+    /// Why no Antigravity account works on this machine, in words for the owner.
+    pub(crate) fn held(&self) -> Option<&'static str> {
+        match self {
+            Self::Bwrap(_) => None,
+            Self::Unavailable(_) => Some(HELD),
+        }
+    }
+
     pub(crate) fn bwrap(&self) -> Result<&Path, String> {
         match self {
             Self::Bwrap(bwrap) => Ok(bwrap),
-            Self::Unavailable(reason) => Err(format!(
-                "Akort cannot keep Antigravity away from this computer's keyring, so it could run on another account's login: {reason}"
-            )),
+            Self::Unavailable(_) => Err(HELD.to_owned()),
         }
     }
 

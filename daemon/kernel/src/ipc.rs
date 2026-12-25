@@ -9,7 +9,7 @@ use crate::error::{DaemonError, invalid, not_found, unsupported};
 use crate::storage::{Accepted, Decision, Tx, read_meta, set_meta};
 
 /// Local-IPC RPCs still unimplemented; `tests/rpc_matrix.rs` and `tests/grpc_smoke.rs` assert against it.
-pub const PENDING_RPCS: &[&str] = &["ContinueAccountLogin"];
+pub const PENDING_RPCS: &[&str] = &[];
 pub const BRIDGE_TOKEN_FILE: &str = "bridge.token";
 pub const DEFAULT_BRIDGE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const MAX_BRIDGE_TTL_SECS: u64 = 365 * 24 * 60 * 60;

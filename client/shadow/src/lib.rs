@@ -13,6 +13,7 @@ mod recovery;
 mod routing;
 mod schedule;
 mod search;
+mod source_rules;
 mod wave4_governance;
 mod wave4_plan;
 mod world;
@@ -79,7 +80,7 @@ fn current_caller_device_id() -> String {
 type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 pub(crate) struct Shared {
-    pub(crate) world: Mutex<World>,
+    pub(crate) world: Arc<Mutex<World>>,
     pub(crate) mesh: mesh::MeshHost,
     pub(crate) project_list_gate: Mutex<Option<Gate>>,
 }
@@ -173,7 +174,7 @@ impl ShadowBackend {
         let mut world = World::default();
         atlas::seed(&mut world);
         let shared = Arc::new(Shared {
-            world: Mutex::new(world),
+            world: Arc::new(Mutex::new(world)),
             mesh: mesh::MeshHost::new(),
             project_list_gate: Mutex::new(None),
         });
@@ -573,20 +574,32 @@ impl Shared {
         })
     }
 
-    pub(crate) fn require_owner(&self, method: &'static str) -> Result<(), ClientError> {
+    fn caller_is_owner(&self) -> bool {
         let caller = current_caller_device_id();
-        let is_owner = !self.mesh.is_paired(&caller)
+        !self.mesh.is_paired(&caller)
             && matches!(
                 caller.as_str(),
                 crate::identity::DEFAULT_DESKTOP_DEVICE_ID | "device-desktop"
-            );
-        if is_owner {
-            Ok(())
-        } else {
-            Err(ClientError::Unauthorized(format!(
-                "paired device is not authorized for owner-only command {method}"
-            )))
+            )
+    }
+
+    /// `method` is the name of the daemon's request.
+    pub(crate) fn require_owner(&self, method: &'static str) -> Result<(), ClientError> {
+        if self.caller_is_owner() {
+            return Ok(());
         }
+        Err(ClientError::Unauthorized(format!(
+            "paired device is not authorized for owner-only command {method}"
+        )))
+    }
+
+    pub(crate) fn require_owner_read(&self) -> Result<(), ClientError> {
+        if self.caller_is_owner() {
+            return Ok(());
+        }
+        Err(ClientError::Unauthorized(
+            "owner-only read denied for paired device".into(),
+        ))
     }
 
     async fn wait_project_list_gate(&self) {

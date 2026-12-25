@@ -354,7 +354,7 @@ async fn harness(config: LocalV1Config) -> Harness {
 
 fn config(base_url: &str) -> LocalV1Config {
     LocalV1Config {
-        base_url: base_url.into(),
+        base_url: Some(base_url.into()),
         model: "test-model".into(),
         request_timeout: Duration::from_secs(10),
         ..LocalV1Config::default()
@@ -1071,7 +1071,7 @@ async fn busy_session_rejects_a_second_turn_as_transient() {
 #[tokio::test]
 async fn plaintext_non_loopback_base_url_is_refused_at_spawn() {
     let adapter = LocalOpenAiV1::new(LocalV1Config {
-        base_url: "http://example.invalid".into(),
+        base_url: Some("http://example.invalid".into()),
         ..LocalV1Config::default()
     });
     let key = SessionKey {

@@ -3197,6 +3197,7 @@ impl Shared {
         &self,
         req: v1::LaunchLocalAccountLoginRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("LaunchLocalAccountLoginRequest")?;
         if let Some(name) = req.account_name.as_deref() {
             if !req.source_id.is_empty() {
                 return Err(ClientError::InvalidArgument(
@@ -3268,11 +3269,14 @@ impl Shared {
                     provider = source_provider;
                 }
                 if let Some(name) = req.account_name.as_deref() {
-                    let source = super::wave4_governance::add_named_account(w, provider, name)?;
-                    let key = super::receipt_key(&ctx.device_id, &ctx.request_id);
-                    w.acked_receipts.push((key, source.revision, Some(source)));
+                    super::wave4_governance::launch_named_login(w, ctx, provider, name)?;
                 } else {
-                    super::providers::admit_unnamed_login(provider)?;
+                    super::wave4_governance::launch_unnamed_login(
+                        w,
+                        ctx,
+                        provider,
+                        &req.source_id,
+                    )?;
                 }
                 let session_id = w.next_id("local-login");
                 Ok(Committed::accepted(w.r(

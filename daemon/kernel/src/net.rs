@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use http::Uri;
-
 /// A rustls client config over the webpki roots plus `extra_der`; the error names the first unusable extra root.
 // rustls deprecates the ring provider constructor only for lacking post-quantum groups, which ring cannot offer.
 #[allow(deprecated)]
@@ -25,42 +23,4 @@ pub fn tls_client_config(extra_der: &[Vec<u8>]) -> (rustls::ClientConfig, Option
     .with_root_certificates(roots)
     .with_no_client_auth();
     (config, error)
-}
-
-/// `base` with `/v1/{leaf}` appended; only `https`, or `http` to a loopback IP literal, with a well-formed port and no userinfo, query or fragment.
-#[doc(hidden)]
-pub fn route_uri(base: &str, leaf: &str) -> Result<Uri, String> {
-    if base.contains(['#', '?']) {
-        return Err("endpoint url must not carry a fragment or query".into());
-    }
-    let base = base.trim_end_matches('/');
-    let uri: Uri = format!("{base}/v1/{leaf}")
-        .parse()
-        .map_err(|err| format!("invalid endpoint url: {err}"))?;
-    let authority = uri
-        .authority()
-        .ok_or_else(|| "endpoint url has no host".to_owned())?;
-    if authority.as_str().contains('@') {
-        return Err("endpoint url must not carry userinfo".into());
-    }
-    let host = authority.host();
-    let port = &authority.as_str()[host.len()..];
-    let port_ok = port.is_empty()
-        || port.strip_prefix(':').is_some_and(|digits| {
-            digits.bytes().all(|byte| byte.is_ascii_digit())
-                && digits.parse::<u16>().is_ok_and(|port| port != 0)
-        });
-    if !port_ok {
-        return Err("endpoint url has a malformed port".into());
-    }
-    // A name can resolve to a non-loopback address, so only an IP literal proves loopback.
-    let loopback = host
-        .trim_matches(['[', ']'])
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
-    match uri.scheme_str() {
-        Some("https") => Ok(uri),
-        Some("http") if loopback => Ok(uri),
-        _ => Err("endpoint url must be https:// (http:// only for a loopback host)".into()),
-    }
 }

@@ -4,7 +4,7 @@ use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
-    SideFile,
+    SideFile, UncopyableTrace,
 };
 use akort_daemon_kernel::provider_catalog::{EndpointRules, ProviderBadge, ProviderMeta};
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey, SessionLaunch};
@@ -32,6 +32,7 @@ struct Fake {
     browser_login: bool,
     endpoint: bool,
     lifecycle: bool,
+    held: Option<&'static str>,
     runtime_key: &'static str,
 }
 
@@ -62,6 +63,7 @@ fn fake(harness_key: &'static str, account_key: &'static str) -> Fake {
         browser_login: false,
         endpoint: false,
         lifecycle: false,
+        held: None,
         runtime_key: harness_key,
     }
 }
@@ -90,6 +92,9 @@ impl Provider for Fake {
     }
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
         self.lifecycle.then_some(self as _)
+    }
+    fn held(&self) -> Option<&str> {
+        self.held
     }
 }
 
@@ -268,6 +273,48 @@ fn a_lifecycle_hook_changes_no_capability() {
     );
 }
 
+fn held_with(auth_import: bool, browser_login: bool, held: Option<&'static str>) -> Fake {
+    Fake {
+        auth_import,
+        browser_login,
+        identity: true,
+        home: HOME,
+        held,
+        ..fake("quill", "quill")
+    }
+}
+
+#[test]
+fn a_held_provider_with_an_import_is_refused() {
+    let refused = Some(ProviderBuildError::HeldWithLogin("quill"));
+    assert_eq!(refusal(held_with(true, false, Some("no luck"))), refused);
+    assert_eq!(refusal(held_with(true, false, None)), None);
+}
+
+#[test]
+fn a_held_provider_with_a_sign_in_is_refused() {
+    let refused = Some(ProviderBuildError::HeldWithLogin("quill"));
+    assert_eq!(refusal(held_with(false, true, Some("no luck"))), refused);
+    assert_eq!(refusal(held_with(false, true, None)), None);
+}
+
+#[test]
+fn a_held_provider_keeps_its_other_capabilities_and_needs_a_reason() {
+    let registry = registry(vec![held_with(false, false, Some("no luck"))]);
+    assert_eq!(
+        registry.ok().unwrap().catalog().entries()[0].capabilities,
+        ProviderCapabilities::from_hooks(false, true, false, false, true)
+    );
+    for reason in ["", " \n"] {
+        let invalid = ProviderBuildError::InvalidMeta {
+            provider: "quill",
+            field: "held",
+        };
+        let refused = refusal(held_with(false, false, Some(reason)));
+        assert_eq!(refused, Some(invalid), "{reason:?}");
+    }
+}
+
 #[test]
 fn repeated_keys_are_refused() {
     assert_eq!(
@@ -378,6 +425,30 @@ fn malformed_display_facts_are_refused() {
     for notes in [&[("Cost", "")][..], &[("cost", ""), ("memory", "")]] {
         let field = refused(&|meta| meta.turn_notes = notes);
         assert_eq!(field, Some("turn_notes"));
+    }
+}
+
+#[test]
+fn every_uncopyable_trace_needs_a_reason_the_owner_can_be_shown() {
+    let with_reasons = |reasons: &[&'static str]| {
+        let trace = |reason: &&'static str| UncopyableTrace {
+            folder: CandidateFolder::Fixed(&["held"]),
+            files: &["auth.json"],
+            reason,
+        };
+        let traces: Vec<_> = reasons.iter().map(trace).collect();
+        let mut provider = fake("quill", "quill");
+        provider.meta.uncopyable_traces = traces.leak();
+        provider
+    };
+    assert_eq!(refusal(with_reasons(&["it is held", long(512)])), None);
+    for reason in ["", " ", long(513)] {
+        let invalid = ProviderBuildError::InvalidMeta {
+            provider: "quill",
+            field: "uncopyable_traces",
+        };
+        let refused = refusal(with_reasons(&["it is held", reason]));
+        assert_eq!(refused, Some(invalid), "{reason:?}");
     }
 }
 

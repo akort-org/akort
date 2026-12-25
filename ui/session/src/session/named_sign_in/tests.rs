@@ -11,6 +11,7 @@ use crate::test_support::shadow_session;
 
 mod host;
 mod paste_code;
+mod renewal;
 use host::{Ended, OPENED, Page, refused};
 
 const BLOCKER: &str = "bubblewrap is missing on this machine.";
@@ -239,11 +240,18 @@ fn a_demo_sign_in_with_antigravity_is_shown_and_can_be_made(cx: &mut TestAppCont
     session.update(cx, |s, cx| {
         s.start_named_sign_in("antigravity", "Client work", cx);
     });
-    crate::test_support::wait_until(cx, &rt, &session, |s| {
-        let mut phases = s
-            .named_sign_ins()
-            .iter()
-            .map(|one| s.named_sign_in_phase(one));
-        phases.any(|phase| phase == Phase::Added)
+    let phase = |s: &crate::session::DesktopSession| {
+        s.named_sign_ins()
+            .first()
+            .map(|one| s.named_sign_in_phase(one))
+    };
+    crate::test_support::wait_until(cx, &rt, &session, |s| phase(s) == Some(Phase::Preparing));
+    cx.executor().advance_clock(super::paste_code::ASK_EVERY);
+    crate::test_support::wait_until(cx, &rt, &session, |s| phase(s) == Some(Phase::AwaitingCode));
+    session.update(cx, |s, cx| {
+        let code = "4/any-code".to_owned();
+        s.finish_named_sign_in("antigravity", "antigravity-client-work", code, cx)
+            .expect("the demo waits for a code");
     });
+    crate::test_support::wait_until(cx, &rt, &session, |s| phase(s) == Some(Phase::Added));
 }

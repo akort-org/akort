@@ -9,8 +9,8 @@ use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S, Unavailab
 use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, EndpointSource, IdentityExtractor, Lifecycle,
+    Provider, ProviderSettings, RuntimeWiring,
 };
 
 use crate::{LocalOpenAiV1, LocalV1Config};
@@ -63,6 +63,14 @@ pub static META: ProviderMeta = ProviderMeta {
     uncopyable_traces: &[],
 };
 
+/// Why an account cannot launch without an endpoint, and the way out.
+pub(crate) fn no_route(source: Option<&dyn EndpointSource>, account_key: &str) -> String {
+    let way_out = source
+        .and_then(|source| source.refusal(account_key))
+        .unwrap_or("add one without a key, or start akortd with --route-endpoint");
+    format!("account {account_key} has no route endpoint: {way_out}")
+}
+
 struct KeylessEndpoint;
 
 impl EndpointProvider for KeylessEndpoint {
@@ -94,8 +102,7 @@ impl LocalV1Provider {
             None => {
                 tracing::warn!(
                     provider = META.harness_key,
-                    base_url = %self.config.base_url,
-                    "provider_endpoints_missing: every account uses the default endpoint"
+                    "provider_endpoints_missing: every account is refused for want of a route"
                 );
                 adapter
             }
@@ -133,6 +140,10 @@ impl Provider for LocalV1Provider {
     }
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {
+        None
+    }
+
+    fn held(&self) -> Option<&str> {
         None
     }
 }
@@ -238,9 +249,9 @@ mod tests {
         };
         let adapter = provider.adapter(&wiring);
         assert!(adapter.observer().is_some());
-        let route = adapter.route("known").expect("a wired route");
-        assert_eq!(route.models.port_u16(), Some(9));
-        assert!(adapter.route("unknown").is_err());
+        let route = adapter.route("known", None).expect("a wired route");
+        assert_eq!(route.completions.port_u16(), Some(9));
+        assert!(adapter.route("unknown", None).is_err());
 
         let runtime = provider.runtime(&wiring);
         assert_eq!(runtime.adapter_key(), META.harness_key);

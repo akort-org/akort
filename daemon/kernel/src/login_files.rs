@@ -34,6 +34,8 @@ pub enum CandidateFolder {
 pub struct UncopyableTrace {
     pub folder: CandidateFolder,
     pub files: &'static [&'static str],
+    /// Why this login cannot be copied, shown to the owner after a colon.
+    pub reason: &'static str,
 }
 
 /// Read to identify a login, never copied. No path: the engine opens it from a folder it already verified.

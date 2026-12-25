@@ -1,5 +1,7 @@
 use akort_client::ProviderListing;
 
+use akort_ui_kit::theme::Token;
+
 use super::*;
 
 /// A provider with a sign-in of its own, whose logins can be copied.
@@ -68,7 +70,7 @@ fn a_view_takes_everything_from_the_descriptor() {
     assert_eq!(view.login_blocker.as_deref(), Some("No browser."));
     assert!(view.hooks.auth_import && !view.can_sign_in());
     assert_eq!(view.order, 1);
-    let mark = Mark {
+    let mark = ProviderMark {
         letters: "Si".to_owned(),
         fill: Token(0x010203),
         edge: Token(0x040506),
@@ -83,7 +85,7 @@ fn an_unlisted_provider_is_neutral_and_shown_by_its_key() {
         let view = ProviderView::of(&snapshot, "gone");
         assert_eq!((&*view.key, view.label.as_str()), ("gone", "gone"));
         assert_eq!(view.account_label, "gone");
-        assert_eq!(view.mark, Mark::neutral());
+        assert_eq!(view.mark, ProviderMark::of(None));
         assert!(!view.hooks.auth_import && !view.can_sign_in());
         assert_eq!(view.order, usize::MAX);
     }
