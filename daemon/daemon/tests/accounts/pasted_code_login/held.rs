@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The production providers on a machine without bubblewrap.
+
+use std::sync::Arc;
+
+use akort_daemon::containment::ContainmentPolicy;
+use akort_daemon::harness::pool::{LaunchSpec, PoolError, SessionKey};
+use akort_daemon::harness::providers::{
+    AccountPort, AccountProviders, ProviderSettings, RuntimeWiring, production,
+};
+use akort_daemon::process::ProcfsHost;
+use akort_daemon::{AkortDaemon, DaemonConfig, v1};
+
+use super::host::PROVIDER;
+use crate::common::{TestDir, assert_rejected, clock, local, meta, owner};
+
+#[tokio::test]
+async fn without_bubblewrap_antigravity_offers_nothing_and_a_launch_says_why() {
+    let dir = TestDir::new("pasted-held");
+    let missing = dir.path().join("no-bwrap");
+    let settings = ProviderSettings {
+        state_dir: Some(dir.path().to_path_buf()),
+        containment: ContainmentPolicy::new().with_bwrap_binary(&missing),
+        ..ProviderSettings::default()
+    };
+    let registry = production(&settings).expect("the other providers still work");
+    let port = Arc::new(AccountPort(registry.clone()));
+    assert!(port.login_layout(PROVIDER).is_none(), "no import");
+    assert_eq!(port.login_style(PROVIDER), None, "no sign-in");
+    assert!(port.login_command(PROVIDER, dir.path()).is_none());
+    assert!(port.login_style("claude").is_some());
+
+    let runtimes = registry.runtimes(&RuntimeWiring {
+        host: Arc::new(ProcfsHost),
+        observer: None,
+        endpoints: None,
+    });
+    let runtime = runtimes.get(PROVIDER).expect("listed, but held");
+    let key = SessionKey {
+        agent_id: "agent".into(),
+        harness_key: PROVIDER.into(),
+        provider_key: PROVIDER.into(),
+        account_key: "antigravity-work".into(),
+    };
+    let refused = runtime.prepare(&key, &LaunchSpec::default()).await;
+    let Err(PoolError::LaunchRefused(reason)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(reason.contains("another account's login"), "{reason}");
+    assert!(reason.contains(missing.to_str().unwrap()), "{reason}");
+
+    let config = DaemonConfig::new(dir.path())
+        .with_environment("env-local", "env-local")
+        .with_account_providers(port)
+        .with_clock(clock());
+    let daemon = AkortDaemon::open(config).expect("open daemon");
+    let request = v1::LaunchLocalAccountLoginRequest {
+        meta: meta(local(), 0),
+        provider_key: PROVIDER.into(),
+        account_name: Some("Work".into()),
+        ..Default::default()
+    };
+    let refused = daemon.submit(&owner(), request).await.unwrap();
+    assert_rejected(&refused, v1::IssueCode::Unsupported);
+    assert!(!dir.path().join("accounts").exists());
+    daemon.shutdown();
+}

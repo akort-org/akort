@@ -1,0 +1,278 @@
+use std::time::Duration;
+
+use akort_daemon_routing::routing::accounts::{
+    LocalLoginOutcome, LocalLoginStatus, claim_login, end_login,
+};
+use tokio::io::{DuplexStream, duplex};
+use tonic::Code;
+
+use super::*;
+use crate::daemon::test_support::account_port::FakeAccountPort;
+use crate::routing::accounts::test_support::Dir;
+
+const HOSTS: &[&str] = &["accounts.test"];
+const PASTES: Option<LoginStyle> = Some(LoginStyle::PasteCode { url_hosts: HOSTS });
+const LINK: &str = "https://accounts.test/auth?state=x";
+const CODE: &str = "4/a code";
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// A sign-in of the owner under a state dir that no other test uses.
+struct SignIn {
+    dir: PathBuf,
+    request: String,
+    session: String,
+}
+
+impl SignIn {
+    fn new() -> Self {
+        let request = akort_proto::new_request_id();
+        Self {
+            dir: PathBuf::from(format!("/no-such-state/{request}")),
+            session: format!("s-{request}"),
+            request,
+        }
+    }
+
+    fn claim(&self, session: &str) -> bool {
+        let status = LocalLoginStatus {
+            session_id: session.into(),
+            source_id: String::new(),
+            provider: "claude".into(),
+            isolated_home: PathBuf::new(),
+            outcome: LocalLoginOutcome::Running,
+        };
+        claim_login(self.dir.clone(), status)
+    }
+
+    fn open(&self) -> LoginCode {
+        assert!(self.claim(&self.session));
+        LoginCode::open(&self.dir, &Actor::owner(), &self.request, &self.session)
+    }
+
+    fn ask(&self, code: Option<&str>) -> Result<v1::ContinueAccountLoginResponse, Status> {
+        self.ask_as(&Actor::owner(), code)
+    }
+
+    fn ask_as(
+        &self,
+        actor: &Actor,
+        code: Option<&str>,
+    ) -> Result<v1::ContinueAccountLoginResponse, Status> {
+        let code = code.map(|code| Zeroizing::new(code.to_owned()));
+        answer(&self.dir, actor, &self.request, code)
+    }
+
+    fn state(&self) -> (v1::AccountLoginState, String) {
+        let answer = self.ask(None).expect("the starter may ask");
+        (answer.state(), answer.sign_in_url)
+    }
+
+    fn refusal(&self, code: Option<&str>) -> (Code, String) {
+        let refused = self.ask(code).expect_err("refused");
+        (refused.code(), refused.message().to_owned())
+    }
+
+    fn entry_exists(&self) -> bool {
+        let starter = Starter::new(&self.dir, &Actor::owner(), &self.request);
+        ENTRIES.lock().contains_key(&starter)
+    }
+
+    async fn reaches(&self, wanted: v1::AccountLoginState) {
+        let reached = async {
+            while self.state().0 != wanted {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(LIMIT, reached).await.expect("in time");
+    }
+}
+
+fn gone() -> (Code, String) {
+    (Code::NotFound, NOT_YOURS.into())
+}
+
+fn refused(text: &str) -> (Code, String) {
+    (Code::FailedPrecondition, text.into())
+}
+
+type Talking = tokio::task::JoinHandle<Result<(), &'static str>>;
+
+/// The CLI's ends of both pipes, and the talk that serves the others.
+fn talking(code: &Arc<LoginCode>) -> (DuplexStream, DuplexStream, Talking) {
+    let (to, stdin) = duplex(64);
+    let (stdout, from) = duplex(1024);
+    let code = Arc::clone(code);
+    let talk = tokio::spawn(async move { code.talk(HOSTS, to, from).await });
+    (stdin, stdout, talk)
+}
+
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(LIMIT, future).await.expect("in time")
+}
+
+#[tokio::test]
+async fn one_code_goes_from_the_starter_to_the_cli() {
+    use v1::AccountLoginState as S;
+
+    let sign_in = SignIn::new();
+    let code = Arc::new(sign_in.open());
+    assert_eq!(code.link_hosts(PASTES), Some(HOSTS));
+    assert_eq!(sign_in.state(), (S::Starting, String::new()));
+    assert_eq!(sign_in.refusal(Some(CODE)), refused(TOO_EARLY));
+    assert_eq!(
+        sign_in.state().0,
+        S::Starting,
+        "an early code changes nothing"
+    );
+
+    let (mut stdin, mut stdout, talk) = talking(&code);
+    let text = format!("Open {LINK}\nCode: ");
+    stdout.write_all(text.as_bytes()).await.unwrap();
+    within(sign_in.reaches(S::AwaitingCode)).await;
+    assert_eq!(sign_in.state(), (S::AwaitingCode, LINK.into()));
+    assert_eq!(
+        sign_in.state(),
+        (S::AwaitingCode, LINK.into()),
+        "asked again"
+    );
+
+    let sent = sign_in.ask(Some(CODE)).unwrap();
+    assert_eq!(
+        (sent.state(), sent.sign_in_url.as_str()),
+        (S::Finishing, "")
+    );
+    assert_eq!(sign_in.refusal(Some("another")), refused(CODE_USED));
+    let mut got = String::new();
+    within(stdin.read_to_string(&mut got)).await.unwrap();
+    assert_eq!(got, format!("{CODE}\n"), "one line, then the end of stdin");
+
+    // Far more than the pipe holds: it is still read, so the CLI cannot block.
+    within(stdout.write_all(&vec![b'x'; 200 * 1024]))
+        .await
+        .unwrap();
+    drop(stdout);
+    assert_eq!(within(talk).await.unwrap(), Ok(()));
+
+    code.finish();
+    assert_eq!(sign_in.state(), (S::Finishing, String::new()));
+    drop(code);
+    assert_eq!(sign_in.state(), (S::Ended, String::new()));
+    assert_eq!(sign_in.refusal(Some(CODE)), refused(ALREADY_ENDED));
+}
+
+#[tokio::test]
+async fn the_end_takes_the_link_and_the_place_of_the_code_away() {
+    let sign_in = SignIn::new();
+    let code = Arc::new(sign_in.open());
+    let (mut stdin, mut stdout, talk) = talking(&code);
+    stdout
+        .write_all(format!("{LINK}\n").as_bytes())
+        .await
+        .unwrap();
+    within(sign_in.reaches(v1::AccountLoginState::AwaitingCode)).await;
+    code.finish();
+    let (state, link) = sign_in.state();
+    assert_eq!(state, v1::AccountLoginState::Finishing);
+    assert_eq!(link, "");
+    assert_eq!(sign_in.refusal(Some(CODE)), refused(CODE_USED));
+    let mut got = Vec::new();
+    within(stdin.read_to_end(&mut got)).await.unwrap();
+    assert!(got.is_empty());
+    drop(stdout);
+    within(talk).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn too_much_output_without_a_link_fails_and_a_closed_one_waits_for_the_exit() {
+    let sign_in = SignIn::new();
+    let code = Arc::new(sign_in.open());
+    let (_stdin, mut stdout, talk) = talking(&code);
+    // The talk may end before the last byte is taken.
+    let _ = within(stdout.write_all(&vec![b' '; link::MAX_SEARCHED_BYTES + 1])).await;
+    assert_eq!(within(talk).await.unwrap(), Err(NO_LINK));
+
+    let (mut stdin, stdout, talk) = talking(&code);
+    drop(stdout);
+    assert_eq!(within(talk).await.unwrap(), Ok(()));
+    assert_eq!(within(stdin.read(&mut [0; 8])).await.unwrap(), 0);
+}
+
+#[test]
+fn a_stranger_a_wrong_id_and_a_browser_sign_in_get_one_answer() {
+    let sign_in = SignIn::new();
+    let code = sign_in.open();
+    let others = [
+        Actor::owner_with("owner", "another-device"),
+        Actor::owner_with("another-owner", "desktop-local"),
+    ];
+    let unknown = SignIn::new();
+    for text in [None, Some(CODE)] {
+        for other in &others {
+            let refused = sign_in.ask_as(other, text).unwrap_err();
+            assert_eq!((refused.code(), refused.message().to_owned()), gone());
+        }
+        assert_eq!(unknown.refusal(text), gone());
+    }
+    let elsewhere = answer(
+        Path::new("/no-such-state"),
+        &Actor::owner(),
+        &sign_in.request,
+        None,
+    );
+    assert_eq!(elsewhere.unwrap_err().code(), Code::NotFound);
+
+    assert_eq!(code.link_hosts(Some(LoginStyle::OpensBrowser)), None);
+    assert_eq!(sign_in.refusal(None), gone());
+    assert_eq!(sign_in.refusal(Some(CODE)), gone());
+    code.finish();
+    drop(code);
+    assert_eq!(sign_in.refusal(None), gone(), "also after its end");
+}
+
+#[test]
+fn an_ended_sign_in_is_forgotten_with_its_session() {
+    let ended = SignIn::new();
+    drop(ended.open());
+    end_login(&ended.dir, &ended.session, LocalLoginOutcome::Succeeded);
+    let running = SignIn::new();
+    let _code = running.open();
+    assert_eq!(ended.state().0, v1::AccountLoginState::Ended);
+
+    // `LocalLogins` keeps 256 sessions and drops the oldest ended one first.
+    for n in 0..512 {
+        let session = format!("{}-{n}", ended.session);
+        assert!(ended.claim(&session));
+        end_login(&ended.dir, &session, LocalLoginOutcome::Succeeded);
+    }
+    let next = SignIn::new();
+    let _next = next.open();
+    assert!(!ended.entry_exists());
+    assert_eq!(ended.refusal(None), gone());
+    assert_eq!(ended.refusal(Some(CODE)), gone());
+    assert_eq!(running.state().0, v1::AccountLoginState::Starting);
+}
+
+#[test]
+fn a_saved_login_must_be_one_its_provider_can_use() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = Dir::new();
+    let home = dir.0.join("signed-in");
+    let folder = home.join("kept");
+    std::fs::create_dir_all(&folder).unwrap();
+    for level in [&home, &folder] {
+        std::fs::set_permissions(level, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let uid = std::fs::metadata(&home).unwrap().uid();
+    let port = FakeAccountPort::signing_in("exit 0");
+    let check = || check_saved(&port, "claude", &home, uid);
+    assert_eq!(check(), Err(NOTHING_SAVED), "no file");
+    std::fs::write(folder.join("first"), "").unwrap();
+    assert_eq!(check(), Err(NOTHING_SAVED), "refused by its provider");
+    std::fs::remove_file(folder.join("first")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", folder.join("first")).unwrap();
+    assert_eq!(check(), Err(NOTHING_SAVED), "a link is not followed");
+    std::fs::remove_file(folder.join("first")).unwrap();
+    std::fs::write(folder.join("first"), "key=x").unwrap();
+    assert_eq!(check(), Ok(()));
+}

@@ -109,7 +109,7 @@ impl Drop for Dir {
 }
 
 async fn run(command: &LocalLoginCommand, env: LoginEnv, home: &Path) -> LocalLoginOutcome {
-    let login = spawn_login(command, env, home, Duration::from_secs(15));
+    let login = spawn_login(command, env, home, Duration::from_secs(15), None);
     tokio::time::timeout(Duration::from_secs(20), login)
         .await
         .unwrap()
@@ -421,7 +421,7 @@ async fn p1_6_a_timed_out_login_kills_its_whole_process_group() {
     };
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
-        spawn_login(&command, env, &home, Duration::from_millis(300)),
+        spawn_login(&command, env, &home, Duration::from_millis(300), None),
     )
     .await
     .unwrap();
@@ -430,4 +430,75 @@ async fn p1_6_a_timed_out_login_kills_its_whole_process_group() {
         .await
         .expect("every process holding the fifo died with the group")
         .unwrap();
+}
+
+async fn talk(script: &str, timeout: Duration, talk: LoginTalk<'_>) -> LocalLoginOutcome {
+    let dir = Dir::new();
+    let command = LocalLoginCommand {
+        binary: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+    };
+    let env = dir.login_env(&dir.daemon_env(), "two");
+    let home = dir.home();
+    let login = spawn_login(&command, env, &home, timeout, Some(talk));
+    tokio::time::timeout(Duration::from_secs(20), login)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_login_that_is_talked_to_has_pipes_and_one_without_has_none() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let outcome = talk(
+        "echo hello; echo noise >&2; read -r line; [ \"$line\" = answer ] && ! read -r more",
+        Duration::from_secs(15),
+        Box::new(|mut to, mut from| {
+            Box::pin(async move {
+                let mut heard = [0; 64];
+                let read = from.read(&mut heard).await.unwrap();
+                assert_eq!(&heard[..read], b"hello\n");
+                to.write_all(b"answer\n").await.unwrap();
+                Ok(())
+            })
+        }),
+    )
+    .await;
+    assert_eq!(outcome, LocalLoginOutcome::Succeeded);
+
+    let dir = Dir::new();
+    let command = LocalLoginCommand {
+        binary: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "! read -r line && [ /dev/stdout -ef /dev/null ] && [ /dev/stderr -ef /dev/null ]"
+                .into(),
+        ],
+    };
+    let env = dir.login_env(&dir.daemon_env(), "two");
+    let outcome = run(&command, env, &dir.home()).await;
+    assert_eq!(outcome, LocalLoginOutcome::Succeeded);
+}
+
+#[tokio::test]
+async fn a_talk_that_fails_ends_the_login_and_an_exit_ends_the_talk() {
+    let limit = Duration::from_secs(15);
+    let failing: LoginTalk<'_> = Box::new(|_, _| Box::pin(async { Err("no use") }));
+    let outcome = talk("sleep 60", limit, failing).await;
+    let reason = "no use".into();
+    assert_eq!(outcome, LocalLoginOutcome::Refused { reason });
+
+    let endless = || -> LoginTalk<'static> {
+        Box::new(|to, from| {
+            Box::pin(async move {
+                std::future::pending::<()>().await;
+                drop((to, from));
+                Ok(())
+            })
+        })
+    };
+    let outcome = talk("exit 4", limit, endless()).await;
+    assert_eq!(outcome, LocalLoginOutcome::Failed { exit_code: Some(4) });
+    let outcome = talk("sleep 60", Duration::from_millis(200), endless()).await;
+    assert_eq!(outcome, LocalLoginOutcome::TimedOut);
 }

@@ -3,9 +3,12 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+use std::pin::Pin;
+use std::process::Stdio;
 use std::time::Duration;
 
 use akort_daemon_kernel::provider_catalog::{HomeContract, ProviderCatalog};
+use tokio::process::{ChildStdin, ChildStdout};
 
 use super::{AccountError, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, login_config};
 use crate::routing::provider_port::AccountProviders;
@@ -110,19 +113,37 @@ pub fn login_env(
     Ok(env)
 }
 
+/// Talks to a login CLI over its stdin and stdout. An error is why the sign-in fails at once, so it must quote nothing the CLI printed.
+#[doc(hidden)]
+pub type LoginTalk<'a> = Box<
+    dyn FnOnce(
+            ChildStdin,
+            ChildStdout,
+        ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>>
+        + Send
+        + 'a,
+>;
+
+/// Without a `talk` the CLI has no stdin and stdout; its stderr is dropped always.
 #[doc(hidden)]
 pub async fn spawn_login(
     command: &LocalLoginCommand,
     env: LoginEnv,
     home: &Path,
     timeout: Duration,
+    talk: Option<LoginTalk<'_>>,
 ) -> LocalLoginOutcome {
+    let talks = talk.is_some();
+    let pipe = || match talks {
+        true => Stdio::piped(),
+        false => Stdio::null(),
+    };
     let mut cli = tokio::process::Command::new(&command.binary);
     cli.args(&command.args)
         .current_dir(home)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdin(pipe())
+        .stdout(pipe())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .env_clear()
         .envs(env);
@@ -132,17 +153,26 @@ pub async fn spawn_login(
         return LocalLoginOutcome::SpawnFailed;
     };
     let mut group = ProcessGroupGuard(child.id());
-    let outcome = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(exit)) if exit.success() => LocalLoginOutcome::Succeeded,
-        Ok(Ok(exit)) => LocalLoginOutcome::Failed {
+    let pipes = child.stdin.take().zip(child.stdout.take());
+    let talking = talk.zip(pipes).map(|(talk, (to, from))| talk(to, from));
+    let outcome = match tokio::time::timeout(timeout, talk_until_exit(&mut child, talking)).await {
+        Ok(Ok(Ok(exit))) if exit.success() => LocalLoginOutcome::Succeeded,
+        Ok(Ok(Ok(exit))) => LocalLoginOutcome::Failed {
             exit_code: exit.code(),
         },
-        Ok(Err(_)) => {
+        Ok(Ok(Err(_))) => {
             if matches!(child.try_wait(), Ok(None)) {
                 group.kill();
                 let _ = child.wait().await;
             }
             LocalLoginOutcome::Failed { exit_code: None }
+        }
+        Ok(Err(reason)) => {
+            group.kill();
+            let _ = child.wait().await;
+            LocalLoginOutcome::Refused {
+                reason: reason.into(),
+            }
         }
         Err(_) => {
             group.kill();
@@ -152,6 +182,21 @@ pub async fn spawn_login(
     };
     group.disarm();
     outcome
+}
+
+/// The exit ends the talk, because a process the CLI left behind may hold its stdout open.
+async fn talk_until_exit(
+    child: &mut tokio::process::Child,
+    talking: Option<impl Future<Output = Result<(), &'static str>>>,
+) -> Result<std::io::Result<std::process::ExitStatus>, &'static str> {
+    if let Some(talking) = talking {
+        tokio::select! {
+            biased;
+            talked = talking => talked?,
+            exit = child.wait() => return Ok(exit),
+        }
+    }
+    Ok(child.wait().await)
 }
 
 /// SIGKILLs a login CLI's whole process group (it leads it) only while the leader is unreaped, so its pgid cannot be recycled.
