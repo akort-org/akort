@@ -804,9 +804,19 @@ class LandingSiteTests(unittest.TestCase):
     def test_install_content_has_no_stale_platform_claims(self) -> None:
         text = self.read("src/content/install.ts").lower()
         self.assertNotIn("linux only for now", text)
-        self.assertIn("linux-x86_64", text)
-        self.assertIn("macos-arm64", text)
-        self.assertIn("signpath foundation", text)
+        for claim in (
+            "https://akort.dev/install.sh",
+            "nix run github:akort-org/akort",
+            "latest release for x86_64 or aarch64",
+            "latest release for apple silicon or intel",
+            "signpath foundation",
+        ):
+            with self.subTest(claim=claim):
+                self.assertIn(claim, text)
+        script = self.read("public/install.sh")
+        for platform in ("linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64"):
+            with self.subTest(platform=platform):
+                self.assertIn(f'echo "{platform}"', script)
 
 
 if __name__ == "__main__":
