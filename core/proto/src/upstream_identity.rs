@@ -55,7 +55,7 @@ pub fn upstream_identity_keys(
         "antigravity" => antigravity(credentials),
         _ => None,
     };
-    keys.map(|keys| keys.found).unwrap_or_default()
+    keys.map(LoginKeys::into_vec).unwrap_or_default()
 }
 
 /// The Claude account file candidates for a config folder, in order; the default `~/.claude` keeps its file next to it.
@@ -149,8 +149,8 @@ const fn kind(
     }
 }
 
-/// Every key there is; [`Keys::add`] takes only these.
-static KINDS: [Kind; 10] = [
+/// Every key there is; [`LoginKeys::add`] takes only these.
+static KINDS: [Kind; 12] = [
     kind("claude", "acct", Form::Uuid, IdentityStrength::Account),
     kind(
         "claude",
@@ -175,6 +175,18 @@ static KINDS: [Kind; 10] = [
         "email",
         Form::HashedEmail,
         IdentityStrength::Account,
+    ),
+    kind(
+        "antigravity",
+        "sub",
+        Form::Hashed,
+        IdentityStrength::Account,
+    ),
+    kind(
+        "antigravity",
+        "token",
+        Form::Hashed,
+        IdentityStrength::Token,
     ),
 ];
 
@@ -277,7 +289,7 @@ struct ClaudeAccountFile<'a> {
     oauth_account: Lenient<ClaudeAccount<'a>>,
 }
 
-fn claude(credentials: &[u8], account_file: Option<&[u8]>) -> Option<Keys> {
+fn claude(credentials: &[u8], account_file: Option<&[u8]>) -> Option<LoginKeys> {
     let credentials: ClaudeCredentials = serde_json::from_slice(credentials).ok()?;
     let file: ClaudeAccountFile = account_file
         .and_then(|bytes| serde_json::from_slice(bytes).ok())
@@ -294,7 +306,7 @@ fn claude(credentials: &[u8], account_file: Option<&[u8]>) -> Option<Keys> {
     let tokens = [login.map(|login| &login.tokens), Some(&credentials.top)];
     let tokens = || tokens.into_iter().flatten();
 
-    let mut keys = Keys::new("claude");
+    let mut keys = LoginKeys::new("claude");
     keys.add("acct", accounts().find_map(ClaudeAccount::uuid).as_deref());
     keys.add(
         "email",
@@ -337,22 +349,19 @@ struct IdClaims<'a> {
     sub: Field<'a>,
 }
 
-fn codex(credentials: &[u8]) -> Option<Keys> {
+fn codex(credentials: &[u8]) -> Option<LoginKeys> {
     let auth: CodexAuth = serde_json::from_slice(credentials).ok()?;
     let tokens = auth.tokens.get();
-    let payload = tokens
+    let claims = tokens
         .and_then(|tokens| text(&tokens.id_token))
-        .and_then(jwt_payload);
-    let claims: IdClaims = payload
-        .as_deref()
-        .and_then(|payload| serde_json::from_slice(payload).ok())
+        .and_then(jwt_claims)
         .unwrap_or_default();
 
-    let mut keys = Keys::new("codex");
-    keys.add("email", text(&claims.email));
-    keys.add("sub", text(&claims.sub));
+    let mut keys = LoginKeys::new("codex");
+    keys.add("email", claims.email.as_deref());
+    keys.add("sub", claims.sub.as_deref());
     // Several people share a workspace, so it only counts when nothing names the person.
-    if keys.found.is_empty() {
+    if keys.is_empty() {
         keys.add("acct", tokens.and_then(|tokens| text(&tokens.account_id)));
     }
     keys.add("key", text(&auth.api_key));
@@ -369,26 +378,59 @@ fn codex(credentials: &[u8]) -> Option<Keys> {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct AntigravityEmail<'a> {
+struct AntigravityTokens<'a> {
     #[serde(borrow)]
     id_token_email: Field<'a>,
+    #[serde(borrow)]
+    id_token: Field<'a>,
+    #[serde(borrow)]
+    refresh_token: Field<'a>,
+    #[serde(borrow)]
+    access_token: Field<'a>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct AntigravityToken<'a> {
+struct AntigravityLogin<'a> {
     #[serde(borrow)]
-    id_token_email: Field<'a>,
-    #[serde(borrow)]
-    token: Lenient<AntigravityEmail<'a>>,
+    token: Lenient<AntigravityTokens<'a>>,
+    #[serde(borrow, flatten)]
+    top: AntigravityTokens<'a>,
 }
 
-fn antigravity(credentials: &[u8]) -> Option<Keys> {
-    let file: AntigravityToken = serde_json::from_slice(credentials).ok()?;
-    let nested = || text(&file.token.get()?.id_token_email);
-    let mut keys = Keys::new("antigravity");
-    keys.add("email", text(&file.id_token_email).or_else(nested));
+fn antigravity(credentials: &[u8]) -> Option<LoginKeys> {
+    let login: AntigravityLogin = serde_json::from_slice(credentials).ok()?;
+    let tokens = [Some(&login.top), login.token.get()];
+    let tokens = || tokens.into_iter().flatten();
+    let claims = tokens()
+        .find_map(|tokens| text(&tokens.id_token))
+        .and_then(jwt_claims)
+        .unwrap_or_default();
+    let email = tokens().find_map(|tokens| text(&tokens.id_token_email));
+
+    let mut keys = LoginKeys::new("antigravity");
+    keys.add("email", email.or(claims.email.as_deref()));
+    keys.add("sub", claims.sub.as_deref());
+    tokens().for_each(|tokens| keys.add("token", text(&tokens.refresh_token)));
+    tokens().for_each(|tokens| keys.add("token", text(&tokens.access_token)));
     Some(keys)
+}
+
+/// Who an ID token names, trimmed; no `Debug`, because the email is private.
+#[derive(Default)]
+pub struct JwtClaims {
+    pub email: Option<String>,
+    pub sub: Option<String>,
+}
+
+/// Reads the claims without checking the signature: good for finding duplicates, never for trust.
+pub fn jwt_claims(jwt: &str) -> Option<JwtClaims> {
+    let payload = jwt_payload(jwt)?;
+    let claims: IdClaims = serde_json::from_slice(&payload).ok()?;
+    Some(JwtClaims {
+        email: text(&claims.email).map(str::to_owned),
+        sub: text(&claims.sub).map(str::to_owned),
+    })
 }
 
 fn jwt_payload(jwt: &str) -> Option<Vec<u8>> {
@@ -402,33 +444,27 @@ fn jwt_payload(jwt: &str) -> Option<Vec<u8>> {
 }
 
 /// The keys of one login, in the order they were added.
-struct Keys {
+pub struct LoginKeys {
     provider: &'static str,
     found: Vec<UpstreamIdentity>,
 }
 
-impl Keys {
-    fn new(provider: &'static str) -> Self {
+impl LoginKeys {
+    /// `provider` is the prefix of every key, one that [`Self::add`] knows kinds for.
+    pub fn new(provider: &'static str) -> Self {
         Self {
             provider,
             found: Vec::new(),
         }
     }
 
-    /// A missing or malformed value adds nothing, and neither does a key already there.
-    fn add(&mut self, name: &str, value: Option<&str>) {
+    /// A missing or malformed value adds nothing, and neither does a key already there. Panics on an unlisted `name`.
+    pub fn add(&mut self, name: &'static str, value: Option<&str>) {
         let kind = KINDS
             .iter()
-            .find(|kind| kind.provider == self.provider && kind.name == name);
-        debug_assert!(
-            kind.is_some(),
-            "{}-{name} is not a listed kind",
-            self.provider
-        );
-        let Some((kind, value)) = kind.zip(value) else {
-            return;
-        };
-        let Some(value) = kind.form.encode(kind.provider, value) else {
+            .find(|kind| kind.provider == self.provider && kind.name == name)
+            .unwrap_or_else(|| panic!("{}-{name} is not a listed kind", self.provider));
+        let Some(value) = value.and_then(|value| kind.form.encode(kind.provider, value)) else {
             return;
         };
         let identity = UpstreamIdentity {
@@ -438,6 +474,14 @@ impl Keys {
         if !self.found.contains(&identity) {
             self.found.push(identity);
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.found.is_empty()
+    }
+
+    pub fn into_vec(self) -> Vec<UpstreamIdentity> {
+        self.found
     }
 }
 

@@ -208,7 +208,7 @@ fn a_jwt_payload_reads_with_and_without_padding() {
 }
 
 #[test]
-fn antigravity_has_an_identity_only_with_an_email() {
+fn antigravity_takes_the_first_of_email_sub_and_token() {
     let expected = (
         hashed("antigravity-email", "antigravity", "a@x.test"),
         Account,
@@ -220,7 +220,11 @@ fn antigravity_has_an_identity_only_with_an_email() {
     ] {
         assert_eq!(found("antigravity", credentials, None), expected);
     }
-    assert!(none("antigravity", r#"{"token":{"access_token":"t"}}"#));
+    let by_token = (hashed("antigravity-token", "antigravity", "t"), Token);
+    assert_eq!(
+        found("antigravity", r#"{"token":{"access_token":"t"}}"#, None),
+        by_token
+    );
     assert!(none("antigravity", r#"{"token":"t"}"#));
 }
 
@@ -357,11 +361,12 @@ fn every_listed_kind_is_produced_and_recognised() {
             r#"{{"tokens":{{"id_token":"{id_token}","account_id":"WS","refresh_token":"r"}},"OPENAI_API_KEY":"k"}}"#
         )
     };
+    let antigravity = format!(r#"{{"id_token":"{person}","refresh_token":"r"}}"#);
     let produced = [
         keys("claude", &claude, None),
         keys("codex", &codex(&person), None),
         keys("codex", &codex(""), None),
-        keys("antigravity", r#"{"id_token_email":"a@x.test"}"#, None),
+        keys("antigravity", &antigravity, None),
     ]
     .concat();
     for kind in &KINDS {
@@ -388,7 +393,7 @@ fn only_keys_in_their_exact_form_are_derived() {
         format!("claude-acct:{UUID}"),
         format!("claude-acct:{}", uuid.replace('-', "")),
         format!("claude-sub:{hash}"),
-        format!("antigravity-token:{hash}"),
+        format!("antigravity-key:{hash}"),
         format!("opencode-token:{hash}"),
         format!("claude-token:{}", hash.to_uppercase()),
         format!("claude-token:{}", &hash[1..]),
@@ -402,4 +407,115 @@ fn only_keys_in_their_exact_form_are_derived() {
         assert!(!is_derived_identity(&typed), "{typed}");
     }
     assert!(is_derived_identity(&format!("claude-acct:{uuid}")));
+    for kind in ["email", "sub", "token"] {
+        assert!(is_derived_identity(&format!("antigravity-{kind}:{hash}")));
+    }
+}
+
+#[test]
+fn an_antigravity_login_yields_every_key_strongest_first() {
+    let id_token = jwt(r#"{"email":" A@x.test","sub":" s "}"#);
+    let fields = format!(r#""id_token":"{id_token}","access_token":"t","refresh_token":"r""#);
+    let key = |kind, value| hashed(&format!("antigravity-{kind}"), "antigravity", value);
+    let all = [
+        key("email", "a@x.test"),
+        key("sub", "s"),
+        key("token", "r"),
+        key("token", "t"),
+    ];
+    for login in [
+        format!("{{{fields}}}"),
+        format!(r#"{{"token":{{{fields}}}}}"#),
+        format!(r#"{{"token":{{{fields}}},"refresh_token":7,"id_token":null}}"#),
+    ] {
+        assert_eq!(keys("antigravity", &login, None), all, "{login}");
+    }
+
+    let named = format!(r#"{{"id_token_email":"b@x.test","token":{{{fields}}}}}"#);
+    assert_eq!(
+        keys("antigravity", &named, None)[..2],
+        [key("email", "b@x.test"), key("sub", "s")]
+    );
+    let unreadable = r#"{"id_token":"a.b","refresh_token":"r"}"#;
+    assert_eq!(keys("antigravity", unreadable, None), [key("token", "r")]);
+}
+
+#[test]
+fn stored_keys_keep_their_bytes() {
+    let stored = [
+        (
+            "claude",
+            "acct",
+            UUID,
+            "claude-acct:0f6c1a52-93d1-4c7b-8e55-1b2c3d4e5f60",
+        ),
+        (
+            "claude",
+            "email",
+            "A@x.test",
+            "claude-email:454140808fad909f6d41d7ed78d5a67c",
+        ),
+        (
+            "claude",
+            "key",
+            "k",
+            "claude-key:ec6379a347ccc01d579b26ed0288d605",
+        ),
+        (
+            "claude",
+            "token",
+            "r",
+            "claude-token:7d676127d1d3f88409ca521abeb56a52",
+        ),
+        (
+            "codex",
+            "email",
+            "A@x.test",
+            "codex-email:2011610b8883fe32e04466be9cc03f91",
+        ),
+        (
+            "codex",
+            "sub",
+            "s",
+            "codex-sub:349ac6e450a31c326d560d1e89d7f173",
+        ),
+        ("codex", "acct", "WS-1", "codex-acct:ws-1"),
+        (
+            "codex",
+            "key",
+            "k",
+            "codex-key:d233492a669ef60e0bc159508f88b956",
+        ),
+        (
+            "codex",
+            "token",
+            "r",
+            "codex-token:1ac839d120c789f5ebd0bd356d9b0157",
+        ),
+        (
+            "antigravity",
+            "email",
+            "A@x.test",
+            "antigravity-email:70ca2b7c06d895e31dc04a3b308817c6",
+        ),
+        (
+            "antigravity",
+            "sub",
+            "s",
+            "antigravity-sub:8414dc083cd750198651697572ad6299",
+        ),
+        (
+            "antigravity",
+            "token",
+            "r",
+            "antigravity-token:ff19746eb002e83b5d4306feb99862ea",
+        ),
+    ];
+    assert_eq!(stored.len(), KINDS.len());
+    for (provider, kind, value, expected) in stored {
+        let mut keys = LoginKeys::new(provider);
+        keys.add(kind, Some(value));
+        let keys: Vec<_> = keys.into_vec().into_iter().map(|key| key.key).collect();
+        assert_eq!(keys, [expected]);
+    }
 }
