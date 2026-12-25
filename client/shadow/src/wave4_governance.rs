@@ -1350,17 +1350,7 @@ impl Shared {
                 }
                 let was = Binding::from_wire(current)?;
                 let binding = Binding::checked(wanted, &id)?;
-                if binding.kind() != was.kind() {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                if let (
-                    Binding::Cliproxy { base_url: from, .. },
-                    Binding::Cliproxy { base_url, .. },
-                ) = (&was, &binding)
-                    && from != base_url
-                {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
+                crate::source_rules::admit_update(wanted, current)?;
                 if wanted.enabled
                     && !current.enabled
                     && let Some(active) = w.governance.active_alias(current, &id)

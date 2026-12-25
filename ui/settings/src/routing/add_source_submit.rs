@@ -110,8 +110,12 @@ pub fn submit_add_account_source(
     cx: &mut Context<DesktopSession>,
 ) {
     let session_id = cx.entity_id();
-    let source = account_setup::account_provider(&session.snapshot, &draft.harness_key)
-        .and_then(|_| build_new_account_source(&draft, next_priority));
+    let source = account_setup::account_provider(&session.snapshot, &draft.harness_key).and_then(
+        |provider| {
+            let source = build_new_account_source(&draft, next_priority)?;
+            add_source_draft::ensure_usable_endpoint(provider, source)
+        },
+    );
     match source {
         Ok(source) => {
             let source_id = source

@@ -1153,6 +1153,7 @@ impl AccountPool {
         now_ms: i64,
     ) -> Result<(), AccountError> {
         ensure_insertable(sql, account, enabled)?;
+        endpoint::ensure_usable_address(account, None)?;
         let (binding, pin) = self.checked_binding(account)?;
         if enabled {
             let candidate = as_source(account, &binding);
@@ -1276,13 +1277,12 @@ impl AccountPool {
                     "a source kind change goes through begin_move",
                 ));
             }
-            let binding = self.checked_row_binding(
-                sql,
-                &NewAccount {
-                    binding,
-                    ..as_new(&current)
-                },
-            )?;
+            let wanted = NewAccount {
+                binding,
+                ..as_new(&current)
+            };
+            endpoint::ensure_usable_address(&wanted, Some(&current.binding))?;
+            let binding = self.checked_row_binding(sql, &wanted)?;
             write_binding(sql, &current, &binding, now_ms)?;
             load(sql, account_id)
         })
@@ -1550,6 +1550,7 @@ impl AccountPool {
         target: &NewAccount,
         now_ms: i64,
     ) -> Result<(), AccountError> {
+        endpoint::ensure_usable_address(target, None)?;
         let Some(existing) = get(sql, &target.account_id)? else {
             let (binding, pin) = self.checked_binding(target)?;
             return insert(sql, target, &binding, pin.as_ref(), false, now_ms);

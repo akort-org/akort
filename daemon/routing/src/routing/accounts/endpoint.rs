@@ -1,9 +1,12 @@
 //! The route endpoint an account is reached at: a `--route-endpoint` flag, else the address of an owner-added keyless local endpoint.
 
-use rusqlite::Connection;
+use akort_proto::endpoint_uri::local_v1_uri;
+use rusqlite::{Connection, params};
 
-use super::{AccountError, AccountSource, Binding, is_managed_source, list};
+use super::{AccountError, AccountSource, Binding, NewAccount, is_managed_source, list};
+use crate::error::{Rejection, issue};
 use crate::state::{AccountEndpoint, AccountMeta};
+use crate::v1::IssueCode;
 
 const PROVIDER: &str = "local_v1";
 
@@ -12,6 +15,62 @@ pub fn managed_endpoint_rows(sql: &Connection) -> Result<Vec<AccountSource>, Acc
     let mut rows = list(sql, PROVIDER)?;
     rows.retain(is_managed_source);
     Ok(rows)
+}
+
+/// Whether the owner added the row, so no flag may write its address or key into it.
+pub fn is_owner_added(sql: &Connection, account_id: &str) -> Result<bool, Rejection> {
+    sql.query_row(
+        "SELECT EXISTS (SELECT 1 FROM account_sources
+           WHERE account_id = ?1 AND provider_account_id <> 'legacy:' || account_id)",
+        params![account_id],
+        |row| row.get(0),
+    )
+    .map_err(|error| {
+        tracing::error!(%error, "account source owner read failed");
+        issue(IssueCode::Unsupported)
+    })
+}
+
+/// Refuses a new or changed local endpoint address that could never route; `was` is the stored binding of an update.
+pub fn ensure_usable_address(
+    account: &NewAccount,
+    was: Option<&Binding>,
+) -> Result<(), AccountError> {
+    let Binding::Custom { base_url, .. } = &account.binding else {
+        return Ok(());
+    };
+    let unchanged = was.is_some_and(|was| was.base_url() == Some(base_url));
+    if account.provider != PROVIDER || unchanged {
+        return Ok(());
+    }
+    local_v1_uri(base_url, "models")
+        .map(drop)
+        .map_err(|reason| {
+            tracing::warn!(
+                code = "local_endpoint_address_refused",
+                account_id = %account.account_id,
+                %reason,
+                "a local endpoint was not saved: its address could never be routed"
+            );
+            AccountError::Invalid {
+                field: "base_url",
+                reason,
+            }
+        })
+}
+
+/// The dispatch refusal of a stored row whose address can never route, without quoting it.
+pub fn refused_address_text(row: &AccountSource) -> Option<&'static str> {
+    let Binding::Custom {
+        base_url,
+        secret_ref: None,
+    } = &row.binding
+    else {
+        return None;
+    };
+    let refused =
+        row.provider == PROVIDER && row.enabled && local_v1_uri(base_url, "models").is_err();
+    refused.then_some("its address is not usable; use https, or http on 127.0.0.1 or [::1]")
 }
 
 /// The endpoint `row` routes to; a flag always wins, and a row that cannot be used says why in the log, never its address.
@@ -40,7 +99,7 @@ pub fn route_endpoint(
         );
         return None;
     }
-    if let Err(reason) = akort_daemon_kernel::net::local_v1_uri(base_url, "models") {
+    if let Err(reason) = local_v1_uri(base_url, "models") {
         tracing::warn!(
             code = "local_endpoint_address_refused",
             account_id = %row.account_id,

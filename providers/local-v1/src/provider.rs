@@ -9,8 +9,8 @@ use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S, Unavailab
 use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, Provider,
-    ProviderSettings, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, EndpointSource, IdentityExtractor, Lifecycle,
+    Provider, ProviderSettings, RuntimeWiring,
 };
 
 use crate::{LocalOpenAiV1, LocalV1Config};
@@ -62,6 +62,14 @@ pub static META: ProviderMeta = ProviderMeta {
     seals_agent_bearer: true,
     uncopyable_traces: &[],
 };
+
+/// Why an account cannot launch without an endpoint, and the way out.
+pub(crate) fn no_route(source: Option<&dyn EndpointSource>, account_key: &str) -> String {
+    let way_out = source
+        .and_then(|source| source.refusal(account_key))
+        .unwrap_or("add one without a key, or start akortd with --route-endpoint");
+    format!("account {account_key} has no route endpoint: {way_out}")
+}
 
 struct KeylessEndpoint;
 

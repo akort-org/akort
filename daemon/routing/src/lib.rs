@@ -16,7 +16,7 @@ use akort_daemon_kernel::{Io, clock, error, paging, state, storage, telemetry, v
 mod harness {
     pub(crate) mod adapters {
         pub(crate) mod local_v1 {
-            pub(crate) use akort_daemon_kernel::net::{route_uri, tls_client_config};
+            pub(crate) use akort_daemon_kernel::net::tls_client_config;
         }
     }
     pub(crate) mod pool {

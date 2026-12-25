@@ -1406,6 +1406,20 @@ fn parse(
     })
 }
 
+/// The providers' view of the user's home; an empty or relative one would be taken below the daemon's working folder.
+fn absolute_user_home(home: Option<PathBuf>) -> Option<PathBuf> {
+    let home = home?;
+    if home.is_absolute() {
+        return Some(home);
+    }
+    tracing::warn!(
+        code = "user_home_ignored",
+        empty = home.as_os_str().is_empty(),
+        "HOME is not an absolute path; providers run as if it were not set"
+    );
+    None
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
@@ -1461,7 +1475,8 @@ async fn main() -> ExitCode {
             {
                 args.shim_binary = resolve_shim_binary(args.shim_binary.as_deref(), &install_path)?;
             }
-            args.user_home = akort_daemon_routing::routing::accounts::env_user_home();
+            args.user_home =
+                absolute_user_home(akort_daemon_routing::routing::accounts::env_user_home());
             Ok(args)
         })
         .and_then(|args| {
@@ -3501,6 +3516,17 @@ mod tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_an_absolute_user_home_is_kept() {
+        let kept = |home: &str| absolute_user_home(Some(PathBuf::from(home)));
+        for dropped in ["", ".", "home/me", "./me", "../me"] {
+            assert_eq!(kept(dropped), None, "{dropped:?}");
+        }
+        assert_eq!(absolute_user_home(None), None);
+        let absolute = std::env::temp_dir();
+        assert_eq!(absolute_user_home(Some(absolute.clone())), Some(absolute));
     }
 
     #[test]

@@ -63,6 +63,10 @@ impl Host {
     }
 
     async fn add(&self, url: &str, secret_ref: Option<String>) {
+        assert_accepted(&self.submit_add(url, secret_ref).await);
+    }
+
+    async fn submit_add(&self, url: &str, secret_ref: Option<String>) -> v1::Receipt {
         let source = v1::AccountSource {
             r#ref: Some(v1::Ref {
                 kind: "account_sources".into(),
@@ -85,8 +89,7 @@ impl Host {
             source: Some(source),
             ..Default::default()
         };
-        let added = self.daemon.submit(&owner(), request).await;
-        assert_accepted(&added.expect("add"));
+        self.daemon.submit(&owner(), request).await.expect("add")
     }
 
     async fn row(&self) -> v1::AccountSource {
@@ -100,14 +103,17 @@ impl Host {
     }
 
     async fn update(&self, change: impl FnOnce(&mut v1::AccountSource)) {
+        assert_accepted(&self.submit_update(change).await);
+    }
+
+    async fn submit_update(&self, change: impl FnOnce(&mut v1::AccountSource)) -> v1::Receipt {
         let mut source = self.row().await;
         change(&mut source);
         let request = v1::UpdateAccountSourceRequest {
             meta: common::meta(common::local(), 0),
             source: Some(source),
         };
-        let updated = self.daemon.submit(&owner(), request).await;
-        assert_accepted(&updated.expect("update"));
+        self.daemon.submit(&owner(), request).await.expect("update")
     }
 
     /// The stored endpoint's address and the account's probe epoch.
@@ -434,12 +440,71 @@ async fn a_keyed_endpoint_is_refused_with_the_way_out() {
 }
 
 #[tokio::test]
-async fn an_address_the_flag_would_refuse_never_becomes_an_endpoint() {
+async fn an_address_that_can_never_route_is_refused_when_added_or_updated() {
     let host = Host::new("route-unsafe");
-    host.add("http://gpu.example", None).await;
-    assert_eq!(host.stored(), (None, 0));
+    for address in ["http://localhost:11434", "http://gpu.example"] {
+        let refused = host.submit_add(address, None).await;
+        assert_rejected(&refused, v1::IssueCode::InvalidArgument);
+    }
+    host.add(GPU, None).await;
+    let moved = host.submit_update(|row| row.base_url = Some("http://localhost:11434".into()));
+    assert_rejected(&moved.await, v1::IssueCode::InvalidArgument);
+    assert_eq!(host.row().await.base_url.as_deref(), Some(GPU));
+    assert_eq!(host.stored(), (Some(GPU.into()), 1));
+    host.daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_stored_address_that_can_never_route_stays_listed_and_says_what_works() {
+    let host = Host::new("route-stored-unsafe");
+    host.add(GPU, None).await;
+    let stored = host.daemon.host(|tx| {
+        tx.sql
+            .execute(
+                "UPDATE account_sources SET base_url = 'http://localhost:11434', generation = generation + 1 WHERE account_id = ?1",
+                [ACCOUNT],
+            )
+            .map(drop)
+            .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))
+    });
+    stored.await.expect("host").expect("an older row");
     host.start_with(&Flags::new()).await;
-    assert_eq!(host.stored(), (None, 0));
+    assert_eq!(host.stored().0, None);
+    assert_eq!(
+        host.refusal().await,
+        "local-v1 account gpu-own has no route endpoint: its address is not usable; use https, or http on 127.0.0.1 or [::1]"
+    );
+    host.update(|row| row.label = "Renamed".into()).await;
+    let row = host.row().await;
+    assert_eq!(row.base_url.as_deref(), Some("http://localhost:11434"));
+    host.update(|row| row.enabled = false).await;
+    host.update(|row| row.base_url = Some(GPU.into())).await;
+    host.update(|row| row.enabled = true).await;
+    assert_eq!(host.stored().0.as_deref(), Some(GPU));
+    host.daemon.shutdown();
+}
+
+/// Both rewrite a source row from the flag, so both must spare an owner's.
+#[tokio::test]
+async fn connecting_an_account_or_starting_never_writes_a_flag_into_an_owners_row() {
+    let host = Host::new("route-connect");
+    let key = account_secret_ref(SecretScheme::Vault, "local_v1", ACCOUNT);
+    host.add(GPU, Some(key)).await;
+    host.start_with(&flags(FLAG)).await;
+    let before = host.row().await;
+    let request = v1::ConnectAccountRequest {
+        meta: common::meta(common::local(), 0),
+        host_profile_ref: Some(v1::Ref {
+            kind: ids::HARNESS_LOCAL_V1.into(),
+            id: ACCOUNT.into(),
+            environment_id: ids::ENV_LOCAL.into(),
+            ..Default::default()
+        }),
+    };
+    let connected = host.daemon.submit(&owner(), request).await;
+    assert_accepted(&connected.expect("connect"));
+    assert_eq!(host.row().await, before);
+    assert_eq!(host.stored().0.as_deref(), Some(FLAG));
     host.daemon.shutdown();
 }
 

@@ -22,9 +22,10 @@ use zeroize::Zeroizing;
 
 use super::accounts::secret_key;
 use crate::Io;
-use crate::harness::adapters::local_v1::{route_uri, tls_client_config};
+use crate::harness::adapters::local_v1::tls_client_config;
 use crate::harness::pool::QuotaWindowSample;
 use crate::mesh::SecretVault;
+use akort_proto::endpoint_uri::route_uri;
 
 /// The only path this client ever requests.
 pub const MANAGEMENT_AUTH_FILES_PATH: &str = "/v0/management/auth-files";
@@ -93,7 +94,7 @@ pub struct CliProxyEndpoint {
 }
 
 impl CliProxyEndpoint {
-    /// Applies the Local /v1 route policy (`local_v1::route_uri`): https, or http on a loopback IP literal, with no userinfo, query or fragment.
+    /// Applies the Local /v1 route policy (`route_uri`): https, or http on a loopback IP literal, with no userinfo, query or fragment.
     pub fn parse(base_url: &str) -> Result<Self, CliProxyError> {
         if base_url.len() > MAX_BASE_URL_BYTES {
             return Err(CliProxyError::InvalidBaseUrl);

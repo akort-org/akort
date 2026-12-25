@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
 use crate::routing::accounts::endpoint::{
-    managed_endpoint_rows, route_endpoint, set_route_endpoint,
+    is_owner_added, managed_endpoint_rows, route_endpoint, set_route_endpoint,
 };
 use crate::routing::accounts::rejection;
 use crate::routing::governance;
@@ -49,7 +49,6 @@ fn existing_source(
 fn sync_account_sources(
     tx: &mut crate::storage::Tx,
     wanted: &BTreeMap<String, AccountEndpoint>,
-    managed: &BTreeSet<String>,
     meta_changed: &BTreeSet<String>,
     accounts: &BTreeSet<String>,
     now_ms: i64,
@@ -57,10 +56,8 @@ fn sync_account_sources(
     for account_id in accounts {
         let old = existing_source(tx.sql, account_id)?;
         // A flag never overwrites the owner's own row, or its address would outlive the flag.
-        match wanted
-            .get(account_id)
-            .filter(|_| !managed.contains(account_id))
-        {
+        let owned = is_owner_added(tx.sql, account_id)?;
+        match wanted.get(account_id).filter(|_| !owned) {
             Some(endpoint) => {
                 let new_secret = governance::endpoint_secret_ref(&endpoint.secret);
                 match old {
@@ -168,12 +165,10 @@ pub async fn reconcile_route_endpoints(
         .host(move |tx| {
             let now_ms = tx.now.timestamp_millis();
             let mut endpoints = wanted.clone();
-            let mut managed = BTreeSet::new();
             for row in managed_endpoint_rows(tx.sql).map_err(rejection)? {
                 if let Some(endpoint) = route_endpoint(wanted.get(&row.account_id), &row) {
-                    endpoints.insert(row.account_id.clone(), endpoint);
+                    endpoints.insert(row.account_id, endpoint);
                 }
-                managed.insert(row.account_id);
             }
             let internal = tx.internal();
             let previous_routes = std::mem::replace(&mut internal.route_endpoints, wanted.clone());
@@ -205,7 +200,7 @@ pub async fn reconcile_route_endpoints(
                 })
                 .map_err(sql_rejection)?;
             accounts.extend(routed);
-            sync_account_sources(tx, &wanted, &managed, &meta_changed, &accounts, now_ms)?;
+            sync_account_sources(tx, &wanted, &meta_changed, &accounts, now_ms)?;
             Ok(changed)
         })
         .await

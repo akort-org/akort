@@ -131,6 +131,21 @@ fn validate_source_base_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Refuses an address the host could never route to, for a provider whose endpoint takes no key.
+pub(super) fn ensure_usable_endpoint(
+    provider: &v1::ProviderDescriptor,
+    source: v1::AccountSource,
+) -> Result<v1::AccountSource, String> {
+    let hooks = akort_ui_session::providers::hooks(provider);
+    let keyless = hooks.endpoint && !hooks.endpoint_accepts_stored_key;
+    let is_custom = source.kind == Some(v1::AccountSourceKind::Custom as i32);
+    let address = source.base_url.as_deref().unwrap_or_default();
+    if keyless && is_custom && akort_proto::endpoint_uri::local_v1_uri(address, "models").is_err() {
+        return Err("Use an https address, or http on 127.0.0.1.".to_owned());
+    }
+    Ok(source)
+}
+
 fn resolve_secret_ref(
     draft: &AddSourceDraft,
     harness_key: &str,

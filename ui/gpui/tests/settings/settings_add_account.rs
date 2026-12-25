@@ -316,6 +316,13 @@ fn only_a_provider_with_an_endpoint_has_the_form_for_one_and_it_asks_for_no_key(
         assert!(!page.has(format!("add-custom-{field}")), "{field}");
     }
     page.write(NAME, "Own gateway");
+    for refused in ["http://localhost:11434", "http://192.168.1.20:8000"] {
+        page.write("add-custom-address", refused);
+        page.click("add-source-submit-custom");
+        page.settle();
+        assert!(page.has("add-way-failed:Use an https address, or http on 127.0.0.1."));
+        assert!(page.host.added.lock().is_empty(), "{refused} was sent");
+    }
     page.write("add-custom-address", "http://127.0.0.1:8080/v1");
     page.click("add-source-submit-custom");
     page.settle();

@@ -13,6 +13,7 @@ mod recovery;
 mod routing;
 mod schedule;
 mod search;
+mod source_rules;
 mod wave4_governance;
 mod wave4_plan;
 mod world;

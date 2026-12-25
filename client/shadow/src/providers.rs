@@ -228,7 +228,7 @@ pub(crate) fn admit_new_source(source: &v1::AccountSource, imports: bool) -> Res
     if (is_custom && !hooks.endpoint) || (imports && !hooks.auth_import) {
         return Err(issue(v1::IssueCode::InvalidArgument));
     }
-    Ok(())
+    crate::source_rules::admit_address(source, None)
 }
 
 pub(crate) fn admit_unnamed_login(provider_key: &str) -> Result<(), Rejection> {

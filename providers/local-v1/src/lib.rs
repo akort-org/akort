@@ -42,9 +42,10 @@ use zeroize::Zeroizing;
 use self::mcp_client::{McpBinding, Toolset, error_content};
 use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
 use akort_daemon_kernel::Io;
-pub(crate) use akort_daemon_kernel::net::{local_v1_uri, tls_client_config};
+pub(crate) use akort_daemon_kernel::net::tls_client_config;
 use akort_daemon_kernel::session::ProviderSignal;
 use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
+use akort_proto::endpoint_uri::local_v1_uri;
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::agent_mcp_endpoint;
 use akort_providers::descriptor::UNUSABLE_RETRY_AFTER_MS;
@@ -863,11 +864,8 @@ impl LocalOpenAiV1 {
                 (base, key.map_or(RouteAuth::Anonymous, RouteAuth::Config))
             }),
         };
-        let (base, auth) = found.ok_or_else(|| {
-            refused(format!(
-                "account {account_key} has no route endpoint: add one without a key, or start akortd with --route-endpoint"
-            ))
-        })?;
+        let (base, auth) = found
+            .ok_or_else(|| refused(provider::no_route(self.endpoints.as_deref(), account_key)))?;
         Ok(Route {
             completions: local_v1_uri(&base, "chat/completions").map_err(&refused)?,
             models: local_v1_uri(&base, "models").map_err(&refused)?,

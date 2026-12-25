@@ -4,8 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use rusqlite::Connection;
+
 use crate::daemon::AkortDaemon;
 use crate::providers::core::provider::EndpointSource;
+use crate::routing::accounts::endpoint::refused_address_text;
+use crate::routing::accounts::{AccountError, get, open_login_database};
 use crate::state::AccountEndpoint;
 
 /// The `--route-endpoint` flags first, then the endpoint stored for the account; an account with neither has no route.
@@ -28,6 +32,19 @@ impl EndpointSource for RouteEndpoints {
                 meta.endpoint.clone()
             })
         })
+    }
+
+    fn refusal(&self, account_key: &str) -> Option<&'static str> {
+        let row = open_login_database(self.daemon.database_path())
+            .map_err(AccountError::from)
+            .and_then(|sql: Connection| get(&sql, account_key));
+        match row {
+            Ok(row) => refused_address_text(&row?),
+            Err(error) => {
+                tracing::warn!(code = "local_endpoint_row_unreadable", account_id = account_key, %error, "the refusal cannot say why the account has no endpoint");
+                None
+            }
+        }
     }
 
     fn route_epoch(&self, account_key: &str) -> u64 {

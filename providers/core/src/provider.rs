@@ -104,6 +104,11 @@ pub struct RuntimeWiring {
 pub trait EndpointSource: Send + Sync {
     fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint>;
 
+    /// What to do about an account without an endpoint, when the source knows more than that it has none.
+    fn refusal(&self, _account_key: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Bumped on every route change of `account_key`, so a probe can tell A→B→A from no change; back it with `AccountMeta.probe_epoch` or a route counter.
     fn route_epoch(&self, _account_key: &str) -> u64 {
         0
