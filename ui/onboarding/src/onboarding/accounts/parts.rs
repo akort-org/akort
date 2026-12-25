@@ -17,7 +17,7 @@ use super::super::chrome::{
 use super::actions::{change_refused_name, copy_rows, sign_in_instead};
 use super::copy::failure_sentence;
 use super::model::{AccountRow, RowSource, RowState, SIGN_IN_ROW};
-use super::provider::Provider;
+use super::provider::ProviderView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ButtonLook {
@@ -95,8 +95,8 @@ fn button_frame(id: String, look: ButtonLook) -> Stateful<Div> {
     }
 }
 
-pub(super) fn provider_mark(provider: Provider, size: f32, bump: f32) -> Div {
-    let mark = provider.mark();
+pub(super) fn provider_mark(provider: &ProviderView, size: f32, bump: f32) -> Div {
+    let mark = &provider.mark;
     div()
         .flex()
         .flex_none()
@@ -108,7 +108,8 @@ pub(super) fn provider_mark(provider: Provider, size: f32, bump: f32) -> Div {
         .border_1()
         .border_color(mark.edge)
         .child(
-            components::mono(12.0 + bump, mark.text, mark.letters).font_weight(FontWeight::MEDIUM),
+            components::mono(12.0 + bump, mark.text, mark.letters.clone())
+                .font_weight(FontWeight::MEDIUM),
         )
 }
 
@@ -141,15 +142,21 @@ pub(super) fn row_lead(state: &RowState, source: RowSource) -> Div {
 
 /// The two lines of a row.
 pub(super) fn row_text(row: &AccountRow) -> (String, String) {
-    let provider = row.provider.label();
+    let provider = &row.provider.account_label;
     let title = match row.source {
         RowSource::SignIn if row.state != RowState::Added => format!("{provider}, {}", row.name),
-        _ => provider.to_owned(),
+        _ => provider.clone(),
     };
     let detail = match &row.state {
         RowState::Ready { .. } => "Signed in on this computer".to_owned(),
         RowState::Copying | RowState::Added => row.name.clone(),
-        RowState::Failed(failure) => failure_sentence(*failure).to_owned(),
+        RowState::Failed(failure) => {
+            let failure = failure_sentence(*failure);
+            let blocker = row.provider.login_blocker.iter();
+            blocker.fold(failure.to_owned(), |text, blocker| {
+                format!("{text} {blocker}")
+            })
+        }
         RowState::AlreadyConnected { label } => {
             let connected = match label {
                 Some(label) => format!("Already connected as {label}"),
@@ -188,7 +195,8 @@ pub(super) fn sign_in_actions(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let (provider, name) = (row.provider, row.name.clone());
+    let (provider, name) = (row.provider.key.clone(), row.name.clone());
+    let dismissed = provider.clone();
     let ended = !matches!(row.state, RowState::SigningIn { .. });
     let id = row
         .id
@@ -202,7 +210,7 @@ pub(super) fn sign_in_actions(
         bump,
     )
     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-        s.dismiss_named_sign_in(provider.key(), &id, cx);
+        s.dismiss_named_sign_in(&dismissed, &id, cx);
     }));
     if matches!(row.state, RowState::SignInFailed { at_name: true, .. }) {
         let row_id = row.id.clone();
@@ -217,21 +225,42 @@ pub(super) fn sign_in_actions(
         }));
         return actions().child(dismiss).child(change);
     }
-    let again = small_button(
+    let again = sign_in_button(
+        &row.provider,
         format!("accounts-sign-in-{}", row.id),
         "Start again".to_owned(),
         ButtonLook::Raised,
         bump,
-    )
-    .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
-        if event.click_count() < 2 {
-            s.start_named_sign_in(provider.key(), &name, cx);
-        }
-    }));
+        cx,
+        move |s, cx| s.start_named_sign_in(&provider, &name, cx),
+    );
     actions().when(ended, |el| el.child(dismiss)).when(
         !matches!(row.state, RowState::SigningIn { opening: true }),
         |el| el.child(again),
     )
+}
+
+/// Starts a sign-in, unless the host cannot open one for `provider` now.
+pub(super) fn sign_in_button(
+    provider: &ProviderView,
+    id: String,
+    label: String,
+    look: ButtonLook,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+    start: impl Fn(&mut DesktopSession, &mut Context<DesktopSession>) + 'static,
+) -> Stateful<Div> {
+    if !provider.can_sign_in() {
+        return small_button(id, label, ButtonLook::Off, bump);
+    }
+    // The second click of a double click must not start it again.
+    small_button(id, label, look, bump).on_click(cx.listener(
+        move |s, event: &ClickEvent, _, cx| {
+            if event.click_count() < 2 {
+                start(s, cx);
+            }
+        },
+    ))
 }
 
 fn actions() -> Div {
@@ -246,19 +275,15 @@ fn actions() -> Div {
 pub(super) fn failed_actions(row: &AccountRow, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let (retry_id, sign_in_id) = (row.id.clone(), row.id.clone());
     actions()
-        .child(
-            small_button(
-                format!("accounts-sign-in-{}", row.id),
-                "Sign in".to_owned(),
-                ButtonLook::Ghost,
-                bump,
-            )
-            .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
-                if event.click_count() < 2 {
-                    sign_in_instead(s, &sign_in_id, cx);
-                }
-            })),
-        )
+        .child(sign_in_button(
+            &row.provider,
+            format!("accounts-sign-in-{}", row.id),
+            "Sign in".to_owned(),
+            ButtonLook::Ghost,
+            bump,
+            cx,
+            move |s, cx| sign_in_instead(s, &sign_in_id, cx),
+        ))
         .child(
             small_button(
                 format!("accounts-retry-{}", row.id),

@@ -140,7 +140,7 @@ fn header(view: &StepView, locked: bool, bump: f32, cx: &mut Context<DesktopSess
                 .flex_1()
                 .min_w_0(),
         )
-        .children((!locked).then(|| {
+        .children((!locked && view.can_add()).then(|| {
             icon_button(
                 "accounts-add",
                 "plus",
@@ -167,12 +167,12 @@ fn provider_cell(row: &AccountRow, first: bool, bump: f32) -> Div {
     }
     let selector = format!("accounts-group-{}", row.id);
     cell.debug_selector(move || selector)
-        .child(provider_mark(row.provider, 24.0, bump))
+        .child(provider_mark(&row.provider, 24.0, bump))
         .child(
             components::text(
                 theme::size::NODE_TITLE + bump,
                 TEXT_INK,
-                row.provider.label(),
+                row.provider.account_label.clone(),
             )
             .font_weight(FontWeight::MEDIUM)
             .truncate(),
@@ -386,16 +386,12 @@ fn compact_row(
 
 pub(super) fn render_compact(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let locked = view.stage == Stage::Copying;
-    let group = |row: &AccountRow| {
-        let open = row.source == RowSource::SignIn && row.state != RowState::Added;
-        (row.provider, open)
-    };
     let rows = &view.rows;
     let rows: Vec<Div> = (0..rows.len())
         .map(|at| {
             let place = Place {
                 top: at == 0,
-                first: at == 0 || group(&rows[at - 1]) != group(&rows[at]),
+                first: at == 0 || rows[at - 1].group() != rows[at].group(),
                 last: at + 1 == rows.len(),
             };
             compact_row(&rows[at], place, locked, bump, cx)

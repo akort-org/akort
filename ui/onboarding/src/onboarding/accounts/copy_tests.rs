@@ -1,7 +1,10 @@
+use super::super::found::{AccountName, FoundLogin};
 use super::super::model::tests::{accounts as saved, added, batch, found_two, sign_in};
-use super::super::model::{AccountName, FoundLogin, SignIn, account_rows};
+use super::super::model::{SignIn, account_rows};
 use super::super::parts::row_text;
+use super::super::provider::tests::{demo_five, descriptor, listing};
 use super::*;
+use akort_client::{ProviderListing, v1};
 use akort_ui_session::session::{AccountCopyState, AccountsBatch, NamedSignInPhase};
 
 struct Case {
@@ -10,6 +13,17 @@ struct Case {
     sign_ins: Vec<SignIn>,
     saved: akort_client::StoreSnapshot,
     checking: bool,
+    issues: Vec<v1::LocalLoginIssue>,
+    end: SearchEnd,
+}
+
+fn uncopyable(provider: &str) -> v1::LocalLoginIssue {
+    v1::LocalLoginIssue {
+        provider_key: provider.to_owned(),
+        source_path: format!("/home/me/.{provider}"),
+        reason: "it is kept elsewhere".to_owned(),
+        uncopyable: true,
+    }
 }
 
 impl Case {
@@ -20,14 +34,22 @@ impl Case {
             sign_ins: Vec::new(),
             saved: saved(&[]),
             checking: false,
+            issues: Vec::new(),
+            end: SearchEnd::Searched,
         }
     }
 
-    fn view(&self) -> StepView {
-        self.view_with(&[])
+    /// With logins of these providers that cannot be copied.
+    fn view_with(&self, providers: &[&str]) -> StepView {
+        let issues: Vec<_> = providers.iter().map(|key| uncopyable(key)).collect();
+        self.view_of(&issues)
     }
 
-    fn view_with(&self, not_copyable: &[Provider]) -> StepView {
+    fn view(&self) -> StepView {
+        self.view_of(&self.issues)
+    }
+
+    fn view_of(&self, issues: &[v1::LocalLoginIssue]) -> StepView {
         let progress = Progress {
             checking: self.checking,
             copying: self.batch.running,
@@ -35,7 +57,13 @@ impl Case {
             total: self.batch.copies.len(),
         };
         let rows = account_rows(&self.found, &self.batch, &self.sign_ins, &self.saved);
-        StepView::new(rows, progress, not_copyable)
+        let sources = Sources {
+            snapshot: &self.saved,
+            found: &self.found,
+            issues,
+            end: &self.end,
+        };
+        StepView::new(rows, progress, sources)
     }
 }
 
@@ -51,17 +79,17 @@ fn failed(failure: AccountCopyFailure) -> AccountCopyState {
 fn checking_shows_nothing_to_press() {
     let mut case = Case::new(Vec::new());
     case.checking = true;
-    let view = case.view_with(&[Provider::OpenCode]);
+    let view = case.view_with(&["opencode"]);
     assert_eq!(view.stage, Stage::Checking);
     assert_eq!(view.title, "Looking for accounts on this computer");
     assert_eq!(view.button.kind, ButtonKind::Off);
-    assert_eq!(view.note, None);
+    assert!(view.notes.is_empty());
 }
 
 #[test]
 fn found_accounts_are_one_click_away() {
     let mut case = Case::new(found_two());
-    let view = case.view_with(&[Provider::OpenCode, Provider::Antigravity]);
+    let view = case.view_with(&["opencode", "antigravity"]);
     assert_eq!(view.stage, Stage::Found);
     assert_eq!(view.title, "Akort found 2 accounts on this computer");
     assert_eq!(
@@ -71,10 +99,10 @@ fn found_accounts_are_one_click_away() {
     assert_eq!(button(&view), ("Use 2 accounts", ButtonKind::Primary));
     assert_eq!(view.button.action, ButtonAction::CopyTicked);
     assert_eq!(
-        view.note.as_deref(),
-        Some(
-            "OpenCode and Antigravity are signed in here too. Akort cannot copy those logins yet."
-        )
+        view.notes,
+        [
+            "OpenCode and Antigravity are signed in here too. Akort cannot copy those logins yet: it is kept elsewhere."
+        ]
     );
     assert_eq!(view.footer, "Change this any time in Settings, Accounts.");
     let (title, detail) = row_text(&view.rows[0]);
@@ -98,18 +126,18 @@ fn found_accounts_are_one_click_away() {
     );
 
     case.found.truncate(1);
-    let view = case.view_with(&[Provider::OpenCode]);
+    let view = case.view_with(&["opencode"]);
     assert_eq!(view.title, "Akort found 1 account on this computer");
     assert_eq!(
-        view.note.as_deref(),
-        Some("OpenCode is signed in here too. Akort cannot copy that login yet.")
+        view.notes,
+        ["OpenCode is signed in here too. Akort cannot copy that login yet: it is kept elsewhere."]
     );
 }
 
 #[test]
 fn a_bad_name_stops_the_button_until_it_is_changed_or_unticked() {
     let mut case = Case::new(found_two());
-    case.found[1].name = AccountName::new(Provider::Codex, "a/b");
+    case.found[1].name = AccountName::new("codex", "a/b");
     let view = case.view();
     assert_eq!(button(&view), ("Use 2 accounts", ButtonKind::Off));
     assert_eq!(view.footer, "Change the marked name first.");
@@ -218,14 +246,14 @@ fn accounts_of_an_earlier_visit_are_ready() {
 #[test]
 fn nothing_found_offers_the_sign_in() {
     let mut case = Case::new(Vec::new());
-    let view = case.view_with(&[Provider::OpenCode]);
+    let view = case.view_with(&["opencode"]);
     assert_eq!(view.stage, Stage::Empty);
     assert!(view.is_sign_in_only());
     assert_eq!(view.title, "Connect your first account");
     assert_eq!(button(&view), ("Continue without one", ButtonKind::Quiet));
     assert_eq!(
-        view.note.as_deref(),
-        Some("OpenCode is signed in here. Akort cannot copy that login yet.")
+        view.notes,
+        ["OpenCode is signed in here. Akort cannot copy that login yet: it is kept elsewhere."]
     );
     assert_eq!(
         view.footer,
@@ -257,14 +285,15 @@ fn an_open_sign_in_never_holds_the_button() {
         "Client work",
         NamedSignInPhase::Open,
     )];
-    let view = case.view_with(&[Provider::OpenCode]);
+    let view = case.view_with(&["opencode"]);
     assert_eq!(button(&view), ("Use 2 accounts", ButtonKind::Primary));
     assert_eq!(view.title, "Akort found 2 accounts on this computer");
     assert_eq!(
-        view.note.as_deref(),
-        Some(
-            "You do not have to wait. Client work appears in Settings, Accounts once it is signed in."
-        )
+        view.notes,
+        [
+            "You do not have to wait. Client work appears in Settings, Accounts once it is signed in.",
+            "OpenCode is signed in here too. Akort cannot copy that login yet: it is kept elsewhere.",
+        ]
     );
     let (title, detail) = row_text(&view.rows[2]);
     assert_eq!(title, "Codex, Client work");
@@ -309,11 +338,11 @@ fn no_text_uses_a_word_from_the_inside() {
     one_failed.batch = batch(&[("found-codex", failed(AccountCopyFailure::NoLogin))]);
     cases.push(one_failed);
     for case in &cases {
-        let view = case.view_with(&[Provider::OpenCode]);
+        let view = case.view_with(&["opencode"]);
         let rows = view.rows.iter().map(row_text);
         said.extend(rows.flat_map(|(title, detail)| [title, detail]));
         said.extend([view.summary(), view.title, view.subtitle, view.footer]);
-        said.extend(view.note);
+        said.extend(view.notes);
         said.push(view.button.label);
     }
     let words = said.join(" ").to_lowercase();
@@ -325,5 +354,160 @@ fn no_text_uses_a_word_from_the_inside() {
         !said
             .iter()
             .any(|text| text.contains("~/") || text.contains("/v1"))
+    );
+}
+
+#[test]
+fn every_problem_of_the_search_has_its_own_line() {
+    let mut case = Case::new(found_two());
+    let issue = |provider: &str, path: &str, reason: &str| v1::LocalLoginIssue {
+        provider_key: provider.to_owned(),
+        source_path: path.to_owned(),
+        reason: reason.to_owned(),
+        uncopyable: false,
+    };
+    case.issues = vec![
+        issue(
+            "codex",
+            "/home/me/.codex",
+            "auth.json belongs to another user",
+        ),
+        issue("", "", "8 more problems are not listed."),
+        issue("claude", "", "odd"),
+    ];
+    let mut other = uncopyable("antigravity");
+    other.reason = "no safe place for it".to_owned();
+    case.issues.extend([uncopyable("opencode"), other]);
+    case.saved.provider_listing = ProviderListing::Ready {
+        providers: demo_five().into(),
+        dropped: 1,
+    };
+    assert_eq!(
+        case.view().notes,
+        [
+            "OpenCode is signed in here too. Akort cannot copy that login yet: it is kept elsewhere.",
+            "Antigravity is signed in here too. Akort cannot copy that login yet: no safe place for it.",
+            "Akort could not check Codex in ~/.codex completely: auth.json belongs to another user.",
+            "Akort could not check this computer completely: 8 more problems are not listed.",
+            "Akort could not check Claude completely: odd.",
+            "Akort could not read 1 provider this host lists.",
+        ]
+    );
+}
+
+#[test]
+fn a_found_login_without_a_way_to_copy_it_is_named() {
+    let mut case = Case::new(found_two());
+    let mut five = demo_five();
+    five[1].hooks = None;
+    case.saved = listing(five);
+    let view = case.view();
+    assert_eq!(view.rows.len(), 1);
+    assert_eq!(
+        view.notes,
+        [
+            "Codex is signed in here too. Akort cannot copy that login yet: this host does not offer to copy it."
+        ]
+    );
+}
+
+#[test]
+fn a_host_without_a_provider_list_says_so_and_keeps_its_accounts() {
+    for (state, text) in [
+        (
+            ProviderListing::HostTooOld,
+            "This host runs an older Akort that does not list its providers. Update it to add accounts.",
+        ),
+        (
+            ProviderListing::Denied,
+            "This device cannot manage accounts on this host.",
+        ),
+    ] {
+        let mut case = Case::new(Vec::new());
+        case.saved.provider_listing = state.clone();
+        let view = case.view();
+        assert_eq!(view.stage, Stage::Blocked);
+        assert_eq!(view.notice.as_deref(), Some(text));
+        assert!(!view.can_add());
+        assert_eq!(view.button.kind, ButtonKind::Quiet);
+
+        case.saved = saved(&[("claude-work", "Work", "claude-acct:7", true)]);
+        case.saved.provider_listing = state;
+        case.checking = true;
+        assert_eq!(
+            (case.view().stage, case.view().notice),
+            (Stage::Checking, None)
+        );
+        case.checking = false;
+        let view = case.view();
+        assert_eq!(view.notice.as_deref(), Some(text));
+        assert_eq!(view.summary(), "1 account ready: claude");
+        assert_eq!(button(&view), ("Continue", ButtonKind::Primary));
+    }
+}
+
+#[test]
+fn a_search_that_did_not_happen_is_not_nothing_found() {
+    let mut case = Case::new(Vec::new());
+    case.end = SearchEnd::Failed("transport: host down".to_owned());
+    let failed = "The search for accounts failed: transport: host down.";
+    let view = case.view();
+    assert_eq!(view.stage, Stage::NotSearched);
+    assert_eq!(view.notice.as_deref(), Some(failed));
+    assert!(view.can_add());
+
+    case.saved.provider_listing = ProviderListing::Unloaded;
+    assert_eq!(
+        case.view().notice.as_deref(),
+        Some(failed),
+        "not for ever checking"
+    );
+    case.end = SearchEnd::Searched;
+    assert_eq!(case.view().stage, Stage::Checking);
+    case.end = SearchEnd::NotSearched;
+    assert_eq!(case.view().stage, Stage::Checking);
+
+    case.saved = saved(&[]);
+    let view = case.view();
+    assert_eq!(view.stage, Stage::NotSearched);
+    assert!(
+        view.notice
+            .is_some_and(|text| text.contains("did not search"))
+    );
+    case.found = found_two();
+    let view = case.view();
+    assert_eq!(view.stage, Stage::Found);
+    assert!(view.notice.is_some(), "the rows of before stay beside it");
+}
+
+#[test]
+fn a_provider_nobody_has_heard_of_reads_like_the_others() {
+    let mut case = Case::new(Vec::new());
+    let mut five = demo_five();
+    five.insert(1, descriptor("sixth", "Sixth Sense"));
+    case.saved = listing(five);
+    let view = case.view();
+    let keys: Vec<&str> = view.sign_ins.iter().map(|p| &*p.key).collect();
+    assert_eq!(keys, ["claude", "sixth", "codex", "antigravity"]);
+    assert_eq!(
+        command_text(&view.commands),
+        "the claude, sixth, codex or antigravity command"
+    );
+    assert_eq!(command_text(&[]), "the provider's own command");
+    assert_eq!(command_text(&view.commands[..1]), "the claude command");
+}
+
+#[test]
+fn a_blocked_sign_in_is_named_at_the_failed_copy_it_could_replace() {
+    let mut case = Case::new(found_two());
+    let mut five = demo_five();
+    five[1].login_blocker = "Install a browser first.".to_owned();
+    case.saved = listing(five);
+    assert_eq!(case.view().ticked(), 2, "a found login can still be copied");
+    case.batch = batch(&[("found-codex", failed(AccountCopyFailure::NoLogin))]);
+    let detail = row_text(&case.view().rows[1]).1;
+    assert_eq!(
+        detail,
+        "No login was found when Akort tried to copy it. Install a browser first."
     );
 }

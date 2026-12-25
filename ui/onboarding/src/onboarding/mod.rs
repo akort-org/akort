@@ -19,7 +19,7 @@ use akort_ui_session::session::{DesktopSession, ManagementView, OnboardingStep};
 #[doc(hidden)]
 pub use accounts::dismiss_inside_step;
 #[cfg(any(test, debug_assertions))]
-pub use accounts::search_accounts_in_for_tests;
+pub use accounts::found_row_id_at;
 pub use akort_ui_session::projects_cache::{
     RESERVED_WORKSPACE_KIND, apply_create_project_receipt, build_create_project_command,
     cached_projects_for_env, cached_projects_snapshot, last_created_project_id,

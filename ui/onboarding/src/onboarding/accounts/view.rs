@@ -16,9 +16,30 @@ use super::actions::{copy_ticked, open_next_step};
 use super::add_form::render_add_form;
 use super::compact::render_compact;
 use super::copy::{ButtonAction, ButtonKind, Stage, StepView};
-use super::empty::{render_choices, render_terminal_card};
+use super::empty::{render_choices, render_notice, render_terminal_card};
 use super::list::{render_accounts, render_placeholders};
 use super::state::step;
+
+/// Room for the notes under the compact list, which has the rest of the page.
+const NOTES_MAX_H: f32 = 96.0;
+
+fn render_notes(notes: &[String], own_scroll: bool, bump: f32) -> Option<AnyElement> {
+    if notes.is_empty() {
+        return None;
+    }
+    let lines = div()
+        .id("accounts-notes")
+        .debug_selector(|| "accounts-notes".to_owned())
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(8.0))
+        .children(notes.iter().map(|note| note_line(note, bump)));
+    let lines = lines.when(own_scroll, |el| {
+        el.max_h(px(NOTES_MAX_H)).overflow_y_scroll()
+    });
+    Some(lines.into_any_element())
+}
 
 fn note_line(note: &str, bump: f32) -> Div {
     let selector = format!("accounts-note:{note}");
@@ -99,14 +120,32 @@ fn focus_requests() -> impl IntoElement {
     .size_0()
 }
 
+fn column() -> Div {
+    div().flex().flex_col().gap(px(20.0))
+}
+
+/// The open sign-ins and what else can be done meanwhile.
+fn render_signing_in(
+    view: &StepView,
+    accounts: Div,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let below = match &view.notice {
+        Some(text) => render_notice(text, bump, cx),
+        None => render_terminal_card(&view.commands, bump, cx),
+    };
+    column().child(accounts).child(below)
+}
+
 pub(in crate::onboarding) fn render_step_accounts(
     session: &DesktopSession,
     view: &StepView,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> StepContent {
-    if view.is_adding() {
-        let mut content = render_add_form(session, view, bump, cx);
+    if let Some(provider) = &view.adding {
+        let mut content = render_add_form(session, view, bump, provider, cx);
         content.head = content.head.child(focus_requests());
         return content;
     }
@@ -114,24 +153,26 @@ pub(in crate::onboarding) fn render_step_accounts(
         true => render_compact(view, bump, cx),
         false => render_accounts(view, bump, cx),
     };
-    let body = div().flex().flex_col().gap(px(20.0));
+    let body = column();
+    let notice = view.notice.as_deref();
     let body = match view.stage {
         Stage::Checking => body.child(render_placeholders()),
         Stage::Empty => body
-            .child(render_choices(bump, cx))
-            .child(render_terminal_card(bump, cx)),
-        Stage::SigningIn => body
-            .child(accounts(cx))
-            .child(render_terminal_card(bump, cx).flex_none()),
-        Stage::Copying | Stage::Failed | Stage::Found | Stage::Returning => {
-            body.child(accounts(cx))
-        }
+            .child(render_choices(&view.sign_ins, bump, cx))
+            .child(render_terminal_card(&view.commands, bump, cx)),
+        Stage::SigningIn => render_signing_in(view, accounts(cx), bump, cx),
+        Stage::NotSearched => body
+            .children(notice.map(|text| render_notice(text, bump, cx)))
+            .child(render_choices(&view.sign_ins, bump, cx)),
+        Stage::Copying | Stage::Failed | Stage::Found | Stage::Returning | Stage::Blocked => body
+            .when(!view.rows.is_empty(), |el| el.child(accounts(cx)))
+            .children(notice.map(|text| render_notice(text, bump, cx))),
     };
     let own_scroll = view.compact && view.stage != Stage::Checking;
     StepContent {
         head: step_head(&view.title, &view.subtitle, bump).child(focus_requests()),
         body: body
-            .children(view.note.as_deref().map(|note| note_line(note, bump)))
+            .children(render_notes(&view.notes, own_scroll, bump))
             // The long list ends as far above the footer as the design draws it.
             .when(own_scroll, |el| el.pb(px(20.0))),
         foot: render_foot(view, bump, cx),

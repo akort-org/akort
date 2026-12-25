@@ -16,7 +16,7 @@ use super::super::chrome::{
     TEXT_BODY, TEXT_INK, TEXT_MUTED, TEXT_TERTIARY,
 };
 use super::actions::{open_add_form, toggle};
-use super::copy::{Stage, StepView};
+use super::copy::{Stage, StepView, either};
 use super::model::{AccountRow, RowSource, RowState};
 use super::parts::{
     added_pill, failed_actions, provider_mark, row_lead, row_text, sign_in_actions,
@@ -129,7 +129,7 @@ fn account_row(row: &AccountRow, locked: bool, bump: f32, cx: &mut Context<Deskt
         .h_full()
         .gap(px(12.0))
         .child(row_lead(&row.state, row.source))
-        .child(provider_mark(row.provider, 32.0, bump))
+        .child(provider_mark(&row.provider, 32.0, bump))
         .child(row_copy(row, bump))
         .when(tickable, |el| {
             el.debug_selector(move || selector)
@@ -170,7 +170,8 @@ fn account_row(row: &AccountRow, locked: bool, bump: f32, cx: &mut Context<Deskt
         }))
 }
 
-fn add_another(bump: f32, cx: &mut Context<DesktopSession>) -> Stateful<Div> {
+fn add_another(view: &StepView, bump: f32, cx: &mut Context<DesktopSession>) -> Stateful<Div> {
+    let labels: Vec<String> = view.sign_ins.iter().map(|p| p.label.clone()).collect();
     div()
         .id("accounts-add")
         .debug_selector(|| "accounts-add".to_owned())
@@ -196,7 +197,7 @@ fn add_another(bump: f32, cx: &mut Context<DesktopSession>) -> Stateful<Div> {
         )
         .child(text_pair(
             "Add another account".to_owned(),
-            "A second Claude or Codex, for example one for work.".to_owned(),
+            format!("A second {}, for example one for work.", either(&labels)),
             TEXT_MUTED,
             bump,
         ))
@@ -228,8 +229,8 @@ pub(super) fn render_accounts(view: &StepView, bump: f32, cx: &mut Context<Deskt
         .iter()
         .map(|row| account_row(row, locked, bump, cx).into_any_element())
         .collect();
-    if !locked {
-        rows.push(add_another(bump, cx).into_any_element());
+    if !locked && view.can_add() {
+        rows.push(add_another(view, bump, cx).into_any_element());
     }
     list_card(rows).debug_selector(|| "accounts-list-roomy".to_owned())
 }

@@ -1,90 +1,267 @@
 use gpui::TestAppContext;
+use parking_lot::Mutex;
 
+use super::super::copy::Stage;
+use super::super::found::path_row_id;
+use super::super::model::RowState;
+use super::super::provider::tests::{demo_five, descriptor};
+use super::super::test_host::{Answer, Host, Page};
 use super::*;
-use akort_ui_session::test_support::{TestDir, test_session};
 
-fn write_login(dir: &TestDir) {
-    std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
-    std::fs::write(
-        dir.path().join(".claude/.credentials.json"),
-        r#"{"claudeAiOauth":{"refreshToken":"r"}}"#,
-    )
-    .unwrap();
+fn login(provider: &str, folder: &str, key: &str) -> v1::DetectedLogin {
+    v1::DetectedLogin {
+        provider_key: provider.to_owned(),
+        source_path: folder.to_owned(),
+        keys: vec![v1::DetectedLoginKey {
+            key: key.to_owned(),
+            strength: Some(v1::LoginKeyStrength::Account as i32),
+        }],
+    }
+}
+
+fn scan(logins: &[(&str, &str, &str)]) -> Answer {
+    let logins = logins
+        .iter()
+        .map(|(provider, folder, key)| login(provider, folder, key));
+    Answer::Scan(v1::LocalLoginScan {
+        logins: logins.collect(),
+        issues: Vec::new(),
+    })
+}
+
+fn ids(view: &StepView) -> Vec<&str> {
+    view.rows.iter().map(|row| row.id.as_str()).collect()
 }
 
 #[gpui::test]
-fn the_search_runs_in_the_background_and_a_stale_result_is_refused(cx: &mut TestAppContext) {
-    let dir = TestDir::new();
-    let session = test_session(cx, true);
-    cx.update(|cx| search_accounts_in_for_tests(dir.path(), cx));
-    let look = |cx: &mut TestAppContext| {
-        session.update(cx, |s, cx| {
-            let view = step_view(s, cx);
-            (view.stage, view.rows.len())
-        })
-    };
-    use super::super::copy::Stage::{Checking, Empty, Found};
-    assert_eq!(look(cx), (Checking, 0), "nothing was read on this thread");
-    assert_eq!(look(cx), (Checking, 0));
-    cx.run_until_parked();
-    assert_eq!(look(cx), (Empty, 0));
+fn opening_the_step_searches_once_and_check_again_searches_anew(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.answers([scan(&[]), scan(&[]), scan(&[("claude", "/a", "k1")])]);
+    assert_eq!(*page.host.searches.lock(), 0);
+    assert_eq!(page.view(cx).stage, Stage::Checking);
+    assert_eq!(page.searched(cx).stage, Stage::Empty);
+    page.searched(cx);
+    assert_eq!(
+        *page.host.searches.lock(),
+        1,
+        "nothing is searched by itself"
+    );
 
-    write_login(&dir);
-    assert_eq!(look(cx), (Empty, 0), "nothing is read again by itself");
-    session.update(cx, |_, cx| check_again(cx));
-    assert_eq!(look(cx), (Checking, 0));
-    session.update(cx, |_, cx| check_again(cx));
-    cx.run_until_parked();
-    assert_eq!(look(cx).0, Checking, "the older search does not count");
-    cx.run_until_parked();
-    assert_eq!(look(cx), (Found, 1));
+    page.update(cx, |_, cx| check_again(cx));
+    assert_eq!(page.view(cx).stage, Stage::Checking);
+    page.update(cx, |_, cx| check_again(cx));
+    page.settle(cx);
+    assert_eq!(
+        page.view(cx).stage,
+        Stage::Checking,
+        "an older answer does not count"
+    );
+    let view = page.searched(cx);
+    assert_eq!(
+        (view.stage, ids(&view)),
+        (Stage::Found, vec!["found-claude"])
+    );
+    assert_eq!(*page.host.searches.lock(), 3);
+}
+
+#[gpui::test]
+fn the_demo_host_has_three_logins_found_and_ticked(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    let view = page.searched(cx);
+    assert_eq!(
+        ids(&view),
+        ["found-claude", "found-codex", "found-antigravity"]
+    );
+    assert_eq!((view.ticked(), view.selected()), (3, (3, 3)));
+    let labels: Vec<&str> = view.sign_ins.iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(labels, ["Claude", "Codex", "Antigravity"]);
+    assert_eq!((view.notes, view.notice), (Vec::new(), None));
 }
 
 #[gpui::test]
 fn another_session_starts_over(cx: &mut TestAppContext) {
-    let dir = TestDir::new();
-    write_login(&dir);
-    let (first, second) = (test_session(cx, true), test_session(cx, true));
-    cx.update(|cx| search_accounts_in_for_tests(dir.path(), cx));
-    first.update(cx, |s, cx| {
-        step_view(s, cx);
-    });
-    cx.run_until_parked();
-    first.update(cx, |s, cx| {
-        assert_eq!(step_view(s, cx).ticked(), 1);
+    let (first, second) = (
+        Page::open(cx, Host::default()),
+        Page::open(cx, Host::default()),
+    );
+    assert_eq!(first.searched(cx).ticked(), 3);
+    first.update(cx, |_, cx| {
         found_mut("found-claude", cx).unwrap().ticked = false;
-        assert_eq!(step_view(s, cx).ticked(), 0);
     });
-    second.update(cx, |s, cx| {
-        step_view(s, cx);
-    });
-    cx.run_until_parked();
-    second.update(cx, |s, cx| assert_eq!(step_view(s, cx).ticked(), 1));
+    assert_eq!(first.view(cx).ticked(), 2);
+    assert_eq!(second.searched(cx).ticked(), 3);
 }
 
 #[gpui::test]
-fn the_demo_reads_nothing_from_this_computer(cx: &mut TestAppContext) {
-    let dir = TestDir::new();
-    let session = test_session(cx, false);
-    cx.update(|cx| search_accounts_in_for_tests(dir.path(), cx));
-    session.update(cx, |s, cx| assert_eq!(step_view(s, cx).ticked(), 2));
+fn a_second_profile_appears_and_ticks_and_names_stay(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    let one = [("claude", "/a", "k1"), ("codex", "/x", "k2")];
+    page.answers([scan(&one)]);
+    page.searched(cx);
+    page.update(cx, |s, cx| {
+        rename(s, "found-claude", "Work".to_owned(), cx);
+        found_mut("found-codex", cx).unwrap().ticked = false;
+    });
+
+    page.answers([scan(&[("claude", "/b", "k3"), one[0], one[1]])]);
+    let view = page.check_again(cx);
+    let second = path_row_id("claude", "/b", 0);
+    assert_eq!(ids(&view), ["found-claude", &second, "found-codex"]);
+    let names: Vec<&str> = view.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["Work", "Personal", "Personal"]);
+    let ticks: Vec<bool> = view.rows.iter().map(|row| row.is_ticked()).collect();
+    assert_eq!(ticks, [true, true, false]);
 }
 
 #[gpui::test]
-fn a_test_never_searches_the_home_of_whoever_runs_it(cx: &mut TestAppContext) {
-    let never = || panic!("the real home was asked for");
-    let executor = cx.background_executor.clone();
-    assert_eq!(home_to_search(None, &executor, never), None);
-    let told = PathBuf::from("told");
-    assert_eq!(
-        home_to_search(Some(told.clone()), &executor, never),
-        Some(told)
+fn an_open_rename_survives_check_again(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    let folders = ["/a", "/b", "/c", "/d", "/e", "/f"];
+    let six = folders.map(|folder| ("claude", folder, folder));
+    page.answers([scan(&six), scan(&six)]);
+    assert!(page.searched(cx).compact);
+    page.update(cx, |s, cx| {
+        super::super::rename::start(s, "found-claude", cx);
+        let input = super::super::rename::draft_input(0.0, cx);
+        input.update(cx, |input, cx| input.sync_external("Half typed", cx));
+        let row = found_mut("found-claude", cx).unwrap();
+        row.draft = Some(AccountName::new("claude", "Half typed"));
+    });
+    let view = page.check_again(cx);
+    assert!(view.rows[0].renaming);
+    page.update(cx, super::super::rename::save);
+    assert_eq!(page.view(cx).rows[0].name, "Half typed");
+}
+
+#[gpui::test]
+fn a_host_that_lists_no_providers_offers_nothing(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.answers([Answer::HostTooOld]);
+    let view = page.searched(cx);
+    assert_eq!((view.stage, view.can_add()), (Stage::Blocked, false));
+    assert!(
+        view.notice
+            .unwrap()
+            .starts_with("This host runs an older Akort")
     );
 
-    let session = test_session(cx, true);
-    session.update(cx, |s, cx| {
-        step_view(s, cx);
+    page.update(cx, |_, cx| step(cx).page = StepPage::AddAccount);
+    assert!(
+        !page.view(cx).is_adding(),
+        "Add account is not there either"
+    );
+
+    page.answers([Answer::Denied]);
+    let view = page.check_again(cx);
+    assert_eq!(view.stage, Stage::Blocked);
+    let text = "This device cannot manage accounts on this host.";
+    assert_eq!(view.notice.as_deref(), Some(text));
+}
+
+#[gpui::test]
+fn a_failed_search_says_so_and_keeps_the_rows(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.answers([Answer::Down, Answer::NoScan]);
+    let view = page.searched(cx);
+    assert_eq!(view.stage, Stage::NotSearched);
+    assert!(view.notice.unwrap().contains("host down"));
+    let view = page.check_again(cx);
+    assert_eq!(view.stage, Stage::NotSearched);
+    assert!(view.notice.unwrap().contains("did not search"));
+
+    assert_eq!(page.check_again(cx).ticked(), 3);
+    page.update(cx, |_, cx| {
+        found_mut("found-codex", cx).unwrap().ticked = false;
     });
-    cx.run_until_parked();
-    session.update(cx, |s, cx| assert!(step_view(s, cx).is_sign_in_only()));
+    page.answers([Answer::Down]);
+    let view = page.check_again(cx);
+    assert_eq!((view.stage, view.ticked()), (Stage::Found, 2));
+    assert!(view.notice.is_some());
+}
+
+#[gpui::test]
+fn issues_and_uncopyable_logins_are_told_with_their_reason(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    let issue = |provider: &str, reason: &str, uncopyable| v1::LocalLoginIssue {
+        provider_key: provider.to_owned(),
+        source_path: format!("/home/me/.{provider}"),
+        reason: reason.to_owned(),
+        uncopyable,
+    };
+    page.answers([Answer::Scan(v1::LocalLoginScan {
+        logins: vec![login("claude", "/a", "k1")],
+        issues: vec![
+            issue("codex", "auth.json is too large", false),
+            issue("opencode", "it cannot be copied", true),
+        ],
+    })]);
+    assert_eq!(
+        page.searched(cx).notes,
+        [
+            "OpenCode is signed in here too. Akort cannot copy that login yet: it cannot be copied.",
+            "Akort could not check Codex in ~/.codex completely: auth.json is too large.",
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_blocked_provider_and_a_made_up_one_work_like_any_other(cx: &mut TestAppContext) {
+    let mut providers = demo_five();
+    providers[0].login_blocker = "No browser on this machine.".to_owned();
+    providers.push(descriptor("sixth", "Sixth Sense"));
+    let host = Host {
+        providers: Mutex::new(Some(providers)),
+        ..Host::default()
+    };
+    let page = Page::open(cx, host);
+    page.answers([scan(&[("sixth", "/s", "k6"), ("claude", "/a", "k1")])]);
+    let view = page.searched(cx);
+    assert_eq!(ids(&view), ["found-claude", "found-sixth"]);
+    assert_eq!(view.ticked(), 2, "a blocker stops only the sign-in");
+    assert_eq!(view.rows[1].provider.label, "Sixth Sense");
+    let open: Vec<bool> = view.sign_ins.iter().map(|p| p.can_sign_in()).collect();
+    assert_eq!(open, [false, true, true, true]);
+
+    page.update(cx, |_, cx| step(cx).page = StepPage::AddAccount);
+    let adding = page.view(cx).adding.expect("a provider is chosen");
+    assert_eq!(&*adding.key, "codex", "the first that can be signed in to");
+}
+
+#[gpui::test]
+fn a_login_akort_already_has_is_connected_and_not_ticked(cx: &mut TestAppContext) {
+    let page = Page::open(cx, Host::default());
+    page.update(cx, |s, cx| {
+        s.add_account_source(
+            v1::AccountSource {
+                r#ref: Some(v1::Ref {
+                    kind: "account_sources".to_owned(),
+                    id: "claude-work".to_owned(),
+                    ..Default::default()
+                }),
+                kind: Some(v1::AccountSourceKind::Local as i32),
+                harness_key: "claude".to_owned(),
+                label: "Work".to_owned(),
+                enabled: true,
+                upstream_identity: "k-weak".to_owned(),
+                refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+                generation: 1,
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    page.settle(cx);
+    let mut known = login("claude", "/a", "k-strong");
+    known
+        .keys
+        .push(login("claude", "/a", "k-weak").keys.remove(0));
+    page.answers([Answer::Scan(v1::LocalLoginScan {
+        logins: vec![known, login("codex", "/x", "k2")],
+        issues: Vec::new(),
+    })]);
+    let view = page.searched(cx);
+    assert_eq!(ids(&view), ["found-claude", "found-codex"]);
+    let label = Some("Work".to_owned());
+    assert_eq!(view.rows[0].state, RowState::AlreadyConnected { label });
+    assert_eq!(view.ticked(), 1);
 }
