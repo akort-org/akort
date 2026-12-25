@@ -21,17 +21,55 @@ pub(crate) fn launch_named_login(
     let hooks = hooks.ok_or_else(|| issue(v1::IssueCode::Unsupported))?;
     ensure_id_free(w, &account.account_id)?;
     account_login::replace(w, &ctx.device_id, &account.account_id);
-    if account_login::is_pending(w, &account.account_id) {
-        return Err(alias_conflict(account.account_id));
-    }
+    ensure_not_signing_in(w, &account.account_id)?;
     if hooks.login_paste_code {
-        account_login::open(w, ctx, provider, account);
+        let id = account.account_id.clone();
+        account_login::open(w, ctx, provider, &id, Some(account));
         return Ok(());
     }
     let source = add_named_account(w, provider, account)?;
     let key = receipt_key(&ctx.device_id, &ctx.request_id);
     w.acked_receipts.push((key, source.revision, Some(source)));
     Ok(())
+}
+
+/// A sign-in without a new account: one with neither a name nor a source, or a new one to `source_id`.
+pub(crate) fn launch_unnamed_login(
+    w: &mut World,
+    ctx: &Ctx,
+    provider: &str,
+    source_id: &str,
+) -> Result<(), Rejection> {
+    let hooks = providers::hooks(provider).filter(|hooks| hooks.browser_login);
+    let hooks = hooks.ok_or_else(|| issue(v1::IssueCode::Unsupported))?;
+    if hooks.login_paste_code {
+        account_login::open(w, ctx, provider, source_id, None);
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_not_signing_in(w: &World, id: &str) -> Result<(), Rejection> {
+    match account_login::is_pending(w, id) {
+        true => Err(alias_conflict(id.to_owned())),
+        false => Ok(()),
+    }
+}
+
+/// The daemon's checks of a new source: its id is free, no enabled account has its login, and its name is not signing in.
+pub(super) fn admit_added_source(
+    w: &World,
+    source: &v1::AccountSource,
+    id: &str,
+) -> Result<(), Rejection> {
+    if w.governance.sources.contains_key(id) {
+        return Err(issue(v1::IssueCode::RevisionConflict));
+    }
+    if source.enabled
+        && let Some(active) = w.governance.active_alias(source, id)
+    {
+        return Err(alias_conflict(active));
+    }
+    ensure_not_signing_in(w, id)
 }
 
 fn ensure_id_free(w: &World, id: &str) -> Result<(), Rejection> {

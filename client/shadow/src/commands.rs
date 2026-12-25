@@ -3270,7 +3270,12 @@ impl Shared {
                 if let Some(name) = req.account_name.as_deref() {
                     super::wave4_governance::launch_named_login(w, ctx, provider, name)?;
                 } else {
-                    super::providers::admit_unnamed_login(provider)?;
+                    super::wave4_governance::launch_unnamed_login(
+                        w,
+                        ctx,
+                        provider,
+                        &req.source_id,
+                    )?;
                 }
                 let session_id = w.next_id("local-login");
                 Ok(Committed::accepted(w.r(

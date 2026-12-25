@@ -231,13 +231,6 @@ pub(crate) fn admit_new_source(source: &v1::AccountSource, imports: bool) -> Res
     crate::source_rules::admit_address(source, None)
 }
 
-pub(crate) fn admit_unnamed_login(provider_key: &str) -> Result<(), Rejection> {
-    if hooks(provider_key).is_some_and(|hooks| hooks.browser_login) {
-        return Ok(());
-    }
-    Err(issue(v1::IssueCode::Unsupported))
-}
-
 /// The logins the demo host's computer holds; no file is read.
 pub(crate) fn login_scan() -> v1::LocalLoginScan {
     let below_home = |folder: &[&str]| {

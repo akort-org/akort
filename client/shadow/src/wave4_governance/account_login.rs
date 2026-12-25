@@ -34,7 +34,10 @@ enum State {
 struct SignIn {
     device_id: String,
     provider: String,
-    account: NamedAccount,
+    /// The account it signs in to; empty when it has neither a name nor a source.
+    account_id: String,
+    /// The account it adds. Without one only `Ended` tells how far it is, and its receipt stays accepted, as on the daemon.
+    adds: Option<NamedAccount>,
     state: State,
 }
 
@@ -45,11 +48,18 @@ pub(crate) struct SignIns {
     held: Option<oneshot::Receiver<()>>,
 }
 
-pub(super) fn open(w: &mut World, ctx: &Ctx, provider: &str, account: NamedAccount) {
+pub(super) fn open(
+    w: &mut World,
+    ctx: &Ctx,
+    provider: &str,
+    account_id: &str,
+    adds: Option<NamedAccount>,
+) {
     let sign_in = SignIn {
         device_id: ctx.device_id.clone(),
         provider: provider.to_owned(),
-        account,
+        account_id: account_id.to_owned(),
+        adds,
         state: State::AwaitingCode,
     };
     let key = receipt_key(&ctx.device_id, &ctx.request_id);
@@ -58,7 +68,7 @@ pub(super) fn open(w: &mut World, ctx: &Ctx, provider: &str, account: NamedAccou
 
 pub(super) fn is_pending(w: &World, account_id: &str) -> bool {
     let mut all = w.sign_ins.all.values();
-    all.any(|one| one.state != State::Ended && one.account.account_id == account_id)
+    all.any(|one| one.state != State::Ended && one.account_id.eq_ignore_ascii_case(account_id))
 }
 
 /// Ends the sign-in that `device_id` left waiting for `account_id`; one that has its code goes on.
@@ -67,7 +77,8 @@ pub(super) fn replace(w: &mut World, device_id: &str, account_id: &str) {
     let waiting = all.find(|(_, one)| {
         one.state == State::AwaitingCode
             && one.device_id == device_id
-            && one.account.account_id == account_id
+            && one.adds.is_some()
+            && one.account_id == account_id
     });
     let Some(key) = waiting.map(|(key, _)| key.clone()) else {
         return;
@@ -84,14 +95,21 @@ fn failed() -> (v1::ReceiptPhase, Rejection) {
     (v1::ReceiptPhase::Failed, failure)
 }
 
-/// Settles the receipt that started the sign-in: with the new account source, or with why there is none.
-fn end(w: &mut World, key: &str, outcome: Result<v1::Ref, (v1::ReceiptPhase, Rejection)>) {
+/// Returns the device that started it.
+fn set_ended(w: &mut World, key: &str) -> Option<String> {
     let Some(sign_in) = w.sign_ins.all.get_mut(key) else {
         tracing::warn!("an unknown sign-in cannot end");
-        return;
+        return None;
     };
     sign_in.state = State::Ended;
-    let device_id = sign_in.device_id.clone();
+    Some(sign_in.device_id.clone())
+}
+
+/// Settles the receipt that started the sign-in: with the new account source, or with why there is none.
+fn end(w: &mut World, key: &str, outcome: Result<v1::Ref, (v1::ReceiptPhase, Rejection)>) {
+    let Some(device_id) = set_ended(w, key) else {
+        return;
+    };
     let Some(stored) = w.receipts.get(key) else {
         tracing::warn!("a sign-in ended without a receipt to settle");
         return;
@@ -121,7 +139,16 @@ fn finish(w: &mut World, key: &str, code_is_good: bool) {
         tracing::warn!("an unknown sign-in cannot finish");
         return;
     };
-    let (provider, account) = (sign_in.provider.clone(), sign_in.account.clone());
+    let provider = sign_in.provider.clone();
+    let Some(account) = sign_in.adds.clone() else {
+        tracing::info!(
+            provider,
+            code_is_good,
+            "a sign-in that adds no account ended"
+        );
+        set_ended(w, key);
+        return;
+    };
     let outcome = if code_is_good {
         add_named_account(w, &provider, account)
             .map_err(|refused| (v1::ReceiptPhase::Rejected, refused))

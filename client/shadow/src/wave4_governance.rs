@@ -15,7 +15,7 @@ mod account_homes;
 pub(super) mod account_login;
 mod named_login;
 pub(super) use account_homes::seed_account_homes;
-pub(super) use named_login::launch_named_login;
+pub(super) use named_login::{launch_named_login, launch_unnamed_login};
 
 type R<T> = Result<T, ClientError>;
 
@@ -1292,14 +1292,7 @@ impl Shared {
                     "" => uuid::Uuid::now_v7().to_string(),
                     id => id.to_owned(),
                 };
-                if w.governance.sources.contains_key(&id) {
-                    return Err(issue(v1::IssueCode::RevisionConflict));
-                }
-                if source.enabled
-                    && let Some(active) = w.governance.active_alias(source, &id)
-                {
-                    return Err(alias_conflict(active));
-                }
+                named_login::admit_added_source(w, source, &id)?;
                 let effective = if needs_shadow_home {
                     let mut derived = source.clone();
                     derived.home_path =

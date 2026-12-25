@@ -61,6 +61,10 @@ impl Who {
 #[derive(Debug, Clone, Copy)]
 enum Step {
     Start(Who, &'static str, &'static str),
+    /// A sign-in without a name; the source is the account it signs in to again.
+    StartUnnamed(&'static str, &'static str),
+    /// Adds a local account with this id some other way.
+    Add(&'static str),
     /// Refused for its callback address.
     StartInvalid(&'static str),
     Ask(Who, usize, Option<&'static str>),
@@ -215,6 +219,43 @@ impl Run {
         self.asked(who, self.id(at), None).await
     }
 
+    async fn start_unnamed(&mut self, provider: &str, source_id: &str) -> String {
+        let request = v1::LaunchLocalAccountLoginRequest {
+            meta: m(env(), 0),
+            provider_key: provider.into(),
+            source_id: source_id.into(),
+            ..Default::default()
+        };
+        self.started.push((Who::Me, request.clone()));
+        self.submit(Who::Me, request).await
+    }
+
+    async fn add(&self, id: &str) -> String {
+        let source = v1::AccountSource {
+            harness_key: PROVIDER.into(),
+            home_path: None,
+            ..local_source(id, std::path::Path::new("/unused"))
+        };
+        let request = v1::AddAccountSourceRequest {
+            meta: m(env(), 0),
+            source: Some(source),
+            import_source_path: None,
+        };
+        let answer = match &self.host {
+            Host::Demo(backend, _) => {
+                let client = backend.clone().with_device_id(common::DEVICE);
+                within(client.add_account_source(request)).await
+            }
+            Host::Real(live) => within(live.daemon.submit(&Who::Me.actor(), request))
+                .await
+                .map_err(ClientError::from),
+        };
+        match answer {
+            Ok(receipt) => seen_receipt(&receipt),
+            Err(error) => error.to_string(),
+        }
+    }
+
     async fn accounts(&self) -> String {
         let request = v1::ListAccountSourcesRequest::default();
         let listed = match &self.host {
@@ -233,6 +274,10 @@ impl Run {
     async fn step(&mut self, step: Step) -> String {
         match step {
             Step::Start(who, provider, name) => self.start(who, provider, name, None).await,
+            Step::StartUnnamed(provider, source_id) => {
+                self.start_unnamed(provider, source_id).await
+            }
+            Step::Add(id) => self.add(id).await,
             Step::StartInvalid(name) => {
                 self.start(Who::Me, PROVIDER, name, Some("not a uri")).await
             }
@@ -312,7 +357,9 @@ async fn table(steps: &[(Step, &str)]) {
     }
 }
 
-use self::Step::{Accounts, Ask, AskUnknown, Hold, LetGo, Receipt, Start, StartInvalid, Until};
+use self::Step::{
+    Accounts, Add, Ask, AskUnknown, Hold, LetGo, Receipt, Start, StartInvalid, StartUnnamed, Until,
+};
 use self::Who::{Me, OtherDesktop, Phone};
 
 const WORK_ADDED: &str = "Completed r1 Some(\"account_sources/antigravity-work\")";
@@ -422,6 +469,68 @@ async fn a_new_sign_in_replaces_the_one_that_waits() {
         (Until(2, S::Ended), "Ended"),
         (Receipt(2), "Completed"),
         (Accounts, "antigravity-work"),
+    ])
+    .await;
+}
+
+/// Their receipts stay accepted on both hosts, so only the poll says that they ended.
+#[tokio::test]
+async fn a_sign_in_without_a_new_name_takes_a_code_too() {
+    table(&[
+        (StartUnnamed(PROVIDER, ""), "Accepted"),
+        (StartUnnamed(PROVIDER, ""), "Accepted"),
+        (Until(0, S::AwaitingCode), WAITS),
+        (Until(1, S::AwaitingCode), WAITS),
+        (Ask(OtherDesktop, 0, None), NOT_YOURS),
+        (Ask(Me, 0, BAD), "Finishing"),
+        (Until(0, S::Ended), "Ended"),
+        (Receipt(0), "Accepted"),
+        (Ask(Me, 1, GOOD), "Finishing"),
+        (Until(1, S::Ended), "Ended"),
+        (Ask(Me, 1, GOOD), ALREADY_ENDED),
+        (Accounts, "[]"),
+        (Start(Me, PROVIDER, "Work"), "Accepted"),
+        (Until(2, S::AwaitingCode), WAITS),
+        (Ask(Me, 2, GOOD), "Finishing"),
+        (Until(2, S::Ended), "Ended"),
+        (StartUnnamed("", "antigravity-work"), "Accepted"),
+        (Until(3, S::AwaitingCode), WAITS),
+        (Start(Me, PROVIDER, "Work"), "RevisionConflict"),
+        (Ask(Me, 3, None), WAITS),
+        (Hold, ""),
+        (Ask(Me, 3, GOOD), "Finishing"),
+        (Ask(Me, 3, GOOD), CODE_USED),
+        (LetGo, ""),
+        (Until(3, S::Ended), "Ended"),
+        (Receipt(3), "Accepted"),
+        (StartUnnamed("", "antigravity-work"), "Accepted"),
+        (Until(5, S::AwaitingCode), WAITS),
+        (Ask(Me, 5, BAD), "Finishing"),
+        (Until(5, S::Ended), "Ended"),
+        (Accounts, "antigravity-work"),
+        (StartUnnamed("codex", ""), "Accepted"),
+        (Ask(Me, 6, None), NOT_YOURS),
+        (StartUnnamed("", "gone"), "NotFound"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn an_account_whose_name_is_signing_in_is_not_added() {
+    let blocked =
+        "Rejected r0 None Some((GateBlocked, [None, Some(\"account_sources/antigravity-work\")]";
+    table(&[
+        (Start(Me, PROVIDER, "Work"), "Accepted"),
+        (Until(0, S::AwaitingCode), WAITS),
+        (Add("antigravity-work"), blocked),
+        (Ask(Me, 0, None), WAITS),
+        (Hold, ""),
+        (Ask(Me, 0, BAD), "Finishing"),
+        (Add("antigravity-work"), blocked),
+        (LetGo, ""),
+        (Until(0, S::Ended), "Ended"),
+        (Add("antigravity-work"), "Completed"),
+        (Add("antigravity-work"), "RevisionConflict"),
     ])
     .await;
 }
