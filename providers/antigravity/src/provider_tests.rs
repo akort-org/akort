@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use akort_daemon_containment::process::ProcfsHost;
+use akort_daemon_kernel::login_files::{CandidateFolder, LoginFiles};
 use akort_providers::descriptor::{descriptor, low_memory_reason};
 use akort_providers::pool::{PoolError, SessionBinding};
 use akort_providers::registry::ProviderRegistry;
@@ -8,9 +9,16 @@ use akort_providers::shim::McpBridge;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::test_support::{ACCOUNT, World, key, write_executable};
+use crate::login::{ACP_FILE, CANDIDATES, LAYOUT, OAUTH_FILE};
+use crate::test_support::{ACCOUNT, OAUTH_LOGIN, World, has_bwrap, key, write_executable};
 
-const HELD: &str = "Akort cannot yet keep Antigravity away from this computer's keyring, so it could run on another account's login.";
+fn held() -> KeyringIsolation {
+    KeyringIsolation::Unavailable("bubblewrap is missing".into())
+}
+
+fn isolated() -> KeyringIsolation {
+    KeyringIsolation::Bwrap("/nonexistent/bwrap".into())
+}
 
 fn settings(world: &World) -> ProviderSettings {
     ProviderSettings {
@@ -55,10 +63,7 @@ fn meta_matches_the_descriptor_table() {
 
 #[test]
 fn hooks_follow_the_keyring_proof() {
-    for (keyring, import) in [
-        (KeyringIsolation::Unproven, false),
-        (KeyringIsolation::Proven, true),
-    ] {
+    for (keyring, isolated) in [(held(), false), (isolated(), true)] {
         let provider = AntigravityProvider::new(&ProviderSettings::default(), keyring);
         let runtime = provider.runtime(&wiring());
         assert_eq!(runtime.adapter_key(), META.harness_key);
@@ -66,10 +71,10 @@ fn hooks_follow_the_keyring_proof() {
         let registry = ProviderRegistry::from_providers(vec![Arc::new(provider)]).unwrap();
         let entry = registry.catalog().by_account("antigravity").unwrap();
         assert_eq!(entry.home, HomeContract::Argument("--gemini-dir"));
-        assert_eq!(entry.capabilities.auth_import(), import);
+        assert_eq!(entry.capabilities.auth_import(), isolated);
         assert!(entry.capabilities.identity());
         assert!(entry.capabilities.isolated_home());
-        assert!(!entry.capabilities.browser_login());
+        assert_eq!(entry.capabilities.browser_login(), isolated);
         assert!(!entry.capabilities.endpoint());
         let provider = registry.by_harness("antigravity").unwrap();
         assert!(provider.lifecycle().is_some());
@@ -96,37 +101,36 @@ fn held_logins_are_still_mentioned_t3_profiles_included() {
 }
 
 #[test]
-fn every_present_file_must_be_usable() {
-    let good = r#"{"token":{"refresh_token":"r"}}"#;
+fn an_import_needs_the_file_the_cli_reads() {
     let check = |named: &[_]| LoginAccount.check(&files(named));
-    for body in [
-        good,
-        r#"{"access_token":"a"}"#,
-        r#"{"token":7,"refresh_token":"r"}"#,
-    ] {
-        assert_eq!(check(&[(OAUTH_FILE, body)]), Ok(()));
-        assert_eq!(check(&[(ACP_FILE, body)]), Ok(()));
-        assert_eq!(check(&[(OAUTH_FILE, good), (ACP_FILE, body)]), Ok(()));
+    let acp = r#"{"token":{"refresh_token":"r"}}"#;
+    let refresh_only = r#"{"token":{"refresh_token":"r"},"auth_method":"other"}"#;
+    for oauth in [OAUTH_LOGIN, refresh_only] {
+        assert_eq!(check(&[(OAUTH_FILE, oauth)]), Ok(()));
+        assert_eq!(check(&[(OAUTH_FILE, oauth), (ACP_FILE, acp)]), Ok(()));
     }
+    let alone = check(&[(ACP_FILE, acp)]).unwrap_err();
+    assert!(alone.starts_with("acp_token.json alone"), "{alone}");
+    assert!(check(&[]).unwrap_err().starts_with(OAUTH_FILE));
     for body in [
         "",
         "{}",
         "sekret",
-        r#"{"access_token":" "}"#,
-        r#"{"token":{"id_token":"sekret"}}"#,
-        r#"{"access_token":"sekret"} more"#,
+        r#"{"token":{"access_token":"sekret"}}"#,
+        r#"{"token":{"access_token":"sekret"},"auth_method":" "}"#,
+        r#"{"token":{"id_token":"sekret"},"auth_method":"consumer"}"#,
+        r#"{"access_token":"sekret","auth_method":"consumer"}"#,
     ] {
-        for (bad, other) in [(OAUTH_FILE, ACP_FILE), (ACP_FILE, OAUTH_FILE)] {
-            let refused = check(&[(other, good), (bad, body)]).unwrap_err();
-            assert!(refused.starts_with(bad), "{refused}");
-            assert!(!refused.contains("sekret"));
-        }
+        let refused = check(&[(OAUTH_FILE, body)]).unwrap_err();
+        assert!(refused.starts_with(OAUTH_FILE), "{refused}");
+        assert!(!refused.contains("sekret"));
     }
-    assert!(check(&[]).is_err());
+    let bad_acp = check(&[(OAUTH_FILE, OAUTH_LOGIN), (ACP_FILE, "{}")]).unwrap_err();
+    assert!(bad_acp.starts_with(ACP_FILE), "{bad_acp}");
 }
 
 #[tokio::test]
-async fn unproven_refuses_before_anything_is_spawned() {
+async fn a_held_provider_refuses_before_anything_is_spawned() {
     let world = World::new();
     world.register(ACCOUNT).await;
     let mut settings = settings(&world);
@@ -139,11 +143,11 @@ async fn unproven_refuses_before_anything_is_spawned() {
     }
     for binaries in [settings.binaries.clone(), Default::default()] {
         settings.binaries = binaries;
-        let provider = AntigravityProvider::new(&settings, KeyringIsolation::Unproven);
+        let provider = AntigravityProvider::new(&settings, held());
         let runtime = provider.runtime(&wiring());
         let refused = runtime.prepare(&key("a"), &world.spec()).await;
         assert!(
-            matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason == HELD),
+            matches!(&refused, Err(PoolError::LaunchRefused(reason)) if reason.ends_with("another account's login: bubblewrap is missing")),
             "{refused:?}"
         );
     }
@@ -154,10 +158,14 @@ async fn unproven_refuses_before_anything_is_spawned() {
 }
 
 #[tokio::test]
-async fn proven_launches_on_the_account_home() {
+async fn an_isolated_provider_launches_on_the_account_home() {
+    if !has_bwrap() {
+        return;
+    }
     let world = World::new();
     let home = world.register(ACCOUNT).await;
-    let provider = AntigravityProvider::new(&settings(&world), KeyringIsolation::Proven);
+    let mut provider = AntigravityProvider::detected(&settings(&world));
+    provider.launch.run_user = world.run_user();
     let runtime = provider.runtime(&wiring());
     let prepared = runtime.prepare(&key("a"), &world.spec()).await.unwrap();
     let binding = SessionBinding::fresh(prepared);
@@ -180,6 +188,50 @@ async fn proven_launches_on_the_account_home() {
 }
 
 #[test]
+fn the_sign_in_is_the_isolated_launch_with_one_more_flag() {
+    let world = World::new();
+    let mut provider = AntigravityProvider::new(&settings(&world), isolated());
+    provider.launch.run_user = world.run_user();
+    std::fs::write(world.run_user().join("bus"), "").unwrap();
+    let home = world.root.join("new-account");
+    let login = provider.browser_login().unwrap();
+    assert!(login.available().is_ok());
+    let LoginStyle::PasteCode { url_hosts } = login.style() else {
+        panic!("no pasted code");
+    };
+    assert_eq!(url_hosts, ["accounts.google.com"]);
+
+    let command = login.command(&home).unwrap();
+    assert_eq!(command.binary, PathBuf::from("/nonexistent/bwrap"));
+    let (isolation, agent) = command
+        .args
+        .split_at(command.args.iter().position(|arg| arg == "--").unwrap());
+    let bus = world.run_user().join("bus").display().to_string();
+    assert!(isolation.ends_with(&["--unsetenv".into(), "GNOME_KEYRING_CONTROL".into()]));
+    assert!(isolation.windows(2).any(|pair| pair == ["/dev/null", &bus]));
+    assert_eq!(
+        agent[1..],
+        [
+            world.agent(true).to_str().unwrap(),
+            "acp",
+            "--gemini-dir",
+            home.to_str().unwrap(),
+            "--app-data-dir",
+            "antigravity-acp",
+            "--login"
+        ]
+    );
+
+    provider.launch.lookup = BinaryLookup::default();
+    let missing = provider.available().unwrap_err().to_string();
+    assert!(missing.starts_with("No Antigravity CLI found."));
+    provider.launch.keyring = held();
+    assert!(provider.browser_login().is_none());
+    let refused = provider.available().unwrap_err().to_string();
+    assert!(refused.ends_with("bubblewrap is missing"), "{refused}");
+}
+
+#[test]
 fn settings_reach_the_launch() {
     let bridge = McpBridge {
         command: "bridge".into(),
@@ -197,11 +249,10 @@ fn settings_reach_the_launch() {
         search_path: Some("/bin".into()),
         ..ProviderSettings::default()
     };
-    let AntigravityProvider { config, launch, .. } =
-        AntigravityProvider::new(&settings, KeyringIsolation::Unproven);
+    let AntigravityProvider { config, launch, .. } = AntigravityProvider::new(&settings, held());
     assert_eq!(config.state_dir, settings.state_dir);
     assert_eq!(config.mcp_bridge, Some(bridge));
-    assert_eq!(launch.keyring, KeyringIsolation::Unproven);
+    assert_eq!(launch.keyring, held());
     assert_eq!(
         launch.lookup,
         BinaryLookup {

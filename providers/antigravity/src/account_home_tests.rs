@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use akort_providers::pool::{PoolError, ReattachRefused, RuntimeAdapter};
 
-use crate::test_support::{ACCOUNT, World, chmod, key};
+use crate::test_support::{ACCOUNT, World, chmod, has_bwrap, key, sign_in};
 
 async fn refusal(world: &World) -> String {
     let runtime = world.managed(world.agent(true));
@@ -18,6 +18,9 @@ async fn refusal(world: &World) -> String {
 
 #[tokio::test]
 async fn a_registered_account_launches_on_its_own_home() {
+    if !has_bwrap() {
+        return;
+    }
     let world = World::new();
     let home = world.register(ACCOUNT).await;
     let runtime = world.managed(world.agent(true));
@@ -87,10 +90,40 @@ async fn a_linked_home_is_refused() {
     let home = world.register(ACCOUNT).await;
     let live = world.user_home().join(".gemini");
     std::fs::create_dir(&live).unwrap();
-    std::fs::remove_dir(&home).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
     std::os::unix::fs::symlink(&live, &home).unwrap();
     let reason = refusal(&world).await;
     assert!(reason.contains("is a symlink"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_home_without_a_login_the_cli_would_read_is_refused() {
+    let world = World::new();
+    let home = world.register(ACCOUNT).await;
+    let folder = home.join("antigravity-acp");
+    for (body, problem) in [
+        ("{}", "under `token`"),
+        (r#"{"token":{"access_token":"sekret"}}"#, "`auth_method`"),
+        (
+            r#"{"access_token":"sekret","auth_method":"consumer"}"#,
+            "under `token`",
+        ),
+    ] {
+        sign_in(&home, body);
+        let reason = refusal(&world).await;
+        assert!(reason.contains(problem), "{reason}");
+        assert!(!reason.contains("sekret"), "{reason}");
+    }
+    let token = folder.join("antigravity-oauth-token");
+    std::fs::rename(&token, folder.join("acp_token.json")).unwrap();
+    let reason = refusal(&world).await;
+    assert!(
+        reason.contains("antigravity-oauth-token is missing"),
+        "{reason}"
+    );
+    std::os::unix::fs::symlink(folder.join("acp_token.json"), &token).unwrap();
+    let reason = refusal(&world).await;
+    assert!(reason.contains("must not be a symlink"), "{reason}");
 }
 
 #[tokio::test]
@@ -99,7 +132,7 @@ async fn a_refusal_withdraws_the_home_an_earlier_launch_left() {
     world.register(ACCOUNT).await;
     let hosts = super::ManagedHosts::new(world.managed_launch(world.agent(true)));
     let admit = || hosts.admit("slot", &world.config(), &key("a"), &world.spec());
-    let command = || hosts.command("slot");
+    let command = || hosts.command("slot", &[]);
     let absent = |result: Result<_, PoolError>| match result {
         Err(PoolError::LaunchRefused(reason)) => reason.contains("no verified account home"),
         Err(_) | Ok(_) => false,
@@ -130,6 +163,9 @@ async fn a_missing_binary_is_refused_and_leaves_no_host_folder() {
 
 #[tokio::test]
 async fn an_unisolated_host_of_an_older_build_is_never_adopted() {
+    if !has_bwrap() {
+        return;
+    }
     let world = World::new();
     let home = world.register(ACCOUNT).await;
     let agent = world.agent(true);

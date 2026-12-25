@@ -890,6 +890,7 @@ dependencies = [
  "akort-providers",
  "base64 0.22.1",
  "chrono",
+ "command-fds",
  "hex",
  "parking_lot",
  "rusqlite",

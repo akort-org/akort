@@ -24,12 +24,13 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+command-fds = { version = "0.3", features = ["tokio"] }
 rustix.workspace = true
 
 [dev-dependencies]
 akort-daemon-kernel = { workspace = true, features = ["test-support"] }
 base64.workspace = true
 rusqlite.workspace = true
-zeroize.workspace = true
