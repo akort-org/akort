@@ -1,6 +1,6 @@
 //! Context handoff copy and the one-line handoff row.
 
-use super::header::{harness_display, model_display};
+use super::header::{harness_display, route_model_label};
 use super::message::inset;
 use super::row_height::RowRef;
 use super::*;
@@ -100,28 +100,6 @@ pub(crate) fn format_handoff_carried_line(notice: &v1::HandoffNotice) -> String 
     }
 }
 
-fn handoff_model_label(
-    snapshot: &StoreSnapshot,
-    route: Option<&v1::RouteTarget>,
-) -> Option<String> {
-    route.and_then(|r| {
-        let model_id = format!("{}/{}", r.harness_key, r.model_key);
-        snapshot
-            .models
-            .get(&model_id)
-            .or_else(|| {
-                snapshot
-                    .models
-                    .values()
-                    .find(|m| m.harness_key == r.harness_key && m.model_key == r.model_key)
-            })
-            .map(|m| m.label.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!r.model_key.is_empty()).then(|| model_display(&r.model_key)))
-            .or_else(|| (!r.harness_key.is_empty()).then(|| harness_display(&r.harness_key)))
-    })
-}
-
 fn handoff_account_label(snapshot: &StoreSnapshot, account_key: &str) -> Option<String> {
     if account_key.is_empty() {
         return None;
@@ -136,16 +114,20 @@ fn handoff_account_label(snapshot: &StoreSnapshot, account_key: &str) -> Option<
     )
 }
 
-fn short_handoff_model_label(label: &str) -> String {
-    let trimmed = label
-        .strip_prefix("Codex · ")
-        .or_else(|| label.strip_prefix("Claude "))
-        .unwrap_or(label)
+/// The route's model without the provider's name in front of it.
+fn short_route_model_label(snapshot: &StoreSnapshot, route: &v1::RouteTarget) -> Option<String> {
+    let label = route_model_label(snapshot, route)?;
+    let provider = harness_display(snapshot, &route.harness_key);
+    let short = label
+        .strip_prefix(provider.as_str())
+        .filter(|_| !provider.is_empty())
+        .and_then(|rest| rest.strip_prefix(" · ").or_else(|| rest.strip_prefix(' ')))
+        .unwrap_or(&label)
         .trim();
-    match trimmed {
+    Some(match short {
         "Qwen4-35B-A3B" => "Qwen4-35B".to_owned(),
         other => other.to_owned(),
-    }
+    })
 }
 
 fn format_handoff_endpoint(
@@ -153,7 +135,7 @@ fn format_handoff_endpoint(
     route: Option<&v1::RouteTarget>,
     account_key: &str,
 ) -> String {
-    let model = handoff_model_label(snapshot, route);
+    let model = route.and_then(|r| route_model_label(snapshot, r));
     let account = handoff_account_label(snapshot, account_key);
     match (model, account) {
         (Some(m), Some(a)) => format!("{m} ({a})"),
@@ -231,14 +213,13 @@ pub(crate) fn format_handoff_concise_headline(
     {
         return format!("Context handoff · {from_acc} → {to_acc}");
     }
-    let from_model = handoff_model_label(snapshot, notice.from_route.as_ref())
-        .map(|label| short_handoff_model_label(&label));
-    let to_model = handoff_model_label(snapshot, notice.to_route.as_ref())
-        .map(|label| short_handoff_model_label(&label));
-    let from = from_model
+    let short_model = |route: Option<&v1::RouteTarget>| {
+        route.and_then(|route| short_route_model_label(snapshot, route))
+    };
+    let from = short_model(notice.from_route.as_ref())
         .or(from_account)
         .unwrap_or_else(|| "Default".to_owned());
-    let to = to_model
+    let to = short_model(notice.to_route.as_ref())
         .or(to_account)
         .unwrap_or_else(|| "Default".to_owned());
     format!("Context handoff · {from} → {to}")

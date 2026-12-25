@@ -6,6 +6,7 @@ use akort_client::{StoreSnapshot, ThreadWindow};
 
 use super::*;
 use akort_ui_session::mission_lookup::MissionLookup;
+use akort_ui_session::providers::provider_title;
 
 pub(super) struct PaneModel {
     pub(super) id: String,
@@ -75,17 +76,11 @@ fn resolve_harness_account(session: &DesktopSession, agent: &v1::Agent, agent_id
         });
     if let Some(pin) = pin {
         if let Some(account) = session.snapshot.accounts.get(&pin.account_key) {
-            let harness = session
-                .snapshot
-                .harnesses
-                .get(&account.harness_key)
-                .map(|h| h.label.as_str())
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| display_harness(&account.harness_key, &pin.account_key));
+            let harness = harness_title(&session.snapshot, &account.harness_key, &pin.account_key);
             if !account.label.trim().is_empty() {
                 return format!("{harness} · {}", account.label);
             }
-            return harness.to_owned();
+            return harness;
         }
         if !pin.account_key.trim().is_empty() {
             return pin.account_key.clone();
@@ -102,26 +97,20 @@ fn resolve_harness_account(session: &DesktopSession, agent: &v1::Agent, agent_id
     "Unassigned route".to_owned()
 }
 
-fn display_harness<'a>(harness_key: &'a str, account_key: &'a str) -> &'a str {
-    let key = if !harness_key.trim().is_empty() {
-        harness_key
-    } else {
-        account_key
-    };
-    if key.starts_with("claude") {
-        "Claude"
-    } else if key.starts_with("opencode") {
-        "OpenCode"
-    } else if key.starts_with("antigravity") {
-        "Antigravity"
-    } else if key.starts_with("local") {
-        "Local /v1"
-    } else if key.starts_with("codex") {
-        "Codex"
-    } else if !key.trim().is_empty() {
-        key
-    } else {
-        "Unassigned"
+/// The registry row's own label, else the host's name for the provider; an account without a harness shows its key.
+pub(super) fn harness_title(
+    snapshot: &StoreSnapshot,
+    harness_key: &str,
+    account_key: &str,
+) -> String {
+    let row = snapshot.harnesses.get(harness_key);
+    if let Some(row) = row.filter(|row| !row.label.is_empty()) {
+        return row.label.clone();
+    }
+    match (harness_key.trim(), account_key.trim()) {
+        ("", "") => "Unassigned".to_owned(),
+        ("", account) => account.to_owned(),
+        (harness, _) => provider_title(snapshot, harness),
     }
 }
 
