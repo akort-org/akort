@@ -1362,6 +1362,15 @@ impl AccountPool {
                 ));
             }
             ensure_unfenced(sql, &source.provider, &source.provider_account_id)?;
+            let state_dir = cache_dir_key(&self.state_dir);
+            if [from_account_id, &target.account_id]
+                .iter()
+                .any(|id| login_pending(&state_dir, id))
+            {
+                return Err(AccountError::InvalidMove(
+                    "a sign-in of the account is running",
+                ));
+            }
             self.stage_target(sql, target, now_ms)?;
             let attempt_id = uuid::Uuid::now_v7().to_string();
             sql.execute(
@@ -2524,7 +2533,8 @@ pub fn as_source(account: &NewAccount, binding: &Binding) -> AccountSource {
     }
 }
 
-fn as_new(account: &AccountSource) -> NewAccount {
+#[doc(hidden)]
+pub fn as_new(account: &AccountSource) -> NewAccount {
     NewAccount {
         account_id: account.account_id.clone(),
         provider: account.provider.clone(),
@@ -2735,9 +2745,13 @@ pub enum Admitted {
         import: Option<Box<identity::AdmittedImport>>,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
+        /// Held when the row is enabled without an import, which brings its own.
+        _provider: Option<OwnedMutexGuard<()>>,
     },
     Update {
         pool: AccountPool,
+        /// Held only by an update that found the row disabled; no other one may enable it.
+        enabling: Option<OwnedMutexGuard<()>>,
         reads: ProxyReads,
         state_dir: PathBuf,
         _admission: OwnedMutexGuard<()>,
@@ -3498,6 +3512,21 @@ pub fn local_logins() -> &'static (parking_lot::Mutex<LocalLogins>, tokio::sync:
     static LOGINS: std::sync::OnceLock<(parking_lot::Mutex<LocalLogins>, tokio::sync::Notify)> =
         std::sync::OnceLock::new();
     LOGINS.get_or_init(Default::default)
+}
+
+/// Whether a login that is still running owns `account_id`. `state_dir` is canonical.
+#[doc(hidden)]
+pub fn login_pending(state_dir: &Path, account_id: &str) -> bool {
+    local_logins()
+        .0
+        .lock()
+        .statuses
+        .iter()
+        .any(|((dir, _), status)| {
+            dir == state_dir
+                && status.outcome == LocalLoginOutcome::Running
+                && status.source_id.eq_ignore_ascii_case(account_id)
+        })
 }
 
 /// Overrides the login CLIs of the daemon at `state_dir`; without one, each provider's own browser login applies.

@@ -321,3 +321,52 @@ async fn a_shutdown_keeps_the_home_of_the_account_and_settles_the_renewal() {
     assert_failed(&replay.unwrap());
     assert!(row(&host, WORK).await.enabled);
 }
+
+#[tokio::test]
+async fn a_renewal_by_source_alone_settles_even_when_memory_does_not_know_the_account() {
+    let host = Host::new("renew-unlisted").await;
+    connected(&host, "Work", ME).await;
+    let forgotten = host.daemon.host(|tx| {
+        assert!(tx.remove::<v1::Account>(WORK).is_some());
+        Ok(())
+    });
+    forgotten.await.unwrap().unwrap();
+    std::fs::remove_dir_all(host.home("Work")).unwrap();
+    let login = host.launch(renewal(WORK)).await;
+    let (outcome, receipt) = host.ended(&login).await;
+    assert!(
+        matches!(outcome, LocalLoginOutcome::Refused { .. }),
+        "{outcome:?}"
+    );
+    assert_failed(&receipt);
+}
+
+/// After a conflict the account stays off until it holds a login of its own.
+#[tokio::test]
+async fn an_account_with_the_login_of_another_cannot_be_enabled() {
+    let host = Host::new("renew-enable").await;
+    connected(&host, "Work", ME).await;
+    connected(&host, "Private", YOU).await;
+    let enable = || async {
+        let request = v1::UpdateAccountSourceRequest {
+            meta: meta(local(), 0),
+            source: Some(v1::AccountSource {
+                enabled: true,
+                ..row(&host, PRIVATE).await
+            }),
+        };
+        host.daemon.submit(&owner(), request).await.unwrap()
+    };
+    for (email, right) in [(ME, false), (YOU, true)] {
+        host.cli_runs(SIGNS_IN, email, LIMIT);
+        let login = host.launch(renewal(PRIVATE)).await;
+        host.paste(login.id(), CODE).await;
+        host.ended(&login).await;
+        assert!(!row(&host, PRIVATE).await.enabled);
+        match right {
+            false => assert_blocked_by(&enable().await, WORK),
+            true => assert_accepted(&enable().await),
+        }
+    }
+    assert!(row(&host, PRIVATE).await.enabled);
+}

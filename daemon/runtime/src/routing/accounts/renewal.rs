@@ -2,6 +2,7 @@
 //! A sign-in into the home of an account that exists already. That home stays, whatever the sign-in leaves in it.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -16,6 +17,13 @@ use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, invalid, issue, not_found};
 use crate::storage::Tx;
 use crate::v1;
+
+const NOT_DISABLED: &str =
+    "the renewed login belongs to another account, and this one could not be turned off";
+
+/// How long a refused renewal waits for a token refresh before it gives up on disabling the account.
+pub(crate) const FENCE_LIMIT: Duration = Duration::from_secs(30);
+const FENCE_RETRY: Duration = Duration::from_millis(100);
 
 const NOT_SETTLED: &str = "the renewed login could not be checked";
 
@@ -61,6 +69,7 @@ pub(crate) struct Renewed<'a> {
     pub(crate) provider: &'a str,
     pub(crate) home: &'a Path,
     pub(crate) owner_uid: u32,
+    pub(crate) fence_limit: Duration,
 }
 
 impl Renewed<'_> {
@@ -123,6 +132,7 @@ impl Renewed<'_> {
         }
     }
 
+    /// Disables the account together with the refusal; the receipt never says so when that did not happen.
     async fn disable(
         &self,
         daemon: &AkortDaemon,
@@ -130,31 +140,44 @@ impl Renewed<'_> {
         conflict: AccountError,
         reason: String,
     ) -> (LocalLoginOutcome, LoginEnd) {
-        let id = self.account_id.to_owned();
-        let settled = daemon
-            .host(move |tx| {
-                let not_disabled = disable_in_tx(tx, &id).err();
-                receipt.refuse_in_tx(tx, rejection(conflict))?;
-                Ok(not_disabled)
-            })
-            .await;
-        match settled {
-            Ok(Ok(None)) => {
-                tracing::warn!(
-                    code = "renewed_login_conflict",
-                    account_id = self.account_id,
-                    "the renewed login belongs elsewhere; the account is disabled"
-                );
-                refused(reason, LoginEnd::Settled)
-            }
-            Ok(Ok(Some(error)) | Err(error)) => {
-                tracing::error!(code = "renewed_login_conflict", account_id = self.account_id, issue = ?error.issue(), "the renewed login belongs elsewhere, but the account could not be disabled");
-                refused(reason, LoginEnd::Settled)
-            }
-            Err(status) => {
-                tracing::error!(code = "renewed_login_conflict", account_id = self.account_id, %status, "the renewed login belongs elsewhere, but the account could not be disabled");
-                refused(reason, LoginEnd::failed())
-            }
+        let refusal = rejection(conflict);
+        let deadline = tokio::time::Instant::now() + self.fence_limit;
+        loop {
+            let id = self.account_id.to_owned();
+            let (receipt, refusal) = (receipt.clone(), refusal.clone());
+            let settled = daemon
+                .host(move |tx| {
+                    disable_in_tx(tx, &id)?;
+                    receipt.refuse_in_tx(tx, refusal)
+                })
+                .await;
+            let error = match settled {
+                Ok(Ok(())) => {
+                    tracing::warn!(
+                        code = "renewed_login_conflict",
+                        account_id = self.account_id,
+                        "the renewed login belongs elsewhere; the account is disabled"
+                    );
+                    return refused(reason, LoginEnd::Settled);
+                }
+                // A token refresh holds the account; it can be disabled once that is over.
+                Ok(Err(error))
+                    if error.code() == Some(v1::IssueCode::GateBlocked)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(FENCE_RETRY).await;
+                    continue;
+                }
+                Ok(Err(error)) => format!("{:?}", error.issue()),
+                Err(status) => status.to_string(),
+            };
+            tracing::error!(
+                code = "renewed_login_conflict",
+                account_id = self.account_id,
+                %error,
+                "the renewed login belongs elsewhere, but the account could not be disabled"
+            );
+            return refused(NOT_DISABLED, LoginEnd::failed());
         }
     }
 }

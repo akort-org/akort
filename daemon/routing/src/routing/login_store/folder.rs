@@ -98,6 +98,12 @@ pub struct CheckedDir {
     path: PathBuf,
 }
 
+/// Device and inode of a file that was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileId(u64, u64);
+
+pub(super) type IdentifiedBytes = (FileId, Zeroizing<Vec<u8>>);
+
 /// Opens `components` below `base` one by one, never through a link; `None` when one of them does not exist.
 /// Only `base` itself may be reached through links.
 pub fn open_dir_below(
@@ -281,13 +287,24 @@ impl CheckedDir {
         Ok(Some(file))
     }
 
-    /// Reads up to `max` bytes and takes them off `budget`; the one buffer is never moved and is zeroed on drop.
     pub(in crate::routing) fn read_file(
         &self,
         name: &Path,
         max: usize,
         budget: &mut usize,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, Refused> {
+        let read = self.read_identified(name, max, budget)?;
+        Ok(read.map(|(_, bytes)| bytes))
+    }
+
+    /// Reads up to `max` bytes and takes them off `budget`; the one buffer is never moved and is zeroed on drop.
+    /// The id is that of the very file the bytes come from, because both are read through one open file.
+    pub(super) fn read_identified(
+        &self,
+        name: &Path,
+        max: usize,
+        budget: &mut usize,
+    ) -> Result<Option<IdentifiedBytes>, Refused> {
         use std::io::Read;
 
         let Some(mut file) = self.open_file(name)? else {
@@ -315,7 +332,7 @@ impl CheckedDir {
             return Err(Refused::new(name, Problem::Changed));
         }
         bytes.truncate(filled);
-        Ok(Some(bytes))
+        Ok(Some((FileId(meta.dev(), meta.ino()), bytes)))
     }
 
     fn try_clone(&self) -> Result<Self, Refused> {
@@ -386,6 +403,15 @@ impl CheckedDir {
         _max: usize,
         _budget: &mut usize,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, Refused> {
+        match self.never {}
+    }
+
+    pub(super) fn read_identified(
+        &self,
+        _name: &Path,
+        _max: usize,
+        _budget: &mut usize,
+    ) -> Result<Option<IdentifiedBytes>, Refused> {
         match self.never {}
     }
 

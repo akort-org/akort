@@ -17,7 +17,7 @@ fn written(before: &[(&str, &str)], change: impl FnOnce(&PathBuf)) -> Vec<&'stat
     let seen = snapshot_home_login(&port, "two", &fix.home, uid()).unwrap();
     change(&kept);
     let login = read_home_login(&port, "two", &fix.home, uid()).unwrap();
-    let written = login.unwrap().written_since(&seen).unwrap();
+    let written = login.unwrap().written_since(&seen);
     written.iter().map(|(name, _)| name).collect()
 }
 
@@ -71,10 +71,7 @@ fn what_no_login_was_readable_from_counts_as_written_once_it_is() {
         std::fs::remove_file(kept.join("first")).unwrap();
         std::fs::write(kept.join("first"), "one").unwrap();
         let login = read_home_login(&port, "two", &fix.home, uid()).unwrap();
-        assert_eq!(
-            login.unwrap().written_since(&seen).unwrap().iter().count(),
-            1
-        );
+        assert_eq!(login.unwrap().written_since(&seen).iter().count(), 1);
     }
 }
 
@@ -89,4 +86,23 @@ fn a_file_that_failed_to_read_refuses_the_snapshot() {
     std::fs::write(kept.join("first"), "one").unwrap();
     chmod(&kept.join("first"), 0o000);
     assert!(snapshot_home_login(&port, "two", &fix.home, uid()).is_err());
+}
+
+#[test]
+fn a_file_replaced_after_the_read_does_not_lend_its_identity() {
+    let (fix, port) = (Fixture::new(), TestPort::plain());
+    let kept = fix.home.join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("first"), "one").unwrap();
+    let seen = snapshot_home_login(&port, "two", &fix.home, uid()).unwrap();
+    let read = read_home_login(&port, "two", &fix.home, uid()).unwrap();
+    std::fs::write(kept.join("tmp"), "new").unwrap();
+    std::fs::rename(kept.join("tmp"), kept.join("first")).unwrap();
+    let read = read.unwrap();
+    assert!(
+        read.written_since(&seen).is_empty(),
+        "what was read is the old file"
+    );
+    let read = read_home_login(&port, "two", &fix.home, uid()).unwrap();
+    assert!(!read.unwrap().written_since(&seen).is_empty());
 }

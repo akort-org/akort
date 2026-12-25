@@ -394,14 +394,17 @@ pub(crate) fn check_saved(
     before: &LoginSnapshot,
 ) -> Result<(), &'static str> {
     let unusable = match read_home_login(providers, provider, home, owner_uid) {
-        Ok(Some(login)) => match login.written_since(before) {
-            Ok(written) if written.is_empty() => "only the old login files".to_owned(),
-            Ok(written) => match providers.check_login(provider, &written) {
+        Ok(Some(login)) => {
+            let written = login.written_since(before);
+            let checked = match written.is_empty() {
+                true => Err("only the old login files"),
+                false => providers.check_login(provider, &written),
+            };
+            match checked {
                 Ok(()) => return Ok(()),
                 Err(reason) => reason.to_owned(),
-            },
-            Err(error) => error.to_string(),
-        },
+            }
+        }
         Ok(None) => "no login file".to_owned(),
         Err(error) => error.to_string(),
     };

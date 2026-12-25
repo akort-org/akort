@@ -14,6 +14,8 @@ use crate::fixture::ids;
 use crate::routing::accounts::{admit_login, clear_local_login_config, set_local_login_config};
 use crate::test_support::TempDir;
 
+mod one_login;
+
 const LIMIT: Duration = Duration::from_secs(10);
 const ACCOUNT: &str = "claude-acct:00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "claude-acct:00000000-0000-4000-8000-000000000002";

@@ -16,7 +16,7 @@ use super::login_process::offers_login;
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::{
     AccountError, AccountPool, AccountSource, Binding, LocalLoginOutcome, NewAccount, ProxyReads,
-    account_admission_locks, atomic, get, load, local_logins, open_login_database, rejection,
+    account_admission_locks, atomic, get, load, login_pending, open_login_database, rejection,
     relogin_row, renewal, sync_routable_account_in_tx, write_label, writer_read,
 };
 use crate::bound::login_code;
@@ -141,16 +141,6 @@ pub(crate) async fn admit_login(
 
 pub(crate) fn sign_in_running(account_id: &str) -> Rejection {
     gate_blocked(source_ref(account_id), 1)
-}
-
-/// Whether a login that is still running owns `account_id`. `state_dir` is canonical.
-pub(crate) fn login_pending(state_dir: &Path, account_id: &str) -> bool {
-    let logins = local_logins().0.lock();
-    logins.statuses.iter().any(|((dir, _), status)| {
-        dir == state_dir
-            && status.outcome == LocalLoginOutcome::Running
-            && status.source_id.eq_ignore_ascii_case(account_id)
-    })
 }
 
 /// Ids are compared without case, because their homes share one folder on a case-insensitive disk.
@@ -399,6 +389,28 @@ pub(super) async fn same_login(
     let find = move || identity::find_same_login(&*providers, &of, &held, accounts, owner_uid);
     let active = tokio::task::spawn_blocking(find).await.map_err(failed)?;
     Ok((Some(login), active))
+}
+
+/// Keeps every other sign-in, add and enable of this provider out until the caller has committed, and refuses `account` when
+/// another enabled account holds the login in its home. A home without a readable login refuses nothing.
+pub(crate) async fn admit_enabling(
+    daemon: &AkortDaemon,
+    owner_uid: u32,
+    account: &NewAccount,
+) -> Result<OwnedMutexGuard<()>, AccountError> {
+    let guard = identity::lock_provider(&account.provider).await;
+    let Binding::Local { home_path } = &account.binding else {
+        return Ok(guard);
+    };
+    let found = tokio::fs::symlink_metadata(home_path).await;
+    if found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(guard);
+    }
+    let own = Some(account.account_id.as_str());
+    match same_login(daemon, &account.provider, home_path, owner_uid, own).await? {
+        (_, Some(active)) => Err(identity::already_active(account, active)),
+        (_, None) => Ok(guard),
+    }
 }
 
 /// The label of an account, or its id when it has none.

@@ -20,17 +20,18 @@ use crate::routing::accounts::login_process::{
     LoginEnv, LoginTalk, login_command, login_env, make_login_dirs, offers_login_with, spawn_login,
 };
 use crate::routing::accounts::login_receipt::{LoginEnd, LoginReceipt};
-use crate::routing::accounts::named_login::{NamedHome, NamedLogin, login_pending};
-use crate::routing::accounts::renewal::Renewed;
+use crate::routing::accounts::named_login::{NamedHome, NamedLogin};
+use crate::routing::accounts::renewal::{FENCE_LIMIT, Renewed};
 use crate::routing::accounts::{
     AccountError, AccountPool, AccountSource, Admitted, AdmittedAccountOp, Binding,
     LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus, NewAccount,
-    NoVaultProxyReader, ProxyReads, account_admission_locks, as_source, atomic, claim_login,
-    disable, end_login, ensure_insertable, env_user_home, get, harness_for_provider, identity,
-    load, local_logins, login_config, login_receipt, named_login, new_account_from_wire,
-    new_account_from_wire_with_pool, proxy_targets, record_cliproxy_snapshot_in_tx, rejection,
-    relogin_home, relogin_source, set_priority, source_ref, sync_routable_account_in_tx,
-    update_login, validate_label, verify_isolated_cli_home, wire_source, write_label,
+    NoVaultProxyReader, ProxyReads, account_admission_locks, admit_enabling, as_new, as_source,
+    atomic, claim_login, disable, end_login, ensure_insertable, env_user_home, get,
+    harness_for_provider, identity, load, local_logins, login_config, login_pending, login_receipt,
+    named_login, new_account_from_wire, new_account_from_wire_with_pool, proxy_targets,
+    record_cliproxy_snapshot_in_tx, rejection, relogin_home, relogin_source, set_priority,
+    source_ref, sync_routable_account_in_tx, update_login, validate_label,
+    verify_isolated_cli_home, wire_source, write_label,
 };
 use crate::routing::cliproxy::{CliProxyLimits, ProxyReader, VaultProxyReader, cache_dir_key};
 use crate::storage::{Accepted, Decision, Tx};
@@ -127,6 +128,10 @@ async fn admit_add(
         true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
         false => ProxyReads::none(),
     };
+    let provider = match source.enabled && import.is_none() {
+        true => Some(admit_enabling(daemon, pool.owner_uid(), &account).await?),
+        false => None,
+    };
     Ok(Admitted::Add {
         pool,
         account,
@@ -136,6 +141,7 @@ async fn admit_add(
         import,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
+        _provider: provider,
     })
 }
 
@@ -178,6 +184,7 @@ pub(crate) fn add_account_source(
         import,
         state_dir,
         _admission,
+        _provider,
     } = admitted.admitted()?
     else {
         return Err(crate::error::invalid());
@@ -255,12 +262,18 @@ async fn admit_update(
         .await?
         .ok_or_else(|| AccountError::NotFound(wanted.account_id.clone()))?;
     let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
-    let reads = match source.enabled && !current.enabled {
+    let enables = source.enabled && !current.enabled;
+    let reads = match enables {
         true => admission_reads(daemon, &pool, &current).await?,
         false => ProxyReads::none(),
     };
+    let enabling = match enables {
+        true => Some(admit_enabling(daemon, pool.owner_uid(), &as_new(&current)).await?),
+        false => None,
+    };
     Ok(Admitted::Update {
         pool,
+        enabling,
         reads,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
@@ -274,6 +287,7 @@ pub(crate) fn update_account_source(
 ) -> Decision {
     let Admitted::Update {
         pool,
+        enabling,
         reads,
         state_dir,
         _admission,
@@ -306,6 +320,11 @@ pub(crate) fn update_account_source(
             set_priority(sql, &wanted.account_id, wanted.priority, now_ms)?;
         }
         let row = match (current.enabled, source.enabled) {
+            (false, true) if enabling.is_none() => {
+                return Err(AccountError::MoveTokenMismatch(
+                    "the account was disabled meanwhile",
+                ));
+            }
             (false, true) => pool.enable_with_reads(sql, &wanted.account_id, &reads, now_ms)?,
             (true, false) => disable(sql, &wanted.account_id, now_ms)?,
             _ => load(sql, &wanted.account_id)?,
@@ -508,17 +527,25 @@ pub(crate) fn local_login_settled(
     }))
 }
 
-/// How the sign-in will finish, as far as memory tells; one by source alone may not name its provider. `prepare_login` confirms it.
+/// How the sign-in will finish; one by source alone does not name its provider. `prepare_login` confirms it.
 fn expected_style(daemon: &AkortDaemon, target: &LoginTarget) -> Option<LoginStyle> {
     if !target.provider.is_empty() {
         return target.providers.login_style(&target.provider);
     }
-    let account = daemon.read(|state| state.get::<v1::Account>(&target.source_id).cloned())?;
-    let entry = target
-        .providers
-        .catalog()
-        .by_harness(&account.harness_key)?;
-    target.providers.login_style(entry.meta.account_key)
+    let row = daemon
+        .store
+        .read_sql_blocking(|sql| Ok(get(sql, &target.source_id)));
+    match row {
+        Ok(Ok(row)) => target.providers.login_style(&row?.provider),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the account to sign in to again was not read");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the account to sign in to again was not read");
+            None
+        }
+    }
 }
 
 async fn run_local_login(
@@ -640,6 +667,7 @@ async fn finish_local_login(
                 provider: &status.provider,
                 home: &status.isolated_home,
                 owner_uid: prepared.owner_uid,
+                fence_limit: FENCE_LIMIT,
             };
             renewed.settle(pending).await
         }

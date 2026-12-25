@@ -21,6 +21,7 @@ use super::accounts::AccountError;
 use super::accounts::{CASE_INSENSITIVE_PATHS, paths_nest};
 use super::provider_port::AccountProviders;
 
+use folder::FileId;
 pub use folder::{CheckedDir, Children, FolderRule, Problem, Refused, open_dir_below};
 pub use snapshot::{LoginSnapshot, snapshot_home_login};
 pub use write::{WrittenLogin, write_login};
@@ -33,6 +34,7 @@ pub struct FoundLogin {
     layout: &'static LoginLayout,
     folder: CheckedDir,
     files: LoginFiles,
+    ids: Vec<(&'static str, FileId)>,
 }
 
 /// Every key a login yields, strongest first, and the side files that could not add to them.
@@ -50,10 +52,12 @@ impl FoundLogin {
         folder: CheckedDir,
         budget: &mut usize,
     ) -> Result<Option<Self>, Refused> {
-        let mut files = Vec::new();
+        let (mut files, mut ids) = (Vec::new(), Vec::new());
         for file in layout.files {
-            if let Some(bytes) = folder.read_file(Path::new(file.name), file.max_bytes, budget)? {
+            let read = folder.read_identified(Path::new(file.name), file.max_bytes, budget)?;
+            if let Some((id, bytes)) = read {
                 files.push((file.name, bytes));
+                ids.push((file.name, id));
             }
         }
         Ok((!files.is_empty()).then(|| Self {
@@ -62,6 +66,7 @@ impl FoundLogin {
             layout,
             folder,
             files: LoginFiles::new(files),
+            ids,
         }))
     }
 
