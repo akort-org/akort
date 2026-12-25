@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 
 use crate::AcpConfig;
 use crate::binary::{BinaryLookup, resolve_binary};
+use crate::covers::{Covers, Desktop, text};
 use crate::isolation::KeyringIsolation;
 use crate::login::check_home;
 
@@ -22,29 +23,65 @@ pub struct ManagedLaunch {
     /// The folder below the home that holds the login, passed as `--app-data-dir`.
     pub app_data: &'static str,
     pub keyring: KeyringIsolation,
-    /// The folder with this user's session bus.
-    pub run_user: PathBuf,
+    pub desktop: Desktop,
 }
 
 impl ManagedLaunch {
+    /// What to cover for a launch on `home`; refused when that would hide something the launch needs.
+    pub(crate) fn covers(
+        &self,
+        config: &AcpConfig,
+        home: &Path,
+        launch: &LaunchPlace,
+    ) -> Result<Covers, String> {
+        let user_homes = self.user_homes(config, launch);
+        let covers = Covers::find(&self.desktop, &user_homes)?;
+        if let Some(state_dir) = &config.state_dir {
+            covers.check_visible("Akort's state folder", state_dir)?;
+        }
+        covers.check_visible("the account home", home)?;
+        if let Some(worktree) = &launch.worktree {
+            covers.check_visible("the worktree", worktree)?;
+        }
+        Ok(covers)
+    }
+
+    fn user_homes<'a>(&'a self, config: &'a AcpConfig, launch: &'a LaunchPlace) -> Vec<&'a Path> {
+        let launch_home = launch.home.as_deref();
+        launch_home
+            .into_iter()
+            .chain(config.env.get("HOME").map(Path::new))
+            .chain(self.lookup.user_home.as_deref())
+            .collect()
+    }
+
     /// `binary` on the account's home, and out of reach of the keyring.
     pub(crate) fn agent_on(
         &self,
         binary: PathBuf,
-        agent_args: &[String],
+        config: &AcpConfig,
         home: &Path,
+        launch: &LaunchPlace,
     ) -> Result<LocalLoginCommand, String> {
-        let shown = home
-            .to_str()
-            .ok_or_else(|| format!("account home {} is not a UTF-8 path", home.display()))?;
-        let own = [self.home_flag, shown, "--app-data-dir", self.app_data];
-        let args = agent_args.iter().cloned();
+        let covers = self.covers(config, home, launch)?;
+        covers.check_visible("the Antigravity CLI", &binary)?;
+        let shown = text(home)?;
+        let own = [self.home_flag, &shown, "--app-data-dir", self.app_data];
+        let args = config.args.iter().cloned();
         let command = LocalLoginCommand {
             binary,
             args: args.chain(own.map(str::to_owned)).collect(),
         };
-        self.keyring.wrap(command, home, &self.run_user)
+        self.keyring.wrap(command, home, &covers)
     }
+}
+
+/// Where the launch itself runs, apart from the account.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LaunchPlace {
+    /// Its `HOME`, whose live CLI folders the account home must not overlap.
+    home: Option<PathBuf>,
+    worktree: Option<PathBuf>,
 }
 
 pub(crate) struct ManagedHosts {
@@ -56,8 +93,7 @@ pub(crate) struct ManagedHosts {
 #[derive(Clone)]
 struct Admitted {
     account_key: String,
-    /// `HOME` of the launch, whose live CLI folders the account home must not overlap.
-    launch_home: Option<PathBuf>,
+    place: LaunchPlace,
 }
 
 impl ManagedHosts {
@@ -90,7 +126,10 @@ impl ManagedHosts {
     ) -> Result<(), PoolError> {
         let admitted = Admitted {
             account_key: key.account_key.clone(),
-            launch_home: spec.env.get("HOME").map(PathBuf::from),
+            place: LaunchPlace {
+                home: spec.env.get("HOME").map(PathBuf::from),
+                worktree: Some(spec.cwd.clone()).filter(|cwd| cwd.is_absolute()),
+            },
         };
         self.verify(slot, config, &admitted)?;
         self.admitted.lock().insert(slot.to_owned(), admitted);
@@ -117,13 +156,7 @@ impl ManagedHosts {
             .state_dir
             .as_deref()
             .ok_or_else(|| refused("state_dir is not configured".into()))?;
-        let user_homes: Vec<&Path> = admitted
-            .launch_home
-            .as_deref()
-            .into_iter()
-            .chain(config.env.get("HOME").map(Path::new))
-            .chain(self.launch.lookup.user_home.as_deref())
-            .collect();
+        let user_homes = self.launch.user_homes(config, &admitted.place);
         let account = &admitted.account_key;
         let home = resolve_and_verify_launch_home(state_dir, provider, account, None, &user_homes)
             .map_err(refused)?
@@ -137,6 +170,9 @@ impl ManagedHosts {
                 "account {account} is not signed in: {problem}; add this account again in Settings, Accounts"
             ))
         })?;
+        self.launch
+            .covers(config, &home, &admitted.place)
+            .map_err(refused)?;
         Ok(home)
     }
 
@@ -154,7 +190,7 @@ impl ManagedHosts {
         let binary = resolve_binary(&self.launch.lookup)
             .map_err(|missing| PoolError::LaunchRefused(missing.0))?;
         self.launch
-            .agent_on(binary, &config.args, &home)
+            .agent_on(binary, config, &home, &admitted.place)
             .map_err(PoolError::LaunchRefused)
     }
 }

@@ -15,10 +15,11 @@ use akort_providers::provider::{
     ProviderSettings, ProviderUnavailable, RuntimeWiring,
 };
 
-use crate::account_home::ManagedLaunch;
+use crate::account_home::{LaunchPlace, ManagedLaunch};
 use crate::binary::{BinaryLookup, check_available, resolve_binary};
+use crate::covers::Desktop;
 use crate::host_files::HostRoot;
-use crate::isolation::{KeyringIsolation, default_run_user};
+use crate::isolation::KeyringIsolation;
 use crate::lifecycle::AbandonedHosts;
 use crate::login::{APP_DATA, LoginAccount, TRACES};
 use crate::{AcpConfig, AcpRuntime};
@@ -83,7 +84,7 @@ impl AntigravityProvider {
             home_flag: HOME_FLAG,
             app_data: APP_DATA,
             keyring,
-            run_user: default_run_user(),
+            desktop: Desktop::of_this_process(),
         };
         let mut roots = Vec::new();
         if let Some(state_dir) = &settings.state_dir {
@@ -160,10 +161,11 @@ impl BrowserLogin for AntigravityProvider {
     }
 
     fn command(&self, home: &Path) -> Result<LocalLoginCommand, ProviderUnavailable> {
+        self.launch.keyring.bwrap().map_err(ProviderUnavailable)?;
         let binary = resolve_binary(&self.launch.lookup)?;
         let mut command = self
             .launch
-            .agent_on(binary, &self.config.args, home)
+            .agent_on(binary, &self.config, home, &LaunchPlace::default())
             .map_err(ProviderUnavailable)?;
         command.args.push("--login".into());
         Ok(command)

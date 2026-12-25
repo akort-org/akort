@@ -68,6 +68,7 @@ fn a_new_host_is_not_created_through_a_link() {
     std::fs::create_dir(&elsewhere).unwrap();
     symlink(&elsewhere, root.path().join("slot")).unwrap();
     assert!(root.create(&root.folder("slot", "i1")).is_err());
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     assert!(root.create(&root.folder("other", "i1")).is_ok());
 }
 

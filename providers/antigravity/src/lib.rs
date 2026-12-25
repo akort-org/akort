@@ -3,6 +3,7 @@
 mod account_home;
 mod agent_process;
 mod binary;
+mod covers;
 mod fifo;
 mod host_files;
 mod identity;
@@ -52,6 +53,7 @@ use account_home::ManagedHosts;
 pub use account_home::ManagedLaunch;
 use agent_process::AgentProcess;
 pub use binary::BinaryLookup;
+pub use covers::Desktop;
 use host_files::{BINDINGS_FILE, HOST_FILE, HostFolder, HostRoot, uri_of, write_durably};
 pub use isolation::KeyringIsolation;
 

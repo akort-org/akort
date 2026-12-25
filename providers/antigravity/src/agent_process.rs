@@ -24,6 +24,8 @@ pub(crate) struct AgentProcess {
     /// `child` is bubblewrap, and signals to it would not reach the agent.
     wrapped: bool,
     info: Option<InfoPipe>,
+    /// The agent's pid and start identity, once known.
+    agent: Option<(u32, String)>,
 }
 
 impl AgentProcess {
@@ -32,6 +34,7 @@ impl AgentProcess {
             child: command.spawn()?,
             wrapped: false,
             info: None,
+            agent: None,
         })
     }
 
@@ -54,6 +57,7 @@ impl AgentProcess {
             child: command.spawn()?,
             wrapped: true,
             info: Some(info.into()),
+            agent: None,
         })
     }
 
@@ -74,7 +78,9 @@ impl AgentProcess {
                 })?,
             None => self.child.id(),
         };
-        pid.and_then(|pid| Some((pid, ProcfsHost::start_identity(pid)?)))
+        self.agent = pid.and_then(|pid| Some((pid, ProcfsHost::start_identity(pid)?)));
+        self.agent
+            .clone()
             .ok_or_else(|| PoolError::Launch("acp: host has no start identity".into()))
     }
 
@@ -90,8 +96,13 @@ impl AgentProcess {
         }
     }
 
-    /// The child is not reaped yet, so its pid still names its own group, which the wrapped agent shares.
+    /// The child is not reaped yet, so its pid still names its own group; an agent that left it is killed by its pid.
     fn kill_all(&mut self) {
+        if self.wrapped
+            && let Some((pid, start_identity)) = &self.agent
+        {
+            kill_verified(&ProcfsHost, *pid, start_identity);
+        }
         #[cfg(unix)]
         if self.wrapped
             && let Some(group) = self.child.id().and_then(typed_pid)
@@ -126,7 +137,7 @@ impl AgentProcess {
             };
         }
         if !agent.exited().await {
-            kill_verified(&agent);
+            kill_verified(agent.host.as_ref(), agent.pid, &agent.start_identity);
             if !agent.exited().await {
                 return false;
             }
@@ -148,22 +159,21 @@ fn typed_pid(pid: u32) -> Option<rustix::process::Pid> {
 }
 
 #[cfg(target_os = "linux")]
-fn kill_verified(agent: &HostProof) {
+fn kill_verified(host: &dyn ProcessHost, pid: u32, start_identity: &str) {
     use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
-    let Some(pidfd) =
-        typed_pid(agent.pid).and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok())
+    let Some(pidfd) = typed_pid(pid).and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok())
     else {
         return;
     };
     // Checked after opening, so the pidfd cannot name a process that took over the pid.
-    if agent.host.inspect(agent.pid, &agent.start_identity) == Liveness::Alive {
+    if host.inspect(pid, start_identity) == Liveness::Alive {
         let _ = pidfd_send_signal(&pidfd, Signal::KILL);
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn kill_verified(_agent: &HostProof) {}
+fn kill_verified(_host: &dyn ProcessHost, _pid: u32, _start_identity: &str) {}
 
 #[cfg(unix)]
 async fn wrapped_pid(info: InfoPipe) -> std::io::Result<u32> {
