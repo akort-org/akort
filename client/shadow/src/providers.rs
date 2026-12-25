@@ -37,6 +37,7 @@ const NO_HOOKS: v1::ProviderHooks = v1::ProviderHooks {
     endpoint: false,
     isolated_home: false,
     endpoint_accepts_stored_key: false,
+    login_paste_code: false,
 };
 
 const CLI_ACCOUNT: v1::ProviderHooks = v1::ProviderHooks {
@@ -105,8 +106,10 @@ static PROVIDERS: [DemoProvider; 5] = [
         terminal_command: "antigravity",
         letters: "Ag",
         rgb: [0x271F3F, 0x3D2F60, 0xA78BFA],
-        // `login_paste_code` is set here once the proto has it.
-        hooks: CLI_ACCOUNT,
+        hooks: v1::ProviderHooks {
+            login_paste_code: true,
+            ..CLI_ACCOUNT
+        },
         turn_support: [S, S, S, S, P, S, S, P, S],
         turn_notes: &[(
             "low_memory",

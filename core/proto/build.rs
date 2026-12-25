@@ -36,6 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         // Sorted maps keep re-encoded command bytes, and so idempotency digests, deterministic.
         .btree_map(".")
+        // `account_login.rs` writes their `Debug`, which hides the code and the sign-in link.
+        .skip_debug([
+            "akort.v1.ContinueAccountLoginRequest",
+            "akort.v1.ContinueAccountLoginResponse",
+        ])
         .file_descriptor_set_path(out_dir.join("akort_v1_descriptor.bin"))
         .compile_protos(&inputs, &[include_root])?;
     Ok(())

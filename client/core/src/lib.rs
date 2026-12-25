@@ -27,11 +27,11 @@ pub mod transcripts;
 pub use client::ShutdownProbe;
 pub use client::{
     AkortClient, ArtifactStream, Inbound, PairingInput, RemoteRoute, RouteHop, RouteKind, Rpc,
-    fetch_artifact_request, get_model_approval_policy_request, get_project_favicon_request,
-    get_project_request, get_update_status_request, invoke_browser_tool_request,
-    list_account_sources_request, list_import_items_request, list_project_records_request,
-    list_review_guide_request, list_tab_bindings_request, list_thread_read_grants_request,
-    list_transcript_bounded_request, mint_bridge_token_request,
+    continue_account_login_request, fetch_artifact_request, get_model_approval_policy_request,
+    get_project_favicon_request, get_project_request, get_update_status_request,
+    invoke_browser_tool_request, list_account_sources_request, list_import_items_request,
+    list_project_records_request, list_review_guide_request, list_tab_bindings_request,
+    list_thread_read_grants_request, list_transcript_bounded_request, mint_bridge_token_request,
 };
 pub use command::Command;
 pub use error::{ClientError, PairingFailure};

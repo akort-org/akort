@@ -13,6 +13,7 @@ use crate::storage::Store;
 use crate::{mesh, mission, plan_engine};
 
 mod accessors;
+mod account_login;
 mod activation;
 /// Wire validators run in `Command::validate`, which refuses before any receipt row is written.
 mod admit;

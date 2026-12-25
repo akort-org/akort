@@ -1,10 +1,13 @@
 //! Agent Client Protocol runtimes on detached FIFO-backed hosts that outlive akortd (see `AcpLauncher`).
 
 mod account_home;
+mod agent_process;
 mod binary;
 mod fifo;
 mod identity;
+mod isolation;
 mod lifecycle;
+mod login;
 pub mod provider;
 #[cfg(all(test, unix))]
 mod test_support;
@@ -20,13 +23,12 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Child;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
-use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost};
+use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::session::ProviderSignal;
 use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
@@ -47,8 +49,10 @@ use akort_providers::shared_host::{
 use akort_providers::shim::McpBridge;
 
 use account_home::ManagedHosts;
-pub use account_home::{KeyringIsolation, ManagedLaunch};
+pub use account_home::ManagedLaunch;
+use agent_process::AgentProcess;
 pub use binary::BinaryLookup;
+pub use isolation::KeyringIsolation;
 
 const PROTOCOL_VERSION: u64 = 1;
 const URI_SCHEME: &str = "acp-fifo://";
@@ -147,7 +151,7 @@ pub struct AcpHost {
     dir: PathBuf,
     record: HostRecord,
     conn: Arc<Conn>,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<AgentProcess>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -595,14 +599,17 @@ impl AcpLauncher {
         Ok((conn, task))
     }
 
-    fn spawn_agent(&self, slot: &str, dir: &Path) -> Result<Child, PoolError> {
+    fn spawn_agent(&self, slot: &str, dir: &Path) -> Result<AgentProcess, PoolError> {
         let io = |what: &str, error: std::io::Error| {
             PoolError::Launch(format!("acp: {what} in {}: {error}", dir.display()))
         };
-        let (binary, home_args) = match &self.managed {
-            Some(managed) => managed.command(slot)?,
-            None => (self.config.binary.clone(), Vec::new()),
+        let isolated = match &self.managed {
+            Some(managed) => Some(managed.command(slot, &self.config.args)?),
+            None => None,
         };
+        let binary = isolated
+            .as_ref()
+            .map_or(&self.config.binary, |isolated| &isolated.binary);
         std::fs::create_dir_all(dir).map_err(|error| io("create host dir", error))?;
         for name in [STDIN_FIFO, STDOUT_FIFO] {
             fifo::create(&dir.join(name)).map_err(|error| io("mkfifo", error))?;
@@ -623,10 +630,8 @@ impl AcpLauncher {
             .map(|spec| spec.cwd.as_path())
             .filter(|cwd| cwd.is_absolute())
             .unwrap_or(dir);
-        let mut command = tokio::process::Command::new(&binary);
+        let mut command = tokio::process::Command::new(binary);
         command
-            .args(&self.config.args)
-            .args(home_args)
             .envs(&self.config.env)
             .envs(spec.iter().flat_map(|spec| &spec.env))
             .env_remove(ENV_AGENT_TOKEN)
@@ -637,7 +642,14 @@ impl AcpLauncher {
             .kill_on_drop(false);
         #[cfg(unix)]
         command.process_group(0);
-        command.spawn().map_err(|error| {
+        let spawned = match &isolated {
+            Some(isolated) => AgentProcess::spawn_wrapped(command, &isolated.args),
+            None => {
+                command.args(&self.config.args);
+                AgentProcess::spawn(command)
+            }
+        };
+        spawned.map_err(|error| {
             let message = format!("acp: spawn {}: {error}", binary.display());
             match error.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
@@ -652,21 +664,17 @@ impl AcpLauncher {
         let mut child = self.spawn_agent(slot, dir).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(dir);
         })?;
-        let identified = child
-            .id()
-            .and_then(|pid| Some((pid, ProcfsHost::start_identity(pid)?)));
-        let connected = match identified {
-            Some(_) => self.connect_pipes(dir),
-            None => Err(PoolError::Launch("acp: host has no start identity".into())),
+        let identified = child.identify(self.config.request_timeout).await;
+        let connected = match &identified {
+            Ok(_) => self.connect_pipes(dir),
+            Err(error) => Err(error.clone()),
         };
         let handshake = match &connected {
             Ok((conn, _)) => self.handshake(conn).await,
             Err(error) => Err(error.clone()),
         };
         let recorded = handshake.and_then(|capabilities| {
-            let (pid, start_identity) = identified
-                .clone()
-                .ok_or_else(|| PoolError::Launch("acp: host has no start identity".into()))?;
+            let (pid, start_identity) = identified?;
             let record = HostRecord {
                 pid,
                 start_identity,
@@ -691,8 +699,7 @@ impl AcpLauncher {
                     conn.close("host failed to start".into());
                     task.abort();
                 }
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                let error = child.abort(error, &dir.join(STDERR_FILE)).await;
                 let _ = std::fs::remove_dir_all(dir);
                 Err(error)
             }
@@ -741,27 +748,15 @@ impl AcpLauncher {
         };
         let signaled = terminate_verified(self.process_host.as_ref(), &launch)?;
         let child = host.child.lock().take();
+        let agent = HostProof {
+            host: self.process_host.clone(),
+            pid: host.record.pid,
+            start_identity: host.record.start_identity.clone(),
+            grace: self.config.term_grace,
+        };
         let exited = match child {
-            Some(mut child) => {
-                match tokio::time::timeout(self.config.term_grace, child.wait()).await {
-                    Ok(waited) => waited.is_ok(),
-                    Err(_) => {
-                        let _ = child.start_kill();
-                        child.wait().await.is_ok()
-                    }
-                }
-            }
-            None if signaled == TerminateOutcome::NotRunning => true,
-            None => {
-                HostProof {
-                    host: self.process_host.clone(),
-                    pid: host.record.pid,
-                    start_identity: host.record.start_identity.clone(),
-                    grace: self.config.term_grace,
-                }
-                .exited()
-                .await
-            }
+            Some(child) => child.stop(agent).await,
+            None => signaled == TerminateOutcome::NotRunning || agent.exited().await,
         };
         if !exited {
             return Err(PoolError::Unverified(format!(
@@ -828,13 +823,10 @@ impl HostLauncher for AcpLauncher {
         if handle.conn.closed.lock().is_some() {
             return false;
         }
+        let (host, record) = (self.process_host.as_ref(), &handle.record);
         match handle.child.lock().as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
-            None => {
-                self.process_host
-                    .inspect(handle.record.pid, &handle.record.start_identity)
-                    == Liveness::Alive
-            }
+            Some(child) => child.is_running(host, record.pid, &record.start_identity),
+            None => host.inspect(record.pid, &record.start_identity) == Liveness::Alive,
         }
     }
 
@@ -1971,6 +1963,7 @@ async fn settled_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use akort_daemon_containment::process::ProcfsHost;
     use akort_daemon_kernel::session::QuotaWindowKind;
 
     /// A connection with no agent behind it; the returned receiver keeps its stdin pipe writable.

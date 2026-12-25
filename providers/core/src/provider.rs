@@ -9,7 +9,8 @@ use akort_daemon_containment::containment::ContainmentPolicy;
 use akort_daemon_containment::process::ProcessHost;
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
+    SideFile,
 };
 use akort_daemon_kernel::provider_catalog::{EndpointRules, HomeContract, ProviderMeta};
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
@@ -51,6 +52,7 @@ pub trait IdentityExtractor: Send + Sync {
 }
 
 pub trait BrowserLogin: Send + Sync {
+    fn style(&self) -> LoginStyle;
     fn command(&self, home: &Path) -> Result<LocalLoginCommand, ProviderUnavailable>;
     /// Whether `command` could run here, without a home and without logging a choice.
     fn available(&self) -> Result<(), ProviderUnavailable>;

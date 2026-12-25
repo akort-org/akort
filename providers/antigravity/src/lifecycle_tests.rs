@@ -1,7 +1,7 @@
 use akort_providers::pool::RuntimeAdapter;
 
 use super::*;
-use crate::test_support::{ACCOUNT, World, key};
+use crate::test_support::{ACCOUNT, World, has_bwrap, key};
 
 fn old_hosts(world: &World) -> UnisolatedHosts {
     UnisolatedHosts::new(Some(&world.state_dir()), "antigravity")
@@ -67,6 +67,9 @@ async fn two_sessions_retired_at_once_both_count() {
 
 #[tokio::test]
 async fn anything_but_the_exact_binding_is_refused_and_changes_nothing() {
+    if !has_bwrap() {
+        return;
+    }
     let world = World::new();
     world.register(ACCOUNT).await;
     let runtime = world.unisolated(world.agent(true));

@@ -3,7 +3,8 @@ use std::path::Path;
 use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
+    SideFile,
 };
 use akort_daemon_kernel::provider_catalog::{EndpointRules, ProviderBadge, ProviderMeta};
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey, SessionLaunch};
@@ -121,6 +122,9 @@ impl IdentityExtractor for Fake {
 }
 
 impl BrowserLogin for Fake {
+    fn style(&self) -> LoginStyle {
+        LoginStyle::OpensBrowser
+    }
     fn command(&self, _: &Path) -> Result<LocalLoginCommand, ProviderUnavailable> {
         Err(ProviderUnavailable("fake".into()))
     }

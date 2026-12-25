@@ -50,6 +50,7 @@ const SIGNS_IN: v1::ProviderHooks = v1::ProviderHooks {
     endpoint: false,
     isolated_home: true,
     endpoint_accepts_stored_key: false,
+    login_paste_code: false,
 };
 
 const NO_HOOKS: v1::ProviderHooks = v1::ProviderHooks {
@@ -59,6 +60,7 @@ const NO_HOOKS: v1::ProviderHooks = v1::ProviderHooks {
     endpoint: false,
     isolated_home: false,
     endpoint_accepts_stored_key: false,
+    login_paste_code: false,
 };
 
 const ENDPOINT: v1::ProviderHooks = v1::ProviderHooks {

@@ -38,6 +38,8 @@ service EnvironmentService {
 
   rpc RegisterPushToken(RegisterPushTokenRequest) returns (Receipt);
   rpc LaunchLocalAccountLogin(LaunchLocalAccountLoginRequest) returns (Receipt);
+  // Owner only and never a command: no receipt, no idempotency digest, and the code is not stored.
+  rpc ContinueAccountLogin(ContinueAccountLoginRequest) returns (ContinueAccountLoginResponse);
 }
 
 enum ConnectionRouteKind {
@@ -522,4 +524,27 @@ message LaunchLocalAccountLoginRequest {
   optional string callback_uri = 5;
   // Display name of a new account; once its login succeeds it is added under this label. Never set with source_id.
   optional string account_name = 6;
+}
+
+enum AccountLoginState {
+  ACCOUNT_LOGIN_STATE_STARTING = 0;
+  ACCOUNT_LOGIN_STATE_AWAITING_CODE = 1;
+  ACCOUNT_LOGIN_STATE_FINISHING = 2;
+  // The receipt of LaunchLocalAccountLogin says how it ended.
+  ACCOUNT_LOGIN_STATE_ENDED = 3;
+}
+
+// Reports a running account login; with a code it also hands that code to it, once per login.
+message ContinueAccountLoginRequest {
+  Target target = 1;
+  // The client_request_id of the LaunchLocalAccountLogin that started it.
+  string client_request_id = 2;
+  // The pasted code or the whole landing URL: one line of 1 to 2048 printable ASCII bytes.
+  optional string code = 3;
+}
+
+message ContinueAccountLoginResponse {
+  optional AccountLoginState state = 1;
+  // Empty until the login has printed its link.
+  string sign_in_url = 2;
 }

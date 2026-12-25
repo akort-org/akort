@@ -12280,3 +12280,45 @@ async fn r5_f922_validation_ttl_and_pair_retry_parity() {
         v1::ReceiptPhase::Completed
     );
 }
+
+/// The sign-in call is direct on both backends: the same refusals, and never a receipt to look up.
+#[tokio::test]
+async fn continue_account_login_parity() {
+    let seen = parity(|b| async move {
+        let request = |environment_id: &str, code: Option<&str>| v1::ContinueAccountLoginRequest {
+            target: Some(v1::Target {
+                environment_id: environment_id.into(),
+                ..env()
+            }),
+            client_request_id: akort_proto::new_request_id(),
+            code: code.map(str::to_owned),
+        };
+        let here = env().environment_id;
+        let mut seen = Vec::new();
+        for request in [
+            request(&here, None),
+            request(&here, Some("4/code")),
+            request(&here, Some("two\nlines")),
+            request("env-elsewhere", Some("4/code")),
+        ] {
+            let answer = b.client.continue_account_login(request).await;
+            seen.push(
+                answer
+                    .map(drop)
+                    .map_err(|error| (variant(&error), error.to_string())),
+            );
+        }
+        b.close();
+        seen
+    })
+    .await;
+    let kinds: Vec<_> = seen
+        .iter()
+        .map(|r| r.as_ref().unwrap_err().0.as_str())
+        .collect();
+    let unsupported = "IncompatibleProtocol";
+    assert_eq!(
+        kinds,
+        [unsupported, unsupported, "InvalidArgument", "NotFound"]
+    );
+}
