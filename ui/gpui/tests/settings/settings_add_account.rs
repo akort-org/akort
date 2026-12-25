@@ -354,6 +354,30 @@ fn a_blocked_sign_in_says_why_and_the_other_ways_stay_open(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn an_open_sign_in_cannot_start_again_while_the_provider_is_blocked(cx: &mut TestAppContext) {
+    const AGAIN: &str = "add-account-again";
+    let blocker = "add-account-blocker:No browser can be opened here.";
+    let mut page = open(cx, Some("codex"));
+    start_client_work(&mut page);
+    page.list_providers(|providers| {
+        let mut own = providers.iter_mut();
+        let codex = own.find(|provider| provider.provider_key == "codex");
+        codex.expect("codex").login_blocker = "No browser can be opened here.".to_owned();
+    });
+    assert!(page.has("add-account-started") && page.has(blocker));
+    page.click(AGAIN);
+    page.settle();
+    assert_eq!(page.host.sign_ins.lock().len(), 1);
+
+    page.list_providers(|_| {});
+    assert!(page.has("add-account-started") && !page.has(blocker));
+    page.host.answers.lock().push_back(Answer::Open);
+    page.click(AGAIN);
+    page.settle();
+    assert_eq!(page.host.sign_ins.lock().len(), 2, "it can start again");
+}
+
+#[gpui::test]
 fn a_host_that_lists_no_providers_says_so_and_adds_nothing(cx: &mut TestAppContext) {
     let mut page = open(cx, Some("codex"));
     page.write(NAME, "Client work");

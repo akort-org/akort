@@ -219,6 +219,7 @@ fn render_supports(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
+    account_setup::ensure_listing(session, cx);
     let seq = session.settings_visit_seq();
     if !session.snapshot.harnesses.is_empty()
         && first_time(session.entity_id, seq, "provider-capabilities", cx)

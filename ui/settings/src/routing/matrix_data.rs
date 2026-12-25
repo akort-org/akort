@@ -1,5 +1,6 @@
 //! Capability matrix data: levels, reasons and rows, with their fetch.
 
+use akort_client::ProviderListing;
 use akort_ui_session::providers::descriptor;
 
 use super::*;
@@ -105,6 +106,8 @@ pub(super) struct MatrixCellData {
 
 #[derive(Clone)]
 pub(super) struct MatrixRowData {
+    /// The host's provider list has not arrived, so what it lists is unknown.
+    is_loading: bool,
     pub(super) harness_key: String,
     pub(super) label: String,
     pub(super) group: MatrixFilter,
@@ -113,6 +116,7 @@ pub(super) struct MatrixRowData {
 
 const CONNECT_FIRST: &str = "Connect this provider to check what it supports.";
 const NOT_REPORTED: &str = "This capability is not reported by this host.";
+const LOADING: &str = "Loading what this host reports…";
 
 /// Reasons the host sends as codes while a provider is not ready.
 fn is_not_ready(reason: &str) -> bool {
@@ -122,13 +126,27 @@ fn is_not_ready(reason: &str) -> bool {
     )
 }
 
-/// The host's own reason, or a neutral one for the level when it gave none.
-fn cell_reason(cap: &v1::Capability, level: CapLevel, connected: bool) -> String {
+/// The host's own reason, else its listed note for the same support, else a neutral one for the level.
+fn cell_reason(
+    cap: &v1::Capability,
+    listed: Option<&v1::Capability>,
+    level: CapLevel,
+    connected: bool,
+) -> String {
     if is_not_ready(&cap.reason) || (cap.reason.is_empty() && !connected) {
         return CONNECT_FIRST.to_owned();
     }
     if !cap.reason.is_empty() {
         return cap.reason.clone();
+    }
+    let same_support = |row: &&v1::Capability| {
+        CapLevel::from_proto(row.support) == CapLevel::from_proto(cap.support)
+    };
+    if let Some(row) = listed
+        .filter(same_support)
+        .filter(|row| !row.reason.is_empty())
+    {
+        return row.reason.clone();
     }
     match level {
         CapLevel::Full => "This provider supports it.",
@@ -145,26 +163,26 @@ fn matrix_cell(
     live: Option<&[v1::Capability]>,
     listed: Option<&v1::ProviderDescriptor>,
     connected: bool,
+    is_loading: bool,
 ) -> MatrixCellData {
-    let row = |caps: &[v1::Capability]| caps.iter().find(|cap| cap.key == key).cloned();
-    let listed = listed.filter(|_| connected);
-    let cap = live
-        .and_then(row)
-        .or_else(|| listed.and_then(|provider| row(&provider.turn_support)));
-    match cap {
+    let live = live.and_then(|caps| caps.iter().find(|cap| cap.key == key));
+    let listed = listed
+        .filter(|_| connected)
+        .and_then(|provider| provider.turn_support.iter().find(|cap| cap.key == key));
+    match live.or(listed) {
         Some(cap) => {
-            let level = cap_level_from_row(&cap, connected);
+            let level = cap_level_from_row(cap, connected);
             MatrixCellData {
                 level,
-                reason: cell_reason(&cap, level, connected),
+                reason: cell_reason(cap, listed, level, connected),
             }
         }
         None => MatrixCellData {
             level: CapLevel::Unverified,
-            reason: if connected {
-                NOT_REPORTED
-            } else {
-                CONNECT_FIRST
+            reason: match (connected, is_loading) {
+                (false, _) => CONNECT_FIRST,
+                (true, true) => LOADING,
+                (true, false) => NOT_REPORTED,
             }
             .to_owned(),
         },
@@ -207,6 +225,7 @@ pub(super) fn build_matrix_rows(
         (rank(h), place, &h.label)
     });
 
+    let is_loading = snapshot.provider_listing == ProviderListing::Unloaded;
     harnesses
         .into_iter()
         .map(|(h, listed)| {
@@ -226,10 +245,12 @@ pub(super) fn build_matrix_rows(
             let live = cache.get(&h.harness_key).map(Vec::as_slice);
             let listed = listed.map(|(_, provider)| provider);
             MatrixRowData {
+                is_loading,
                 harness_key: h.harness_key.clone(),
                 label: h.label.clone(),
                 group,
-                caps: MATRIX_COLS.map(|(key, _)| matrix_cell(key, live, listed, connected)),
+                caps: MATRIX_COLS
+                    .map(|(key, _)| matrix_cell(key, live, listed, connected, is_loading)),
             }
         })
         .collect()
@@ -298,10 +319,10 @@ pub(super) fn record_capabilities(results: Vec<(String, Result<Vec<v1::Capabilit
     st.capabilities_unread = unread;
 }
 
-/// What to say when the host did not answer for connected providers in `rows`, and what they show instead.
+/// What to say when the host did not answer for connected providers in `rows`, and what they show instead; silent while its list loads.
 pub(super) fn built_in_notice(rows: &[MatrixRowData], unread: &HashSet<String>) -> Option<String> {
     let connected = |row: &&MatrixRowData| {
-        matches!(row.group, MatrixFilter::Connected | MatrixFilter::CustomAcp)
+        !row.is_loading && matches!(row.group, MatrixFilter::Connected | MatrixFilter::CustomAcp)
     };
     let shown: Vec<&MatrixRowData> = rows.iter().filter(connected).collect();
     let unanswered: Vec<&str> = shown

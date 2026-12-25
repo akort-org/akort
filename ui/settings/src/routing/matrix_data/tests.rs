@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use akort_client::ProviderListing;
 use v1::CapabilitySupport::{self, Partial, Supported, Unavailable, Unknown};
 
 use super::*;
@@ -248,4 +247,84 @@ fn matrix_columns_and_colors_hold() {
     assert_eq!(CapLevel::from_proto(None), CapLevel::Unverified);
     assert_eq!(CapLevel::None.cell_color(true), theme::INK);
     assert_eq!(CapLevel::Unverified.cell_color(true), theme::INK);
+}
+
+/// The local provider's notes, as the host lists them.
+const LOCAL_NOTES: [(&str, CapabilitySupport, &str); 9] = [
+    ("tools", Supported, "Reported by the local server."),
+    ("mcp", Supported, "Reported by the local server."),
+    (
+        "images",
+        Partial,
+        "Vision depends on the served /v1/models checkpoint.",
+    ),
+    (
+        "plan",
+        Partial,
+        "Plan mode uses structured tool calls over OpenAI /v1.",
+    ),
+    (
+        "resume",
+        Partial,
+        "Resume replays compacted transcript over local prefix cache.",
+    ),
+    ("subagents", Supported, "Reported by the local server."),
+    (
+        "effort",
+        Unavailable,
+        "Reasoning effort is not exposed by this endpoint.",
+    ),
+    (
+        "cost",
+        Partial,
+        "Local GPU compute reports slot hours instead of cloud tokens.",
+    ),
+    (
+        "low_memory",
+        Supported,
+        "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess).",
+    ),
+];
+
+#[test]
+fn matrix_live_rows_without_a_reason_keep_the_listed_notes() {
+    let snapshot = snapshot(
+        vec![harness("local-v1", "local-v1")],
+        vec![provider("local_v1", &LOCAL_NOTES)],
+    );
+    let mut live = LOCAL_NOTES.map(|(key, support, _)| capability(key, support, ""));
+    live[8].reason = "Live.".to_owned();
+    for (column, (_, support, note)) in LOCAL_NOTES.into_iter().enumerate() {
+        let level = CapLevel::from_proto(Some(support as i32));
+        let reason = if column == 8 { "Live." } else { note };
+        assert_eq!(cell(&snapshot, &live, column), is(level, reason));
+    }
+    live[2].support = Some(Unavailable as i32);
+    assert_eq!(
+        cell(&snapshot, &live, 2),
+        is(CapLevel::None, "Not available with this provider."),
+        "a note for another level is not shown"
+    );
+}
+
+#[test]
+fn matrix_claims_nothing_while_the_provider_list_loads() {
+    let mut loading = snapshot(vec![harness("codex", "codex")], Vec::new());
+    loading.provider_listing = ProviderListing::Unloaded;
+    let unread = HashSet::from(["codex".to_owned()]);
+    let notice = |snapshot: &StoreSnapshot| {
+        built_in_notice(&build_matrix_rows(snapshot, &HashMap::new()), &unread)
+    };
+    assert_eq!(cell(&loading, &[], 0), is(CapLevel::Unverified, LOADING));
+    let live = [capability("tools", Supported, "Live.")];
+    assert_eq!(cell(&loading, &live, 0), is(CapLevel::Full, "Live."));
+    assert_eq!(notice(&loading), None);
+    for listing in [ProviderListing::HostTooOld, ProviderListing::Denied] {
+        loading.provider_listing = listing;
+        assert_eq!(
+            cell(&loading, &[], 0),
+            is(CapLevel::Unverified, NOT_REPORTED)
+        );
+        assert!(notice(&loading).is_some());
+    }
 }

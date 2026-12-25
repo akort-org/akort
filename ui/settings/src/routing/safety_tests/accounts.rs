@@ -538,3 +538,28 @@ fn add_account_reads_a_missing_or_blocked_list_once_per_visit(cx: &mut TestAppCo
         assert!(!reads_the_list(&mut h), "a repaint does not read it again");
     }
 }
+
+#[gpui::test]
+fn compare_and_provider_pages_read_an_unloaded_provider_list_once_per_visit(
+    cx: &mut TestAppContext,
+) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    for page in [SettingsPage::CompareProviders, provider("codex")] {
+        for (providers, reads) in [
+            (listing(five_providers()), false),
+            (ProviderListing::Unloaded, true),
+        ] {
+            show(&mut h, SettingsPage::Models);
+            h.drive();
+            list(&mut h, providers.clone());
+            h.session.update(&mut h.vcx, |s, cx| {
+                s.last_error = Some("before".to_owned());
+                s.open_settings(page.clone(), cx);
+            });
+            assert_eq!(reads_the_list(&mut h), reads, "{page:?}: {providers:?}");
+            list(&mut h, providers.clone());
+            assert!(!reads_the_list(&mut h), "a repaint does not read it again");
+        }
+    }
+}

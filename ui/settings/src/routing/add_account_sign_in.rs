@@ -112,11 +112,18 @@ pub(super) fn render_sign_in(
     let blocker = binding.and_then(|bound| blocker(snapshot, bound));
     let blocked = blocker.clone().or(blocked);
     let provider = binding.and_then(|bound| descriptor(snapshot, &bound.provider));
-    let blocker_notice = provider.and_then(|provider| render_blocker(provider, bump));
+    let blocker_notice = || provider.and_then(|provider| render_blocker(provider, bump));
     if let Some((sign_in, step)) = sign_in.zip(code_step) {
         return render_code_step(session, sign_in, step, bump, cx);
     }
     if let Some(((sign_in, phase), title)) = sign_in.zip(phase.as_ref()).zip(title) {
+        let started = |refusal: Option<String>, cx: &mut Context<DesktopSession>| {
+            let starting = *phase == NamedSignInPhase::Starting;
+            let refusal = refusal.map(|message| refusal_notice(message, bump));
+            let notices = blocker_notice().into_iter().chain(refusal);
+            let again = again_row(starting, blocked.clone(), cx);
+            render_started(sign_in, title, notices, again, bump)
+        };
         let ended = |message: String, cx: &mut Context<DesktopSession>| {
             col()
                 .debug_selector(|| "add-account-ended".to_owned())
@@ -127,7 +134,7 @@ pub(super) fn render_sign_in(
         match phase {
             NamedSignInPhase::Added => return render_connected(sign_in, title, bump, cx),
             NamedSignInPhase::Open => {
-                return render_started(sign_in, title, false, None, bump, cx);
+                return started(None, cx);
             }
             NamedSignInPhase::AlreadyConnected { label } => {
                 let message =
@@ -136,11 +143,11 @@ pub(super) fn render_sign_in(
             }
             NamedSignInPhase::Failed { message } => return ended(message.clone(), cx),
             NamedSignInPhase::Starting if sign_in.has_earlier_window() => {
-                return render_started(sign_in, title, true, None, bump, cx);
+                return started(None, cx);
             }
             NamedSignInPhase::Refused { at, message } if sign_in.has_earlier_window() => {
-                let refusal = refusal_text(*at, message);
-                return render_started(sign_in, title, false, Some(refusal), bump, cx);
+                let is_new = blocker.as_ref() != Some(message);
+                return started(is_new.then(|| refusal_text(*at, message)), cx);
             }
             NamedSignInPhase::Starting
             | NamedSignInPhase::Preparing
@@ -193,7 +200,7 @@ pub(super) fn render_sign_in(
     col()
         .gap(px(12.0))
         .child(line(text, bump))
-        .children(blocker_notice)
+        .children(blocker_notice())
         .children(refused.map(|message| refusal_notice(message, bump)))
         .child(
             row()
@@ -248,10 +255,9 @@ fn render_code_step(
 fn render_started(
     sign_in: &NamedSignIn,
     title: &str,
-    starting: bool,
-    refusal: Option<String>,
+    notices: impl IntoIterator<Item = Div>,
+    again: Div,
     bump: f32,
-    cx: &mut Context<DesktopSession>,
 ) -> Div {
     col()
         .debug_selector(|| "add-account-started".to_owned())
@@ -263,8 +269,8 @@ fn render_started(
             ),
             bump,
         ))
-        .children(refusal.map(|message| refusal_notice(message, bump)))
-        .child(again_row(starting, None, cx))
+        .children(notices)
+        .child(again)
 }
 
 fn render_connected(

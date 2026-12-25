@@ -16,6 +16,7 @@ pub(crate) fn render_compare(
     cx: &mut Context<DesktopSession>,
 ) -> Div {
     let bump = layout.type_bump;
+    account_setup::ensure_listing(session, cx);
     ensure_capabilities_fetched(session, cx);
     let search = search_input(bump, cx);
     let query = search.read(cx).text().to_owned();

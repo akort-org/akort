@@ -1,49 +1,72 @@
 //! Accounts, account sources, harness login and routing fallback.
 
-use akort_client::Rpc;
+use akort_client::{Rpc, StoreSnapshot};
 use gpui::Context;
 
 use super::{
     AccountCopyFailure, AccountCopyRequest, AccountCopyState, DesktopSession, ManagementView,
     OnboardingStep, ReceiptOutcome, classify_receipt, sorted_account_sources,
 };
+use crate::providers::{descriptor, hooks};
 use crate::v1;
 
-/// What the host's answer to one copied login means for its row; the raw reason only goes to the log.
-fn copy_result(provider: &str, requested_id: String, receipt: &v1::Receipt) -> AccountCopyState {
-    let account_of = |row: Option<&v1::Ref>| {
-        row.filter(|r| matches!(r.kind.as_str(), "account_source" | "account_sources"))
-            .map(|r| r.id.clone())
-            .filter(|id| !id.is_empty())
-    };
-    let reason = match classify_receipt("copy login", receipt) {
-        ReceiptOutcome::Completed => {
-            return AccountCopyState::Added {
-                account_id: account_of(receipt.result.as_ref()).unwrap_or(requested_id),
-            };
-        }
-        ReceiptOutcome::Accepted => "accepted without completion".to_owned(),
-        ReceiptOutcome::Rejected(reason) | ReceiptOutcome::Failed(reason) => reason,
-    };
-    tracing::warn!(provider, %reason, "a login was not copied");
-    let issue = receipt.issue.as_ref();
-    let code = issue
-        .and_then(|issue| issue.code)
-        .and_then(|code| v1::IssueCode::try_from(code).ok());
-    let failure = match code {
-        Some(v1::IssueCode::GateBlocked) => {
-            if let Some(account_id) = account_of(issue.and_then(|i| i.blockers.as_ref())) {
-                return AccountCopyState::AlreadyConnected { account_id };
+/// The host answers a missing hook with the same code as a bad login, so its own list tells them apart.
+fn lacks_hook(snapshot: &StoreSnapshot, provider: &str, kind: v1::AccountSourceKind) -> bool {
+    descriptor(snapshot, provider)
+        .map(hooks)
+        .is_some_and(|hooks| match kind {
+            v1::AccountSourceKind::Local => !hooks.auth_import,
+            v1::AccountSourceKind::Custom => !hooks.endpoint,
+            _ => false,
+        })
+}
+
+impl AccountCopyState {
+    /// What the host's answer to one added account means; the raw reason only goes to the log.
+    pub fn of_receipt(
+        snapshot: &StoreSnapshot,
+        provider: &str,
+        kind: v1::AccountSourceKind,
+        requested_id: String,
+        receipt: &v1::Receipt,
+    ) -> Self {
+        let account_of = |row: Option<&v1::Ref>| {
+            row.filter(|r| matches!(r.kind.as_str(), "account_source" | "account_sources"))
+                .map(|r| r.id.clone())
+                .filter(|id| !id.is_empty())
+        };
+        let reason = match classify_receipt("copy login", receipt) {
+            ReceiptOutcome::Completed => {
+                return AccountCopyState::Added {
+                    account_id: account_of(receipt.result.as_ref()).unwrap_or(requested_id),
+                };
             }
-            AccountCopyFailure::Unknown
-        }
-        Some(v1::IssueCode::InvalidArgument) => AccountCopyFailure::NoLogin,
-        Some(v1::IssueCode::RevisionConflict) => AccountCopyFailure::NameTaken,
-        Some(v1::IssueCode::PermissionDenied) => AccountCopyFailure::NotAllowed,
-        Some(v1::IssueCode::Unsupported) => AccountCopyFailure::Unsupported,
-        _ => AccountCopyFailure::Unknown,
-    };
-    AccountCopyState::Failed(failure)
+            ReceiptOutcome::Accepted => "accepted without completion".to_owned(),
+            ReceiptOutcome::Rejected(reason) | ReceiptOutcome::Failed(reason) => reason,
+        };
+        tracing::warn!(provider, %reason, "the host did not add the account");
+        let issue = receipt.issue.as_ref();
+        let code = issue
+            .and_then(|issue| issue.code)
+            .and_then(|code| v1::IssueCode::try_from(code).ok());
+        let failure = match code {
+            Some(v1::IssueCode::GateBlocked) => {
+                if let Some(account_id) = account_of(issue.and_then(|i| i.blockers.as_ref())) {
+                    return AccountCopyState::AlreadyConnected { account_id };
+                }
+                AccountCopyFailure::Unknown
+            }
+            Some(v1::IssueCode::InvalidArgument) if lacks_hook(snapshot, provider, kind) => {
+                AccountCopyFailure::Unsupported
+            }
+            Some(v1::IssueCode::InvalidArgument) => AccountCopyFailure::NoLogin,
+            Some(v1::IssueCode::RevisionConflict) => AccountCopyFailure::NameTaken,
+            Some(v1::IssueCode::PermissionDenied) => AccountCopyFailure::NotAllowed,
+            Some(v1::IssueCode::Unsupported) => AccountCopyFailure::Unsupported,
+            _ => AccountCopyFailure::Unknown,
+        };
+        AccountCopyState::Failed(failure)
+    }
 }
 
 impl DesktopSession {
@@ -152,7 +175,13 @@ impl DesktopSession {
                 let account_id = source.r#ref.as_ref().map_or_else(String::new, |r| r.id.clone());
                 let rpc = store.add_account_source_with_import(source, import_source_path);
                 let state = match rt.spawn(rpc).await {
-                    Ok(Ok(receipt)) => copy_result(&provider, account_id, &receipt),
+                    Ok(Ok(receipt)) => AccountCopyState::of_receipt(
+                        &store.snapshot(),
+                        &provider,
+                        v1::AccountSourceKind::Local,
+                        account_id,
+                        &receipt,
+                    ),
                     Ok(Err(error)) => {
                         tracing::warn!(%provider, %error, "a login was not copied");
                         AccountCopyState::Failed(if error.is_transport() {
@@ -319,6 +348,14 @@ mod tests {
     use super::*;
 
     fn refused(code: v1::IssueCode, blocker: Option<&str>) -> AccountCopyState {
+        refused_by(&StoreSnapshot::default(), code, blocker)
+    }
+
+    fn refused_by(
+        snapshot: &StoreSnapshot,
+        code: v1::IssueCode,
+        blocker: Option<&str>,
+    ) -> AccountCopyState {
         let receipt = v1::Receipt {
             phase: Some(v1::ReceiptPhase::Rejected as i32),
             issue: Some(v1::Issue {
@@ -332,7 +369,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        copy_result("claude", String::new(), &receipt)
+        let kind = v1::AccountSourceKind::Local;
+        AccountCopyState::of_receipt(snapshot, "claude", kind, String::new(), &receipt)
     }
 
     #[test]
@@ -363,6 +401,33 @@ mod tests {
             (v1::IssueCode::ProviderFailure, AccountCopyFailure::Unknown),
         ] {
             assert_eq!(refused(code, None), AccountCopyState::Failed(failure));
+        }
+    }
+    #[test]
+    fn a_provider_that_takes_no_copied_login_is_unsupported() {
+        for (auth_import, failure) in [
+            (false, AccountCopyFailure::Unsupported),
+            (true, AccountCopyFailure::NoLogin),
+        ] {
+            let provider = v1::ProviderDescriptor {
+                provider_key: "claude".to_owned(),
+                hooks: Some(v1::ProviderHooks {
+                    auth_import,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let snapshot = StoreSnapshot {
+                provider_listing: akort_client::ProviderListing::Ready {
+                    providers: vec![provider].into(),
+                    dropped: 0,
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                refused_by(&snapshot, v1::IssueCode::InvalidArgument, None),
+                AccountCopyState::Failed(failure)
+            );
         }
     }
 }
