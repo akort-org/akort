@@ -1,5 +1,7 @@
 //! Official `claude` CLI: one contained `claude -p` stream-json subprocess per session, never PID-adopted.
 
+pub mod provider;
+
 #[cfg(unix)]
 use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
