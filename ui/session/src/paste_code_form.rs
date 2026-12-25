@@ -220,6 +220,20 @@ fn move_focus(session: EntityId, event: &KeyDownEvent, window: &mut Window, cx: 
     cx.stop_propagation();
 }
 
+/// The focused button clicks when Enter or Space is released, so the page must not act on the press.
+fn keep_press(session: EntityId, event: &KeyDownEvent, window: &Window, cx: &mut App) {
+    let stroke = &event.keystroke;
+    if stroke.modifiers.modified() || !matches!(stroke.key.as_str(), "enter" | "space") {
+        return;
+    }
+    let mut forms = cx.global::<Forms>().0.iter();
+    if forms.any(|form| {
+        form.session == session && (form.open.is_focused(window) || form.finish.is_focused(window))
+    }) {
+        cx.stop_propagation();
+    }
+}
+
 /// Opens the sign-in page and takes its code; only for a sign-in that waits for one.
 pub fn render_paste_code_form(
     session: &DesktopSession,
@@ -289,6 +303,7 @@ pub fn render_paste_code_form(
     col()
         .debug_selector(named("form"))
         .capture_key_down(move |event, window, cx| move_focus(own, event, window, cx))
+        .on_key_down(move |event, window, cx| keep_press(own, event, window, cx))
         .w_full()
         .gap(px(12.0))
         .child(row().child(open))

@@ -14,7 +14,7 @@ mod refusal;
 #[cfg(test)]
 mod tests;
 
-use paste_code::{Stage, not_finished, takes_pasted_code};
+use paste_code::{Failure, Stage, takes_pasted_code};
 pub use refusal::RefusedAt;
 use refusal::{Refusal, answer_of, login_blocker};
 
@@ -53,6 +53,8 @@ struct Opened {
     blocker: Option<String>,
     /// Only for a provider whose sign-in takes a pasted code.
     stage: Option<Stage>,
+    /// How the store says it ended; the session's snapshot can still be older.
+    ended: Option<NamedLoginOutcome>,
 }
 
 impl Opened {
@@ -62,6 +64,7 @@ impl Opened {
             request_id,
             blocker: None,
             stage: None,
+            ended: None,
         }
     }
 }
@@ -97,13 +100,14 @@ impl NamedSignIn {
         self.earlier.is_some()
     }
 
-    fn outcome(&self, snapshot: &StoreSnapshot, request_id: &str) -> NamedLoginOutcome {
-        match named_login_outcome(snapshot, request_id) {
+    fn outcome(&self, snapshot: &StoreSnapshot, opened: &Opened) -> NamedLoginOutcome {
+        match named_login_outcome(snapshot, &opened.request_id) {
             NamedLoginOutcome::Open if snapshot.accounts.contains_key(&self.account.account_id) => {
                 NamedLoginOutcome::Added {
                     account_id: self.account.account_id.clone(),
                 }
             }
+            NamedLoginOutcome::Open => opened.ended.clone().unwrap_or(NamedLoginOutcome::Open),
             outcome => outcome,
         }
     }
@@ -117,8 +121,7 @@ impl NamedSignIn {
             Attempt::Starting | Attempt::Refused(_) => self.earlier.as_ref(),
             Attempt::Shown(_) => None,
         }?;
-        (self.outcome(snapshot, &opened.request_id) == NamedLoginOutcome::Open)
-            .then(|| opened.clone())
+        (self.outcome(snapshot, opened) == NamedLoginOutcome::Open).then(|| opened.clone())
     }
 
     fn opened_as(&mut self, request_id: &str) -> Option<&mut Opened> {
@@ -132,7 +135,7 @@ impl NamedSignIn {
 
     fn phase(&self, snapshot: &StoreSnapshot) -> NamedSignInPhase {
         let phase_of = |opened: &Opened| {
-            let outcome = self.outcome(snapshot, &opened.request_id);
+            let outcome = self.outcome(snapshot, opened);
             self.phase_of(snapshot, outcome, opened)
         };
         let earlier = self.earlier.as_ref().map(phase_of);
@@ -161,8 +164,9 @@ impl NamedSignIn {
     ) -> NamedSignInPhase {
         match outcome {
             NamedLoginOutcome::Open => {
+                let title = || provider_title(snapshot, &self.provider);
                 let stage = opened.stage.as_ref();
-                stage.map_or(NamedSignInPhase::Open, Stage::phase)
+                stage.map_or(NamedSignInPhase::Open, |stage| stage.phase(title))
             }
             NamedLoginOutcome::Added { .. } => NamedSignInPhase::Added,
             NamedLoginOutcome::AlreadyConnected { account_id } => {
@@ -171,14 +175,14 @@ impl NamedSignIn {
                 }
             }
             NamedLoginOutcome::Failed => {
-                if let Some(failed @ Stage::Failed(_)) = &opened.stage {
-                    return failed.phase();
-                }
                 let title = provider_title(snapshot, &self.provider);
-                let message = match &opened.blocker {
-                    Some(blocker) => blocker.clone(),
-                    None if self.paste_code => not_finished(&title),
-                    None => {
+                let message = match (&opened.stage, &opened.blocker) {
+                    (Some(Stage::Failed(why @ (Failure::HostTooOld | Failure::BadPage))), _) => {
+                        why.text(&title)
+                    }
+                    (_, Some(blocker)) => blocker.clone(),
+                    (_, None) if self.paste_code => Failure::NotFinished.text(&title),
+                    (_, None) => {
                         format!("The sign-in to {title} did not finish, so no account was added.")
                     }
                 };
@@ -388,8 +392,10 @@ impl DesktopSession {
         let (provider, account_id) = (provider.clone(), account_id.to_owned());
         cx.spawn(async move |this, cx| match handle.await {
             Ok(Ok(snapshot)) => {
-                this.update(cx, |session, _| session.drop_sign_in_page(&request_id))
-                    .ok();
+                this.update(cx, |session, cx| {
+                    session.sign_in_settled(&request_id, &snapshot, cx);
+                })
+                .ok();
                 let outcome = named_login_outcome(&snapshot, &request_id);
                 let added = matches!(outcome, NamedLoginOutcome::Added { .. });
                 if added || snapshot.accounts.contains_key(&account_id) {

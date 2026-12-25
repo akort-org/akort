@@ -1,9 +1,12 @@
 //! The form in a window, over a sign-in whose answers a test scripts.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use akort_client::v1::AccountLoginState as State;
 use gpui::{
-    ClipboardItem, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
-    WeakEntity, size,
+    ClipboardItem, Entity, IntoElement, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
+    VisualTestContext, WeakEntity, size,
 };
 
 use super::*;
@@ -19,7 +22,8 @@ const LINK: &str = "https://accounts.google.com/o/oauth2/auth?state=l1nk";
 const CODE: &str = "https://example.test/done?code=4/c0de&scope=a%20b";
 const BAD: &str = "cödé";
 
-struct Host(Entity<DesktopSession>);
+/// The presses of Enter and Space that reach the page are counted.
+struct Host(Entity<DesktopSession>, Rc<Cell<usize>>);
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -34,27 +38,39 @@ impl Render for Host {
                 })
                 .collect::<Vec<_>>()
         });
-        col().size_full().gap(px(20.0)).children(forms)
+        let leaked = self.1.clone();
+        col()
+            .size_full()
+            .gap(px(20.0))
+            .on_key_down(move |event, _, _| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    leaked.set(leaked.get() + 1);
+                }
+            })
+            .children(forms)
     }
 }
 
 struct Shown {
     page: Page,
     vcx: VisualTestContext,
+    leaked: Rc<Cell<usize>>,
 }
 
 impl Shown {
     fn open(cx: &mut TestAppContext) -> Self {
         let page = Page::open(cx);
         let session = page.session.clone();
+        let leaked = Rc::new(Cell::new(0));
+        let seen = leaked.clone();
         let (_, vcx) = cx.add_window_view(|_, cx| {
             cx.observe(&session, |_, _, cx| cx.notify()).detach();
             cx.subscribe(&session, |_, _, SessionEvent::StoreChanged, cx| cx.notify())
                 .detach();
-            Host(session)
+            Host(session, seen)
         });
         let vcx = vcx.clone();
-        let mut shown = Self { page, vcx };
+        let mut shown = Self { page, vcx, leaked };
         shown.wait_for_code("Work");
         shown
     }
@@ -97,6 +113,18 @@ impl Shown {
             false => keys.to_owned(),
         };
         self.vcx.simulate_keystrokes(&keys);
+        self.vcx.run_until_parked();
+    }
+
+    /// Presses and releases a key, as a keyboard does; `keys` only presses.
+    fn press(&mut self, key: &'static str) {
+        let keystroke = Keystroke::parse(key).expect("a key");
+        self.vcx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        self.vcx.simulate_event(KeyUpEvent { keystroke });
         self.vcx.run_until_parked();
     }
 
@@ -259,6 +287,50 @@ fn tab_goes_from_open_to_the_field_to_finish(cx: &mut TestAppContext) {
         shown.keys(keys);
         assert_eq!(focused(&mut shown), Some(stop), "{keys}");
     }
+}
+
+#[gpui::test]
+fn enter_and_space_press_the_focused_button_once(cx: &mut TestAppContext) {
+    for (key, modified) in [("enter", "ctrl-enter"), ("space", "ctrl-space")] {
+        let mut shown = Shown::open(cx);
+        shown.paste(CODE);
+        shown.keys("shift-tab");
+        cx.update(|cx| cx.open_url("none"));
+        shown.press(modified);
+        assert_eq!(cx.opened_url().as_deref(), Some("none"));
+        shown.press(key);
+        assert_eq!(cx.opened_url().as_deref(), Some(LINK), "{key}");
+        assert!(shown.sent().is_empty());
+        shown.keys("tab tab");
+        let input = shown.weak_input();
+        shown.press(key);
+        shown.press(key);
+        shown.assert_gone(&input);
+        shown.page.settle(&mut shown.vcx);
+        assert_eq!(shown.sent(), [CODE], "{key}");
+        assert_eq!(shown.leaked.get(), 1, "only the modified press goes on");
+    }
+}
+
+#[gpui::test]
+fn the_code_goes_with_the_session(cx: &mut TestAppContext) {
+    let mut shown = Shown::open(cx);
+    shown.paste(CODE);
+    let held = shown.input(WORK).expect("a form");
+    let Shown { page, mut vcx, .. } = shown;
+    let session = page.session.downgrade();
+    vcx.update(|window, _| window.remove_window());
+    drop(page);
+    // Dropped entities are released at the end of the next update.
+    cx.update(|_| {});
+    assert!(session.upgrade().is_none(), "nothing keeps the session");
+    held.update(cx, |input, cx| {
+        assert!(input.is_empty() && !input.undo(cx));
+    });
+    let input = held.downgrade();
+    drop(held);
+    cx.update(|cx| assert!(cx.global::<Forms>().0.is_empty()));
+    assert!(input.upgrade().is_none(), "nothing keeps the input");
 }
 
 #[gpui::test]

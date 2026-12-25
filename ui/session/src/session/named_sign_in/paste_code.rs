@@ -3,12 +3,12 @@
 use std::fmt;
 use std::time::Duration;
 
-use akort_client::{ClientError, StoreSnapshot, continue_account_login_request};
+use akort_client::{ClientError, NamedLoginOutcome, StoreSnapshot, continue_account_login_request};
 use gpui::Context;
 use tokio::task::{JoinError, JoinHandle};
 
 use super::{Attempt, DesktopSession, NamedSignIn, NamedSignInPhase as Phase, Opened};
-use crate::providers::{descriptor, hooks, provider_title};
+use crate::providers::{descriptor, hooks};
 use crate::v1;
 
 /// How often the host is asked for the page while it prepares it.
@@ -33,10 +33,24 @@ pub(super) fn takes_pasted_code(snapshot: &StoreSnapshot, provider: &str) -> boo
     descriptor(snapshot, provider).is_some_and(|provider| hooks(provider).login_paste_code)
 }
 
-pub(super) fn not_finished(title: &str) -> String {
-    format!(
-        "The sign-in to {title} did not finish, so no account was added. Start again to get a new page."
-    )
+/// Why a sign-in failed before its receipt said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    NotFinished,
+    HostTooOld,
+    BadPage,
+}
+
+impl Failure {
+    pub(super) fn text(self, title: &str) -> String {
+        match self {
+            Self::NotFinished => format!(
+                "The sign-in to {title} did not finish, so no account was added. Start again to get a new page."
+            ),
+            Self::HostTooOld => TOO_OLD.to_owned(),
+            Self::BadPage => BAD_PAGE.to_owned(),
+        }
+    }
 }
 
 /// A checked sign-in link.
@@ -57,32 +71,41 @@ impl SignInLink {
         let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
         let usable = link.len() <= MAX_LINK_BYTES
             && link.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
-            && !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            && port.parse::<u16>().is_ok();
+            && host.split('.').all(is_host_label)
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port > 0);
         usable.then_some(Self(link))
     }
+}
+
+fn is_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// How far an open sign-in with a pasted code is, until its receipt says how it ended.
 #[derive(Debug, Clone)]
 pub(super) enum Stage {
     Preparing,
+    /// The host calls it ended before a page came; its receipt is awaited.
+    EndedEarly,
     AwaitingCode(SignInLink),
     Finishing,
-    Failed(String),
+    Failed(Failure),
 }
 
 impl Stage {
-    pub(super) fn phase(&self) -> Phase {
+    pub(super) fn phase(&self, title: impl FnOnce() -> String) -> Phase {
         match self {
-            Self::Preparing => Phase::Preparing,
+            Self::Preparing | Self::EndedEarly => Phase::Preparing,
             Self::AwaitingCode(_) => Phase::AwaitingCode,
             Self::Finishing => Phase::Finishing,
-            Self::Failed(message) => Phase::Failed {
-                message: message.clone(),
+            Self::Failed(why) => Phase::Failed {
+                message: why.text(&title()),
             },
         }
     }
@@ -183,17 +206,25 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let Ok(request) = self.login_request(request_id, None) else {
-            self.fail_sign_in(attempt_id, "its request id is invalid", not_finished, cx);
+            self.fail_sign_in(
+                attempt_id,
+                "its request id is invalid",
+                Failure::NotFinished,
+                cx,
+            );
             return;
         };
-        self.fail_after(LOGIN_LIMIT, attempt_id, Phase::Preparing, cx);
+        let waits = |stage: &Stage| matches!(stage, Stage::Preparing);
+        self.fail_after(LOGIN_LIMIT, attempt_id, waits, cx);
         cx.spawn(async move |this, cx| {
             let mut warned = false;
             loop {
                 cx.background_executor().timer(ASK_EVERY).await;
                 let asked = this.update(cx, |session, _| {
-                    let waits = session.stands_at(attempt_id, &Phase::Preparing);
-                    waits.then(|| session.ask_login(request.clone()))
+                    let stage = session.stage_of(attempt_id);
+                    stage
+                        .is_some_and(waits)
+                        .then(|| session.ask_login(request.clone()))
                 });
                 let Ok(Some(asked)) = asked else {
                     return;
@@ -216,18 +247,33 @@ impl DesktopSession {
         .detach();
     }
 
-    /// The receipt ended the sign-in, so its link is of no use any more.
-    pub(super) fn drop_sign_in_page(&mut self, request_id: &str) {
-        if let Some(opened) = self.opened_as(request_id)
-            && matches!(opened.stage, Some(Stage::AwaitingCode(_)))
-        {
-            opened.stage = Some(Stage::Finishing);
+    /// The store has its end, which shows at once; the link is of no use any more.
+    pub(super) fn sign_in_settled(
+        &mut self,
+        request_id: &str,
+        snapshot: &StoreSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        for sign_in in &mut self.named_sign_ins {
+            let ended = match &sign_in.attempt {
+                Attempt::Open(opened) if opened.request_id == request_id => {
+                    sign_in.outcome(snapshot, opened)
+                }
+                _ => continue,
+            };
+            if let Attempt::Open(opened) = &mut sign_in.attempt {
+                opened.ended = Some(ended);
+                opened
+                    .stage
+                    .take_if(|stage| matches!(stage, Stage::AwaitingCode(_)));
+                cx.notify();
+            }
         }
     }
 
     fn page_answered(&mut self, attempt_id: u64, answer: Answer, cx: &mut Context<Self>) {
         use v1::AccountLoginState as State;
-        if !self.stands_at(attempt_id, &Phase::Preparing) {
+        if !matches!(self.stage_of(attempt_id), Some(Stage::Preparing)) {
             return;
         }
         match answer {
@@ -235,25 +281,30 @@ impl DesktopSession {
                 match SignInLink::parse(link) {
                     Some(link) => self.set_stage(attempt_id, Stage::AwaitingCode(link), cx),
                     None => {
-                        let text = |_: &str| BAD_PAGE.to_owned();
-                        self.fail_sign_in(attempt_id, "its page is unusable", text, cx);
+                        let why = Failure::BadPage;
+                        self.fail_sign_in(attempt_id, "its page is unusable", why, cx);
                     }
                 }
             }
             Answer::State(State::Starting | State::AwaitingCode, _) | Answer::Lost(_) => {}
             Answer::State(State::Finishing, _) => self.set_stage(attempt_id, Stage::Finishing, cx),
-            Answer::State(State::Ended, _) => self.sign_in_ended(attempt_id, cx),
+            Answer::State(State::Ended, _) => {
+                self.set_stage(attempt_id, Stage::EndedEarly, cx);
+                self.await_receipt(attempt_id, cx);
+            }
             Answer::TooOld => self.host_too_old(attempt_id, cx),
-            Answer::Refused(reason) => self.fail_sign_in(attempt_id, reason, not_finished, cx),
+            Answer::Refused(reason) => {
+                self.fail_sign_in(attempt_id, reason, Failure::NotFinished, cx);
+            }
         }
     }
 
     fn code_answered(&mut self, attempt_id: u64, answer: Answer, cx: &mut Context<Self>) {
-        if !self.stands_at(attempt_id, &Phase::Finishing) {
+        if !matches!(self.stage_of(attempt_id), Some(Stage::Finishing)) {
             return;
         }
         match answer {
-            Answer::State(v1::AccountLoginState::Ended, _) => self.sign_in_ended(attempt_id, cx),
+            Answer::State(v1::AccountLoginState::Ended, _) => self.await_receipt(attempt_id, cx),
             Answer::State(..) => {}
             Answer::Lost(reason) => tracing::warn!(
                 attempt_id,
@@ -261,28 +312,37 @@ impl DesktopSession {
                 "no answer to a pasted code; the receipt decides"
             ),
             Answer::TooOld => self.host_too_old(attempt_id, cx),
-            Answer::Refused(reason) => self.fail_sign_in(attempt_id, reason, not_finished, cx),
+            Answer::Refused(reason) => {
+                self.fail_sign_in(attempt_id, reason, Failure::NotFinished, cx);
+            }
         }
     }
 
     /// The receipt says how it ended; without one in time no account was added.
-    fn sign_in_ended(&mut self, attempt_id: u64, cx: &mut Context<Self>) {
-        self.set_stage(attempt_id, Stage::Finishing, cx);
-        self.fail_after(RECEIPT_GRACE, attempt_id, Phase::Finishing, cx);
+    fn await_receipt(&self, attempt_id: u64, cx: &mut Context<Self>) {
+        let waits = |stage: &Stage| matches!(stage, Stage::EndedEarly | Stage::Finishing);
+        self.fail_after(RECEIPT_GRACE, attempt_id, waits, cx);
     }
 
     fn host_too_old(&mut self, attempt_id: u64, cx: &mut Context<Self>) {
-        let text = |_: &str| TOO_OLD.to_owned();
-        self.fail_sign_in(attempt_id, "the host is too old", text, cx);
+        let why = Failure::HostTooOld;
+        self.fail_sign_in(attempt_id, "the host is too old", why, cx);
     }
 
-    /// Fails the sign-in when it still stands at `phase` after `time`.
-    fn fail_after(&self, time: Duration, attempt_id: u64, phase: Phase, cx: &mut Context<Self>) {
+    /// Fails the sign-in when `waits` still holds after `time`.
+    fn fail_after(
+        &self,
+        time: Duration,
+        attempt_id: u64,
+        waits: impl FnOnce(&Stage) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(time).await;
             this.update(cx, |session, cx| {
-                if session.stands_at(attempt_id, &phase) {
-                    session.fail_sign_in(attempt_id, "its time is over", not_finished, cx);
+                if session.stage_of(attempt_id).is_some_and(waits) {
+                    let why = Failure::NotFinished;
+                    session.fail_sign_in(attempt_id, "its time is over", why, cx);
                 }
             })
             .ok();
@@ -294,7 +354,7 @@ impl DesktopSession {
         &mut self,
         attempt_id: u64,
         reason: &'static str,
-        text: impl FnOnce(&str) -> String,
+        why: Failure,
         cx: &mut Context<Self>,
     ) {
         let Some(sign_in) = self.sign_in_of(attempt_id) else {
@@ -302,8 +362,7 @@ impl DesktopSession {
         };
         let provider = &sign_in.provider;
         tracing::warn!(%provider, attempt_id, reason, "a sign-in with a pasted code failed");
-        let message = text(&provider_title(&self.snapshot, provider));
-        self.set_stage(attempt_id, Stage::Failed(message), cx);
+        self.set_stage(attempt_id, Stage::Failed(why), cx);
     }
 
     fn login_request(
@@ -337,9 +396,14 @@ impl DesktopSession {
         shown.find(|sign_in| sign_in.attempt_id == attempt_id)
     }
 
-    fn stands_at(&self, attempt_id: u64, phase: &Phase) -> bool {
-        let sign_in = self.sign_in_of(attempt_id);
-        sign_in.is_some_and(|sign_in| sign_in.phase(&self.snapshot) == *phase)
+    /// `None` once it ended, or was dismissed or replaced.
+    fn stage_of(&self, attempt_id: u64) -> Option<&Stage> {
+        let sign_in = self.sign_in_of(attempt_id)?;
+        let Attempt::Open(opened) = &sign_in.attempt else {
+            return None;
+        };
+        let open = sign_in.outcome(&self.snapshot, opened) == NamedLoginOutcome::Open;
+        opened.stage.as_ref().filter(|_| open)
     }
 
     fn set_stage(&mut self, attempt_id: u64, stage: Stage, cx: &mut Context<Self>) {

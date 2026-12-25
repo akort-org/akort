@@ -11,7 +11,7 @@ use tracing::field::{Field, Visit};
 use tracing::span;
 
 use super::host::{OPENED, Page, refused};
-use super::{FAILED, Phase, RefusedAt, failure, refusal};
+use super::{BLOCKER, FAILED, Phase, RefusedAt, failure, refusal};
 use crate::session::named_sign_in::paste_code::{
     ASK_EVERY, LOGIN_LIMIT, RECEIPT_GRACE, SignInLink,
 };
@@ -21,6 +21,10 @@ const ACCOUNT: &str = "antigravity-work";
 const LINK: &str = "https://accounts.google.com/o/oauth2/auth?state=l1nk-secret";
 const CODE: &str = "4/c0de-secret";
 const NOT_FINISHED: &str = "The sign-in to Antigravity did not finish, so no account was added. Start again to get a new page.";
+
+const TOO_OLD: &str =
+    "This machine cannot finish a sign-in with a pasted code yet. Update Akort on it.";
+const BAD_PAGE: &str = "This machine sent an unusable sign-in page.";
 
 impl Page {
     fn tell(&self, state: State, link: &str) {
@@ -138,11 +142,9 @@ fn paste_code_refused_here_keeps_the_sign_in(cx: &mut TestAppContext) {
 #[gpui::test]
 fn paste_code_refused_by_the_host_ends_the_sign_in(cx: &mut TestAppContext) {
     let page = Page::open(cx);
-    let too_old =
-        "This machine cannot finish a sign-in with a pasted code yet. Update Akort on it.";
     for (error, text) in [
         (ClientError::InvalidArgument(CODE.into()), NOT_FINISHED),
-        (ClientError::IncompatibleProtocol(CODE.into()), too_old),
+        (ClientError::IncompatibleProtocol(CODE.into()), TOO_OLD),
     ] {
         page.launch_to_code(cx);
         page.tell_error(error);
@@ -174,10 +176,73 @@ fn sign_in_that_ended_without_a_receipt_fails_after_a_while(cx: &mut TestAppCont
     page.launch(cx);
     page.tell(State::Ended, "");
     page.tick(cx);
-    assert_eq!(page.phase(cx), Phase::Finishing);
+    assert_eq!(page.phase(cx), Phase::Preparing, "no code was sent");
+    let asked = page.calls();
+    page.tick(cx);
+    assert_eq!(page.calls(), asked);
     cx.executor().advance_clock(RECEIPT_GRACE);
     page.settle(cx);
     assert_eq!(page.phase(cx), failure(NOT_FINISHED));
+}
+
+#[gpui::test]
+fn sign_in_blocker_wins_over_a_failure_without_a_reason(cx: &mut TestAppContext) {
+    for receipt_first in [true, false] {
+        for refused in [true, false] {
+            let page = Page::open(cx);
+            *page.host.blocker.lock() = BLOCKER;
+            page.launch_to_code(cx);
+            match refused {
+                true => page.tell_error(ClientError::NotFound("gone".into())),
+                false => page.tell(State::Ended, ""),
+            }
+            assert_eq!(page.finish(cx, CODE), Ok(()));
+            if receipt_first {
+                page.end(cx, 0, FAILED);
+            }
+            page.settle(cx);
+            cx.executor().advance_clock(RECEIPT_GRACE);
+            page.settle(cx);
+            if !receipt_first {
+                assert_eq!(page.phase(cx), failure(NOT_FINISHED));
+                page.end(cx, 0, FAILED);
+                page.settle(cx);
+            }
+            assert_eq!(page.phase(cx), failure(BLOCKER));
+        }
+    }
+}
+
+#[gpui::test]
+fn sign_in_blocker_does_not_replace_a_specific_failure(cx: &mut TestAppContext) {
+    let page = Page::open(cx);
+    *page.host.blocker.lock() = BLOCKER;
+    page.launch(cx);
+    page.tell(State::AwaitingCode, "http://a.test/");
+    page.tick(cx);
+    page.end(cx, 0, FAILED);
+    page.settle(cx);
+    assert_eq!(page.phase(cx), failure(BAD_PAGE));
+
+    page.launch(cx);
+    page.tell_error(ClientError::IncompatibleProtocol("old".into()));
+    page.tick(cx);
+    page.end(cx, 1, FAILED);
+    page.settle(cx);
+    assert_eq!(page.phase(cx), failure(TOO_OLD));
+}
+
+#[gpui::test]
+fn sign_in_that_ends_on_its_page_shows_no_check_of_a_code(cx: &mut TestAppContext) {
+    let page = Page::open(cx);
+    page.launch_to_code(cx);
+    // The session keeps its older snapshot, so only the store knows of the end.
+    page.edit(cx, |_| {});
+    page.end(cx, 0, FAILED);
+    page.settle(cx);
+    assert_eq!(page.phase(cx), failure(NOT_FINISHED));
+    assert!(page.finish(cx, CODE).is_err());
+    assert!(page.sent().is_empty());
 }
 
 #[gpui::test]
@@ -240,8 +305,7 @@ fn sign_in_page_with_an_unusable_link_is_not_opened(cx: &mut TestAppContext) {
     page.launch(cx);
     page.tell(State::AwaitingCode, "http://accounts.google.com/");
     page.tick(cx);
-    let text = "This machine sent an unusable sign-in page.";
-    assert_eq!(page.phase(cx), failure(text));
+    assert_eq!(page.phase(cx), failure(BAD_PAGE));
     page.open_page(cx);
     assert_eq!(cx.opened_url(), None);
 }
@@ -258,6 +322,15 @@ fn sign_in_links_are_https_with_a_plain_host() {
         "",
         "https://",
         "https:///path",
+        "https://./",
+        "https://-/",
+        "https://-a.test/",
+        "https://a-.test/",
+        "https://a..test/",
+        "https://a.test:+443/",
+        "https://a.test:0/",
+        "https://a.test:/",
+        "https://a.test:65536/",
         "https://:443/",
         "https://a.test:port/",
         "https://me@a.test/",
