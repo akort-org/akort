@@ -358,6 +358,7 @@ macro_rules! for_each_extended_unary_rpc {
             environment_service_client::EnvironmentServiceClient {
                 register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
                 launch_local_account_login => launch_local_account_login(LaunchLocalAccountLoginRequest) -> Receipt;
+                continue_account_login => continue_account_login(ContinueAccountLoginRequest) -> ContinueAccountLoginResponse;
             }
             plan_service_client::PlanServiceClient {
                 list_node_pipelining => list_node_pipelining(ListNodePipeliningRequest) -> ListNodePipeliningResponse;
@@ -619,6 +620,21 @@ pub fn list_transcript_bounded_request(
         window: Some(window),
         bounds: Some(bounds),
     })
+}
+
+/// `client_request_id` is the one that launched the login; without a `code` the call only reports.
+pub fn continue_account_login_request(
+    target: v1::Target,
+    client_request_id: impl Into<String>,
+    code: Option<String>,
+) -> Result<v1::ContinueAccountLoginRequest, ClientError> {
+    let request = v1::ContinueAccountLoginRequest {
+        target: Some(target),
+        client_request_id: client_request_id.into(),
+        code,
+    };
+    akort_proto::validate_continue_account_login(&request)?;
+    Ok(request)
 }
 
 pub fn mint_bridge_token_request(
@@ -1048,6 +1064,20 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_code_is_checked_and_is_never_a_ledger_command() {
+        let request = |id: &str, code: Option<&str>| {
+            continue_account_login_request(v1::Target::default(), id, code.map(str::to_owned))
+        };
+        let id = akort_proto::new_request_id();
+        assert!(request(&id, None).is_ok());
+        assert!(request(&id, Some("4/0Ab-code")).is_ok());
+        assert!(request("", None).is_err());
+        let refused = request(&id, Some("sekret\nline")).unwrap_err();
+        assert!(!format!("{refused:?} {refused}").contains("sekret"));
+        assert!(crate::Command::decode("continue_account_login", &[]).is_none());
+    }
+
+    #[test]
     fn extended_grpc_paths_name_their_services() {
         for (rpc, path) in [
             ("docs_index", "/akort.v1.DocsService/Index"),
@@ -1084,6 +1114,10 @@ mod tests {
             (
                 "launch_local_account_login",
                 "/akort.v1.EnvironmentService/LaunchLocalAccountLogin",
+            ),
+            (
+                "continue_account_login",
+                "/akort.v1.EnvironmentService/ContinueAccountLogin",
             ),
             (
                 "list_node_pipelining",

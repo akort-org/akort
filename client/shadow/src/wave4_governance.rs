@@ -11,6 +11,7 @@ use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
 
 mod account_homes;
+mod account_login;
 mod named_login;
 pub(super) use account_homes::seed_account_homes;
 pub(super) use named_login::add_named_account;

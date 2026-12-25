@@ -60,7 +60,7 @@ fn messages() -> Vec<DescriptorProto> {
         .collect()
 }
 
-fn message(name: &str) -> DescriptorProto {
+pub(crate) fn message(name: &str) -> DescriptorProto {
     messages()
         .into_iter()
         .find(|message| message.name() == name)
@@ -83,7 +83,7 @@ fn enum_values(name: &str) -> Vec<(String, i32)> {
         .collect()
 }
 
-fn assert_enum(name: &str, expected: &[&str]) {
+pub(crate) fn assert_enum(name: &str, expected: &[&str]) {
     let expected: Vec<(String, i32)> = expected
         .iter()
         .zip(0..)
@@ -100,7 +100,7 @@ fn field<'a>(message: &'a DescriptorProto, name: &str) -> &'a FieldDescriptorPro
         .unwrap_or_else(|| panic!("{}.{name} exists", message.name()))
 }
 
-fn assert_field(
+pub(crate) fn assert_field(
     message: &DescriptorProto,
     name: &str,
     number: i32,
@@ -1266,7 +1266,7 @@ fn wave3_contract_extensions() {
     let _roi = v1::MissionRoiSummary::default();
 }
 
-fn assert_rpc(service: &str, method: &str, input: &str, output: &str) {
+pub(crate) fn assert_rpc(service: &str, method: &str, input: &str, output: &str) {
     let found = akort_files()
         .into_iter()
         .flat_map(|file| file.service)

@@ -16,6 +16,7 @@ use crate::error::DaemonError;
 use crate::fixture::{self, at, ids};
 use crate::storage::{self, Tx};
 
+mod account_login;
 mod agent_tokens;
 mod bridge_mint_queue;
 mod bridge_tokens;

@@ -601,6 +601,14 @@ async fn drive_routing(live: &Live, m: &mut Matrix) {
     });
 }
 
+fn continue_login(code: Option<&str>) -> v1::ContinueAccountLoginRequest {
+    v1::ContinueAccountLoginRequest {
+        target: Some(local()),
+        client_request_id: akort_proto::new_request_id(),
+        code: code.map(str::to_owned),
+    }
+}
+
 async fn drive_environment(live: &Live, m: &mut Matrix) {
     let owner = live.owner();
     let ch = live.channel.clone();
@@ -634,6 +642,7 @@ async fn drive_environment(live: &Live, m: &mut Matrix) {
         pair_finish(v1::PairFinishRequest::default()),
         get_host_pins(v1::GetHostPinsRequest::default()),
         issue_read_challenge(v1::IssueReadChallengeRequest::default()),
+        continue_account_login(continue_login(Some("4/code"))),
     });
 }
 
@@ -810,7 +819,7 @@ async fn every_public_rpc_is_served_and_pending_rpcs_stay_truthful() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 14, "public services: {services:?}");
-    assert_eq!(declared.len(), 212, "public RPC count drifted");
+    assert_eq!(declared.len(), 213, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised
@@ -1511,7 +1520,17 @@ async fn update_and_bridge_rpcs_are_owner_only_before_their_pending_stubs() {
             )
             .await,
         ));
-        assert_eq!(outcomes.len(), 8);
+        let channel = live.channel.clone();
+        let mut environment = EnvironmentServiceClient::with_interceptor(channel, caller.clone());
+        outcomes.push((
+            "ContinueAccountLogin",
+            observe(
+                "ContinueAccountLogin",
+                environment.continue_account_login(continue_login(Some("4/code"))),
+            )
+            .await,
+        ));
+        assert_eq!(outcomes.len(), 9);
         for (rpc, outcome) in outcomes {
             let status = outcome.expect_err(&format!("{who} {rpc} must be refused"));
             assert_eq!(

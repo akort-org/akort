@@ -23,6 +23,11 @@ pub const MAX_DIFFSTAT_BYTES: usize = 16_384;
 pub const MAX_WITNESS_DIGEST_BYTES: usize = 128;
 pub const MAX_SECRET_REF_BYTES: usize = 512;
 pub const MAX_ACCOUNT_BASE_URL_BYTES: usize = 2_048;
+/// A pasted sign-in code, or the whole landing URL that carries it.
+pub const MAX_ACCOUNT_LOGIN_CODE_BYTES: usize = 2_048;
+/// Refusal of `ContinueAccountLogin`, shared by the daemon and its shadow.
+pub const CONTINUE_ACCOUNT_LOGIN_UNSUPPORTED: &str =
+    "this host cannot finish a sign-in with a pasted code yet; update Akort on it";
 pub const MAX_ACCOUNT_HOME_PATH_BYTES: usize = 4_096;
 pub const MAX_PROVIDER_ACCOUNT_ID_BYTES: usize = 256;
 /// The `account_sources.provider` values; `AccountSource.harness_key` names one of them.
@@ -353,6 +358,24 @@ pub fn validate_account_home_path(home: &str) -> Result<(), ConversionError> {
             "home_path",
             "must be an absolute path of 1..=4096 bytes with no NUL",
         ));
+    }
+    Ok(())
+}
+
+/// No error quotes the code.
+pub fn validate_continue_account_login(
+    request: &v1::ContinueAccountLoginRequest,
+) -> Result<(), ConversionError> {
+    crate::parse_request_id("client_request_id", &request.client_request_id)?;
+    let Some(code) = &request.code else {
+        return Ok(());
+    };
+    bounded_text("code", code, MAX_ACCOUNT_LOGIN_CODE_BYTES)?;
+    if !code.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+        return Err(invalid("code", "must be one line of printable ASCII"));
+    }
+    if code.trim().is_empty() {
+        return Err(invalid("code", "must not be blank"));
     }
     Ok(())
 }
