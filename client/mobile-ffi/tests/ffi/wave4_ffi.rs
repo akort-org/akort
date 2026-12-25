@@ -33,12 +33,16 @@ fn ready(session: &Arc<MobileSession>) {
 }
 
 fn shadow_session() -> Arc<MobileSession> {
+    shadow_session_on(test_scope().device_id)
+}
+
+fn shadow_session_on(device_id: String) -> Arc<MobileSession> {
     let scope = test_scope();
     let session = MobileSession::connect(
         MobileBackendMode::Shadow,
         scope.environment_id,
         scope.principal_id,
-        scope.device_id,
+        device_id,
         None,
     )
     .unwrap();
@@ -583,7 +587,7 @@ fn source_input(id: &str, identity: &str, priority: u32) -> MobileAccountSourceI
         id: Some(id.to_owned()),
         revision: 0,
         kind: MobileAccountSourceKind::Custom,
-        harness_key: "claude".to_owned(),
+        harness_key: "local_v1".to_owned(),
         label: format!("Source {id}"),
         priority,
         enabled: true,
@@ -614,7 +618,13 @@ fn wave4_constants_match_the_shared_caps() {
 
 #[test]
 fn account_sources_add_list_enable_reorder_and_remove_against_shadow() {
-    let session = shadow_session();
+    let on_a_phone = shadow_session().add_account_source(source_input("src-a", "u-a", 0));
+    assert!(
+        matches!(on_a_phone, Err(MobileError::Unauthorized { .. })),
+        "only the owner's own device manages accounts: {on_a_phone:?}"
+    );
+
+    let session = shadow_session_on("device-desktop".to_owned());
     for (id, identity, priority) in [("src-a", "u-a", 0), ("src-b", "u-b", 1)] {
         let added = session
             .add_account_source(source_input(id, identity, priority))
@@ -658,7 +668,7 @@ fn account_sources_add_list_enable_reorder_and_remove_against_shadow() {
 
     let reordered = session
         .reorder_account_sources(
-            "claude".to_owned(),
+            "local_v1".to_owned(),
             vec!["src-b".to_owned(), "src-a".to_owned()],
         )
         .unwrap();
@@ -668,7 +678,7 @@ fn account_sources_add_list_enable_reorder_and_remove_against_shadow() {
     assert_eq!(source_row(&page, "src-a").priority, 1);
 
     let partial = session
-        .reorder_account_sources("claude".to_owned(), vec!["src-a".to_owned()])
+        .reorder_account_sources("local_v1".to_owned(), vec!["src-a".to_owned()])
         .unwrap();
     assert_eq!(partial.phase, MobileReceiptPhase::Rejected);
 

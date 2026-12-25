@@ -147,7 +147,7 @@ async fn an_agent_survives_its_parent_and_is_found_again() {
 /// Leaves its process group, then answers the handshake with a version nobody speaks.
 const LONER: &str = r#"[ -n "$ALONE" ] || ALONE=1 exec setsid "$0" "$@"
 IFS= read -r line
-id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+id=$(printf '%s' "$line" | sed -n 's/.*[{,]"id":"\([^"]*\)".*/\1/p')
 printf '{"id":"%s","result":{"protocolVersion":99}}\n' "$id""#;
 
 #[tokio::test]
