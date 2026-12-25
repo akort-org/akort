@@ -6,6 +6,7 @@ use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
 use akort_daemon_containment::daemon::instance;
+use akort_daemon_routing::routing::provider_port::AccountProviders;
 
 use crate::clock::Clock;
 use crate::file_lock::HeldFileLock;
@@ -78,6 +79,8 @@ pub struct AkortDaemon {
     pub(crate) active_outbox_workers: Arc<AtomicUsize>,
     pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     title_generator: Arc<dyn mission::title::TitleGenerator>,
+    account_providers: Arc<dyn AccountProviders>,
+    user_home: Option<PathBuf>,
     active_title_jobs: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<AkortDaemon>>,
     state_dir: PathBuf,
