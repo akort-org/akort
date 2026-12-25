@@ -28,6 +28,8 @@ use super::state::{row_focus, step};
 
 const ROW_H: f32 = 40.0;
 const HEADER_H: f32 = 44.0;
+/// Room for "10 of 10 selected" and its tick; with less beside them, the buttons take their own line.
+const HEADER_COUNT_W: f32 = 156.0;
 const PAD_X: f32 = 16.0;
 const GAP: f32 = 12.0;
 const TICK_W: f32 = 18.0;
@@ -121,39 +123,63 @@ fn header(view: &StepView, locked: bool, bump: f32, cx: &mut Context<DesktopSess
             .debug_selector(move || format!("accounts-select-all:{look}")),
         )
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| toggle_all(s, cx)));
-    div()
+    let count = div()
         .flex()
         .flex_row()
-        .flex_none()
+        .flex_1()
+        .min_w(px(HEADER_COUNT_W))
         .items_center()
         .gap(px(GAP))
-        .h(px(HEADER_H + 1.0))
-        .px(px(PAD_X))
-        .bg(BG_ELEVATED)
-        .rounded_t(px(INNER_RADIUS))
-        .border_b_1()
-        .border_color(BORDER_SUBTLE)
         .children(choose.then_some(tick))
         .child(
             components::text(theme::size::NODE_TITLE + bump, TEXT_BODY, text)
                 .debug_selector(move || selector)
                 .flex_1()
-                .min_w_0(),
+                .min_w_0()
+                .truncate(),
+        );
+    let check = view
+        .list_checks_again()
+        .then(|| check_again_button(view.searching, bump, cx));
+    let add = (!locked && view.can_add()).then(|| {
+        icon_button(
+            "accounts-add",
+            "plus",
+            "Add account",
+            ButtonLook::Raised,
+            bump,
         )
-        .children(
-            view.list_checks_again()
-                .then(|| check_again_button(view.searching, bump, cx)),
-        )
-        .children((!locked && view.can_add()).then(|| {
-            icon_button(
-                "accounts-add",
-                "plus",
-                "Add account",
-                ButtonLook::Raised,
-                bump,
-            )
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| open_add_form(cx)))
-        }))
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| open_add_form(cx)))
+    });
+    let buttons = (check.is_some() || add.is_some()).then(|| {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .flex_none()
+            .max_w_full()
+            .items_center()
+            .gap(px(8.0))
+            .children(check)
+            .children(add)
+    });
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .flex_none()
+        .items_center()
+        .gap_x(px(GAP))
+        .gap_y(px(8.0))
+        .min_h(px(HEADER_H + 1.0))
+        .px(px(PAD_X))
+        .py(px(8.0))
+        .bg(BG_ELEVATED)
+        .rounded_t(px(INNER_RADIUS))
+        .border_b_1()
+        .border_color(BORDER_SUBTLE)
+        .child(count)
+        .children(buttons)
 }
 
 /// Its column stays empty in the other rows of the group.

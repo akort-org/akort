@@ -327,3 +327,42 @@ fn a_pasted_code_outlives_a_new_search(cx: &mut TestAppContext) {
         assert_eq!(*app.host.codes.lock(), [LANDING]);
     }
 }
+
+#[gpui::test]
+fn the_compact_header_is_whole_at_every_width(cx: &mut TestAppContext) {
+    let logins = (0..10).map(|at| {
+        let key = format!("claude-acct:0f7d6a52-93d1-4c7b-8e55-1b2c3d4e5f6{at}");
+        let folder = format!(".claude-{at}");
+        login("claude", &folder, &key, v1::LoginKeyStrength::Account)
+    });
+    let mut setup = Setup::open(cx, logins.collect());
+    let parts = [
+        "accounts-select-all",
+        "accounts-selected:10 of 10 selected",
+        "accounts-check-again",
+        "accounts-add",
+    ];
+    for (width, one_line) in [(320.0, false), (390.0, false), (1512.0, true)] {
+        setup.resize(width, 960.0);
+        let card = setup.bounds("accounts-list-compact");
+        assert!(card.right() <= gpui::px(width));
+        let row = setup.bounds(format!("accounts-row-{CLAUDE}"));
+        let bounds = parts.map(|part| setup.bounds(part));
+        for (part, own) in parts.iter().zip(&bounds) {
+            assert!(
+                own.left() >= card.left() && own.right() <= card.right(),
+                "{width}: {part} {own:?} in {card:?}"
+            );
+            assert!(
+                own.top() >= card.top() && own.bottom() <= row.top(),
+                "{width}: {part} {own:?} above {row:?}"
+            );
+        }
+        let [_, count, check, add] = bounds;
+        assert!(count.size.height < gpui::px(28.0), "{width}: one line");
+        assert!(!check.intersects(&add) && !count.intersects(&check));
+        let beside = count.top() < check.bottom() && check.top() < count.bottom();
+        assert_eq!(beside, one_line, "{width}");
+        assert!(row.top() < card.bottom(), "{width}: the first row shows");
+    }
+}
