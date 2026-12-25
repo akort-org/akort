@@ -246,12 +246,26 @@ fn route_pill_derives_model_and_account_from_store_snapshot() {
             pending_status: None,
         },
     );
-    let snapshot = StoreSnapshot {
+    let mut snapshot = StoreSnapshot {
         pins: Arc::new(pins),
         accounts: Arc::new(accounts),
         ..StoreSnapshot::default()
     };
 
+    assert_eq!(
+        agent_route_pill_in_snapshot(&snapshot, None, "agent-map-view", "mission-live").as_deref(),
+        Some("gpt-5 · North"),
+        "a model without a registry row shows its key"
+    );
+    snapshot.models = Arc::new(BTreeMap::from([(
+        "codex/gpt-5".to_owned(),
+        v1::Model {
+            harness_key: "codex".to_owned(),
+            model_key: "gpt-5".to_owned(),
+            label: "GPT-5".to_owned(),
+            ..Default::default()
+        },
+    )]));
     assert_eq!(
         agent_route_pill_in_snapshot(&snapshot, None, "agent-map-view", "mission-live").as_deref(),
         Some("GPT-5 · North")
@@ -260,6 +274,44 @@ fn route_pill_derives_model_and_account_from_store_snapshot() {
         agent_route_pill_in_snapshot(&snapshot, None, "agent-unpinned", "mission-live"),
         None
     );
+}
+
+fn listing(rows: &[(&str, &str)]) -> akort_client::ProviderListing {
+    let row = |(key, label): &(&str, &str)| v1::ProviderDescriptor {
+        provider_key: (*key).to_owned(),
+        harness_key: (*key).to_owned(),
+        label: (*label).to_owned(),
+        ..Default::default()
+    };
+    akort_client::ProviderListing::Ready {
+        providers: rows.iter().map(row).collect(),
+        dropped: 0,
+    }
+}
+
+#[test]
+fn a_harness_is_named_by_its_row_then_its_provider_then_its_raw_key() {
+    let custom = v1::Harness {
+        label: "Lab runner".to_owned(),
+        ..Default::default()
+    };
+    let snapshot = StoreSnapshot {
+        provider_listing: listing(&[("made-up", "Made Up")]),
+        harnesses: Arc::new(BTreeMap::from([("lab-runner".to_owned(), custom)])),
+        ..StoreSnapshot::default()
+    };
+    for (key, title) in [
+        ("lab-runner", "Lab runner"),
+        ("made-up", "Made Up"),
+        ("claude", "claude"),
+    ] {
+        assert_eq!(harness_display(&snapshot, key), title);
+        let route = v1::RouteTarget {
+            harness_key: key.to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(route_model_label(&snapshot, &route).as_deref(), Some(title));
+    }
 }
 
 #[test]

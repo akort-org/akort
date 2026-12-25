@@ -7,7 +7,8 @@ use akort_ui_kit::theme;
 use akort_ui_session::session::DesktopSession;
 
 use super::copy::{Stage, StepView};
-use super::model::{AccountName, AccountRow, RowState};
+use super::found::AccountName;
+use super::model::{AccountRow, RowState};
 use super::state::{found_mut, rename, row_focus, step, step_view};
 
 const INPUT: &str = "accounts-name-draft";
@@ -77,7 +78,7 @@ fn typed(text: &str, cx: &mut Context<DesktopSession>) {
         return;
     };
     if let Some(row) = found_mut(&row_id, cx) {
-        row.draft = Some(AccountName::new(row.login.provider, text));
+        row.draft = Some(AccountName::new(&row.login.provider, text));
         cx.notify();
     }
 }

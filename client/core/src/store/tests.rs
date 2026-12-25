@@ -10,6 +10,7 @@ mod named_login;
 mod older_pages;
 mod pins;
 mod prefetched_pages;
+mod provider_rows;
 mod replace;
 mod request_rows;
 mod rows;

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use crate::store::StoreSnapshot;
 use crate::store::bounded::{
     BoundedRow, check_row, replace_admitted, replace_subset_admitted, upsert_admitted,
     upsert_bounded,
 };
 use crate::store::validate::{require_text, validate_update_status};
+use crate::store::{ProviderListing, StoreSnapshot};
 use crate::{ClientError, v1};
 
 impl StoreSnapshot {
@@ -27,6 +27,15 @@ impl StoreSnapshot {
         if self.accounts_root.as_deref() != root.as_deref() {
             self.accounts_root = root.map(Arc::from);
         }
+    }
+
+    /// Returns whether the listing is a new one.
+    pub(in crate::store) fn set_provider_listing(&mut self, listing: ProviderListing) -> bool {
+        let is_new = self.provider_listing != listing;
+        if is_new {
+            self.provider_listing = listing;
+        }
+        is_new
     }
 
     pub fn replace_account_sources(

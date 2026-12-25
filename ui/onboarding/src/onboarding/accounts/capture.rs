@@ -1,57 +1,72 @@
 //! What the capture harness shows on Step 01. Everything is made up and only the demo host gets it.
 
+use akort_client::shadow::atlas::{
+    HARNESS_CLAUDE as CLAUDE, HARNESS_CODEX as CODEX, HARNESS_OPENCODE,
+};
+use akort_client::v1;
 use gpui::Context;
 
-use akort_ui_session::session::{CAPTURED_NAME, DesktopSession, OnboardingCapture};
+use akort_ui_session::session::{CAPTURED_NAME, DesktopSession, OnboardingCapture, found_row_id};
 
 use super::add_form::AddForm;
-use super::detect::{DetectedLogin, Detection};
-use super::model::{AccountName, FoundLogin};
-use super::provider::Provider;
+use super::found::{AccountName, DetectedLogin, FoundLogin};
+use super::provider::ProviderView;
 use super::rename;
 use super::state::{StepPage, step};
 
 /// Provider, name, folder and tick of each row.
-const MANY: [(Provider, &str, &str, bool); 10] = [
-    (Provider::Claude, "Personal", ".claude", true),
-    (Provider::Claude, "Client work", ".claude-work", true),
-    (Provider::Claude, "Side project", ".claude-side", true),
-    (Provider::Claude, "Research", ".claude-research", true),
-    (Provider::Claude, "Open source", ".claude-oss", true),
-    (Provider::Codex, "Personal", ".codex", true),
-    (Provider::Codex, "Old laptop", ".codex-old", false),
-    (Provider::Codex, "Client work", ".codex-work", true),
-    (Provider::Codex, "Side project", ".codex-side", true),
-    (Provider::Codex, "Weekend", ".codex-weekend", true),
+const MANY: [(&str, &str, &str, bool); 10] = [
+    (CLAUDE, "Personal", ".claude", true),
+    (CLAUDE, "Client work", ".claude-work", true),
+    (CLAUDE, "Side project", ".claude-side", true),
+    (CLAUDE, "Research", ".claude-research", true),
+    (CLAUDE, "Open source", ".claude-oss", true),
+    (CODEX, "Personal", ".codex", true),
+    (CODEX, "Old laptop", ".codex-old", false),
+    (CODEX, "Client work", ".codex-work", true),
+    (CODEX, "Side project", ".codex-side", true),
+    (CODEX, "Weekend", ".codex-weekend", true),
 ];
 const RENAMED: usize = 1;
 
-fn login(provider: Provider, folder: &str) -> DetectedLogin {
+fn login(session: &DesktopSession, provider: &str, folder: &str) -> DetectedLogin {
     DetectedLogin {
-        provider,
+        provider: ProviderView::of(&session.snapshot, provider).key.clone(),
         folder: format!("/home/me/{folder}"),
         identities: Vec::new(),
     }
 }
 
 /// The logins and the page, which the step keeps.
-pub(super) fn fill(capture: OnboardingCapture, cx: &mut Context<DesktopSession>) {
+pub(super) fn fill(
+    capture: OnboardingCapture,
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) {
     let step = step(cx);
     step.found = match capture {
         OnboardingCapture::Checking | OnboardingCapture::None => Vec::new(),
         OnboardingCapture::Many => {
-            step.not_copyable = Detection::demo().not_copyable;
-            many()
+            step.issues = vec![v1::LocalLoginIssue {
+                provider_key: HARNESS_OPENCODE.to_owned(),
+                source_path: "/home/me/.local/share/opencode".to_owned(),
+                reason: "this login was found, but it cannot be copied".to_owned(),
+                uncopyable: true,
+            }];
+            many(session)
         }
         _ => {
-            let logins = Detection::demo().logins;
-            logins.into_iter().map(FoundLogin::new).collect()
+            let demo = [(CLAUDE, ".claude"), (CODEX, ".codex")];
+            let logins = demo.map(|(provider, folder)| login(session, provider, folder));
+            let rows = logins.into_iter();
+            rows.map(|login| FoundLogin::new(found_row_id(&login.provider), login))
+                .collect()
         }
     };
     if capture == OnboardingCapture::Add {
         step.page = StepPage::AddAccount;
         step.form = AddForm {
-            provider: Provider::Codex,
+            provider: Some(login(session, CODEX, "").provider),
             name: CAPTURED_NAME.to_owned(),
             replaces: None,
         };
@@ -66,14 +81,16 @@ fn many_id(at: usize) -> String {
     format!("found-many-{at}")
 }
 
-fn many() -> Vec<FoundLogin> {
+fn many(session: &DesktopSession) -> Vec<FoundLogin> {
     let rows = MANY.iter().enumerate();
-    rows.map(|(at, &(provider, name, folder, ticked))| FoundLogin {
-        row_id: many_id(at),
-        name: AccountName::new(provider, name),
-        ticked,
-        keeps_name: true,
-        ..FoundLogin::new(login(provider, folder))
+    rows.map(|(at, &(provider, name, folder, ticked))| {
+        let login = login(session, provider, folder);
+        FoundLogin {
+            name: AccountName::new(&login.provider, name),
+            ticked,
+            keeps_name: true,
+            ..FoundLogin::new(many_id(at), login)
+        }
     })
     .collect()
 }

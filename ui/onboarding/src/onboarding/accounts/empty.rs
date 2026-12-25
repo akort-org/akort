@@ -1,9 +1,8 @@
-//! Step 01 when no login was found: sign in to Claude or Codex, or use the terminal.
+//! Step 01 when no login was found: sign in to a provider, or use the terminal.
 
-use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
-};
+use std::sync::Arc;
+
+use gpui::{Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div, px};
 
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
@@ -11,11 +10,10 @@ use akort_ui_session::session::DesktopSession;
 
 use super::super::chrome::{BG_SIDEBAR, BORDER_CARD, TEXT_INK, TEXT_MUTED};
 use super::actions::sign_in;
-use super::parts::{ButtonLook, provider_mark, small_button};
-use super::provider::Provider;
-use super::state::check_again;
-
-pub(super) const FEATURED: [Provider; 2] = [Provider::Claude, Provider::Codex];
+use super::add_form::blocker_line;
+use super::copy::command_text;
+use super::parts::{ButtonLook, check_again_button, provider_mark, sign_in_button};
+use super::provider::ProviderView;
 
 fn card() -> Div {
     div()
@@ -26,7 +24,7 @@ fn card() -> Div {
         .border_color(BORDER_CARD)
 }
 
-fn two_lines(title: Div, detail: &'static str, bump: f32) -> Div {
+fn two_lines(title: Div, detail: Option<String>, bump: f32) -> Div {
     div()
         .flex()
         .flex_col()
@@ -34,19 +32,26 @@ fn two_lines(title: Div, detail: &'static str, bump: f32) -> Div {
         .min_w_0()
         .gap(px(2.0))
         .child(title)
-        .child(
+        .children(detail.map(|detail| {
             components::text(theme::size::CHROME_SMALL + bump, TEXT_MUTED, detail)
-                .line_height(px(18.0 + bump)),
-        )
+                .line_height(px(18.0 + bump))
+        }))
 }
 
-pub(super) fn render_choices(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
-    let choices = FEATURED.into_iter().enumerate().map(|(at, provider)| {
-        let look = match at {
-            0 => ButtonLook::Primary,
-            _ => ButtonLook::Raised,
+pub(super) fn render_choices(
+    providers: &[Arc<ProviderView>],
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let first_open = providers.iter().position(|provider| provider.can_sign_in());
+    let choices = providers.iter().enumerate().map(|(at, provider)| {
+        let look = match first_open == Some(at) {
+            true => ButtonLook::Primary,
+            false => ButtonLook::Raised,
         };
-        let title = components::text(14.0 + bump, TEXT_INK, provider.label())
+        let key = provider.key.clone();
+        let paid = Some(provider.subscription.clone()).filter(|text| !text.is_empty());
+        let title = components::text(14.0 + bump, TEXT_INK, provider.label.clone())
             .line_height(px(20.0 + bump))
             .font_weight(FontWeight::SEMIBOLD);
         card()
@@ -62,27 +67,20 @@ pub(super) fn render_choices(bump: f32, cx: &mut Context<DesktopSession>) -> Div
                     .items_center()
                     .gap(px(12.0))
                     .child(provider_mark(provider, 32.0, bump))
-                    .child(two_lines(title, provider.subscription(), bump)),
+                    .child(two_lines(title, paid, bump)),
             )
-            .child(
-                div().flex().child(
-                    small_button(
-                        format!("accounts-sign-in-{}", provider.key()),
-                        format!("Sign in to {}", provider.label()),
-                        look,
-                        bump,
-                    )
-                    // The second click of a double click must not start it again.
-                    .on_click(cx.listener(
-                        move |s, event: &ClickEvent, _, cx| {
-                            if event.click_count() < 2 {
-                                sign_in(s, provider, cx);
-                            }
-                        },
-                    )),
-                ),
-            )
+            .children(blocker_line(provider, bump))
+            .child(div().flex().child(sign_in_button(
+                provider,
+                format!("accounts-sign-in-{}", provider.key),
+                format!("Sign in to {}", provider.label),
+                look,
+                bump,
+                cx,
+                move |s, cx| sign_in(s, &key, cx),
+            )))
     });
+    let choices: Vec<Div> = choices.collect();
     div()
         .flex()
         .flex_row()
@@ -91,7 +89,12 @@ pub(super) fn render_choices(bump: f32, cx: &mut Context<DesktopSession>) -> Div
         .children(choices)
 }
 
-pub(super) fn render_terminal_card(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
+pub(super) fn render_terminal_card(
+    commands: &[String],
+    searching: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     let title = components::text(
         theme::size::NODE_TITLE + bump,
         TEXT_INK,
@@ -99,26 +102,47 @@ pub(super) fn render_terminal_card(bump: f32, cx: &mut Context<DesktopSession>) 
     )
     .line_height(px(18.0 + bump))
     .font_weight(FontWeight::MEDIUM);
+    let how = format!("Sign in with {}, then check again.", command_text(commands));
+    line_card(
+        "code-xml",
+        two_lines(title, Some(how.clone()), bump),
+        searching,
+        bump,
+        cx,
+    )
+    .debug_selector(move || format!("accounts-terminal:{how}"))
+}
+
+/// Why nothing can be added or was searched, with another try beside it.
+pub(super) fn render_notice(
+    notice: &str,
+    searching: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let selector = format!("accounts-notice:{notice}");
+    let text = components::text(theme::size::NODE_TITLE + bump, TEXT_INK, notice.to_owned())
+        .line_height(px(18.0 + bump))
+        .flex_1()
+        .min_w_0();
+    line_card("info", text, searching, bump, cx).debug_selector(move || selector)
+}
+
+fn line_card(
+    icon: &'static str,
+    text: Div,
+    searching: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
     card()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(12.0))
         .px(px(16.0))
         .py(px(14.0))
-        .child(components::icon("code-xml", 16.0, TEXT_MUTED))
-        .child(two_lines(
-            title,
-            "Sign in with the claude or codex command, then check again.",
-            bump,
-        ))
-        .child(
-            small_button(
-                "accounts-check-again".to_owned(),
-                "Check again".to_owned(),
-                ButtonLook::Raised,
-                bump,
-            )
-            .debug_selector(|| "accounts-check-again".to_owned())
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| check_again(cx))),
-        )
+        .child(components::icon(icon, 16.0, TEXT_MUTED))
+        .child(text)
+        .child(check_again_button(searching, bump, cx))
 }

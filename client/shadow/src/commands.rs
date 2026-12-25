@@ -3245,10 +3245,9 @@ impl Shared {
                     || !bounded_text(&req.provider_key, MAX_PROVIDER_KEY_BYTES)
                     || !bounded_text(profile, MAX_ID_BYTES)
                     || !bounded_text(callback, MAX_CALLBACK_URI_BYTES)
+                    || (req.source_id.is_empty() && req.provider_key.is_empty())
+                    || (!callback.is_empty() && !is_valid_callback_uri(callback))
                 {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
-                if req.source_id.is_empty() && req.provider_key.is_empty() {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
                 if !req.provider_key.is_empty()
@@ -3256,24 +3255,24 @@ impl Shared {
                 {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
-                if !callback.is_empty() && !is_valid_callback_uri(callback) {
-                    return Err(issue(v1::IssueCode::InvalidArgument));
-                }
+                let mut provider = &req.provider_key;
                 if !req.source_id.is_empty() {
-                    let (provider, kind) = matched_source
+                    let (source_provider, kind) = matched_source
                         .as_ref()
                         .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
                     if *kind != Some(v1::AccountSourceKind::Local as i32)
-                        || (!req.provider_key.is_empty() && provider != &req.provider_key)
+                        || (!req.provider_key.is_empty() && source_provider != provider)
                     {
                         return Err(issue(v1::IssueCode::InvalidArgument));
                     }
+                    provider = source_provider;
                 }
                 if let Some(name) = req.account_name.as_deref() {
-                    let source =
-                        super::wave4_governance::add_named_account(w, &req.provider_key, name)?;
+                    let source = super::wave4_governance::add_named_account(w, provider, name)?;
                     let key = super::receipt_key(&ctx.device_id, &ctx.request_id);
                     w.acked_receipts.push((key, source.revision, Some(source)));
+                } else {
+                    super::providers::admit_unnamed_login(provider)?;
                 }
                 let session_id = w.next_id("local-login");
                 Ok(Committed::accepted(w.r(

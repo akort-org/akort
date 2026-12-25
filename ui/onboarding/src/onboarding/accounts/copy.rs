@@ -1,9 +1,13 @@
 //! What Step 01 says: its title, notes and main button for every state, and why a row failed.
 
+use std::sync::Arc;
+
+use akort_ui_session::providers::{ListingNotice, listing_notice};
 use akort_ui_session::session::AccountCopyFailure;
 
 use super::model::{AccountRow, COMPACT_ROWS, RowSource, RowState};
-use super::provider::Provider;
+use super::notes::{SearchEnd, Sources, notes, sentence, waiting_names};
+use super::provider::{ProviderView, sign_in_providers, terminal_commands};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::onboarding) enum Stage {
@@ -17,6 +21,10 @@ pub(in crate::onboarding) enum Stage {
     /// Only sign-ins that are not finished.
     SigningIn,
     Empty,
+    /// No rows, and nobody knows whether the host has logins.
+    NotSearched,
+    /// The host does not say which providers it has, so nothing can be added.
+    Blocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +55,18 @@ pub(in crate::onboarding) struct StepView {
     pub(super) compact: bool,
     pub(super) title: String,
     pub(super) subtitle: String,
-    pub(super) note: Option<String>,
+    pub(super) notes: Vec<String>,
+    /// Stands out from the notes: why nothing can be added, or why nothing was searched.
+    pub(super) notice: Option<String>,
     pub(super) footer: String,
     pub(super) button: MainButton,
+    /// The host searches now, or will once the copy ends.
+    pub(super) searching: bool,
     /// The provider chosen while another account is being added.
-    pub(super) adding: Option<Provider>,
+    pub(super) adding: Option<Arc<ProviderView>>,
+    /// The providers a sign-in can be started for, in host order.
+    pub(super) sign_ins: Vec<Arc<ProviderView>>,
+    pub(super) commands: Vec<String>,
 }
 
 /// What the step knows about its rows' progress besides the rows themselves.
@@ -63,26 +78,49 @@ pub(super) struct Progress {
     pub(super) total: usize,
 }
 
-pub(super) fn failure_sentence(failure: AccountCopyFailure) -> &'static str {
-    match failure {
-        AccountCopyFailure::NoLogin => "No login was found when Akort tried to copy it.",
+pub(super) fn failure_sentence(failure: AccountCopyFailure, provider: &ProviderView) -> String {
+    let sentence = match failure {
+        AccountCopyFailure::Unsupported => {
+            return format!("This host cannot copy a login for {}.", provider.label);
+        }
+        // Any argument the host refuses ends here, so the text names only what was sent.
+        AccountCopyFailure::NoLogin => {
+            "The host did not accept this login folder or name. Check them and try again."
+        }
         AccountCopyFailure::NameTaken => "Another account already has this name.",
         AccountCopyFailure::NotAllowed => "This device is not allowed to add accounts.",
-        AccountCopyFailure::Unsupported => "Akort cannot copy this login on this computer.",
         AccountCopyFailure::NoAnswer => "Akort did not get an answer in time. Try again.",
         AccountCopyFailure::Unknown => "Akort could not copy this login.",
-    }
+    };
+    sentence.to_owned()
 }
 
 fn accounts(n: usize) -> String {
     format!("{n} account{}", if n == 1 { "" } else { "s" })
 }
 
-fn joined(names: &[String]) -> String {
+fn listed(names: &[String], word: &str) -> String {
     match names {
         [] => String::new(),
         [only] => only.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        [first @ .., last] => format!("{} {word} {last}", first.join(", ")),
+    }
+}
+
+pub(super) fn joined(names: &[String]) -> String {
+    listed(names, "and")
+}
+
+/// "Claude, Codex or Antigravity".
+pub(super) fn either(names: &[String]) -> String {
+    listed(names, "or")
+}
+
+/// "the claude or codex command".
+pub(super) fn command_text(commands: &[String]) -> String {
+    match commands {
+        [] => "the provider's own command".to_owned(),
+        commands => format!("the {} command", either(commands)),
     }
 }
 
@@ -96,11 +134,14 @@ fn named_or_counted(names: &[String]) -> String {
 
 /// The provider's name, with the account's own when another row of `among` has the same provider.
 fn short_name(row: &AccountRow, among: &[&AccountRow]) -> String {
-    let same = among.iter().filter(|r| r.provider == row.provider).count();
-    let provider = row.provider.label();
+    let same = among
+        .iter()
+        .filter(|r| r.provider.key == row.provider.key)
+        .count();
+    let provider = &row.provider.account_label;
     match same > 1 && !row.name.is_empty() {
         true => format!("{provider} ({})", row.name),
-        false => provider.to_owned(),
+        false => provider.clone(),
     }
 }
 
@@ -129,53 +170,39 @@ fn outcome_title(rows: &[AccountRow]) -> String {
     format!("{added_part} added. {failed_part}")
 }
 
-/// The quiet line about logins the host cannot copy.
-pub(super) fn not_copyable_note(providers: &[Provider], anything_else: bool) -> Option<String> {
-    let names: Vec<String> = providers.iter().map(|p| p.label().to_owned()).collect();
-    let (is, those) = match names.len() {
-        0 => return None,
-        1 => ("is", "that login"),
-        _ => ("are", "those logins"),
-    };
-    let too = if anything_else { " too" } else { "" };
-    Some(format!(
-        "{} {is} signed in here{too}. Akort cannot copy {those} yet.",
-        joined(&names)
-    ))
+/// `end` counts once the host's list of providers is there or cannot be had.
+fn notice_of(listing: Option<ListingNotice>, end: &SearchEnd) -> Option<String> {
+    match (listing, end) {
+        (Some(blocked @ (ListingNotice::HostTooOld | ListingNotice::Denied)), _) => {
+            Some(blocked.text().to_owned())
+        }
+        (_, SearchEnd::Failed(error)) => {
+            Some(format!("The search for accounts failed: {}", sentence(error)))
+        }
+        (None, SearchEnd::NotSearched) => Some(
+            "This host did not search its computer, so accounts signed in there may be missing here."
+                .to_owned(),
+        ),
+        (Some(ListingNotice::Loading), _) | (None, SearchEnd::Searched) => None,
+    }
 }
 
-fn waiting_names(rows: &[AccountRow]) -> Vec<String> {
-    rows.iter()
-        .filter(|row| matches!(row.state, RowState::SigningIn { .. }))
-        .map(|row| row.name.clone())
-        .collect()
-}
-
-fn waiting_note(rows: &[AccountRow]) -> Option<String> {
-    let names = waiting_names(rows);
-    let (appear, is) = match names.len() {
-        0 => return None,
-        1 => ("appears", "it is"),
-        _ => ("appear", "they are"),
-    };
-    Some(format!(
-        "You do not have to wait. {} {appear} in Settings, Accounts once {is} signed in.",
-        joined(&names)
-    ))
-}
-
-fn stage_of(rows: &[AccountRow], progress: Progress) -> Stage {
+fn stage_of(rows: &[AccountRow], progress: Progress, blocked: bool, has_notice: bool) -> Stage {
     let any = |state: fn(&RowState) -> bool| rows.iter().any(|row| state(&row.state));
     if progress.copying {
         Stage::Copying
     } else if progress.checking {
         Stage::Checking
+    } else if blocked {
+        Stage::Blocked
     } else if rows.iter().any(is_failed) {
         Stage::Failed
     } else if any(|s| matches!(s, RowState::Ready { .. })) {
         Stage::Found
     } else if rows.iter().any(AccountRow::is_usable) {
         Stage::Returning
+    } else if rows.is_empty() && has_notice {
+        Stage::NotSearched
     } else if rows.is_empty() {
         Stage::Empty
     } else {
@@ -188,6 +215,8 @@ fn headline(
     rows: &[AccountRow],
     progress: Progress,
     compact: bool,
+    commands: &[String],
+    can_add: bool,
 ) -> (String, String) {
     let ready = rows
         .iter()
@@ -246,13 +275,22 @@ fn headline(
         Stage::Returning => (
             "Your accounts are ready",
             match usable {
+                1 if !can_add => "Your agents can use it now.",
+                _ if !can_add => "Your agents can use them now.",
                 1 => "Your agents can use it now. Add another one, or continue.",
                 _ => "Your agents can use them now. Add another one, or continue.",
             },
         ),
-        Stage::SigningIn if waiting_names(rows).is_empty() => (
-            "The sign-in did not finish",
-            "Start it again, or sign in with the claude or codex command and check again.",
+        Stage::SigningIn if waiting_names(rows).is_empty() => {
+            let subtitle = format!(
+                "Start it again, or sign in with {} and check again.",
+                command_text(commands)
+            );
+            return ("The sign-in did not finish".to_owned(), subtitle);
+        }
+        Stage::SigningIn if rows.iter().any(|row| row.code_step.is_some()) => (
+            "Finish signing in",
+            "Akort adds the account once the sign-in is done and its code is checked.",
         ),
         Stage::SigningIn => (
             "Finish signing in",
@@ -261,6 +299,18 @@ fn headline(
         Stage::Empty => (
             "Connect your first account",
             "Akort runs agents on a subscription you already have. One account is enough to start.",
+        ),
+        Stage::NotSearched => (
+            "Akort could not look for accounts",
+            "Check again, or sign in to an account here.",
+        ),
+        Stage::Blocked if usable > 0 => (
+            "Your accounts are ready",
+            "Your agents can use what this host already has.",
+        ),
+        Stage::Blocked => (
+            "No account can be added here",
+            "You can continue and connect one later.",
         ),
     };
     (title.to_owned(), subtitle.to_owned())
@@ -277,8 +327,10 @@ fn main_button(stage: Stage, rows: &[AccountRow], total: usize) -> MainButton {
         Stage::Checking => return next("Checking…", ButtonKind::Off),
         Stage::Copying if total == 1 => return next("Adding account…", ButtonKind::Off),
         Stage::Copying => return next("Adding accounts…", ButtonKind::Off),
-        Stage::Empty => return next("Continue without one", ButtonKind::Quiet),
-        Stage::Failed | Stage::Found | Stage::Returning | Stage::SigningIn => {}
+        Stage::Empty | Stage::NotSearched => {
+            return next("Continue without one", ButtonKind::Quiet);
+        }
+        Stage::Failed | Stage::Found | Stage::Returning | Stage::SigningIn | Stage::Blocked => {}
     }
     let ticked: Vec<&AccountRow> = rows.iter().filter(|row| row.is_ticked()).collect();
     if !ticked.is_empty() {
@@ -336,27 +388,39 @@ fn footer_text(stage: Stage, rows: &[AccountRow], progress: Progress) -> String 
 }
 
 impl StepView {
-    pub(super) fn new(
-        rows: Vec<AccountRow>,
-        progress: Progress,
-        not_copyable: &[Provider],
-    ) -> Self {
-        let stage = stage_of(&rows, progress);
+    pub(super) fn new(rows: Vec<AccountRow>, mut progress: Progress, sources: Sources) -> Self {
+        let snapshot = sources.snapshot;
+        let listing = listing_notice(&snapshot.provider_listing);
+        let notice = notice_of(listing, sources.end);
+        progress.checking |= listing == Some(ListingNotice::Loading) && notice.is_none();
+        let blocked = matches!(
+            listing,
+            Some(ListingNotice::HostTooOld | ListingNotice::Denied)
+        );
+        let stage = stage_of(&rows, progress, blocked, notice.is_some());
+        let sign_ins = sign_in_providers(snapshot);
+        let commands = terminal_commands(snapshot);
         let compact = rows.len() >= COMPACT_ROWS;
-        let (title, subtitle) = headline(stage, &rows, progress, compact);
-        let note = match stage {
-            Stage::Checking | Stage::Copying => None,
-            _ => waiting_note(&rows).or_else(|| not_copyable_note(not_copyable, !rows.is_empty())),
+        let can_add = !sign_ins.is_empty();
+        let (title, subtitle) = headline(stage, &rows, progress, compact, &commands, can_add);
+        let busy = matches!(stage, Stage::Checking | Stage::Copying);
+        let notes = match busy {
+            true => Vec::new(),
+            false => notes(&rows, sources),
         };
         Self {
             stage,
             compact,
             title,
             subtitle,
-            note,
+            notes,
+            notice: notice.filter(|_| !busy),
             footer: footer_text(stage, &rows, progress),
             button: main_button(stage, &rows, progress.total),
+            searching: progress.checking,
             adding: None,
+            sign_ins,
+            commands,
             rows,
         }
     }
@@ -376,13 +440,13 @@ impl StepView {
     }
 
     /// The provider being added and whether there is a login of it that stays as it is.
-    pub(in crate::onboarding) fn adding_beside(&self) -> Option<&'static str> {
-        let provider = self.adding?;
+    pub(in crate::onboarding) fn adding_beside(&self) -> Option<&str> {
+        let provider = self.adding.as_ref()?;
         let has_one = self.rows.iter().any(|row| {
-            row.provider == provider
+            row.provider.key == provider.key
                 && (row.source != RowSource::SignIn || row.state == RowState::Added)
         });
-        has_one.then(|| provider.label())
+        has_one.then_some(provider.label.as_str())
     }
 
     pub(in crate::onboarding) fn is_adding(&self) -> bool {
@@ -391,7 +455,21 @@ impl StepView {
 
     /// Nothing here is copied from this computer, only signed in to.
     pub(in crate::onboarding) fn is_sign_in_only(&self) -> bool {
-        matches!(self.stage, Stage::Empty | Stage::SigningIn)
+        matches!(
+            self.stage,
+            Stage::Empty | Stage::SigningIn | Stage::NotSearched
+        )
+    }
+
+    /// The list has its own "Check again" where no card beside it has one.
+    pub(super) fn list_checks_again(&self) -> bool {
+        self.notice.is_none()
+            && matches!(self.stage, Stage::Failed | Stage::Found | Stage::Returning)
+    }
+
+    /// Another account can be signed in to from here.
+    pub(super) fn can_add(&self) -> bool {
+        !self.sign_ins.is_empty()
     }
 
     pub(in crate::onboarding) fn has_failed(&self) -> bool {
@@ -439,7 +517,7 @@ impl StepView {
                 RowState::Failed(failure) => Some(format!(
                     "{} was not added. {}",
                     short_name(row, &rows),
-                    failure_sentence(failure)
+                    failure_sentence(failure, &row.provider)
                 )),
                 _ => None,
             })

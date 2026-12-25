@@ -85,7 +85,7 @@ fn canonical_thread_link_and_view_stem_contracts() {
         "akort://mission/mission-live-courier/agent/agent-map-view/thread/thread-map-view"
     );
     assert_eq!(AgentAction::ALL.len(), 10);
-    assert_eq!(VIEW_STEMS.len(), 68);
+    assert_eq!(VIEW_STEMS.len(), 70);
     assert!(VIEW_STEMS.contains(&"imports"));
     assert!(VIEW_STEMS.contains(&"131-inline-agent-chat"));
     assert!(VIEW_STEMS.contains(&"102-veteran"));

@@ -1,5 +1,7 @@
 //! Providers by how they are connected, read from the snapshot.
 
+use akort_ui_session::providers::provider_title;
+
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +73,7 @@ pub(super) fn provider_label(snapshot: &StoreSnapshot, key: &str) -> String {
         })
         .map(|h| h.label.clone())
         .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| account_setup::provider_title(key).unwrap_or(key).to_owned())
+        .unwrap_or_else(|| provider_title(snapshot, key))
 }
 
 pub(crate) fn provider_name(session: &DesktopSession, key: &str) -> String {
@@ -150,5 +152,23 @@ mod tests {
         );
         assert_eq!(unlisted_providers(&snap), ["local-v1"]);
         assert_eq!(provider_groups(&snap).connected.len(), 2);
+    }
+
+    #[test]
+    fn provider_label_is_the_registrys_then_the_hosts_then_the_key() {
+        use super::matrix_data::tests::{harness, provider, snapshot};
+
+        let mut unnamed = harness("quiet", "quiet");
+        unnamed.label.clear();
+        let mut renamed = provider("loud", &[]);
+        renamed.label = "Host name".to_owned();
+        let snap = snapshot(
+            vec![unnamed, harness("loud", "loud")],
+            vec![provider("quiet", &[]), renamed, provider("bare", &[])],
+        );
+        assert_eq!(provider_label(&snap, "loud"), "Loud");
+        assert_eq!(provider_label(&snap, "quiet"), "Quiet");
+        assert_eq!(provider_label(&snap, "bare"), "Bare");
+        assert_eq!(provider_label(&snap, "unheard"), "unheard");
     }
 }

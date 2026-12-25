@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use crate::client::{Rpc, get_model_approval_policy_request};
+use crate::client::{Rpc, get_model_approval_policy_request, list_account_sources_request};
 use crate::command::Command;
 use crate::store::account_listing::list_account_sources;
 use crate::store::bounded::{check_row, rid, rrev, upsert};
 use crate::store::listing::{ListReport, ListSource, MAX_LIST_PAGES, collect_pages};
-use crate::store::{AkortStore, PagedList};
+use crate::store::provider_rows::admit_scan;
+use crate::store::{AkortStore, PagedList, ProviderListing};
 use crate::{staging, v1};
 
 impl AkortStore {
@@ -134,8 +135,10 @@ impl AkortStore {
         let window = self.list_window();
         Box::pin(async move {
             let generation = inner.state.lock().begin_refresh();
-            let (listed, accounts_root) =
-                list_account_sources(inner.client.as_ref(), start.as_deref(), window).await?;
+            let listing =
+                list_account_sources(inner.client.as_ref(), start.as_deref(), window).await;
+            inner.show_provider_listing(generation, listing.providers);
+            let (listed, accounts_root) = listing.sources?;
             inner.state.lock().view.set_accounts_root(accounts_root);
             Ok(inner.install_listed(
                 "account_sources",
@@ -144,6 +147,44 @@ impl AkortStore {
                 listed,
                 start.is_none(),
             ))
+        })
+    }
+
+    /// Asks the host to look for logins on its machine; `None` when it ran no scan. Account rows stay as they are.
+    pub fn scan_local_logins(&self) -> Rpc<Option<v1::LocalLoginScan>> {
+        let inner = self.inner.clone();
+        // The rows of this page are not used, so one is enough.
+        let window = self.list_window()(String::new(), 1);
+        Box::pin(async move {
+            let generation = inner.state.lock().begin_refresh();
+            let request = v1::ListAccountSourcesRequest {
+                scan_local_logins: true,
+                ..list_account_sources_request(window)
+            };
+            let answer = inner.client.list_account_sources(request).await;
+            let (listing, scan) = match answer {
+                Ok(page) => (
+                    ProviderListing::of_first_page(Ok(page.providers)),
+                    Ok(page.local_logins),
+                ),
+                Err(error) => (ProviderListing::of_first_page(Err(&error)), Err(error)),
+            };
+            let is_refused = matches!(
+                listing,
+                Some(ProviderListing::HostTooOld | ProviderListing::Denied)
+            );
+            inner.show_provider_listing(generation, listing);
+            if is_refused {
+                return Ok(None);
+            }
+            let scan = scan?;
+            if scan.is_none() {
+                tracing::warn!(
+                    event = "local_login_scan_missing",
+                    "the host answered without the scan it was asked for"
+                );
+            }
+            Ok(scan.map(admit_scan))
         })
     }
 

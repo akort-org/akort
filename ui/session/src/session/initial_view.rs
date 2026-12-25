@@ -1,7 +1,7 @@
 //! Deterministic boards the capture harness opens by view stem.
 
 use akort_client::shadow::atlas::{
-    AGENT_MAP_VIEW, HARNESS_CODEX, PR_248, PROJECT_ATLAS, THREAD_MAP_VIEW,
+    AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, PR_248, PROJECT_ATLAS, THREAD_MAP_VIEW,
 };
 
 use super::{
@@ -217,6 +217,9 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
         "settings-provider" | "105-pools" => SettingsPage::Provider(HARNESS_CODEX.to_owned()),
         "settings-add-account" | "settings-add-account-pending" => {
             SettingsPage::AddAccount(Some(HARNESS_CODEX.to_owned()))
+        }
+        "settings-add-account-paste-code" => {
+            SettingsPage::AddAccount(Some(HARNESS_ANTIGRAVITY.to_owned()))
         }
         "106-matrix" => SettingsPage::CompareProviders,
         "124-registry" => SettingsPage::OtherProviders,

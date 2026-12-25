@@ -1,27 +1,26 @@
 //! What Step 01 remembers while the app runs, and the search for logins behind it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
-use gpui::{App, BackgroundExecutor, Context, Entity, EntityId, FocusHandle, Global, ScrollHandle};
+use akort_client::v1;
+use gpui::{App, Context, Entity, EntityId, FocusHandle, Global, ScrollHandle, Subscription};
 
 use akort_ui_kit::scan_slot::ScanSlot;
 use akort_ui_kit::text_input::{
     TextInput, TextInputConfig, TextInputEvent, input_for, prune_text_inputs,
 };
 use akort_ui_kit::theme;
-use akort_ui_session::session::{DesktopSession, OnboardingCapture};
+use akort_ui_session::session::{
+    DesktopSession, ManagementView, OnboardingCapture, OnboardingStep,
+};
 
 use super::add_form::AddForm;
 use super::capture;
-use super::copy::{Progress, StepView};
-use super::detect::{Detection, detect_logins};
-use super::model::{
-    AccountName, FoundLogin, SignIn, account_rows, merge_detection, settle_default_names,
-};
-use super::provider::Provider;
+use super::copy::{Progress, Stage, StepView};
+use super::found::{AccountName, FoundLogin, merge_logins};
+use super::model::{SignIn, account_rows, settle_default_names};
+use super::notes::{SearchEnd, Sources};
 use super::rename::{self, Renaming};
-use akort_ui_session::projects_cache::user_home_dir;
 
 const NAME_INPUT_PREFIX: &str = "accounts-name-";
 
@@ -37,9 +36,18 @@ pub(super) enum StepPage {
 pub(super) struct AccountsStep {
     session: Option<EntityId>,
     capture: Option<OnboardingCapture>,
+    /// Step 01 was the visible page when it was last looked at.
+    open: bool,
+    /// Notices that the page was left without being drawn again.
+    _left: Option<Subscription>,
+    /// A search was asked for since the step belongs to its session.
+    asked: bool,
     search: ScanSlot,
     pub(super) found: Vec<FoundLogin>,
-    pub(super) not_copyable: Vec<Provider>,
+    /// What the last answered search could not do.
+    pub(super) issues: Vec<v1::LocalLoginIssue>,
+    /// `None` until a search was answered.
+    end: Option<SearchEnd>,
     pub(super) page: StepPage,
     pub(super) form: AddForm,
     pub(super) renaming: Option<Renaming>,
@@ -48,8 +56,6 @@ pub(super) struct AccountsStep {
     /// Takes the keyboard on the next frame.
     pub(super) focus_next: Option<FocusHandle>,
     pub(super) subscribed: HashSet<EntityId>,
-    /// Searched instead of the user's own home.
-    home: Option<PathBuf>,
 }
 
 impl Global for AccountsStep {}
@@ -58,87 +64,122 @@ pub(super) fn step(cx: &mut App) -> &mut AccountsStep {
     cx.default_global()
 }
 
-/// Makes Step 01 search `home` instead of the user's own, from the next search on.
-#[cfg(any(test, debug_assertions))]
-pub fn search_accounts_in_for_tests(home: impl Into<PathBuf>, cx: &mut App) {
-    let step = step(cx);
-    step.home = Some(home.into());
-    step.search.invalidate();
+impl AccountsStep {
+    fn is_searching(&self) -> bool {
+        self.asked && self.search.is_pending()
+    }
+
+    /// One that has not ended yet is the new one.
+    fn ask_for_search(&mut self) {
+        if !self.is_searching() {
+            self.asked = true;
+            self.search.invalidate();
+        }
+    }
 }
 
-fn bind_session(session: EntityId, capture: Option<OnboardingCapture>, cx: &mut App) {
+fn is_open(session: &DesktopSession) -> bool {
+    let connect = ManagementView::Onboarding(OnboardingStep::Connect);
+    !session.settings_open && session.active_management == Some(connect)
+}
+
+fn bind_session(capture: Option<OnboardingCapture>, cx: &mut Context<DesktopSession>) {
+    let session = cx.entity_id();
     if step(cx).session == Some(session) && step(cx).capture == capture {
         return;
     }
-    let home = step(cx).home.take();
+    let left = cx.observe_self(|session, cx| {
+        if !is_open(session) {
+            step(cx).open = false;
+        }
+    });
     *step(cx) = AccountsStep {
         session: Some(session),
         capture,
-        home,
+        _left: Some(left),
         ..AccountsStep::default()
     };
     prune_text_inputs(NAME_INPUT_PREFIX, None, cx);
 }
 
-/// Starts the search off the UI thread unless its result is current or it already runs.
-fn ensure_search(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
-    let demo = session.is_shadow();
-    let capture = session.onboarding_capture();
+/// Opening the step asks for a new search; drawing it again does not.
+fn note_opening(session: &DesktopSession, cx: &mut App) {
     let step = step(cx);
+    let was_open = std::mem::replace(&mut step.open, is_open(session));
+    if step.open && !was_open {
+        step.ask_for_search();
+    }
+}
+
+/// Starts the search that was asked for, once no login is being copied.
+fn ensure_search(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let capture = session.onboarding_capture();
     if capture == Some(OnboardingCapture::Checking) {
         return;
     }
-    let Some(ticket) = step.search.begin() else {
+    if !step(cx).asked || (capture.is_none() && session.onboarding_accounts_batch.running) {
+        return;
+    }
+    let Some(ticket) = step(cx).search.begin() else {
         return;
     };
-    if demo {
-        if step.search.settle(ticket) {
-            match capture {
-                Some(capture) => capture::fill(capture, cx),
-                None => {
-                    take_detection(Detection::demo(), step);
-                }
-            }
+    if let Some(capture) = capture {
+        if step(cx).search.settle(ticket) {
+            capture::fill(capture, session, cx);
         }
         return;
     }
-    let told = step.home.clone();
-    let home = home_to_search(told, cx.background_executor(), user_home_dir);
-    let search = cx
-        .background_executor()
-        .spawn(async move { detect_logins(home.as_deref()) });
+    let search = session.rt.spawn(session.store.scan_local_logins());
     cx.spawn(async move |this, cx| {
-        let detection = search.await;
+        let answer = match search.await {
+            Ok(Ok(scan)) => Ok(scan),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
         this.update(cx, |session, cx| {
+            cx.notify();
+            // Its rows must stand still, so the search starts over after the copy.
+            if session.onboarding_accounts_batch.running {
+                return;
+            }
             let step = self::step(cx);
-            // A refused result has to be searched again, which the next frame does.
             if step.search.settle(ticket) {
-                for row_id in take_detection(detection, step) {
+                for row_id in take_answer(answer, step) {
                     session.onboarding_accounts_batch.forget(&row_id);
                 }
             }
-            cx.notify();
         })
         .ok();
     })
     .detach();
 }
 
-/// A test finds logins only in a folder it names, never those of whoever runs it.
-fn home_to_search(
-    told: Option<PathBuf>,
-    executor: &BackgroundExecutor,
-    own: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    if told.is_none() && !executor.is_test() {
-        return own();
+/// Without a new scan the rows stay as they are. Returns the ids no earlier copy result belongs to: of rows that are gone or new.
+fn take_answer(
+    answer: Result<Option<v1::LocalLoginScan>, String>,
+    step: &mut AccountsStep,
+) -> Vec<String> {
+    match answer {
+        Ok(Some(scan)) => {
+            step.end = Some(SearchEnd::Searched);
+            step.issues = scan.issues;
+            let logins = scan.logins.into_iter().map(Into::into).collect();
+            let known: HashSet<String> = step.found.iter().map(|row| row.row_id.clone()).collect();
+            let mut stale = merge_logins(&mut step.found, logins);
+            let ids = step.found.iter().map(|row| &row.row_id);
+            stale.extend(ids.filter(|id| !known.contains(*id)).cloned());
+            stale
+        }
+        Ok(None) => {
+            step.end = Some(SearchEnd::NotSearched);
+            Vec::new()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the host's computer was not searched for logins");
+            step.end = Some(SearchEnd::Failed(error));
+            Vec::new()
+        }
     }
-    told
-}
-
-fn take_detection(detection: Detection, step: &mut AccountsStep) -> Vec<String> {
-    step.not_copyable = detection.not_copyable;
-    merge_detection(&mut step.found, detection.logins)
 }
 
 pub(super) fn sign_ins(session: &DesktopSession) -> Vec<SignIn> {
@@ -146,7 +187,7 @@ pub(super) fn sign_ins(session: &DesktopSession) -> Vec<SignIn> {
         .named_sign_ins()
         .iter()
         .map(|sign_in| SignIn {
-            provider: Provider::of(sign_in.provider),
+            provider: sign_in.provider.clone(),
             account_id: sign_in.account.account_id.clone(),
             name: sign_in.account.label.clone(),
             phase: session.named_sign_in_phase(sign_in),
@@ -159,7 +200,8 @@ pub(in crate::onboarding) fn step_view(
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
 ) -> StepView {
-    bind_session(cx.entity_id(), session.onboarding_capture(), cx);
+    bind_session(session.onboarding_capture(), cx);
+    note_opening(session, cx);
     ensure_search(session, cx);
     let view = view_now(session, cx);
     if rename::settle(&view, cx) {
@@ -168,26 +210,47 @@ pub(in crate::onboarding) fn step_view(
     view
 }
 
+/// Step 01 is open and its search has not ended; the board that shows a running search is never waited for.
+pub fn awaits_account_search(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> bool {
+    if !is_open(session) || session.onboarding_capture() == Some(OnboardingCapture::Checking) {
+        return false;
+    }
+    let view = step_view(session, cx);
+    view.searching || view.stage == Stage::Checking
+}
+
 fn view_now(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> StepView {
     let sign_ins = sign_ins(session);
     let batch = &session.onboarding_accounts_batch;
     let step = step(cx);
     settle_default_names(&mut step.found, &sign_ins, &session.snapshot);
+    let rows = account_rows(&step.found, batch, &sign_ins, &session.snapshot);
+    let searching = step.is_searching();
     let progress = Progress {
-        checking: step.search.is_pending(),
+        checking: searching && (step.end.is_none() || rows.is_empty()),
         copying: batch.running,
         finished: batch.finished(),
         total: batch.copies.len(),
     };
-    let rows = account_rows(&step.found, batch, &sign_ins, &session.snapshot);
-    StepView {
-        adding: (step.page == StepPage::AddAccount).then_some(step.form.provider),
-        ..StepView::new(rows, progress, &step.not_copyable)
+    let sources = Sources {
+        snapshot: &session.snapshot,
+        found: &step.found,
+        issues: &step.issues,
+        end: step.end.as_ref().unwrap_or(&SearchEnd::Searched),
+    };
+    let mut view = StepView::new(rows, progress, sources);
+    view.searching = searching;
+    if step.page == StepPage::AddAccount && view.can_add() {
+        view.adding = step.form.chosen(&view.sign_ins, &session.snapshot);
     }
+    view
 }
 
-pub(super) fn check_again(cx: &mut Context<DesktopSession>) {
-    step(cx).search.invalidate();
+pub(super) fn check_again(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    if session.onboarding_accounts_batch.running {
+        return;
+    }
+    step(cx).ask_for_search();
     cx.notify();
 }
 
@@ -242,7 +305,7 @@ pub(super) fn rename(
     let Some(row) = found_mut(row_id, cx).filter(|row| row.name.text != text) else {
         return;
     };
-    row.name = AccountName::new(row.login.provider, text);
+    row.name = AccountName::new(&row.login.provider, text);
     row.keeps_name = true;
     session.onboarding_accounts_batch.forget(row_id);
     cx.notify();

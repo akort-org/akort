@@ -4,6 +4,7 @@ use gpui::{Div, Stateful};
 
 use super::*;
 use akort_ui_kit::theme::radius;
+use akort_ui_session::providers::provider_title;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StopButtonSpec {
@@ -300,15 +301,7 @@ fn format_route_and_account(
     route: Option<&v1::RouteTarget>,
     account_key: &str,
 ) -> Option<String> {
-    let model = route.and_then(|r| {
-        if !r.model_key.is_empty() {
-            Some(model_display(&r.model_key))
-        } else if !r.harness_key.is_empty() {
-            Some(harness_display(&r.harness_key))
-        } else {
-            None
-        }
-    });
+    let model = route.and_then(|r| route_model_label(snapshot, r));
     let account = if account_key.is_empty() {
         None
     } else {
@@ -329,25 +322,29 @@ fn format_route_and_account(
     }
 }
 
-pub(super) fn model_display(key: &str) -> String {
-    match key {
-        "claude-opus" => "Claude Opus".to_owned(),
-        "claude-sonnet" => "Claude Sonnet".to_owned(),
-        "gpt-5" => "GPT-5".to_owned(),
-        "neon" => "Neon".to_owned(),
-        "qwen4-35b-a3b" => "Qwen4-35B".to_owned(),
-        other => other.to_owned(),
-    }
+/// The registry's name for the route's model, else its raw key; a route without a model is named by its harness.
+pub(super) fn route_model_label(
+    snapshot: &StoreSnapshot,
+    route: &v1::RouteTarget,
+) -> Option<String> {
+    let model_id = format!("{}/{}", route.harness_key, route.model_key);
+    let row = snapshot.models.get(&model_id).or_else(|| {
+        let mut models = snapshot.models.values();
+        models.find(|m| m.harness_key == route.harness_key && m.model_key == route.model_key)
+    });
+    row.map(|m| m.label.clone())
+        .filter(|label| !label.is_empty())
+        .or_else(|| (!route.model_key.is_empty()).then(|| route.model_key.clone()))
+        .or_else(|| {
+            (!route.harness_key.is_empty()).then(|| harness_display(snapshot, &route.harness_key))
+        })
 }
 
+/// The registry row's own label (a custom agent has only that), else the host's name for the provider.
 #[doc(hidden)]
-pub fn harness_display(key: &str) -> String {
-    match key {
-        "claude" => "Claude".to_owned(),
-        "codex" => "Codex".to_owned(),
-        "antigravity" => "Antigravity".to_owned(),
-        "opencode" => "OpenCode".to_owned(),
-        "local-v1" => "Local /v1".to_owned(),
-        other => other.to_owned(),
-    }
+pub fn harness_display(snapshot: &StoreSnapshot, key: &str) -> String {
+    let row = snapshot.harnesses.get(key);
+    row.map(|h| h.label.clone())
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| provider_title(snapshot, key))
 }

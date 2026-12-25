@@ -8,6 +8,7 @@ mod lists;
 mod mesh;
 mod pipelining;
 mod projects;
+mod providers;
 mod recovery;
 mod routing;
 mod schedule;

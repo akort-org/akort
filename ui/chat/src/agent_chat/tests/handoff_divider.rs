@@ -15,6 +15,15 @@ fn handoff_divider_formats_headline_carried_stats_and_cache_impact() {
             ..Default::default()
         },
     );
+    models.insert(
+        "claude/claude-opus".to_owned(),
+        v1::Model {
+            harness_key: "claude".to_owned(),
+            model_key: "claude-opus".to_owned(),
+            label: "Claude Opus".to_owned(),
+            ..Default::default()
+        },
+    );
     let mut accounts = BTreeMap::new();
     accounts.insert(
         "codex-studio".to_owned(),
@@ -35,6 +44,7 @@ fn handoff_divider_formats_headline_carried_stats_and_cache_impact() {
     let snapshot = StoreSnapshot {
         models: Arc::new(models),
         accounts: Arc::new(accounts),
+        provider_listing: super::listing(&[("claude", "Claude"), ("codex", "Codex")]),
         ..StoreSnapshot::default()
     };
     let notice = v1::HandoffNotice {
@@ -195,5 +205,26 @@ fn handoff_divider_formats_headline_carried_stats_and_cache_impact() {
     assert_eq!(
         format_handoff_concise_headline(&snapshot, &cross_model),
         "Context handoff · Opus → GPT-5"
+    );
+
+    let undescribed = StoreSnapshot::default();
+    assert_eq!(
+        format_handoff_concise_headline(&undescribed, &cross_model),
+        "Context handoff · claude-opus → gpt-5"
+    );
+    let by_harness = |key: &str| {
+        Some(v1::RouteTarget {
+            harness_key: key.to_owned(),
+            ..Default::default()
+        })
+    };
+    let harness_only = v1::HandoffNotice {
+        from_route: by_harness("claude"),
+        to_route: by_harness("made-up"),
+        ..cross_model
+    };
+    assert_eq!(
+        format_handoff_concise_headline(&snapshot, &harness_only),
+        "Context handoff · Claude → made-up"
     );
 }

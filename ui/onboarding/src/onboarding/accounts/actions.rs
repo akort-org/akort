@@ -11,8 +11,8 @@ use akort_ui_session::session::{
 
 use super::add_form::{self, AddForm};
 use super::copy::StepView;
-use super::model::{FoundLogin, RowState, SIGN_IN_ROW, default_name};
-use super::provider::Provider;
+use super::found::FoundLogin;
+use super::model::{RowState, SIGN_IN_ROW, default_name};
 use super::rename;
 use super::state::{StepPage, found_mut, sign_ins, step, step_view};
 
@@ -70,9 +70,9 @@ pub(super) fn change_refused_name(
         return;
     };
     let form = AddForm {
-        provider: refused.provider,
+        provider: Some(refused.provider.clone()),
         name: refused.name.clone(),
-        replaces: Some((refused.provider, refused.account_id.clone())),
+        replaces: Some((refused.provider.clone(), refused.account_id.clone())),
     };
     show_form(form, cx);
 }
@@ -130,8 +130,10 @@ pub(super) fn copy_rows(
             tracing::warn!(row_id = %row.row_id, "nothing was copied: an account name is not usable");
             return;
         };
-        let provider = row.login.provider.key();
-        let same = requests.iter().filter(|r| r.source.harness_key == provider);
+        let provider = &row.login.provider;
+        let same = requests
+            .iter()
+            .filter(|r| r.source.harness_key == **provider);
         requests.push(copy_request(session, row, named, same.count() as u32));
     }
     for row in &mut step(cx).found {
@@ -149,7 +151,7 @@ fn copy_request(
     named: &NamedAccount,
     place: u32,
 ) -> AccountCopyRequest {
-    let provider = row.login.provider.key();
+    let provider = &*row.login.provider;
     let last = session
         .account_sources_for_harness(provider)
         .iter()
@@ -159,8 +161,8 @@ fn copy_request(
     let lasting = row
         .login
         .identities
-        .first()
-        .filter(|identity| identity.strength != IdentityStrength::Token);
+        .iter()
+        .find(|identity| identity.strength != IdentityStrength::Token);
     let source = v1::AccountSource {
         r#ref: Some(v1::Ref {
             kind: "account_sources".to_owned(),
@@ -200,17 +202,17 @@ pub(super) fn sign_in_instead(
         return;
     };
     row.signing_in = true;
-    let (provider, name) = (row.login.provider, row.name.text.clone());
-    session.start_named_sign_in(provider.key(), &name, cx);
+    let (provider, name) = (row.login.provider.clone(), row.name.text.clone());
+    session.start_named_sign_in(&provider, &name, cx);
 }
 
 /// Signs in without asking for a name first.
 pub(super) fn sign_in(
     session: &mut DesktopSession,
-    provider: Provider,
+    provider: &str,
     cx: &mut Context<DesktopSession>,
 ) {
     let sign_ins = sign_ins(session);
     let name = default_name(provider, &step(cx).found, &sign_ins, &session.snapshot);
-    session.start_named_sign_in(provider.key(), &name.text, cx);
+    session.start_named_sign_in(provider, &name.text, cx);
 }

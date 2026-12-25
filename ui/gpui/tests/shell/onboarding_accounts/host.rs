@@ -1,7 +1,6 @@
-//! Setup on a live session over the in-memory host, whose answers to copies and sign-ins a test can script.
+//! Setup on a live session over the in-memory host, whose computer, providers and answers a test can script.
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +11,7 @@ use akort_client::{
 };
 use akort_gpui::RootView;
 use akort_gpui::session::{DesktopSession, ManagementView, OnboardingStep, bootstrap_store};
-use akort_gpui::views::onboarding::{reset_onboarding_ui_state, search_accounts_in_for_tests};
+use akort_gpui::views::onboarding::reset_onboarding_ui_state;
 use akort_gpui::views::shortcuts::register_keybindings;
 use gpui::{
     AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size,
@@ -21,11 +20,62 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
-#[path = "home.rs"]
-pub mod home;
-
 /// The account behind the made-up Claude login.
 pub const UUID: &str = "0f7d6a52-93d1-4c7b-8e55-1b2c3d4e5f60";
+
+/// A login in `folder` that is known by `key`.
+pub fn login(
+    provider: &str,
+    folder: &str,
+    key: &str,
+    strength: v1::LoginKeyStrength,
+) -> v1::DetectedLogin {
+    v1::DetectedLogin {
+        provider_key: provider.to_owned(),
+        source_path: format!("/home/me/{folder}"),
+        keys: vec![v1::DetectedLoginKey {
+            key: key.to_owned(),
+            strength: Some(strength as i32),
+        }],
+    }
+}
+
+pub fn claude_login() -> v1::DetectedLogin {
+    let key = format!("claude-acct:{UUID}");
+    login("claude", ".claude", &key, v1::LoginKeyStrength::Account)
+}
+
+pub fn codex_login() -> v1::DetectedLogin {
+    login(
+        "codex",
+        ".codex",
+        "codex-token",
+        v1::LoginKeyStrength::Token,
+    )
+}
+
+pub fn two_logins() -> Vec<v1::DetectedLogin> {
+    vec![claude_login(), codex_login()]
+}
+
+pub fn uncopyable_opencode() -> v1::LocalLoginIssue {
+    v1::LocalLoginIssue {
+        provider_key: "opencode".to_owned(),
+        source_path: "/home/me/.local/share/opencode".to_owned(),
+        reason: "this login was found, but it cannot be copied".to_owned(),
+        uncopyable: true,
+    }
+}
+
+/// What the host says when it is asked for its accounts and providers.
+#[derive(Default)]
+pub enum Listing {
+    #[default]
+    Ready,
+    /// An older Akort neither lists its providers nor searches.
+    HostTooOld,
+    Denied,
+}
 
 /// The host's answer to the next copy or sign-in; without one, the in-memory host answers itself.
 pub enum Answer {
@@ -37,12 +87,62 @@ pub enum Answer {
     After(oneshot::Receiver<()>),
 }
 
+pub type EditProviders = fn(&mut Vec<v1::ProviderDescriptor>);
+
 #[derive(Default)]
 pub struct Host {
+    pub listing: Mutex<Listing>,
+    /// Changes the providers the in-memory host lists.
+    pub edit_providers: Mutex<Option<EditProviders>>,
+    /// What every search finds.
+    pub scan: Mutex<v1::LocalLoginScan>,
+    /// The next search ends once the test lets it.
+    pub held_search: Mutex<Option<oneshot::Receiver<()>>>,
     pub copy_answers: Mutex<VecDeque<Option<Answer>>>,
     pub sign_in_answers: Mutex<VecDeque<Answer>>,
     pub copies: Mutex<Vec<v1::AddAccountSourceRequest>>,
     pub sign_ins: Mutex<Vec<v1::LaunchLocalAccountLoginRequest>>,
+}
+
+impl Host {
+    pub fn with(logins: Vec<v1::DetectedLogin>) -> Self {
+        let host = Self::default();
+        host.scan.lock().logins = logins;
+        host
+    }
+
+    fn list(
+        &self,
+        request: v1::ListAccountSourcesRequest,
+        inner: &dyn AkortClient,
+    ) -> Rpc<v1::ListAccountSourcesResponse> {
+        let too_old = match *self.listing.lock() {
+            Listing::Ready => false,
+            Listing::HostTooOld => true,
+            Listing::Denied => {
+                return Box::pin(async { Err(ClientError::Unauthorized("not an owner".into())) });
+            }
+        };
+        let searches = request.scan_local_logins;
+        let scan = (searches && !too_old).then(|| self.scan.lock().clone());
+        let held = searches.then(|| self.held_search.lock().take()).flatten();
+        let edit = *self.edit_providers.lock();
+        let listed = inner.list_account_sources(request);
+        Box::pin(async move {
+            if let Some(held) = held {
+                held.await.expect("the test lets the search end");
+            }
+            let mut page = listed.await?;
+            page.local_logins = scan;
+            if too_old {
+                page.providers.clear();
+            }
+            if let Some(edit) = edit {
+                edit(&mut page.providers);
+            }
+            Ok(page)
+        })
+    }
 }
 
 struct ScriptedClient {
@@ -105,6 +205,13 @@ macro_rules! scripted_client {
                 self.host.copies.lock().push(request.clone());
                 let answer = self.host.copy_answers.lock().pop_front().flatten();
                 scripted(request.meta.clone(), answer, self.inner.add_account_source(request))
+            }
+
+            fn list_account_sources(
+                &self,
+                request: v1::ListAccountSourcesRequest,
+            ) -> Rpc<v1::ListAccountSourcesResponse> {
+                self.host.list(request, &*self.inner)
             }
 
             fn launch_local_account_login(
@@ -171,7 +278,7 @@ scripted_client! {
     discover_models(DiscoverModelsRequest) -> Receipt; connect_account(ConnectAccountRequest) -> Receipt; set_fallback_policy(SetFallbackPolicyRequest) -> Receipt; failback(FailbackRequest) -> Receipt;
     update_role(UpdateRoleRequest) -> Receipt; set_mcp_server(SetMcpServerRequest) -> Receipt; set_account_status(SetAccountStatusRequest) -> Receipt; set_agent_route(SetAgentRouteRequest) -> Receipt;
     get_model_approval_policy(GetModelApprovalPolicyRequest) -> ModelApprovalPolicy; set_model_approval_policy(SetModelApprovalPolicyRequest) -> Receipt; approve_model(ApproveModelRequest) -> Receipt; deny_model(DenyModelRequest) -> Receipt;
-    list_account_sources(ListAccountSourcesRequest) -> ListAccountSourcesResponse; update_account_source(UpdateAccountSourceRequest) -> Receipt; remove_account_source(RemoveAccountSourceRequest) -> Receipt;
+    update_account_source(UpdateAccountSourceRequest) -> Receipt; remove_account_source(RemoveAccountSourceRequest) -> Receipt;
     reorder_account_sources(ReorderAccountSourcesRequest) -> Receipt; list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse; list_routes(ListRoutesRequest) -> ListRoutesResponse; list_leases(ListLeasesRequest) -> ListLeasesResponse;
     list_waiters(ListWaitersRequest) -> ListWaitersResponse; list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse; list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse; begin_pairing(BeginPairingRequest) -> Receipt;
     pair_device(PairDeviceRequest) -> Receipt; revoke_device(RevokeDeviceRequest) -> Receipt; link_environment(LinkEnvironmentRequest) -> Receipt; unlink_environment(UnlinkEnvironmentRequest) -> Receipt;
@@ -184,7 +291,7 @@ scripted_client! {
     handoff_mission(HandoffMissionRequest) -> Receipt;
 }
 
-/// Step 01 in a window, over the logins in `home` and a host without account sources.
+/// Step 01 in a window, over a host without account sources.
 pub struct Setup {
     pub host: Arc<Host>,
     pub session: Entity<DesktopSession>,
@@ -194,7 +301,11 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn open(cx: &mut TestAppContext, home: &Path) -> Self {
+    pub fn open(cx: &mut TestAppContext, logins: Vec<v1::DetectedLogin>) -> Self {
+        Self::on(cx, Host::with(logins))
+    }
+
+    pub fn on(cx: &mut TestAppContext, host: Host) -> Self {
         reset_onboarding_ui_state();
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
@@ -202,7 +313,7 @@ impl Setup {
                 .build()
                 .expect("tokio runtime"),
         );
-        let host = Arc::new(Host::default());
+        let host = Arc::new(host);
         let (client, store, mission_id) = rt.block_on(async {
             let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
             let client = Arc::new(ScriptedClient {
@@ -220,7 +331,6 @@ impl Setup {
             (connected.client, store, mission_id)
         });
         cx.update(register_keybindings);
-        cx.update(|cx| search_accounts_in_for_tests(home, cx));
         let session = cx.new(|cx| {
             let mut s = DesktopSession::new(rt.clone(), store, None, "Host", mission_id, false, cx);
             s.projects_loaded = true;
@@ -298,8 +408,20 @@ impl Setup {
             .block_on(self.client.add_account_source(request))
             .expect("the host answers");
         assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+        self.refresh();
+    }
+
+    /// The session reads the host's accounts and providers again, without a search.
+    pub fn refresh(&mut self) {
         self.session
             .update(&mut self.vcx, |s, cx| s.refresh_account_sources(cx));
+        self.settle();
+    }
+
+    /// The host's computer has these logins from now on, and the user searches again.
+    pub fn check_again(&mut self, logins: Vec<v1::DetectedLogin>) {
+        self.host.scan.lock().logins = logins;
+        self.click("accounts-check-again");
         self.settle();
     }
 

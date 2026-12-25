@@ -415,9 +415,11 @@ fn copy_has_no_banned_terms() {
 
 #[gpui::test]
 fn every_capture_of_step_01_shows_its_own_state_and_leaves_nothing_behind(cx: &mut TestAppContext) {
-    let (_, _, _, sess, mut vcx) = build_shadow_root(cx);
+    let (rt, _, _, sess, mut vcx) = build_shadow_root(cx);
     vcx.simulate_resize(size(px(1512.0), px(960.0)));
-    let found = "onboarding-title:Akort found 2 accounts on this computer";
+    let found = "onboarding-title:Akort found 3 accounts on this computer";
+    let waits =
+        |vcx: &mut VisualTestContext| sess.update(vcx, |s, cx| awaits_account_search(s, cx));
     let mut card = None;
     for (state, shown) in [
         (
@@ -435,6 +437,7 @@ fn every_capture_of_step_01_shows_its_own_state_and_leaves_nothing_behind(cx: &m
             "-signing-in",
             "accounts-detail-sign-in-codex-client-work:Finish signing in in your browser.",
         ),
+        ("-paste-code", "accounts-row-sign-in-antigravity-work"),
         ("-returning", "onboarding-title:Your accounts are ready"),
         ("-many", "accounts-selected:9 of 10 selected"),
         (
@@ -449,6 +452,11 @@ fn every_capture_of_step_01_shows_its_own_state_and_leaves_nothing_behind(cx: &m
             cx.notify();
         });
         vcx.run_until_parked();
+        if state.is_empty() {
+            pump_until(&rt, &mut vcx, |vcx| !waits(vcx));
+            vcx.run_until_parked();
+        }
+        assert!(!waits(&mut vcx), "{state} can be captured");
         assert!(vcx.debug_bounds(shown).is_some(), "{state}: {shown}");
         let now = vcx.debug_bounds("onboarding-card");
         assert_eq!(now, *card.get_or_insert(now), "{state}");

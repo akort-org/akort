@@ -1,9 +1,9 @@
-use std::sync::Arc;
-
+use super::super::provider::tests::{demo_five, listing};
 use super::*;
-use akort_ui_session::session::{AccountCopy, RefusedAt};
+use akort_proto::upstream_identity::{IdentityStrength, UpstreamIdentity};
+use akort_ui_session::session::{AccountCopy, found_row_id};
 
-pub(in super::super) fn login(provider: Provider, key: &str) -> DetectedLogin {
+pub(in super::super) fn login(provider: &str, key: &str) -> DetectedLogin {
     let strength = match key.contains("-token:") {
         true => IdentityStrength::Token,
         false => IdentityStrength::Account,
@@ -13,22 +13,25 @@ pub(in super::super) fn login(provider: Provider, key: &str) -> DetectedLogin {
         strength,
     });
     DetectedLogin {
-        provider,
-        folder: format!("/home/me/.{}", provider.key()),
+        provider: provider.into(),
+        folder: format!("/home/me/.{provider}"),
         identities: identities.into_iter().collect(),
     }
 }
 
 pub(in super::super) fn found_two() -> Vec<FoundLogin> {
-    vec![
-        FoundLogin::new(login(Provider::Claude, "claude-acct:1")),
-        FoundLogin::new(login(Provider::Codex, "codex-email:1")),
-    ]
+    let logins = [
+        login("claude", "claude-acct:1"),
+        login("codex", "codex-email:1"),
+    ];
+    let rows = logins.into_iter();
+    rows.map(|login| FoundLogin::new(found_row_id(&login.provider), login))
+        .collect()
 }
 
 /// A snapshot with these accounts: id, name, identity and whether each is enabled.
 pub(in super::super) fn accounts(rows: &[(&str, &str, &str, bool)]) -> StoreSnapshot {
-    let mut snapshot = StoreSnapshot::default();
+    let mut snapshot = listing(demo_five());
     let sources = Arc::make_mut(&mut snapshot.account_sources);
     for (id, label, identity, enabled) in rows {
         let source = v1::AccountSource {
@@ -62,7 +65,7 @@ pub(in super::super) fn added(id: &str) -> AccountCopyState {
 
 pub(in super::super) fn sign_in(id: &str, name: &str, phase: NamedSignInPhase) -> SignIn {
     SignIn {
-        provider: Provider::of(id.split('-').next().unwrap()),
+        provider: id.split('-').next().unwrap().into(),
         account_id: id.to_owned(),
         name: name.to_owned(),
         phase,
@@ -113,7 +116,7 @@ fn found_logins_start_ticked_with_a_default_name() {
     )];
     settle_default_names(&mut found, &waiting, &snapshot);
     assert_eq!(found[1].name.text, "Personal 2");
-    let next = default_name(Provider::Codex, &found, &waiting, &snapshot);
+    let next = default_name("codex", &found, &waiting, &snapshot);
     assert_eq!(next.text, "Personal 3");
 }
 
@@ -137,7 +140,7 @@ fn a_typed_name_is_never_replaced_but_checked() {
         ("con", "reserved"),
         ("wORK", "Claude already has an account with this name"),
     ] {
-        found[0].name = AccountName::new(Provider::Claude, name);
+        found[0].name = AccountName::new("claude", name);
         settle_default_names(&mut found, &[], &snapshot);
         assert_eq!(found[0].name.text, name);
         let said = problem(&found);
@@ -324,35 +327,60 @@ fn open_sign_ins_come_last_and_finished_ones_join_their_provider() {
 }
 
 #[test]
-fn a_new_search_keeps_what_was_chosen_for_logins_still_there() {
-    let mut found = found_two();
-    found[0].ticked = false;
-    found[0].name = AccountName::new(Provider::Claude, "Work");
-    found[0].keeps_name = true;
-    let codex = found[1].clone();
-    let logins = vec![login(Provider::Claude, "claude-acct:1")];
-    let gone = merge_detection(&mut found, logins);
-    assert_eq!(gone, ["found-codex"]);
-    assert!(!found[0].ticked && found[0].name.text == "Work");
-
-    let gone = merge_detection(
-        &mut found,
-        vec![
-            login(Provider::Claude, "claude-acct:other"),
-            codex.login.clone(),
-        ],
-    );
+fn rows_follow_the_hosts_order_and_unlisted_providers_come_last_by_key() {
+    let mut snapshot = accounts(&[
+        ("zeta-one", "One", "local:zeta:one", true),
+        ("claude-work", "Work", "claude-acct:9", true),
+        ("codex-work", "Work", "codex-email:9", true),
+        ("alpha-one", "One", "local:alpha:one", true),
+        ("local_v1-lab", "Lab", "local:local_v1:lab", true),
+    ]);
+    let mut five = demo_five();
+    five.swap(0, 1);
+    snapshot.provider_listing = listing(five).provider_listing;
+    let names = |snapshot: &StoreSnapshot| {
+        let rows = account_rows(&[], &AccountsBatch::default(), &[], snapshot);
+        let names = rows.iter().map(|row| row.provider.account_label.clone());
+        names.collect::<Vec<_>>()
+    };
     assert_eq!(
-        gone,
-        ["found-claude"],
-        "another person's login is a new row"
+        names(&snapshot),
+        ["Codex", "Claude", "Local endpoint", "alpha", "zeta"]
     );
-    assert!(found[0].ticked && found[0].name.text == "Personal");
-    assert_eq!(found[1], codex);
+    snapshot.provider_listing = akort_client::ProviderListing::HostTooOld;
+    assert_eq!(
+        names(&snapshot),
+        ["alpha", "claude", "codex", "local_v1", "zeta"],
+        "an old host's accounts stay, under their keys"
+    );
+}
 
-    found[0].login = login(Provider::Claude, "claude-token:1");
-    found[0].ticked = false;
-    let refreshed = vec![login(Provider::Claude, "claude-token:2")];
-    merge_detection(&mut found, refreshed);
-    assert!(!found[0].ticked, "a refreshed token is the same login");
+#[test]
+fn a_login_the_host_cannot_copy_is_no_row() {
+    let mut found = found_two();
+    found[1].login.provider = "opencode".into();
+    let rows = account_rows(&found, &AccountsBatch::default(), &[], &accounts(&[]));
+    assert_eq!(shown(&rows), [("found-claude", &ready(true))]);
+}
+
+#[test]
+fn a_sign_in_the_machine_cannot_open_says_the_hosts_reason() {
+    let refused = NamedSignInPhase::Refused {
+        at: RefusedAt::Machine,
+        message: "No.".to_owned(),
+    };
+    let sign_ins = [sign_in("codex-new", "New", refused)];
+    let reason = |snapshot: &StoreSnapshot| {
+        let rows = account_rows(&[], &AccountsBatch::default(), &sign_ins, snapshot);
+        match &rows[0].state {
+            RowState::SignInFailed { reason, .. } => reason.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut five = demo_five();
+    assert!(
+        reason(&listing(five.clone())).starts_with("This computer cannot open Codex's sign-in.")
+    );
+    five[1].login_blocker = "Install a browser first.".to_owned();
+    assert_eq!(reason(&listing(five)), "Install a browser first.");
 }

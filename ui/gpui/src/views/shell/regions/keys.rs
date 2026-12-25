@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use akort_client::{
-    InterestStatus, RequestRows, StoreSnapshot, ThreadSummaries, ThreadWindow, Transcripts,
+    InterestStatus, ProviderListing, RequestRows, StoreSnapshot, ThreadSummaries, ThreadWindow,
+    Transcripts,
 };
 
 use akort_ui_kit::shortcuts::DismissTarget;
@@ -87,6 +88,7 @@ impl PartialEq for SnapshotArcs {
             stale,
             account_sources,
             accounts_root,
+            provider_listing,
             model_approval_policies,
             tab_bindings,
             thread_read_grants,
@@ -112,7 +114,22 @@ impl PartialEq for SnapshotArcs {
             (None, None) => true,
             _ => false,
         };
+        // A refresh publishes an equal list anew; the address alone settles every other publish.
+        let same_listing = match (provider_listing, &other.provider_listing) {
+            (
+                ProviderListing::Ready {
+                    providers: a,
+                    dropped: m,
+                },
+                ProviderListing::Ready {
+                    providers: b,
+                    dropped: n,
+                },
+            ) if Arc::ptr_eq(a, b) => m == n,
+            (one, two) => one == two,
+        };
         same_update
+            && same_listing
             && all_eq!(other;
                 environment_id,
                 accounts_root,

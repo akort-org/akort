@@ -16,7 +16,28 @@ fn account(harness: &str, label: &str, status: Status) -> v1::Account {
 }
 
 fn snapshot(accounts: &[(&str, v1::Account)]) -> StoreSnapshot {
-    let mut snap = StoreSnapshot::default();
+    let provider = |key: &str, takes_accounts: bool| v1::ProviderDescriptor {
+        provider_key: key.to_owned(),
+        harness_key: key.to_owned(),
+        hooks: Some(v1::ProviderHooks {
+            auth_import: takes_accounts,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let providers = vec![
+        provider("claude", true),
+        provider("codex", true),
+        provider("antigravity", true),
+        provider("opencode", false),
+    ];
+    let mut snap = StoreSnapshot {
+        provider_listing: akort_client::ProviderListing::Ready {
+            providers: providers.into(),
+            dropped: 0,
+        },
+        ..Default::default()
+    };
     for (key, connection) in [
         ("claude", v1::HarnessConnection::Connected),
         ("codex", v1::HarnessConnection::Connected),
@@ -70,7 +91,7 @@ fn providers_with_accounts_come_first_and_only_addable_ones_follow_empty() {
         .iter()
         .map(|p| (p.key.as_str(), p.accounts.len()))
         .collect();
-    assert_eq!(shown, [("claude", 2), ("codex", 0), ("opencode", 0)]);
+    assert_eq!(shown, [("claude", 2), ("codex", 0)]);
     assert_eq!(rows[0].accounts[0].label, "Max");
     assert_eq!(rows[0].accounts[1].label, "Team");
 }

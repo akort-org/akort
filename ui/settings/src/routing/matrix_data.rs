@@ -1,5 +1,8 @@
 //! Capability matrix data: levels, reasons and rows, with their fetch.
 
+use akort_client::ProviderListing;
+use akort_ui_session::providers::descriptor;
+
 use super::*;
 
 pub(super) const MATRIX_COLS: [(&str, &str); 9] = [
@@ -71,12 +74,7 @@ impl CapLevel {
 }
 
 fn cap_level_from_row(cap: &v1::Capability, connected: bool) -> CapLevel {
-    if !connected
-        || matches!(
-            cap.reason.as_str(),
-            "harness_not_connected" | "acp_handshake_pending" | "local_discovery_pending"
-        )
-    {
+    if !connected || is_not_ready(&cap.reason) {
         return CapLevel::Unverified;
     }
     CapLevel::from_proto(cap.support)
@@ -108,109 +106,129 @@ pub(super) struct MatrixCellData {
 
 #[derive(Clone)]
 pub(super) struct MatrixRowData {
+    /// The host's provider list has not arrived, so what it lists is unknown.
+    is_loading: bool,
     pub(super) harness_key: String,
     pub(super) label: String,
     pub(super) group: MatrixFilter,
     pub(super) caps: [MatrixCellData; 9],
 }
 
-fn fallback_low_memory_reason(adapter_key: &str, connected: bool) -> &'static str {
-    if !connected {
-        return "Connect this provider to check what it supports.";
-    }
-    match adapter_key {
-        "claude" => {
-            "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process."
-        }
-        "codex" => "Single shared codex app-server multiplexes concurrent threads in one process.",
-        "opencode" => "Single shared opencode serve daemon serves unlimited concurrent sessions.",
-        "antigravity" => "Single shared ACP server per account multiplexes concurrent sessions.",
-        "local-v1" => {
-            "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess)."
-        }
-        "acp" => "Depends on whether the custom ACP binary multiplexes sessions.",
-        _ => "Memory sharing depends on the adapter implementation.",
-    }
+const CONNECT_FIRST: &str = "Connect this provider to check what it supports.";
+const NOT_REPORTED: &str = "This capability is not reported by this host.";
+const LOADING: &str = "Loading what this host reports…";
+
+/// Reasons the host sends as codes while a provider is not ready.
+fn is_not_ready(reason: &str) -> bool {
+    matches!(
+        reason,
+        "harness_not_connected" | "acp_handshake_pending" | "local_discovery_pending"
+    )
 }
 
-fn fallback_capability_levels(adapter_key: &str, connected: bool) -> [CapLevel; 9] {
-    use CapLevel::{Full as F, None as N, Partial as P, Unverified as U};
-    if !connected {
-        return [U; 9];
-    }
-    match adapter_key {
-        "claude" => [F, F, F, F, F, F, F, F, N],
-        "codex" => [F, F, F, F, F, F, F, F, F],
-        "opencode" => [F, F, P, F, F, P, P, P, F],
-        "antigravity" => [F, F, F, F, P, F, F, P, F],
-        "local-v1" => [F, F, P, P, P, F, N, P, F],
-        "acp" => [F, P, U, P, P, U, U, U, P],
-        _ => [U; 9],
-    }
-}
-
-fn fallback_cell_reason(
-    adapter_key: &str,
-    col_key: &str,
+/// The host's own reason, else its listed note for the same support, else a neutral one for the level.
+fn cell_reason(
+    cap: &v1::Capability,
+    listed: Option<&v1::Capability>,
     level: CapLevel,
     connected: bool,
 ) -> String {
-    if level == CapLevel::Unverified || !connected {
-        return "Connect this provider to check what it supports.".to_owned();
+    if is_not_ready(&cap.reason) || (cap.reason.is_empty() && !connected) {
+        return CONNECT_FIRST.to_owned();
     }
-    if col_key == "low_memory" {
-        return fallback_low_memory_reason(adapter_key, connected).to_owned();
+    if !cap.reason.is_empty() {
+        return cap.reason.clone();
     }
-    if adapter_key == "local-v1" {
-        return match col_key {
-            "images" => "Vision depends on the served /v1/models checkpoint.".to_owned(),
-            "plan" => "Plan mode uses structured tool calls over OpenAI /v1.".to_owned(),
-            "resume" => "Resume replays compacted transcript over local prefix cache.".to_owned(),
-            "effort" => "Reasoning effort is not exposed by this endpoint.".to_owned(),
-            "cost" => "Local GPU compute reports slot hours instead of cloud tokens.".to_owned(),
-            _ => "Reported by the local server.".to_owned(),
-        };
+    let same_support = |row: &&v1::Capability| {
+        CapLevel::from_proto(row.support) == CapLevel::from_proto(cap.support)
+    };
+    if let Some(row) = listed
+        .filter(same_support)
+        .filter(|row| !row.reason.is_empty())
+    {
+        return row.reason.clone();
     }
     match level {
-        CapLevel::Full => "This provider supports it.".to_owned(),
-        CapLevel::Partial => "Supported with provider-specific limits.".to_owned(),
-        CapLevel::None => "Not available with this provider.".to_owned(),
-        CapLevel::Unverified => "Connect this provider to check what it supports.".to_owned(),
+        CapLevel::Full => "This provider supports it.",
+        CapLevel::Partial => "Supported with provider-specific limits.",
+        CapLevel::None => "Not available with this provider.",
+        CapLevel::Unverified => "The host has not checked this yet.",
     }
+    .to_owned()
+}
+
+/// The host's live answer first, then what it lists for the provider.
+fn matrix_cell(
+    key: &str,
+    live: Option<&[v1::Capability]>,
+    listed: Option<&v1::ProviderDescriptor>,
+    connected: bool,
+    is_loading: bool,
+) -> MatrixCellData {
+    let live = live.and_then(|caps| caps.iter().find(|cap| cap.key == key));
+    let listed = listed
+        .filter(|_| connected)
+        .and_then(|provider| provider.turn_support.iter().find(|cap| cap.key == key));
+    match live.or(listed) {
+        Some(cap) => {
+            let level = cap_level_from_row(cap, connected);
+            MatrixCellData {
+                level,
+                reason: cell_reason(cap, listed, level, connected),
+            }
+        }
+        None => MatrixCellData {
+            level: CapLevel::Unverified,
+            reason: match (connected, is_loading) {
+                (false, _) => CONNECT_FIRST,
+                (true, true) => LOADING,
+                (true, false) => NOT_REPORTED,
+            }
+            .to_owned(),
+        },
+    }
+}
+
+/// The host's descriptor and its place in the host's list; custom ACP agents have none.
+fn listed_provider<'a>(
+    snapshot: &'a StoreSnapshot,
+    harness: &v1::Harness,
+) -> Option<(usize, &'a v1::ProviderDescriptor)> {
+    if harness.adapter_key == "acp" {
+        return None;
+    }
+    let found = descriptor(snapshot, &harness.harness_key)?;
+    let mut listed = snapshot.provider_listing.providers().iter().enumerate();
+    listed.find(|(_, provider)| std::ptr::eq(*provider, found))
 }
 
 pub(super) fn build_matrix_rows(
     snapshot: &StoreSnapshot,
     cache: &HashMap<String, Vec<v1::Capability>>,
 ) -> Vec<MatrixRowData> {
-    let mut harnesses: Vec<&v1::Harness> = snapshot.harnesses.values().collect();
-    harnesses.sort_by(|a, b| {
-        let rank = |h: &v1::Harness| match h
-            .connection
-            .and_then(|c| v1::HarnessConnection::try_from(c).ok())
-        {
-            Some(v1::HarnessConnection::Connected) if h.adapter_key != "acp" => 0,
-            Some(v1::HarnessConnection::Connected) => 1,
-            Some(v1::HarnessConnection::Available) => 2,
-            _ => 3,
-        };
-        let order = |k: &str| match k {
-            "claude" => 0,
-            "codex" => 1,
-            "opencode" => 2,
-            "antigravity" => 3,
-            "local-v1" => 4,
-            _ => 10,
-        };
-        rank(a)
-            .cmp(&rank(b))
-            .then_with(|| order(&a.harness_key).cmp(&order(&b.harness_key)))
-            .then_with(|| a.label.cmp(&b.label))
+    let rank = |h: &v1::Harness| match h
+        .connection
+        .and_then(|c| v1::HarnessConnection::try_from(c).ok())
+    {
+        Some(v1::HarnessConnection::Connected) if h.adapter_key != "acp" => 0,
+        Some(v1::HarnessConnection::Connected) => 1,
+        Some(v1::HarnessConnection::Available) => 2,
+        _ => 3,
+    };
+    let mut harnesses: Vec<_> = snapshot
+        .harnesses
+        .values()
+        .map(|h| (h, listed_provider(snapshot, h)))
+        .collect();
+    harnesses.sort_by_key(|(h, listed)| {
+        let place = listed.map_or(usize::MAX, |(place, _)| place);
+        (rank(h), place, &h.label)
     });
 
+    let is_loading = snapshot.provider_listing == ProviderListing::Unloaded;
     harnesses
         .into_iter()
-        .map(|h| {
+        .map(|(h, listed)| {
             let conn = h
                 .connection
                 .and_then(|c| v1::HarnessConnection::try_from(c).ok())
@@ -224,37 +242,15 @@ pub(super) fn build_matrix_rows(
                 v1::HarnessConnection::Disabled => MatrixFilter::Disabled,
                 _ => MatrixFilter::Available,
             };
-            let fallback_levels = fallback_capability_levels(&h.adapter_key, connected);
-            let cached = cache.get(&h.harness_key);
-            let caps: [MatrixCellData; 9] = std::array::from_fn(|idx| {
-                let (col_key, _) = MATRIX_COLS[idx];
-                if let Some(cap) = cached.and_then(|list| list.iter().find(|c| c.key == col_key)) {
-                    let level = cap_level_from_row(cap, connected);
-                    let reason = if cap.reason.is_empty()
-                        || matches!(
-                            cap.reason.as_str(),
-                            "harness_not_connected"
-                                | "acp_handshake_pending"
-                                | "local_discovery_pending"
-                        ) {
-                        fallback_cell_reason(&h.adapter_key, col_key, level, connected)
-                    } else {
-                        cap.reason.clone()
-                    };
-                    MatrixCellData { level, reason }
-                } else {
-                    let level = fallback_levels[idx];
-                    MatrixCellData {
-                        level,
-                        reason: fallback_cell_reason(&h.adapter_key, col_key, level, connected),
-                    }
-                }
-            });
+            let live = cache.get(&h.harness_key).map(Vec::as_slice);
+            let listed = listed.map(|(_, provider)| provider);
             MatrixRowData {
+                is_loading,
                 harness_key: h.harness_key.clone(),
                 label: h.label.clone(),
                 group,
-                caps,
+                caps: MATRIX_COLS
+                    .map(|(key, _)| matrix_cell(key, live, listed, connected, is_loading)),
             }
         })
         .collect()
@@ -302,7 +298,7 @@ pub(super) fn ensure_capabilities_fetched(
     .detach();
 }
 
-/// Keeps what the host answered; a provider without an answer shows built-in values and is named in the notice.
+/// Keeps what the host answered; a provider without an answer shows what the host lists for it and is named in the notice.
 pub(super) fn record_capabilities(results: Vec<(String, Result<Vec<v1::Capability>, String>)>) {
     let mut cache = HashMap::with_capacity(results.len());
     let mut unread = HashSet::new();
@@ -313,7 +309,7 @@ pub(super) fn record_capabilities(results: Vec<(String, Result<Vec<v1::Capabilit
             }
             other => {
                 let error = other.err().unwrap_or_else(|| "no rows".to_owned());
-                tracing::warn!(provider = %key, %error, "capabilities were not read; showing built-in values");
+                tracing::warn!(provider = %key, %error, "capabilities were not read; showing what the host lists for the provider, or not reported");
                 unread.insert(key);
             }
         }
@@ -323,150 +319,29 @@ pub(super) fn record_capabilities(results: Vec<(String, Result<Vec<v1::Capabilit
     st.capabilities_unread = unread;
 }
 
-/// What to say when `rows` show built-in values because the host did not answer.
+/// What to say when the host did not answer for connected providers in `rows`, and what they show instead; silent while its list loads.
 pub(super) fn built_in_notice(rows: &[MatrixRowData], unread: &HashSet<String>) -> Option<String> {
-    let checked = |row: &&MatrixRowData| row.caps.iter().any(|c| c.level != CapLevel::Unverified);
-    let shown: Vec<&MatrixRowData> = rows.iter().filter(checked).collect();
-    let built_in: Vec<&str> = shown
+    let connected = |row: &&MatrixRowData| {
+        !row.is_loading && matches!(row.group, MatrixFilter::Connected | MatrixFilter::CustomAcp)
+    };
+    let shown: Vec<&MatrixRowData> = rows.iter().filter(connected).collect();
+    let unanswered: Vec<&str> = shown
         .iter()
         .filter(|row| unread.contains(&row.harness_key))
         .map(|row| row.label.as_str())
         .collect();
-    match built_in.as_slice() {
+    match unanswered.as_slice() {
         [] => None,
-        all if all.len() == shown.len() => {
-            Some("Could not read live capabilities. Showing Akort's built-in list.".to_owned())
-        }
+        all if all.len() == shown.len() => Some(
+            "The host did not answer with live capabilities. Showing what it lists for each provider, or that it is not reported."
+                .to_owned(),
+        ),
         some => Some(format!(
-            "Could not read live capabilities for {}. Showing Akort's built-in list there.",
+            "The host did not answer with live capabilities for {}. Showing what it lists there, or that it is not reported.",
             some.join(", ")
         )),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn capability_matrix_has_nine_columns_including_low_memory_reasons() {
-        assert_eq!(MATRIX_COLS.len(), 9);
-        assert_eq!(MATRIX_COLS[8], ("low_memory", "Low memory"));
-
-        let mut harnesses = BTreeMap::new();
-        for (key, label, adapter) in [
-            ("claude", "Claude", "claude"),
-            ("codex", "Codex", "codex"),
-            ("opencode", "OpenCode", "opencode"),
-            ("antigravity", "Antigravity", "antigravity"),
-            ("local-v1", "Local /v1", "local-v1"),
-            ("lab-runner", "Lab runner", "acp"),
-        ] {
-            harnesses.insert(
-                key.to_owned(),
-                v1::Harness {
-                    harness_key: key.to_owned(),
-                    label: label.to_owned(),
-                    adapter_key: adapter.to_owned(),
-                    connection: Some(v1::HarnessConnection::Connected as i32),
-                    ..Default::default()
-                },
-            );
-        }
-        let snap = StoreSnapshot {
-            harnesses: Arc::new(harnesses),
-            ..StoreSnapshot::default()
-        };
-        let rows = build_matrix_rows(&snap, &HashMap::new());
-        let find = |k: &str| rows.iter().find(|r| r.harness_key == k).unwrap();
-
-        assert_eq!(find("claude").caps[8].level, CapLevel::None);
-        assert!(find("claude").caps[8].reason.contains("Bun/Node"));
-        assert_eq!(find("codex").caps[8].level, CapLevel::Full);
-        assert!(find("codex").caps[8].reason.contains("app-server"));
-        assert_eq!(find("opencode").caps[8].level, CapLevel::Full);
-        assert_eq!(find("antigravity").caps[8].level, CapLevel::Full);
-        assert_eq!(find("local-v1").caps[8].level, CapLevel::Full);
-        assert!(find("local-v1").caps[8].reason.contains("Rust HTTP"));
-        assert_eq!(find("lab-runner").caps[8].level, CapLevel::Partial);
-        assert!(find("lab-runner").caps[8].reason.contains("multiplex"));
-
-        assert_eq!(
-            CapLevel::from_proto(Some(v1::CapabilitySupport::Unknown as i32)),
-            CapLevel::Unverified
-        );
-        assert_eq!(
-            CapLevel::from_proto(Some(v1::CapabilitySupport::Unavailable as i32)),
-            CapLevel::None
-        );
-        assert_eq!(CapLevel::None.cell_color(true), theme::INK);
-        assert_eq!(CapLevel::Unverified.cell_color(true), theme::INK);
-
-        let mut disconnected_harnesses = BTreeMap::new();
-        disconnected_harnesses.insert(
-            "cursor".to_owned(),
-            v1::Harness {
-                harness_key: "cursor".to_owned(),
-                label: "Cursor".to_owned(),
-                adapter_key: "cursor".to_owned(),
-                connection: Some(v1::HarnessConnection::Available as i32),
-                ..Default::default()
-            },
-        );
-        let disconnected_snap = StoreSnapshot {
-            harnesses: Arc::new(disconnected_harnesses),
-            ..StoreSnapshot::default()
-        };
-        let disc_rows = build_matrix_rows(&disconnected_snap, &HashMap::new());
-        assert_eq!(disc_rows[0].caps[0].level, CapLevel::Unverified);
-        assert_eq!(disc_rows[0].caps[0].level.label(), "Not checked yet");
-
-        let mut cached = HashMap::new();
-        cached.insert(
-            "cursor".to_owned(),
-            vec![v1::Capability {
-                key: "streaming".to_owned(),
-                support: Some(v1::CapabilitySupport::Unavailable as i32),
-                reason: "harness_not_connected".to_owned(),
-                ..Default::default()
-            }],
-        );
-        let disc_cached_rows = build_matrix_rows(&disconnected_snap, &cached);
-        assert_eq!(disc_cached_rows[0].caps[0].level, CapLevel::Unverified);
-
-        let mut acp_cached = HashMap::new();
-        acp_cached.insert(
-            "lab-runner".to_owned(),
-            vec![v1::Capability {
-                key: "images".to_owned(),
-                support: Some(v1::CapabilitySupport::Unknown as i32),
-                reason: String::new(),
-                ..Default::default()
-            }],
-        );
-        acp_cached.insert(
-            "claude".to_owned(),
-            vec![v1::Capability {
-                key: "low_memory".to_owned(),
-                support: Some(v1::CapabilitySupport::Unavailable as i32),
-                reason: "Spawns one Bun/Node CLI process per active agent.".to_owned(),
-                ..Default::default()
-            }],
-        );
-        let conn_cached_rows = build_matrix_rows(&snap, &acp_cached);
-        let find_cached = |k: &str| {
-            conn_cached_rows
-                .iter()
-                .find(|r| r.harness_key == k)
-                .unwrap()
-        };
-        assert_eq!(
-            find_cached("lab-runner").caps[2].level,
-            CapLevel::Unverified
-        );
-        assert_eq!(find_cached("claude").caps[8].level, CapLevel::None);
-    }
-}
+pub(super) mod tests;

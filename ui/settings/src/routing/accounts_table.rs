@@ -199,14 +199,14 @@ fn empty_line(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let page = SettingsPage::Provider(provider.key.clone());
-    let add_key = account_setup::supported_provider(&provider.key);
+    let add_key = normalize_account_harness(&provider.key);
     let add_id = format!("accounts-add-{}", provider.key);
     let add = components::secondary_button(SharedString::from(add_id.clone()), "Add account")
         .debug_selector(move || add_id)
         .flex_none()
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
-            accounts::open_add_account(s, add_key, cx);
+            accounts::open_add_account(s, Some(&add_key), cx);
         }));
     line(format!("accounts-provider-{}", provider.key), 44.0)
         .children(provider_cell(Some(&provider.label), columns, bump))

@@ -196,11 +196,8 @@ pub fn build_new_account_source(
         return Err("The signed-in name is longer than 256 bytes.".to_owned());
     }
     let harness_key = normalize_account_harness(&draft.harness_key);
-    if account_setup::supported_provider(&harness_key).is_none() {
-        return Err(format!(
-            "Harness key must be one of {}.",
-            akort_proto::ACCOUNT_PROVIDERS.join(", ")
-        ));
+    if harness_key.is_empty() {
+        return Err("Pick a provider first.".to_owned());
     }
 
     let (refresh_owner, base_url, secret_ref, home_path) = match draft.kind {

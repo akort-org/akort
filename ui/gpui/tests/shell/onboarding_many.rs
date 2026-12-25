@@ -4,15 +4,15 @@ use akort_client::v1::IssueCode;
 use akort_gpui::session::OnboardingStep as Step;
 use gpui::TestAppContext;
 
-use crate::onboarding_host::{Answer, Setup, home::Home};
+use crate::onboarding_host::{Answer, Setup, two_logins};
 
 const CLAUDE: &str = "found-claude";
 const CODEX: &str = "found-codex";
 const TAKEN: &str = "already has an account with this name. Choose another one.";
 
 /// Two found logins and five accounts Akort already has.
-fn open_seven(cx: &mut TestAppContext, home: &Home) -> Setup {
-    let mut setup = Setup::open(cx, home.path());
+fn open_seven(cx: &mut TestAppContext) -> Setup {
+    let mut setup = Setup::open(cx, two_logins());
     for at in 0..5 {
         let id = format!("claude-{at}");
         setup.has_account(&id, &format!("Account {at}"), &format!("k{at}"));
@@ -42,8 +42,7 @@ fn write(setup: &mut Setup, text: &str) {
 
 #[gpui::test]
 fn one_name_is_changed_at_a_time_and_saved_with_enter(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = open_seven(cx, &home);
+    let mut setup = open_seven(cx);
     setup.click(name(CLAUDE));
     write(&mut setup, "Client work");
     assert!(!shows_name(&mut setup, CLAUDE, "Personal"), "it is a field");
@@ -82,8 +81,7 @@ fn one_name_is_changed_at_a_time_and_saved_with_enter(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_name_that_cannot_be_used_stays_open(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = open_seven(cx, &home);
+    let mut setup = open_seven(cx);
     setup.click(name(CLAUDE));
     write(&mut setup, "Account 3");
     setup.has_account("claude-account-3", "Taken", "k9");
@@ -111,8 +109,7 @@ fn a_name_that_cannot_be_used_stays_open(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_name_the_host_refused_opens_by_itself_and_comes_into_view(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = open_seven(cx, &home);
+    let mut setup = open_seven(cx);
     for at in 5..12 {
         let id = format!("claude-{at}");
         setup.has_account(&id, &format!("Account {at}"), &format!("k{at}"));
@@ -147,8 +144,7 @@ fn a_name_the_host_refused_opens_by_itself_and_comes_into_view(cx: &mut TestAppC
 
 #[gpui::test]
 fn the_header_ticks_all_or_none_and_counts(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = open_seven(cx, &home);
+    let mut setup = open_seven(cx);
     let shown = |setup: &mut Setup, look: &str, count: &str| {
         setup.has(format!("accounts-select-all:{look}"))
             && setup.has(format!("accounts-selected:{count} of 2 selected"))
@@ -181,13 +177,12 @@ fn the_header_ticks_all_or_none_and_counts(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn every_kind_of_row_works_in_the_compact_list(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = open_seven(cx, &home);
+    let mut setup = open_seven(cx);
     let refuse = Some(Answer::Refuse(IssueCode::InvalidArgument));
     setup.host.copy_answers.lock().extend([None, refuse]);
     setup.click("accounts-continue");
     setup.settle();
-    let reason = "No login was found when Akort tried to copy it.";
+    let reason = "The host did not accept this login folder or name. Check them and try again.";
     assert!(setup.has(format!("accounts-detail-{CODEX}:{reason}")));
     assert!(setup.has("accounts-selected:7 accounts") && !setup.has("accounts-select-all"));
     setup.host.sign_in_answers.lock().push_back(Answer::Accept);
@@ -208,8 +203,7 @@ fn every_kind_of_row_works_in_the_compact_list(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn another_account_is_a_row_that_blocks_nothing(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     setup.click("accounts-add");
     assert!(setup.has("accounts-footer:Your 2 found accounts are still selected."));
     setup.click("accounts-add-provider-codex");
@@ -246,8 +240,7 @@ fn another_account_is_a_row_that_blocks_nothing(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_refused_name_can_be_changed_and_a_refused_machine_names_another_way(cx: &mut TestAppContext) {
-    let home = Home::with_two_logins();
-    let mut setup = Setup::open(cx, home.path());
+    let mut setup = Setup::open(cx, two_logins());
     setup.has_account("codex-old", "Old", "local:codex:old");
     let refused = Answer::Refuse(IssueCode::InvalidArgument);
     setup.host.sign_in_answers.lock().push_back(refused);

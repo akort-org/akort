@@ -88,10 +88,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Component;
 use std::time::{Duration, Instant};
 
-use akort_client::shadow::atlas::{
-    ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, HARNESS_CLAUDE, HARNESS_CODEX,
-    HARNESS_LOCAL_V1,
-};
+use akort_client::shadow::atlas::{ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL};
+#[cfg(test)]
+use akort_client::shadow::atlas::{HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_LOCAL_V1};
 use akort_client::{Command, DelegationEfficiency, ScenarioInput, StoreSnapshot};
 use chrono::DateTime;
 use gpui::{
