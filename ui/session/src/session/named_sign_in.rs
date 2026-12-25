@@ -9,10 +9,12 @@ use gpui::Context;
 use super::DesktopSession;
 use crate::providers::provider_title;
 
+mod paste_code;
 mod refusal;
 #[cfg(test)]
 mod tests;
 
+use paste_code::{Stage, not_finished, takes_pasted_code};
 pub use refusal::RefusedAt;
 use refusal::{Refusal, answer_of, login_blocker};
 
@@ -20,6 +22,12 @@ use refusal::{Refusal, answer_of, login_blocker};
 pub enum NamedSignInPhase {
     Starting,
     Open,
+    /// The page is being prepared.
+    Preparing,
+    /// Waits for the code from the sign-in page.
+    AwaitingCode,
+    /// The code was sent; the host checks it.
+    Finishing,
     Added,
     /// `label` is the existing account's label, or its id when it has none.
     AlreadyConnected {
@@ -43,6 +51,8 @@ struct Opened {
     request_id: String,
     /// Why it could not finish, once it failed and the host said so.
     blocker: Option<String>,
+    /// Only for a provider whose sign-in takes a pasted code.
+    stage: Option<Stage>,
 }
 
 impl Opened {
@@ -51,6 +61,7 @@ impl Opened {
             attempt_id,
             request_id,
             blocker: None,
+            stage: None,
         }
     }
 }
@@ -68,9 +79,10 @@ enum Attempt {
 pub struct NamedSignIn {
     pub provider: Arc<str>,
     pub account: NamedAccount,
+    paste_code: bool,
     attempt_id: u64,
     attempt: Attempt,
-    /// An attempt before this one that may still be running on the host.
+    /// An attempt before this one that may still be running on the host; never kept with `paste_code`, which opens no window there.
     earlier: Option<Opened>,
 }
 
@@ -97,6 +109,9 @@ impl NamedSignIn {
     }
 
     fn still_running(&self, snapshot: &StoreSnapshot) -> Option<Opened> {
+        if self.paste_code {
+            return None;
+        }
         let opened = match &self.attempt {
             Attempt::Open(opened) => Some(opened),
             Attempt::Starting | Attempt::Refused(_) => self.earlier.as_ref(),
@@ -118,7 +133,7 @@ impl NamedSignIn {
     fn phase(&self, snapshot: &StoreSnapshot) -> NamedSignInPhase {
         let phase_of = |opened: &Opened| {
             let outcome = self.outcome(snapshot, &opened.request_id);
-            self.phase_of(snapshot, outcome, opened.blocker.as_deref())
+            self.phase_of(snapshot, outcome, opened)
         };
         let earlier = self.earlier.as_ref().map(phase_of);
         match &self.attempt {
@@ -142,27 +157,33 @@ impl NamedSignIn {
         &self,
         snapshot: &StoreSnapshot,
         outcome: NamedLoginOutcome,
-        blocker: Option<&str>,
+        opened: &Opened,
     ) -> NamedSignInPhase {
         match outcome {
-            NamedLoginOutcome::Open => NamedSignInPhase::Open,
+            NamedLoginOutcome::Open => {
+                let stage = opened.stage.as_ref();
+                stage.map_or(NamedSignInPhase::Open, Stage::phase)
+            }
             NamedLoginOutcome::Added { .. } => NamedSignInPhase::Added,
             NamedLoginOutcome::AlreadyConnected { account_id } => {
                 NamedSignInPhase::AlreadyConnected {
                     label: account_label(snapshot, account_id),
                 }
             }
-            NamedLoginOutcome::Failed => NamedSignInPhase::Failed {
-                message: blocker.map_or_else(
-                    || {
-                        format!(
-                            "The sign-in to {} did not finish, so no account was added.",
-                            provider_title(snapshot, &self.provider)
-                        )
-                    },
-                    str::to_owned,
-                ),
-            },
+            NamedLoginOutcome::Failed => {
+                if let Some(failed @ Stage::Failed(_)) = &opened.stage {
+                    return failed.phase();
+                }
+                let title = provider_title(snapshot, &self.provider);
+                let message = match &opened.blocker {
+                    Some(blocker) => blocker.clone(),
+                    None if self.paste_code => not_finished(&title),
+                    None => {
+                        format!("The sign-in to {title} did not finish, so no account was added.")
+                    }
+                };
+                NamedSignInPhase::Failed { message }
+            }
         }
     }
 }
@@ -203,7 +224,8 @@ impl DesktopSession {
             let outcome = handle.await;
             this.update(cx, |session, cx| {
                 let title = provider_title(&session.snapshot, &provider);
-                let answer = answer_of(&title, &account.label, outcome);
+                let paste_code = takes_pasted_code(&session.snapshot, &provider);
+                let answer = answer_of(&title, &account.label, paste_code, outcome);
                 let account_id = &account.account_id;
                 session.named_sign_in_answered(&provider, account_id, attempt_id, answer, cx);
             })
@@ -265,9 +287,11 @@ impl DesktopSession {
             .iter()
             .position(|sign_in| sign_in.is_for(&provider, &account.account_id));
         let earlier = place.and_then(|at| self.named_sign_ins[at].still_running(&self.snapshot));
+        let paste_code = takes_pasted_code(&self.snapshot, &provider);
         let sign_in = NamedSignIn {
             provider,
             account,
+            paste_code,
             attempt_id,
             attempt,
             earlier,
@@ -306,8 +330,13 @@ impl DesktopSession {
         };
         match answer {
             Ok(request_id) if sign_in.attempt_id == attempt_id => {
-                sign_in.attempt = Attempt::Open(Opened::new(attempt_id, request_id));
+                let mut opened = Opened::new(attempt_id, request_id.clone());
+                opened.stage = sign_in.paste_code.then_some(Stage::Preparing);
+                sign_in.attempt = Attempt::Open(opened);
                 sign_in.earlier = None;
+                if sign_in.paste_code {
+                    self.await_sign_in_page(attempt_id, &request_id, cx);
+                }
             }
             Err(refusal) if sign_in.attempt_id == attempt_id => {
                 let is_generic = refusal.is_generic;
@@ -329,7 +358,9 @@ impl DesktopSession {
                 }
             }
             // The host runs one sign-in per account, so an open newer attempt means this one is over.
-            Ok(request_id) if !matches!(sign_in.attempt, Attempt::Open(_)) => {
+            Ok(request_id)
+                if !sign_in.paste_code && !matches!(sign_in.attempt, Attempt::Open(_)) =>
+            {
                 let shown = sign_in.earlier.as_ref().map(|opened| opened.attempt_id);
                 if shown.is_none_or(|shown| shown < attempt_id) {
                     sign_in.earlier = Some(Opened::new(attempt_id, request_id));
@@ -357,6 +388,8 @@ impl DesktopSession {
         let (provider, account_id) = (provider.clone(), account_id.to_owned());
         cx.spawn(async move |this, cx| match handle.await {
             Ok(Ok(snapshot)) => {
+                this.update(cx, |session, _| session.drop_sign_in_page(&request_id))
+                    .ok();
                 let outcome = named_login_outcome(&snapshot, &request_id);
                 let added = matches!(outcome, NamedLoginOutcome::Added { .. });
                 if added || snapshot.accounts.contains_key(&account_id) {

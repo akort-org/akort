@@ -116,7 +116,10 @@ pub(super) fn render_sign_in(
         };
         match phase {
             NamedSignInPhase::Added => return render_connected(sign_in, title, bump, cx),
-            NamedSignInPhase::Open => {
+            NamedSignInPhase::Open
+            | NamedSignInPhase::Preparing
+            | NamedSignInPhase::AwaitingCode
+            | NamedSignInPhase::Finishing => {
                 return render_started(sign_in, title, false, None, bump, cx);
             }
             NamedSignInPhase::AlreadyConnected { label } => {

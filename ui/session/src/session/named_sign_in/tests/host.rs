@@ -20,15 +20,15 @@ use crate::test_support::wait_until;
 use crate::v1;
 
 /// How the host settles a command: the phase of its receipt, and its issue.
-pub(super) type Settled = (v1::ReceiptPhase, Option<v1::IssueCode>);
+pub(super) type Ended = (v1::ReceiptPhase, Option<v1::IssueCode>);
 
-pub(super) const OPENED: Settled = (v1::ReceiptPhase::Accepted, None);
+pub(super) const OPENED: Ended = (v1::ReceiptPhase::Accepted, None);
 
-pub(super) fn refused(code: v1::IssueCode) -> Settled {
+pub(super) fn refused(code: v1::IssueCode) -> Ended {
     (v1::ReceiptPhase::Rejected, Some(code))
 }
 
-fn receipt(request_id: &str, (phase, code): Settled) -> v1::Receipt {
+fn receipt(request_id: &str, (phase, code): Ended) -> v1::Receipt {
     v1::Receipt {
         client_request_id: request_id.to_owned(),
         phase: Some(phase as i32),
@@ -40,10 +40,17 @@ fn receipt(request_id: &str, (phase, code): Settled) -> v1::Receipt {
     }
 }
 
+/// What the host says about a running sign-in: its state and its link.
+pub(super) type Told = Result<(v1::AccountLoginState, String), ClientError>;
+
 #[derive(Default)]
 pub(super) struct Host {
+    /// Answers about a running sign-in; without one it is still starting.
+    pub(super) told: Mutex<VecDeque<Told>>,
+    /// The codes of those calls; `None` only asks.
+    pub(super) codes: Mutex<Vec<Option<String>>>,
     /// Answers to the next sign-ins; without one the demo host answers.
-    pub(super) answers: Mutex<VecDeque<Settled>>,
+    pub(super) answers: Mutex<VecDeque<Ended>>,
     /// The next sign-in's answer waits until the sender is used.
     held_answer: Mutex<Option<oneshot::Receiver<()>>>,
     /// Request ids of the sign-ins asked for.
@@ -69,6 +76,17 @@ impl Host {
         request: &dyn Any,
         ask: impl FnOnce() -> Rpc<R>,
     ) -> Rpc<R> {
+        if let Some(call) = request.downcast_ref::<v1::ContinueAccountLoginRequest>() {
+            assert_eq!(Some(&call.client_request_id), self.asked.lock().last());
+            self.codes.lock().push(call.code.clone());
+            let told = self.told.lock().pop_front();
+            let told = told.unwrap_or(Ok((v1::AccountLoginState::Starting, String::new())));
+            let told = told.map(|(state, sign_in_url)| v1::ContinueAccountLoginResponse {
+                state: Some(state as i32),
+                sign_in_url,
+            });
+            return Box::pin(async { told.map(|told| as_answer(told).expect("a state")) });
+        }
         if let Some(late) = self.late.lock().take() {
             let late = as_answer(late).expect("a command that gets a receipt");
             return Box::pin(async { Ok(late) });
@@ -217,7 +235,7 @@ impl Page {
         }
     }
 
-    pub(super) fn start(&self, cx: &mut TestAppContext, provider: &str, answer: Settled) {
+    pub(super) fn start(&self, cx: &mut TestAppContext, provider: &str, answer: Ended) {
         self.host.answers.lock().push_back(answer);
         self.session.update(cx, |s, cx| {
             s.start_named_sign_in(provider, "Work", cx);
@@ -229,7 +247,7 @@ impl Page {
         &self,
         cx: &mut TestAppContext,
         provider: &str,
-        answer: Settled,
+        answer: Ended,
     ) -> oneshot::Sender<()> {
         let (release, held) = oneshot::channel();
         *self.host.held_answer.lock() = Some(held);
@@ -239,7 +257,7 @@ impl Page {
     }
 
     /// The host settles the sign-in it was asked for as the `index`th.
-    pub(super) fn end(&self, cx: &mut TestAppContext, index: usize, settled: Settled) {
+    pub(super) fn end(&self, cx: &mut TestAppContext, index: usize, settled: Ended) {
         let late = receipt(&self.host.asked.lock()[index], settled);
         *self.host.late.lock() = Some(late);
         self.rt

@@ -282,7 +282,10 @@ pub(super) fn account_rows(
             NamedSignInPhase::Added if snapshot.account_sources.contains_key(id) => continue,
             NamedSignInPhase::Added => RowState::Added,
             NamedSignInPhase::Starting => RowState::SigningIn { opening: true },
-            NamedSignInPhase::Open => RowState::SigningIn { opening: false },
+            NamedSignInPhase::Open
+            | NamedSignInPhase::Preparing
+            | NamedSignInPhase::AwaitingCode
+            | NamedSignInPhase::Finishing => RowState::SigningIn { opening: false },
             NamedSignInPhase::AlreadyConnected { label } => RowState::AlreadyConnected {
                 label: Some(label.clone()),
             },

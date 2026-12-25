@@ -92,7 +92,14 @@ fn name_problem(
             at: RefusedAt::Name,
             message,
         }) => return Some(message.clone()),
-        Some(NamedSignInPhase::Starting | NamedSignInPhase::Open | NamedSignInPhase::Added) => true,
+        Some(
+            NamedSignInPhase::Starting
+            | NamedSignInPhase::Open
+            | NamedSignInPhase::Preparing
+            | NamedSignInPhase::AwaitingCode
+            | NamedSignInPhase::Finishing
+            | NamedSignInPhase::Added,
+        ) => true,
         _ => id_taken(snapshot, id),
     };
     let taken = taken || found.iter().any(|f| f.ticked && same(f.name.account_id()));

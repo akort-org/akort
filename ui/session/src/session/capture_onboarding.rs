@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use akort_client::shadow::atlas::{HARNESS_CLAUDE, HARNESS_CODEX};
+use akort_client::shadow::atlas::{HARNESS_ANTIGRAVITY, HARNESS_CLAUDE, HARNESS_CODEX};
 use akort_proto::account_name::named_account;
 
 use super::{
@@ -14,6 +14,9 @@ use crate::providers::descriptor;
 /// The name of the account a board adds.
 #[doc(hidden)]
 pub const CAPTURED_NAME: &str = "Client work";
+
+/// The name of the account whose sign-in waits for a pasted code on a board.
+pub(super) const PASTE_CODE_NAME: &str = "Work";
 
 /// The row of Step 01 for the login found on this machine for a provider.
 #[doc(hidden)]
@@ -30,6 +33,7 @@ pub enum OnboardingCapture {
     None,
     Add,
     SigningIn,
+    PasteCode,
     Returning,
     Many,
     Duplicate,
@@ -44,6 +48,7 @@ impl OnboardingCapture {
             "none" => Self::None,
             "add" => Self::Add,
             "signing-in" => Self::SigningIn,
+            "paste-code" => Self::PasteCode,
             "returning" => Self::Returning,
             "many" => Self::Many,
             "duplicate" => Self::Duplicate,
@@ -106,16 +111,23 @@ impl DesktopSession {
                 ],
             };
         }
-        let phase = match capture {
-            OnboardingCapture::SigningIn => NamedSignInPhase::Open,
-            OnboardingCapture::Duplicate => NamedSignInPhase::AlreadyConnected {
-                label: "Personal".to_owned(),
-            },
+        let (provider, name, phase) = match capture {
+            OnboardingCapture::SigningIn => (HARNESS_CODEX, CAPTURED_NAME, NamedSignInPhase::Open),
+            OnboardingCapture::PasteCode => (
+                HARNESS_ANTIGRAVITY,
+                PASTE_CODE_NAME,
+                NamedSignInPhase::AwaitingCode,
+            ),
+            OnboardingCapture::Duplicate => {
+                let label = "Personal".to_owned();
+                let phase = NamedSignInPhase::AlreadyConnected { label };
+                (HARNESS_CODEX, CAPTURED_NAME, phase)
+            }
             _ => return,
         };
-        let codex_key = self.demo_provider(HARNESS_CODEX);
-        match named_account(&codex_key, CAPTURED_NAME) {
-            Ok(account) => self.capture_named_sign_in(codex_key, account, phase),
+        let provider = self.demo_provider(provider);
+        match named_account(&provider, name) {
+            Ok(account) => self.capture_named_sign_in(provider, account, phase),
             Err(error) => tracing::warn!(%error, "the capture has no sign-in to show"),
         }
     }

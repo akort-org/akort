@@ -273,7 +273,12 @@ impl NameCheck {
             let sign_in = form.sign_in(session);
             let refused = match sign_in.map(|sign_in| session.named_sign_in_phase(sign_in)) {
                 Some(
-                    NamedSignInPhase::Starting | NamedSignInPhase::Open | NamedSignInPhase::Added,
+                    NamedSignInPhase::Starting
+                    | NamedSignInPhase::Open
+                    | NamedSignInPhase::Preparing
+                    | NamedSignInPhase::AwaitingCode
+                    | NamedSignInPhase::Finishing
+                    | NamedSignInPhase::Added,
                 ) => return None,
                 Some(NamedSignInPhase::Refused { .. })
                     if sign_in.is_some_and(NamedSignIn::has_earlier_window) =>

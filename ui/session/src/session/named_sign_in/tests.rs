@@ -10,10 +10,11 @@ use super::{NamedSignInPhase as Phase, RefusedAt};
 use crate::test_support::shadow_session;
 
 mod host;
-use host::{OPENED, Page, Settled, refused};
+mod paste_code;
+use host::{Ended, OPENED, Page, refused};
 
 const BLOCKER: &str = "bubblewrap is missing on this machine.";
-const FAILED: Settled = (ReceiptPhase::Failed, Some(IssueCode::ProviderFailure));
+const FAILED: Ended = (ReceiptPhase::Failed, Some(IssueCode::ProviderFailure));
 
 fn refusal(at: RefusedAt, message: &str) -> Phase {
     Phase::Refused {

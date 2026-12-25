@@ -28,10 +28,11 @@ pub(super) struct Refusal {
 pub(super) fn answer_of(
     title: &str,
     name: &str,
+    paste_code: bool,
     outcome: Result<Result<v1::Receipt, ClientError>, JoinError>,
 ) -> Result<String, Refusal> {
     match outcome {
-        Ok(Ok(receipt)) => match refusal_of(title, name, &receipt) {
+        Ok(Ok(receipt)) => match refusal_of(title, name, paste_code, &receipt) {
             Some(refusal) => Err(refusal),
             None => Ok(receipt.client_request_id),
         },
@@ -50,7 +51,7 @@ pub(super) fn answer_of(
 }
 
 /// Why the host did not start the sign-in, and the step where it can be fixed.
-fn refusal_of(title: &str, name: &str, receipt: &v1::Receipt) -> Option<Refusal> {
+fn refusal_of(title: &str, name: &str, paste_code: bool, receipt: &v1::Receipt) -> Option<Refusal> {
     let detail = match classify_receipt("Sign-in did not start", receipt) {
         ReceiptOutcome::Accepted | ReceiptOutcome::Completed => return None,
         ReceiptOutcome::Rejected(detail) | ReceiptOutcome::Failed(detail) => detail,
@@ -66,6 +67,12 @@ fn refusal_of(title: &str, name: &str, receipt: &v1::Receipt) -> Option<Refusal>
             RefusedAt::Name,
             format!(
                 "{title} already has an account with this name, or had one that was removed. Choose another name."
+            ),
+        ),
+        Some(v1::IssueCode::GateBlocked) if paste_code => (
+            RefusedAt::SignIn,
+            format!(
+                "A sign-in for {name} is still running on this machine. It ends by itself within 10 minutes; then try again."
             ),
         ),
         Some(v1::IssueCode::GateBlocked) => (
@@ -129,7 +136,7 @@ mod tests {
 
     #[test]
     fn an_unforeseen_refusal_still_says_something() {
-        let of = |code| refusal_of("Codex", "Work", &receipt(code)).expect("refused");
+        let of = |code| refusal_of("Codex", "Work", false, &receipt(code)).expect("refused");
         assert_eq!(of(None).message, "Sign-in did not start: rejected.");
         assert!(of(None).is_generic);
         let denied = of(Some(v1::IssueCode::PermissionDenied));
