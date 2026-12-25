@@ -27,7 +27,7 @@ for _ in sys.stdin:
         "saw": [look(path) for path in sys.argv[1:]],
         "env": {name: value for name, value in os.environ.items() if name.startswith("T_") or name in (
             "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY",
-            "XAUTHORITY", "GNOME_KEYRING_CONTROL", "KDE_FULL_SESSION")},
+            "XAUTHORITY", "GNOME_KEYRING_CONTROL", "KDE_FULL_SESSION", "BROWSER")},
         "cwd": os.getcwd(),
     }), flush=True)
 "#;
@@ -65,6 +65,7 @@ impl Probe {
                     "XAUTHORITY",
                     "GNOME_KEYRING_CONTROL",
                     "KDE_FULL_SESSION",
+                    "BROWSER",
                 ]
                 .map(|name| (name, "leak")),
             )
@@ -166,7 +167,7 @@ fn the_session_variables_are_gone_and_everything_else_is_as_before() {
     let address = format!("unix:path={}", bus.display());
     assert_eq!(
         seen["env"],
-        json!({ "T_KEPT": "1", "DBUS_SESSION_BUS_ADDRESS": address })
+        json!({ "T_KEPT": "1", "DBUS_SESSION_BUS_ADDRESS": address, "BROWSER": "false" })
     );
     assert_eq!(seen["cwd"], Probe::start(&world, None, &[]).look()["cwd"]);
 }
