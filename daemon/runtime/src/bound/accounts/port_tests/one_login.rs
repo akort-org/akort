@@ -189,11 +189,28 @@ async fn a_conflicting_renewal_waits_for_a_refresh_and_never_claims_what_it_did_
     let over = async {
         tokio::time::sleep(short).await;
         assert!(host.row("a2").await.unwrap().enabled);
+        let other_accounts = tokio::time::timeout(short, lock_provider("claude")).await;
+        assert!(other_accounts.is_ok(), "they do not wait for the refresh");
+        drop(other_accounts);
         host.refresh("a2", false).await;
     };
     let ((_, end), ()) = tokio::join!(settled, over);
     assert!(matches!(end, LoginEnd::Settled));
     assert!(!host.row("a2").await.unwrap().enabled);
+}
+
+#[tokio::test]
+async fn a_shutdown_ends_the_wait_for_a_refresh() {
+    let host = Host::new(port());
+    host.holding("a1", &format!("key={ACCOUNT}")).await;
+    host.holding("a2", &format!("key={ACCOUNT}")).await;
+    host.refresh("a2", true).await;
+    host.daemon.signal_shutdown();
+    let home = host.home("a2");
+    let settled = host.renewed("a2", &home, Duration::from_secs(3600));
+    let settled = tokio::time::timeout(LIMIT, settled.settle(host.receipt())).await;
+    let (_, end) = settled.expect("ends with the daemon");
+    assert!(matches!(end, LoginEnd::Failed(_)));
 }
 
 #[tokio::test]

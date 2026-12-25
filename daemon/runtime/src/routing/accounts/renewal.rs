@@ -79,7 +79,7 @@ impl Renewed<'_> {
         let Some(daemon) = receipt.daemon() else {
             return refused(NOT_SETTLED, LoginEnd::failed());
         };
-        let _provider = identity::lock_provider(self.provider).await;
+        let provider_lock = identity::lock_provider(self.provider).await;
         let own = Some(self.account_id);
         let same = same_login(&daemon, self.provider, self.home, self.owner_uid, own).await;
         let conflict = match same {
@@ -104,6 +104,8 @@ impl Renewed<'_> {
             }
             other => other.to_string(),
         };
+        // Only an enable needs the lock, and waiting for a refresh would hold up the provider's other accounts.
+        drop(provider_lock);
         self.disable(&daemon, receipt, conflict, reason).await
     }
 
@@ -163,7 +165,8 @@ impl Renewed<'_> {
                 // A token refresh holds the account; it can be disabled once that is over.
                 Ok(Err(error))
                     if error.code() == Some(v1::IssueCode::GateBlocked)
-                        && tokio::time::Instant::now() < deadline =>
+                        && tokio::time::Instant::now() < deadline
+                        && !*daemon.shutdown_receiver().borrow() =>
                 {
                     tokio::time::sleep(FENCE_RETRY).await;
                     continue;
