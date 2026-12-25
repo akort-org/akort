@@ -107,9 +107,10 @@ impl Host {
     pub fn cli_runs(&self, script: &str, email: &str, limit: Duration) {
         let own = self.tools.path().join(uuid::Uuid::now_v7().to_string());
         let login = own.join("login");
+        let token = uuid::Uuid::now_v7();
         std::fs::create_dir_all(&login).unwrap();
         let body = format!(
-            r#"{{"token":{{"access_token":"a-{email}","refresh_token":"r-{email}","token_type":"Bearer","expiry":"2030-01-01T00:00:00Z"}},"auth_method":"consumer","id_token_email":"{email}"}}"#
+            r#"{{"token":{{"access_token":"a-{token}","refresh_token":"r-{email}","token_type":"Bearer","expiry":"2030-01-01T00:00:00Z"}},"auth_method":"consumer","id_token_email":"{email}"}}"#
         );
         let file = login.join("antigravity-oauth-token");
         std::fs::write(&file, body).unwrap();

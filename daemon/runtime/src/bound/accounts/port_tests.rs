@@ -508,7 +508,11 @@ async fn signing_in_again_by_source_alone_through_a_browser_answers_like_an_unkn
         ..Default::default()
     };
     let id = request.meta.as_ref().unwrap().client_request_id.clone();
-    let accepted = host.daemon.submit(&Actor::owner(), request).await.unwrap();
+    let accepted = host
+        .daemon
+        .submit(&Actor::owner(), request.clone())
+        .await
+        .unwrap();
     let session = accepted.result.expect("a session").id;
     let ask = || login_code::answer(&host.state, &Actor::owner(), &id, None).unwrap_err();
     let ended = async {
@@ -523,4 +527,6 @@ async fn signing_in_again_by_source_alone_through_a_browser_answers_like_an_unkn
     };
     tokio::time::timeout(LIMIT, ended).await.expect("it ends");
     assert_eq!(ask().message(), login_code::NOT_YOURS);
+    let replay = host.daemon.submit(&Actor::owner(), request).await.unwrap();
+    assert_eq!(replay.phase, Some(v1::ReceiptPhase::Accepted as i32));
 }

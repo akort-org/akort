@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use akort_daemon_kernel::login_files::LoginStyle;
-use akort_daemon_routing::routing::login_store::{stage_login, write_login};
+use akort_daemon_routing::routing::login_store::{
+    LoginSnapshot, snapshot_home_login, stage_login, write_login,
+};
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use rusqlite::Connection;
 
@@ -19,6 +21,7 @@ use crate::routing::accounts::login_process::{
 };
 use crate::routing::accounts::login_receipt::{LoginEnd, LoginReceipt};
 use crate::routing::accounts::named_login::{NamedHome, NamedLogin, login_pending};
+use crate::routing::accounts::renewal::Renewed;
 use crate::routing::accounts::{
     AccountError, AccountPool, AccountSource, Admitted, AdmittedAccountOp, Binding,
     LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome, LocalLoginStatus, NewAccount,
@@ -383,6 +386,14 @@ pub(crate) struct LoginTarget {
     pub(crate) user_home: Option<PathBuf>,
 }
 
+impl LoginTarget {
+    /// The account a named sign-in will add, or the one that signs in again.
+    fn account_id(&self) -> Option<&str> {
+        let source = Some(self.source_id.as_str()).filter(|id| !id.is_empty());
+        self.named.as_ref().map(NamedLogin::account_id).or(source)
+    }
+}
+
 pub(crate) struct PreparedLogin {
     pub(crate) provider: String,
     pub(crate) home: PathBuf,
@@ -392,6 +403,8 @@ pub(crate) struct PreparedLogin {
     /// The new home of a sign-in without a name, until that is known to have worked.
     unnamed: Option<UnnamedHome>,
     owner_uid: u32,
+    /// What the home held before; only for a sign-in with a pasted code.
+    before: Option<LoginSnapshot>,
 }
 
 /// Dropping it removes a home that its sign-in created; `keep` leaves it.
@@ -446,16 +459,15 @@ pub(crate) fn local_login_settled(
     };
     let style = expected_style(daemon, &target);
     let actor = actor.clone();
-    let shutdown = daemon.shutdown_receiver();
+    let (shutdown, this) = (daemon.shutdown_receiver(), daemon.self_weak());
     Some(Box::new(move |receipt| {
         // A named sign-in that already ended replays its settled receipt, which names no session to run.
         let Some(session_id) = login_receipt::open_session(receipt) else {
             return;
         };
-        let pending = target
-            .named
-            .as_ref()
-            .map(|named| LoginReceipt::new(named.daemon(), &actor, receipt));
+        let pending = this
+            .filter(|_| target.named.is_some() || !target.source_id.is_empty())
+            .map(|daemon| LoginReceipt::new(daemon, &actor, receipt));
         let status = LocalLoginStatus {
             source_id: match (&target.named, target.source_id.is_empty()) {
                 (Some(named), _) => named.account_id().to_owned(),
@@ -474,7 +486,7 @@ pub(crate) fn local_login_settled(
                 &actor,
                 &receipt.client_request_id,
                 &session_id,
-                target.named.as_ref().map(NamedLogin::account_id),
+                target.account_id(),
                 shutdown,
             );
             code.link_hosts(style);
@@ -488,7 +500,8 @@ pub(crate) fn local_login_settled(
             tracing::debug!(%session_id, "local login already claimed; not relaunched");
         } else {
             tracing::warn!(%session_id, "too many sign-ins are running; not started");
-            if let Some(pending) = pending {
+            let pastes = matches!(style, Some(LoginStyle::PasteCode { .. }));
+            if let Some(pending) = pending.filter(|_| target.named.is_some() || pastes) {
                 runtime.spawn(async move { pending.settle(LoginEnd::failed()).await });
             }
         }
@@ -516,6 +529,7 @@ async fn run_local_login(
     code: LoginCode,
 ) {
     let session_id = status.session_id.clone();
+    let named = target.named.is_some();
     let code = Arc::new(code);
     // Its own task, so a panic anywhere in it still ends the session and settles the receipt.
     let login = tokio::spawn(finish_local_login(
@@ -532,7 +546,8 @@ async fn run_local_login(
     });
     // The session ends first: a client that retries on the receipt must find the name free.
     end_login(&dir_key, &session_id, outcome);
-    if let Some(pending) = pending {
+    // The receipt of a browser sign-in into an existing account stays open.
+    if let Some(pending) = pending.filter(|_| named || code.takes_code()) {
         pending.settle(end).await;
     }
     // Last: whoever learns that the sign-in ended finds its receipt settled.
@@ -552,6 +567,7 @@ async fn finish_local_login(
         .map_or(LocalLoginConfig::DEFAULT_TIMEOUT, |config| config.timeout);
     let session_id = status.session_id.clone();
     let providers = Arc::clone(&target.providers);
+    let source_id = target.source_id.clone();
     let prepared =
         tokio::task::spawn_blocking(move || prepare_login(&target, &session_id, config.as_ref()))
             .await
@@ -590,10 +606,12 @@ async fn finish_local_login(
             reason: reason.into(),
         };
     }
-    if hosts.is_some() && outcome == LocalLoginOutcome::Succeeded {
+    if let Some(before) = prepared.before
+        && outcome == LocalLoginOutcome::Succeeded
+    {
         let (provider, home) = (status.provider.clone(), status.isolated_home.clone());
         let uid = prepared.owner_uid;
-        let check = move || check_saved(&*providers, &provider, &home, uid);
+        let check = move || check_saved(&*providers, &provider, &home, uid, &before);
         outcome = match tokio::task::spawn_blocking(check).await {
             Ok(Ok(())) => LocalLoginOutcome::Succeeded,
             Ok(Err(reason)) => LocalLoginOutcome::Refused {
@@ -616,6 +634,15 @@ async fn finish_local_login(
     }
     match (prepared.named, pending) {
         (Some(named), Some(pending)) => named.settle(outcome, pending).await,
+        (None, Some(pending)) if hosts.is_some() && outcome == LocalLoginOutcome::Succeeded => {
+            let renewed = Renewed {
+                account_id: &source_id,
+                provider: &status.provider,
+                home: &status.isolated_home,
+                owner_uid: prepared.owner_uid,
+            };
+            renewed.settle(pending).await
+        }
         _ => (outcome, LoginEnd::failed()),
     }
 }
@@ -670,6 +697,16 @@ pub(crate) fn prepare_login(
         }
     };
     let (command, env) = login_in_home(target, &dir_key, config, &provider, &home)?;
+    let before = match target.providers.login_style(&provider) {
+        Some(LoginStyle::PasteCode { .. }) => {
+            let before = snapshot_home_login(&*target.providers, &provider, &home, owner_uid);
+            Some(before.map_err(|error| {
+                tracing::warn!(provider, %error, "sign-in refused: the login files in its home are not readable");
+                refused("the login files in the account's folder cannot be read")
+            })?)
+        }
+        Some(LoginStyle::OpensBrowser) | None => None,
+    };
     Ok(PreparedLogin {
         provider,
         home,
@@ -678,6 +715,7 @@ pub(crate) fn prepare_login(
         named,
         unnamed,
         owner_uid,
+        before,
     })
 }
 

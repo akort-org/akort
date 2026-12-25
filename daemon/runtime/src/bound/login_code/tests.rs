@@ -285,7 +285,7 @@ fn a_saved_login_must_be_one_its_provider_can_use() {
     }
     let uid = std::fs::metadata(&home).unwrap().uid();
     let port = FakeAccountPort::signing_in("exit 0");
-    let check = || check_saved(&port, "claude", &home, uid);
+    let check = || check_saved(&port, "claude", &home, uid, &LoginSnapshot::default());
     assert_eq!(check(), Err(NOTHING_SAVED), "no file");
     std::fs::write(folder.join("first"), "").unwrap();
     assert_eq!(check(), Err(NOTHING_SAVED), "refused by its provider");

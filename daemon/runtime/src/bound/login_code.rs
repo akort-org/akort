@@ -7,8 +7,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use akort_daemon_kernel::login_files::LoginStyle;
-use akort_daemon_routing::routing::accounts::local_logins;
-use akort_daemon_routing::routing::login_store::read_home_login;
+use akort_daemon_routing::routing::accounts::{LocalLoginOutcome, local_logins};
+use akort_daemon_routing::routing::login_store::{LoginSnapshot, read_home_login};
 use akort_daemon_routing::routing::provider_port::AccountProviders;
 use akort_proto::v1;
 use parking_lot::Mutex;
@@ -35,7 +35,7 @@ pub(crate) const ALREADY_ENDED: &str = "This sign-in has already ended. Start ag
 pub(crate) const NO_LINK: &str = "The sign-in printed too much text without a sign-in link.";
 pub(crate) const NOTHING_SAVED: &str = "The sign-in finished but saved no login for this account.";
 
-pub(crate) const REPLACED: &str = "A newer sign-in with this name took its place.";
+pub(crate) const REPLACED: &str = "A newer sign-in for this account took its place.";
 
 pub(crate) const STOPPED: &str = "Akort is shutting down.";
 
@@ -80,7 +80,7 @@ enum State {
 
 struct Session {
     id: String,
-    /// The account a named sign-in will add.
+    /// The account a named sign-in will add, or the one that signs in again.
     account_id: Option<String>,
     state: Mutex<State>,
     changed: Notify,
@@ -151,6 +151,11 @@ impl LoginCode {
             }
             Some(LoginStyle::OpensBrowser) | None => None,
         }
+    }
+
+    /// Whether this is known to be a sign-in with a pasted code.
+    pub(crate) fn takes_code(&self) -> bool {
+        !matches!(*self.session.state.lock(), State::TakesNoCode)
     }
 
     /// [`Self::converse`] until the CLI exits; an error as soon as a newer sign-in replaces this one or the daemon stops.
@@ -250,6 +255,22 @@ impl Drop for LoginCode {
         drop(state);
         self.session.changed.notify_waiters();
     }
+}
+
+/// Whether a pasted-code sign-in for `account_id` still runs, of whomever.
+pub(crate) fn is_running(dir_key: &Path, account_id: &str) -> bool {
+    let entries = ENTRIES.lock();
+    let logins = local_logins().0.lock();
+    entries.iter().any(|(starter, session)| {
+        let status = || {
+            let key = (starter.dir_key.clone(), session.id.clone());
+            logins.statuses.get(&key)
+        };
+        starter.dir_key == dir_key
+            && session.account_id.as_deref() == Some(account_id)
+            && !matches!(*session.state.lock(), State::TakesNoCode)
+            && status().is_some_and(|status| status.outcome == LocalLoginOutcome::Running)
+    })
 }
 
 /// A sign-in that gave way to a newer one and is on its way out.
@@ -364,17 +385,22 @@ pub(crate) fn answer(
     })
 }
 
-/// Blocking: exit 0 alone does not prove a sign-in, so `home` must hold a login its provider can use.
+/// Blocking: exit 0 alone does not prove a sign-in, so what was written into `home` since `before` must be a login its provider can use.
 pub(crate) fn check_saved(
     providers: &dyn AccountProviders,
     provider: &str,
     home: &Path,
     owner_uid: u32,
+    before: &LoginSnapshot,
 ) -> Result<(), &'static str> {
     let unusable = match read_home_login(providers, provider, home, owner_uid) {
-        Ok(Some(login)) => match providers.check_login(provider, login.files()) {
-            Ok(()) => return Ok(()),
-            Err(reason) => reason.to_owned(),
+        Ok(Some(login)) => match login.written_since(before) {
+            Ok(written) if written.is_empty() => "only the old login files".to_owned(),
+            Ok(written) => match providers.check_login(provider, &written) {
+                Ok(()) => return Ok(()),
+                Err(reason) => reason.to_owned(),
+            },
+            Err(error) => error.to_string(),
         },
         Ok(None) => "no login file".to_owned(),
         Err(error) => error.to_string(),

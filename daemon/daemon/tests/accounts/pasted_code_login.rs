@@ -3,6 +3,7 @@
 
 mod held;
 mod host;
+mod renew;
 mod replace;
 #[cfg(target_os = "linux")]
 mod shutdown;

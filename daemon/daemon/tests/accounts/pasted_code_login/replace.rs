@@ -12,7 +12,7 @@ use super::{ME, early, refused};
 use crate::account_identity::assert_blocked_by;
 use crate::common::{assert_rejected, local, meta, owner, phase};
 
-const REPLACED: &str = "A newer sign-in with this name took its place.";
+const REPLACED: &str = "A newer sign-in for this account took its place.";
 
 /// Runs `script` with a helper process beside it; both pids and a half-made file show what was left behind.
 pub(super) fn traced(host: &Host, script: &str) -> String {

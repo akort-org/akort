@@ -3591,20 +3591,27 @@ pub fn open_login_database(database: &Path) -> rusqlite::Result<Connection> {
     Ok(sql)
 }
 
+fn lookup_failed(error: &dyn std::fmt::Display) -> LocalLoginOutcome {
+    tracing::warn!(%error, "local relogin lookup failed");
+    LocalLoginOutcome::Refused {
+        reason: "relogin lookup failed".into(),
+    }
+}
+
 /// The relogin's Local source, read on its own read-only connection; a source under a pending move is refused.
 #[doc(hidden)]
 pub fn relogin_source(
     database: &Path,
     source_id: &str,
 ) -> Result<(AccountSource, Connection), LocalLoginOutcome> {
-    let lookup_failed = |error: &dyn std::fmt::Display| {
-        tracing::warn!(%error, "local relogin lookup failed");
-        LocalLoginOutcome::Refused {
-            reason: "relogin lookup failed".into(),
-        }
-    };
     let sql = open_login_database(database).map_err(|e| lookup_failed(&e))?;
-    let row = match get(&sql, source_id) {
+    relogin_row(&sql, source_id).map(|row| (row, sql))
+}
+
+/// The Local source a relogin may write into now.
+#[doc(hidden)]
+pub fn relogin_row(sql: &Connection, source_id: &str) -> Result<AccountSource, LocalLoginOutcome> {
+    let row = match get(sql, source_id) {
         Ok(Some(row)) if matches!(row.binding, Binding::Local { .. }) => row,
         Err(error @ AccountError::Sql(_)) => return Err(lookup_failed(&error)),
         Ok(_) | Err(_) => {
@@ -3613,10 +3620,10 @@ pub fn relogin_source(
             });
         }
     };
-    let fenced = ensure_not_moving(&sql, &row)
-        .and_then(|()| ensure_no_pending_move(&sql, &row.provider, &row.provider_account_id));
+    let fenced = ensure_not_moving(sql, &row)
+        .and_then(|()| ensure_no_pending_move(sql, &row.provider, &row.provider_account_id));
     match fenced {
-        Ok(()) => Ok((row, sql)),
+        Ok(()) => Ok(row),
         Err(AccountError::MoveInProgress { .. }) => Err(LocalLoginOutcome::Refused {
             reason: "account source has a pending move".into(),
         }),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Settles the command receipt of a named sign-in once its login ended, so the client that asked learns the result.
 
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use super::{AccountSource, LocalLoginOutcome};
 use crate::daemon::{Actor, AkortDaemon};
@@ -55,6 +55,25 @@ impl LoginReceipt {
         }
     }
 
+    pub(super) fn daemon(&self) -> Option<Arc<AkortDaemon>> {
+        self.daemon.upgrade()
+    }
+
+    /// Settles with the refusal inside the transaction that acts on it.
+    pub(super) fn refuse_in_tx(&self, tx: &mut Tx, rejection: Rejection) -> Result<(), Rejection> {
+        self.settle_in_tx(tx, self.ended(v1::ReceiptPhase::Rejected, rejection))
+    }
+
+    fn ended(&self, phase: v1::ReceiptPhase, rejection: Rejection) -> v1::Receipt {
+        v1::Receipt {
+            phase: Some(phase as i32),
+            revision: rejection.issue().current_revision.unwrap_or_default(),
+            result: None,
+            issue: Some(rejection.into_issue()),
+            ..self.accepted.clone()
+        }
+    }
+
     pub(super) fn complete_in_tx(&self, tx: &mut Tx, row: &AccountSource) -> Result<(), Rejection> {
         let settled = v1::Receipt {
             phase: Some(v1::ReceiptPhase::Completed as i32),
@@ -65,7 +84,7 @@ impl LoginReceipt {
         self.settle_in_tx(tx, settled)
     }
 
-    /// Tells the client why no account was added; a daemon that is gone settles nothing.
+    /// Tells the client why the sign-in did not work; a daemon that is gone settles nothing.
     pub(crate) async fn settle(self, end: LoginEnd) {
         let (phase, rejection) = match end {
             LoginEnd::Settled => return,
@@ -77,13 +96,7 @@ impl LoginReceipt {
             tracing::warn!(%request_id, "sign-in receipt not settled: the daemon is gone");
             return;
         };
-        let settled = v1::Receipt {
-            phase: Some(phase as i32),
-            revision: rejection.issue().current_revision.unwrap_or_default(),
-            result: None,
-            issue: Some(rejection.into_issue()),
-            ..self.accepted.clone()
-        };
+        let settled = self.ended(phase, rejection);
         match daemon.host(move |tx| self.settle_in_tx(tx, settled)).await {
             Ok(Ok(())) => {}
             Ok(Err(rejection)) => {

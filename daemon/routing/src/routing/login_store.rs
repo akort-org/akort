@@ -4,6 +4,7 @@
 mod folder;
 #[cfg(all(test, unix))]
 mod path_tests;
+mod snapshot;
 #[cfg(all(test, unix))]
 pub(super) mod test_port;
 #[cfg(all(test, unix))]
@@ -21,6 +22,7 @@ use super::accounts::{CASE_INSENSITIVE_PATHS, paths_nest};
 use super::provider_port::AccountProviders;
 
 pub use folder::{CheckedDir, Children, FolderRule, Problem, Refused, open_dir_below};
+pub use snapshot::{LoginSnapshot, snapshot_home_login};
 pub use write::{WrittenLogin, write_login};
 
 /// The files of one login and the open folder they were read from.

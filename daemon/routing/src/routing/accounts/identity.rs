@@ -108,6 +108,11 @@ pub struct ActiveAccount {
 }
 
 impl ActiveAccount {
+    #[doc(hidden)]
+    pub fn is(&self, account_id: &str) -> bool {
+        self.account_id == account_id
+    }
+
     /// Blocking: a home that cannot be read, or whose files name two accounts, leaves only the stored key to compare.
     fn holds(
         &self,

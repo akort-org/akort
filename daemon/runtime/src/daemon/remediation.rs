@@ -1,9 +1,11 @@
 use akort_proto::v1;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use super::{Actor, AkortDaemon, Command as _};
 use crate::error::{Rejection, invalid, issue, not_found};
-use crate::routing::accounts::{LoginAdmission, admit_login, ensure_login_offered};
+use crate::routing::accounts::{
+    LoginAdmission, admit_login, admit_named_login, admit_renewal, ensure_login_offered,
+};
 use crate::storage::{Accepted, Decision, Tx};
 
 const MAX_ID_BYTES: usize = 256;
@@ -212,10 +214,6 @@ pub(super) fn register_push_token(
     Ok(Accepted::completed(1, result))
 }
 
-fn admit_unnamed_login(tx: &Tx, provider: &str) -> Result<(), Rejection> {
-    ensure_login_offered(tx, provider).map(drop)
-}
-
 /// What a launch must look like, whatever the ledger holds.
 fn check_launch(request: &v1::LaunchLocalAccountLoginRequest) -> Result<(), Rejection> {
     let profile = request.login_profile.as_deref().unwrap_or_default();
@@ -252,30 +250,14 @@ pub(super) fn launch_local_account_login(
     _admission: LoginAdmission,
 ) -> Decision {
     check_launch(request)?;
-    let mut provider = request.provider_key.clone();
-    if !request.source_id.is_empty() {
-        let (source_provider, source_kind): (String, String) = tx
-            .sql()
-            .query_row(
-                "SELECT provider, source_kind FROM account_sources WHERE account_id = ?1",
-                params![request.source_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_failed)?
-            .ok_or_else(not_found)?;
-        require(
-            source_kind == "local"
-                && (request.provider_key.is_empty() || source_provider == request.provider_key),
-        )?;
-        provider = source_provider;
-    }
-    match request.account_name.as_deref() {
-        Some(name) => {
-            require(request.source_id.is_empty())?;
-            crate::routing::accounts::admit_named_login(tx, &provider, name)?;
-        }
-        None => admit_unnamed_login(tx, &provider)?,
+    match (
+        request.account_name.as_deref(),
+        request.source_id.is_empty(),
+    ) {
+        (Some(name), true) => admit_named_login(tx, &request.provider_key, name)?,
+        (Some(_), false) => return Err(invalid()),
+        (None, true) => ensure_login_offered(tx, &request.provider_key).map(drop)?,
+        (None, false) => admit_renewal(tx, request)?,
     }
     let session_id = tx.next_id("local-login");
     Ok(Accepted::intent(
