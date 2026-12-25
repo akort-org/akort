@@ -61,6 +61,13 @@ impl Page {
         self.settle(cx);
     }
 
+    fn dismiss(&self, cx: &mut TestAppContext) {
+        self.session.update(cx, |s, cx| {
+            s.dismiss_named_sign_in(PROVIDER, ACCOUNT, cx);
+            assert!(s.renewals().is_empty());
+        });
+    }
+
     fn renew_to_code(&self, cx: &mut TestAppContext) {
         self.renew(cx, OPENED);
         assert_eq!(
@@ -184,4 +191,46 @@ fn only_a_provider_with_a_pasted_code_is_renewed_here(cx: &mut TestAppContext) {
         assert!(!s.start_renewal("codex", "codex-work", cx));
         assert!(s.renewals().is_empty());
     });
+}
+
+/// The host turned the account off, which only a new listing shows.
+#[gpui::test]
+fn a_refused_renewal_is_read_again_even_after_its_dismissal(cx: &mut TestAppContext) {
+    let refusals = [
+        (IssueCode::GateBlocked, source_ref("antigravity-other")),
+        (IssueCode::InvalidArgument, None),
+    ];
+    for (code, blockers) in refusals {
+        for dismissed_at in ["never", "start", "code"] {
+            let page = Page::open(cx);
+            if dismissed_at == "start" {
+                let (release, held) = tokio::sync::oneshot::channel();
+                page.hold_answer(held);
+                page.renew(cx, OPENED);
+                page.dismiss(cx);
+                release.send(()).expect("still asked");
+                page.settle(cx);
+            } else {
+                page.renew_to_code(cx);
+                page.send_code(cx);
+            }
+            if dismissed_at == "code" {
+                page.dismiss(cx);
+            }
+            let before = page.listings();
+            let refused = v1::Receipt {
+                client_request_id: page.request_id(0),
+                phase: Some(ReceiptPhase::Rejected as i32),
+                issue: Some(v1::Issue {
+                    code: Some(code as i32),
+                    blockers: blockers.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            page.deliver(cx, refused);
+            page.settle(cx);
+            assert_eq!(page.listings(), before + 1, "{code:?}, {dismissed_at}");
+        }
+    }
 }

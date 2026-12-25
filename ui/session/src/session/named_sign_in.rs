@@ -266,7 +266,8 @@ impl DesktopSession {
                 };
                 let answer = answer_of(subject, outcome);
                 let account_id = &account.account_id;
-                session.named_sign_in_answered(&provider, account_id, attempt_id, answer, cx);
+                session
+                    .named_sign_in_answered(&provider, account_id, attempt_id, renews, answer, cx);
             })
             .ok();
         })
@@ -359,11 +360,12 @@ impl DesktopSession {
         provider: &Arc<str>,
         account_id: &str,
         attempt_id: u64,
+        renews: bool,
         answer: Result<String, Refusal>,
         cx: &mut Context<Self>,
     ) {
         if let Ok(request_id) = &answer {
-            self.follow_named_sign_in(provider, account_id, request_id.clone(), cx);
+            self.follow_named_sign_in(provider, account_id, renews, request_id.clone(), cx);
         }
         let sign_in = self
             .sign_ins_mut()
@@ -419,10 +421,10 @@ impl DesktopSession {
         &self,
         provider: &Arc<str>,
         account_id: &str,
+        renews: bool,
         request_id: String,
         cx: &mut Context<Self>,
     ) {
-        let renews = self.renewal_of(account_id).is_some();
         let (id, request) = (account_id.to_owned(), request_id.clone());
         let ended = self.store.wait_for(move |snapshot| {
             (!renews && snapshot.accounts.contains_key(&id))
@@ -445,12 +447,11 @@ impl DesktopSession {
                 }
                 let duplicate = matches!(outcome, NamedLoginOutcome::AlreadyConnected { .. });
                 tracing::warn!(%provider, duplicate, "a sign-in ended without a new account");
-                if duplicate && renews {
-                    // The host turned the account off.
+                if renews && (duplicate || outcome == NamedLoginOutcome::Refused) {
+                    // The host turned the account off, which shows even when the renewal was dismissed.
                     this.update(cx, |session, cx| session.refresh_account_sources(cx))
                         .ok();
-                }
-                if !duplicate {
+                } else if !duplicate {
                     this.update(cx, |session, cx| {
                         if session.opened_as(&request_id).is_none() {
                             return;

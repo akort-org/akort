@@ -273,6 +273,66 @@ fn a_renewal_of_a_provider_that_becomes_unusable_starts_nothing_else(cx: &mut Te
 }
 
 #[gpui::test]
+fn sign_in_again_without_a_provider_takes_the_one_of_the_account(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    let session_id = h.session.entity_id();
+    h.controls.seed_account_homes("antigravity");
+    h.session
+        .update(&mut h.vcx, |s, cx| s.refresh_account_sources(cx));
+    h.drive();
+    let id = h.session.read_with(&h.vcx, |s, _| {
+        s.snapshot.account_sources.keys().next().cloned()
+    });
+    let id = id.expect("the seeded account");
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, &id, "", None, None, cx);
+    });
+    h.drive();
+    assert_eq!(local_login_state(session_id), LocalLoginUiState::Idle);
+    h.session.read_with(&h.vcx, |s, _| {
+        let [renewal] = s.renewals() else {
+            panic!("one renewal");
+        };
+        assert!(renewal.is_for("antigravity", &id));
+    });
+
+    let sent = h.sent("launch_local_account_login");
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, "gone", "", None, None, cx);
+    });
+    h.drive();
+    assert_eq!(h.sent("launch_local_account_login"), sent);
+    assert!(matches!(
+        local_login_state(session_id),
+        LocalLoginUiState::Failed { message, .. }
+            if message == "This machine has no account gone any more."
+    ));
+}
+
+#[gpui::test]
+fn sign_in_again_says_why_this_machine_cannot_use_the_provider(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, true);
+    let session_id = h.session.entity_id();
+    let general = "Accounts for this provider cannot be added from Akort.";
+    for (blocker, text) in [("Needs a tool. ", "Needs a tool. "), ("", general)] {
+        let mut providers = five_providers();
+        providers[2].hooks = Some(NO_HOOKS);
+        providers[2].login_blocker = blocker.to_owned();
+        list(&mut h, listing(providers));
+        h.session.update(&mut h.vcx, |s, cx| {
+            trigger_local_account_login(s, "antigravity-main", "antigravity", None, None, cx);
+        });
+        assert!(matches!(
+            local_login_state(session_id),
+            LocalLoginUiState::Failed { message, .. } if message == text
+        ));
+    }
+    assert_eq!(h.sent("launch_local_account_login"), 0);
+}
+
+#[gpui::test]
 fn a_renewal_with_someone_elses_login_names_that_account_and_the_way_out(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, false);

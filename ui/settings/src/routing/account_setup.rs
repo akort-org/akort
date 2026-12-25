@@ -6,8 +6,8 @@ use super::*;
 use crate::settings::page::first_time;
 use akort_ui_kit::components::Tone;
 use akort_ui_session::providers::{
-    ListingNotice, account_providers, descriptor, dropped_notice, held_providers, listing_notice,
-    takes_accounts,
+    ListingNotice, account_providers, descriptor, dropped_notice, held_providers, held_reason,
+    listing_notice, takes_accounts,
 };
 
 /// The provider an account action is for, fixed when the user chose it.
@@ -34,7 +34,11 @@ pub(super) fn account_provider<'a>(
     if let Some(notice) = listing_notice(&snapshot.provider_listing) {
         return Err(notice.text().to_owned());
     }
-    descriptor(snapshot, key)
+    let provider = descriptor(snapshot, key);
+    if let Some(reason) = provider.and_then(held_reason) {
+        return Err(reason.to_owned());
+    }
+    provider
         .filter(|provider| takes_accounts(provider))
         .ok_or_else(|| "Accounts for this provider cannot be added from Akort.".to_owned())
 }
@@ -141,15 +145,22 @@ pub(super) fn ensure_listing(session: &DesktopSession, cx: &mut Context<DesktopS
     });
 }
 
+/// The provider of the account or sign-in source `id`.
+pub(super) fn provider_of<'a>(snapshot: &'a StoreSnapshot, id: &str) -> Option<&'a str> {
+    let source = snapshot.account_sources.get(id);
+    let account = snapshot.accounts.get(id);
+    source
+        .map(|source| source.harness_key.as_str())
+        .or_else(|| account.map(|account| account.harness_key.as_str()))
+        .filter(|provider| !provider.is_empty())
+}
+
 /// Refuses a provider the host takes no accounts for, or a source that belongs to another one.
 pub(super) fn check_login(
     snapshot: &StoreSnapshot,
     source_id: &str,
     provider_key: &str,
 ) -> Result<(), String> {
-    if provider_key.is_empty() && !source_id.is_empty() {
-        return Ok(());
-    }
     let provider = &account_provider(snapshot, provider_key)?.provider_key;
     match snapshot.account_sources.get(source_id) {
         Some(source) if !providers::same_provider(&source.harness_key, provider) => Err(format!(

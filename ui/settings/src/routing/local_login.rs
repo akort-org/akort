@@ -77,17 +77,20 @@ pub fn trigger_local_account_login(
 ) {
     let session_id = cx.entity_id();
     let trimmed_source = source_id.trim().to_owned();
-    let normalized_provider = if provider_key.trim().is_empty() {
-        String::new()
-    } else {
-        normalize_account_harness(provider_key)
+    let normalized_provider = match provider_key.trim() {
+        "" => account_setup::provider_of(&session.snapshot, &trimmed_source),
+        given => Some(given),
+    };
+    let normalized_provider = normalized_provider.map(normalize_account_harness);
+    let Some(normalized_provider) = normalized_provider else {
+        let message = format!("This machine has no account {trimmed_source} any more.");
+        fail_local_login(trimmed_source, message, cx);
+        return;
     };
     let target_label = if !trimmed_source.is_empty() {
         trimmed_source.clone()
-    } else if !normalized_provider.is_empty() {
-        normalized_provider.clone()
     } else {
-        "local account".to_owned()
+        normalized_provider.clone()
     };
     if let Err(message) =
         account_setup::check_login(&session.snapshot, &trimmed_source, &normalized_provider)

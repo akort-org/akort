@@ -84,9 +84,4 @@ impl DesktopSession {
     pub fn renewals(&self) -> &[NamedSignIn] {
         &self.renewals
     }
-
-    pub(super) fn renewal_of(&self, source_id: &str) -> Option<&NamedSignIn> {
-        let mut renewals = self.renewals.iter();
-        renewals.find(|renewal| renewal.account.account_id == source_id)
-    }
 }

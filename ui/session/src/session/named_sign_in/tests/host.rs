@@ -242,6 +242,10 @@ impl Page {
         });
     }
 
+    pub(super) fn hold_answer(&self, held: oneshot::Receiver<()>) {
+        *self.host.held_answer.lock() = Some(held);
+    }
+
     /// Starts a sign-in whose answer waits for the sender.
     pub(super) fn start_held(
         &self,
@@ -250,15 +254,25 @@ impl Page {
         answer: Ended,
     ) -> oneshot::Sender<()> {
         let (release, held) = oneshot::channel();
-        *self.host.held_answer.lock() = Some(held);
+        self.hold_answer(held);
         self.start(cx, provider, answer);
         self.settle(cx);
         release
     }
 
+    /// The request id of the sign-in the host was asked for as the `index`th.
+    pub(super) fn request_id(&self, index: usize) -> String {
+        self.host.asked.lock()[index].clone()
+    }
+
     /// The host settles the sign-in it was asked for as the `index`th.
     pub(super) fn end(&self, cx: &mut TestAppContext, index: usize, settled: Ended) {
         let late = receipt(&self.host.asked.lock()[index], settled);
+        self.deliver(cx, late);
+    }
+
+    /// The host's next answer carries `late`.
+    pub(super) fn deliver(&self, cx: &mut TestAppContext, late: v1::Receipt) {
         *self.host.late.lock() = Some(late);
         self.rt
             .block_on(self.store.remove_account_source("codex-nobody"))
