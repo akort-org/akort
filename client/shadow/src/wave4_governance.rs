@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use akort_proto::ConversionError;
 use akort_proto::account_name::account_home_path;
 
+use super::providers::{self, ACCOUNTS_ROOT};
 use super::world::{World, bump, ts};
 use super::{Committed, Rejection, Shared, issue, revision_conflict};
 use crate::v1::event::Change;
@@ -16,13 +17,6 @@ pub(super) use account_homes::seed_account_homes;
 pub(super) use named_login::add_named_account;
 
 type R<T> = Result<T, ClientError>;
-
-/// The demo host's folder of account homes.
-const ACCOUNTS_ROOT: &str = if cfg!(windows) {
-    r"C:\Users\me\.akort\accounts"
-} else {
-    "/Users/me/.akort/accounts"
-};
 
 const DEFAULT_POLICY_REVISION: u64 = 1;
 const SCARCE_TIER_MODELS: &[&str] = &["gpt-6.3-astra"];
@@ -1190,6 +1184,7 @@ impl Shared {
         let token = window
             .and_then(|w| w.page.as_ref())
             .map_or("", |page| page.page_token.as_str());
+        let first_page = token.is_empty();
         let after = match token {
             "" => None,
             token => Some(
@@ -1247,7 +1242,8 @@ impl Shared {
             rows: out,
             at: None,
             accounts_root: Some(ACCOUNTS_ROOT.to_owned()),
-            ..Default::default()
+            providers: first_page.then(providers::descriptors).unwrap_or_default(),
+            local_logins: (first_page && request.scan_local_logins).then(providers::login_scan),
         })
     }
 
@@ -1279,7 +1275,7 @@ impl Shared {
             akort_proto::validate_account_source(source)?;
         }
         if let Some(raw) = request.import_source_path.as_deref() {
-            crate::command::validate_import_source_path(is_local, &source.harness_key, raw)?;
+            crate::command::validate_import_source_path(is_local, raw)?;
         }
         self.command(
             "add_account_source",
@@ -1290,6 +1286,9 @@ impl Shared {
                     .source
                     .as_ref()
                     .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+                if request.import_source_path.is_some() {
+                    providers::require_auth_import(&source.harness_key)?;
+                }
                 let id = match source_id(source) {
                     "" => uuid::Uuid::now_v7().to_string(),
                     id => id.to_owned(),
@@ -3212,7 +3211,7 @@ mod tests {
             );
         }
 
-        for unsupported in ["opencode", "antigravity", "local_v1"] {
+        for unsupported in ["opencode", "local_v1"] {
             let res = client
                 .add_account_source(add(
                     local(
@@ -3222,11 +3221,9 @@ mod tests {
                     ),
                     Some("/home/user/.cli"),
                 ))
-                .await;
-            assert!(
-                matches!(res, Err(ClientError::InvalidArgument(_))),
-                "expected InvalidArgument for unsupported provider {unsupported}, got {res:?}"
-            );
+                .await
+                .unwrap();
+            assert_eq!(code(&res), Some(v1::IssueCode::Unsupported), "{res:?}");
         }
 
         for bad_id in ["../escape", "a/b", "a\\b", "."] {

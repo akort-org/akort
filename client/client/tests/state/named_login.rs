@@ -15,7 +15,7 @@ use akort_daemon::routing::accounts::{
     self, LocalLoginCommand, LocalLoginConfig, LocalLoginOutcome,
 };
 use akort_daemon::{AkortDaemon, DaemonConfig};
-use akort_proto::account_name::{CLI_LOGIN_PROVIDERS, account_home_path, named_account};
+use akort_proto::account_name::{account_home_path, named_account};
 use tokio::sync::oneshot;
 
 struct Live {
@@ -35,11 +35,10 @@ impl Live {
             binary: "true".into(),
             args: Vec::new(),
         };
-        let commands = CLI_LOGIN_PROVIDERS.map(|provider| (provider.to_owned(), command.clone()));
         accounts::set_local_login_config(
             daemon.state_dir(),
             LocalLoginConfig {
-                commands: BTreeMap::from(commands),
+                commands: BTreeMap::from([("codex".to_owned(), command)]),
                 timeout: Duration::from_secs(10),
             },
         );
@@ -156,7 +155,7 @@ async fn observe(client: Arc<dyn AkortClient>, live: Option<&Live>) -> Observed 
         within(store.refresh_account_sources()).await.expect("list");
         seen.push(added(&store.snapshot(), "codex", name));
     }
-    for (provider, name) in [("codex", "client WORK"), ("antigravity", "Work")] {
+    for (provider, name) in [("codex", "client WORK"), ("local_v1", "Work")] {
         let receipt = within(store.launch_named_account_login(provider, name))
             .await
             .expect("answered");
