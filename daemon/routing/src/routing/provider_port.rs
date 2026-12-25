@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use akort_daemon_kernel::login_files::{
-    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, SideFile,
+    CandidateFolder, LocalLoginCommand, LoginConflict, LoginFiles, LoginLayout, LoginStyle,
+    SideFile,
 };
 use akort_daemon_kernel::provider_catalog::ProviderCatalog;
 use akort_proto::upstream_identity::UpstreamIdentity;
@@ -23,6 +24,8 @@ pub trait AccountProviders: Send + Sync + 'static {
         files: &LoginFiles,
         side: Option<&[u8]>,
     ) -> Result<Vec<UpstreamIdentity>, LoginConflict>;
+    /// `None`: no browser login hook.
+    fn login_style(&self, provider: &str) -> Option<LoginStyle>;
     /// `None`: no browser login hook. `Some(Err)`: it has one, but this machine cannot run it.
     fn login_command(
         &self,
@@ -85,6 +88,11 @@ impl AccountProviders for NoAccountProviders {
         Err(LoginConflict(MISSING))
     }
 
+    fn login_style(&self, provider: &str) -> Option<LoginStyle> {
+        missing("login_style", Some(provider));
+        None
+    }
+
     fn login_command(
         &self,
         provider: &str,
@@ -117,6 +125,7 @@ mod tests {
                 port.identify(provider, &files, None),
                 Err(LoginConflict(MISSING))
             );
+            assert_eq!(port.login_style(provider), None);
             assert_eq!(
                 port.login_command(provider, Path::new("/nonexistent")),
                 Some(Err(MISSING.to_owned()))

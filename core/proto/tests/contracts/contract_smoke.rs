@@ -2080,6 +2080,7 @@ fn account_sources_carry_provider_descriptors_and_local_logins() {
                 ("endpoint", 4, Type::Bool, NONE),
                 ("isolated_home", 5, Type::Bool, NONE),
                 ("endpoint_accepts_stored_key", 6, Type::Bool, NONE),
+                ("login_paste_code", 7, Type::Bool, NONE),
             ],
         ),
         (

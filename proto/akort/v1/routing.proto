@@ -638,6 +638,8 @@ message ProviderHooks {
   bool endpoint = 4;
   bool isolated_home = 5;
   bool endpoint_accepts_stored_key = 6;
+  // The browser login ends with a code the owner pastes back.
+  bool login_paste_code = 7;
 }
 
 message ProviderDescriptor {

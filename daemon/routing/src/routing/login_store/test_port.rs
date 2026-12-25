@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LocalLoginCommand, LoginConflict, LoginFile, LoginFiles, LoginLayout,
-    SideFile, SidePlace, UncopyableTrace,
+    LoginStyle, SideFile, SidePlace, UncopyableTrace,
 };
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, CatalogEntry, HomeContract, ProviderBadge, ProviderCapabilities,
@@ -157,6 +157,10 @@ impl AccountProviders for TestPort {
                 strength: IdentityStrength::Account,
             })
             .collect())
+    }
+
+    fn login_style(&self, _: &str) -> Option<LoginStyle> {
+        None
     }
 
     fn login_command(&self, _: &str, _: &Path) -> Option<Result<LocalLoginCommand, String>> {

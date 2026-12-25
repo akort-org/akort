@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use akort_daemon_containment::exec_path::is_executable_file;
-use akort_daemon_kernel::login_files::LocalLoginCommand;
+use akort_daemon_kernel::login_files::{LocalLoginCommand, LoginStyle};
 
 use crate::provider::{BrowserLogin, ProviderUnavailable};
 
@@ -80,6 +80,10 @@ fn check_runnable(path: &Path) -> Result<(), String> {
 }
 
 impl BrowserLogin for CliLogin {
+    fn style(&self) -> LoginStyle {
+        LoginStyle::OpensBrowser
+    }
+
     fn command(&self, _home: &Path) -> Result<LocalLoginCommand, ProviderUnavailable> {
         Ok(LocalLoginCommand {
             binary: self.resolve()?,
@@ -142,6 +146,7 @@ mod tests {
         let command = login.command(&dir.0).unwrap();
         assert_eq!(command.binary, first.join("tool"));
         assert_eq!(command.args, ["auth", "login"]);
+        assert_eq!(login.style(), LoginStyle::OpensBrowser);
     }
 
     #[test]
