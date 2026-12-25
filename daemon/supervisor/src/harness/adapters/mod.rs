@@ -7,7 +7,6 @@ pub use akort_provider_local_v1 as local_v1;
 pub use akort_provider_opencode as opencode;
 
 pub use acp::{AcpConfig, AntigravityAcp};
-pub(crate) use akort_providers::Observed;
 pub use akort_providers::shared_host;
 pub use claude::{ClaudeCli, ClaudeConfig};
 pub use codex::{CodexAppServer, CodexConfig};

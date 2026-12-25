@@ -12,9 +12,9 @@ use tokio::sync::{Notify, watch};
 
 use super::memory::{MemoryError, MemorySampler};
 use super::pool::{
-    AdapterRegistry, CancelOutcome, LaunchContract, LaunchSpec, PoolError, Prepared,
-    ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
-    SessionLaunch, TerminateOutcome, TurnAttempt, terminate_verified,
+    CancelOutcome, LaunchContract, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
+    RuntimeAdapter, RuntimeClass, RuntimeTable, SessionBinding, SessionKey, SessionLaunch,
+    TerminateOutcome, TurnAttempt, terminate_verified,
 };
 use super::session_store::{
     self as store, Busy, DispatchCheck, HandleState, LaunchMarker, ResumeFence, SessionHandle,
@@ -30,6 +30,8 @@ use crate::mission::RestartProgress;
 use crate::process::cgroup::{self, ScopeFs, Undelegated};
 use crate::process::{Liveness, ProcessHost};
 use crate::state::{ActiveAttempt, AttemptKind, AttemptPhase};
+
+mod owner_retirement;
 
 pub const CHECKPOINT_DIR: &str = "harness-checkpoints";
 /// Sampling cadence while non-multiplexed warm sessions exist.
@@ -478,6 +480,7 @@ pub struct Hibernator {
     clock: Arc<dyn Clock>,
     host: Arc<dyn ProcessHost>,
     adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
+    providers: Option<Arc<akort_providers::registry::ProviderRegistry>>,
     /// `None` refuses every launch: a default spec would run in an empty cwd.
     launch_specs: Option<Arc<dyn LaunchSpecSource>>,
     config: HibernatorConfig,
@@ -678,6 +681,7 @@ impl Hibernator {
             clock,
             host,
             adapters: BTreeMap::new(),
+            providers: None,
             launch_specs: None,
             config,
             pressure: AtomicBool::new(false),
@@ -1168,7 +1172,7 @@ impl Hibernator {
     }
 
     /// Registers every adapter of `registry` under its adapter key as the harness key.
-    pub fn with_registry(mut self, registry: &AdapterRegistry) -> Self {
+    pub fn with_registry(mut self, registry: &RuntimeTable) -> Self {
         for adapter_key in registry.adapter_keys() {
             if let Some(adapter) = registry.get(adapter_key) {
                 self.adapters.insert(adapter_key.to_owned(), adapter);
@@ -2524,21 +2528,9 @@ impl Hibernator {
                         terminated(adapter.terminate(&reattached.launch).await)
                     }
                     Err(ReattachRefused::Mismatch)
-                        if adapter.adapter_key() == "codex"
-                            && self.owner_may_act(&handle.key, claim).await =>
+                        if self.owner_may_act(&handle.key, claim).await =>
                     {
-                        match (handle.binding(), handle.external_session_id.as_deref()) {
-                            (Some(binding), Some(external_session_id)) => terminated(
-                                super::adapters::codex::retire_unverified_binding_for_owner(
-                                    self.host.as_ref(),
-                                    &handle.key,
-                                    &binding,
-                                    external_session_id,
-                                )
-                                .await,
-                            ),
-                            _ => RuntimeLiveness::Unknown,
-                        }
+                        terminated(self.retire_mismatched(adapter.adapter_key(), handle).await)
                     }
                     Err(ReattachRefused::Absent) => RuntimeLiveness::Gone,
                     _ => RuntimeLiveness::Unknown,

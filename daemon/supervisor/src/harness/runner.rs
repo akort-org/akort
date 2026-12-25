@@ -11,7 +11,7 @@ use super::hibernation::{
     Exit, HeldPass, HibernationError, Hibernator, RetireOutcome, RetirePlan, WakeOutcome,
 };
 use super::pool::{
-    AdapterRegistry, CancelOutcome, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
+    CancelOutcome, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass, RuntimeTable,
     SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
 };
 use super::restart::{Restarter, release_attempt_in_tx};
@@ -632,7 +632,7 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
 impl PoolRunner {
     pub fn new(
         daemon: Arc<AkortDaemon>,
-        registry: &AdapterRegistry,
+        registry: &RuntimeTable,
         launcher: Arc<Hibernator>,
         ledger: Arc<TurnLedger>,
     ) -> Self {
@@ -1987,7 +1987,7 @@ pub type OutboxWorker = (
 /// akortd's dispatch wiring: a `PoolRunner` over `registry` behind the hibernator's gate.
 pub fn spawn_outbox_worker(
     daemon: &Arc<AkortDaemon>,
-    registry: &AdapterRegistry,
+    registry: &RuntimeTable,
     gate: Arc<Hibernator>,
     ledger: Arc<TurnLedger>,
 ) -> Option<OutboxWorker> {
@@ -2314,7 +2314,7 @@ mod tests {
         .unwrap();
         pin_governed(&daemon, &key).await;
         let adapter = TurnAdapter::accepting();
-        let registry = AdapterRegistry::empty().with(adapter.clone());
+        let registry = RuntimeTable::empty().with(adapter.clone());
         let hibernator = Arc::new(
             Hibernator::new(
                 daemon.clone(),
