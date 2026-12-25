@@ -221,8 +221,18 @@ pub(crate) fn hooks(provider_key: &str) -> Option<v1::ProviderHooks> {
     Some(found.hooks)
 }
 
-pub(crate) fn require_auth_import(provider_key: &str) -> Result<(), Rejection> {
-    if hooks(provider_key).is_some_and(|hooks| hooks.auth_import) {
+/// The daemon's hook checks for a new source: a `Custom` one is an endpoint, and an import copies a login.
+pub(crate) fn admit_new_source(source: &v1::AccountSource, imports: bool) -> Result<(), Rejection> {
+    let hooks = hooks(&source.harness_key).unwrap_or(NO_HOOKS);
+    let is_custom = source.kind == Some(v1::AccountSourceKind::Custom as i32);
+    if (is_custom && !hooks.endpoint) || (imports && !hooks.auth_import) {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    Ok(())
+}
+
+pub(crate) fn admit_unnamed_login(provider_key: &str) -> Result<(), Rejection> {
+    if hooks(provider_key).is_some_and(|hooks| hooks.browser_login) {
         return Ok(());
     }
     Err(issue(v1::IssueCode::Unsupported))
@@ -230,8 +240,11 @@ pub(crate) fn require_auth_import(provider_key: &str) -> Result<(), Rejection> {
 
 /// The logins the demo host's computer holds; no file is read.
 pub(crate) fn login_scan() -> v1::LocalLoginScan {
-    let login = |provider: &'static str, folder: &[&str], ids: &[(&'static str, &str)]| {
+    let below_home = |folder: &[&str]| {
         let separator = if cfg!(windows) { "\\" } else { "/" };
+        [&[HOME], folder].concat().join(separator)
+    };
+    let login = |provider: &'static str, folder: &[&str], ids: &[(&'static str, &str)]| {
         let mut keys = LoginKeys::new(provider);
         for (name, value) in ids {
             keys.add(name, Some(value));
@@ -239,7 +252,7 @@ pub(crate) fn login_scan() -> v1::LocalLoginScan {
         let keys = keys.into_vec().into_iter();
         v1::DetectedLogin {
             provider_key: provider.to_owned(),
-            source_path: [&[HOME], folder].concat().join(separator),
+            source_path: below_home(folder),
             keys: keys
                 .map(|identity| v1::DetectedLoginKey {
                     key: identity.key,
@@ -265,7 +278,12 @@ pub(crate) fn login_scan() -> v1::LocalLoginScan {
                 &[("email", "me@example.com")],
             ),
         ],
-        issues: Vec::new(),
+        issues: vec![v1::LocalLoginIssue {
+            provider_key: "opencode".to_owned(),
+            source_path: below_home(&[".local", "share", "opencode"]),
+            reason: "this login was found, but it cannot be copied".to_owned(),
+            uncopyable: true,
+        }],
     }
 }
 
@@ -437,16 +455,6 @@ mod tests {
             assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
         }
         assert_eq!(page(&client, 0, "", false).await.rows.len(), 3);
-    }
-
-    #[test]
-    fn import_needs_the_providers_own_hook() {
-        for provider in ["claude", "codex", "antigravity"] {
-            assert!(require_auth_import(provider).is_ok(), "{provider}");
-        }
-        for provider in ["opencode", "local_v1", "unknown"] {
-            assert!(require_auth_import(provider).is_err(), "{provider}");
-        }
     }
 
     #[tokio::test]

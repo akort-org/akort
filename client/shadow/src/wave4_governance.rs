@@ -1287,9 +1287,7 @@ impl Shared {
                     .source
                     .as_ref()
                     .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-                if request.import_source_path.is_some() {
-                    providers::require_auth_import(&source.harness_key)?;
-                }
+                providers::admit_new_source(source, request.import_source_path.is_some())?;
                 let id = match source_id(source) {
                     "" => uuid::Uuid::now_v7().to_string(),
                     id => id.to_owned(),
@@ -2209,7 +2207,7 @@ mod tests {
                 ..Default::default()
             }),
             kind: Some(v1::AccountSourceKind::Custom as i32),
-            harness_key: "claude".into(),
+            harness_key: "local_v1".into(),
             priority,
             enabled,
             base_url: Some("https://proxy.example:8443".into()),
@@ -2274,7 +2272,7 @@ mod tests {
         let page1 = client
             .list_account_sources(v1::ListAccountSourcesRequest {
                 window: Some(v1::Window {
-                    filter: "harness_key=claude".into(),
+                    filter: "harness_key=local_v1".into(),
                     page: Some(v1::PageRequest {
                         page_size: 2,
                         ..Default::default()
@@ -2293,7 +2291,7 @@ mod tests {
         let page2 = client
             .list_account_sources(v1::ListAccountSourcesRequest {
                 window: Some(v1::Window {
-                    filter: "claude".into(),
+                    filter: "local_v1".into(),
                     page: Some(v1::PageRequest {
                         page_size: 2,
                         page_token: page.next_page_token.clone(),
@@ -2365,7 +2363,7 @@ mod tests {
 
         let reorder = |ids: Vec<&str>| v1::ReorderAccountSourcesRequest {
             meta: meta(&client),
-            harness_key: "claude".into(),
+            harness_key: "local_v1".into(),
             source_ids: ids.into_iter().map(str::to_owned).collect(),
         };
         let partial = client
@@ -3224,7 +3222,7 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            assert_eq!(code(&res), Some(v1::IssueCode::Unsupported), "{res:?}");
+            assert_eq!(code(&res), Some(v1::IssueCode::InvalidArgument), "{res:?}");
         }
 
         for bad_id in ["../escape", "a/b", "a\\b", "."] {
