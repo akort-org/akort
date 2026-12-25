@@ -1,5 +1,7 @@
 //! Shadow ↔ loopback gRPC seam parity: each scenario runs the same `AkortStore` code on both `BackendMode`s and compares observations.
 
+#[path = "seam_parity/account_owner.rs"]
+mod account_owner;
 mod common;
 #[cfg(unix)]
 #[path = "seam_parity/pasted_code.rs"]

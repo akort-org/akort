@@ -1172,6 +1172,7 @@ impl Shared {
         &self,
         request: v1::ListAccountSourcesRequest,
     ) -> R<v1::ListAccountSourcesResponse> {
+        self.require_owner_read()?;
         let w = self.world.lock();
         let window = request.window.as_ref();
         serves(&w, window.and_then(|w| w.target.as_ref()))?;
@@ -1256,6 +1257,7 @@ impl Shared {
         &self,
         request: v1::AddAccountSourceRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("AddAccountSourceRequest")?;
         let source = present(&request.source, "source")?;
         let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
         let needs_shadow_home = is_local && source.home_path.as_deref().is_none_or(str::is_empty);
@@ -1318,6 +1320,7 @@ impl Shared {
         &self,
         request: v1::UpdateAccountSourceRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("UpdateAccountSourceRequest")?;
         present(&request.source, "source").and_then(akort_proto::validate_account_source)?;
         self.command(
             "update_account_source",
@@ -1369,6 +1372,7 @@ impl Shared {
         &self,
         request: v1::RemoveAccountSourceRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("RemoveAccountSourceRequest")?;
         self.command(
             "remove_account_source",
             &request,
@@ -1392,6 +1396,7 @@ impl Shared {
         &self,
         request: v1::ReorderAccountSourcesRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("ReorderAccountSourcesRequest")?;
         self.command(
             "reorder_account_sources",
             &request,

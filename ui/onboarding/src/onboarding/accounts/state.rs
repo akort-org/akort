@@ -240,7 +240,7 @@ fn view_now(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> StepV
     };
     let mut view = StepView::new(rows, progress, sources);
     view.searching = searching;
-    if step.page == StepPage::AddAccount && view.can_add() {
+    if step.page == StepPage::AddAccount && (view.can_add() || step.form.provider.is_some()) {
         view.adding = step.form.chosen(&view.sign_ins, &session.snapshot);
     }
     view

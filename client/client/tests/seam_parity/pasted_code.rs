@@ -65,6 +65,8 @@ enum Step {
     StartUnnamed(&'static str, &'static str),
     /// Adds a local account with this id some other way.
     Add(&'static str),
+    /// The same with the login of another account.
+    AddLoginOf(&'static str, &'static str),
     /// Refused for its callback address.
     StartInvalid(&'static str),
     Ask(Who, usize, Option<&'static str>),
@@ -230,9 +232,10 @@ impl Run {
         self.submit(Who::Me, request).await
     }
 
-    async fn add(&self, id: &str) -> String {
+    async fn add(&self, id: &str, login: &str) -> String {
         let source = v1::AccountSource {
             harness_key: PROVIDER.into(),
+            upstream_identity: format!("up-{login}"),
             home_path: None,
             ..local_source(id, std::path::Path::new("/unused"))
         };
@@ -277,7 +280,8 @@ impl Run {
             Step::StartUnnamed(provider, source_id) => {
                 self.start_unnamed(provider, source_id).await
             }
-            Step::Add(id) => self.add(id).await,
+            Step::Add(id) => self.add(id, id).await,
+            Step::AddLoginOf(id, other) => self.add(id, other).await,
             Step::StartInvalid(name) => {
                 self.start(Who::Me, PROVIDER, name, Some("not a uri")).await
             }
@@ -358,7 +362,8 @@ async fn table(steps: &[(Step, &str)]) {
 }
 
 use self::Step::{
-    Accounts, Add, Ask, AskUnknown, Hold, LetGo, Receipt, Start, StartInvalid, StartUnnamed, Until,
+    Accounts, Add, AddLoginOf, Ask, AskUnknown, Hold, LetGo, Receipt, Start, StartInvalid,
+    StartUnnamed, Until,
 };
 use self::Who::{Me, OtherDesktop, Phone};
 
@@ -415,6 +420,10 @@ async fn only_the_owner_device_that_started_it_may_ask() {
         (Until(0, S::AwaitingCode), WAITS),
         (Ask(OtherDesktop, 0, None), NOT_YOURS),
         (Ask(OtherDesktop, 0, GOOD), NOT_YOURS),
+        (
+            Start(Phone, PROVIDER, "Work"),
+            "paired device is not authorized for owner-only command LaunchLocalAccountLoginRequest",
+        ),
         (Ask(Phone, 0, None), owner_only),
         (Ask(Phone, 0, GOOD), owner_only),
         (Ask(Phone, 0, Some("two\nlines")), owner_only),
@@ -427,8 +436,8 @@ async fn only_the_owner_device_that_started_it_may_ask() {
         ),
         (Ask(Me, 0, None), WAITS),
         (Start(Me, "codex", "Work"), "Accepted"),
-        (Ask(Me, 2, None), NOT_YOURS),
-        (Ask(Me, 2, GOOD), NOT_YOURS),
+        (Ask(Me, 3, None), NOT_YOURS),
+        (Ask(Me, 3, GOOD), NOT_YOURS),
     ])
     .await;
 }
@@ -556,6 +565,13 @@ async fn an_account_whose_name_is_signing_in_is_not_added() {
         (Until(0, S::Ended), "Ended"),
         (Add("antigravity-work"), "Completed"),
         (Add("antigravity-work"), "RevisionConflict"),
+        (Start(Me, PROVIDER, "Private"), "Accepted"),
+        (Until(1, S::AwaitingCode), WAITS),
+        (
+            // The account that has the login comes before the name that is signing in.
+            AddLoginOf("antigravity-private", "antigravity-work"),
+            RUNS_ALREADY,
+        ),
     ])
     .await;
 }

@@ -35,3 +35,20 @@ fn a_held_provider_is_a_card_that_nothing_picks(cx: &mut TestAppContext) {
         "not even when asked for"
     );
 }
+
+#[gpui::test]
+fn the_next_board_shows_the_provider_as_usable_again(cx: &mut TestAppContext) {
+    for next in ["settings-add-account", "w2-onboarding-connect-add"] {
+        let mut app = App::capture(cx, "settings-add-account-held");
+        app.session.update(&mut app.vcx, |s, cx| {
+            s.apply_initial_view(next).expect("a stem");
+            cx.notify();
+        });
+        app.settle();
+        app.session.read_with(&app.vcx, |s, _| {
+            let mut providers = s.snapshot.provider_listing.providers().iter();
+            let shown = providers.find(|provider| provider.provider_key == "antigravity");
+            assert_eq!(shown.expect("listed").login_blocker, "", "{next}");
+        });
+    }
+}

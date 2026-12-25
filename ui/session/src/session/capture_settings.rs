@@ -122,6 +122,14 @@ impl DesktopSession {
         self.read_from_host(stem, async |store| store.refresh_account_sources().await);
     }
 
+    /// The board before this one may have left the simulated machine without Antigravity.
+    pub(super) fn release_held_provider(&mut self, stem: &str) {
+        let released = self.shadow.as_ref();
+        if released.is_some_and(|shadow| shadow.release_provider()) {
+            self.read_from_host(stem, async |store| store.refresh_account_sources().await);
+        }
+    }
+
     /// Shows a sign-in that is open and not finished; the host is not asked for one.
     fn capture_open_sign_in(
         &mut self,

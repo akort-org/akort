@@ -22,6 +22,7 @@ impl DesktopSession {
         let mut management = None;
         self.release_inline_agent();
         self.leave_settings();
+        self.release_held_provider(view_stem);
         self.drawer_open = false;
         self.set_new_thread_popover_open(false);
         self.new_thread_submitting = false;

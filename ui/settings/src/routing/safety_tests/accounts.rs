@@ -242,6 +242,37 @@ fn a_draft_whose_provider_vanished_is_kept_but_not_sent(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn a_renewal_of_a_provider_that_becomes_unusable_starts_nothing_else(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, false);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.apply_initial_view("settings-renew-paste-code")
+            .expect("a known stem");
+        cx.notify();
+    });
+    let id = h
+        .session
+        .read_with(&h.vcx, |s, _| s.renewals()[0].account.account_id.clone());
+    let sent = h.sent("launch_local_account_login");
+    assert!(h.controls.hold_provider("antigravity"));
+    h.session
+        .update(&mut h.vcx, |s, cx| s.refresh_account_sources(cx));
+    h.drive();
+    h.session.update(&mut h.vcx, |s, cx| {
+        trigger_local_account_login(s, &id, "antigravity", None, None, cx);
+    });
+    h.drive();
+    assert_eq!(h.sent("launch_local_account_login"), sent);
+    h.session.read_with(&h.vcx, |s, _| {
+        let [renewal] = s.renewals() else {
+            panic!("one renewal");
+        };
+        assert!(renewal.is_for("antigravity", &id));
+        assert!(s.named_sign_ins().is_empty());
+    });
+}
+
+#[gpui::test]
 fn a_renewal_with_someone_elses_login_names_that_account_and_the_way_out(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, false);
@@ -531,6 +562,8 @@ fn add_account_shows_a_provider_this_machine_cannot_use_without_offering_it(
     assert!(!h.shows("add-account-provider-opencode"));
     let binding = |h: &Harness| add_source::with_form(h.session.entity_id(), |f| f.binding());
     assert_eq!(binding(&h), None, "it is not chosen any more");
+    let typed = |h: &Harness| add_source::with_form(h.session.entity_id(), |f| f.name.clone());
+    assert_eq!(typed(&h), "Work", "what was typed stays");
     h.click("add-account-provider-antigravity");
     h.click("add-account-sign-in");
     h.drive();

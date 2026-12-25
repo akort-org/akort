@@ -2,7 +2,7 @@
 
 use super::*;
 use akort_ui_session::provider_mark::ProviderMark;
-use gpui::Role;
+use gpui::{Role, Toggled};
 
 const MARK_SIZE: f32 = 32.0;
 
@@ -18,6 +18,7 @@ fn card_frame(id: String) -> gpui::Stateful<Div> {
         .py(px(9.0))
         .rounded(px(theme::radius::INPUT))
         .border_1()
+        .role(Role::RadioButton)
 }
 
 /// The card that picks the provider called `title`; its width and what a click does are the caller's.
@@ -29,7 +30,14 @@ pub fn provider_card(
     active: bool,
     bump: f32,
 ) -> gpui::Stateful<Div> {
+    let title = title.into();
     let card = card_frame(id)
+        .aria_label(title.clone())
+        .aria_description(count_text(accounts))
+        .aria_toggled(match active {
+            true => Toggled::True,
+            false => Toggled::False,
+        })
         .child(
             row()
                 .gap(px(6.0))
@@ -75,7 +83,6 @@ pub fn held_provider_card(
     let selector = format!("{id}:{reason}");
     let mark = ProviderMark::of(provider.badge.as_ref());
     card_frame(id)
-        .role(Role::Button)
         .aria_label(label.clone())
         .aria_description(reason.clone())
         .a11y_synthetic_children(|card| card.parent_node().set_disabled())

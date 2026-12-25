@@ -268,3 +268,61 @@ fn a_refused_name_can_be_changed_and_a_refused_machine_names_another_way(cx: &mu
     assert!(setup.has(format!("accounts-detail-{row}:{other_way}")));
     assert!(setup.has("accounts-continue:Use 2 accounts"));
 }
+
+/// The host cannot use Antigravity any more.
+fn hold_antigravity(providers: &mut [akort_client::v1::ProviderDescriptor]) {
+    let mut held = providers.iter_mut();
+    let held = held.find(|provider| provider.provider_key == "antigravity");
+    let held = held.expect("listed");
+    held.hooks = None;
+    held.login_blocker = "Needs a tool.".to_owned();
+}
+
+#[gpui::test]
+fn a_picked_provider_that_becomes_unusable_is_never_swapped_for_another(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, two_logins());
+    setup.click("accounts-add");
+    setup.click("accounts-add-provider-antigravity");
+    write(&mut setup, "Side");
+    *setup.host.edit_providers.lock() = Some(|providers| hold_antigravity(providers));
+    setup
+        .session
+        .update(&mut setup.vcx, |s, cx| s.refresh_account_sources(cx));
+    setup.settle();
+    assert!(setup.has("accounts-add-provider-antigravity:Needs a tool."));
+    assert!(setup.has("accounts-add-name"), "the form stays open");
+    keys(&mut setup, "enter");
+    setup.click("accounts-add-sign-in");
+    setup.settle();
+    assert!(setup.host.sign_ins.lock().is_empty(), "nothing starts");
+
+    setup.click("accounts-add-provider-codex");
+    keys(&mut setup, "enter");
+    setup.settle();
+    let started = setup.host.sign_ins.lock().clone();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].provider_key, "codex");
+    assert_eq!(started[0].account_name.as_deref(), Some("Side"));
+}
+
+#[gpui::test]
+fn a_new_try_with_another_provider_keeps_the_refused_one(cx: &mut TestAppContext) {
+    let mut setup = Setup::open(cx, two_logins());
+    let refused = Answer::Refuse(IssueCode::InvalidArgument);
+    setup.host.sign_in_answers.lock().push_back(refused);
+    setup.click("accounts-add");
+    setup.click("accounts-add-provider-codex");
+    write(&mut setup, "Odd");
+    keys(&mut setup, "enter");
+    setup.settle();
+    setup.click("accounts-change-name-sign-in-codex-odd");
+    setup.click("accounts-add-provider-claude");
+    keys(&mut setup, "enter");
+    setup.settle();
+    let last = setup.host.sign_ins.lock().last().cloned();
+    assert_eq!(last.expect("started").provider_key, "claude");
+    assert!(
+        setup.has("accounts-row-sign-in-codex-odd"),
+        "it is not Claude's"
+    );
+}

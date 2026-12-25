@@ -243,6 +243,26 @@ impl App {
         }
     }
 
+    /// What a screen reader is told about the element called `label`.
+    fn aria(&mut self, label: &str) -> serde_json::Value {
+        fn find(node: &serde_json::Value, label: &str) -> Option<serde_json::Value> {
+            let aria = node.get("aria").filter(|aria| aria["label"] == label);
+            aria.cloned().or_else(|| match node {
+                serde_json::Value::Object(fields) => fields.values().find_map(|n| find(n, label)),
+                serde_json::Value::Array(items) => items.iter().find_map(|n| find(n, label)),
+                _ => None,
+            })
+        }
+        self.vcx.simulate_accessibility_activation();
+        self.settle();
+        let tree = self.vcx.update(|window, _| {
+            window.refresh();
+            window.debug_a11y_tree_json()
+        });
+        let tree = serde_json::from_str(&tree.expect("a tree")).expect("json");
+        find(&tree, label).unwrap_or_else(|| panic!("no {label} in {tree:#}"))
+    }
+
     /// The card of a provider this machine cannot use: all of the reason is in it at every size, and nothing picks it.
     pub fn assert_held(&mut self, card: &str, around: &str) {
         let blocker = self.session.read_with(&self.vcx, |s, _| {
@@ -271,16 +291,16 @@ impl App {
             assert!(room >= blocker.len() as f32, "{width}: {text:?}");
         }
         self.resize(1512.0, 1600.0);
-        self.vcx.simulate_accessibility_activation();
-        self.settle();
-        let tree = self.vcx.update(|window, _| {
-            window.refresh();
-            window.debug_a11y_tree_json()
-        });
-        let tree = tree.expect("a tree");
-        assert!(tree.contains(r#""label": "Antigravity""#), "{tree}");
-        assert!(tree.contains("Install bubblewrap"), "{tree}");
-        assert!(!tree.contains("on_action"), "nothing can be done: {tree}");
+        let held = self.aria("Antigravity");
+        assert_eq!(held["role"], "RadioButton");
+        assert_eq!(held["description"], blocker);
+        let nothing = held.get("on_action").is_none() && held.get("toggled").is_none();
+        assert!(nothing, "it cannot be picked: {held}");
+        for (label, chosen) in [("Codex", "True"), ("Claude", "False")] {
+            let card = self.aria(label);
+            assert_eq!(card["role"], "RadioButton");
+            assert_eq!(card["toggled"], chosen, "{label}");
+        }
         self.click(card);
         for key in [
             "tab",

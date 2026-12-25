@@ -264,6 +264,11 @@ impl ShadowControls {
         }
         known
     }
+
+    /// Ends [`Self::hold_provider`]; `false` when no provider was held.
+    pub fn release_provider(&self) -> bool {
+        self.shared.world.lock().held_provider.take().is_some()
+    }
 }
 
 /// `None` for a provider the demo host does not have.

@@ -3197,6 +3197,7 @@ impl Shared {
         &self,
         req: v1::LaunchLocalAccountLoginRequest,
     ) -> R<v1::Receipt> {
+        self.require_owner("LaunchLocalAccountLoginRequest")?;
         if let Some(name) = req.account_name.as_deref() {
             if !req.source_id.is_empty() {
                 return Err(ClientError::InvalidArgument(
