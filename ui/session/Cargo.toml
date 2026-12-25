@@ -24,6 +24,7 @@ parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 akort-client = { workspace = true, features = ["test-support"] }

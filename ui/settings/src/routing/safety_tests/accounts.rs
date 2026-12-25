@@ -298,16 +298,20 @@ fn sign_in_again_without_a_provider_takes_the_one_of_the_account(cx: &mut TestAp
     });
 
     let sent = h.sent("launch_local_account_login");
-    h.session.update(&mut h.vcx, |s, cx| {
-        trigger_local_account_login(s, "gone", "", None, None, cx);
-    });
-    h.drive();
-    assert_eq!(h.sent("launch_local_account_login"), sent);
-    assert!(matches!(
-        local_login_state(session_id),
-        LocalLoginUiState::Failed { message, .. }
-            if message == "This machine has no account gone any more."
-    ));
+    for (source, text) in [
+        ("gone", "This machine has no account gone any more."),
+        (" ", "No account was chosen."),
+    ] {
+        h.session.update(&mut h.vcx, |s, cx| {
+            trigger_local_account_login(s, source, "", None, None, cx);
+        });
+        h.drive();
+        assert_eq!(h.sent("launch_local_account_login"), sent);
+        assert!(matches!(
+            local_login_state(session_id),
+            LocalLoginUiState::Failed { message, .. } if message == text
+        ));
+    }
 }
 
 #[gpui::test]

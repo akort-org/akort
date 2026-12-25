@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use tokio_stream::wrappers::ReceiverStream;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ClientError;
 use crate::v1;
@@ -52,7 +53,6 @@ impl std::fmt::Debug for PairingInput {
 
 impl Drop for PairingInput {
     fn drop(&mut self) {
-        use zeroize::Zeroize;
         match self {
             Self::Qr(qr) => qr.secret.zeroize(),
             Self::TypedCode { code, .. } => code.zeroize(),
@@ -626,14 +626,17 @@ pub fn list_transcript_bounded_request(
 pub fn continue_account_login_request(
     target: v1::Target,
     client_request_id: impl Into<String>,
-    code: Option<String>,
+    mut code: Option<Zeroizing<String>>,
 ) -> Result<v1::ContinueAccountLoginRequest, ClientError> {
-    let request = v1::ContinueAccountLoginRequest {
+    let mut request = v1::ContinueAccountLoginRequest {
         target: Some(target),
         client_request_id: client_request_id.into(),
-        code,
+        code: code.as_mut().map(|code| std::mem::take(&mut **code)),
     };
-    akort_proto::validate_continue_account_login(&request)?;
+    if let Err(refused) = akort_proto::validate_continue_account_login(&request) {
+        request.code.zeroize();
+        return Err(refused.into());
+    }
     Ok(request)
 }
 
@@ -1066,7 +1069,8 @@ mod tests {
     #[test]
     fn a_pasted_code_is_checked_and_is_never_a_ledger_command() {
         let request = |id: &str, code: Option<&str>| {
-            continue_account_login_request(v1::Target::default(), id, code.map(str::to_owned))
+            let code = code.map(|code| Zeroizing::new(code.to_owned()));
+            continue_account_login_request(v1::Target::default(), id, code)
         };
         let id = akort_proto::new_request_id();
         assert!(request(&id, None).is_ok());

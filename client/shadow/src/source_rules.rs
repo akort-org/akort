@@ -25,6 +25,17 @@ pub(crate) fn admit_address(
     }
 }
 
+/// The daemon's `ensure_not_mirror_identity`: `legacy:<id>` belongs to the row a `--route-endpoint` flag makes.
+pub(crate) fn admit_identity(source: &v1::AccountSource) -> Result<(), Rejection> {
+    let mirrors = source.r#ref.as_ref().is_some_and(|named| {
+        !named.id.is_empty() && source.upstream_identity == format!("legacy:{}", named.id)
+    });
+    match source.harness_key == "local_v1" && mirrors {
+        true => Err(issue(v1::IssueCode::InvalidArgument)),
+        false => Ok(()),
+    }
+}
+
 /// An update keeps the source's kind and a CLIProxy base, and only moves a local endpoint to a usable address.
 pub(crate) fn admit_update(
     wanted: &v1::AccountSource,
@@ -39,6 +50,7 @@ pub(crate) fn admit_update(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use akort_daemon::{Actor, AkortDaemon, DaemonConfig};
@@ -53,6 +65,14 @@ mod tests {
     struct Hosts {
         shadow: ShadowBackend,
         daemon: Arc<AkortDaemon>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Hosts {
+        fn drop(&mut self) {
+            self.daemon.shutdown();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 
     fn endpoint(id: &str, address: &str) -> v1::AccountSource {
@@ -75,6 +95,18 @@ mod tests {
     }
 
     impl Hosts {
+        fn open() -> Self {
+            let dir = std::env::temp_dir().join(format!("akort-sources-{}", uuid::Uuid::now_v7()));
+            let config = DaemonConfig::new(&dir)
+                .with_environment(ENV_LOCAL, ENV_LOCAL)
+                .with_account_providers(akort_daemon::harness::providers::account_port());
+            Self {
+                shadow: ShadowBackend::atlas().0,
+                daemon: AkortDaemon::open(config).expect("open daemon"),
+                dir,
+            }
+        }
+
         fn meta(&self) -> Option<v1::CommandMeta> {
             Some(v1::CommandMeta {
                 client_request_id: akort_proto::new_request_id(),
@@ -117,17 +149,12 @@ mod tests {
         code(&real)
     }
 
+    const REFUSED: Option<i32> = Some(v1::IssueCode::InvalidArgument as i32);
+
     #[tokio::test]
     async fn the_demo_host_refuses_the_addresses_the_daemon_refuses() {
-        let dir = std::env::temp_dir().join(format!("akort-address-{}", uuid::Uuid::now_v7()));
-        let config = DaemonConfig::new(&dir)
-            .with_environment(ENV_LOCAL, ENV_LOCAL)
-            .with_account_providers(akort_daemon::harness::providers::account_port());
-        let hosts = Hosts {
-            shadow: ShadowBackend::atlas().0,
-            daemon: AkortDaemon::open(config).expect("open daemon"),
-        };
-        let refused = Some(v1::IssueCode::InvalidArgument as i32);
+        let hosts = Hosts::open();
+        let refused = REFUSED;
         let addresses = [
             ("localhost", "http://localhost:11434", refused),
             ("lan", "http://192.168.1.20:8000", refused),
@@ -151,7 +178,21 @@ mod tests {
             ..endpoint("tls", USABLE)
         };
         assert_eq!(hosts.update(renamed).await, None);
-        hosts.daemon.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_demo_host_refuses_the_identity_of_a_flags_own_row() {
+        let hosts = Hosts::open();
+        for (id, identity, expected) in [
+            ("gpu", "legacy:gpu", REFUSED),
+            ("other", "legacy:gpu", None),
+            ("", "legacy:", None),
+        ] {
+            let source = v1::AccountSource {
+                upstream_identity: identity.into(),
+                ..endpoint(id, USABLE)
+            };
+            assert_eq!(hosts.add(source).await, expected, "{id:?} {identity}");
+        }
     }
 }

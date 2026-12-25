@@ -13,6 +13,7 @@ use akort_ui_kit::text_input::{
     TextInput, TextInputConfig, TextInputEvent, input_for, prune_text_inputs,
 };
 use akort_ui_kit::theme;
+use zeroize::Zeroizing;
 
 use crate::session::{
     DesktopSession, ManagementView, NamedSignInPhase, SessionEvent, SettingsPage,
@@ -192,7 +193,7 @@ fn finish(
     if is_blank(&input, cx) {
         return;
     }
-    let code = input.read(cx).text().to_owned();
+    let code = Zeroizing::new(input.read(cx).text().to_owned());
     match session.finish_named_sign_in(provider, account_id, code, cx) {
         Ok(()) => drop_forms(|form| is_for(form, own, provider, account_id), cx),
         Err(refusal) => set_refusal(own, provider, account_id, Some(refusal), cx),
