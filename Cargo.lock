@@ -884,11 +884,13 @@ version = "0.1.0"
 dependencies = [
  "akort-daemon-containment",
  "akort-daemon-kernel",
+ "akort-daemon-routing",
  "akort-proto",
  "akort-providers",
  "chrono",
  "hex",
  "parking_lot",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

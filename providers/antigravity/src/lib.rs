@@ -1,8 +1,14 @@
 //! Agent Client Protocol runtimes on detached FIFO-backed hosts that outlive akortd (see `AcpLauncher`).
 
+mod account_home;
+mod binary;
+mod fifo;
+#[cfg(all(test, unix))]
+mod test_support;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +43,10 @@ use akort_providers::shared_host::{
 };
 use akort_providers::shim::McpBridge;
 
+use account_home::ManagedHosts;
+pub use account_home::ManagedLaunch;
+pub use binary::BinaryLookup;
+
 const PROTOCOL_VERSION: u64 = 1;
 const URI_SCHEME: &str = "acp-fifo://";
 const HOSTS_DIR: &str = "acp-hosts";
@@ -46,94 +56,6 @@ const STDIN_FIFO: &str = "stdin";
 const STDOUT_FIFO: &str = "stdout";
 const STDERR_FILE: &str = "stderr.log";
 const META_BIND_TOKEN: &str = "akort/sessionBindToken";
-
-/// The named-pipe transport a detached host is reached by; only unix hosts have one.
-mod fifo {
-    use std::io;
-    use std::path::Path;
-
-    use akort_providers::pool::PoolError;
-
-    #[cfg(unix)]
-    pub type Sender = tokio::net::unix::pipe::Sender;
-    #[cfg(unix)]
-    pub type Receiver = tokio::net::unix::pipe::Receiver;
-    #[cfg(not(unix))]
-    pub type Sender = tokio::io::Sink;
-    #[cfg(not(unix))]
-    pub type Receiver = tokio::io::Empty;
-
-    #[cfg(unix)]
-    pub fn supported() -> Result<(), PoolError> {
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    pub fn supported() -> Result<(), PoolError> {
-        Err(PoolError::Unsupported(
-            "acp: shared FIFO transport requires a unix host",
-        ))
-    }
-
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    pub fn create(path: &Path) -> io::Result<()> {
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            path,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .map_err(io::Error::from)
-    }
-
-    #[cfg(target_vendor = "apple")]
-    pub fn create(path: &Path) -> io::Result<()> {
-        let status = std::process::Command::new("/usr/bin/mkfifo")
-            .arg("-m")
-            .arg("0600")
-            .arg("--")
-            .arg(path)
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "mkfifo failed with status {status}"
-            )))
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn open_sender(path: &Path) -> io::Result<Sender> {
-        tokio::net::unix::pipe::OpenOptions::new().open_sender(path)
-    }
-
-    #[cfg(unix)]
-    pub fn open_receiver(path: &Path) -> io::Result<Receiver> {
-        tokio::net::unix::pipe::OpenOptions::new().open_receiver(path)
-    }
-
-    #[cfg(not(unix))]
-    fn unsupported() -> io::Error {
-        io::Error::new(io::ErrorKind::Unsupported, "FIFOs require a unix host")
-    }
-
-    #[cfg(not(unix))]
-    pub fn create(_path: &Path) -> io::Result<()> {
-        Err(unsupported())
-    }
-
-    #[cfg(not(unix))]
-    pub fn open_sender(_path: &Path) -> io::Result<Sender> {
-        Err(unsupported())
-    }
-
-    #[cfg(not(unix))]
-    pub fn open_receiver(_path: &Path) -> io::Result<Receiver> {
-        Err(unsupported())
-    }
-}
 
 /// Launch settings for one ACP agent binary; `adapter_key` names the registration (`antigravity`, later `acp`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,7 +521,7 @@ fn uri_of(dir: &Path) -> String {
 fn dir_of(uri: &str) -> Option<PathBuf> {
     uri.strip_prefix(URI_SCHEME)
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+        .filter(|path| path.is_absolute() && !path.components().any(|c| c == Component::ParentDir))
 }
 
 /// `<kind>:<nonce>:<token>`, so a response read by a later daemon still names the binding it served.
@@ -627,6 +549,8 @@ pub struct AcpLauncher {
     observer: Option<Arc<dyn TurnObserver>>,
     /// The launch spec of a per-session slot's next start; shared hosts never inherit one agent's spec.
     specs: Mutex<BTreeMap<String, LaunchSpec>>,
+    /// `None` launches `config.binary` as it is, on whatever home the agent picks.
+    managed: Option<ManagedHosts>,
 }
 
 impl AcpLauncher {
@@ -637,7 +561,11 @@ impl AcpLauncher {
                 self.config.adapter_key
             ))
         })?;
-        Ok(state_dir.join(HOSTS_DIR).join(self.config.adapter_key))
+        let hosts = state_dir.join(HOSTS_DIR);
+        Ok(match &self.managed {
+            Some(_) => account_home::isolated_root(&hosts, self.config.adapter_key),
+            None => hosts.join(self.config.adapter_key),
+        })
     }
 
     /// Opens both pipes and starts the reader; the agent's own read-write ends keep them open.
@@ -668,6 +596,10 @@ impl AcpLauncher {
         let io = |what: &str, error: std::io::Error| {
             PoolError::Launch(format!("acp: {what} in {}: {error}", dir.display()))
         };
+        let (binary, home_args) = match &self.managed {
+            Some(managed) => managed.command(slot)?,
+            None => (self.config.binary.clone(), Vec::new()),
+        };
         std::fs::create_dir_all(dir).map_err(|error| io("create host dir", error))?;
         for name in [STDIN_FIFO, STDOUT_FIFO] {
             fifo::create(&dir.join(name)).map_err(|error| io("mkfifo", error))?;
@@ -688,9 +620,10 @@ impl AcpLauncher {
             .map(|spec| spec.cwd.as_path())
             .filter(|cwd| cwd.is_absolute())
             .unwrap_or(dir);
-        let mut command = tokio::process::Command::new(&self.config.binary);
+        let mut command = tokio::process::Command::new(&binary);
         command
             .args(&self.config.args)
+            .args(home_args)
             .envs(&self.config.env)
             .envs(spec.iter().flat_map(|spec| &spec.env))
             .env_remove(ENV_AGENT_TOKEN)
@@ -702,7 +635,7 @@ impl AcpLauncher {
         #[cfg(unix)]
         command.process_group(0);
         command.spawn().map_err(|error| {
-            let message = format!("acp: spawn {}: {error}", self.config.binary.display());
+            let message = format!("acp: spawn {}: {error}", binary.display());
             match error.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
                     PoolError::LaunchRefused(message)
@@ -1362,12 +1295,18 @@ pub type AntigravityAcp = AcpRuntime;
 
 impl AcpRuntime {
     pub fn new(host: Arc<dyn ProcessHost>, config: AcpConfig) -> Self {
-        Self::build(host, config, None)
+        Self::build(host, config, None, None)
+    }
+
+    /// Launches every host on its account's verified home; `config.binary` is not used.
+    pub fn managed(host: Arc<dyn ProcessHost>, config: AcpConfig, launch: ManagedLaunch) -> Self {
+        Self::build(host, config, Some(launch), None)
     }
 
     fn build(
         process_host: Arc<dyn ProcessHost>,
         config: AcpConfig,
+        managed: Option<ManagedLaunch>,
         observer: Option<Arc<dyn TurnObserver>>,
     ) -> Self {
         Self {
@@ -1376,6 +1315,7 @@ impl AcpRuntime {
                 process_host,
                 observer,
                 specs: Mutex::new(BTreeMap::new()),
+                managed: managed.map(ManagedHosts::new),
             }),
             hosts: Mutex::new(HashMap::new()),
             multiplex: Mutex::new(None),
@@ -1387,6 +1327,7 @@ impl AcpRuntime {
         Self::build(
             launcher.process_host.clone(),
             launcher.config.clone(),
+            launcher.managed.as_ref().map(ManagedHosts::launch).cloned(),
             Some(observer),
         )
     }
@@ -1564,6 +1505,9 @@ impl RuntimeAdapter for AcpRuntime {
     ) -> Io<'a, Result<Prepared, PoolError>> {
         Box::pin(async move {
             let slot = self.slot_for(key);
+            if let Some(managed) = &self.supervisor.launcher().managed {
+                managed.admit(&slot, self.config(), key, spec)?;
+            }
             if slot != shared_slot(&key.account_key) {
                 self.supervisor
                     .launcher()
