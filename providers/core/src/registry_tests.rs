@@ -312,6 +312,71 @@ fn a_home_variable_must_be_a_shell_name() {
     }
 }
 
+#[test]
+fn a_home_argument_must_be_a_long_flag() {
+    let with_home = |flag| Fake {
+        home: HomeContract::Argument(flag),
+        ..fake("quill", "quill")
+    };
+    for flag in ["--home", "--quill-dir", "--d2"] {
+        assert_eq!(refusal(with_home(flag)), None, "{flag:?}");
+    }
+    for flag in ["", "--", "---", "-h", "home", "--a b", "--a=b", "--a;id"] {
+        let invalid = ProviderBuildError::InvalidMeta {
+            provider: "quill",
+            field: "home",
+        };
+        assert_eq!(refusal(with_home(flag)), Some(invalid), "{flag:?}");
+    }
+}
+
+fn long(len: usize) -> &'static str {
+    "a".repeat(len).leak()
+}
+
+#[test]
+fn malformed_keys_are_refused() {
+    for key in ["a", "local-v1", "local_v1", long(64)] {
+        assert_eq!(refusal(fake(key, key)), None, "{key:?}");
+    }
+    for key in ["", "Quill", "a b", "a/b", "a.b", "é", long(65)] {
+        let invalid = |provider, field| Some(ProviderBuildError::InvalidMeta { provider, field });
+        assert_eq!(refusal(fake(key, "a")), invalid(key, "harness_key"));
+        assert_eq!(refusal(fake("a", key)), invalid("a", "account_key"));
+    }
+}
+
+#[test]
+fn malformed_display_facts_are_refused() {
+    let refused = |change: &dyn Fn(&mut ProviderMeta)| {
+        let mut provider = fake("quill", "quill");
+        change(&mut provider.meta);
+        match refusal(provider)? {
+            ProviderBuildError::InvalidMeta { field, .. } => Some(field),
+            other => panic!("{other}"),
+        }
+    };
+    for label in ["Q", long(256)] {
+        assert_eq!(refused(&|meta| meta.label = label), None);
+        assert_eq!(refused(&|meta| meta.account_label = label), None);
+    }
+    for label in ["", " ", long(257)] {
+        assert_eq!(refused(&|meta| meta.label = label), Some("label"));
+        let field = refused(&|meta| meta.account_label = label);
+        assert_eq!(field, Some("account_label"));
+    }
+    assert_eq!(refused(&|meta| meta.badge.letters = "Éö"), None);
+    for letters in ["", "Q", "Qui"] {
+        let field = refused(&|meta| meta.badge.letters = letters);
+        assert_eq!(field, Some("badge"), "{letters:?}");
+    }
+    assert_eq!(refused(&|meta| meta.turn_notes = &[("cost", "")]), None);
+    for notes in [&[("Cost", "")][..], &[("cost", ""), ("memory", "")]] {
+        let field = refused(&|meta| meta.turn_notes = notes);
+        assert_eq!(field, Some("turn_notes"));
+    }
+}
+
 fn binary_provider(_: &ProviderSettings) -> Result<Arc<dyn Provider>, ProviderBuildError> {
     Ok(Arc::new(fake("quill-1", "quill_1")))
 }

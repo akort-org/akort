@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use akort_daemon_kernel::provider_catalog::{
-    AdapterFamily, CatalogEntry, CatalogError, HomeContract, ProviderCapabilities, ProviderCatalog,
+    AdapterFamily, CAPABILITY_KEYS, CatalogEntry, CatalogError, HomeContract, ProviderCapabilities,
+    ProviderCatalog,
 };
 
 use crate::pool::RuntimeAdapter;
@@ -122,8 +123,27 @@ fn catalog_entry(provider: &dyn Provider) -> Result<CatalogEntry, ProviderBuildE
         AdapterFamily::NativeCli | AdapterFamily::LocalOpenAiCompatible => {}
         AdapterFamily::CustomAcp | AdapterFamily::Generic => return invalid("family"),
     }
-    if matches!(home, HomeContract::Env(name) if !is_shell_name(name)) {
-        return invalid("home");
+    let home_is_valid = match home {
+        HomeContract::None => true,
+        HomeContract::Env(name) => is_shell_name(name),
+        HomeContract::Argument(flag) => is_long_flag(flag),
+    };
+    let notes_are_known = meta
+        .turn_notes
+        .iter()
+        .all(|(key, _)| CAPABILITY_KEYS.contains(key));
+    for (field, valid) in [
+        ("home", home_is_valid),
+        ("harness_key", is_provider_key(meta.harness_key)),
+        ("account_key", is_provider_key(meta.account_key)),
+        ("label", is_label(meta.label)),
+        ("account_label", is_label(meta.account_label)),
+        ("badge", meta.badge.letters.chars().count() == 2),
+        ("turn_notes", notes_are_known),
+    ] {
+        if !valid {
+            return invalid(field);
+        }
     }
     if capabilities.auth_import() || capabilities.browser_login() {
         if !capabilities.isolated_home() {
@@ -146,6 +166,25 @@ fn is_shell_name(name: &str) -> bool {
     !name.starts_with(|c: char| c.is_ascii_digit())
         && !name.is_empty()
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `--` and then letters, digits and dashes, not starting with a dash.
+fn is_long_flag(flag: &str) -> bool {
+    flag.strip_prefix("--").is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_provider_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn is_label(label: &str) -> bool {
+    !label.trim().is_empty() && label.len() <= 256
 }
 
 /// Open table of runtimes by harness key.

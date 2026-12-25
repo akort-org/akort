@@ -7,7 +7,7 @@ use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, Seq
 /// Where a login file keeps its secrets; usable when `keys` or `nested` holds one, a repeated key counting as its last value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoginShape {
-    /// At most 64 top-level keys; one non-blank string is enough.
+    /// Top-level keys; one non-blank string is enough.
     pub keys: &'static [&'static str],
     pub nested: Option<NestedShape>,
     /// The refusal when no secret is found.
@@ -18,9 +18,8 @@ pub struct LoginShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NestedShape {
     pub key: &'static str,
-    /// At most 64 keys.
     pub keys: &'static [&'static str],
-    /// Every key needs a non-blank string, not just one.
+    /// Every key needs a non-blank string, not just one; without keys nothing is usable.
     pub all: bool,
 }
 
@@ -135,7 +134,7 @@ impl<'de> Visitor<'de> for ValueCheck {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
             return Ok(false);
         };
-        let (mut found, mut nested_usable) = (0u64, false);
+        let (mut found, mut nested_usable) = (vec![false; object.keys.len()], false);
         while let Some(slot) = map.next_key_seed(KeyMatch(&object))? {
             match slot {
                 Slot::Nested(NestedShape { keys, all, .. }) => {
@@ -145,19 +144,16 @@ impl<'de> Visitor<'de> for ValueCheck {
                         all,
                     }))?;
                 }
-                Slot::Own(index) if map.next_value_seed(Self::NonBlankText)? => {
-                    found |= 1 << index;
-                }
-                Slot::Own(index) => found &= !(1 << index),
+                Slot::Own(index) => found[index] = map.next_value_seed(Self::NonBlankText)?,
                 Slot::Other => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
         }
         let own_usable = if object.all {
-            found.count_ones() as usize == object.keys.len()
+            !found.is_empty() && found.iter().all(|&usable| usable)
         } else {
-            found != 0
+            found.contains(&true)
         };
         Ok(nested_usable || own_usable)
     }
@@ -223,6 +219,45 @@ mod tests {
         assert_eq!(check(r#"{"oauth":{"access":"a"}}"#), Err("no secret"));
         let blanked = r#"{"oauth":{"access":"a","refresh":"r","access":""}}"#;
         assert_eq!(check(blanked), Err("no secret"));
+    }
+
+    fn strict(keys: &'static [&'static str]) -> LoginShape {
+        LoginShape {
+            keys: &[],
+            nested: Some(NestedShape {
+                key: "oauth",
+                keys,
+                all: true,
+            }),
+            missing: "no secret",
+        }
+    }
+
+    #[test]
+    fn a_strict_object_without_keys_accepts_nothing() {
+        for body in ["{}", r#"{"oauth":{}}"#, r#"{"oauth":{"access":"a"}}"#] {
+            let verdict = strict(&[]).check(body.as_bytes());
+            assert_eq!(verdict, Err("no secret"), "{body}");
+        }
+    }
+
+    #[test]
+    fn more_than_64_keys_are_each_counted() {
+        let names = (0..70).map(|n| &*format!("k{n}").leak());
+        let names: &'static [&'static str] = names.collect::<Vec<_>>().leak();
+        let body = |names: &[&str]| {
+            let fields: Vec<_> = names
+                .iter()
+                .map(|name| format!(r#""{name}":"v""#))
+                .collect();
+            format!(r#"{{"oauth":{{{}}}}}"#, fields.join(","))
+        };
+        let shape = strict(names);
+        assert_eq!(shape.check(body(names).as_bytes()), Ok(()));
+        for missing in [&names[1..], &names[..69], &names[..64]] {
+            let verdict = shape.check(body(missing).as_bytes());
+            assert_eq!(verdict, Err("no secret"));
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Finds the CLI a provider signs in with; shared by every provider that has one.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use akort_daemon_containment::exec_path::is_executable_file;
 use akort_daemon_kernel::login_files::LocalLoginCommand;
@@ -34,10 +34,18 @@ impl CliLogin {
             ))
         };
         let shown = self.binary.display();
-        if self.binary.components().count() != 1 || self.binary.is_absolute() {
+        if self.binary.as_os_str().is_empty() {
+            return Err(unavailable("The configured command is empty".to_owned()));
+        }
+        let mut parts = self.binary.components();
+        let is_bare = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(_)), None)
+        );
+        if !is_bare {
             let binary = std::path::absolute(&self.binary)
                 .map_err(|error| unavailable(format!("{shown} is not a usable path: {error}")))?;
-            is_executable_file(&binary).map_err(unavailable)?;
+            check_runnable(&binary).map_err(unavailable)?;
             return Ok(binary);
         }
         let Some(search_path) = &self.search_path else {
@@ -53,13 +61,22 @@ impl CliLogin {
         std::env::split_paths(search_path)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(&name))
-            .find(|candidate| is_executable_file(candidate).is_ok())
+            .find(|candidate| check_runnable(candidate).is_ok())
             .ok_or_else(|| {
                 unavailable(format!(
                     "No executable \"{shown}\" is on the PATH of akortd"
                 ))
             })
     }
+}
+
+/// Mode bits alone do not tell whether this user may run the file, or whether its mount allows it.
+fn check_runnable(path: &Path) -> Result<(), String> {
+    is_executable_file(path)?;
+    #[cfg(unix)]
+    rustix::fs::access(path, rustix::fs::Access::EXEC_OK)
+        .map_err(|error| format!("{} cannot be run by akortd: {error}", path.display()))?;
+    Ok(())
 }
 
 impl BrowserLogin for CliLogin {
@@ -139,6 +156,61 @@ mod tests {
         let refused = login.available().unwrap_err().to_string();
         assert!(refused.contains("is not executable"), "{refused}");
         assert_eq!(login.command(&dir.0).unwrap_err().to_string(), refused);
+    }
+
+    #[test]
+    fn a_file_this_user_may_not_run_is_skipped_or_refused_by_name() {
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root may run a file with any execute bit");
+            return;
+        }
+        let dir = TempDir::new();
+        let (denied, usable) = (dir.0.join("denied/tool"), dir.0.join("usable/tool"));
+        put(&denied, 0o611);
+        put(&usable, 0o700);
+        assert!(is_executable_file(&denied).is_ok());
+        let paths = std::env::join_paths([denied.parent(), usable.parent()].map(Option::unwrap));
+        let on_path = login("tool", Some(paths.unwrap()));
+        assert_eq!(on_path.command(&dir.0).unwrap().binary, usable);
+        let refused = login(&denied, None).available().unwrap_err().to_string();
+        let named = format!("{} cannot be run by akortd", denied.display());
+        assert!(refused.starts_with(&named), "{refused}");
+    }
+
+    #[test]
+    fn an_empty_or_dot_binary_is_never_looked_up_on_the_path() {
+        let refused = |binary: &str| {
+            let refused = login(binary, Some("/nowhere".into())).available();
+            refused.unwrap_err().to_string()
+        };
+        assert!(refused("").starts_with("The configured command is empty"));
+        for binary in [".", "..", "./"] {
+            let refused = refused(binary);
+            assert!(refused.contains("is not a regular file"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_executable_behind_a_relative_path_entry_is_refused() {
+        let dir = TempDir::new();
+        put(&dir.0.join("tool"), 0o700);
+        let to_root: PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let target = std::fs::canonicalize(&dir.0).unwrap();
+        let relative = to_root.join(target.strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        assert!(check_runnable(&relative.join("tool")).is_ok());
+        let refused = login("tool", Some(relative.into()))
+            .available()
+            .unwrap_err();
+        assert!(
+            refused.to_string().starts_with("No executable"),
+            "{refused}"
+        );
     }
 
     #[test]
