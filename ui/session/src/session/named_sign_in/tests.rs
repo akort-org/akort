@@ -11,6 +11,7 @@ use crate::test_support::shadow_session;
 
 mod host;
 mod paste_code;
+mod renewal;
 use host::{Ended, OPENED, Page, refused};
 
 const BLOCKER: &str = "bubblewrap is missing on this machine.";

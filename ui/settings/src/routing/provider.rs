@@ -79,6 +79,7 @@ pub(crate) fn render_provider(
         .gap(px(24.0))
         .child(render_header(session, &target, &label, &accounts, bump, cx))
         .children(sources::render_login_state(bump, cx))
+        .children(renewal::render_renewals(session, bump, cx))
         .child(list)
         .child(pins::render_pins(session, &harness, &accounts, bump, cx))
         .child(section(

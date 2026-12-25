@@ -20,7 +20,7 @@ const CODE_USED: &str =
     "This sign-in takes only one code and is finishing now. If it fails, start again.";
 const ALREADY_ENDED: &str = "This sign-in has already ended. Start again.";
 
-/// Signs in as an email of its own per account; `$HOLD` keeps it from finishing.
+/// Signs in as an email of its own per account, with new tokens each time; `$HOLD` keeps it from finishing.
 const CLI: &str = r#"printf 'Open:\n  https://accounts.google.com/o/oauth2/auth?state=x\nCode: '
 IFS= read -r code || exit 9
 while [ -e "$HOLD" ]; do sleep 0.01; done
@@ -28,7 +28,7 @@ while [ -e "$HOLD" ]; do sleep 0.01; done
 umask 077
 me=${HOME##*/}
 mkdir -p "$HOME/antigravity-acp"
-printf '{"token":{"access_token":"a-%s","refresh_token":"r-%s"},"auth_method":"consumer","id_token_email":"%s@x.test"}' "$me" "$me" "$me" > "$HOME/antigravity-acp/antigravity-oauth-token"
+printf '{"token":{"access_token":"a-%s","refresh_token":"r-%s"},"auth_method":"consumer","id_token_email":"%s@x.test"}' "$me-$$" "$me-$$" "$me" > "$HOME/antigravity-acp/antigravity-oauth-token"
 "#;
 
 #[derive(Debug, Clone, Copy)]
@@ -473,9 +473,9 @@ async fn a_new_sign_in_replaces_the_one_that_waits() {
     .await;
 }
 
-/// Their receipts stay accepted on both hosts, so only the poll says that they ended.
+/// Such receipts stay accepted on both hosts, so only the poll says that the sign-in ended.
 #[tokio::test]
-async fn a_sign_in_without_a_new_name_takes_a_code_too() {
+async fn a_sign_in_without_an_account_takes_a_code_too() {
     table(&[
         (StartUnnamed(PROVIDER, ""), "Accepted"),
         (StartUnnamed(PROVIDER, ""), "Accepted"),
@@ -487,30 +487,55 @@ async fn a_sign_in_without_a_new_name_takes_a_code_too() {
         (Receipt(0), "Accepted"),
         (Ask(Me, 1, GOOD), "Finishing"),
         (Until(1, S::Ended), "Ended"),
+        (Receipt(1), "Accepted"),
         (Ask(Me, 1, GOOD), ALREADY_ENDED),
         (Accounts, "[]"),
+        (StartUnnamed("codex", ""), "Accepted"),
+        (Ask(Me, 2, None), NOT_YOURS),
+        (StartUnnamed("", "gone"), "NotFound"),
+    ])
+    .await;
+}
+
+const RUNS_ALREADY: &str =
+    "Rejected r0 None Some((GateBlocked, [None, Some(\"account_sources/antigravity-work\")]";
+
+#[tokio::test]
+async fn a_renewal_settles_its_receipt_and_keeps_the_account() {
+    const WORK: Step = StartUnnamed("", "antigravity-work");
+    table(&[
         (Start(Me, PROVIDER, "Work"), "Accepted"),
-        (Until(2, S::AwaitingCode), WAITS),
-        (Ask(Me, 2, GOOD), "Finishing"),
-        (Until(2, S::Ended), "Ended"),
-        (StartUnnamed("", "antigravity-work"), "Accepted"),
-        (Until(3, S::AwaitingCode), WAITS),
+        (Until(0, S::AwaitingCode), WAITS),
+        (Ask(Me, 0, GOOD), "Finishing"),
+        (Until(0, S::Ended), "Ended"),
+        (WORK, "Accepted r1 Some(\"local_account_login\")"),
+        (Until(1, S::AwaitingCode), WAITS),
         (Start(Me, PROVIDER, "Work"), "RevisionConflict"),
-        (Ask(Me, 3, None), WAITS),
+        (Ask(Me, 1, None), WAITS),
+        (WORK, "Accepted"),
+        (Until(1, S::Ended), "Ended"),
+        (Receipt(1), "Failed r0 None Some((ProviderFailure"),
+        (Ask(Me, 1, GOOD), ALREADY_ENDED),
+        (Until(3, S::AwaitingCode), WAITS),
+        (Start(Me, PROVIDER, "Private"), "Accepted"),
+        (Until(4, S::AwaitingCode), WAITS),
         (Hold, ""),
         (Ask(Me, 3, GOOD), "Finishing"),
         (Ask(Me, 3, GOOD), CODE_USED),
+        (WORK, RUNS_ALREADY),
+        (Ask(Me, 4, None), WAITS),
         (LetGo, ""),
         (Until(3, S::Ended), "Ended"),
-        (Receipt(3), "Accepted"),
-        (StartUnnamed("", "antigravity-work"), "Accepted"),
-        (Until(5, S::AwaitingCode), WAITS),
-        (Ask(Me, 5, BAD), "Finishing"),
-        (Until(5, S::Ended), "Ended"),
-        (Accounts, "antigravity-work"),
-        (StartUnnamed("codex", ""), "Accepted"),
-        (Ask(Me, 6, None), NOT_YOURS),
-        (StartUnnamed("", "gone"), "NotFound"),
+        (Receipt(3), WORK_ADDED),
+        (WORK, "Accepted"),
+        (Until(6, S::AwaitingCode), WAITS),
+        (Ask(Me, 6, BAD), "Finishing"),
+        (Until(6, S::Ended), "Ended"),
+        (Receipt(6), "Failed r0 None Some((ProviderFailure"),
+        (Accounts, "[(\"antigravity-work\", \"Work\", 0, true)]"),
+        (Ask(Me, 4, GOOD), "Finishing"),
+        (Until(4, S::Ended), "Ended"),
+        (Accounts, "\"Private\", 1, true"),
     ])
     .await;
 }

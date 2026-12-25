@@ -221,6 +221,7 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
         "settings-add-account-paste-code" => {
             SettingsPage::AddAccount(Some(HARNESS_ANTIGRAVITY.to_owned()))
         }
+        "settings-renew-paste-code" => SettingsPage::Provider(HARNESS_ANTIGRAVITY.to_owned()),
         "106-matrix" => SettingsPage::CompareProviders,
         "124-registry" => SettingsPage::OtherProviders,
         "126-role-routing" => SettingsPage::Models,

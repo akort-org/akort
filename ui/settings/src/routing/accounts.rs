@@ -178,6 +178,7 @@ pub(crate) fn render_accounts(
             .debug_selector(move || format!("accounts-summary:{}", subtitle.unwrap_or_default())),
         )
         .children(sources::render_login_state(bump, cx))
+        .children(renewal::render_renewals(session, bump, cx))
         .child(list)
         .child(render_more(snapshot, &rows, bump, cx))
 }

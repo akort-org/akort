@@ -242,6 +242,54 @@ fn a_draft_whose_provider_vanished_is_kept_but_not_sent(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn a_renewal_with_someone_elses_login_names_that_account_and_the_way_out(cx: &mut TestAppContext) {
+    let _ui = fresh_ui();
+    let mut h = Harness::open(cx, false);
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.apply_initial_view("settings-renew-paste-code")
+            .expect("a known stem");
+        cx.notify();
+    });
+    h.vcx.run_until_parked();
+    let (id, name) = h.session.read_with(&h.vcx, |s, _| {
+        let account = &s.renewals()[0].account;
+        (account.account_id.clone(), account.label.clone())
+    });
+    let request = h
+        .store
+        .snapshot()
+        .receipts
+        .iter()
+        .find_map(|(request, receipt)| {
+            let session = receipt.result.as_ref()?;
+            (session.kind == "local_account_login").then(|| request.clone())
+        });
+    let request = request.expect("the renewal's receipt");
+    h.edit_snapshot(|snapshot| {
+        let mut other = snapshot.account_sources[&id].clone();
+        other.label = "Other".to_owned();
+        Arc::make_mut(&mut snapshot.account_sources).insert("other".to_owned(), other);
+        let receipts = Arc::make_mut(&mut snapshot.receipts);
+        let receipt = receipts.get_mut(&request).expect("it is there");
+        receipt.phase = Some(v1::ReceiptPhase::Rejected as i32);
+        receipt.issue = Some(v1::Issue {
+            code: Some(v1::IssueCode::GateBlocked as i32),
+            blockers: Some(v1::Ref {
+                kind: "account_sources".to_owned(),
+                id: "other".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    });
+    let text = format!(
+        "renewal-{id}:Already connected as Other. The account {name} was turned off. Sign in again with the right person, then turn it on."
+    );
+    assert!(h.shows(text.leak()));
+    assert!(h.shows(format!("renewal-again-{id}").leak()));
+}
+
+#[gpui::test]
 fn the_first_account_can_be_added_with_an_empty_registry(cx: &mut TestAppContext) {
     let _ui = fresh_ui();
     let mut h = Harness::open(cx, true);

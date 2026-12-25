@@ -101,8 +101,9 @@ pub fn keep_code_fields(shown: impl Fn(&str, &str) -> bool, cx: &mut Context<Des
 }
 
 fn awaits_code(session: &DesktopSession, provider: &str, account_id: &str) -> bool {
-    let mut sign_ins = session.named_sign_ins().iter();
-    let sign_in = sign_ins.find(|sign_in| sign_in.is_for(provider, account_id));
+    let sign_in = session
+        .sign_ins()
+        .find(|sign_in| sign_in.is_for(provider, account_id));
     sign_in.is_some_and(|one| session.named_sign_in_phase(one) == NamedSignInPhase::AwaitingCode)
 }
 

@@ -103,7 +103,10 @@ pub(super) fn render_sign_in(
     let code_step = phase.as_ref().and_then(PasteCodeStep::of);
     let waits = sign_in.filter(|_| code_step == Some(PasteCodeStep::AwaitingCode));
     keep_code_fields(
-        |provider, account| waits.is_some_and(|sign_in| sign_in.is_for(provider, account)),
+        |provider, account| {
+            let mut shown = waits.into_iter().chain(session.renewals());
+            shown.any(|sign_in| sign_in.is_for(provider, account))
+        },
         cx,
     );
     let snapshot = &session.snapshot;
@@ -114,7 +117,8 @@ pub(super) fn render_sign_in(
     let provider = binding.and_then(|bound| descriptor(snapshot, &bound.provider));
     let blocker_notice = || provider.and_then(|provider| render_blocker(provider, bump));
     if let Some((sign_in, step)) = sign_in.zip(code_step) {
-        return render_code_step(session, sign_in, step, bump, cx);
+        let back = accounts_button("add-account-back", "Back to Accounts", cx);
+        return render_code_step(session, sign_in, step, back, bump, cx);
     }
     if let Some(((sign_in, phase), title)) = sign_in.zip(phase.as_ref()).zip(title) {
         let started = |refusal: Option<String>, cx: &mut Context<DesktopSession>| {
@@ -233,10 +237,11 @@ fn again_row(starting: bool, blocked: Option<String>, cx: &mut Context<DesktopSe
 }
 
 /// A sign-in that ends with a pasted code; the host refuses a second one while it runs.
-fn render_code_step(
+pub(super) fn render_code_step(
     session: &DesktopSession,
     sign_in: &NamedSignIn,
     step: PasteCodeStep,
+    leave: Stateful<Div>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
@@ -249,7 +254,7 @@ fn render_code_step(
         .gap(px(12.0))
         .child(line(step.text().to_owned(), bump).debug_selector(move || selector))
         .children(form)
-        .child(row().child(accounts_button("add-account-back", "Back to Accounts", cx)))
+        .child(row().child(leave))
 }
 
 fn render_started(

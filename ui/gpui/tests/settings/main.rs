@@ -21,6 +21,7 @@ mod settings_paste_code;
 mod settings_project;
 mod settings_project_revisions;
 mod settings_provider;
+mod settings_renewal;
 mod settings_search;
 mod settings_shell;
 mod settings_tools_data;

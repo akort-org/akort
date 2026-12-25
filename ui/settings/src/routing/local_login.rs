@@ -18,6 +18,8 @@ pub enum LocalLoginUiState {
         target_label: String,
         message: String,
     },
+    /// The user dismissed a new sign-in to an account before it ended.
+    RenewalDismissed { target_label: String },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,6 +44,13 @@ pub fn local_login_state(session_id: EntityId) -> LocalLoginUiState {
         .unwrap_or_default()
 }
 
+pub(super) fn note_dismissed_renewal(target_label: String, session_id: EntityId) {
+    let mut st = ui_state().lock();
+    let entry = st.local_login_states.entry(session_id).or_default();
+    entry.req_seq = entry.req_seq.wrapping_add(1);
+    entry.state = LocalLoginUiState::RenewalDismissed { target_label };
+}
+
 pub(super) fn fail_local_login(
     target_label: String,
     message: String,
@@ -57,6 +66,7 @@ pub(super) fn fail_local_login(
     cx.notify();
 }
 
+/// A provider whose sign-in takes a pasted code shows how it stands by itself; the others only tell that it opened.
 pub fn trigger_local_account_login(
     session: &mut DesktopSession,
     source_id: &str,
@@ -83,6 +93,12 @@ pub fn trigger_local_account_login(
         account_setup::check_login(&session.snapshot, &trimmed_source, &normalized_provider)
     {
         fail_local_login(target_label, message, cx);
+        return;
+    }
+    if !trimmed_source.is_empty()
+        && session.start_renewal(&normalized_provider, &trimmed_source, cx)
+    {
+        clear_local_login_state(session_id);
         return;
     }
     let seq = {

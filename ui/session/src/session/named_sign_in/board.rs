@@ -17,7 +17,7 @@ impl DesktopSession {
         account: NamedAccount,
         phase: NamedSignInPhase,
     ) {
-        self.put_named_sign_in(provider, account, Attempt::Shown(phase));
+        self.put_sign_in(provider, account, false, Attempt::Shown(phase));
     }
 
     /// Starts a sign-in on the simulated host, which then waits for its pasted code.
@@ -34,8 +34,34 @@ impl DesktopSession {
                 return;
             }
         };
+        self.capture_waiting(stem, provider, account, false);
+    }
+
+    /// Like [`Self::capture_waiting_sign_in`], to an account the simulated host has.
+    pub(in crate::session) fn capture_waiting_renewal(
+        &mut self,
+        stem: &str,
+        provider: Arc<str>,
+        source_id: &str,
+    ) {
+        let account = self.renewed_account(source_id);
+        self.capture_waiting(stem, provider, account, true);
+    }
+
+    fn capture_waiting(
+        &mut self,
+        stem: &str,
+        provider: Arc<str>,
+        account: NamedAccount,
+        renews: bool,
+    ) {
         let waiting = self.read_from_host(stem, async |store| {
-            let launched = store.launch_named_account_login(&provider, &account.label);
+            let launched = match renews {
+                true => {
+                    store.launch_local_account_login(&account.account_id, &provider, None, None)
+                }
+                false => store.launch_named_account_login(&provider, &account.label),
+            };
             let request_id = launched.await?.client_request_id;
             let target = v1::Target {
                 environment_id: store.scope().environment_id.clone(),
@@ -50,25 +76,21 @@ impl DesktopSession {
         let Some((request_id, link)) = waiting else {
             return;
         };
-        let attempt_id = self.put_named_sign_in(provider, account, Attempt::Starting);
+        let attempt_id = self.put_sign_in(provider, account, renews, Attempt::Starting);
         let mut opened = Opened::new(attempt_id, request_id);
         opened.stage = Some(Stage::AwaitingCode(link));
         opened.for_board = true;
-        if let Some(sign_in) = self
-            .named_sign_ins
-            .iter_mut()
-            .find(|sign_in| sign_in.attempt_id == attempt_id)
-        {
+        let mut shown = self.sign_ins_mut();
+        if let Some(sign_in) = shown.find(|sign_in| sign_in.attempt_id == attempt_id) {
             sign_in.attempt = Attempt::Open(opened);
         }
     }
 
     pub(in crate::session) fn drop_captured_sign_ins(&mut self) {
-        self.named_sign_ins
-            .retain(|sign_in| match &sign_in.attempt {
-                Attempt::Shown(_) => false,
-                Attempt::Open(opened) => !opened.for_board,
-                Attempt::Starting | Attempt::Refused(_) => true,
-            });
+        self.keep_sign_ins(|sign_in| match &sign_in.attempt {
+            Attempt::Shown(_) => false,
+            Attempt::Open(opened) => !opened.for_board,
+            Attempt::Starting | Attempt::Refused(_) => true,
+        });
     }
 }

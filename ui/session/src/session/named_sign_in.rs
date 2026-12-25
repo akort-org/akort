@@ -1,23 +1,26 @@
-//! The sign-ins this session started for new named accounts, and how each one stands.
+//! The sign-ins this session started for new named accounts and for ones it renews, and how each one stands.
 
 use std::sync::Arc;
 
-use akort_client::{NamedLoginOutcome, StoreSnapshot, named_login_outcome};
+use akort_client::{NamedLoginOutcome, Rpc, StoreSnapshot, named_login_outcome};
 use akort_proto::account_name::{NamedAccount, named_account};
 use gpui::Context;
 
 use super::DesktopSession;
 use crate::providers::provider_title;
+use crate::v1;
 
 mod board;
 mod paste_code;
 mod refusal;
+mod renewal;
 #[cfg(test)]
 mod tests;
 
 use paste_code::{Failure, Stage, takes_pasted_code};
 pub use refusal::RefusedAt;
-use refusal::{Refusal, answer_of, login_blocker};
+use refusal::{Refusal, Subject, answer_of, login_blocker};
+pub use renewal::turned_off;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamedSignInPhase {
@@ -29,6 +32,7 @@ pub enum NamedSignInPhase {
     AwaitingCode,
     /// The code was sent; the host checks it.
     Finishing,
+    /// A renewed account is there with its new login.
     Added,
     /// `label` is the existing account's label, or its id when it has none.
     AlreadyConnected {
@@ -87,6 +91,8 @@ pub struct NamedSignIn {
     pub provider: Arc<str>,
     pub account: NamedAccount,
     paste_code: bool,
+    /// The account is there already and gets a new login.
+    renews: bool,
     attempt_id: u64,
     attempt: Attempt,
     /// An attempt before this one that may still be running on the host; never kept with `paste_code`, which opens no window there.
@@ -106,7 +112,9 @@ impl NamedSignIn {
 
     fn outcome(&self, snapshot: &StoreSnapshot, opened: &Opened) -> NamedLoginOutcome {
         match named_login_outcome(snapshot, &opened.request_id) {
-            NamedLoginOutcome::Open if snapshot.accounts.contains_key(&self.account.account_id) => {
+            NamedLoginOutcome::Open
+                if !self.renews && snapshot.accounts.contains_key(&self.account.account_id) =>
+            {
                 NamedLoginOutcome::Added {
                     account_id: self.account.account_id.clone(),
                 }
@@ -170,7 +178,9 @@ impl NamedSignIn {
             NamedLoginOutcome::Open => {
                 let title = || provider_title(snapshot, &self.provider);
                 let stage = opened.stage.as_ref();
-                stage.map_or(NamedSignInPhase::Open, |stage| stage.phase(title))
+                stage.map_or(NamedSignInPhase::Open, |stage| {
+                    self.stage_phase(stage, title)
+                })
             }
             NamedLoginOutcome::Added { .. } => NamedSignInPhase::Added,
             NamedLoginOutcome::AlreadyConnected { account_id } => {
@@ -178,14 +188,20 @@ impl NamedSignIn {
                     label: account_label(snapshot, account_id),
                 }
             }
-            NamedLoginOutcome::Failed => {
+            NamedLoginOutcome::Refused if self.renews => NamedSignInPhase::Failed {
+                message: turned_off(
+                    "The sign-in saved the logins of two different people.",
+                    &self.account.label,
+                ),
+            },
+            NamedLoginOutcome::Refused | NamedLoginOutcome::Failed => {
                 let title = provider_title(snapshot, &self.provider);
                 let message = match (&opened.stage, &opened.blocker) {
                     (Some(Stage::Failed(why @ (Failure::HostTooOld | Failure::BadPage))), _) => {
-                        why.text(&title)
+                        self.failure_text(*why, &title)
                     }
-                    (_, Some(blocker)) => blocker.clone(),
-                    (_, None) if self.paste_code => Failure::NotFinished.text(&title),
+                    (_, Some(blocker)) => self.with_account(blocker.clone()),
+                    (_, None) if self.paste_code => self.failure_text(Failure::NotFinished, &title),
                     (_, None) => {
                         format!("The sign-in to {title} did not finish, so no account was added.")
                     }
@@ -224,16 +240,31 @@ impl DesktopSession {
         let rpc = self
             .store
             .launch_named_account_login(provider, &account.label);
-        let provider: Arc<str> = provider.into();
-        let attempt_id =
-            self.put_named_sign_in(provider.clone(), account.clone(), Attempt::Starting);
+        self.start_sign_in(provider.into(), account, false, rpc, cx);
+    }
+
+    fn start_sign_in(
+        &mut self,
+        provider: Arc<str>,
+        account: NamedAccount,
+        renews: bool,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+    ) {
+        let attempt = Attempt::Starting;
+        let attempt_id = self.put_sign_in(provider.clone(), account.clone(), renews, attempt);
         let handle = self.rt.spawn(rpc);
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
             this.update(cx, |session, cx| {
                 let title = provider_title(&session.snapshot, &provider);
-                let paste_code = takes_pasted_code(&session.snapshot, &provider);
-                let answer = answer_of(&title, &account.label, paste_code, outcome);
+                let subject = Subject {
+                    title: &title,
+                    name: &account.label,
+                    paste_code: takes_pasted_code(&session.snapshot, &provider),
+                    renews,
+                };
+                let answer = answer_of(subject, outcome);
                 let account_id = &account.account_id;
                 session.named_sign_in_answered(&provider, account_id, attempt_id, answer, cx);
             })
@@ -243,7 +274,7 @@ impl DesktopSession {
         cx.notify();
     }
 
-    /// In start order, one per provider and account id; one started again keeps its place.
+    /// Those for new accounts, in start order, one per provider and account id; one started again keeps its place.
     pub fn named_sign_ins(&self) -> &[NamedSignIn] {
         &self.named_sign_ins
     }
@@ -259,47 +290,67 @@ impl DesktopSession {
         account_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let before = self.named_sign_ins.len();
-        self.named_sign_ins
-            .retain(|sign_in| !sign_in.is_for(provider, account_id));
-        if self.named_sign_ins.len() != before {
+        let before = self.sign_ins().count();
+        self.keep_sign_ins(|sign_in| !sign_in.is_for(provider, account_id));
+        if self.sign_ins().count() != before {
             cx.notify();
         }
     }
 
-    fn put_named_sign_in(
+    /// Those for new accounts and the renewals.
+    pub(crate) fn sign_ins(&self) -> impl Iterator<Item = &NamedSignIn> {
+        self.named_sign_ins.iter().chain(&self.renewals)
+    }
+
+    fn sign_ins_mut(&mut self) -> impl Iterator<Item = &mut NamedSignIn> {
+        self.named_sign_ins.iter_mut().chain(&mut self.renewals)
+    }
+
+    fn keep_sign_ins(&mut self, keep: impl Fn(&NamedSignIn) -> bool) {
+        self.named_sign_ins.retain(&keep);
+        self.renewals.retain(&keep);
+    }
+
+    fn put_sign_in(
         &mut self,
         provider: Arc<str>,
         account: NamedAccount,
+        renews: bool,
         attempt: Attempt,
     ) -> u64 {
         self.named_sign_in_seq += 1;
         let attempt_id = self.named_sign_in_seq;
-        let place = self
-            .named_sign_ins
+        let paste_code = takes_pasted_code(&self.snapshot, &provider);
+        // An account is either new or there, so what is left of the other kind is over.
+        let (same, other) = match renews {
+            true => (&mut self.renewals, &mut self.named_sign_ins),
+            false => (&mut self.named_sign_ins, &mut self.renewals),
+        };
+        other.retain(|sign_in| !sign_in.is_for(&provider, &account.account_id));
+        let place = same
             .iter()
             .position(|sign_in| sign_in.is_for(&provider, &account.account_id));
-        let earlier = place.and_then(|at| self.named_sign_ins[at].still_running(&self.snapshot));
-        let paste_code = takes_pasted_code(&self.snapshot, &provider);
+        let earlier = place.and_then(|at| same[at].still_running(&self.snapshot));
         let sign_in = NamedSignIn {
             provider,
             account,
             paste_code,
+            renews,
             attempt_id,
             attempt,
             earlier,
         };
         match place {
-            Some(at) => self.named_sign_ins[at] = sign_in,
-            None => self.named_sign_ins.push(sign_in),
+            Some(at) => same[at] = sign_in,
+            None => same.push(sign_in),
         }
         attempt_id
     }
 
     /// `None` once the sign-in was dismissed or replaced.
     fn opened_as(&mut self, request_id: &str) -> Option<&mut Opened> {
-        let mut shown = self.named_sign_ins.iter_mut();
-        shown.find_map(|sign_in| sign_in.opened_as(request_id))
+        self.sign_ins_mut()
+            .find_map(|sign_in| sign_in.opened_as(request_id))
     }
 
     /// `answer` is the request id of a sign-in the host opened.
@@ -315,8 +366,7 @@ impl DesktopSession {
             self.follow_named_sign_in(provider, account_id, request_id.clone(), cx);
         }
         let sign_in = self
-            .named_sign_ins
-            .iter_mut()
+            .sign_ins_mut()
             .find(|sign_in| sign_in.is_for(provider, account_id));
         let Some(sign_in) = sign_in else {
             return;
@@ -337,9 +387,9 @@ impl DesktopSession {
                 if is_generic {
                     self.read_login_blocker(provider, cx, move |session, blocker| {
                         let sign_in = session
-                            .named_sign_ins
-                            .iter_mut()
+                            .sign_ins_mut()
                             .find(|sign_in| sign_in.attempt_id == attempt_id)?;
+                        let blocker = sign_in.with_account(blocker);
                         match &mut sign_in.attempt {
                             Attempt::Refused(refusal) => refusal.message = blocker,
                             Attempt::Starting | Attempt::Open(_) | Attempt::Shown(_) => {
@@ -372,9 +422,10 @@ impl DesktopSession {
         request_id: String,
         cx: &mut Context<Self>,
     ) {
+        let renews = self.renewal_of(account_id).is_some();
         let (id, request) = (account_id.to_owned(), request_id.clone());
         let ended = self.store.wait_for(move |snapshot| {
-            snapshot.accounts.contains_key(&id)
+            (!renews && snapshot.accounts.contains_key(&id))
                 || named_login_outcome(snapshot, &request) != NamedLoginOutcome::Open
         });
         let handle = self.rt.spawn(ended);
@@ -387,13 +438,18 @@ impl DesktopSession {
                 .ok();
                 let outcome = named_login_outcome(&snapshot, &request_id);
                 let added = matches!(outcome, NamedLoginOutcome::Added { .. });
-                if added || snapshot.accounts.contains_key(&account_id) {
+                if added || (!renews && snapshot.accounts.contains_key(&account_id)) {
                     this.update(cx, |session, cx| session.refresh_account_sources(cx))
                         .ok();
                     return;
                 }
                 let duplicate = matches!(outcome, NamedLoginOutcome::AlreadyConnected { .. });
                 tracing::warn!(%provider, duplicate, "a sign-in ended without a new account");
+                if duplicate && renews {
+                    // The host turned the account off.
+                    this.update(cx, |session, cx| session.refresh_account_sources(cx))
+                        .ok();
+                }
                 if !duplicate {
                     this.update(cx, |session, cx| {
                         if session.opened_as(&request_id).is_none() {

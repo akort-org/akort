@@ -36,7 +36,7 @@ struct SignIn {
     provider: String,
     /// The account it signs in to; empty when it has neither a name nor a source.
     account_id: String,
-    /// The account it adds. Without one only `Ended` tells how far it is, and its receipt stays accepted, as on the daemon.
+    /// The account it adds; `None` when it renews one or has neither a name nor a source.
     adds: Option<NamedAccount>,
     state: State,
 }
@@ -77,7 +77,6 @@ pub(super) fn replace(w: &mut World, device_id: &str, account_id: &str) {
     let waiting = all.find(|(_, one)| {
         one.state == State::AwaitingCode
             && one.device_id == device_id
-            && one.adds.is_some()
             && one.account_id == account_id
     });
     let Some(key) = waiting.map(|(key, _)| key.clone()) else {
@@ -140,23 +139,26 @@ fn finish(w: &mut World, key: &str, code_is_good: bool) {
         return;
     };
     let provider = sign_in.provider.clone();
-    let Some(account) = sign_in.adds.clone() else {
-        tracing::info!(
-            provider,
-            code_is_good,
-            "a sign-in that adds no account ended"
-        );
-        set_ended(w, key);
-        return;
-    };
-    let outcome = if code_is_good {
-        add_named_account(w, &provider, account)
-            .map_err(|refused| (v1::ReceiptPhase::Rejected, refused))
-    } else {
-        Err(failed())
+    let (adds, renews) = (sign_in.adds.clone(), sign_in.account_id.clone());
+    let outcome = match adds {
+        // As on the daemon, a receipt of such a sign-in stays accepted; only the poll tells that it ended.
+        None if renews.is_empty() => {
+            tracing::info!(provider, code_is_good, "a sign-in without an account ended");
+            set_ended(w, key);
+            return;
+        }
+        _ if !code_is_good => Err(failed()),
+        Some(account) => add_named_account(w, &provider, account)
+            .map_err(|refused| (v1::ReceiptPhase::Rejected, refused)),
+        None => {
+            let source = w.governance.sources.get(&renews);
+            source
+                .and_then(|source| source.r#ref.clone())
+                .ok_or_else(failed)
+        }
     };
     if let Err((phase, issue)) = &outcome {
-        tracing::warn!(provider, ?phase, ?issue, "a sign-in added no account");
+        tracing::warn!(provider, ?phase, ?issue, "a sign-in failed");
     }
     end(w, key, outcome);
 }

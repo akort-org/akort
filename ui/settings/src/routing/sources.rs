@@ -33,14 +33,25 @@ pub(super) fn render_login_state(bump: f32, cx: &mut Context<DesktopSession>) ->
             format!("Sign-in for {target_label} failed: {message}"),
             "local-login-dismiss-err",
         ),
+        LocalLoginUiState::RenewalDismissed { target_label } => (
+            Tone::Info,
+            format!(
+                "You stopped signing in to {target_label} again. The account {target_label} is still here."
+            ),
+            "local-login-dismiss",
+        ),
     };
     Some(
-        notice(tone, text, bump).child(components::ghost_button(id, "Dismiss").on_click(
-            cx.listener(|_, _: &ClickEvent, _, cx| {
-                clear_local_login_state(cx.entity_id());
-                cx.notify();
-            }),
-        )),
+        notice(tone, text.clone(), bump)
+            .debug_selector(move || format!("local-login:{text}"))
+            .child(
+                components::ghost_button(id, "Dismiss").on_click(cx.listener(
+                    |_, _: &ClickEvent, _, cx| {
+                        clear_local_login_state(cx.entity_id());
+                        cx.notify();
+                    },
+                )),
+            ),
     )
 }
 

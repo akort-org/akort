@@ -32,6 +32,7 @@ pub(crate) mod provider;
 mod provider_supports;
 mod providers;
 pub(crate) mod registry;
+mod renewal;
 mod roi_cards;
 mod roi_usage;
 mod role_chain;

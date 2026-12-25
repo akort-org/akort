@@ -43,6 +43,10 @@ pub(crate) fn launch_unnamed_login(
     let hooks = providers::hooks(w, provider).filter(|hooks| hooks.browser_login);
     let hooks = hooks.ok_or_else(|| issue(v1::IssueCode::Unsupported))?;
     if hooks.login_paste_code {
+        if !source_id.is_empty() {
+            account_login::replace(w, &ctx.device_id, source_id);
+            ensure_not_signing_in(w, source_id)?;
+        }
         account_login::open(w, ctx, provider, source_id, None);
     }
     Ok(())

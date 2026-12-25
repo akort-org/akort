@@ -40,6 +40,7 @@ impl DesktopSession {
             "settings-provider"
                 | "settings-project"
                 | "settings-add-account"
+                | "settings-renew-paste-code"
                 | "settings-add-account-held"
                 | "settings-add-account-pending"
                 | "settings-add-account-paste-code"
@@ -77,6 +78,19 @@ impl DesktopSession {
                     letters: "A",
                     color: ProjectColor::Violet,
                 });
+            }
+            "settings-renew-paste-code" => {
+                shadow.seed_account_homes(HARNESS_ANTIGRAVITY);
+                self.read_from_host(stem, async |store| store.refresh_account_sources().await);
+                let provider = self.demo_provider(HARNESS_ANTIGRAVITY);
+                let sources = self.account_sources_for_harness(&provider);
+                let source_id = sources
+                    .into_iter()
+                    .find_map(|source| Some(source.r#ref.as_ref()?.id.clone()));
+                match source_id {
+                    Some(id) => self.capture_waiting_renewal(stem, provider, &id),
+                    None => tracing::warn!(stem, "the demo has no account to renew"),
+                }
             }
             "settings-add-account-held" => {
                 self.capture_held_provider(stem);

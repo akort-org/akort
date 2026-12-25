@@ -106,6 +106,7 @@ pub(crate) fn render_add_account(
             bump,
         ))
         .children(sources::render_login_state(bump, cx))
+        .children(renewal::render_renewals(session, bump, cx))
         .child(step("1", "Provider", provider_step, bump))
         .child(step(
             "2",

@@ -13,10 +13,12 @@ pub enum NamedLoginOutcome {
     AlreadyConnected {
         account_id: String,
     },
+    /// The host refused what the sign-in saved, without naming an account.
+    Refused,
     Failed,
 }
 
-/// `client_request_id` is the one on the receipt of `AkortStore::launch_named_account_login`.
+/// `client_request_id` is the one on the receipt of `AkortStore::launch_named_account_login`, or of a new sign-in to an account when its provider takes a pasted code.
 pub fn named_login_outcome(snapshot: &StoreSnapshot, client_request_id: &str) -> NamedLoginOutcome {
     let Some(receipt) = snapshot.receipts.get(client_request_id) else {
         return NamedLoginOutcome::Open;
@@ -35,7 +37,7 @@ pub fn named_login_outcome(snapshot: &StoreSnapshot, client_request_id: &str) ->
             .as_ref()
             .filter(|issue| issue.code == Some(v1::IssueCode::GateBlocked as i32))
             .and_then(|issue| account_id(issue.blockers.as_ref()))
-            .map_or(NamedLoginOutcome::Failed, |account_id| {
+            .map_or(NamedLoginOutcome::Refused, |account_id| {
                 NamedLoginOutcome::AlreadyConnected { account_id }
             }),
         Some(v1::ReceiptPhase::Failed) => NamedLoginOutcome::Failed,

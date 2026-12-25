@@ -77,11 +77,11 @@ fn a_later_phase_replaces_accepted_and_is_never_taken_back() {
         ),
         (
             refused(ReceiptPhase::Rejected, IssueCode::RevisionConflict, None),
-            NamedLoginOutcome::Failed,
+            NamedLoginOutcome::Refused,
         ),
         (
             refused(ReceiptPhase::Rejected, IssueCode::GateBlocked, None),
-            NamedLoginOutcome::Failed,
+            NamedLoginOutcome::Refused,
         ),
         (
             receipt(
