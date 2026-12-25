@@ -2028,10 +2028,12 @@ fn wave4_model_governance_and_account_sources() {
     assert_repeated(&reorder, "source_ids", 3, Type::String, None);
 }
 
+type FieldLayout = (&'static str, i32, Type, Option<&'static str>);
+
 #[test]
 fn account_sources_carry_provider_descriptors_and_local_logins() {
     const NONE: Option<&str> = None;
-    let layouts: [(&str, &[(&str, i32, Type, Option<&str>)]); 9] = [
+    let layouts: [(&str, &[FieldLayout]); 9] = [
         (
             "ListAccountSourcesRequest",
             &[
