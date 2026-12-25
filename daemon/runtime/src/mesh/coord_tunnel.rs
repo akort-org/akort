@@ -266,7 +266,7 @@ impl HyperHttp {
         let failed = |error: &dyn std::fmt::Display| {
             DaemonError::Invalid(format!("coordination http: {error}"))
         };
-        let tcp = tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let tcp = akort_mesh::tcp::connect((self.host.as_str(), self.port)).await?;
         let tls = self.tls.connect(self.server_name.clone(), tcp).await?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))

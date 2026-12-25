@@ -394,7 +394,7 @@ async fn tls_dial(
     let host = endpoint_host(authority)?;
     let name = ServerName::try_from(host).map_err(|_| MeshError::Endpoint(authority.to_owned()))?;
     let config = clocked_client_config(policy, clock)?;
-    let tcp = TcpStream::connect(authority).await?;
+    let tcp = akort_mesh::tcp::connect(authority).await?;
     let stream = TlsConnector::from(config)
         .connect(name, tcp)
         .await
@@ -743,7 +743,8 @@ pub(crate) async fn fetch_rendezvous(
         None => web_tls(b"http/1.1")?,
     };
     let name = ServerName::try_from(host.clone()).map_err(|_| endpoint())?;
-    let tcp = TcpStream::connect((host.as_str(), authority.port_u16().unwrap_or(443))).await?;
+    let tcp =
+        akort_mesh::tcp::connect((host.as_str(), authority.port_u16().unwrap_or(443))).await?;
     let stream = TlsConnector::from(config).connect(name, tcp).await?;
     let transport = |e: hyper::Error| MeshError::Transport(format!("rendezvous: {e}"));
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -1732,9 +1733,10 @@ mod tests {
         let policy = pins(record(1, &a.spki_sha256, now_ms() + 60_000, None))
             .rotation_policy()
             .unwrap();
-        let (_stream, binding) = tls_connect(&authority, policy, system_clock())
+        let (stream, binding) = tls_connect(&authority, policy, system_clock())
             .await
             .unwrap();
+        assert!(stream.get_ref().0.nodelay().unwrap());
         assert_eq!(
             binding,
             ChannelBinding::TlsExporter(exporters.recv().await.unwrap())

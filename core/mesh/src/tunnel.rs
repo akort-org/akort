@@ -167,7 +167,7 @@ impl TunnelClient {
             let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
                 &config.url,
                 None,
-                false,
+                true,
                 connector,
             )
             .await?;
