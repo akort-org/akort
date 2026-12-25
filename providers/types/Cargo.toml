@@ -15,3 +15,6 @@ akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
 akort-proto.workspace = true
+
+[dev-dependencies]
+akort-daemon-kernel = { workspace = true, features = ["test-support"] }

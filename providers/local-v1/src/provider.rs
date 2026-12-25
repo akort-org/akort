@@ -146,7 +146,6 @@ mod tests {
     use akort_daemon_kernel::provider_catalog::CAPABILITY_KEYS;
     use akort_daemon_kernel::state::AccountEndpoint;
     use akort_daemon_kernel::usage::{CommandSample, UsageSample};
-    use akort_providers::descriptor::{descriptor, low_memory_reason};
     use akort_providers::pool::TurnObserver;
 
     use super::*;
@@ -181,12 +180,14 @@ mod tests {
     }
 
     #[test]
-    fn meta_matches_the_descriptor_table() {
-        let row = descriptor(META.harness_key);
-        assert_eq!(row.adapter_key, META.harness_key);
-        assert_eq!(row.label, META.label);
-        assert_eq!(row.family, META.family);
-        assert_eq!(row.capabilities, META.turn_support);
+    fn meta_keeps_its_published_values() {
+        assert_eq!(
+            (META.harness_key, META.account_key),
+            ("local-v1", "local_v1")
+        );
+        assert_eq!(META.label, "Local /v1");
+        assert_eq!(META.family, AdapterFamily::LocalOpenAiCompatible);
+        assert_eq!(META.turn_support, [S, S, P, P, P, S, U, P, S]);
         assert!(
             META.turn_notes
                 .iter()
@@ -195,8 +196,12 @@ mod tests {
         );
         assert_eq!(
             META.turn_notes.last(),
-            Some(&("low_memory", low_memory_reason(META.harness_key)))
+            Some(&(
+                "low_memory",
+                "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess)."
+            ))
         );
+        assert!(META.seals_agent_bearer);
     }
 
     #[test]

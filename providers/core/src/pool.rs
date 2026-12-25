@@ -3,10 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use akort_proto::v1::CapabilitySupport;
 use parking_lot::Mutex;
 
-use crate::descriptor::descriptor;
 use akort_daemon_authz::authz::CanonicalRole;
 use akort_daemon_containment::process::{ProcessHost, ProcfsHost};
 use akort_daemon_kernel::Io;
@@ -19,10 +17,7 @@ pub use akort_daemon_kernel::session::{
 use akort_daemon_kernel::usage::{CommandSample, UsageSample};
 pub use akort_provider_types::launch::{
     ENV_AGENT_ROLE, HandoffReplay, LaunchSpec, ReplayMessage, ReplayRole, TurnAttempt,
-    harness_seals_agent_bearer,
 };
-
-pub const LOW_MEMORY_CAPABILITY: usize = 8;
 
 pub const fn role_is_read_only(role: CanonicalRole) -> bool {
     matches!(
@@ -239,17 +234,13 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// True when a launch seals `AKORT_AGENT_TOKEN` from `LaunchSpec::env` into containment; only then does the daemon mint and inject a bearer.
     fn seals_agent_bearer(&self) -> bool {
-        harness_seals_agent_bearer(self.adapter_key())
+        true
     }
 
     /// Whether the launch path the next spawn would take enforces a lease scope; decided before the launch is
     /// authorized. Only [`LaunchContract::Contained`] launches join a scope.
     fn launch_contract(&self) -> LaunchContract {
         LaunchContract::Uncovered
-    }
-
-    fn low_memory(&self) -> CapabilitySupport {
-        descriptor(self.adapter_key()).capabilities[LOW_MEMORY_CAPABILITY]
     }
 
     /// Only multiplexed hosts expose a control channel a restarted daemon can reattach to.
@@ -1024,7 +1015,6 @@ impl RuntimeAdapter for FakeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::descriptor::CAPABILITY_KEYS;
 
     const BEARER: &str = "akort-agent:0198b1c0-7c2e-7a40-9d11-2a3b4c5d6e7f:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const BRIDGE: &str = "akort-bridge:0198b1c0-8d3f-7b51-ae22-3b4c5d6e7f80:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
@@ -1198,8 +1188,8 @@ mod tests {
     }
 
     #[test]
-    fn low_memory_index_names_low_memory() {
-        assert_eq!(CAPABILITY_KEYS[LOW_MEMORY_CAPABILITY], "low_memory");
+    fn an_adapter_seals_its_bearer_unless_it_says_otherwise() {
+        assert!(Bare.seals_agent_bearer());
     }
 
     #[tokio::test]
