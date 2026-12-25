@@ -24,6 +24,7 @@ mod load;
 mod named_login;
 mod page_reads;
 mod prefetch;
+mod provider_rows;
 mod publish;
 mod reduce;
 mod request_rows;
@@ -43,6 +44,7 @@ mod validate;
 pub use hot_tail::ThreadPin;
 pub use limits::*;
 pub use named_login::{NamedLoginOutcome, named_login_outcome};
+pub use provider_rows::ProviderListing;
 pub use request_rows::RequestRows;
 pub use row_bytes::*;
 pub use snapshot::account_provider;
@@ -120,6 +122,7 @@ pub struct StoreSnapshot {
     pub account_sources: Arc<BTreeMap<String, v1::AccountSource>>,
     /// The host's folder of account homes; `None` until listed, or when the host reports none.
     pub accounts_root: Option<Arc<str>>,
+    pub provider_listing: ProviderListing,
     pub model_approval_policies: Arc<BTreeMap<(String, String), v1::ModelApprovalPolicy>>,
     pub tab_bindings: Arc<BTreeMap<String, v1::BrowserTabBinding>>,
     pub thread_read_grants: Arc<BTreeMap<String, v1::ThreadReadGrant>>,
