@@ -18,6 +18,7 @@ use tokio::sync::OwnedMutexGuard;
 use super::cliproxy::{
     AuthFile, AuthFileSnapshot, CliProxyEndpoint, CliProxyError, ProxyReader, cache_dir_key,
 };
+use super::live_homes::live_cli_homes;
 use crate::clock::ts;
 use crate::containment::{DirChainError, DirChainMode, walk_private_dir_chain};
 use crate::error::{DaemonError, Rejection};
@@ -31,6 +32,8 @@ use crate::state::{AccountMeta, account_status};
 use crate::storage::validate_account_home;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
+
+pub use akort_daemon_kernel::login_files::LocalLoginCommand;
 
 #[cfg(target_os = "linux")]
 mod browser_launcher;
@@ -675,7 +678,7 @@ fn overlaps_live(
     })
 }
 
-/// Launch-time recheck: an isolated CLI home is never a symlink and never equals, contains or sits inside a live `~/.claude` or `~/.codex`.
+/// Launch-time recheck: an isolated CLI home is never a symlink and never equals, contains or sits inside a live CLI home.
 pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Result<(), String> {
     if !home.is_absolute() || home.components().any(|c| c == Component::ParentDir) {
         return Err(format!(
@@ -683,19 +686,7 @@ pub fn verify_isolated_cli_home(home: &Path, extra_user_homes: &[&Path]) -> Resu
             home.display()
         ));
     }
-    let env_home = env_user_home();
-    let mut lives: Vec<PathBuf> = Vec::new();
-    for user_home in env_home
-        .iter()
-        .map(PathBuf::as_path)
-        .chain(extra_user_homes.iter().copied())
-    {
-        for live in [user_home.join(".claude"), user_home.join(".codex")] {
-            if !lives.contains(&live) {
-                lives.push(live);
-            }
-        }
-    }
+    let lives = live_cli_homes(extra_user_homes);
     let shown = home.display();
     let resolved = match std::fs::symlink_metadata(home) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -976,10 +967,7 @@ impl AccountPool {
             let _ = state_meta;
             0
         };
-        let live_links: Vec<_> = user_home
-            .into_iter()
-            .flat_map(|home| [home.join(".claude"), home.join(".codex")])
-            .collect();
+        let live_links = live_cli_homes(user_home.as_slice());
         let live_homes = live_links
             .iter()
             .map(|live| {
@@ -3437,13 +3425,6 @@ pub fn verify_failover_launch(
         &account.provider,
         decision.clone(),
     )
-}
-
-/// The official CLI a local login runs, in its isolated home.
-#[derive(Debug, Clone)]
-pub struct LocalLoginCommand {
-    pub binary: PathBuf,
-    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
