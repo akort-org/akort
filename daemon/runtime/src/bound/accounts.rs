@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use akort_daemon_routing::routing::login_store::{stage_login, write_login};
+use akort_daemon_routing::routing::provider_port::AccountProviders;
 use rusqlite::Connection;
 
 use crate::daemon::AkortDaemon;
@@ -9,7 +12,9 @@ use crate::routing::accounts::identity::{
     AdmittedImport, LoginIdentity, active_accounts, already_active, find_same_login, identify,
     lock_provider,
 };
-use crate::routing::accounts::login_process::{LoginEnv, login_env, make_login_dirs, spawn_login};
+use crate::routing::accounts::login_process::{
+    LoginEnv, login_command, login_env, make_login_dirs, offers_login, spawn_login,
+};
 use crate::routing::accounts::login_receipt::{LoginEnd, LoginReceipt};
 use crate::routing::accounts::named_login::{NamedHome, NamedLogin, login_pending};
 use crate::routing::accounts::{
@@ -23,9 +28,10 @@ use crate::routing::accounts::{
     update_login, validate_label, verify_isolated_cli_home, wire_source, write_label,
 };
 use crate::routing::cliproxy::{CliProxyLimits, ProxyReader, VaultProxyReader, cache_dir_key};
-use crate::routing::local_import::stage_detected_credentials;
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
+
+const NO_CLI_LOGIN: &str = "provider has no interactive CLI login";
 
 #[doc(hidden)]
 pub fn daemon_reader(daemon: &crate::daemon::AkortDaemon) -> Arc<dyn ProxyReader> {
@@ -45,13 +51,7 @@ pub fn daemon_pool(
     reader: Arc<dyn ProxyReader>,
     create_root: bool,
 ) -> Result<AccountPool, AccountError> {
-    let user_home = env_user_home();
-    AccountPool::open(
-        daemon.state_dir(),
-        user_home.as_deref(),
-        reader,
-        create_root,
-    )
+    AccountPool::open(daemon.state_dir(), daemon.user_home(), reader, create_root)
 }
 
 /// A read run on the single writer thread, so it starts only after every earlier command's commit (unlike `read`).
@@ -96,6 +96,7 @@ async fn admit_add(
     let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
     let mut account = new_account_from_wire_with_pool(source, true, Some(&pool))?;
     validate_label(&source.label)?;
+    ensure_takes_endpoint(&**daemon.account_providers(), &account)?;
     let admission = account_admission_locks().lock(&account.account_id).await;
     let import_path = request
         .import_source_path
@@ -104,7 +105,9 @@ async fn admit_add(
     // Staged first: the insert checks below need the identity the login itself proves.
     let import = match import_path {
         Some(path) => {
-            Some(identity::admit_import(daemon, &pool, &mut account, path, source.enabled).await?)
+            let import =
+                identity::admit_import(daemon, &pool, &mut account, path, source.enabled).await?;
+            Some(Box::new(import))
         }
         None => None,
     };
@@ -128,6 +131,31 @@ async fn admit_add(
         import,
         state_dir: daemon.state_dir().to_path_buf(),
         _admission: admission,
+    })
+}
+
+/// A `Custom` account is an endpoint, so its provider must take one.
+fn ensure_takes_endpoint(
+    providers: &dyn AccountProviders,
+    account: &NewAccount,
+) -> Result<(), AccountError> {
+    let takes_endpoint = || {
+        providers
+            .catalog()
+            .by_account(&account.provider)
+            .is_some_and(|entry| entry.endpoint.is_some())
+    };
+    if !matches!(account.binding, Binding::Custom { .. }) || takes_endpoint() {
+        return Ok(());
+    }
+    tracing::warn!(
+        code = "custom_endpoint_unsupported",
+        provider = %account.provider,
+        "custom account source refused: its provider takes no endpoint"
+    );
+    Err(AccountError::Invalid {
+        field: "kind",
+        reason: format!("{} takes no custom endpoint", account.provider),
     })
 }
 
@@ -163,7 +191,7 @@ pub(crate) fn add_account_source(
     }
     let (sql, now_ms) = (tx.sql, tx.now.timestamp_millis());
     let mut created_home = false;
-    let mut written_files = Vec::new();
+    let mut written = None;
     let row = atomic(sql, || {
         if pool.wants_new_local_home(&account) {
             ensure_insertable(sql, &account, enabled)?;
@@ -175,31 +203,27 @@ pub(crate) fn add_account_source(
         }
         let row = load(sql, &account.account_id)?;
         if let (Some(import), Binding::Local { home_path }) = (&import, &row.binding) {
-            crate::routing::local_import::write_staged_credentials(
-                pool.state_dir(),
-                home_path,
-                pool.owner_uid(),
-                &import.credentials,
-                &mut written_files,
-            )?;
+            let (state_dir, uid) = (pool.state_dir(), pool.owner_uid());
+            written = Some(write_login(state_dir, home_path, uid, &import.login)?);
         }
         Ok(row)
     });
-    if row.is_err() {
-        crate::routing::local_import::cleanup_written_files(&written_files);
+    let undo = move || {
+        if let Some(written) = written {
+            written.rollback();
+        }
         if created_home {
             pool.remove_created_home(&account.provider, &account.account_id);
         }
-    }
-    let row = row.map_err(rejection)?;
-    if !written_files.is_empty() || created_home {
-        tx.on_rollback(move || {
-            crate::routing::local_import::cleanup_written_files(&written_files);
-            if created_home {
-                pool.remove_created_home(&account.provider, &account.account_id);
-            }
-        });
-    }
+    };
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => {
+            undo();
+            return Err(rejection(error));
+        }
+    };
+    tx.on_rollback(undo);
     sync_routable_account_in_tx(tx, &row);
     record_admission_reads(tx, &state_dir, &reads);
     Ok(Accepted::completed(row.generation, Some(source_ref(&row))))
@@ -353,6 +377,8 @@ pub(crate) struct LoginTarget {
     pub(crate) source_id: String,
     pub(crate) provider: String,
     pub(crate) named: Option<NamedLogin>,
+    pub(crate) providers: Arc<dyn AccountProviders>,
+    pub(crate) user_home: Option<PathBuf>,
 }
 
 pub(crate) struct PreparedLogin {
@@ -384,6 +410,8 @@ pub(crate) fn local_login_settled(
         source_id: request.source_id.clone(),
         provider: request.provider_key.clone(),
         named,
+        providers: Arc::clone(daemon.account_providers()),
+        user_home: daemon.user_home().map(Path::to_path_buf),
     };
     let actor = actor.clone();
     Some(Box::new(move |receipt| {
@@ -458,10 +486,12 @@ async fn finish_local_login(
     pending: Option<LoginReceipt>,
 ) -> (LocalLoginOutcome, LoginEnd) {
     let config = login_config(&dir_key);
-    let timeout = config.timeout;
+    let timeout = config
+        .as_ref()
+        .map_or(LocalLoginConfig::DEFAULT_TIMEOUT, |config| config.timeout);
     let session_id = status.session_id.clone();
     let prepared =
-        tokio::task::spawn_blocking(move || prepare_login(&target, &session_id, &config))
+        tokio::task::spawn_blocking(move || prepare_login(&target, &session_id, config.as_ref()))
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "sign-in preparation did not finish");
@@ -488,10 +518,11 @@ async fn finish_local_login(
 }
 
 /// Blocking: resolves the login CLI and its isolated home; a fresh login creates the home, a relogin never does.
+/// A refusal removes a home this call created.
 pub(crate) fn prepare_login(
     target: &LoginTarget,
     session_id: &str,
-    config: &LocalLoginConfig,
+    config: Option<&LocalLoginConfig>,
 ) -> Result<PreparedLogin, LocalLoginOutcome> {
     let refused = |reason: &'static str| LocalLoginOutcome::Refused {
         reason: reason.into(),
@@ -504,52 +535,83 @@ pub(crate) fn prepare_login(
         .as_ref()
         .map_or(&target.provider, |(row, _)| &row.provider)
         .clone();
-    let command = config
-        .commands
-        .get(&provider)
-        .cloned()
-        .ok_or(refused("provider has no interactive CLI login"))?;
-    let user_home = env_user_home();
+    let dir_key = cache_dir_key(&target.state_dir);
+    if !offers_login(&dir_key, target.providers.catalog(), &provider) {
+        return Err(refused(NO_CLI_LOGIN));
+    }
     let pool = AccountPool::open(
         &target.state_dir,
-        user_home.as_deref(),
+        target.user_home.as_deref(),
         Arc::new(NoVaultProxyReader),
         relogin.is_none(),
     )
     .map_err(|_| refused("account pool unavailable"))?;
-    let mut named = None;
-    let home = match (&relogin, &target.named) {
-        (Some((row, sql)), _) => relogin_home(&pool, sql, row)?,
-        (None, Some(login)) => named
-            .insert(login.prepare_home(pool, &target.database, &provider)?)
-            .path()
-            .to_path_buf(),
+    let (home, named, unnamed) = match (&relogin, &target.named) {
+        (Some((row, sql)), _) => (relogin_home(&pool, sql, row)?, None, None),
+        (None, Some(login)) => {
+            let named = login.prepare_home(pool, &target.database, &provider)?;
+            (named.path().to_path_buf(), Some(named), None)
+        }
         (None, None) => {
-            let home = pool
-                .prepare_local_home(&provider, session_id)
+            let (home, created) = pool
+                .create_local_home(&provider, session_id)
                 .map_err(|_| refused("isolated home unavailable"))?;
-            verify_isolated_cli_home(&home, &[])
-                .map_err(|_| refused("isolated home overlaps a live CLI home"))?;
-            home
+            (home, None, created.then_some(pool))
         }
     };
-    make_login_dirs(&home).map_err(|_| LocalLoginOutcome::SpawnFailed)?;
-    let env = login_env(
-        &|key| std::env::var_os(key),
-        &provider,
-        &home,
-        &cache_dir_key(&target.state_dir),
-    );
-    Ok(PreparedLogin {
-        provider,
-        home,
-        command,
-        env,
-        named,
-    })
+    match login_in_home(target, &dir_key, config, &provider, &home) {
+        Ok((command, env)) => Ok(PreparedLogin {
+            provider,
+            home,
+            command,
+            env,
+            named,
+        }),
+        Err(outcome) => {
+            if let Some(pool) = unnamed
+                && let Err(error) = pool.remove_unfinished_home(&provider, session_id)
+            {
+                tracing::warn!(home = %home.display(), %error, "failed to remove the home of a refused sign-in");
+            }
+            Err(outcome)
+        }
+    }
 }
 
-/// Stages the credentials at `path`, gives `account` the identity they prove and refuses a login another enabled account holds.
+/// The command and environment of a login that writes into `home`, once that home proves isolated.
+fn login_in_home(
+    target: &LoginTarget,
+    dir_key: &Path,
+    config: Option<&LocalLoginConfig>,
+    provider: &str,
+    home: &Path,
+) -> Result<(LocalLoginCommand, LoginEnv), LocalLoginOutcome> {
+    let refused = |reason: Cow<'static, str>| LocalLoginOutcome::Refused { reason };
+    verify_isolated_cli_home(home, target.user_home.as_deref().as_slice()).map_err(|error| {
+        tracing::warn!(provider, %error, "sign-in refused: its home is not isolated");
+        refused("isolated home overlaps a live CLI home".into())
+    })?;
+    let command = login_command(config, &*target.providers, provider, home)
+        .ok_or_else(|| refused(NO_CLI_LOGIN.into()))?
+        .map_err(|reason| {
+            tracing::warn!(code = "login_command_unavailable", provider, %reason, "sign-in refused: its CLI cannot run on this machine");
+            refused(reason.into())
+        })?;
+    make_login_dirs(home).map_err(|error| {
+        tracing::warn!(provider, %error, "sign-in folders not created");
+        LocalLoginOutcome::SpawnFailed
+    })?;
+    let parent = |key: &str| std::env::var_os(key);
+    let env = login_env(&parent, target.providers.catalog(), provider, home, dir_key).map_err(
+        |error| {
+            tracing::warn!(provider, %error, "sign-in refused: it has no environment");
+            refused("sign-in environment unavailable".into())
+        },
+    )?;
+    Ok((command, env))
+}
+
+/// Stages the login at `path`, gives `account` the identity it proves and refuses one that names two accounts or that another enabled account holds.
 pub(crate) async fn admit_import(
     daemon: &AkortDaemon,
     pool: &AccountPool,
@@ -570,34 +632,45 @@ pub(crate) async fn admit_import(
     let owner_uid = pool.owner_uid();
     let (state_dir, provider) = (pool.state_dir().to_path_buf(), account.provider.clone());
     let source_home = PathBuf::from(path);
-    let (credentials, login) = tokio::task::spawn_blocking(move || {
-        let staged = stage_detected_credentials(&state_dir, &provider, &source_home, owner_uid)?;
-        let login = staged
-            .credentials()
-            .and_then(|bytes| identify(&provider, bytes, &source_home, owner_uid));
-        Ok::<_, AccountError>((staged, login))
+    let providers = Arc::clone(daemon.account_providers());
+    let user_home = daemon.user_home().map(Path::to_path_buf);
+    let staging = Arc::clone(&providers);
+    let (login, identity) = tokio::task::spawn_blocking(move || {
+        let user_home = user_home.or_else(env_user_home);
+        let login = stage_login(
+            &*staging,
+            &state_dir,
+            &provider,
+            &source_home,
+            user_home.as_deref(),
+            owner_uid,
+        )?;
+        let identity = identify(&*staging, &login)?;
+        Ok::<_, AccountError>((login, identity))
     })
     .await
     .map_err(failed)??;
-    LoginIdentity::apply(login.as_ref(), account);
+    LoginIdentity::apply(identity.as_ref(), account);
 
     let provider = account.provider.clone();
     let lock = lock_provider(&provider).await;
-    if let Some(login) = login.filter(|_| enabled) {
+    if let Some(identity) = identity.filter(|_| enabled) {
         let of = provider.clone();
         let accounts = writer_read(daemon, move |sql| active_accounts(sql, &of)).await?;
         let same = tokio::task::spawn_blocking(move || {
-            find_same_login(&provider, &login, accounts, owner_uid)
+            find_same_login(&*providers, &provider, &identity, accounts, owner_uid)
         });
         if let Some(active) = same.await.map_err(failed)? {
             return Err(already_active(account, active));
         }
     }
     Ok(AdmittedImport {
-        credentials,
+        login,
         _provider: lock,
     })
 }
 
+#[cfg(all(test, unix))]
+mod port_tests;
 #[cfg(all(test, unix))]
 mod tests;

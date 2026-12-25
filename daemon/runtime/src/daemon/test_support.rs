@@ -1,6 +1,8 @@
 //! Seeding and whole-daemon reads for tests that open an [`AkortDaemon`].
 
 #[doc(hidden)]
+pub mod account_port;
+#[doc(hidden)]
 pub mod revoked_reads;
 
 use std::collections::BTreeSet;
