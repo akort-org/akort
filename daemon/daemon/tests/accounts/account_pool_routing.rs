@@ -104,7 +104,13 @@ async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) -> v1::Rece
 
 async fn list_sources(daemon: &AkortDaemon) -> Vec<v1::AccountSource> {
     daemon
-        .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
+        .read_account_sources(
+            &owner(),
+            v1::ListAccountSourcesRequest {
+                window: None,
+                ..Default::default()
+            },
+        )
         .await
         .expect("list account sources")
         .rows

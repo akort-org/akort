@@ -705,6 +705,7 @@ pub fn list_import_items_request(
 pub fn list_account_sources_request(window: v1::Window) -> v1::ListAccountSourcesRequest {
     v1::ListAccountSourcesRequest {
         window: Some(window),
+        ..Default::default()
     }
 }
 

@@ -1247,6 +1247,7 @@ impl Shared {
             rows: out,
             at: None,
             accounts_root: Some(ACCOUNTS_ROOT.to_owned()),
+            ..Default::default()
         })
     }
 
@@ -2280,6 +2281,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2298,6 +2300,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2314,6 +2317,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             })
             .await;
         assert!(matches!(bad, Err(ClientError::InvalidArgument(_))));

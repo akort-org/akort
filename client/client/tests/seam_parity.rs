@@ -7346,6 +7346,7 @@ async fn list_sources(
                     filter: filter.into(),
                     ..common::window(page_size, token).expect("window")
                 }),
+                ..Default::default()
             })
             .await,
     )

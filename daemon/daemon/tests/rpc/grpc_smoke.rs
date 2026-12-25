@@ -5537,6 +5537,7 @@ async fn wave4_rpcs_are_served_behind_authentication() {
     routing
         .list_account_sources(v1::ListAccountSourcesRequest {
             window: window(10, ""),
+            ..Default::default()
         })
         .await
         .expect("ListAccountSources is served");

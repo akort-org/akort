@@ -3218,6 +3218,7 @@ impl Shared {
                         }),
                         ..Default::default()
                     }),
+                    ..Default::default()
                 })?;
                 if let Some(src) = page.rows.iter().find(|s| ref_id(&s.r#ref) == req.source_id) {
                     found = Some((src.harness_key.clone(), src.kind));

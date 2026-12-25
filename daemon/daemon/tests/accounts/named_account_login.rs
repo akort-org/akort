@@ -93,7 +93,13 @@ impl Host {
 
     async fn listed(&self) -> v1::ListAccountSourcesResponse {
         self.daemon
-            .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
+            .read_account_sources(
+                &owner(),
+                v1::ListAccountSourcesRequest {
+                    window: None,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list account sources")
     }
@@ -449,7 +455,13 @@ async fn a_replay_after_a_restart_never_signs_in_over_the_account_it_added() {
         "the settled receipt starts no login"
     );
     let rows = restarted
-        .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
+        .read_account_sources(
+            &owner(),
+            v1::ListAccountSourcesRequest {
+                window: None,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
         .rows;

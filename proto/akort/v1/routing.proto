@@ -609,6 +609,8 @@ message AccountSource {
 
 message ListAccountSourcesRequest {
   Window window = 1;
+  // Honoured only without a page token.
+  bool scan_local_logins = 2;
 }
 message ListAccountSourcesResponse {
   repeated AccountSource rows = 1;
@@ -616,6 +618,70 @@ message ListAccountSourcesResponse {
   Cursor at = 3;
   // Absolute folder on this host that holds every account home, as <accounts_root>/<harness_key>/<account id>.
   optional string accounts_root = 4;
+  // First page only, in display order.
+  repeated ProviderDescriptor providers = 5;
+  // Set exactly when a scan was asked for and ran.
+  LocalLoginScan local_logins = 6;
+}
+
+message ProviderBadge {
+  string letters = 1;
+  uint32 fill_rgb = 2;
+  uint32 edge_rgb = 3;
+  uint32 text_rgb = 4;
+}
+
+message ProviderHooks {
+  bool auth_import = 1;
+  bool identity = 2;
+  bool browser_login = 3;
+  bool endpoint = 4;
+  bool isolated_home = 5;
+  bool endpoint_accepts_stored_key = 6;
+}
+
+message ProviderDescriptor {
+  string provider_key = 1;
+  string harness_key = 2;
+  string label = 3;
+  string account_label = 4;
+  string subscription = 5;
+  string terminal_command = 6;
+  ProviderBadge badge = 7;
+  ProviderHooks hooks = 8;
+  repeated Capability turn_support = 9;
+  // Why the sign-in cannot run on this machine; empty when it can.
+  string login_blocker = 10;
+}
+
+enum LoginKeyStrength {
+  LOGIN_KEY_STRENGTH_ACCOUNT = 0;
+  LOGIN_KEY_STRENGTH_API_KEY = 1;
+  LOGIN_KEY_STRENGTH_TOKEN = 2;
+}
+
+// key is a public id or a hash, never a secret.
+message DetectedLoginKey {
+  string key = 1;
+  optional LoginKeyStrength strength = 2;
+}
+
+message DetectedLogin {
+  string provider_key = 1;
+  string source_path = 2;
+  repeated DetectedLoginKey keys = 3;
+}
+
+message LocalLoginIssue {
+  string provider_key = 1;
+  string source_path = 2;
+  string reason = 3;
+  bool uncopyable = 4;
+}
+
+message LocalLoginScan {
+  repeated DetectedLogin logins = 1;
+  repeated LocalLoginIssue issues = 2;
 }
 
 message AddAccountSourceRequest {

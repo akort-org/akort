@@ -2029,6 +2029,151 @@ fn wave4_model_governance_and_account_sources() {
 }
 
 #[test]
+fn account_sources_carry_provider_descriptors_and_local_logins() {
+    const NONE: Option<&str> = None;
+    let layouts: [(&str, &[(&str, i32, Type, Option<&str>)]); 9] = [
+        (
+            "ListAccountSourcesRequest",
+            &[
+                ("window", 1, Type::Message, Some(".akort.v1.Window")),
+                ("scan_local_logins", 2, Type::Bool, NONE),
+            ],
+        ),
+        (
+            "ListAccountSourcesResponse",
+            &[
+                ("rows", 1, Type::Message, Some(".akort.v1.AccountSource")),
+                ("page", 2, Type::Message, Some(".akort.v1.PageInfo")),
+                ("at", 3, Type::Message, Some(".akort.v1.Cursor")),
+                ("accounts_root", 4, Type::String, NONE),
+                (
+                    "providers",
+                    5,
+                    Type::Message,
+                    Some(".akort.v1.ProviderDescriptor"),
+                ),
+                (
+                    "local_logins",
+                    6,
+                    Type::Message,
+                    Some(".akort.v1.LocalLoginScan"),
+                ),
+            ],
+        ),
+        (
+            "ProviderBadge",
+            &[
+                ("letters", 1, Type::String, NONE),
+                ("fill_rgb", 2, Type::Uint32, NONE),
+                ("edge_rgb", 3, Type::Uint32, NONE),
+                ("text_rgb", 4, Type::Uint32, NONE),
+            ],
+        ),
+        (
+            "ProviderHooks",
+            &[
+                ("auth_import", 1, Type::Bool, NONE),
+                ("identity", 2, Type::Bool, NONE),
+                ("browser_login", 3, Type::Bool, NONE),
+                ("endpoint", 4, Type::Bool, NONE),
+                ("isolated_home", 5, Type::Bool, NONE),
+                ("endpoint_accepts_stored_key", 6, Type::Bool, NONE),
+            ],
+        ),
+        (
+            "ProviderDescriptor",
+            &[
+                ("provider_key", 1, Type::String, NONE),
+                ("harness_key", 2, Type::String, NONE),
+                ("label", 3, Type::String, NONE),
+                ("account_label", 4, Type::String, NONE),
+                ("subscription", 5, Type::String, NONE),
+                ("terminal_command", 6, Type::String, NONE),
+                ("badge", 7, Type::Message, Some(".akort.v1.ProviderBadge")),
+                ("hooks", 8, Type::Message, Some(".akort.v1.ProviderHooks")),
+                (
+                    "turn_support",
+                    9,
+                    Type::Message,
+                    Some(".akort.v1.Capability"),
+                ),
+                ("login_blocker", 10, Type::String, NONE),
+            ],
+        ),
+        (
+            "DetectedLoginKey",
+            &[
+                ("key", 1, Type::String, NONE),
+                (
+                    "strength",
+                    2,
+                    Type::Enum,
+                    Some(".akort.v1.LoginKeyStrength"),
+                ),
+            ],
+        ),
+        (
+            "DetectedLogin",
+            &[
+                ("provider_key", 1, Type::String, NONE),
+                ("source_path", 2, Type::String, NONE),
+                ("keys", 3, Type::Message, Some(".akort.v1.DetectedLoginKey")),
+            ],
+        ),
+        (
+            "LocalLoginIssue",
+            &[
+                ("provider_key", 1, Type::String, NONE),
+                ("source_path", 2, Type::String, NONE),
+                ("reason", 3, Type::String, NONE),
+                ("uncopyable", 4, Type::Bool, NONE),
+            ],
+        ),
+        (
+            "LocalLoginScan",
+            &[
+                ("logins", 1, Type::Message, Some(".akort.v1.DetectedLogin")),
+                (
+                    "issues",
+                    2,
+                    Type::Message,
+                    Some(".akort.v1.LocalLoginIssue"),
+                ),
+            ],
+        ),
+    ];
+    for (name, fields) in layouts {
+        let message = message(name);
+        assert_eq!(message.field.len(), fields.len(), "{name} field count");
+        for (field, number, kind, type_name) in fields {
+            assert_field(&message, field, *number, *kind, *type_name);
+        }
+    }
+    for (name, repeated) in [
+        ("ListAccountSourcesResponse", "providers"),
+        ("ProviderDescriptor", "turn_support"),
+        ("DetectedLogin", "keys"),
+        ("LocalLoginScan", "logins"),
+        ("LocalLoginScan", "issues"),
+    ] {
+        let message = message(name);
+        assert_eq!(
+            field(&message, repeated).label(),
+            Label::Repeated,
+            "{name}.{repeated} repeated"
+        );
+    }
+    assert_enum(
+        "LoginKeyStrength",
+        &[
+            "LOGIN_KEY_STRENGTH_ACCOUNT",
+            "LOGIN_KEY_STRENGTH_API_KEY",
+            "LOGIN_KEY_STRENGTH_TOKEN",
+        ],
+    );
+}
+
+#[test]
 fn wave4_browser_extension_contract() {
     for (method, input, output) in [
         (

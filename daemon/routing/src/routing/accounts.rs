@@ -2942,6 +2942,7 @@ pub fn list_account_sources(
         rows: out,
         at: None,
         accounts_root: None,
+        ..Default::default()
     })
 }
 
@@ -4732,6 +4733,7 @@ mod tests {
                         }),
                         ..Default::default()
                     }),
+                    ..Default::default()
                 },
             )
         };

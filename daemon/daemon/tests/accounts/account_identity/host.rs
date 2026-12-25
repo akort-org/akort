@@ -366,7 +366,13 @@ impl Host {
         let id = source_id(provider, name);
         let listed = self
             .daemon
-            .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
+            .read_account_sources(
+                &owner(),
+                v1::ListAccountSourcesRequest {
+                    window: None,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         let row = listed

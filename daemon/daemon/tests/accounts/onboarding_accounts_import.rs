@@ -110,7 +110,13 @@ async fn multi_subscription_derived_isolated_homes_and_invalid_component_guards(
     }
 
     let rows = daemon
-        .read_account_sources(&owner(), v1::ListAccountSourcesRequest { window: None })
+        .read_account_sources(
+            &owner(),
+            v1::ListAccountSourcesRequest {
+                window: None,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
         .rows;

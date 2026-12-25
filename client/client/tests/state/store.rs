@@ -5645,7 +5645,10 @@ mod real_daemon {
             })
         };
         let denied = client
-            .list_account_sources(v1::ListAccountSourcesRequest { window: window() })
+            .list_account_sources(v1::ListAccountSourcesRequest {
+                window: window(),
+                ..Default::default()
+            })
             .await;
         assert!(
             matches!(denied, Err(ClientError::Unauthorized(_))),

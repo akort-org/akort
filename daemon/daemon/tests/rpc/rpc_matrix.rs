@@ -581,7 +581,7 @@ async fn drive_routing(live: &Live, m: &mut Matrix) {
             role_key: ids::ROLE_PROBE.into(),
             model_key: ids::MODEL_CLAUDE_OPUS.into(),
         }),
-        list_account_sources(v1::ListAccountSourcesRequest { window: win() }),
+        list_account_sources(v1::ListAccountSourcesRequest { window: win(), ..Default::default() }),
         register_harness(cmd!(RegisterHarnessRequest)),
         discover_models(cmd!(DiscoverModelsRequest)),
         connect_account(cmd!(ConnectAccountRequest)),
@@ -1198,7 +1198,10 @@ async fn host_admin_and_owner_only_reads_deny_the_wrong_callers() {
         "agent GetModelApprovalPolicy",
     );
 
-    let sources = || v1::ListAccountSourcesRequest { window: win() };
+    let sources = || v1::ListAccountSourcesRequest {
+        window: win(),
+        ..Default::default()
+    };
     live.routing(&live.owner())
         .list_account_sources(sources())
         .await
@@ -1222,6 +1225,7 @@ async fn host_admin_and_owner_only_reads_deny_the_wrong_callers() {
         live.routing(&live.owner())
             .list_account_sources(v1::ListAccountSourcesRequest {
                 window: foreign_window,
+                ..Default::default()
             })
             .await,
         Code::NotFound,

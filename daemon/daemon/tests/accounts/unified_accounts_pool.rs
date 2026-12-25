@@ -3721,7 +3721,13 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
     common::assert_accepted(&added_b);
 
     let listed = daemon
-        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .read_account_sources(
+            &owner,
+            v1::ListAccountSourcesRequest {
+                window: None,
+                ..Default::default()
+            },
+        )
         .await
         .expect("list account sources");
     let ids: Vec<_> = listed
@@ -3767,6 +3773,7 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
                     filter: "harness_key=local_v1".into(),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
         )
         .await
@@ -3797,7 +3804,13 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
         .expect("submit reorder");
     common::assert_accepted(&reordered);
     let listed = daemon
-        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .read_account_sources(
+            &owner,
+            v1::ListAccountSourcesRequest {
+                window: None,
+                ..Default::default()
+            },
+        )
         .await
         .expect("list after reorder");
     assert_eq!(
@@ -3832,7 +3845,13 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
         common::assert_rejected(&rejected, v1::IssueCode::InvalidArgument);
     }
     let listed = daemon
-        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .read_account_sources(
+            &owner,
+            v1::ListAccountSourcesRequest {
+                window: None,
+                ..Default::default()
+            },
+        )
         .await
         .expect("list unchanged after rejected reorders");
     assert_eq!(
@@ -3856,7 +3875,13 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
         .expect("submit remove");
     common::assert_accepted(&removed);
     let listed = daemon
-        .read_account_sources(&owner, v1::ListAccountSourcesRequest { window: None })
+        .read_account_sources(
+            &owner,
+            v1::ListAccountSourcesRequest {
+                window: None,
+                ..Default::default()
+            },
+        )
         .await
         .expect("list after remove");
     assert_eq!(
@@ -3914,6 +3939,7 @@ async fn f501_account_sources_page_stably_and_reject_garbage_tokens() {
                         }),
                         ..Default::default()
                     }),
+                    ..Default::default()
                 },
             )
             .await
@@ -3948,6 +3974,7 @@ async fn f501_account_sources_page_stably_and_reject_garbage_tokens() {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
         )
         .await
