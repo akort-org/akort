@@ -111,6 +111,8 @@ pub const NO_ROUTE_REASON: &str = "No connected account can run this thread. Con
 /// The same refusal when an account exists but admits no new launch right now.
 pub const ROUTES_BUSY_REASON: &str =
     "Every connected account is busy or rate limited. Try again shortly.";
+/// The same refusal when an account exists but its private home folder is not the one Akort made for it.
+pub const ACCOUNT_HOME_REASON: &str = "A connected account's home folder is missing or was changed, so Akort will not run it. Remove that account in Settings and connect it again, then send again.";
 
 /// A typed rejection: the command was validly addressed but refused. Boxed to keep `Result` small.
 #[derive(Debug, Clone, PartialEq)]
