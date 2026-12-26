@@ -8,6 +8,8 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::children::{Children, HANDOVER_ENV};
+
 /// How long a started desktop may take to attach before another click starts one more.
 pub(super) const LAUNCH_GRACE: Duration = Duration::from_secs(15);
 
@@ -51,13 +53,17 @@ fn resolve(desktop_bin: Option<&Path>, install_path: &Path) -> Option<PathBuf> {
 pub(super) struct Launched {
     pid: Option<u32>,
     at: Instant,
+    /// Attachments the hub had counted by then.
+    attachments: u64,
     reaper: JoinHandle<()>,
 }
 
 impl Launched {
-    /// Whether it is still alive and young enough to attach soon.
-    pub(super) fn starting(&self) -> bool {
-        !self.reaper.is_finished() && self.at.elapsed() < LAUNCH_GRACE
+    /// Whether it is still alive, no desktop has attached since, and it is young enough to do so soon.
+    pub(super) fn starting(&self, attachments: u64) -> bool {
+        attachments == self.attachments
+            && !self.reaper.is_finished()
+            && self.at.elapsed() < LAUNCH_GRACE
     }
 
     pub(super) fn pid(&self) -> Option<u32> {
@@ -71,6 +77,8 @@ pub(super) fn launch(
     install_path: &Path,
     state_dir: &Path,
     activation_token: Option<String>,
+    attachments: u64,
+    children: &Children,
 ) -> Result<Launched, LaunchError> {
     let binary = resolve(desktop_bin, install_path).ok_or(LaunchError::NotFound)?;
     let mut command = Command::new(&binary);
@@ -78,7 +86,8 @@ pub(super) fn launch(
         .arg("--state-dir")
         .arg(state_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null());
+        .stdout(Stdio::null())
+        .env_remove(HANDOVER_ENV);
     // akortd's own token, if any, was meant for another window.
     match activation_token {
         Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
@@ -96,8 +105,16 @@ pub(super) fn launch(
     })?;
     let pid = child.id();
     tracing::info!(path = %binary.display(), pid, "started the desktop");
+    if let Some(pid) = pid {
+        children.insert(pid);
+    }
+    let children = children.clone();
     let reaper = tokio::spawn(async move {
-        match child.wait().await {
+        let ended = child.wait().await;
+        if let Some(pid) = pid {
+            children.remove(pid);
+        }
+        match ended {
             Ok(status) if status.success() => tracing::info!(pid, "the desktop exited"),
             Ok(status) => tracing::warn!(
                 code = "desktop_exit_failed",
@@ -113,6 +130,7 @@ pub(super) fn launch(
     Ok(Launched {
         pid,
         at: Instant::now(),
+        attachments,
         reaper,
     })
 }

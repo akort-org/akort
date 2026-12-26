@@ -45,11 +45,30 @@ pub(super) async fn follow(session: &Session, connection: &Connection, name: &st
             last = Some(found);
         }
         match events.next().await {
-            Some(Ok(_)) => {}
+            Some(Ok(event)) => {
+                // Also when the same connection takes the name again: it has forgotten its items.
+                if former_owner(&event).is_some_and(|former| {
+                    registered_with
+                        .as_ref()
+                        .is_some_and(|owner| owner.as_str() == former)
+                }) {
+                    registered_with = None;
+                }
+            }
             Some(Err(error)) => return error.to_string(),
             None => return "the connection was closed".to_owned(),
         }
     }
+}
+
+/// Who lost the watcher's name, if `event` says so.
+fn former_owner(event: &zbus::Message) -> Option<String> {
+    let header = event.header();
+    if header.member()?.as_str() != "NameOwnerChanged" {
+        return None;
+    }
+    let (_, former, _): (String, String, String) = event.body().deserialize().ok()?;
+    Some(former).filter(|former| !former.is_empty())
 }
 
 fn log(found: &Found) {

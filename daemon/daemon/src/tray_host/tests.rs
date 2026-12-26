@@ -136,7 +136,7 @@ async fn an_attached_desktop_is_raised_and_told_to_quit() {
     .await;
     settle(&mut host).await;
     let view = port.view.borrow().clone();
-    assert!(view.visible && view.quitting);
+    assert!(view.visible && view.actions == TrayActions::None);
     assert_eq!(view.status, STOPPING, "the late Open changed nothing");
 }
 
@@ -153,20 +153,9 @@ async fn a_desktop_that_cannot_be_opened_is_named_in_the_status() {
     assert_eq!(port.view.borrow().status, STOPPING);
 }
 
+/// A desktop beside akortd that notes each start and runs until `go` exists; returns the notes.
 #[cfg(unix)]
-async fn ended(host: &TrayHost) {
-    let ended = async {
-        while host.launched.as_ref().unwrap().starting() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    timeout(LIMIT, ended).await.expect("the script ends");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn clicks_while_a_desktop_starts_open_only_one() {
-    let dir = TempDir::new();
+fn waiting_desktop(dir: &TempDir) -> PathBuf {
     let runs = dir.path().join("runs");
     let script = dir.path().join("akort-desktop");
     let text = format!(
@@ -181,6 +170,24 @@ async fn clicks_while_a_desktop_starts_open_only_one() {
         .arg(&text)
         .status();
     assert!(written.unwrap().success());
+    runs
+}
+
+#[cfg(unix)]
+async fn ended(host: &TrayHost) {
+    let ended = async {
+        while host.launched.as_ref().unwrap().starting(0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LIMIT, ended).await.expect("the script ends");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clicks_while_a_desktop_starts_open_only_one() {
+    let dir = TempDir::new();
+    let runs = waiting_desktop(&dir);
     let (port, mut host) = host(&dir, false);
     host.handle().ready(&Arc::new(DesktopHub::new()));
     for _ in 0..3 {
@@ -188,7 +195,7 @@ async fn clicks_while_a_desktop_starts_open_only_one() {
     }
     settle(&mut host).await;
     let first = host.launched.as_ref().expect("launched").pid();
-    assert!(host.launched.as_ref().unwrap().starting());
+    assert!(host.launched.as_ref().unwrap().starting(0));
     std::fs::write(dir.path().join("go"), b"").unwrap();
     ended(&host).await;
     assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
@@ -197,6 +204,40 @@ async fn clicks_while_a_desktop_starts_open_only_one() {
     assert_ne!(host.launched.as_ref().expect("again").pid(), first);
     ended(&host).await;
     assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\nrun\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_desktop_that_attached_once_no_longer_holds_back_a_click() {
+    let dir = TempDir::new();
+    waiting_desktop(&dir);
+    let (port, mut host) = host(&dir, false);
+    let hub = Arc::new(DesktopHub::new());
+    drop(hub.attach("before".into()).unwrap());
+    host.handle().ready(&hub);
+    port.commands.send(open()).unwrap();
+    port.commands.send(open()).unwrap();
+    settle(&mut host).await;
+    let first = host.launched.as_ref().expect("launched").pid();
+    assert_eq!(
+        host.children.handover(),
+        first.map(|pid| pid.to_string().into())
+    );
+
+    drop(hub.attach("ui".into()).unwrap());
+    port.commands.send(open()).unwrap();
+    settle(&mut host).await;
+    let second = host.launched.as_ref().expect("launched").pid();
+    assert_ne!(second, first, "the first one still runs, but was there");
+    let both = host.children.handover().unwrap().into_string().unwrap();
+    assert_eq!(both.split(',').count(), 2);
+    std::fs::write(dir.path().join("go"), b"").unwrap();
+    let reaped = async {
+        while host.children.handover().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LIMIT, reaped).await.expect("both are reaped");
 }
 
 #[test]

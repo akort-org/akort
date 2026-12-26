@@ -67,8 +67,8 @@ fn kind(id: ItemId, view: &TrayView) -> ItemKind {
         ItemId::Header if view.status.is_empty() => text(APP_NAME, false),
         ItemId::Header => text(&view.status, false),
         ItemId::HeaderSeparator | ItemId::QuitSeparator => ItemKind::Separator,
-        ItemId::Open => text("Open Akort", !view.quitting),
-        ItemId::Quit => text("Quit Akort", !view.quitting),
+        ItemId::Open => text("Open Akort", view.actions.open()),
+        ItemId::Quit => text("Quit Akort", view.actions.quit()),
     }
 }
 
@@ -79,22 +79,29 @@ pub(crate) fn command(
     activation_token: Option<String>,
 ) -> Option<TrayCommand> {
     match id {
-        _ if view.quitting => None,
-        ItemId::Header | ItemId::HeaderSeparator | ItemId::QuitSeparator => None,
-        ItemId::Open => Some(TrayCommand::Open { activation_token }),
-        ItemId::Quit => Some(TrayCommand::Quit),
+        ItemId::Open if view.actions.open() => Some(TrayCommand::Open { activation_token }),
+        ItemId::Quit if view.actions.quit() => Some(TrayCommand::Quit),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TrayActions;
 
-    fn view(quitting: bool) -> TrayView {
+    /// The actions with whether Open and Quit work.
+    const ACTIONS: [(TrayActions, bool, bool); 3] = [
+        (TrayActions::All, true, true),
+        (TrayActions::QuitOnly, false, true),
+        (TrayActions::None, false, false),
+    ];
+
+    fn view(actions: TrayActions) -> TrayView {
         TrayView {
             visible: true,
             status: "Akort · Running".to_owned(),
-            quitting,
+            actions,
         }
     }
 
@@ -107,14 +114,14 @@ mod tests {
 
     #[test]
     fn the_menu_is_header_open_quit() {
-        for quitting in [false, true] {
-            let kinds = items(&view(quitting)).map(|item| item.kind);
+        for (actions, open, quit) in ACTIONS {
+            let kinds = items(&view(actions)).map(|item| item.kind);
             let expected = [
                 text("Akort · Running", false),
                 ItemKind::Separator,
-                text("Open Akort", !quitting),
+                text("Open Akort", open),
                 ItemKind::Separator,
-                text("Quit Akort", !quitting),
+                text("Quit Akort", quit),
             ];
             assert_eq!(kinds, expected);
         }
@@ -133,16 +140,18 @@ mod tests {
 
     #[test]
     fn only_enabled_items_are_commands() {
-        for id in ItemId::ALL {
-            let expected = match id {
-                ItemId::Open => Some(TrayCommand::Open {
-                    activation_token: Some("t".to_owned()),
-                }),
-                ItemId::Quit => Some(TrayCommand::Quit),
-                _ => None,
-            };
-            assert_eq!(command(id, &view(false), Some("t".to_owned())), expected);
-            assert_eq!(command(id, &view(true), Some("t".to_owned())), None);
+        for (actions, open, quit) in ACTIONS {
+            for id in ItemId::ALL {
+                let expected = match id {
+                    ItemId::Open => open.then(|| TrayCommand::Open {
+                        activation_token: Some("t".to_owned()),
+                    }),
+                    ItemId::Quit => quit.then_some(TrayCommand::Quit),
+                    _ => None,
+                };
+                let got = command(id, &view(actions), Some("t".to_owned()));
+                assert_eq!(got, expected, "{actions:?} {id:?}");
+            }
         }
     }
 }

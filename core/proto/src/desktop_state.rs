@@ -57,7 +57,7 @@ pub fn read_keep_running(state_dir: &Path) -> (bool, Option<DesktopStateProblem>
     }
 }
 
-/// Whether the tray Quit came after this process started; `false` for a missing file, and with a problem for an unusable one.
+/// Whether the tray Quit came after this process started, or in the same millisecond; `false` for a missing file, and with a problem for an unusable one.
 pub fn quit_after(
     state_dir: &Path,
     process_started_ms: u64,
@@ -65,7 +65,7 @@ pub fn quit_after(
     match read(state_dir, QUIT_FILE) {
         Ok(None) => (false, None),
         Ok(Some(text)) => match text.parse::<u64>() {
-            Ok(quit_ms) => (quit_ms > process_started_ms, None),
+            Ok(quit_ms) => (quit_ms >= process_started_ms, None),
             Err(_) => (false, Some(unknown(QUIT_FILE, &text))),
         },
         Err(problem) => (false, Some(problem)),
@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(quit_after(&dir.0, 0), (false, None), "missing");
         dir.write(QUIT_FILE, "1000\n");
         assert_eq!(quit_after(&dir.0, 999), (true, None));
-        assert_eq!(quit_after(&dir.0, 1000), (false, None));
+        assert_eq!(quit_after(&dir.0, 1000), (true, None));
         assert_eq!(quit_after(&dir.0, 1001), (false, None));
         for garbage in ["", "-5", "soon"] {
             dir.write(QUIT_FILE, garbage);

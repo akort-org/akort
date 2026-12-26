@@ -39,7 +39,10 @@ pub(super) fn show(shell: &dyn Shell, window: HWND, icon: &Icon, text: &str) -> 
     };
     if let Err(error) = shell.notify(NIM_ADD, &data) {
         // An add that timed out may have worked, and "TaskbarCreated" also comes while the icon is still there.
-        shell.notify(NIM_MODIFY, &data).map_err(|_| error)?;
+        if shell.notify(NIM_MODIFY, &data).is_err() {
+            return Err(error);
+        }
+        tracing::warn!(code = "tray_add_recovered", %error, "Windows refused a new tray icon and updated the one it has");
     }
     data.Anonymous = NOTIFYICONDATAW_0 {
         uVersion: NOTIFYICON_VERSION_4,

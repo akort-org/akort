@@ -70,8 +70,20 @@ impl Akortd {
         let state = home.join("state");
         fs::create_dir(&home).expect("home");
         akort_daemon::ipc::ensure_private_dir(&state).expect("state dir");
+        let program = Command::new(env!("CARGO_BIN_EXE_akortd"));
+        Self::start_as(program, home, state, bus, flags).await
+    }
+
+    /// `program` becomes akortd once it gets the arguments.
+    async fn start_as(
+        mut program: Command,
+        home: PathBuf,
+        state: PathBuf,
+        bus: &str,
+        flags: &[&str],
+    ) -> Self {
         let log = home.join("log");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_akortd"))
+        let mut child = program
             .env_clear()
             .env("RUST_LOG", "info")
             .env("HOME", &home)
@@ -236,6 +248,7 @@ fn fake_desktop(dir: &Path) -> (PathBuf, PathBuf) {
         r#"#!/bin/sh
 out='{}'/$$
 mkdir "$out.tmp"
+printf '%s' "${{AKORTD_LAUNCHED_DESKTOPS-unset}}" >"$out.tmp/handed"
 printf '%s\n' "$@" >"$out.tmp/args"
 printf '%s' "${{XDG_ACTIVATION_TOKEN-unset}}" >"$out.tmp/token"
 ls -l /proc/$$/fd >"$out.tmp/fds"
@@ -314,7 +327,7 @@ async fn the_icon_opens_raises_and_quits() {
 
     let mut desktop = akortd.attach("ui-1").await;
     assert!(!desktop.reports(DesktopTrayState::Visible).await);
-    let started = now_ms() - 1;
+    let started = now_ms();
     icon.activate(None).await;
     assert_eq!(
         desktop.next().await,
@@ -395,6 +408,61 @@ async fn without_the_flag_there_is_no_tray() {
     assert!(!threads.contains(&"akort-tray".to_owned()), "{threads:?}");
     assert!(!bus.has_name(&akortd.item_name()).await);
     assert!(watcher.nothing_registered());
+    akortd.terminate();
+    akortd.exits_cleanly().await;
+}
+
+/// A shell in the place of the akortd before a re-exec: it starts a "desktop", then becomes the successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_reaps_the_desktop_it_was_handed() {
+    let dir = TestDir::new();
+    let Some(bus) = PrivateBus::start(dir.path()) else {
+        return;
+    };
+    let mut watcher = Watcher::start(&bus).await;
+    let (program, launches) = fake_desktop(dir.path());
+    let home = dir.path().join("a");
+    let state = home.join("state");
+    fs::create_dir(&home).expect("home");
+    akort_daemon::ipc::ensure_private_dir(&state).expect("state dir");
+    let (go, pid_file) = (home.join("go"), home.join("pid"));
+    let mut shell = Command::new("/bin/sh");
+    let script = r#"
+go=$1; pid_file=$2; akortd=$3; shift 3
+(while [ -d "${go%/*}" ] && [ ! -e "$go" ]; do sleep 0.02; done) </dev/null >/dev/null 2>&1 &
+printf %s "$!" >"$pid_file"
+AKORTD_LAUNCHED_DESKTOPS=$!,1 exec "$akortd" "$@"
+"#;
+    shell
+        .args(["-c", script, "sh"])
+        .args([&go, &pid_file])
+        .arg(env!("CARGO_BIN_EXE_akortd"));
+    let flags = ["--tray", "--desktop-bin", program.to_str().expect("utf8")];
+    let mut akortd = Akortd::start_as(shell, home, state, &bus.address, &flags).await;
+    let icon = Icon {
+        name: watcher.registered().await,
+        bus: bus.connect().await,
+    };
+    let desktop = fs::read_to_string(&pid_file).expect("pid");
+    let desktop = PathBuf::from("/proc").join(desktop);
+    let parent = fs::read_to_string(desktop.join("status")).expect("still running");
+    let parent = parent.lines().find_map(|line| line.strip_prefix("PPid:"));
+    assert_eq!(parent.map(str::trim), Some(&*akortd.pid().to_string()));
+    fs::write(&go, b"").expect("go");
+    let gone = async {
+        while desktop.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let gone = timeout(LIMIT, gone).await;
+    assert!(gone.is_ok(), "a zombie is left: {}", akortd.logged());
+
+    icon.activate(None).await;
+    let run = finished_run(&launches).await;
+    let handed = fs::read_to_string(run.join("handed")).expect("a record");
+    assert_eq!(handed, "unset");
+    let token = fs::read_to_string(run.join("token")).expect("a record");
+    assert_eq!(token, "unset", "akortd's own token is not for the desktop");
     akortd.terminate();
     akortd.exits_cleanly().await;
 }

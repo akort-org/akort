@@ -26,8 +26,26 @@ pub struct TrayView {
     pub visible: bool,
     /// Text of the disabled menu header, also the tooltip.
     pub status: String,
-    /// Disables "Open Akort" and "Quit Akort".
-    pub quitting: bool,
+    pub actions: TrayActions,
+}
+
+/// Which items of the menu work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrayActions {
+    #[default]
+    All,
+    QuitOnly,
+    None,
+}
+
+impl TrayActions {
+    pub const fn open(self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub const fn quit(self) -> bool {
+        matches!(self, Self::All | Self::QuitOnly)
+    }
 }
 
 /// What the user asked for.

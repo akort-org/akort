@@ -120,6 +120,12 @@ impl Service {
     }
 }
 
+async fn own_the_name(connection: &Connection) {
+    let takeover = RequestNameFlags::AllowReplacement | RequestNameFlags::ReplaceExisting;
+    let owned = connection.request_name_with_flags(NAME, takeover);
+    assert_eq!(owned.await.unwrap(), RequestNameReply::PrimaryOwner);
+}
+
 /// The part of a bar that collects status icons.
 pub(super) struct Watcher {
     connection: Connection,
@@ -137,14 +143,18 @@ impl Watcher {
         };
         let connection = bus.connect().await;
         connection.object_server().at(PATH, service).await.unwrap();
-        let takeover = RequestNameFlags::AllowReplacement | RequestNameFlags::ReplaceExisting;
-        let owned = connection.request_name_with_flags(NAME, takeover);
-        assert_eq!(owned.await.unwrap(), RequestNameReply::PrimaryOwner);
+        own_the_name(&connection).await;
         Self {
             connection,
             host,
             items,
         }
+    }
+
+    /// A bar that starts its tray again on the same connection: the items it knew are gone.
+    pub(super) async fn take_the_name_again(&self) {
+        self.connection.release_name(NAME).await.unwrap();
+        own_the_name(&self.connection).await;
     }
 
     pub(super) async fn registered(&mut self) -> String {

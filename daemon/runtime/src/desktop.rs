@@ -1,6 +1,7 @@
 //! Which desktop windows are attached to this akortd, and when a desktop-managed one is no longer needed.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -130,6 +131,7 @@ impl DesktopHub {
             hub: Arc::clone(self),
             instance_id,
             generation,
+            state_dir: String::new(),
         })
     }
 
@@ -174,6 +176,11 @@ impl DesktopHub {
             waker.wake();
         }
         true
+    }
+
+    /// How often a desktop has attached so far, reattachments included.
+    pub fn attachments(&self) -> u64 {
+        self.state.lock().last_generation
     }
 
     /// Sends Quit to every desktop and ends its stream; nothing attaches afterwards.
@@ -253,6 +260,15 @@ pub struct DesktopEvents {
     hub: Arc<DesktopHub>,
     instance_id: String,
     generation: u64,
+    state_dir: String,
+}
+
+impl DesktopEvents {
+    /// Names `state_dir` in every supervision event.
+    fn of(mut self, state_dir: String) -> Self {
+        self.state_dir = state_dir;
+        self
+    }
 }
 
 impl Stream for DesktopEvents {
@@ -276,7 +292,7 @@ impl Stream for DesktopEvents {
             Event::Supervision(v1::DesktopSupervision {
                 managed: state.managed,
                 tray: Some(state.tray as i32),
-                ..Default::default()
+                state_dir: self.state_dir.clone(),
             })
         } else if std::mem::take(&mut entry.raise) {
             Event::Raise(v1::RaiseDesktop {})
@@ -309,6 +325,22 @@ impl Drop for DesktopEvents {
     }
 }
 
+/// The desktop compares this with the canonical form of its own state directory.
+fn canonical(state_dir: &Path) -> Result<String, Status> {
+    let canonical = std::fs::canonicalize(state_dir).map_err(|error| {
+        tracing::error!(code = "state_dir_unresolved", %error, "cannot tell a desktop the state directory");
+        Status::internal("the state directory cannot be resolved")
+    })?;
+    if canonical.to_str().is_none() {
+        tracing::warn!(
+            code = "state_dir_not_unicode",
+            path = %canonical.display(),
+            "a desktop gets the state directory with replacement characters"
+        );
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
 #[tonic::async_trait]
 impl DesktopService for AkortService {
     type AttachDesktopStream = mesh::Revocable<DesktopEvents>;
@@ -329,7 +361,8 @@ impl DesktopService for AkortService {
                 "instance_id must be 1 to {MAX_INSTANCE_ID_BYTES} bytes"
             )));
         }
-        let events = self.daemon.desktop().attach(instance_id)?;
+        let state_dir = canonical(self.daemon.state_dir())?;
+        let events = self.daemon.desktop().attach(instance_id)?.of(state_dir);
         Ok(Response::new(mesh::revocable(authz, events)))
     }
 }

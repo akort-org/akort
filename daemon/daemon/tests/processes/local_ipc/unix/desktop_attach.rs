@@ -41,11 +41,12 @@ async fn next(
         .map(|item| item.map(|event| event.event.expect("event is set")))
 }
 
-fn supervision(managed: bool, tray: v1::DesktopTrayState) -> Event {
+fn supervision(rig: &Rig, managed: bool, tray: v1::DesktopTrayState) -> Event {
+    let state_dir = std::fs::canonicalize(rig.state_dir()).expect("state dir");
     Event::Supervision(v1::DesktopSupervision {
         managed,
         tray: Some(tray as i32),
-        ..Default::default()
+        state_dir: state_dir.to_str().expect("utf8").to_owned(),
     })
 }
 
@@ -55,10 +56,13 @@ async fn the_owner_attaches_over_local_ipc_and_a_dropped_stream_detaches() {
     let hub = rig.daemon.desktop().clone();
     let mut events = attach(&rig, "ui-1").await.expect("owner attaches");
     let first = next(&mut events).await.expect("open").expect("event");
-    assert_eq!(first, supervision(false, v1::DesktopTrayState::Off));
+    assert_eq!(first, supervision(&rig, false, v1::DesktopTrayState::Off));
     hub.set_tray(v1::DesktopTrayState::Visible);
     let changed = next(&mut events).await.expect("open").expect("event");
-    assert_eq!(changed, supervision(false, v1::DesktopTrayState::Visible));
+    assert_eq!(
+        changed,
+        supervision(&rig, false, v1::DesktopTrayState::Visible)
+    );
     assert!(hub.raise());
     let raised = next(&mut events).await.expect("open").expect("event");
     assert_eq!(raised, Event::Raise(v1::RaiseDesktop {}));

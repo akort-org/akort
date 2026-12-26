@@ -11,7 +11,7 @@ use zbus::{Connection, MatchRule, Message, MessageStream};
 
 use self::bus::{PrivateBus, Watcher};
 use super::{Bus, item, item_name, menu, run};
-use crate::{TrayCommand, TrayPort, TrayState, TrayView, host, icon};
+use crate::{TrayActions, TrayCommand, TrayPort, TrayState, TrayView, host, icon};
 
 mod bus;
 
@@ -32,7 +32,7 @@ fn view(visible: bool) -> TrayView {
     TrayView {
         visible,
         status: "Akort · Running".to_owned(),
-        quitting: false,
+        actions: TrayActions::All,
     }
 }
 
@@ -291,7 +291,13 @@ async fn clicks_become_commands() {
     assert_eq!(answer.body().deserialize::<Vec<i32>>().unwrap(), [99]);
     assert_eq!(tray.command().await, Some(TrayCommand::Quit));
 
-    tray.view.send_modify(|view| view.quitting = true);
+    tray.view
+        .send_modify(|view| view.actions = TrayActions::QuitOnly);
+    call(&client, item::PATH, ITEM, "Activate", &(1, 2)).await;
+    click(&client, 5).await;
+    assert_eq!(tray.command().await, Some(TrayCommand::Quit));
+    tray.view
+        .send_modify(|view| view.actions = TrayActions::None);
     call(&client, item::PATH, ITEM, "Activate", &(1, 2)).await;
     click(&client, 5).await;
     assert!(tray.commands.try_recv().is_err());
@@ -313,7 +319,7 @@ async fn a_view_change_is_announced() {
     tray.view.send_replace(TrayView {
         visible: true,
         status: "stop_ping".to_owned(),
-        quitting: true,
+        actions: TrayActions::QuitOnly,
     });
     let mut seen = Vec::new();
     while seen.len() < 3 {
@@ -331,7 +337,7 @@ async fn a_view_change_is_announced() {
                 let expected = [
                     (1, label("stop__ping", false)),
                     (3, label("Open Akort", false)),
-                    (5, label("Quit Akort", false)),
+                    (5, label("Quit Akort", true)),
                 ];
                 assert_eq!(updated, expected);
             }
@@ -392,6 +398,18 @@ async fn a_restarted_watcher_gets_the_item_again() {
     let mut successor = Watcher::start(&bus, true).await;
     assert_eq!(successor.registered().await, item_name());
     tray.becomes(TrayState::Visible).await;
+    tray.finish().await;
+}
+
+#[tokio::test]
+async fn a_watcher_that_takes_its_name_again_gets_the_item_again() {
+    let Some((_bus, mut watcher, _client, tray)) = shown_tray().await else {
+        return;
+    };
+    for _ in 0..3 {
+        watcher.take_the_name_again().await;
+        assert_eq!(watcher.registered().await, item_name());
+    }
     tray.finish().await;
 }
 

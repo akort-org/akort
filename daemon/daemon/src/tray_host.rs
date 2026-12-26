@@ -1,10 +1,12 @@
 //! The daemon's side of the tray icon: what it shows, and what a click on it does.
 
+mod children;
 mod launch;
 #[cfg(test)]
 mod tests;
 
 use std::convert::Infallible;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,13 +14,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use akort_daemon_runtime::desktop::DesktopHub;
 use akort_proto::desktop_state::{QUIT_FILE, read_keep_running};
 use akort_proto::v1::DesktopTrayState;
-use akort_tray::{TrayCommand, TrayPort, TrayState, TrayView};
+use akort_tray::{TrayActions, TrayCommand, TrayPort, TrayState, TrayView};
 use tokio::sync::{mpsc, watch};
 
+use self::children::Children;
+pub use self::children::HANDOVER_ENV;
 use self::launch::{LaunchError, Launched};
 use crate::ipc::write_private_file;
 
 const RUNNING: &str = "Akort · Running";
+const UPDATING: &str = "Akort · Updating…";
 const STOPPING: &str = "Akort · Stopping…";
 const DESKTOP_NOT_FOUND: &str = "Akort · Cannot find akort-desktop";
 const DESKTOP_NOT_STARTED: &str = "Akort · Cannot start akort-desktop";
@@ -47,7 +52,7 @@ struct Shared {
 impl Shared {
     fn show(&self, status: &str) {
         self.view.send_if_modified(|view| {
-            let changed = !view.quitting && view.status != status;
+            let changed = view.actions == TrayActions::All && view.status != status;
             if changed {
                 view.status = status.to_owned();
             }
@@ -55,13 +60,21 @@ impl Shared {
         });
     }
 
-    fn quitting(&self) {
+    /// Changes the view only when it now allows one of `from`: nothing leads back from an operator's stop.
+    fn change(&self, from: &[TrayActions], actions: TrayActions, status: &str) {
         self.view.send_if_modified(|view| {
-            let changed = !view.quitting;
-            view.quitting = true;
-            view.status = STOPPING.to_owned();
-            changed
+            let changes = from.contains(&view.actions);
+            if changes {
+                view.actions = actions;
+                view.status = status.to_owned();
+            }
+            changes
         });
+    }
+
+    fn stopping(&self) {
+        let from = [TrayActions::All, TrayActions::QuitOnly];
+        self.change(&from, TrayActions::None, STOPPING);
     }
 
     fn report_state(&self) {
@@ -97,7 +110,7 @@ impl Shared {
                 "a desktop that misses the Quit may start akortd again"
             );
         }
-        self.quitting();
+        self.stopping();
         if let Some(hub) = self.hub.get() {
             hub.quit();
         }
@@ -137,8 +150,21 @@ impl TrayHandle {
         shared.view.send_modify(|view| view.visible = true);
     }
 
+    /// An operator's stop: nothing is left to click.
     pub fn stopping(&self) {
-        self.0.quitting();
+        self.0.stopping();
+    }
+
+    /// akortd is about to restart: "Quit Akort" still works and prevents that.
+    pub fn updating(&self) {
+        self.0
+            .change(&[TrayActions::All], TrayActions::QuitOnly, UPDATING);
+    }
+
+    /// The update was called off before akortd stopped serving.
+    pub fn serving_again(&self) {
+        self.0
+            .change(&[TrayActions::QuitOnly], TrayActions::All, RUNNING);
     }
 
     /// Resolves when the icon or the last closed window ends akortd; call it after `ready`.
@@ -175,6 +201,7 @@ pub struct TrayHost {
     shared: Arc<Shared>,
     commands: mpsc::UnboundedReceiver<TrayCommand>,
     launched: Option<Launched>,
+    children: Children,
 }
 
 impl TrayHost {
@@ -198,8 +225,20 @@ impl TrayHost {
             shared,
             commands,
             launched: None,
+            children: Children::default(),
         };
         (port, host)
+    }
+
+    /// Takes over the desktops of the akortd that re-executed into this one, from its [`HANDOVER_ENV`]. Call it before this process starts any child.
+    #[cfg(unix)]
+    pub fn adopt_desktops(&self, handed: &std::ffi::OsStr) {
+        self.children.adopt(handed);
+    }
+
+    /// The [`HANDOVER_ENV`] for a successor by re-exec.
+    pub fn desktops_to_hand_over(&self) -> Option<OsString> {
+        self.children.handover()
     }
 
     pub fn handle(&self) -> TrayHandle {
@@ -233,20 +272,25 @@ impl TrayHost {
     }
 
     fn open(&mut self, activation_token: Option<String>) {
-        if self.shared.view.borrow().quitting {
-            tracing::info!("akortd is stopping; not opening the desktop");
+        if !self.shared.view.borrow().actions.open() {
+            tracing::info!("akortd is stopping or restarting; not opening the desktop");
             return;
         }
         let Some(hub) = self.shared.hub.get() else {
             tracing::info!("akortd is not ready; not opening the desktop");
             return;
         };
+        let attachments = hub.attachments();
         if hub.raise() {
             tracing::info!("asked the open desktop to come forward");
             self.shared.show(RUNNING);
             return;
         }
-        if let Some(launched) = self.launched.as_ref().filter(|last| last.starting()) {
+        if let Some(launched) = self
+            .launched
+            .as_ref()
+            .filter(|last| last.starting(attachments))
+        {
             tracing::info!(pid = launched.pid(), "the desktop is still starting");
             return;
         }
@@ -256,6 +300,8 @@ impl TrayHost {
             &options.install_path,
             &options.state_dir,
             activation_token,
+            attachments,
+            &self.children,
         );
         let status = match &launched {
             Ok(_) => RUNNING,

@@ -132,6 +132,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::TrayActions;
 
     fn session() -> (
         Session,
@@ -182,13 +183,17 @@ mod tests {
         let (session, _guard, view, mut commands) = session();
         session.clicks.icon(Some("token".to_owned()));
         session.clicks.item(ItemId::Quit, None);
-        view.send_modify(|view| view.quitting = true);
+        view.send_modify(|view| view.actions = TrayActions::QuitOnly);
+        session.clicks.icon(None);
+        session.clicks.item(ItemId::Quit, None);
+        view.send_modify(|view| view.actions = TrayActions::None);
         session.clicks.icon(None);
         session.clicks.item(ItemId::Quit, None);
         let open = TrayCommand::Open {
             activation_token: Some("token".to_owned()),
         };
         assert_eq!(commands.try_recv(), Ok(open));
+        assert_eq!(commands.try_recv(), Ok(TrayCommand::Quit));
         assert_eq!(commands.try_recv(), Ok(TrayCommand::Quit));
         assert!(commands.try_recv().is_err());
     }

@@ -13,7 +13,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GUI_INMENUMODE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
-    PostMessageW, SendMessageW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_KEYDOWN, WM_QUIT,
+    PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_KEYDOWN, WM_QUIT,
 };
 
 use super::message::{ICON, ICON_ID, taskbar_created};
@@ -21,7 +22,7 @@ use super::shell::{Shell, SystemShell};
 use super::{icon, run_with, window};
 use crate::menu::ItemId;
 use crate::session::{Session, StopGuard};
-use crate::{TrayCommand, TrayPort, TrayState, TrayView};
+use crate::{TrayActions, TrayCommand, TrayPort, TrayState, TrayView};
 
 // Their bindings need a feature that nothing else uses.
 const VK_RETURN: u8 = 0x0D;
@@ -113,11 +114,21 @@ impl Running {
     }
 
     fn send(&self, message: u32, wparam: usize, lparam: isize) {
-        // SAFETY: the tray thread dispatches messages, and these carry no pointer.
+        let limit = LIMIT.as_millis() as u32;
+        // SAFETY: these messages carry no pointer, and nobody wants the result.
         #[allow(unsafe_code)]
-        unsafe {
-            SendMessageW(self.window(), message, wparam, lparam)
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                self.window(),
+                message,
+                wparam,
+                lparam,
+                SMTO_NORMAL,
+                limit,
+                std::ptr::null_mut(),
+            )
         };
+        assert_ne!(answered, 0, "{}", io::Error::last_os_error());
     }
 
     fn post(&self, message: u32, wparam: usize, lparam: isize) {
@@ -148,7 +159,7 @@ fn view(status: &str) -> TrayView {
     TrayView {
         visible: true,
         status: status.to_owned(),
-        quitting: false,
+        actions: TrayActions::All,
     }
 }
 
@@ -254,8 +265,15 @@ fn clicks_become_commands() {
     assert_eq!(tray.commands.try_recv(), Ok(OPEN));
     tray.send(WM_COMMAND, ItemId::Quit.raw() as usize, 0);
     assert_eq!(tray.commands.try_recv(), Ok(TrayCommand::Quit));
-    tray.view.send_modify(|view| view.quitting = true);
+    tray.view
+        .send_modify(|view| view.actions = TrayActions::QuitOnly);
     tray.send(ICON, 0, icon_event(NIN_SELECT));
+    tray.send(WM_COMMAND, ItemId::Quit.raw() as usize, 0);
+    assert_eq!(tray.commands.try_recv(), Ok(TrayCommand::Quit));
+    tray.view
+        .send_modify(|view| view.actions = TrayActions::None);
+    tray.send(ICON, 0, icon_event(NIN_SELECT));
+    tray.send(WM_COMMAND, ItemId::Quit.raw() as usize, 0);
     assert!(tray.commands.try_recv().is_err());
     tray.send(WM_CLOSE, 0, 0);
     tray.window();
