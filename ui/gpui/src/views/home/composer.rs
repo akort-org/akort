@@ -137,7 +137,9 @@ fn launch(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
             }
             if should_clear_new_thread_prompt(input.read(cx).text(), &submitted) {
                 input.update(cx, |i, cx| i.sync_external("", cx));
-                state(cx).draft_project = None;
+                let st = state(cx);
+                st.draft_project = None;
+                st.thread_mode = ThreadMode::default();
             }
             true
         },

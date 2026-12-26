@@ -150,8 +150,10 @@ fn home_launches_in_the_mode_its_pill_shows(cx: &mut TestAppContext) {
     click(&mut vcx, HOME_WORKFLOW);
     shown(&mut vcx, HOME_DIRECT, HOME_WORKFLOW);
     assert_eq!(launch(&mut vcx, "Direct"), direct());
-    shown(&mut vcx, HOME_DIRECT, HOME_WORKFLOW);
+    // Direct is a choice for one thread, so the next one starts Workflow-first again.
+    shown(&mut vcx, HOME_WORKFLOW, HOME_DIRECT);
 
+    click(&mut vcx, HOME_WORKFLOW);
     click(&mut vcx, HOME_DIRECT);
     shown(&mut vcx, HOME_WORKFLOW, HOME_DIRECT);
     session.update(&mut vcx, |s, cx| {
